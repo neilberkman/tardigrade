@@ -163,6 +163,15 @@ class TestPeripheralImmediateStopContract(unittest.TestCase):
         self.assertIn("BuildFaultSeedForWrite(off, writeIndex)", source)
         self.assertIn("((writeIndex & 1UL) == 0UL)", source)
 
+    def test_nrf52_nvmc_halts_cpu_on_immediate_stop_fault(self) -> None:
+        source = (ROOT / "peripherals" / "NRF52NVMC.cs").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("private void HaltCpuOnImmediateStopFault()", source)
+        self.assertIn("if(!machine.IsRegistered(this) || !tracker.FaultRequiresImmediateStop)", source)
+        self.assertIn("cpu.IsHalted = true;", source)
+        self.assertGreaterEqual(source.count("HaltCpuOnImmediateStopFault();"), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

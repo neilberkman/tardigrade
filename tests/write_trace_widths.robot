@@ -221,6 +221,67 @@ NRF52 Ready Poll Flushes Consecutive WEN Writes Without REN Toggle
     ${closed_count}=    Execute Command    faultFlash TotalWordWrites
     Should Be Equal As Integers    ${closed_count}    2
 
+NRF52 Write Power Cut Stops Guest Before The Next Store
+    Create NRF52 Fast Machine
+    # r0 = CONFIG, r1 = flash word, r2 = SRAM marker.
+    Execute Command    sysbus WriteDoubleWord 0x100 0x49064805
+    Execute Command    sysbus WriteDoubleWord 0x104 0x23014A06
+    # Open WEN and program 1. Closing WEN detects the cut and ends the basic block.
+    Execute Command    sysbus WriteDoubleWord 0x108 0x600B6003
+    Execute Command    sysbus WriteDoubleWord 0x10C 0x60042400
+    Execute Command    sysbus WriteDoubleWord 0x110 0xBF00E000
+    # The next basic block stores 1 in the marker, then loops.
+    Execute Command    sysbus WriteDoubleWord 0x114 0xE7FE6013
+    Execute Command    sysbus WriteDoubleWord 0x118 0x4001E504
+    Execute Command    sysbus WriteDoubleWord 0x11C 0x0000C000
+    Execute Command    sysbus WriteDoubleWord 0x120 0x20000000
+    Execute Command    sysbus WriteDoubleWord 0x0000C000 0xFFFFFFFF
+    Execute Command    faultFlash FaultAtWordWrite 1
+    Execute Command    cpu PC 0x101
+    Execute Command    emulation RunFor "10us"
+    ${address}=    Execute Command    faultFlash LastFaultAddress
+    ${word}=       Execute Command    sysbus ReadDoubleWord 0x0000C000
+    ${marker}=     Execute Command    sysbus ReadDoubleWord 0x20000000
+    Should Be Equal As Integers    ${address}    0xC000
+    Should Be Equal As Integers    ${word}       0xFFFFFFFF
+    Should Be Equal As Integers    ${marker}     0
+
+NRF52 Ready Poll Stops Guest On The Second Word Of A WEN Window
+    Create NRF52 Fast Machine
+    # Load flash, READY and SRAM marker addresses into r0, r1 and r2.
+    Execute Command    sysbus WriteDoubleWord 0x20000000 0x49074806
+    Execute Command    sysbus WriteDoubleWord 0x20000004 0x23014A07
+    # Store 1 in the first word and flush it by reading READY.
+    Execute Command    sysbus WriteDoubleWord 0x20000008 0x680C6003
+    # Store two more words. The next READY read cuts on the second word.
+    Execute Command    sysbus WriteDoubleWord 0x2000000C 0x60836043
+    Execute Command    sysbus WriteDoubleWord 0x20000010 0xE000680C
+    # The branch after the poll starts a new block containing the marker store.
+    Execute Command    sysbus WriteDoubleWord 0x20000014 0x6013BF00
+    Execute Command    sysbus WriteDoubleWord 0x20000018 0xBF00E7FE
+    Execute Command    sysbus WriteDoubleWord 0x2000001C 0x0000C000
+    Execute Command    sysbus WriteDoubleWord 0x20000020 0x4001E400
+    Execute Command    sysbus WriteDoubleWord 0x20000024 0x20000100
+    Execute Command    sysbus WriteDoubleWord 0x0000C000 0xFFFFFFFF
+    Execute Command    sysbus WriteDoubleWord 0x0000C004 0xFFFFFFFF
+    Execute Command    sysbus WriteDoubleWord 0x0000C008 0xFFFFFFFF
+    Execute Command    faultFlash FaultAtWordWrite 2
+    Execute Command    sysbus WriteDoubleWord 0x4001E504 1
+    Execute Command    cpu PC 0x20000001
+    Execute Command    emulation RunFor "10us"
+    ${count}=      Execute Command    faultFlash TotalWordWrites
+    ${address}=    Execute Command    faultFlash LastFaultAddress
+    ${first}=      Execute Command    sysbus ReadDoubleWord 0x0000C000
+    ${second}=     Execute Command    sysbus ReadDoubleWord 0x0000C004
+    ${third}=      Execute Command    sysbus ReadDoubleWord 0x0000C008
+    ${marker}=     Execute Command    sysbus ReadDoubleWord 0x20000100
+    Should Be Equal As Integers    ${count}      2
+    Should Be Equal As Integers    ${address}    0xC004
+    Should Be Equal As Integers    ${first}      1
+    Should Be Equal As Integers    ${second}     0xFFFFFFFF
+    Should Be Equal As Integers    ${third}      0xFFFFFFFF
+    Should Be Equal As Integers    ${marker}     0
+
 AN521 Trace Uses Canonical Aligned Post-State Words
     Create AN521 Machine
     Execute Command    sysbus WriteDoubleWord 0x10000000 0xFFFFFFFF

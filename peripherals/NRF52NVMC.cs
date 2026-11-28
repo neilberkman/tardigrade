@@ -5,10 +5,9 @@
 // and page-erase fault injection.
 // Handles CONFIG (write/erase enable), ERASEPAGE, READY.
 //
-// Write tracking: on each WEN(1)->REN(0) transition, diffs the MappedMemory
-// against a snapshot taken when WEN was set to count individual 4-byte word
-// writes.  This handles the nRFX driver writing multiple words under a single
-// WEN window (e.g. 16-byte magic = 4 word writes).
+// Write tracking: READY polling and CONFIG transitions flush changes to
+// MappedMemory against the last snapshot to count individual 4-byte word
+// writes. This supports multiple words in a single WEN window.
 //
 // Erase tracking: each ERASEPAGE register write (while CONFIG=EEN) increments
 // TotalPageErases.  Fault injection at the Nth erase produces a partial erase
@@ -206,6 +205,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         programBuffer.RefreshIfPrepared(Flash);
                         FaultFlashSnapshot = snap;
                         bufferedProgram = null;
+                        HaltCpuOnImmediateStopFault();
                         return;
                     }
                     var faultedCurrent = (byte[])postBytes.Clone();
@@ -228,6 +228,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     LastFaultAddress = (uint)(FlashBaseAddress + off);
                     FaultFlashSnapshot = Flash.ReadBytes(0, checked((int)FlashSize));
                     bufferedProgram = null;
+                    HaltCpuOnImmediateStopFault();
                     return;
                 }
             }
@@ -405,6 +406,20 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 return cpu.PC.RawValue;
             }
             return 0UL;
+        }
+
+        private void HaltCpuOnImmediateStopFault()
+        {
+            if(!machine.IsRegistered(this) || !tracker.FaultRequiresImmediateStop)
+            {
+                return;
+            }
+            var bus = machine.GetSystemBus(this);
+            if(bus != null && bus.TryGetCurrentCPU(out var cpu) && cpu != null)
+            {
+                // End this boot without executing into the cut flash image.
+                cpu.IsHalted = true;
+            }
         }
 
         private ulong ResolveWritePc(int offset, ulong fallbackPc)
@@ -865,6 +880,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 wenSnapshot = null;
                 wenFlushedAnyInWindow = false;
             }
+            HaltCpuOnImmediateStopFault();
         }
 
         private void DefineRegisters()
@@ -943,6 +959,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                             if(tracker.IncrementWriteCount(CurrentCpuPc()))
                             {
                                 FaultFired = true;
+                                HaltCpuOnImmediateStopFault();
                             }
                         }
                         return;
@@ -1245,6 +1262,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     Array.Copy(currentPage, 0, operationTraceShadow, offset, PageSize);
                 }
             }
+            HaltCpuOnImmediateStopFault();
         }
 
         private void CompleteEraseAll(ulong issuingPc)

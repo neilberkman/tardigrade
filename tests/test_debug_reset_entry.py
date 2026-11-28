@@ -69,6 +69,34 @@ def _load_search(namespace: dict) -> dict:
     return namespace
 
 
+def _load_runtime_function(name: str):
+    tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
+    selected = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    ]
+    assert len(selected) == 1, "runtime function {!r} is missing".format(name)
+    namespace = {}
+    exec(
+        compile(ast.Module(body=selected, type_ignores=[]), str(RUNTIME), "exec"),
+        namespace,
+        namespace,
+    )
+    return namespace[name]
+
+
+def test_debug_loop_detection_requires_a_terminal_instruction():
+    repeated_terminal_pc = _load_runtime_function(
+        "_debug_is_repeated_terminal_pc"
+    )
+
+    assert repeated_terminal_pc(0x100000DE, 0x100000DF, True)
+    assert not repeated_terminal_pc(0x100000DE, 0x100000DF, False)
+    assert not repeated_terminal_pc(0x100000DC, 0x100000DF, True)
+    assert not repeated_terminal_pc(None, 0x100000DF, True)
+
+
 class _ScriptedBoot:
     """A boot whose CPU state after each 2 ms slice comes from ``timeline``.
 

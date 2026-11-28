@@ -25954,6 +25954,14 @@ def _debug_is_terminal_halt_pc(cpu_ref, pc_value):
     return False
 
 
+def _debug_is_repeated_terminal_pc(previous_pc, pc_value, is_terminal):
+    return (
+        previous_pc is not None
+        and int(previous_pc) == (int(pc_value) & ~1)
+        and bool(is_terminal)
+    )
+
+
 def _debug_check_first_fault_now(
     cpu_ref,
     fault_handler_addrs,
@@ -26600,7 +26608,6 @@ def run_debug_session(fault_at, fault_type='w'):
         vtor_captured_polls = 0
         settle_virtual_s = max(0.005, float(_copy_on_boot_vtor_settle_iters()) * 0.02)
         last_running_pc = None
-        last_running_insns = None
         terminal_loop_hits = 0
         pc_handoff_slot = success_pc_slot if success_pc_slot in slot_ranges else None
         # When the success slot is entered at reset, the PC is in it from the
@@ -26726,17 +26733,13 @@ def run_debug_session(fault_at, fault_type='w'):
                         _debug_pause_for_gdb(m_ref, cpu_ref)
                     else:
                         is_halt_pc = _debug_is_terminal_halt_pc(cpu_ref, pc_now)
-                        insns_stalled = (
-                            cur_insns is not None
-                            and last_running_insns is not None
-                            and cur_insns == last_running_insns
-                        )
-                        if last_running_pc == (pc_now & ~1) and (is_halt_pc or insns_stalled):
+                        if _debug_is_repeated_terminal_pc(
+                            last_running_pc, pc_now, is_halt_pc
+                        ):
                             terminal_loop_hits += 1
                         else:
                             terminal_loop_hits = 0
                         last_running_pc = pc_now & ~1
-                        last_running_insns = cur_insns
                         if terminal_loop_hits >= 2:
                             gdb_terminal_reason = 'no_boot_terminal_loop'
                             terminal_loop_hits = 0
