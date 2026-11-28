@@ -22,11 +22,11 @@ Load Board
 
 nRF Board
     [Arguments]    ${family}=nrf52840
-    Load Board    cortex_m4_flash_fast    ${family}    ITardigradeFaultInjectable    NVMemoryController    FaultTracker    NRF52NVMC    NRF52UARTE    TraceReplayEngine
+    Load Board    cortex_m4_flash_fast    ${family}    ITardigradeFaultInjectable    FlashTiming    NVMemoryController    FaultTracker    NRF52NVMC    NRF52UARTE    TraceReplayEngine
 
 F4 Board
     [Arguments]    ${family}=stm32f4
-    Load Board    stm32f4    ${family}    ITardigradeFaultInjectable    FaultTracker    STM32F4FlashController    STM32DummyUSART
+    Load Board    stm32f4    ${family}    ITardigradeFaultInjectable    FlashTiming    FaultTracker    STM32F4FlashController    STM32DummyUSART
 
 Word Should Equal
     [Arguments]    ${address}    ${expected}
@@ -130,7 +130,7 @@ F4 Reset And Backup Domain
     Check Backup Words    ${0x40024ffc}    ${0x40024ffc}
 
 H7 Reset And Backup Domain
-    Load Board    stm32h743_fast    stm32h7    ITardigradeFaultInjectable    FaultTracker    TraceReplayEngine    STM32H7FastFlash
+    Load Board    stm32h743_fast    stm32h7    ITardigradeFaultInjectable    FlashTiming    FaultTracker    TraceReplayEngine    STM32H7FastFlash
     Check Reset Flags    0x580244d0    0x00010000    ${0x00fe0000}    ${0x04000000}    ${0x00420000}    ${0}
     Word Should Equal    0x58024530    0x00fe0000
     Execute Command    sysbus WriteByte 0x58024532 1
@@ -140,14 +140,14 @@ H7 Reset And Backup Domain
     Check Backup Words    ${0x38800ffc}    ${0x38800ffc}
 
 F1 Reset And Backup Domain
-    Load Board    stm32f103    stm32f1    ITardigradeFaultInjectable    FaultTracker    TraceReplayEngine    STM32F1FlashController
+    Load Board    stm32f103    stm32f1    ITardigradeFaultInjectable    FlashTiming    FaultTracker    TraceReplayEngine    STM32F1FlashController
     Check Reset Flags    0x40021024    0x01000000    ${0x0c000000}    ${0x20000000}    ${0x04000000}    ${0}
     Execute Command    sysbus WriteDoubleWord 0x40006c28 0xcafebeef
     Word Should Equal    0x40006c28    0xbeef
     Check Backup Words    ${0x40006c04}    ${0x40006c28}
 
 L4 Reset And Backup Domain
-    Load Board    stm32l476    stm32l4    ITardigradeFaultInjectable    FaultTracker    TraceReplayEngine    STM32L4FlashController
+    Load Board    stm32l476    stm32l4    ITardigradeFaultInjectable    FlashTiming    FaultTracker    TraceReplayEngine    STM32L4FlashController
     Check Reset Flags    0x40021094    0x00800000    ${0x0c000000}    ${0x20000000}    ${0x04000000}    ${0x600}
     Check Backup Words    ${0x40002850}    ${0x400028cc}
 
@@ -171,7 +171,7 @@ Built-In nRF Watchdog Supplies Its Reset Cause
     Word Should Equal    0x20000108    0
 
 Built-In Independent Watchdog Supplies Its Reset Cause
-    Load Board    stm32l476    stm32l4    ITardigradeFaultInjectable    FaultTracker    TraceReplayEngine    STM32L4FlashController
+    Load Board    stm32l476    stm32l4    ITardigradeFaultInjectable    FlashTiming    FaultTracker    TraceReplayEngine    STM32L4FlashController
     Execute Command    sysbus WriteDoubleWord 0x40021094 0x00800000
     Execute Command    sysbus WriteDoubleWord 0x40002850 0x6d
     # A two-byte infinite loop and vector table allow the guest to idle.
