@@ -2373,6 +2373,9 @@ def _build_recovery_config_dict(
             "image_hash_slot": overrides.get("image_hash_slot", sc.image_hash_slot) or "",
             "image_hash_extents": image_hash_extents,
             "image_digests": slot_image_digests,
+            "previous_image": sc.previous_image or "exec",
+            "anti_rollback": bool(getattr(prof.security_policy, "anti_rollback", False)),
+            "max_reset_vector_offset": sc.max_reset_vector_offset,
             "expected_exec_sha256": expected_exec_sha,
             "allowed_image_hashes": allowed_hashes,
             "approved_image_running": approved_running_dict,
@@ -2600,6 +2603,22 @@ def _resolve_slot_hash_extent(bus, backend_dev, backend_kind, nvm_base, slot_bas
         if page_size and 0 < int(page_size) < slot_size:
             return slot_size - int(page_size), 'last_erase_sector'
     return slot_size, 'slot'
+
+
+def _slot_has_uncorrectable_words(backend_dev, nvm_base, start, end):
+    target = backend_dev
+    if not hasattr(target, 'UncorrectableWordsToString'):
+        target = getattr(target, 'Nvm', None)
+    if not hasattr(target, 'UncorrectableWordsToString'):
+        return False
+    width = int(getattr(target, 'WordSize', getattr(target, 'ProgramUnitSize', 8)) or 8)
+    for line in str(target.UncorrectableWordsToString()).splitlines():
+        offset, address = (int(item, 0) for item in line.split(':', 1))
+        if address == offset:
+            address += nvm_base
+        if address < end and address + width > start:
+            return True
+    return False
 
 
 def run_standalone_reproducer():
@@ -2852,6 +2871,9 @@ def run_standalone_reproducer():
     def evaluate_boot_checks(boot_slot):
         hash_ok = True
         matched_image = None
+        booted_digest = None
+        booted_extent = None
+        image_policy_rejected = False
         if sc.get('image_hash'):
             hash_slot = str(sc.get('image_hash_slot') or '').strip()
             if not hash_slot or hash_slot == 'any':
@@ -2871,12 +2893,16 @@ def run_standalone_reproducer():
                     'image_hash_extent': int(extent),
                     'image_hash_extent_source': extent_source,
                 })
+                booted_digest = digest
+                booted_extent = extent
                 allowed_hashes = sc.get('allowed_image_hashes') or []
                 matched_image = match_allowed_image(digest, allowed_hashes)
                 if allowed_hashes:
                     hash_ok = matched_image is not None
+                    image_policy_rejected = not hash_ok
                 elif sc.get('expected_exec_sha256'):
                     hash_ok = digest == sc['expected_exec_sha256'].lower()
+                    image_policy_rejected = not hash_ok
         if image_scoped_checks and matched_image is None:
             hash_ok = False
         checks = evaluate_success_checks(
@@ -2884,7 +2910,7 @@ def run_standalone_reproducer():
             int(str(rcfg.get('sram_start', '0')), 0),
             int(str(rcfg.get('sram_end', '0')), 0),
         )
-        return hash_ok, matched_image, checks
+        return hash_ok, matched_image, checks, booted_digest, booted_extent, image_policy_rejected
 
     started_wall = _time.time()
     start_virt = _read_machine_virtual_s(m_ref)
@@ -2931,7 +2957,7 @@ def run_standalone_reproducer():
                 if sticky_vtor['captured'] and vtor_settle_remaining > 0:
                     vtor_settle_remaining -= 1
                 else:
-                    hash_ok, _matched_image, checks = evaluate_boot_checks(sample_slot)
+                    hash_ok, _matched_image, checks, _bd, _be, _ipr = evaluate_boot_checks(sample_slot)
                     if not hash_ok or not checks['config_checks_ok'] or not checks['bootloader_integrity_ok']:
                         stop_reason = 'content_mismatch'
                         break
@@ -3030,12 +3056,22 @@ def run_standalone_reproducer():
         )
 
     marker_ok = True
+    marker_addr_ok = True
     actual_marker = 0
     if marker_addr != 0:
         actual_marker = _as_int(bus.ReadDoubleWord(marker_addr))
-        marker_ok = (actual_marker == marker_value)
+        marker_addr_ok = (actual_marker == marker_value)
+        marker_ok = marker_addr_ok
 
-    hash_ok, matched_image, check_results = evaluate_boot_checks(boot_slot)
+    allowed_list = sc.get('allowed_image_hashes') or []
+    (
+        hash_ok,
+        matched_image,
+        check_results,
+        booted_digest,
+        booted_extent,
+        image_policy_rejected,
+    ) = evaluate_boot_checks(boot_slot)
 
     approved_cfg = sc.get('approved_image_running')
     approved_failed_part = None
@@ -3065,6 +3101,8 @@ def run_standalone_reproducer():
             if not digest_ok:
                 approved_failed_part = 'digest'
                 marker_ok = False
+                if app_slot == boot_slot and booted_digest is None:
+                    booted_digest = actual_hash
 
     failed_mem_checks = []
     unmet_mem_checks = []
@@ -3115,6 +3153,42 @@ def run_standalone_reproducer():
     else:
         observed_outcome = 'success'
 
+    previous_image_evidence = None
+    failure_reason = None
+    if observed_outcome == 'wrong_image':
+        previous_hash = (sc.get('image_digests') or {}).get(sc.get('previous_image') or 'exec')
+        if not previous_hash or not booted_digest:
+            previous_image_evidence = 'unavailable'
+        elif booted_digest != previous_hash:
+            previous_image_evidence = 'different'
+        else:
+            slot_base, slot_end = slot_ranges[boot_slot]
+            if _slot_has_uncorrectable_words(backend_dev, nvm_base, slot_base, slot_end):
+                previous_image_evidence = 'unavailable'
+            else:
+                previous_image_evidence = 'matched'
+                reset_offset_ok = True
+                max_reset_offset = sc.get('max_reset_vector_offset')
+                if max_reset_offset is not None:
+                    reset_offset = _as_int(bus.ReadDoubleWord(actual_vtor + 4)) - slot_base
+                    reset_offset_ok = 0 <= reset_offset <= max_reset_offset
+                if (
+                    vtor_ok
+                    and image_policy_rejected
+                    and marker_addr_ok
+                    and check_results['config_checks_ok']
+                    and check_results['bootloader_integrity_ok']
+                    and approved_failed_part is None
+                    and (allowed_list or not sc.get('anti_rollback'))
+                    and reset_offset_ok
+                    and slot_base + vec_offset <= (final_pc & ~1) < slot_base + booted_extent
+                ):
+                    observed_outcome = 'previous_image'
+                    failure_reason = (
+                        "The previous image booted intact. Include it in the profile's "
+                        'allowed images (success_criteria.allowed_images) to accept it.'
+                    )
+
     expected_outcome = str(meta.get('expected_outcome') or 'success')
     report_outcome = str(meta.get('report_outcome') or observed_outcome)
 
@@ -3147,6 +3221,10 @@ def run_standalone_reproducer():
         'unmet_memory_checks': unmet_mem_checks,
         'memory_checks_failure_reason': '; '.join(unmet_mem_checks) if unmet_mem_checks else None,
     }
+    if previous_image_evidence is not None:
+        result_payload['previous_image_evidence'] = previous_image_evidence
+    if failure_reason is not None:
+        result_payload['failure_reason'] = failure_reason
     res_path = os.path.join(cwd, 'result.json')
     with open(res_path, 'w') as rf:
         rf.write(json.dumps(result_payload, indent=2, sort_keys=True) + '\\n')

@@ -1273,3 +1273,133 @@ def test_export_state_matches_emulator_in_all_specified_bytes_and_rejects_diff(t
     bad_wolf[0x7FFF0] ^= 0xFF
     with pytest.raises(ExportReproError, match="0x0807FFF0"):
         verify_exported_state_against_emulator(wolf_out, bytes(bad_wolf))
+
+
+def test_standalone_reproducer_distinguishes_intact_previous_image(tmp_path, monkeypatch):
+    import ast
+
+    source = export_repro._render_reproduce_recovery_py()
+    tree = ast.parse(source)
+    body = [
+        node for node in tree.body
+        if not isinstance(node, ast.ImportFrom)
+        and not (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and getattr(node.value.func, "id", None) == "run_standalone_reproducer"
+        )
+    ]
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    exec_bytes = b"\x11" * 2048
+    staging_bytes = b"\x22" * 2048
+    mixed_bytes = b"\x11" * 1024 + b"\x22" * 1024
+    exec_sha = hashlib.sha256(exec_bytes).hexdigest()
+    staging_sha = hashlib.sha256(staging_bytes).hexdigest()
+
+    def run_case(slot_bytes: bytes, *, image_hash: bool = True, marker_addr: int = 0) -> dict:
+        nvm = bytearray(slot_bytes) + bytearray(b"\xff" * 2048)
+        (state_dir / "persistent_state.bin").write_bytes(nvm)
+        meta = {
+            "profile": "test_repro",
+            "point_name": "w[0]",
+            "expected_outcome": "success",
+            "persistent_state": {
+                "binary_file": "state/persistent_state.bin",
+                "base_address": "0x08000000",
+                "size": len(nvm),
+                "sha256": hashlib.sha256(nvm).hexdigest(),
+                "state_identity": "aa" * 32,
+                "backend_kind": "fast",
+                "flash_backend": "faultFlash",
+            },
+            "recovery_config": {
+                "bootloader_entry": "0x08000000",
+                "page_size": 2048,
+                "slots": {
+                    "exec": {"base": "0x08000000", "size": 4096},
+                    "staging": {"base": "0x08001000", "size": 4096},
+                },
+                "success_criteria": {
+                    "vtor_in_slot": "exec",
+                    "image_hash": image_hash,
+                    "image_hash_slot": "exec",
+                    "image_digests": {"exec": exec_sha, "staging": staging_sha},
+                    "previous_image": "exec",
+                    "expected_exec_sha256": staging_sha,
+                    "marker_address": hex(marker_addr),
+                    "marker_value": "0x00000002",
+                },
+            },
+        }
+        (state_dir / "persistent_state.json").write_text(json.dumps(meta), encoding="utf-8")
+
+        class FakeBus:
+            def WriteBytes(self, data, addr):
+                pass
+
+            def WriteDoubleWord(self, addr, val):
+                pass
+
+            def ReadBytes(self, addr, count):
+                off = int(addr) - 0x08000000
+                return nvm[off : off + int(count)]
+
+            def ReadDoubleWord(self, addr):
+                if int(addr) == 0xE000ED08:
+                    return 0x08000000
+                return 1
+
+        class FakeCpu:
+            IsHalted = False
+            PC = 0
+            ExecutedInstructions = 100
+
+            def SetRegisterUnsafe(self, reg, val):
+                pass
+
+            def GetRegisterUnsafe(self, reg):
+                return 0x08000101
+
+        class FakeMachine:
+            SystemBus = FakeBus()
+
+            def __getitem__(self, key):
+                if key == "sysbus.cpu":
+                    return FakeCpu()
+                return None
+
+        class FakeMonitor:
+            Machine = FakeMachine()
+
+            def Parse(self, cmd):
+                pass
+
+        monkeypatch.setenv("REPRO_BUNDLE_DIR", str(tmp_path))
+        namespace = {
+            "RegisterValue": type("RV", (), {"Create": staticmethod(lambda v, w: v)}),
+            "Array": type("Arr", (), {"CreateInstance": staticmethod(lambda t, n: bytearray(n))}),
+            "Byte": int,
+            "Convert": type("Conv", (), {}),
+            "NetFile": type("NF", (), {"ReadAllBytes": staticmethod(lambda p: Path(p).read_bytes())}),
+            "monitor": FakeMonitor(),
+        }
+        exec(compile(ast.Module(body=body, type_ignores=[]), "reproduce_recovery.py", "exec"), namespace)
+        namespace["run_standalone_reproducer"]()
+        return json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+
+    intact = run_case(exec_bytes)
+    assert intact["observed_outcome"] == "previous_image"
+    assert intact["previous_image_evidence"] == "matched"
+    assert "intact" in intact["failure_reason"]
+    assert "success_criteria.allowed_images" in intact["failure_reason"]
+
+    mixed = run_case(mixed_bytes)
+    assert mixed["observed_outcome"] == "wrong_image"
+    assert mixed["previous_image_evidence"] == "different"
+
+    marker_only = run_case(exec_bytes, image_hash=False, marker_addr=0x08000014)
+    assert marker_only["observed_outcome"] == "wrong_image"
+    assert marker_only["previous_image_evidence"] == "unavailable"
+
