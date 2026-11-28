@@ -2563,10 +2563,13 @@ information and the captured call chain supply the function and source line.
 For a differing byte the comparison identifies its last completed writer on
 each side and whether the interrupted operation also covered the byte. A missing event denotes an exhausted trace. The report
 distinguishes changed data in the same operations (different inputs to those
-writes), a different operation sequence, a shorter boot, and identical inputs
-and issued operations that produced a different persistent state (a replay
-defect). PC, time and stack metadata help explain a difference but do not
-participate in storage-operation equality.
+writes), a different operation sequence, a shorter boot, different virtual
+time at an otherwise identical operation, and identical inputs and issued
+operations that produced a different persistent state (a replay defect). PC,
+time and stack metadata help explain a difference but do not participate in
+storage-operation equality, except in the recovery coverage parity check,
+where virtual microseconds since recovery reset at each operation and the
+boot outcome have to match as well.
 
 Set `state_search.determinism_preflight` to a positive count to check that
 many distinct selected first-cut states before admitting any search state.
@@ -2576,7 +2579,9 @@ completion. The report records both comparisons. A different starting state
 or storage trace stops the search with an infrastructure error. A normal
 search defaults to zero samples. A plan checks at least one state, even if
 periodic cross-checking is disabled. The sample count is limited by the
-number of distinct selected first cuts.
+number of distinct selected first cuts. Recovery coverage adds a mandatory
+first sample even when this setting is zero, and a fourth boot with no
+recorder; see [Recording parity check](#recording-parity-check).
 
 Each returned result is an ordinary recovery result, so follow-up boots,
 hooks, assertions, and invariants run unchanged. `recovery_state_search`
@@ -2682,7 +2687,7 @@ rejected):
 | `functions` | `[]` | List of non-empty function symbol queries matched against `.symtab` `STT_FUNC` entries in `bootloader.elf`. |
 | `source_files` | `[]` | List of non-empty source-file queries matched against DWARF `.debug_line` entries in `bootloader.elf`. |
 | `address_ranges` | `[]` | List of `{start: <int>, end: <int>}` inclusive bus-address mappings (`0 <= start <= end <= 0xFFFFFFFF`). |
-| `mechanism` | `"oneshot_address_hooks"` | Collection mechanism: `"oneshot_address_hooks"`, `"block_begin_hook"`, or `"execution_tracing"`. |
+| `mechanism` | `"auto"` | Collection mechanism: `"auto"`, `"oneshot_address_hooks"`, `"block_begin_hook"`, or `"execution_tracing"`. `"auto"` keeps the first of `block_begin_hook`, `oneshot_address_hooks`, `execution_tracing` whose recorded boot matches an unrecorded one; see the mechanism table below. |
 
 When `recovery_coverage` is enabled, at least one of `functions`,
 `source_files`, or `address_ranges` must be non-empty.
@@ -2758,37 +2763,74 @@ basic blocks, and optional DWARF source lines at profile load time:
 All three `mechanism` values run on both Renode 1.17.0 (.NET 8) and Renode
 1.16.1 (Mono / IronPython 2.7); `scripts/recovery_coverage.py` is kept
 compatible with both Python 3 on the host and IronPython 2.7 inside Renode
-1.16.1:
+1.16.1. Costs below are the five-boot measurements from the MRAM fixture
+described under [Limits and run-time cost](#limits-and-run-time-cost).
 
-1. `oneshot_address_hooks` (default): Before each recorded boot, registers a
-   CPU address hook (`cpu.AddHook(pc, callback)`) at every basic-block leader in
-   `probe_pcs`. On its first hit, the callback records `pc & ~1` and immediately
-   calls `cpu.RemoveHook(pc, callback)` so loops and repeatedly called helpers
-   fire the Python callback at most once per basic block per boot. Any hooks
-   still armed when the boot finishes are removed during teardown. Because a
-   hook is placed at every static basic-block leader (including unbranched
-   fall-through labels and exception handlers), this mechanism records exact
-   static basic-block execution.
-2. `block_begin_hook`: Installs a single `cpu.SetHookAtBlockBegin(delegate)`
-   callback (wrapped in `.NET` `System.Action[UInt64, UInt32]`) before the boot
-   and clears it via `ClearHookAtBlockBegin()` / `SetHookAtBlockBegin(None)` at
-   teardown. The callback records the entry PC (`address & ~1`) of each executed
-   TCG translation block that falls in `probe_pcs` or `active_intervals`, and
-   `resolve_executed_probe_pcs` maps each recorded PC to its containing static
-   basic block. Because Renode only starts a new TCG translation block after a
-   branch or exception rather than at an unbranched fall-through label, a static
-   basic block entered solely by linear fall-through from the preceding block
-   shares the enclosing translation block's start PC and is not reported
-   separately unless branched to directly.
-3. `execution_tracing`: Runs
-   `sysbus.cpu CreateExecutionTracing "cov_tracer" @<trace_path> PC` before the
-   boot and `sysbus.cpu DisableExecutionTracing` at teardown, parses the hex PCs
-   from the temporary trace file, maps them to `probe_pcs`, and deletes the
-   file. Because it creates and parses an external trace file on every boot and
-   depends on Renode's buffered `ExecutionTracer` file writer, it has higher
-   setup/teardown overhead and can miss instructions executed inside
-   asynchronous bus-fault exception dispatches or at the tail of a boot before
-   teardown.
+| Mechanism | How it records | Cost per boot | Known limits |
+| --- | --- | --- | --- |
+| `block_begin_hook` | One `cpu.SetHookAtBlockBegin` callback for the boot. | `0.008–0.010 s` (`0.050–0.053` of the boot), plus one callback per executed translated block: a boot that spins in a busy loop pays for every iteration until the profile's stall limit ends it. | Reports translated-block entries, so a static basic block reached only by fall-through is not reported separately. Renode has one block-begin hook per CPU. A hook the profile's `setup_script` installed keeps running ahead of the recorder and is put back at teardown; each boot record says so in `recovery_coverage.profile_block_begin_hook` (`chained`, `none`, or `unknown` when the Renode build does not expose the installed hook, in which case the profile's hook is displaced for the recorded boot). |
+| `oneshot_address_hooks` | `cpu.AddHook` at every `probe_pcs` leader; each hook records and removes itself on its first hit, and unhit hooks are removed at teardown. | About `0.009 s` on 1.17.0 and `0.013 s` on 1.16.1 (`0.057–0.065` of the boot). Setup and teardown grow with the probe count. | Exact static basic-block reachability. Each hook ends the translated block at its address, and Renode reports elapsed virtual time when a hook fires. Firmware that reads a timer or free-running counter in the recorded region therefore reads a different value than it does without recording. On `examples/recovery_coverage_parity` the recorded boot issued its first counter-derived write at `12.24 us` with a counter value of 12, the unrecorded boot at `0.0 us` with 0. Firmware that reads no clock still shows the shift in operation times (`0.21 us` against `0.0 us` on `examples/recovery_boot_path_parity`, `0.27 us` against `0.17 us` on `examples/phase2_mram_parity`), so the parity check refused this mechanism in a state search on every fixture it was tried on. |
+| `execution_tracing` | A Renode PC trace file per boot, parsed and deleted at teardown. | `0.161 s` on 1.17.0 and `0.186 s` on 1.16.1 (`0.654–0.678` of the boot) on the small fixture; about five times the boot time on a full bootloader. | For when an instruction-level trace is needed as evidence and the other two cannot be used. The buffered writer can miss instructions in an asynchronous fault dispatch or at the very end of a boot. |
+
+`examples/recovery_coverage_parity/profile.yaml` is the fixture for this
+table: its firmware persists a free-running counter sampled in the middle of
+recovery. `profile_fault_loop.yaml` in the same directory has firmware that
+faults repeatedly and a `setup_script` whose own block-begin hook ends such a
+boot.
+
+`mechanism: auto`, the default, tries the mechanisms in table order and keeps
+the first one that passes the parity check below. Outside a state search there
+is no check, and `auto` means `block_begin_hook`. Before this check existed
+the default was `oneshot_address_hooks`.
+
+###### Recording parity check
+
+A state search with coverage enabled qualifies the mechanism on at least one
+distinct first-cut state before it admits any search state, even when
+`state_search.determinism_preflight` is zero. For that state it boots:
+
+1. the computed state with recording on;
+2. the computed state with no recorder installed at all;
+3. the computed state with recording on again;
+4. the first cut recreated by the live injector, with recording on.
+
+`recording_on_vs_off` compares boots 1 and 2, `computed_vs_live` boots 1 and
+4, and `computed_vs_repeat` boots 1 and 3. Operation order, issued data,
+virtual time at every operation, starting state, tracking base and boot
+outcome all have to match. The live boot installs the same hooks as the
+computed boot, so the two paths cannot differ because of the recorder.
+
+- With a configured mechanism, a `recording_on_vs_off` or `computed_vs_live`
+  difference ends the run with one infrastructure row whose `error_kind` is
+  `recovery_coverage_parity` and whose `error` names the mechanism. No search
+  state is booted.
+- With `auto`, the same difference moves on to the next mechanism. If none
+  passes, the run ends with the same error for the last one tried.
+- A `computed_vs_repeat` difference is a `recovery_state_determinism_preflight`
+  error and is never attributed to the recorder.
+
+The report records the choice under `recovery_coverage.mechanism_selection`
+(`requested`, `selected`, and one `candidates` entry per mechanism tried with
+`parity` and, on failure, `failed_comparison` and `classification`). Each
+preflight sample carries `coverage_mechanism`. `recovery_coverage.mechanism`
+and every `coverage_by_boot` entry name the mechanism that recorded the boot;
+`requested_mechanism` is what the profile asked for. The control boot runs
+before the check, so under `auto` it is recorded with `block_begin_hook` even
+when the check goes on to select another mechanism for the cut boots.
+
+The check only sees the sampled first-cut states. Raise
+`determinism_preflight` to sample more of them.
+
+###### Preflight time budget
+
+The preflight deadline is the remaining `max_wall_time_s` multiplied by an
+allowance for each mechanism it may have to boot: `2` for
+`block_begin_hook`, `1.25` for `oneshot_address_hooks`, `6` for
+`execution_tracing` (so `9.25` for `auto`). The live preflight boot's own wall
+timeout of 60 s is multiplied by the allowance of the mechanism in use. The
+search budget is then charged the preflight's wall time divided by the
+allowances of the mechanisms actually tried, so recorder overhead in the
+preflight does not consume the search.
 
 ##### How `coverage_guided` ordering and `max_boots_without_new_coverage` work
 
@@ -2979,7 +3021,9 @@ state-search rows).
 
 Top-level `recovery_coverage` fields:
 
-- `enabled` (`bool`), `mechanism` (`str`), `granularity`
+- `enabled` (`bool`), `mechanism` (`str`, the mechanism that recorded the
+  cut boots), `requested_mechanism` (`str`), `mechanism_selection` (present
+  when the parity check ran), `granularity`
   (`"function_and_line"` or `"function_only"`), `line_info_available` (`bool`),
   and `line_info_notice` (`str` or `null`).
 - `configured_scope`: echo of configured `functions`, `source_files`, and
@@ -3043,7 +3087,11 @@ Top-level `recovery_coverage` fields:
   `states_excluded_by_coverage_plateau`.
 
 Annotated excerpt from a real run of
-`examples/phase2_mram_parity/profile_state_search_coverage.yaml`:
+`examples/phase2_mram_parity/profile_state_search_coverage.yaml`, recorded
+with `oneshot_address_hooks` before the parity check existed. The same profile
+now selects `block_begin_hook`, adds `requested_mechanism` and
+`mechanism_selection`, and names the mechanism in each `coverage_by_boot`
+entry:
 
 ```jsonc
 {
@@ -3217,8 +3265,10 @@ Annotated excerpt from a real run of
   - It measures basic-block entry execution (`probe_pcs`) within the configured
     scope during the clean control boot and fault-injected recovery boots. It
     does not record Phase 1 pre-cut execution (the initial update boot before
-    power loss), calibration runs, live trace-replay cross-check boots, or
-    `evaluation_mode: state` runs (which are refused).
+    power loss), calibration runs, or `evaluation_mode: state` runs (which
+    are refused). Live cross-check boots run with the recorder installed, so
+    that they execute like the computed boots they are compared with, but
+    their coverage is not reported.
   - It records basic-block reachability, not branch-condition/edge/MC-DC
     coverage, path coverage, or data-value coverage.
   - Because `oneshot_address_hooks` disarms each basic-block hook on its first
@@ -3231,25 +3281,14 @@ Annotated excerpt from a real run of
     `address_ranges` is ignored. When `bootloader.elf` lacks DWARF
     `.debug_line`, source-line coverage (`lines`, `line_summary`) is unavailable
     and the report falls back to `granularity: "function_only"`.
-  - `block_begin_hook` only observes TCG translation-block entry PCs (missing
-    static basic-block boundaries entered purely by linear fall-through), and
-    `execution_tracing` relies on Renode's buffered trace file writer (which can
-    miss instructions inside asynchronous bus-fault exception dispatches or at
-    the end of a boot before teardown).
+  - Recorder-specific fidelity limits and measured costs are listed in the
+    mechanism table above.
 - **Run-time cost**:
   - At profile load time, `build_recovery_coverage_scope` parses `.symtab`,
     DWARF `.debug_line`, and disassembles the active intervals once.
   - At runtime on `examples/phase2_mram_parity/profile_state_search_coverage.yaml`
-    (14 probe PCs, 5 measured boots: 1 control + 4 recovery states),
-    `oneshot_address_hooks` adds `~0.009 s` mean recording overhead per boot on
-    Renode 1.17.0 (`0.045 s` total across 5 boots, `overhead_ratio: 0.057`) and
-    `~0.013 s` mean per boot on Renode 1.16.1 (`0.065 s` total,
-    `overhead_ratio: 0.065`). `block_begin_hook` adds `~0.008–0.010 s` mean per
-    boot (`overhead_ratio: 0.050–0.053`).
-  - `execution_tracing` creates, parses, and deletes a temporary PC trace file on
-    every boot, costing `~0.161 s` mean per boot on Renode 1.17.0 (`0.805 s`
-    total, `overhead_ratio: 0.678`) and `~0.186 s` mean per boot on Renode
-    1.16.1 (`0.930 s` total, `overhead_ratio: 0.654`).
+    (14 probe PCs, 5 measured boots: 1 control + 4 recovery states), the
+    per-mechanism costs are listed in the table above.
   - For `oneshot_address_hooks`, per-boot hook setup and teardown scale with
     `total_probe_pcs`; scoping `functions`, `source_files`, or `address_ranges`
     to the bootloader's recovery path keeps the hook count and overhead low.
