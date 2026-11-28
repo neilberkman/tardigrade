@@ -50,7 +50,11 @@ from peripheral_sources import (  # noqa: E402
     platform_included_sources,
     resolve_platform_peripherals,
 )
-from profile_loader import ProfileError, load_profile_raw  # noqa: E402
+from profile_loader import (  # noqa: E402
+    ProfileError,
+    load_profile_raw,
+    mcuboot_validated_image_extent,
+)
 from recovery_checkpoint import restore_snapshots  # noqa: E402
 from recovery_search import first_persistent_difference  # noqa: E402
 from recovery_state import PersistentState  # noqa: E402
@@ -2022,6 +2026,51 @@ def _resolve_elf_symbol_addrs(elf_path: Path, symbols: list[str]) -> dict[str, s
     return resolved
 
 
+def _slot_scrub_extent(
+    prof: Any,
+    repo_root: Path,
+    slot_size: int,
+    slot_bytes: bytes,
+) -> tuple[int, str]:
+    """How many bytes from the start of a slot may hold image code, and why.
+
+    Images move between slots during an update, so every configured image
+    counts for every slot.  The whole slot is scrubbed unless each configured
+    image can be read and measured; then the longest of them sets the extent,
+    and what lies beyond it (a trailer at the end of the slot) stays in the
+    bundle.  An image that fills the slot leaves nothing beyond it.
+    """
+    if slot_size <= 0:
+        return 0, "slot"
+    image_paths: dict[str, str] = {}
+    image_sets = [prof.images or {}]
+    for phase in getattr(prof, "update_sequence", None) or ():
+        image_sets.append(getattr(phase, "start_images", None) or {})
+    for image_set in image_sets:
+        for name, rel in image_set.items():
+            if rel:
+                image_paths[str(Path(prof.resolve_path(repo_root, rel)).resolve())] = name
+    if not image_paths:
+        return slot_size, "slot"
+    extent = 0
+    for path_text in image_paths:
+        path = Path(path_text)
+        if not path.is_file():
+            return slot_size, "slot"
+        blob = path.read_bytes()
+        occupied = mcuboot_validated_image_extent(blob, slot_size=slot_size)
+        if occupied is None:
+            occupied = len(blob)
+        extent = max(extent, int(occupied))
+    # An image the state holds in this slot under an MCUboot header counts too.
+    held = mcuboot_validated_image_extent(slot_bytes, slot_size=slot_size)
+    if held is not None:
+        extent = max(extent, int(held))
+    if extent >= slot_size:
+        return slot_size, "slot"
+    return extent, "image_extent"
+
+
 def _build_recovery_config_dict(
     target: DebugTarget,
     state: ReconstructedState,
@@ -2110,21 +2159,33 @@ def _build_recovery_config_dict(
         # Scrub bootloader code region and application slot regions from persistent_state.bin
         # so zero bytes of non-redistributable object code are stored in the bundle.
         erase_fill = int(mem.erase_fill) if mem.erase_fill is not None else 0xFF
-        page_size = int(getattr(mem, "page_size", 4096) or 4096)
-        code_spans: list[tuple[str, int, int]] = []
+        code_spans: list[tuple[str, int, int, str]] = []
         if prof.bootloader_region is not None:
-            code_spans.append(("bootloader", int(prof.bootloader_region.base), int(prof.bootloader_region.size)))
+            code_spans.append((
+                "bootloader",
+                int(prof.bootloader_region.base),
+                int(prof.bootloader_region.size),
+                "bootloader_region",
+            ))
         else:
             min_slot = min(s.base for s in mem.slots.values())
             if min_slot > state.base_address:
                 # Preserve trailer sectors (e.g. 0x08004000..0x0800BFFF in wolfBoot); scrub only sector 0 boot code
                 boot_code_size = min(0x4000, min_slot - state.base_address)
-                code_spans.append(("bootloader_sector0", state.base_address, boot_code_size))
+                code_spans.append(
+                    ("bootloader_sector0", state.base_address, boot_code_size, "first_sector")
+                )
         for s_name, s_cfg in mem.slots.items():
-            data_len = max(0, int(s_cfg.size) - page_size)
+            slot_rel = int(s_cfg.base) - state.base_address
+            data_len, extent_source = _slot_scrub_extent(
+                prof,
+                repo_root,
+                int(s_cfg.size),
+                bytes(final_bytes[max(0, slot_rel):max(0, slot_rel + int(s_cfg.size))]),
+            )
             if data_len > 0:
-                code_spans.append((f"slot_{s_name}", int(s_cfg.base), data_len))
-        for label, span_base, span_size in code_spans:
+                code_spans.append((f"slot_{s_name}", int(s_cfg.base), data_len, extent_source))
+        for label, span_base, span_size, extent_source in code_spans:
             rel_start = max(0, span_base - state.base_address)
             rel_end = min(len(final_bytes), span_base + span_size - state.base_address)
             if rel_end > rel_start:
@@ -2135,6 +2196,7 @@ def _build_recovery_config_dict(
                     "offset": rel_start,
                     "size": rel_end - rel_start,
                     "fill": f"0x{erase_fill & 0xFF:02X}",
+                    "extent_source": extent_source,
                 })
 
     expected_exec_sha = ""

@@ -555,8 +555,10 @@ def test_license_filtering_omits_gpl_binaries_and_generates_fetch_script(tmp_pat
     # Put non-0xFF bytes in bootloader sector 0 (0x0..0x4000) and app slots (0x20000..0x9F000)
     flash_bytes[0x0000:0x0100] = b"GPL_BOOTLOADER_BYTES" * 12 + b"1234567890123456"
     flash_bytes[0x20100:0x20120] = b"GPL_APP_IMAGE_BYTES_HERE_1234567"
-    # Put swap/trailer metadata near end of exec slot (0x7FFF0, in the last page of the 0x20000..0x80000 slot)
-    flash_bytes[0x7FFF0:0x80000] = b"TRAILER_METADATA"
+    # The last page of the 0x20000..0x80000 exec slot holds image bytes too.
+    flash_bytes[0x7FFF0:0x80000] = b"GPL_APP_LAST_PAG"
+    # wolfBoot keeps its partition trailers outside the slots (sector 1 here).
+    flash_bytes[0x7FF0:0x8000] = b"TRAILER_METADATA"
     compressed_b64 = base64.b64encode(zlib.compress(bytes(flash_bytes), level=1)).decode("ascii")
 
     wolf_report = {
@@ -616,10 +618,110 @@ def test_license_filtering_omits_gpl_binaries_and_generates_fetch_script(tmp_pat
     exported_state = (out_dir / "state/persistent_state.bin").read_bytes()
     assert exported_state[0x0000:0x0100] == b"\xff" * 0x100
     assert exported_state[0x20100:0x20120] == b"\xff" * 0x20
-    assert exported_state[0x7FFF0:0x80000] == b"TRAILER_METADATA"
+    # The profile's images are not present, so nothing says where an image
+    # ends: each slot is scrubbed to its last byte.
+    assert exported_state[0x20000:0x80000] == b"\xff" * 0x60000
+    assert exported_state[0x80000:0xE0000] == b"\xff" * 0x60000
+    assert exported_state[0x7FF0:0x8000] == b"TRAILER_METADATA"
     meta = json.loads((out_dir / "state/persistent_state.json").read_text(encoding="utf-8"))
     assert meta["license"]["redistributable"] is False
     assert len(meta["persistent_state"]["scrubbed_code_regions"]) >= 2
+
+
+def _export_wolfboot_state_with_images(tmp_path, exec_image: bytes, staging_image: bytes, flash_bytes: bytes):
+    """Export a non-redistributable bundle from a profile whose images exist."""
+    (tmp_path / "exec.bin").write_bytes(exec_image)
+    (tmp_path / "staging.bin").write_bytes(staging_image)
+    profile_text = WOLFBOOT_PROFILE.read_text(encoding="utf-8")
+    for slot_name in ("exec", "staging"):
+        line = next(
+            ln for ln in profile_text.splitlines()
+            if ln.startswith(f"  {slot_name}: build/wolfboot/assets/")
+        )
+        profile_text = profile_text.replace(line, f"  {slot_name}: {tmp_path / (slot_name + '.bin')}")
+    profile_path = tmp_path / "wolfboot_with_images.yaml"
+    profile_path.write_text(profile_text, encoding="utf-8")
+    report = {
+        "profile": "wolfboot_stm32f4_power_loss_erase",
+        "profile_path": str(profile_path),
+        "verdict": "FAIL",
+        "runtime_sweep_results": [
+            {
+                "fault_at": 1,
+                "fault_requested": 1,
+                "fault_type": "e",
+                "fault_injected": True,
+                "fault_address": "0x0807FFF0",
+                "boot_outcome": "no_boot",
+                "boot_slot": None,
+                "fault_class": "unrecoverable",
+                "_pre_recovery_state": {
+                    "base_address": "0x08000000",
+                    "size": len(flash_bytes),
+                    "zlib_b64": base64.b64encode(zlib.compress(flash_bytes, level=1)).decode("ascii"),
+                    "uncorrectable_words": [],
+                },
+            }
+        ],
+    }
+    report_path = tmp_path / "wolfboot_images_report.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    out_dir = tmp_path / "wolfboot_images_bundle"
+    export_reproducer(report=report_path, point="e[1]", output=out_dir, repo_root=ROOT)
+    state = (out_dir / "state/persistent_state.bin").read_bytes()
+    meta = json.loads((out_dir / "state/persistent_state.json").read_text(encoding="utf-8"))
+    regions = {r["name"]: r for r in meta["persistent_state"]["scrubbed_code_regions"]}
+    return state, regions, out_dir
+
+
+def test_license_scrub_covers_the_last_page_of_a_slot_filling_image(tmp_path):
+    slot_size = 0x60000
+    image = bytes((i * 7 + 3) % 251 for i in range(slot_size))
+    assert 0xFF not in image
+    flash = bytearray(b"\xff" * 0x100000)
+    flash[0x20000:0x80000] = image
+    flash[0x80000:0xE0000] = image[::-1]
+    flash[0x7FF0:0x8000] = b"TRAILER_METADATA"
+
+    state, regions, out_dir = _export_wolfboot_state_with_images(
+        tmp_path, image, image[::-1], bytes(flash)
+    )
+
+    # Not one image byte is left, the last 4096-byte page of each slot included.
+    assert state[0x20000:0x80000] == b"\xff" * slot_size
+    assert state[0x80000:0xE0000] == b"\xff" * slot_size
+    assert state[0x7F000:0x80000] == b"\xff" * 0x1000
+    assert regions["slot_exec"]["size"] == slot_size
+    assert regions["slot_exec"]["extent_source"] == "slot"
+    assert regions["slot_staging"]["size"] == slot_size
+    # Bytes outside the slots are state, not image, and stay.
+    assert state[0x7FF0:0x8000] == b"TRAILER_METADATA"
+    for bundled in out_dir.rglob("*"):
+        if bundled.is_file():
+            assert image[-0x1000:] not in bundled.read_bytes(), bundled
+
+
+def test_license_scrub_stops_at_the_longest_image_and_keeps_a_slot_trailer(tmp_path):
+    exec_image = b"\x11" * 0x1000
+    staging_image = b"\x22" * 0x2345
+    flash = bytearray(b"\xff" * 0x100000)
+    flash[0x20000:0x21000] = exec_image
+    flash[0x80000:0x82345] = staging_image
+    # An interrupted swap left staging's bytes in exec past exec's own length.
+    flash[0x21000:0x22345] = staging_image[0x1000:]
+    flash[0x7FFF0:0x80000] = b"TRAILER_METADATA"
+
+    state, regions, _ = _export_wolfboot_state_with_images(
+        tmp_path, exec_image, staging_image, bytes(flash)
+    )
+
+    # Either image can be in either slot, so the longer one sets both extents.
+    assert state[0x20000:0x22345] == b"\xff" * 0x2345
+    assert state[0x80000:0x82345] == b"\xff" * 0x2345
+    assert regions["slot_exec"]["size"] == 0x2345
+    assert regions["slot_exec"]["extent_source"] == "image_extent"
+    assert regions["slot_staging"]["size"] == 0x2345
+    assert state[0x7FFF0:0x80000] == b"TRAILER_METADATA"
 
 
 def test_license_filtering_refuses_prohibited_license_without_pinned_upstream(tmp_path):
@@ -1229,7 +1331,7 @@ def test_export_state_matches_emulator_in_all_specified_bytes_and_rejects_diff(t
     # verification ignores differences in unspecified regions and fails on any difference in specified regions.
     emu_wolf = bytearray(b"\xff" * 0x100000)
     emu_wolf[0x0000:0x0020] = b"LIVE_WOLFBOOT_CODE_IN_EMULATOR!!"
-    emu_wolf[0x7FFF0:0x80000] = b"TRAILER_METADATA"
+    emu_wolf[0x7FF0:0x8000] = b"TRAILER_METADATA"
     wolf_compressed = base64.b64encode(zlib.compress(bytes(emu_wolf), level=1)).decode("ascii")
     wolf_rep = {
         "profile": "wolfboot_stm32f4_power_loss_erase",
@@ -1270,8 +1372,8 @@ def test_export_state_matches_emulator_in_all_specified_bytes_and_rejects_diff(t
     assert wolf_check["verified_bytes"] + wolf_check["unspecified_bytes"] == len(emu_wolf)
 
     bad_wolf = bytearray(emu_wolf)
-    bad_wolf[0x7FFF0] ^= 0xFF
-    with pytest.raises(ExportReproError, match="0x0807FFF0"):
+    bad_wolf[0x7FF0] ^= 0xFF
+    with pytest.raises(ExportReproError, match="0x08007FF0"):
         verify_exported_state_against_emulator(wolf_out, bytes(bad_wolf))
 
 
