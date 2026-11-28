@@ -76,3 +76,18 @@ With `jsonschema` and `lxml` installed in the checking environment, run the foll
 ```sh
 python3 scripts/check_report_formats.py --sarif results/audit.sarif --junit results/audit.xml
 ```
+
+## Flash wear evidence
+
+With [flash wear](writing-profiles.md#flash-wear) enabled, audit JSON carries
+`flash_wear` at the run level and on the single control result. JUnit stores the
+same run evidence in the `flash_wear` suite property. SARIF stores it in
+`runs[].properties.flash_wear` even when there are no findings. HTML shows the
+first update's sector table and any repeat-cycle observations.
+
+`sectors` contains device offsets, mapped bus addresses when known, unit sizes,
+erase totals and the PCs that issued the erases. An ELF symbol is attached when
+the PC resolves to a function. `hottest_offsets` lists all ties for the maximum
+count. `updates_to_endurance` is null without an endurance rating. `cycles`
+contains upgrade and revert observations for repeat campaigns, and
+`first_failure` identifies the first worn operation, phase and cycle.

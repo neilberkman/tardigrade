@@ -2,6 +2,56 @@
 
 A program time applies once per physical program unit. Erase time applies once per selected page, sector, bank, or chip. Controller register writes and status reads have separate bus costs.
 
+## Flash endurance
+
+The wear model uses the rated program/erase or write-cycle endurance under the
+conditions of the cited device specification. Timing characterizations at a
+particular cycle count do not set the rated endurance.
+
+| Modeled part | Erase or write unit | Rated cycles | Specification |
+| --- | --- | ---: | --- |
+| nRF52840 | 4 KiB page | 10,000 | [4413_417 v1.9, §4.3.10.1](https://docs-be.nordicsemi.com/bundle/nRF52840_PS_v1.9/raw/resource/enus/nRF52840_PS_v1.9.pdf) |
+| STM32F103x8/xB | 1 KiB page | 10,000 | [DS5319 Rev 20, §5.3.9, Table 29](https://www.st.com/resource/en/datasheet/stm32f103rb.pdf) |
+| STM32F429 | 16, 64 or 128 KiB sector | 10,000 | [DS9405 Rev 14, §6.3.13, Table 50](https://www.st.com/resource/en/datasheet/stm32f429ig.pdf) |
+| STM32L476 | 2 KiB page | 10,000 | [DS10198 Rev 11, §6.3.10, Table 64](https://www.st.com/resource/en/datasheet/stm32l476re.pdf) |
+| STM32H743 | 128 KiB sector | 10,000 | [DS12110 Rev 11, Tables 44 and 141](https://www.st.com/resource/en/datasheet/stm32h743ii.pdf) |
+| STM32H753 | 128 KiB sector | 10,000 | [DS12117 Rev 10, Tables 43 and 140](https://www.st.com/resource/en/datasheet/stm32h753zi.pdf) |
+| Parallel CFI NOR (28F128J3) | 128 KiB block | 100,000 | [290667-020, p. 1, Quality and Reliability](https://media.digikey.com/pdf/Data%20Sheets/Intel%20PDFs/28F128J3%2C%20256J3%2C%20320J3%2C%20640J3.pdf) |
+| SPI NOR (W25Q16JV) | 4 KiB sector | 100,000 | [W25Q16JV Rev F, §2, note 2, industrial temperature](https://www.mouser.com/catalog/specsheets/Winbond%20Electronics%20Corporation_08-25-2025_W25Q16JV.pdf) |
+| Serial EEPROM (24LC256 family) | 64-byte write page | 1,000,000 | [DS20001203X, Table 1-2 and §6.1, 25 °C and 5.5 V](https://ww1.microchip.com/downloads/en/DeviceDoc/24AA256-24LC256-24FC256-256-Kbit-I2C-Serial-EEPROM-20001203X.pdf) |
+
+A modeled bank, block or chip erase charges each covered physical erase unit
+once. The EEPROM's self-timed write charges a page cycle even for a one-byte
+write. Configurable NVM and software erase fills on MRAM and AN521 record
+the spans requested by firmware. Those spans have no part-derived rating.
+OTP has no erase operation. Provisioning and snapshot restores do not count.
+An operation interrupted by a modeled indexed cut counts if it reaches the
+erase path. A timed command canceled before that path runs adds no erase.
+
+### Worn-unit behavior
+
+The published ratings specify endurance. The failure threshold and the spatial
+distribution of failures are modeling choices. For NOR, the first erase past
+the threshold creates a permanent stuck-zero bit in each four-byte word of
+the unit. The seed and the unit offset and length select the byte lane and bit.
+Programs overlapping a worn unit leave its data unchanged. A worn EEPROM page
+keeps its previous contents through the modeled internal write cycle. Ordinary
+controller busy behavior still applies where operations have configured latency.
+
+- nRF52840 and SPI NOR expose the failure through readback. Their documented
+  status interfaces have no program/erase failure flag. [4413_417 v1.9, §4.3](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/nvmc.html), [W25Q16JV Rev F, §7.1](https://www.mouser.com/catalog/specsheets/Winbond%20Electronics%20Corporation_08-25-2025_W25Q16JV.pdf)
+- STM32F1 signals `PGERR` for a rejected program. Failed erase is observable by
+  readback. STM32L4 signals `PROGERR` for a rejected program and `OPERR` for a
+  failed erase when `ERRIE` is set. [PM0075 Rev 2, §§2.3.3–2.3.5](https://www.st.com/resource/en/programming_manual/cd00283419.pdf), [RM0351 Rev 11, §3.7.5](https://www.st.com/resource/en/reference_manual/dm00083560-stm32147xxx-stm32148xxx-stm32149xxx-and-stm3214axxx-advanced-armbased-32bit-microcontrollers-stmicroelectronics.pdf)
+- STM32F4 maps a worn operation to `OPERR` when `ERRIE` is set, extending the
+  operation error indication to simulated wear. STM32H7 uses the bank's `OPERR`,
+  which the reference manual explicitly associates with failed cycling.
+  [RM0090 Rev 22, §3.9.6](https://www.st.com/resource/en/reference_manual/dm00031020-stm32f4xx-reference-manual-stmicroelectronics.pdf), [RM0433 Rev 9, §4.7.6](https://www.st.com/resource/en/reference_manual/rm0433-stm32h743-753-and-stm32h750-value-line-advanced-arm-based-32-bit-mcus-stmicroelectronics.pdf)
+- Parallel CFI NOR uses `SR.5` for erase error and `SR.4` for program error.
+  The flags clear on Clear Status or reset. The EEPROM's ACK polling indicates
+  whether the write cycle is busy. Readback reveals the retained data.
+  [290667-020, §§12.1 and 13.1](https://media.digikey.com/pdf/Data%20Sheets/Intel%20PDFs/28F128J3%2C%20256J3%2C%20320J3%2C%20640J3.pdf), [DS20001203X, §7](https://ww1.microchip.com/downloads/en/DeviceDoc/24AA256-24LC256-24FC256-256-Kbit-I2C-Serial-EEPROM-20001203X.pdf)
+
 ## nRF52840 NVMC
 
 | Operation | Typical | Maximum |

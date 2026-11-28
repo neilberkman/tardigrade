@@ -291,6 +291,64 @@ Use `typical` or `maximum` with the nRF52840 (`NRF52NVMC`), STM32F103 (`STM32F1F
 
 For an `NVMemory` backend, including its generic command controllers, supply measured microseconds for the platform. For example, `flash_timing: {program_us: 20, erase_us: 5000}` charges 20 µs per program unit and 5 ms per erase command. These example values describe a synthetic device. The mapped MRAM tracker, AN521 code SRAM and OTP peripheral have no part timing profile.
 
+### Flash wear
+
+Set `memory.flash_wear: {mode: count}` to measure the clean control of a
+runtime execute audit. The default is `off`. `count` keeps the array and
+status behavior of healthy storage. To run just the control, set
+`fault_sweep.max_writes: 0` and `fault_sweep.fault_types: []`. Set the
+update trigger explicitly for a control-only profile that needs one.
+
+```yaml
+memory:
+  flash_wear:
+    mode: fail
+    endurance_cycles: 5
+    seed: 23
+    cycles: 4
+update_trigger:
+  type: mcuboot_trailer_magic
+  slot: staging
+  max_align: 8
+fault_sweep:
+  mode: runtime
+  evaluation_mode: execute
+  max_writes: 0
+  fault_types: []
+```
+
+- `mode: fail` enables the wear model. The first `endurance_cycles` erases
+  succeed. The next erase wears the unit. Omit the override to use the
+  [rated endurance of the controller's modeled part](flash-timing.md#flash-endurance).
+  Configurable NOR storage needs an explicit override to enable failure.
+- `seed` is an unsigned 32-bit integer and defaults to zero. It selects
+  the deterministic stuck-bit pattern. `endurance_cycles` and `cycles` are
+  positive unsigned 32-bit integers. `cycles` defaults to one.
+- Repeat cycles use distinct raw MCUboot images and a staging trailer magic
+  test-upgrade trigger. The runner boots the upgrade, resets without
+  confirming it, and observes the revert. It restores only the initial
+  staging bytes to present the next upgrade. This provisioning step is out
+  of band and adds no device operations. Primary, scratch and wear state
+  carry forward. Every requested cycle is emulated until the first wear
+  failure, an unexpected boot, or the limit. The runner observes one more
+  boot if the failure occurred during the upgrade.
+
+Failure and repeat-cycle runs require zero fault points, warm resets, direct
+durability, and a single boot per ordinary control. The profile loader refuses
+custom setup and boot sequences for these runs. Repeat cycles also require a
+mapped NOR backend and the generated staging trailer writes. A backend with no
+erase/endurance model cannot run failure mode. These restrictions leave the
+wear experiment independent of indexed fault sweeps and replay.
+
+The `flash_wear` evidence includes observed sectors, erases per sector, issuing
+PCs and ELF functions where resolved, hottest offsets, and projections based on
+the first update. Unlisted sectors received zero erases. A sector with `n`
+erases per update reaches endurance `E` in `ceil(E/n)` updates if the update
+pattern stays the same. The projection excludes provisioning and the separate
+revert boot. Campaign evidence includes cumulative counts, observed image bytes
+and handoff, failure cycle and phase, and the number of emulated and skipped
+cycles. See [report formats](report-formats.md) for the output fields.
+
 Firmware issues a command, polls the part's status register, and sees the updated storage at expiry. Resetting an unarmed device during that interval discards its pending program, buffered data or erase while preserving previously completed units. When a power-loss, write, or erase fault is armed at operation $N$, operations $1 \dots N-1$ complete at their configured deadlines and the cut interrupts operation $N$ mid-flight, applying the configured torn-program or interrupted-erase outcome without letting the completion timer overwrite the faulted state.
 
 ### Postmortem flash evidence
