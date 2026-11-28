@@ -44,6 +44,7 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
 
         public long Size => size;
 
+        public FlashWear Wear { get; } = new FlashWear();
         public FlashTiming OperationTiming { get; set; }
 
         private byte Status => timer.Busy ? (byte)0 : (byte)0x80;
@@ -412,19 +413,21 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
             {
                 return;
             }
+            var erasePc = Wear.Enabled ? FlashWear.IssuingPc(this) : 0UL;
             if(OperationTiming == FlashTiming.Off
                 || ((ulong)(totalErases + 1) == FaultAtPageErase && !FaultEverFired))
             {
-                CompleteErase(offset);
+                CompleteErase(offset, erasePc);
                 return;
             }
             timer.Start(OperationTiming == FlashTiming.Maximum ? 5000000UL : 1000000UL,
-                () => { CompleteErase(offset); });
+                () => { CompleteErase(offset, erasePc); });
         }
 
-        private void CompleteErase(long offset)
+        private void CompleteErase(long offset, ulong erasePc)
         {
             long sectorStart = (offset / sectorSize) * sectorSize;
+            if(Wear.Enabled) Wear.RecordErase(sectorStart, (int)Math.Min(sectorSize, size - sectorStart), erasePc);
 
             // Check erase fault injection
             if ((ulong)(totalErases + 1) == FaultAtPageErase && !FaultEverFired)

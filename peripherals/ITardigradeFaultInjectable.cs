@@ -1,11 +1,150 @@
 // Copyright (c) 2026
 // SPDX-License-Identifier: Apache-2.0
 
+using System;
 using System.Collections.Generic;
+using System.Text;
 using Antmicro.Renode.Peripherals;
+using Antmicro.Renode.Core;
+using Antmicro.Renode.Peripherals.Bus;
+using Antmicro.Renode.Peripherals.CPU;
 
 namespace Antmicro.Renode.Peripherals.Miscellaneous
 {
+    // Device lifetime counters are independent of the fault-point counters and
+    // their reset, tracking and trace gates.
+    public sealed class FlashWear
+    {
+        public bool Enabled { get; private set; }
+        public uint Endurance { get; private set; }
+        public bool FailureEnabled => Endurance != 0;
+        public string FirstFailure { get; private set; } = string.Empty;
+
+        public void Configure(uint endurance, uint seed)
+        {
+            Enabled = true;
+            Endurance = endurance;
+            this.seed = seed;
+            units.Clear();
+            worn.Clear();
+            BeginObservation();
+        }
+
+        public void BeginObservation() => FirstFailure = string.Empty;
+
+        public static ulong IssuingPc(IBusPeripheral device)
+        {
+            var machine = device.GetMachine();
+            return machine.GetSystemBus(device).TryGetCurrentCPU(out var cpu) && cpu != null
+                ? cpu.PC.RawValue : 0UL;
+        }
+
+        public bool RecordErase(long offset, int size, ulong pc, int unitSize = 0)
+        {
+            if(!Enabled || size <= 0)
+            {
+                return false;
+            }
+            bool failed = false;
+            int stride = unitSize > 0 ? unitSize : size;
+            for(long position = offset; position < offset + size; position += stride)
+            {
+                int length = (int)Math.Min(stride, offset + size - position);
+                var key = Tuple.Create(position, length);
+                if(!units.TryGetValue(key, out var unit))
+                {
+                    unit = new Unit(position, length);
+                    units.Add(key, unit);
+                }
+                unit.Count++;
+                unit.PCs.TryGetValue(pc, out var count);
+                unit.PCs[pc] = count + 1;
+                if(FailureEnabled && unit.Count > Endurance)
+                {
+                    if(unit.Count == (ulong)Endurance + 1)
+                    {
+                        worn.Add(unit);
+                    }
+                    ObserveFailure("erase", unit, position, pc);
+                    failed = true;
+                }
+            }
+            return failed;
+        }
+
+        public bool RejectProgram(long offset, int size, ulong pc)
+        {
+            foreach(var unit in worn)
+            {
+                if(offset < unit.Offset + unit.Size && unit.Offset < offset + size)
+                {
+                    ObserveFailure("program", unit, offset, pc);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public void ApplyStuckBits(long offset, byte[] data)
+        {
+            foreach(var unit in worn)
+            {
+                long start = Math.Max(offset, unit.Offset);
+                long end = Math.Min(offset + data.Length, unit.Offset + unit.Size);
+                // A stable stuck-zero bit in one byte of each four-byte word.
+                uint pattern = unchecked(seed + (uint)unit.Offset * 2654435761U + (uint)unit.Size);
+                pattern = unchecked((pattern ^ (pattern >> 16)) * 2246822519U);
+                int lane = (int)(pattern & 3);
+                byte mask = (byte)~(1 << (int)((pattern >> 5) & 7));
+                for(long address = start + ((unit.Offset + lane - start) & 3); address < end; address += 4)
+                {
+                    data[address - offset] &= mask;
+                }
+            }
+        }
+
+        // One row per erase unit and issuing PC. Addresses are device-relative.
+        public string CountsToString()
+        {
+            var result = new StringBuilder();
+            foreach(var unit in units.Values)
+            {
+                foreach(var entry in unit.PCs)
+                {
+                    result.AppendFormat(System.Globalization.CultureInfo.InvariantCulture,
+                        "{0},{1},{2},{3}\n", unit.Offset, unit.Size, entry.Key, entry.Value);
+                }
+            }
+            return result.ToString();
+        }
+
+        private void ObserveFailure(string operation, Unit unit, long offset, ulong pc)
+        {
+            if(FirstFailure.Length == 0)
+            {
+                FirstFailure = FormattableString.Invariant($"{operation},{unit.Offset},{unit.Size},{unit.Count},{offset},{pc}");
+            }
+        }
+
+        private sealed class Unit
+        {
+            public Unit(long offset, int size)
+            {
+                Offset = offset;
+                Size = size;
+            }
+
+            public readonly long Offset;
+            public readonly int Size;
+            public ulong Count;
+            public readonly Dictionary<ulong, ulong> PCs = new Dictionary<ulong, ulong>();
+        }
+
+        private uint seed;
+        private readonly Dictionary<Tuple<long, int>, Unit> units = new Dictionary<Tuple<long, int>, Unit>();
+        private readonly List<Unit> worn = new List<Unit>();
+    }
+
     // The runner opens this clock while the CPU is paused at recovery reset.
     // Operation indices belong to the same device counters as the data trace.
     public sealed class RecoveryTraceTimes

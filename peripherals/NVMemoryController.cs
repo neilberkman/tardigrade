@@ -1291,8 +1291,11 @@ namespace Antmicro.Renode.Peripherals.Memory
             });
         }
 
+        public FlashWear Wear { get; } = new FlashWear();
+
         private void CompleteEraseSpan(long offset, int spanSize)
         {
+            if(Wear.Enabled && !EraseFaultFired) Wear.RecordErase(offset, spanSize, CurrentCpuPc());
             if(!TrackingStarted)
             {
                 EraseSectorRaw(offset, spanSize);

@@ -121,6 +121,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         // --- Erase tracking ---
 
+        public FlashWear Wear => tracker.Wear;
+
         public ulong TotalPageErases { get => tracker.TotalPageErases; set => tracker.TotalPageErases = value; }
         public ulong FaultAtPageErase { get => tracker.FaultAtPageErase; set => tracker.FaultAtPageErase = value; }
         public bool EraseFaultFired { get => tracker.EraseFaultFired; set => tracker.EraseFaultFired = value; }
@@ -711,7 +713,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 return;
             }
 
-            if(tracker.RecordEraseAndCheckFault(offset, SectorSize, CurrentCpuPc()))
+            var pc = CurrentCpuPc();
+            Wear.RecordErase(offset, SectorSize, pc);
+            if(tracker.RecordEraseAndCheckFault(offset, SectorSize, pc))
             {
                 EraseFaultFired = true;
                 LastFaultAddress = (uint)(FlashBaseAddress + offset);

@@ -163,6 +163,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public bool FaultFired { get => tracker.FaultFired; set => tracker.FaultFired = value; }
         public bool DriverErrorFired { get => tracker.DriverErrorFired; set => tracker.DriverErrorFired = value; }
 
+        public FlashWear Wear => tracker.Wear;
+
         public ulong TotalPageErases { get => tracker.TotalPageErases; set => tracker.TotalPageErases = value; }
 
         public ulong FaultAtPageErase { get => tracker.FaultAtPageErase; set => tracker.FaultAtPageErase = value; }
@@ -549,7 +551,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         {
             EnsureShadow();
 
-            if(tracker.RecordEraseAndCheckFault(bank.CombinedBaseOffset + sectorOffset, eraseSize, CurrentCpuPc()))
+            var pc = CurrentCpuPc();
+            Wear.RecordErase(bank.CombinedBaseOffset + sectorOffset, eraseSize, pc, Bank.SectorSize);
+            if(tracker.RecordEraseAndCheckFault(bank.CombinedBaseOffset + sectorOffset, eraseSize, pc))
             {
                 EraseFaultFired = true;
                 LastFaultAddress = (uint)(FlashBaseAddress + bank.CombinedBaseOffset + sectorOffset);

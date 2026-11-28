@@ -512,6 +512,8 @@ namespace Antmicro.Renode.Peripherals.I2C
             currentAddress = NormalizeAddress(pageBase | ((inPageOffset + 1) & pageMask));
         }
 
+        public FlashWear Wear { get; } = new FlashWear();
+
         private void CommitPageWrite()
         {
             if(WriteProtected || pageTouchOrder.Count == 0)
@@ -529,6 +531,7 @@ namespace Antmicro.Renode.Peripherals.I2C
 
             int pageMask = pageSize - 1;
             int pageBase = pageWriteStartAddress & ~pageMask;
+            if(Wear.Enabled) Wear.RecordErase(pageBase, (int)Math.Max(0L, Math.Min(pageSize, DeviceSize - pageBase)), tracker.CurrentCpuPc());
 
             if(PageLevelWriteTracking)
             {

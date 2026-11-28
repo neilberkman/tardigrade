@@ -174,6 +174,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public bool FaultFired;
         public bool DriverErrorFired;
 
+        public FlashWear Wear { get; } = new FlashWear();
         public ulong TotalPageErases;
         public ulong FaultAtPageErase = ulong.MaxValue;
         public bool EraseFaultFired;

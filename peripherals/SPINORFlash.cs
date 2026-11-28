@@ -329,6 +329,8 @@ namespace Antmicro.Renode.Peripherals.SPI
         public bool DriverErrorFired { get => tracker.DriverErrorFired; set => tracker.DriverErrorFired = value; }
         public bool DriverErrorRequiresReturnHook => true;
 
+        public FlashWear Wear => tracker.Wear;
+
         public ulong TotalPageErases { get => tracker.TotalPageErases; set => tracker.TotalPageErases = value; }
         public ulong FaultAtPageErase { get => tracker.FaultAtPageErase; set => tracker.FaultAtPageErase = value; }
         public bool EraseFaultFired { get => tracker.EraseFaultFired; set => tracker.EraseFaultFired = value; }
@@ -1195,6 +1197,7 @@ namespace Antmicro.Renode.Peripherals.SPI
             int actualEraseSize = (int)Math.Min((long)eraseSize, DeviceSize - alignedDevOffset);
             long globalOffset = StorageBaseOffset + alignedDevOffset;
 
+            if(Wear.Enabled) Wear.RecordErase(globalOffset, actualEraseSize, tracker.CurrentCpuPc(), SectorEraseSize);
             if(tracker.RecordEraseAndCheckFault(globalOffset, actualEraseSize))
             {
                 EraseFaultFired = true;

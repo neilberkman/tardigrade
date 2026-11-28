@@ -298,6 +298,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public bool SkipShadowScan { get; set; } = true;
         public bool PassthroughMode { get; set; }
 
+        public FlashWear Wear { get; } = new FlashWear();
         public ulong TotalPageErases { get; set; }
         public ulong FaultAtPageErase
         {
@@ -642,6 +643,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void EraseSpan(long offset, int spanSize)
         {
+            if(Wear.Enabled && !EraseFaultFired) Wear.RecordErase(offset, spanSize, CurrentCpuPc());
             if(!trackingStarted)
             {
                 WriteErasedSpanRaw(offset, spanSize);

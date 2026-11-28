@@ -283,6 +283,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public bool DriverErrorFired { get => tracker.DriverErrorFired; set => tracker.DriverErrorFired = value; }
         public bool DriverErrorRequiresReturnHook => true;
 
+        public FlashWear Wear => Nvm != null ? Nvm.Wear : tracker.Wear;
+
         public ulong TotalPageErases { get => tracker.TotalPageErases; set => tracker.TotalPageErases = value; }
         public ulong FaultAtPageErase { get => tracker.FaultAtPageErase; set => tracker.FaultAtPageErase = value; }
         public bool EraseFaultFired { get => tracker.EraseFaultFired; set => tracker.EraseFaultFired = value; }
@@ -964,6 +966,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     }
 
                     var pageAddr = (long)val;
+                    ulong issuingPc = Wear.Enabled ? CurrentCpuPc() : 0UL;
 
                     if(AnyFaultFired)
                     {
@@ -978,7 +981,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     }
                     if(timing == FlashTiming.Off)
                     {
-                        CompletePageErase(pageAddr);
+                        CompletePageErase(pageAddr, issuingPc);
                         return;
                     }
                     long offset = pageAddr - (Nvm != null ? NvmBaseAddress : FlashBaseAddress);
@@ -986,7 +989,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     {
                         if(!PassthroughMode && !AnyFaultFired && TotalPageErases + 1 == FaultAtPageErase)
                         {
-                            CompletePageErase(pageAddr);
+                            CompletePageErase(pageAddr, issuingPc);
                             programBuffer.RefreshIfPrepared(Flash);
                             return;
                         }
@@ -994,7 +997,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         operation.Start(85000, () =>
                         {
                             eraseBusy = false;
-                            CompletePageErase(pageAddr);
+                            CompletePageErase(pageAddr, issuingPc);
                             programBuffer.RefreshIfPrepared(Flash);
                         });
                     }
@@ -1010,25 +1013,31 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         {
                             return;
                         }
+                        ulong issuingPc = Wear.Enabled ? CurrentCpuPc() : 0UL;
                         if(timing == FlashTiming.Off)
                         {
-                            CompleteEraseAll();
+                            CompleteEraseAll(issuingPc);
                             return;
                         }
                         eraseBusy = true;
                         operation.Start(169000, () =>
                         {
                             eraseBusy = false;
-                            CompleteEraseAll();
+                            CompleteEraseAll(issuingPc);
                             programBuffer.RefreshIfPrepared(Flash);
                         });
                     }
                 }, name: "ERASEALL");
         }
 
-        private void CompletePageErase(long pageAddr)
+        private void CompletePageErase(long pageAddr, ulong issuingPc)
         {
             var erasePc = CurrentCpuPc();
+            long wearOffset = pageAddr - (Nvm != null ? NvmBaseAddress : FlashBaseAddress);
+            if(Wear.Enabled && wearOffset >= 0 && wearOffset <= (Nvm != null ? Nvm.Size : FlashSize) - PageSize)
+            {
+                Wear.RecordErase(wearOffset, PageSize, issuingPc);
+            }
             if(Nvm != null)
             {
                 var offset = pageAddr - NvmBaseAddress;
@@ -1163,8 +1172,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
         }
 
-        private void CompleteEraseAll()
+        private void CompleteEraseAll(ulong issuingPc)
         {
+            if(Wear.Enabled)
+            {
+                Wear.RecordErase(0, checked((int)(Nvm != null ? Nvm.Size : FlashSize)), issuingPc, PageSize);
+            }
             if(Nvm != null)
             {
                 for(long offset = 0; offset < Nvm.Size; offset += PageSize)

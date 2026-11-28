@@ -59,6 +59,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public bool FaultFired { get => tracker.FaultFired; set => tracker.FaultFired = value; }
         public bool DriverErrorFired { get => tracker.DriverErrorFired; set => tracker.DriverErrorFired = value; }
         public bool PerWriteAccurate => true;
+        public FlashWear Wear => tracker.Wear;
+
         public ulong TotalPageErases { get => tracker.TotalPageErases; set => tracker.TotalPageErases = value; }
         public ulong FaultAtPageErase { get => tracker.FaultAtPageErase; set => tracker.FaultAtPageErase = value; }
         public bool EraseFaultFired { get => tracker.EraseFaultFired; set => tracker.EraseFaultFired = value; }
@@ -195,6 +197,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void EraseSpan(long offset, int spanSize)
         {
+            if(Wear.Enabled && !EraseFaultFired) Wear.RecordErase(offset, spanSize, CurrentCpuPc());
             if(!trackingStarted)
             {
                 WriteErasedSpanRaw(offset, spanSize);

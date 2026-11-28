@@ -463,6 +463,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             set => tracker.TotalWordWrites = value;
         }
 
+        public FlashWear Wear => tracker.Wear;
+
         public ulong TotalPageErases
         {
             get => tracker.TotalPageErases;
@@ -981,6 +983,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
 
             EnsureShadow();
+            if(Wear.Enabled) Wear.RecordErase(regionBase, regionLength, GetCurrentCpuPC(), pageSize);
             if(!trackingStarted)
             {
                 if(OperationTiming != FlashTiming.Off)
