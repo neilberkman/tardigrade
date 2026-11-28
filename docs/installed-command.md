@@ -237,15 +237,19 @@ cd repro-pr3011
 
 Each bundle contains:
 
-- `platforms/*.repl` and only the `peripherals/*.cs` files referenced by the
-  platform.
+- `platforms/*.repl` and the `peripherals/*.cs` files the platform needs: the
+  files that declare a type the platform description names, and every file
+  those files use a type from. See
+  [Peripheral sources in a bundle](#peripheral-sources-in-a-bundle).
 - `firmware/` containing the bootloader ELF and slot images when their license
   permits redistribution, or `fetch_and_build.sh` that clones and builds from
   pinned upstream sources when the target's license (such as GPL-3.0 `wolfBoot`)
   forbids binary redistribution.
 - `state/persistent_state.bin` and `state/persistent_state.json` containing the
   reconstructed persistent memory image and any uncorrectable ECC or torn-word
-  marks.
+  marks. For a target whose firmware may not be redistributed, the bootloader
+  region and the image-holding part of every slot are filled with the erase
+  value; see [State of a non-redistributable target](#state-of-a-non-redistributable-target).
 - `reproduce.resc` and `reproduce_recovery.py` to load the platform, ELF, and
   reconstructed persistent state and boot the recovery in Renode.
 - `run.sh` and `Dockerfile` so `./run.sh` (or `./run.sh --native`) runs the
@@ -253,3 +257,78 @@ Each bundle contains:
   `Expected outcome: <outcome>`.
 - `README.md` with the report's failure explanation, cut chain, upstream commit,
   and exact Renode version.
+
+### Peripheral sources in a bundle
+
+Renode compiles each `include`d `.cs` file on its own, so a file can use a type
+from another file only if that file was included first. No list of these
+relations is kept by hand. `scripts/peripheral_sources.py` reads every
+`peripherals/*.cs` file, takes the types it declares directly in a namespace
+and the identifiers it uses (comments and string literals left out), and
+derives:
+
+- the file that declares a type a platform description names,
+- the files a file needs, transitively,
+- an include order in which every file follows the files it needs.
+
+`export-repro` bundles that set and writes `reproduce.resc` in that order. A
+`.cs` file the platform description includes itself (the STM32H7 constructor
+shims, chosen by Renode version when the description loads) is bundled and
+left out of `reproduce.resc`.
+
+The exporter refuses to write a bundle, with the reason, when
+
+- the sources need each other in a cycle,
+- a file uses a type that two files declare,
+- the platform description names a type that two files declare and includes
+  neither file itself,
+- the platform description includes a `.cs` file that is not in `peripherals/`.
+
+A new shared helper needs no registration: once a peripheral mentions one of
+its types, every bundle, and every check below, picks it up.
+
+`tests/test_peripheral_sources.py` holds the other places that list peripheral
+sources to the same graph: every `include` list in `tests/*.robot`,
+`scripts/*.resc` and the `scripts/boot_*.py` launchers, `extra_peripherals` in
+tracked profiles, and the installed package's runtime data.
+
+`scripts/check_repro_bundle.py` checks bundles in Renode itself:
+
+```sh
+# Each tracked platform's bundled files load in a Renode process that has
+# compiled nothing else.
+python3 scripts/check_repro_bundle.py compile --renode /path/to/renode
+
+# Audit a profile, export its first failing point, run the bundle's run.sh and
+# compare the outcome with the one the audit recorded.
+python3 scripts/check_repro_bundle.py reproduce \
+  --profile profiles/mcuboot_pr3011_move_broken.yaml \
+  --renode /path/to/renode --renode-test /path/to/renode-test
+```
+
+`tests/export_repro_bundle.robot` runs both under `renode-test`.
+
+### State of a non-redistributable target
+
+When the target's license forbids redistributing its binaries, the bundle
+carries no firmware files and `persistent_state.bin` carries no firmware
+bytes. The exporter fills with the erase value:
+
+- the bootloader region (or, when the profile declares none, the first
+  `0x4000` bytes of the device, fewer when the lowest slot starts before
+  that), and
+- each slot from its base to the end of the longest image any slot can hold.
+
+An update moves images between slots, so the longest configured image sets the
+extent for every slot. An image's length is the extent its MCUboot header
+describes, otherwise the length of its file; an MCUboot image the exported
+state holds in a slot counts as well. When a configured image file cannot be
+read, or the profile configures none, the whole slot is filled. An image that
+fills its slot therefore leaves no byte of the slot in the bundle.
+
+Bytes of a slot beyond that extent, such as an MCUboot trailer, stay.
+`persistent_state.json` lists each filled range under
+`persistent_state.scrubbed_code_regions` with `extent_source`: `slot` (the
+whole slot), `image_extent`, `bootloader_region` or `first_sector`. At run time
+the reproducer loads the locally built firmware and takes the filled ranges
+from it.
