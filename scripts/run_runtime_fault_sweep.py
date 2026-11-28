@@ -4,6 +4,7 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import os
 import struct
 import sys
@@ -744,6 +745,20 @@ trace_replay_cross_check_every = get_optional_int_var(
 )
 if trace_replay_cross_check_every < 0:
     raise Exception('trace_replay_cross_check_every must be non-negative')
+
+marginal_operations_config = None
+_marginal_raw = get_optional_var('marginal_operations_b64', '').strip()
+if _marginal_raw:
+    try:
+        marginal_operations_config = json.loads(
+            base64.b64decode(_marginal_raw).decode('utf-8')
+        )
+    except Exception as exc:
+        raise Exception(
+            'marginal operation configuration is malformed: {}'.format(exc)
+        )
+    if not isinstance(marginal_operations_config, dict):
+        raise Exception('marginal operation configuration must be a mapping')
 
 debug_mode = (
     get_optional_var('debug_mode', '').strip().lower()
@@ -17086,6 +17101,441 @@ def _replay_cross_check_failure_result(fault_at, fault_type, status):
     }
 
 
+def _marginal_hex(data):
+    return ''.join('{:02x}'.format(int(value) & 0xFF) for value in bytearray(data))
+
+
+def _marginal_next32(value):
+    return (int(value) * 1664525 + 1013904223) & 0xFFFFFFFF
+
+
+def _marginal_mix32(seed, operation_index, address, operation_kind):
+    value = int(seed) & 0xFFFFFFFF
+    if value == 0:
+        value = 0x6D2B79F5
+    value ^= (int(operation_index) * 0x9E3779B1) & 0xFFFFFFFF
+    value ^= (int(address) * 0x85EBCA6B) & 0xFFFFFFFF
+    value ^= 0x45524153 if operation_kind == 'erase' else 0x50524F47
+    value &= 0xFFFFFFFF
+    value ^= value >> 16
+    value = (value * 0x7FEB352D) & 0xFFFFFFFF
+    value ^= value >> 15
+    value = (value * 0x846CA68B) & 0xFFFFFFFF
+    value ^= value >> 16
+    return value & 0xFFFFFFFF
+
+
+def _marginal_apply_program(image, offset, value, width, erase_fill):
+    requested = [
+        (int(value) >> (8 * byte_index)) & 0xFF
+        for byte_index in range(int(width))
+    ]
+    for byte_index, requested_byte in enumerate(requested):
+        old = int(image[int(offset) + byte_index]) & 0xFF
+        if backend.get('kind') == 'mram':
+            programmed = requested_byte
+        elif int(erase_fill) == 0xFF:
+            programmed = old & requested_byte
+        elif int(erase_fill) == 0x00:
+            programmed = old | requested_byte
+        else:
+            programmed = requested_byte
+        image[int(offset) + byte_index] = programmed
+
+
+def _marginal_trace_target(initial_snapshot, fault_at, operation_kind):
+    global trace_data_loaded, erase_trace_loaded
+    flash_base, flash_size, page_size, erase_fill = _replay_storage_geometry()
+    image = bytearray(to_py_bytes(initial_snapshot))
+    if len(image) != flash_size:
+        raise RuntimeError('marginal operation baseline has the wrong storage size')
+    if trace_data_loaded is None:
+        if backend.get('kind') == 'mram' and program_trace_file_path:
+            trace_data_loaded = _mram_program_trace_events_for_replay(
+                program_trace_file_path
+            )
+        elif trace_file_path:
+            trace_data_loaded = load_trace_data(trace_file_path)
+        else:
+            raise RuntimeError(
+                'marginal operation sweep requires a calibration program trace'
+            )
+    writes = _validated_writeback_trace(trace_data_loaded)
+    if erase_trace_loaded is None:
+        erase_trace_loaded = (
+            load_erase_trace_data(
+                erase_trace_file_path, require_replay_metadata=True
+            )
+            if erase_trace_file_path
+            else []
+        )
+    erases = _validated_erase_trace(
+        erase_trace_loaded, require_replay_metadata=True
+    )
+    events = []
+    for source_index, item in enumerate(writes):
+        write_index, offset, value, width = item
+        events.append((int(write_index), 0, source_index, 'program', {
+            'index': int(write_index) - 1,
+            'backend_index': int(write_index),
+            'offset': int(offset),
+            'width': int(width),
+            'value': int(value),
+        }))
+    for erase_index, item in enumerate(erases):
+        offset, writes_at, erase_size = item
+        events.append((int(writes_at), 1, erase_index, 'erase', {
+            'index': int(erase_index),
+            'backend_index': int(erase_index) + 1,
+            'offset': int(offset),
+            'width': int(erase_size or page_size),
+            'writes_at': int(writes_at),
+        }))
+    events.sort(key=lambda item: (item[0], item[1], item[2]))
+    selected = None
+    for _order, _priority, _source_index, kind, event in events:
+        offset = int(event['offset'])
+        width = int(event['width'])
+        if offset < 0 or width <= 0 or offset + width > len(image):
+            raise RuntimeError('marginal operation trace span is outside storage')
+        if kind == operation_kind and int(event['index']) == int(fault_at):
+            previous = bytearray(image[offset:offset + width])
+            if kind == 'program':
+                _marginal_apply_program(
+                    image, offset, event['value'], width, erase_fill
+                )
+            else:
+                for position in range(offset, offset + width):
+                    image[position] = erase_fill
+            completed = bytearray(image[offset:offset + width])
+            selected = dict(event)
+            selected['operation_kind'] = kind
+            selected['address'] = flash_base + offset
+            selected['previous'] = previous
+            selected['completed'] = completed
+            continue
+        if kind == 'program':
+            _marginal_apply_program(
+                image, offset, event['value'], width, erase_fill
+            )
+        else:
+            for position in range(offset, offset + width):
+                image[position] = erase_fill
+    if selected is None:
+        raise RuntimeError(
+            'calibration trace has no {} operation at index {}'.format(
+                operation_kind, fault_at
+            )
+        )
+    selected['expected_final'] = bytearray(
+        image[selected['offset']:selected['offset'] + selected['width']]
+    )
+    selected['erase_fill'] = erase_fill
+    return selected
+
+
+def _marginal_decay_bytes(operation):
+    cfg = marginal_operations_config
+    previous = bytearray(operation['previous'])
+    completed = bytearray(operation['completed'])
+    direction = str(cfg.get('direction') or 'auto').strip().lower()
+    resolved = direction
+    if direction == 'auto':
+        resolved = 'erased' if operation['operation_kind'] == 'program' else 'programmed'
+    if resolved == 'erased':
+        target = bytearray([int(operation['erase_fill']) & 0xFF] * len(completed))
+    elif operation['operation_kind'] == 'erase':
+        target = previous
+    else:
+        raise RuntimeError(
+            "marginal decay direction 'programmed' is only modelled for erase operations"
+        )
+    candidates = [
+        bit for bit in range(len(completed) * 8)
+        if ((int(completed[bit // 8]) ^ int(target[bit // 8]))
+            & (1 << (bit % 8))) != 0
+    ]
+    fraction = float(cfg['bit_fraction'])
+    count = min(
+        len(candidates),
+        max(1, int(math.ceil(len(candidates) * fraction))) if candidates else 0,
+    )
+    state = _marginal_mix32(
+        cfg.get('seed', 0), operation['index'], operation['address'],
+        operation['operation_kind'],
+    )
+    selected_bits = []
+    for index in range(count):
+        state = _marginal_next32(state)
+        swap_at = index + state % (len(candidates) - index)
+        candidates[index], candidates[swap_at] = candidates[swap_at], candidates[index]
+        selected_bits.append(candidates[index])
+    result = bytearray(completed)
+    word_counts = {}
+    for bit in selected_bits:
+        byte_index = bit // 8
+        mask = 1 << (bit % 8)
+        result[byte_index] = (
+            (int(result[byte_index]) & ~mask)
+            | (int(target[byte_index]) & mask)
+        )
+        word_offset = (int(operation['offset']) + byte_index) // 8 * 8
+        word_counts[word_offset] = word_counts.get(word_offset, 0) + 1
+    evidence = {
+        'operation_kind': operation['operation_kind'],
+        'operation_index': int(operation['index']),
+        'backend_operation_index': int(operation['backend_index']),
+        'address': fmt_u32(operation['address']),
+        'offset': int(operation['offset']),
+        'width': int(operation['width']),
+        'window_us': float(cfg['window_us']),
+        'operation_selector': '{}[{}]'.format(
+            'e' if operation['operation_kind'] == 'erase' else 'w',
+            int(operation['index']),
+        ),
+        'completed_before_cut_us': float(cfg['window_us']) / 2.0,
+        'inside_marginal_window': True,
+        'direction': resolved,
+        'bit_fraction': fraction,
+        'seed': int(cfg.get('seed', 0)),
+        'eligible_bits': len(candidates),
+        'decayed_bits': len(selected_bits),
+        'bit_positions': sorted(selected_bits),
+        'pre_operation_bytes': _marginal_hex(previous),
+        'completed_bytes': _marginal_hex(completed),
+        'decayed_bytes': _marginal_hex(result),
+        'ecc_words': [
+            {
+                'offset': int(offset),
+                'address': fmt_u32(int(backend.get('bus_base') or 0) + int(offset)),
+                'changed_bits': int(changed),
+                'classification': 'correctable' if changed == 1 else 'uncorrectable',
+            }
+            for offset, changed in sorted(word_counts.items())
+        ],
+    }
+    return result, evidence
+
+
+def _marginal_mark_ecc(evidence):
+    target = backend.get('data')
+    if target is None:
+        return False
+    has_ecc = (
+        hasattr(target, 'MarkWordCorrectable')
+        and hasattr(target, 'MarkWordUncorrectable')
+    )
+    if not has_ecc:
+        return False
+    if hasattr(target, 'ClearCorrectableWords'):
+        target.ClearCorrectableWords()
+    if hasattr(target, 'ClearUncorrectableWords'):
+        target.ClearUncorrectableWords()
+    if hasattr(target, 'ClearUncorrectableReadLog'):
+        target.ClearUncorrectableReadLog()
+    for word in evidence.get('ecc_words') or ():
+        if word.get('classification') == 'correctable':
+            target.MarkWordCorrectable(int(word['offset']))
+        else:
+            target.MarkWordUncorrectable(int(word['offset']))
+    return True
+
+
+def _marginal_restore_and_observe(snapshot, evidence, boot_number, eff_criteria):
+    restore_flash_and_boot(to_clr_bytes(snapshot))
+    ecc_active = _marginal_mark_ecc(evidence) if evidence.get('decayed_at') else False
+    reset_nvmc_for_recovery(tracking_start=_recovery_tracking_start())
+    cpu_ref = monitor.Machine['sysbus.cpu']
+    cpu_ref.IsHalted = False
+    arm_vtor_watchpoint()
+    status = run_until_done(
+        cpu_ref,
+        label='marginal_boot_{}'.format(boot_number),
+        stop_on_fault=False,
+        wall_timeout=phase2_wall_timeout_s,
+        time_slice=phase2_time_slice,
+        expect_writes=False,
+        zero_writes_is_brick=False,
+        effective_criteria=eff_criteria,
+        fault_injected=True,
+        followup_cycle=boot_number > 1,
+    )
+    disarm_vtor_watchpoint()
+    vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
+    pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
+    outcome, slot, signals = evaluate_boot_outcome(
+        vtor_value, pc_value, fault_injected=True,
+        effective_criteria=eff_criteria, p2_status=status,
+    )
+    signals['marginal_ecc_active'] = bool(ecc_active)
+    if ecc_active:
+        marked = [
+            word.get('address') for word in evidence.get('ecc_words') or ()
+            if word.get('classification') == 'uncorrectable' and word.get('address')
+        ]
+        _attach_uncorrectable_read_signals(
+            signals, outcome, p2_status=status, marked_at_fault=marked,
+            torn_word_mode='marginal_decay',
+        )
+        target = backend.get('data')
+        if target is not None and hasattr(target, 'ReadDoubleWord'):
+            try:
+                eccr = int(target.ReadDoubleWord(0x18)) & 0xFFFFFFFF
+                signals['ecc_status'] = {
+                    'register': 'FLASH_ECCR',
+                    'value': fmt_u32(eccr),
+                    'correctable': bool(eccr & (1 << 30)),
+                    'uncorrectable': bool(eccr & (1 << 31)),
+                    'address_field': eccr & 0x7FFFF,
+                    'bank2': bool(eccr & (1 << 19)),
+                }
+            except Exception as exc:
+                signals['ecc_status'] = {'read_error': str(exc)}
+    merge_stop_status_signals(signals, 'phase2', status)
+    observation = build_cycle_record(
+        boot_number, outcome, slot, signals, stop_status=status,
+        fault_injected=True,
+    )
+    observation['marginal_decay_applied'] = bool(evidence.get('decayed_at'))
+    return observation, bytearray(to_py_bytes(_snapshot_current_flash()))
+
+
+def run_marginal_operation(fault_at, fault_type='w'):
+    if not marginal_operations_config:
+        raise RuntimeError('marginal operation model is not configured')
+    fault_base = _base_fault_type_code(fault_type)
+    operation_kind = 'erase' if fault_base in ('e', 'a') else 'program'
+    if fault_base not in ('w', 'e'):
+        raise RuntimeError(
+            'marginal operations support power-loss program and interrupted-erase points only'
+        )
+    restore_phase1_baseline()
+    initial_snapshot = _snapshot_current_flash()
+    operation = _marginal_trace_target(initial_snapshot, fault_at, operation_kind)
+
+    # The operation completes normally and the firmware observes it before the
+    # supply cut.  Reuse the execute control path with follow-up cycles held
+    # back; this captures immediate verification as first-class evidence.
+    global boot_cycles
+    configured_boot_cycles = int(boot_cycles)
+    boot_cycles = 1
+    try:
+        verification = run_execute_fault(-1, fault_type='control')
+    finally:
+        boot_cycles = configured_boot_cycles
+    clean_snapshot = bytearray(to_py_bytes(_snapshot_current_flash()))
+    start = int(operation['offset'])
+    end = start + int(operation['width'])
+    observed_final = bytearray(clean_snapshot[start:end])
+    if observed_final != operation['expected_final']:
+        raise RuntimeError(
+            'selected marginal {} operation {} was overwritten later in the '
+            'same boot; choose the final operation for this storage span'.format(
+                operation_kind, fault_at
+            )
+        )
+    decayed_bytes, evidence = _marginal_decay_bytes(operation)
+    evidence['decay_trigger'] = dict(marginal_operations_config['decay'])
+    evidence['immediate_verification'] = {
+        'boot_outcome': verification.get('boot_outcome'),
+        'boot_slot': verification.get('boot_slot'),
+        'fault_class': verification.get('fault_class'),
+        'signals': verification.get('signals') or {},
+    }
+    trigger = evidence['decay_trigger']
+    trigger_kind = str(trigger.get('kind') or '')
+    trigger_value = float(trigger.get('value', 1))
+    next_snapshot = bytearray(clean_snapshot)
+    if trigger_kind == 'retention_us':
+        cpu_ref = monitor.Machine['sysbus.cpu']
+        try:
+            cpu_ref.IsHalted = True
+        except Exception:
+            pass
+        before_us = float(
+            monitor.Machine.LocalTimeSource.ElapsedVirtualTime.TotalMicroseconds
+        )
+        duration_s = trigger_value / 1000000.0
+        error = _run_for_with_watchdog(
+            cpu_ref, '{:.9f}'.format(duration_s),
+            runfor_watchdog_timeout_s, label='marginal_retention',
+        )
+        if error is not None:
+            raise RuntimeError(error.get('message') or 'retention RunFor failed')
+        after_us = float(
+            monitor.Machine.LocalTimeSource.ElapsedVirtualTime.TotalMicroseconds
+        )
+        next_snapshot = bytearray(to_py_bytes(_snapshot_current_flash()))
+        next_snapshot[start:end] = decayed_bytes
+        evidence['decayed_at'] = {
+            'trigger': 'retention_us',
+            'elapsed_us': after_us - before_us,
+            'clock_before_us': before_us,
+            'clock_after_us': after_us,
+        }
+
+    eff_criteria = get_effective_criteria(fault_type)
+    boot_observations = []
+    boot_limit = max(1, configured_boot_cycles)
+    for boot_number in range(1, boot_limit + 1):
+        due = (
+            trigger_kind == 'next_reset' and boot_number == 1
+        ) or (
+            trigger_kind == 'boots' and boot_number == int(trigger_value)
+        )
+        if due and not evidence.get('decayed_at'):
+            next_snapshot[start:end] = decayed_bytes
+            evidence['decayed_at'] = {
+                'trigger': trigger_kind,
+                'boot': boot_number,
+            }
+        observation, next_snapshot = _marginal_restore_and_observe(
+            next_snapshot, evidence, boot_number, eff_criteria
+        )
+        boot_observations.append(observation)
+    if not evidence.get('decayed_at'):
+        raise RuntimeError('marginal decay trigger was not reached by this sweep')
+    final = boot_observations[-1]
+    final_signals = dict(final.get('signals') or {})
+    final_signals['marginal_operation'] = evidence
+    final_outcome = final.get('boot_outcome')
+    final_slot = final.get('boot_slot')
+    result = {
+        'fault_at': int(fault_at),
+        'fault_requested': int(fault_at),
+        'fault_type': str(fault_type),
+        'fault_injected': True,
+        'fault_address': fmt_u32(operation['address']),
+        'operation_kind': operation_kind,
+        'actual_writes': int(fault_at) + 1,
+        'boot_outcome': final_outcome,
+        'boot_slot': final_slot,
+        'fault_class': classify_fault_result(
+            final_outcome, final_slot, final_signals,
+            effective_criteria=eff_criteria,
+        ),
+        'initial_boot_outcome': verification.get('boot_outcome'),
+        'initial_boot_slot': verification.get('boot_slot'),
+        'final_boot_outcome': final_outcome,
+        'final_boot_slot': final_slot,
+        'signals': final_signals,
+        'marginal_operations': {
+            'enabled': True,
+            'window_us': float(marginal_operations_config['window_us']),
+            'operations': [evidence],
+            'boot_observations': boot_observations,
+        },
+        'boot_cycles': boot_observations,
+        'reset_kind': 'power_loss',
+        'boot_reset_kinds': ['power_on'] + ['power_loss'] * len(boot_observations),
+        'initial_reset_kind': 'power_on',
+        'final_reset_kind': 'power_loss',
+    }
+    if eff_criteria is not None:
+        result['effective_success_criteria'] = eff_criteria
+    return result
+
+
 def run_execute_fault(
         fault_at, fault_type='w', replay_cross_check_expected=None,
         replay_cross_check_mode=None, replay_cross_check_only=True):
@@ -23567,6 +24017,11 @@ def _dispatch_fault_point(fp, ft, default_run_fn):
         _trace_error = _preflight_writeback_trace()
         if _trace_error is not None:
             return _writeback_trace_validation_result(fp, ft, _trace_error)
+    if (
+        globals().get('marginal_operations_config')
+        and not _is_clean_control_fault_point(fp)
+    ):
+        return run_marginal_operation(fp, fault_type=ft)
     # --- Prefix-based compound fault types ---
     if ft.startswith('m:'):
         m_type = ft.split(':')[1] if ':' in ft else 'w'

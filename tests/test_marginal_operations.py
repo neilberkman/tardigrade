@@ -19,6 +19,7 @@ if str(SCRIPTS) not in sys.path:
 
 from marginal_operations import decay_bytes, parse_decay_trigger  # noqa: E402
 from profile_loader import ProfileError, load_profile  # noqa: E402
+from audit_report import summarize_runtime_sweep  # noqa: E402
 
 
 def _profile(tmp_path: Path, fault_sweep: str, peripheral: str = "NRF52NVMC") -> Path:
@@ -68,6 +69,7 @@ def test_profile_wires_each_decay_trigger(tmp_path: Path, decay, expected) -> No
             tmp_path,
             "  evaluation_mode: execute\n"
             "  fault_types: [power_loss]\n"
+            "  boot_cycles: 3\n"
             "  marginal_operations:\n"
             "    window_us: 75\n"
             "    bit_fraction: 0.25\n"
@@ -127,6 +129,15 @@ def test_program_decay_moves_only_toward_erased_state_and_is_seeded() -> None:
     assert first != args["previous"]
 
 
+def test_runtime_evidence_names_operation_places_cut_and_captures_ecc_status() -> None:
+    text = (SCRIPTS / "run_runtime_fault_sweep.py").read_text(encoding="utf-8")
+    assert "'operation_selector': '{}[{}]'.format(" in text
+    assert "'completed_before_cut_us': float(cfg['window_us']) / 2.0" in text
+    assert "'inside_marginal_window': True" in text
+    assert "signals['ecc_status']" in text
+    assert "_attach_uncorrectable_read_signals(" in text
+
+
 def test_erase_decay_restores_only_pre_erase_programmed_bits() -> None:
     previous = bytes.fromhex("0011223344556677")
     completed = b"\xff" * len(previous)
@@ -179,6 +190,39 @@ def test_decay_trigger_boundaries() -> None:
     retention = parse_decay_trigger({"retention_us": 100.5})
     assert not retention.due(elapsed_us=100.49)
     assert retention.due(elapsed_us=100.5)
+
+
+def test_runtime_summary_carries_marginal_operation_and_boot_evidence() -> None:
+    marginal = {
+        "enabled": True,
+        "window_us": 10.0,
+        "operations": [
+            {
+                "width": 4,
+                "pre_operation_bytes": "ffffffff",
+                "decayed_bytes": "00000080",
+                "decay_trigger": {"kind": "next_reset"},
+                "decayed_at": {"trigger": "next_reset", "boot": 1},
+                "ecc_words": [],
+            }
+        ],
+        "boot_observations": [{"cycle": 1, "boot_outcome": "wrong_image"}],
+    }
+    row = {
+        "fault_at": 2,
+        "fault_type": "w",
+        "fault_injected": True,
+        "operation_kind": "program",
+        "fault_address": "0x10000008",
+        "boot_outcome": "wrong_image",
+        "fault_class": "wrong_image",
+        "signals": {},
+        "marginal_operations": marginal,
+    }
+    summary = summarize_runtime_sweep([row])
+    item = summary["fault_evidence"][0]
+    assert item["marginal_operations"] == marginal
+    assert item["decayed_at"] == {"trigger": "next_reset", "boot": 1}
 
 
 @pytest.mark.parametrize(

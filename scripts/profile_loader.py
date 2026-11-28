@@ -447,6 +447,36 @@ def _validate_mram_torn_word_backend(
                 )
 
 
+def _validate_marginal_operations_backend(
+    fs: Optional["FaultSweepConfig"],
+    platform: Optional[str],
+    flash_backend: Optional[str],
+    extra_peripherals: Optional[List[str]] = None,
+    profile_path: Optional[Path] = None,
+) -> None:
+    config = getattr(fs, "marginal_operations", None) if fs is not None else None
+    if config is None or not config.enabled:
+        return
+    backend_lower = str(flash_backend or "").strip().lower()
+    if "otp" in backend_lower:
+        raise ProfileError(
+            "fault_sweep.marginal_operations does not support one-time-programmable memory"
+        )
+    is_mram = _is_mram_backend(
+        platform, flash_backend, extra_peripherals, profile_path=profile_path
+    )
+    if is_mram and config.direction == "auto":
+        raise ProfileError(
+            "fault_sweep.marginal_operations on MRAM requires an explicit "
+            "direction from the part documentation"
+        )
+    if "power_loss" in set(fs.fault_types) and config.direction == "programmed":
+        raise ProfileError(
+            "fault_sweep.marginal_operations direction 'programmed' cannot "
+            "change an already completed program operation"
+        )
+
+
 def _read_repl_with_includes(repl_path: Path, _seen: Optional[set] = None) -> str:
     seen = set(_seen or ())
     try:
@@ -3990,6 +4020,13 @@ class ProfileConfig:
                 self.extra_peripherals,
                 profile_path=self.profile_path,
             )
+            _validate_marginal_operations_backend(
+                self.fault_sweep,
+                self.platform,
+                self.flash_backend,
+                self.extra_peripherals,
+                profile_path=self.profile_path,
+            )
             _validate_distinct_states_strategy(
                 self.fault_sweep,
                 self.platform,
@@ -7020,6 +7057,17 @@ def _parse_fault_sweep(
             raise ProfileError(
                 "fault_sweep.marginal_operations cannot be combined with "
                 "torn_word or mram_torn_word"
+            )
+        if (
+            fs_cfg.marginal_operations.decay.kind == "boots"
+            and fs_cfg.boot_cycles < int(fs_cfg.marginal_operations.decay.value)
+        ):
+            raise ProfileError(
+                "fault_sweep.marginal_operations decay after {} boots requires "
+                "fault_sweep.boot_cycles >= {}".format(
+                    int(fs_cfg.marginal_operations.decay.value),
+                    int(fs_cfg.marginal_operations.decay.value),
+                )
             )
     if (
         fs_cfg.phase2_fault.chains
