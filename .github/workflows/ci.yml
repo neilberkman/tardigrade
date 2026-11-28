@@ -70,7 +70,7 @@ jobs:
 
   renode-tests:
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       TOOLCHAIN_VERSION: 13.2.1-1.1
       TOOLCHAIN_URL: https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v13.2.1-1.1/xpack-arm-none-eabi-gcc-13.2.1-1.1-linux-x64.tar.gz
@@ -103,8 +103,16 @@ jobs:
           make -C examples/runtime_self_update
           python3 examples/nxboot_style/gen_nxboot_images.py --output-dir examples/nxboot_style
 
+      - name: Install audit dependencies
+        # The Renode action uses its own virtual environment for Robot.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/repro-bundle-venv"
+          audit_python="$RUNNER_TEMP/repro-bundle-venv/bin/python"
+          "$audit_python" -m pip install -r requirements.txt
+          echo "REPRO_BUNDLE_PYTHON=$audit_python" >> "$GITHUB_ENV"
+
       - name: Run Robot suites in pinned Renode
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: antmicro/renode-test-action@0705567acf04d7b998d7deac1e05d9067d70d901
         env:
           RENODE_TEST: renode-test
@@ -123,6 +131,7 @@ jobs:
             tests/write_trace_widths.robot
             tests/stm32f1_l4_flash.robot
             tests/external_nvm_peripherals.robot
+            tests/export_repro_bundle.robot
           artifacts-path: results/ci_artifacts
 
       - name: Upload Renode artifacts

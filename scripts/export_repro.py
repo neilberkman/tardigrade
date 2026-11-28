@@ -2294,6 +2294,23 @@ def _build_recovery_config_dict(
     return recovery_cfg, bytes(final_bytes), scrubbed_regions
 
 
+def peripheral_include_lines(
+    repl_files: list[Path],
+    peripheral_files: list[Path],
+) -> list[str]:
+    """The ``include`` lines reproduce.resc starts with, in bundle-relative form."""
+    # A source the platform description includes itself is compiled when the
+    # description loads; including it here as well would declare it twice.
+    platform_included = platform_included_sources(
+        repl.read_text(encoding="utf-8", errors="ignore") for repl in repl_files
+    )
+    return [
+        f"include @peripherals/{cs_path.name}"
+        for cs_path in peripheral_files
+        if cs_path.name not in platform_included
+    ]
+
+
 def _render_reproduce_resc(
     *,
     target: DebugTarget,
@@ -2313,15 +2330,7 @@ def _render_reproduce_resc(
         f"# Observed outcome in report: {report_outcome}",
         "",
     ]
-    # A source the platform description includes itself is compiled when the
-    # description loads; including it here as well would declare it twice.
-    platform_included = platform_included_sources(
-        repl.read_text(encoding="utf-8", errors="ignore") for repl in repl_files
-    )
-    for cs_path in peripheral_files:
-        if cs_path.name in platform_included:
-            continue
-        lines.append(f'include @peripherals/{cs_path.name}')
+    lines.extend(peripheral_include_lines(repl_files, peripheral_files))
     lines.extend([
         "",
         'mach create "repro"',

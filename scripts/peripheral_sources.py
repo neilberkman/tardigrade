@@ -137,6 +137,9 @@ def referenced_identifiers(text: str) -> frozenset[str]:
     return frozenset(_IDENTIFIER.findall(strip_csharp_comments_and_literals(text)))
 
 
+_SCAN_CACHE: dict[tuple, "PeripheralSources"] = {}
+
+
 @dataclass(frozen=True)
 class PeripheralSources:
     """The declaration and dependency graph of one peripherals directory."""
@@ -152,9 +155,19 @@ class PeripheralSources:
     @classmethod
     def scan(cls, directory: Path) -> "PeripheralSources":
         directory = Path(directory)
+        paths = sorted(directory.glob("*.cs"))
+        # Unchanged files give the same graph; a changed, added or removed
+        # file changes the signature.
+        signature = (
+            str(directory.resolve()),
+            tuple((p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in paths),
+        )
+        cached = _SCAN_CACHE.get(signature)
+        if cached is not None:
+            return cached
         texts = {
             path.name: path.read_text(encoding="utf-8", errors="replace")
-            for path in sorted(directory.glob("*.cs"))
+            for path in paths
         }
         declares = {name: declared_top_level_types(text) for name, text in texts.items()}
         owners: dict[str, list[str]] = {}
@@ -184,12 +197,15 @@ class PeripheralSources:
                     )
                 needed.add(files[0])
             requires[name] = tuple(sorted(needed))
-        return cls(
+        scanned = cls(
             directory=directory,
             declares=declares,
             requires=requires,
             alternatives={name: tuple(sorted(others)) for name, others in alternatives.items()},
         )
+        _SCAN_CACHE.clear()
+        _SCAN_CACHE[signature] = scanned
+        return scanned
 
     def files_declaring(self, type_name: str) -> tuple[str, ...]:
         return tuple(
