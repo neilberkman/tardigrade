@@ -2509,10 +2509,6 @@ class FaultSweepConfig:
         torn_word_seed: int = 0,
         include_erase_fault_points: bool = False,
         require_planned_points_per_kind: bool = False,
-        fail_on_zero_point_fault_kind: bool = False,
-        fail_on_empty_fault_kind: bool = False,
-        require_points_per_fault_kind: bool = False,
-        require_nonempty_fault_kinds: bool = False,
         points: Optional[List[Tuple[int, str]]] = None,
         trace_replay_cross_check_every: int = 100,
         recovery_tracking_start_address: Optional[int] = None,
@@ -2802,13 +2798,7 @@ class FaultSweepConfig:
             )
         self.torn_word_seed = parsed_torn_seed
         self.include_erase_fault_points = bool(include_erase_fault_points)
-        self.require_planned_points_per_kind = bool(
-            require_planned_points_per_kind
-            or fail_on_zero_point_fault_kind
-            or fail_on_empty_fault_kind
-            or require_points_per_fault_kind
-            or require_nonempty_fault_kinds
-        )
+        self.require_planned_points_per_kind = bool(require_planned_points_per_kind)
         self.points = list(points) if points is not None else None
         if self.points and any(ft in ("interrupted_erase", "multi_sector_atomicity", "e", "a") for _, ft in self.points):
             self.include_erase_fault_points = True
@@ -2829,38 +2819,6 @@ class FaultSweepConfig:
                 "fault_sweep.trace_replay_cross_check_every must be a non-negative integer"
             )
         self.recovery_coverage = recovery_coverage or RecoveryCoverageConfig()
-
-    @property
-    def fail_on_zero_point_fault_kind(self) -> bool:
-        return self.require_planned_points_per_kind
-
-    @fail_on_zero_point_fault_kind.setter
-    def fail_on_zero_point_fault_kind(self, value: bool) -> None:
-        self.require_planned_points_per_kind = bool(value)
-
-    @property
-    def fail_on_empty_fault_kind(self) -> bool:
-        return self.require_planned_points_per_kind
-
-    @fail_on_empty_fault_kind.setter
-    def fail_on_empty_fault_kind(self, value: bool) -> None:
-        self.require_planned_points_per_kind = bool(value)
-
-    @property
-    def require_points_per_fault_kind(self) -> bool:
-        return self.require_planned_points_per_kind
-
-    @require_points_per_fault_kind.setter
-    def require_points_per_fault_kind(self, value: bool) -> None:
-        self.require_planned_points_per_kind = bool(value)
-
-    @property
-    def require_nonempty_fault_kinds(self) -> bool:
-        return self.require_planned_points_per_kind
-
-    @require_nonempty_fault_kinds.setter
-    def require_nonempty_fault_kinds(self, value: bool) -> None:
-        self.require_planned_points_per_kind = bool(value)
 
 
 class StateFuzzerConfig:
@@ -6229,6 +6187,20 @@ def _parse_fault_sweep(
         return FaultSweepConfig()
     if not isinstance(raw, dict):
         raise ProfileError("fault_sweep: expected mapping")
+    removed_keys = {
+        "error_on_zero_points_per_kind",
+        "fail_on_empty_fault_kind",
+        "fail_on_zero_planned_points_per_kind",
+        "fail_on_zero_point_fault_kind",
+        "require_nonempty_fault_kinds",
+        "require_points_per_fault_kind",
+    }.intersection(raw)
+    if removed_keys:
+        raise ProfileError(
+            "fault_sweep: unknown field(s): {}".format(
+                ", ".join(sorted(removed_keys))
+            )
+        )
     partial_staging = raw.get("partial_staging")
     if partial_staging is not None:
         if not isinstance(partial_staging, dict):
@@ -6490,27 +6462,9 @@ def _parse_fault_sweep(
             raw.get("include_erase_fault_points", False),
             "fault_sweep.include_erase_fault_points",
         ),
-        require_planned_points_per_kind=(
-            _parse_bool(
-                raw.get("require_planned_points_per_kind", False),
-                "fault_sweep.require_planned_points_per_kind",
-            )
-            or _parse_bool(
-                raw.get("fail_on_zero_point_fault_kind", False),
-                "fault_sweep.fail_on_zero_point_fault_kind",
-            )
-            or _parse_bool(
-                raw.get("fail_on_empty_fault_kind", False),
-                "fault_sweep.fail_on_empty_fault_kind",
-            )
-            or _parse_bool(
-                raw.get("require_points_per_fault_kind", False),
-                "fault_sweep.require_points_per_fault_kind",
-            )
-            or _parse_bool(
-                raw.get("require_nonempty_fault_kinds", False),
-                "fault_sweep.require_nonempty_fault_kinds",
-            )
+        require_planned_points_per_kind=_parse_bool(
+            raw.get("require_planned_points_per_kind", False),
+            "fault_sweep.require_planned_points_per_kind",
         ),
         points=_parse_fault_sweep_points(
             raw.get("points"),
@@ -10056,10 +10010,6 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "torn_word_seed",
         "include_erase_fault_points",
         "require_planned_points_per_kind",
-        "fail_on_zero_point_fault_kind",
-        "fail_on_empty_fault_kind",
-        "require_points_per_fault_kind",
-        "require_nonempty_fault_kinds",
         "points",
         "trace_replay_cross_check_every",
         "driver_functions",

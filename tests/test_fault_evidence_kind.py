@@ -773,6 +773,29 @@ def test_explicit_point_syntax_roundtrips_through_profile_and_debug(tmp_path: Pa
     assert search_row["operation_kind"] == "erase"
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "error_on_zero_points_per_kind",
+        "fail_on_empty_fault_kind",
+        "fail_on_zero_planned_points_per_kind",
+        "fail_on_zero_point_fault_kind",
+        "require_nonempty_fault_kinds",
+        "require_points_per_fault_kind",
+    ],
+)
+def test_zero_point_check_rejects_alternate_profile_keys(tmp_path, key):
+    base = ROOT / "examples/erase_before_program/profile.yaml"
+    (tmp_path / base.name).write_bytes(base.read_bytes())
+    profile = _write_profile(
+        tmp_path, "alternate_key", f"base_profile: {base.name}\nfault_sweep: {{{key}: true}}\n"
+    )
+
+    for strict in (False, True):
+        with pytest.raises(ProfileError, match=rf"^fault_sweep: unknown field\(s\): {key}$"):
+            load_profile(profile, strict=strict)
+
+
 def test_zero_point_requested_kind_reported_in_summary_and_fails_under_strict_option(
     tmp_path: Path,
 ) -> None:
