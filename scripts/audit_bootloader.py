@@ -2320,6 +2320,8 @@ def _main_single() -> int:
                 keep_run_artifacts=args.keep_run_artifacts,
                 no_control=args.no_control,
                 allow_state_evaluator=args.allow_mcuboot_state_evaluator,
+                profile_strict=args.strict_profile,
+                profile_strict_root=strict_root,
             )
 
             # Determine a verdict from all per-component controls, fault
@@ -2928,6 +2930,8 @@ def _main_single() -> int:
             # ``allow_state_evaluator`` default for focused tools/tests.
             allow_state_evaluator=bool(args.allow_mcuboot_state_evaluator),
             profile_initial_state_name=args.initial_state or None,
+            profile_strict=args.strict_profile,
+            profile_strict_root=strict_root,
         )
 
         wear_evidence = next((row["flash_wear"] for row in sweep_results if "flash_wear" in row), None)
@@ -2994,6 +2998,8 @@ def _main_single() -> int:
                     no_hash_bypass=True,
                     allow_state_evaluator=False,
                     profile_initial_state_name=args.initial_state or None,
+                    profile_strict=args.strict_profile,
+                    profile_strict_root=strict_root,
                 )
                 terminal_control = next(
                     (item for item in terminal_error_results if item.get("is_control")),
@@ -3184,6 +3190,8 @@ def _main_single() -> int:
             keep_run_artifacts=args.keep_run_artifacts,
             profile_initial_state_name=args.initial_state or None,
             trace_file=trace_file,
+            profile_strict=args.strict_profile,
+            profile_strict_root=strict_root,
         )
         multi_fault_plan: Optional[MultiFaultPlan] = mf_phase.plan
         multi_fault_plan_data = mf_phase.plan_data
@@ -3275,6 +3283,8 @@ def _main_single() -> int:
                             num_workers=args.workers,
                             keep_run_artifacts=args.keep_run_artifacts,
                             profile_initial_state_name=args.initial_state or None,
+                            profile_strict=args.strict_profile,
+                            profile_strict_root=strict_root,
                         )
                     )
 

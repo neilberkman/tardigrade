@@ -162,6 +162,7 @@ def main(argv=None):
     debug.add_argument("--timeout", type=int, default=300)
     debug.add_argument("--output", type=Path)
     debug.add_argument("--ex", dest="gdb_ex", action="append")
+    debug.add_argument("--repo-root", type=Path, help="target checkout used by profile paths")
     export_repro = commands.add_parser(
         "export-repro",
         help="export a failing point or state as a standalone reproducer bundle",
@@ -178,6 +179,7 @@ def main(argv=None):
     export_repro.add_argument("--renode-test", default=runner)
     export_repro.add_argument("--renode-version")
     export_repro.add_argument("--timeout", type=int, default=300)
+    export_repro.add_argument("--repo-root", type=Path, help="target checkout used by profile paths")
     args, unknown = parser.parse_known_args(argv)
     if unknown and args.command != "audit":
         parser.error(f"unrecognized arguments: {' '.join(unknown)}")
@@ -195,13 +197,14 @@ def main(argv=None):
         if pos and args.output is None:
             args.output = Path(pos.pop(0))
 
+        target_root = (args.repo_root or RUNTIME).expanduser().resolve()
         export_argv = [
             "--renode-test",
             _resolve_runner_arg(args.renode_test),
             "--timeout",
             str(args.timeout),
             "--repo-root",
-            str(RUNTIME),
+            str(target_root),
         ]
         if args.report is not None:
             export_argv.extend(["--report", str(args.report.expanduser().resolve())])
@@ -228,6 +231,7 @@ def main(argv=None):
         sys.path.insert(0, str(RUNTIME / "scripts"))
         import debug_point
 
+        target_root = (args.repo_root or RUNTIME).expanduser().resolve()
         debug_argv = [
             "--stop-at",
             str(args.stop_at),
@@ -238,7 +242,7 @@ def main(argv=None):
             "--timeout",
             str(args.timeout),
             "--repo-root",
-            str(RUNTIME),
+            str(target_root),
         ]
         if args.report is not None:
             debug_argv.extend(["--report", str(args.report.expanduser().resolve())])

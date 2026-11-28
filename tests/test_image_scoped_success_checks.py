@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import struct
 import sys
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -17,7 +18,8 @@ from audit_report import categorize_failure  # noqa: E402
 from export_repro import _render_reproduce_recovery_py  # noqa: E402
 from profile_loader import ProfileError, load_profile  # noqa: E402
 from result_checks import annotate_result_checks  # noqa: E402
-from sweep import evaluate_config_checks  # noqa: E402
+import sweep  # noqa: E402
+from sweep import evaluate_config_checks, run_runtime_sweep  # noqa: E402
 
 
 def _write_test_elf(path: Path, symbols: dict[str, int]) -> None:
@@ -244,6 +246,153 @@ def test_symbol_checks_resolve_per_allowed_image_and_evaluate(tmp_path):
     assert [(c["symbol"], c["image"], c["address"]) for c in staging_obs["memory_checks"]] == [
         ("alive", "staging", "0x20000300"),
         ("alive", "staging", "0x20000300"),
+    ]
+
+
+def test_two_workers_reload_detached_per_image_profile_from_target_root(
+    tmp_path, monkeypatch
+):
+    target_root = tmp_path / "target"
+    asset_dir = target_root / "examples" / "per_image_success"
+    asset_dir.mkdir(parents=True)
+    _write_test_elf(asset_dir / "boot.elf", {})
+    _write_test_elf(asset_dir / "old.elf", {"alive": 0x20000200})
+    _write_test_elf(asset_dir / "update.elf", {"alive": 0x20000300})
+    (asset_dir / "old.bin").write_bytes(b"old")
+    (asset_dir / "update.bin").write_bytes(b"new")
+    (asset_dir / "platform.repl").write_text("using sysbus\n", encoding="utf-8")
+
+    raw = yaml.safe_load(
+        (ROOT / "examples" / "per_image_success" / "profile.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    raw["success_criteria"]["memory_checks"][1] = {
+        "image": "exec",
+        "symbol": "alive",
+        "expected_value": 1,
+    }
+    raw["success_criteria"]["memory_checks"][2] = {
+        "image": "staging",
+        "symbol": "alive",
+        "width": 1,
+        "expected_value": 2,
+    }
+    profile_dir = tmp_path / "audit-output"
+    profile_dir.mkdir()
+    profile_path = profile_dir / "profile.yaml"
+    profile_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    profile = load_profile(
+        profile_path,
+        strict=True,
+        strict_root=target_root,
+        repo_root=target_root,
+    )
+
+    class ImmediateFuture:
+        def __init__(self, function, kwargs):
+            try:
+                self.value = function(**kwargs)
+                self.error = None
+            except Exception as exc:  # pragma: no cover - exercised on unfixed code
+                self.value = None
+                self.error = exc
+
+        def result(self):
+            if self.error is not None:
+                raise self.error
+            return self.value
+
+    class ImmediatePool:
+        def __init__(self, max_workers):
+            assert max_workers == 2
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def submit(self, function, **kwargs):
+            return ImmediateFuture(function, kwargs)
+
+    loaded_workers = []
+
+    def fake_batches(*, profile, fault_points, progress_label, **_kwargs):
+        loaded_workers.append(progress_label)
+        checks = profile.success_criteria.memory_checks
+        assert checks[1].address == 0x20000200
+        assert checks[2].address == 0x20000300
+        return [
+            {
+                "fault_at": point,
+                "fault_type": "w",
+                "fault_injected": True,
+                "boot_outcome": "success",
+            }
+            for point in fault_points
+        ]
+
+    launch_dir = tmp_path / "launch"
+    launch_dir.mkdir()
+    monkeypatch.chdir(launch_dir)
+    monkeypatch.setattr(sweep, "ProcessPoolExecutor", ImmediatePool)
+    monkeypatch.setattr(sweep, "as_completed", lambda futures: list(futures))
+    monkeypatch.setattr(sweep, "_run_batches_chunked", fake_batches)
+
+    results = run_runtime_sweep(
+        repo_root=target_root,
+        renode_test="renode-test",
+        robot_suite="tests/ota_fault_point.robot",
+        profile=profile,
+        fault_points=[1, 2, 3, 4],
+        robot_vars=[],
+        work_dir=tmp_path / "work",
+        renode_remote_server_dir="",
+        include_control=False,
+        num_workers=2,
+        fault_types_list=["w"] * 4,
+    )
+
+    assert loaded_workers == ["worker 0", "worker 1"]
+    assert [result["fault_at"] for result in results] == [1, 2, 3, 4]
+
+
+def test_partial_staging_worker_reuses_profile_loader_context(tmp_path, monkeypatch):
+    observed = []
+
+    def fake_load(path, **kwargs):
+        observed.append((path, kwargs))
+        return SimpleNamespace(initial_states=[])
+
+    monkeypatch.setattr(sweep, "load_profile", fake_load)
+    assert sweep._run_partial_staging_worker(
+        repo_root_str=str(tmp_path / "target"),
+        renode_test="renode-test",
+        robot_suite="tests/ota_fault_point.robot",
+        profile_path=str(tmp_path / "output" / "profile.yaml"),
+        original_image=b"image",
+        image_size=5,
+        trunc_points_dicts=[],
+        base_robot_vars=[],
+        staging_slot_name="staging",
+        exec_slot_name="exec",
+        fill_pattern=0xFF,
+        work_dir_str=str(tmp_path / "work"),
+        renode_remote_server_dir="",
+        worker_id=0,
+        profile_strict=True,
+        profile_strict_root=str(tmp_path / "target"),
+    ) == []
+    assert observed == [
+        (
+            str(tmp_path / "output" / "profile.yaml"),
+            {
+                "strict": True,
+                "strict_root": str(tmp_path / "target"),
+                "repo_root": tmp_path / "target",
+            },
+        )
     ]
 
 

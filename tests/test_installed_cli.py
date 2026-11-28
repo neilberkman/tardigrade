@@ -193,6 +193,50 @@ def test_dispatch_export_repro_forwards_positional_and_flag_arguments(cli, tmp_p
     )]
 
 
+def test_debug_and_export_forward_explicit_target_root(cli, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(cli.RUNTIME / "scripts"))
+    import debug_point
+    import export_repro
+
+    debug_calls = []
+    export_calls = []
+    monkeypatch.setattr(
+        debug_point,
+        "main",
+        lambda argv=None, *, prog=None: debug_calls.append((argv, prog)) or 0,
+    )
+    monkeypatch.setattr(
+        export_repro,
+        "main",
+        lambda argv=None, *, prog=None: export_calls.append((argv, prog)) or 0,
+    )
+    target_root = tmp_path / "target"
+    target_root.mkdir()
+    profile = tmp_path / "output" / "profile.yaml"
+    profile.parent.mkdir()
+    profile.write_text("schema_version: 1\n", encoding="utf-8")
+
+    assert cli.main([
+        "debug",
+        "--profile", str(profile),
+        "--repo-root", str(target_root),
+    ]) == 0
+    assert cli.main([
+        "export-repro",
+        "--profile", str(profile),
+        "--repo-root", str(target_root),
+    ]) == 0
+
+    for calls, command in (
+        (debug_calls, "tardigrade debug"),
+        (export_calls, "tardigrade export-repro"),
+    ):
+        assert calls[0][1] == command
+        args = calls[0][0]
+        root_index = args.index("--repo-root")
+        assert args[root_index + 1] == str(target_root.resolve())
+
+
 def test_doctor_checks_server_and_version(cli, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(shutil, "which", lambda cmd: str(tmp_path / cmd))
     monkeypatch.setattr(cli, "probe", lambda cmd: "Renode v1.17.0.123" if cmd[-1] == "--version" else "")

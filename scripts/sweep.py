@@ -1036,6 +1036,8 @@ def _run_batch_worker(
     keep_run_artifacts: bool = False,
     profile_component_name: Optional[str] = None,
     profile_initial_state_name: Optional[str] = None,
+    profile_strict: bool = False,
+    profile_strict_root: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Worker function for parallel batch execution.
 
@@ -1079,7 +1081,12 @@ def _run_batch_worker(
         encoding="utf-8",
     )
 
-    profile = load_profile(profile_path)
+    profile = load_profile(
+        profile_path,
+        strict=profile_strict,
+        strict_root=profile_strict_root,
+        repo_root=repo_root,
+    )
     if profile_initial_state_name:
         state_matches = [
             state
@@ -1153,6 +1160,8 @@ def _run_partial_staging_worker(
     worker_id: int,
     keep_run_artifacts: bool = False,
     profile_initial_state_name: Optional[str] = None,
+    profile_strict: bool = False,
+    profile_strict_root: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Worker function for parallel partial staging execution.
 
@@ -1189,7 +1198,12 @@ def _run_partial_staging_worker(
         encoding="utf-8",
     )
 
-    profile = load_profile(profile_path)
+    profile = load_profile(
+        profile_path,
+        strict=profile_strict,
+        strict_root=profile_strict_root,
+        repo_root=repo_root,
+    )
     if profile_initial_state_name:
         state_matches = [
             state
@@ -1308,6 +1322,8 @@ def run_partial_staging_sweep(
     num_workers: int = 1,
     keep_run_artifacts: bool = False,
     profile_initial_state_name: Optional[str] = None,
+    profile_strict: bool = False,
+    profile_strict_root: Optional[Path] = None,
 ) -> Tuple[List[PartialStagingResult], List[Dict[str, Any]]]:
     """Run the partial staging sweep, optionally in parallel.
 
@@ -1358,6 +1374,12 @@ def run_partial_staging_sweep(
                     worker_id=wid,
                     keep_run_artifacts=keep_run_artifacts,
                     profile_initial_state_name=profile_initial_state_name,
+                    profile_strict=profile_strict,
+                    profile_strict_root=(
+                        str(profile_strict_root)
+                        if profile_strict_root is not None
+                        else None
+                    ),
                 )
                 futures[f] = wid
 
@@ -1519,6 +1541,8 @@ def run_runtime_sweep(
     allow_state_evaluator: bool = False,
     profile_component_name: Optional[str] = None,
     profile_initial_state_name: Optional[str] = None,
+    profile_strict: bool = False,
+    profile_strict_root: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Run the full runtime fault sweep.
 
@@ -1664,6 +1688,12 @@ def run_runtime_sweep(
                     keep_run_artifacts=keep_run_artifacts,
                     profile_component_name=profile_component_name,
                     profile_initial_state_name=profile_initial_state_name,
+                    profile_strict=profile_strict,
+                    profile_strict_root=(
+                        str(profile_strict_root)
+                        if profile_strict_root is not None
+                        else None
+                    ),
                 )
                 futures[f] = wid
 
@@ -2133,6 +2163,8 @@ def run_multi_component_sweep(
     no_control: bool = False,
     allow_state_evaluator: bool = False,
     checkpoint_vars=None,
+    profile_strict: bool = False,
+    profile_strict_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Orchestrate fault injection across multiple components.
 
@@ -2330,6 +2362,8 @@ def run_multi_component_sweep(
             no_hash_bypass=no_hash_bypass,
             allow_state_evaluator=allow_state_evaluator,
             profile_component_name=comp_name,
+            profile_strict=profile_strict,
+            profile_strict_root=profile_strict_root,
         )
 
         # Parent-level state relations consume an aggregate ``components``
@@ -2655,6 +2689,8 @@ def run_multi_fault_phase(
     keep_run_artifacts: bool = False,
     profile_initial_state_name: Optional[str] = None,
     trace_file: Optional[str] = None,
+    profile_strict: bool = False,
+    profile_strict_root: Optional[Path] = None,
 ) -> MultiFaultPhaseResult:
     """Plan and optionally execute multi-fault sequences.
 
@@ -2796,6 +2832,8 @@ def run_multi_fault_phase(
         keep_run_artifacts=keep_run_artifacts,
         no_hash_bypass=no_hash_bypass,
         profile_initial_state_name=profile_initial_state_name,
+        profile_strict=profile_strict,
+        profile_strict_root=profile_strict_root,
     )
 
     # The planner derives indices from the clean first-stage write trace, but
@@ -2916,6 +2954,8 @@ def run_multi_fault_phase(
                 keep_run_artifacts=keep_run_artifacts,
                 no_hash_bypass=no_hash_bypass,
                 profile_initial_state_name=profile_initial_state_name,
+                profile_strict=profile_strict,
+                profile_strict_root=profile_strict_root,
             )
             if len(retry_results) != 1:
                 current_result["retarget_retry_cardinality_error"] = {
