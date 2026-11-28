@@ -1,0 +1,10 @@
+base_profile: profile.yaml
+name: chain_corpus_fixture_strict
+description: Strict regression policy for the build-to-build chain fixture.
+fault_sweep:
+  phase2_fault:
+    state_search:
+      corpus:
+        path: tests/fixtures/chain_corpus/unused.yaml
+        error_on_regression: true
+        error_on_different_failure: true

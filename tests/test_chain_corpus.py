@@ -27,7 +27,7 @@ from chain_corpus import (  # noqa: E402
 from chain_keys import cut_keys, entry_id  # noqa: E402
 from chain_keys import TraceKeys  # noqa: E402
 from chain_corpus_symbols import OperationNames  # noqa: E402
-from profile_loader import ChainCorpusConfig, ProfileError  # noqa: E402
+from profile_loader import ChainCorpusConfig, ProfileError, load_profile  # noqa: E402
 
 
 def operation(index, offset=0, pc="0x1000"):
@@ -266,3 +266,13 @@ def test_dwarf_symbol_resolver_returns_function_names_without_persisting_pcs():
     key = cut_keys([operation(0, pc="0x10000024")], [frames], 0x1000, ())[0]
     assert key["function"] == "Reset_Handler"
     assert "pc" not in key
+
+
+def test_live_fixture_profile_inherits_strict_corpus_policy():
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    corpus = profile.fault_sweep.phase2_fault.state_search.corpus
+
+    assert corpus.enabled is True
+    assert corpus.error_on_regression is True
+    assert corpus.error_on_different_failure is True
+    assert profile.fault_sweep.phase2_fault.state_search.first_cut_ranges == [(4, 4)]

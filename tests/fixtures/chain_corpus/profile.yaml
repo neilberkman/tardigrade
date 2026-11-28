@@ -1,0 +1,54 @@
+schema_version: 1
+name: chain_corpus_fixture
+description: Build-to-build recovery chain identity fixture.
+platform: platforms/cortex_m0_mram_tracked.repl
+flash_backend: mramTracker
+bootloader:
+  elf: tests/fixtures/chain_corpus/firmware.elf
+  entry: 0x10000000
+memory:
+  sram: { start: 0x20000000, end: 0x20002000 }
+  volatile_regions:
+    - { name: runtime_sram, base: 0x20000000, size: 0x2000 }
+  write_granularity: 8
+  page_size: 0x1000
+  trace_address_map:
+    - { offset_start: 0x0, offset_end: 0x4000, address_addend: 0x10100000 }
+  slots:
+    exec: { base: 0x10100000, size: 0x2000 }
+    staging: { base: 0x10102000, size: 0x2000 }
+images:
+  exec: examples/phase2_mram_parity/slot.bin
+pre_boot_state:
+  - { address: 0x20000400, u32: 0x434F5250 }
+success_criteria:
+  vtor_in_slot: exec
+  marker_address: 0x20000100
+  marker_value: 0x43484149
+fault_sweep:
+  mode: runtime
+  evaluation_mode: execute
+  fault_types: [power_loss]
+  mram_torn_word: untouched
+  max_writes: auto
+  max_writes_cap: 16
+  sweep_strategy: exhaustive
+  run_duration: "0.1"
+  progress_stall_timeout_s: 0.1
+  boot_cycles: 1
+  phase2_fault:
+    enabled: true
+    fault_types: [power_loss]
+    state_search:
+      enabled: true
+      first_cuts:
+        mode: ranges
+        ranges:
+          - { start: 4, end: 4 }
+      max_cuts: 2
+      max_new_states: 8
+      max_wall_time_s: 60
+      cross_check_every: 0
+expect:
+  should_find_issues: true
+skip_self_test: true
