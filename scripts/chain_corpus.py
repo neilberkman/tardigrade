@@ -165,11 +165,11 @@ def normalize_corpus(raw: Any) -> Dict[str, Any]:
     if raw.get("schema_version") != SCHEMA_VERSION:
         raise ChainCorpusError("unsupported chain corpus schema version")
     normalized = empty_corpus()
-    seen = set()
     for section in ("entries", "retired"):
         values = raw.get(section, [])
         if not isinstance(values, list):
             raise ChainCorpusError("chain corpus {} must be a list".format(section))
+        seen = set()
         for index, value in enumerate(values):
             entry = _normalize_entry(value, "{}[{}]".format(section, index))
             if entry["id"] in seen:
@@ -430,6 +430,57 @@ def _merge_candidate(existing: MutableMapping[str, Any], candidate: Mapping[str,
         existing["coverage_signature"] = candidate["coverage_signature"]
 
 
+def _deduplicate_contributions(values: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep one stable entry for each signature/state or coverage contribution."""
+    groups: List[Dict[str, Any]] = []
+    owners: Dict[tuple[str, str], int] = {}
+    for raw in sorted(values, key=lambda item: str(item.get("id") or "")):
+        entry = copy.deepcopy(dict(raw))
+        contribution_keys = []
+        signature = entry.get("signature")
+        state_identity = str(entry.get("state_identity") or "")
+        if signature and state_identity:
+            contribution_keys.append(("result", digest([signature, state_identity])))
+        if (
+            entry.get("coverage_signature")
+            and entry.get("last_outcome") != "fail"
+            and "failure" not in set(entry.get("purposes") or ())
+        ):
+            contribution_keys.append(("coverage", str(entry["coverage_signature"])))
+        matches = sorted({owners[key] for key in contribution_keys if key in owners})
+        if not matches:
+            group_index = len(groups)
+            groups.append(entry)
+        else:
+            group_index = matches[0]
+            target = groups[group_index]
+            _merge_candidate(target, entry)
+            target["ever_passed"] = bool(target.get("ever_passed")) or bool(
+                entry.get("ever_passed")
+            )
+            for field in ("pass_streak", "failure_streak"):
+                target[field] = max(int(target.get(field, 0)), int(entry.get(field, 0)))
+            # One entry can bridge a result and coverage group. Fold every
+            # matching group into the first and redirect its contribution keys.
+            for duplicate_index in reversed(matches[1:]):
+                duplicate = groups[duplicate_index]
+                _merge_candidate(target, duplicate)
+                target["ever_passed"] = bool(target.get("ever_passed")) or bool(
+                    duplicate.get("ever_passed")
+                )
+                for field in ("pass_streak", "failure_streak"):
+                    target[field] = max(
+                        int(target.get(field, 0)), int(duplicate.get(field, 0))
+                    )
+                groups[duplicate_index] = {}
+                for key, owner in list(owners.items()):
+                    if owner == duplicate_index:
+                        owners[key] = group_index
+        for key in contribution_keys:
+            owners[key] = group_index
+    return [entry for entry in groups if entry]
+
+
 def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                   replay_records: Sequence[Mapping[str, Any]], *, expected_outcome: str = "success",
                   retain_not_found_runs: int = 3, max_entries: int = 1000) -> tuple[Dict[str, Any], Dict[str, Any]]:
@@ -498,7 +549,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
 
     # Failure signatures are protected. Remaining entries are kept in stable
     # regression-first order until the configured bound is reached.
-    values = list(active.values())
+    values = _deduplicate_contributions(list(active.values()))
     protected_ids = set()
     signature_owner = {}
     for entry in sorted(values, key=lambda item: item["id"]):
@@ -572,7 +623,18 @@ def merge_deltas(deltas: Sequence[Mapping[str, Any]], *, retain_not_found_runs: 
             raise ChainCorpusError("chain corpus deltas disagree on expected outcome")
         for row in delta.get("rows") or ():
             search = row.get("recovery_state_search") or {}
-            key = str(search.get("state_identity") or canonical(search.get("chain") or {}))
+            identity = str(
+                search.get("state_identity") or canonical(search.get("chain") or {})
+            )
+            replay = row.get("corpus_replay") or {}
+            key = canonical({
+                "identity": identity,
+                "source": (
+                    "corpus:" + str(replay.get("entry_id") or "")
+                    if row.get("corpus_replay_step")
+                    else "exploration"
+                ),
+            })
             rows_by_state.setdefault(key, row)
         for record in delta.get("replay_records") or ():
             replay_by_entry.setdefault(str(record.get("entry_id") or ""), record)

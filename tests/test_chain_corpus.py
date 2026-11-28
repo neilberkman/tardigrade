@@ -212,6 +212,65 @@ def test_shard_deltas_merge_to_same_corpus_as_unsharded_rows():
     assert merged == whole
 
 
+def test_shard_merge_deduplicates_replay_records_and_live_rows():
+    keys = key_chain()
+    entry = corpus_entry(keys)
+    base = {"schema_version": 1, "entries": [entry], "retired": []}
+    replay_row = row(keys, entry=entry["id"])
+    replay_row["corpus_replay_step"] = True
+    discovered = row(
+        key_chain(function="new_exploration", indices=(3,)),
+        state=(replay_row["recovery_state_search"]["state_identity"]),
+    )
+    record = {
+        "entry_id": entry["id"], "status": "replayed",
+        "previous_outcome": "fail", "resolutions": [{"status": "exact"}],
+        "resolved_keys": keys,
+    }
+    whole, _ = update_corpus(base, [replay_row, discovered], [record])
+    merged, _ = merge_deltas([
+        make_delta(base, [replay_row, discovered], [record]),
+        make_delta(base, [replay_row], [record]),
+    ])
+    assert merged == whole
+
+
+def test_update_deduplicates_signature_state_and_coverage_contributions():
+    first = corpus_entry(key_chain(function="a", indices=(0,)))
+    duplicate = corpus_entry(key_chain(function="b", indices=(1,)))
+    coverage_a = corpus_entry(
+        key_chain(function="c", indices=(2,)), outcome="pass", purposes=["new_coverage"]
+    )
+    coverage_b = corpus_entry(
+        key_chain(function="d", indices=(3,)), outcome="pass", purposes=["new_coverage"]
+    )
+    coverage_a["state_identity"] = "b" * 64
+    coverage_b["state_identity"] = "c" * 64
+    coverage_a["coverage_signature"] = "coverage-one"
+    coverage_b["coverage_signature"] = "coverage-one"
+    corpus = {
+        "schema_version": 1,
+        "entries": [first, duplicate, coverage_a, coverage_b],
+        "retired": [],
+    }
+
+    updated, _ = update_corpus(corpus, [], [])
+    assert len(updated["entries"]) == 2
+    assert {tuple(entry["purposes"]) for entry in updated["entries"]} == {
+        ("failure",), ("new_coverage",)
+    }
+
+
+def test_retired_key_can_be_rediscovered_without_losing_retirement_record():
+    keys = key_chain()
+    active = corpus_entry(keys)
+    retired = dict(corpus_entry(keys), retired_reason="not_found_for_4_runs")
+    corpus = {"schema_version": 1, "entries": [active], "retired": [retired]}
+
+    text = corpus_text(corpus)
+    assert text.count(active["id"]) == 2
+
+
 def test_profile_corpus_policy_validates_budgets_strict_modes_and_seeds():
     config = ChainCorpusConfig(
         path="results/nightly-chains.yaml",
