@@ -456,6 +456,7 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
                 success_criteria:
                   vtor_in_slot: exec
                   image_hash: true
+                  image_hash_extent: slot
                   expected_image: exec
                 fault_sweep:
                   mode: runtime
@@ -465,7 +466,7 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
             profile = load_profile(profile_path)
             digests = profile._compute_image_digests(ROOT, {"exec": str(image)})
             robot_vars = profile.robot_vars(ROOT)
-            padded_size = 0x3000 - 4096
+            padded_size = 0x3000
             raw = image.read_bytes()
             zero_padded = raw + (b"\x00" * (padded_size - len(raw)))
             ff_padded = raw + (b"\xFF" * (padded_size - len(raw)))

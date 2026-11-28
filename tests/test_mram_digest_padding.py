@@ -219,7 +219,7 @@ def test_mram_backends_default_pad_byte_is_zero(
     """Without memory.erase_fill, MRAM backends (including mramTracker) pad with 0x00."""
     exec_img = tmp_path / "old.bin"
     staging_img = tmp_path / "update.bin"
-    exec_img.write_bytes(b"\x33" * 512)
+    exec_img.write_bytes(b"\x33" * 768)
     staging_img.write_bytes(b"\x44" * 512)
 
     profile_path = _write_profile(
@@ -236,8 +236,11 @@ def test_mram_backends_default_pad_byte_is_zero(
     assert profile.memory.erase_fill is None
     assert profile.image_pad_byte(ROOT) == 0x00
 
+    # No erase geometry: the digest covers the longest configured image, and
+    # the shorter one is padded up to it.
+    assert profile.image_hash_extents(ROOT)["exec"] == (768, "image_size")
     expected = hashlib.sha256(
-        staging_img.read_bytes() + b"\x00" * (0x1000 - 512)
+        staging_img.read_bytes() + b"\x00" * (768 - 512)
     ).hexdigest()
     assert profile._compute_image_digests(ROOT, profile.images)["staging"] == expected
     assert _build_mcuboot_state_slot_config(profile, ROOT)["pad_byte"] == 0x00
@@ -252,7 +255,7 @@ def test_non_mram_backends_default_pad_byte_is_ff(tmp_path: Path) -> None:
     """Without memory.erase_fill, non-MRAM backends still pad with 0xFF."""
     exec_img = tmp_path / "old.bin"
     staging_img = tmp_path / "update.bin"
-    exec_img.write_bytes(b"\x12" * 512)
+    exec_img.write_bytes(b"\x12" * 768)
     staging_img.write_bytes(b"\x34" * 512)
 
     # Also verify a directory path containing "mram" does not misclassify a non-MRAM platform.
@@ -266,9 +269,6 @@ def test_non_mram_backends_default_pad_byte_is_ff(tmp_path: Path) -> None:
         ("platforms/cortex_m0_nvm.repl", "nvm_ctrl", "state"),
         (str(plain_repl), "customFlash", "execute"),
     )
-    expected = hashlib.sha256(
-        staging_img.read_bytes() + b"\xFF" * (0x1000 - 512)
-    ).hexdigest()
 
     for idx, (platform_ref, backend_name, eval_mode) in enumerate(cases):
         profile_path = _write_profile(
@@ -284,6 +284,11 @@ def test_non_mram_backends_default_pad_byte_is_ff(tmp_path: Path) -> None:
         )
         profile = load_profile(profile_path, repo_root=ROOT)
         assert profile.image_pad_byte(ROOT) == 0xFF
+        extent, _source = profile.image_hash_extents(ROOT)["exec"]
+        assert extent > 512
+        expected = hashlib.sha256(
+            staging_img.read_bytes() + b"\xFF" * (extent - 512)
+        ).hexdigest()
         assert profile._compute_image_digests(ROOT, profile.images)["staging"] == expected
         assert _build_mcuboot_state_slot_config(profile, ROOT)["pad_byte"] == 0xFF
         assert _image_digest_for_evidence(profile, ROOT, "staging") == expected

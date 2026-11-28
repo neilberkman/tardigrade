@@ -295,17 +295,17 @@ class SlotHashExtentTest(unittest.TestCase):
             digests = profile._compute_image_digests(ROOT, {"staging": str(image_file)})
             self.assertEqual(digests["staging"], expected_digest)
 
-    def test_fallback_4096_path_when_neither_header_nor_sector_geometry_available(self) -> None:
+    def test_whole_slot_path_when_neither_header_nor_sector_geometry_nor_host_extent_available(self) -> None:
         slot_base = 0x10002000
         slot_size = 0x6000
-        expected_extent = slot_size - 4096
-        raw_image = bytearray([0x77] * expected_extent)
+        expected_extent = slot_size
+        raw_image = bytearray([0x77] * (slot_size - 4096))
         struct.pack_into("<II", raw_image, 0, 0x20004000, slot_base + 0x81)
-        expected_digest = hashlib.sha256(raw_image).hexdigest()
 
         slot_flash = bytearray([0xFF] * slot_size)
         slot_flash[: len(raw_image)] = raw_image
         slot_flash[slot_size - 16] = 0x01
+        expected_digest = hashlib.sha256(slot_flash).hexdigest()
 
         logs: list[str] = []
         ns = _runtime_functions(
@@ -323,25 +323,25 @@ class SlotHashExtentTest(unittest.TestCase):
         )
 
         extent, path_name = ns["resolve_slot_hash_extent"](slot_base, slot_size)
-        self.assertEqual(path_name, "fallback_4096")
+        self.assertEqual(path_name, "slot")
         self.assertEqual(extent, expected_extent)
         self.assertEqual(ns["compute_slot_hash"]("exec"), expected_digest)
         self.assertTrue(
-            any("path=fallback_4096" in entry and "extent=0x5000" in entry for entry in logs),
+            any("path=slot" in entry and "extent=0x6000" in entry for entry in logs),
             logs,
         )
 
         loader_extent, loader_path = loader_resolve_slot_hash_extent(
             bytes(slot_flash), slot_size, slot_base=slot_base
         )
-        self.assertEqual(loader_path, "fallback_4096")
+        self.assertEqual(loader_path, "slot")
         self.assertEqual(loader_extent, expected_extent)
 
         evaluator = _load_state_evaluator()
         eval_extent, eval_path = evaluator.resolve_slot_hash_extent(
             bytes(slot_flash), slot_size=slot_size, slot_base=slot_base
         )
-        self.assertEqual(eval_path, "fallback_4096")
+        self.assertEqual(eval_path, "slot")
         self.assertEqual(eval_extent, expected_extent)
         self.assertEqual(
             evaluator._hash_slot_bytes(
