@@ -96,6 +96,7 @@ ${IMAGE_HASH_EXTENTS}          ${EMPTY}
 ${IMAGE_EXEC_SHA256}           ${EMPTY}
 ${IMAGE_STAGING_SHA256}        ${EMPTY}
 ${EXPECTED_EXEC_SHA256}        ${EMPTY}
+${PREVIOUS_IMAGE_SHA256}        ${EMPTY}
 ${EXPECTED_IMAGE_NAME}         ${EMPTY}
 ${ALLOWED_IMAGE_HASHES_B64}    ${EMPTY}
 ${APPROVED_IMAGE_RUNNING_B64}    ${EMPTY}
@@ -335,6 +336,7 @@ Run Runtime Fault Point
     Execute Command    $image_exec_sha256="${IMAGE_EXEC_SHA256}"
     Execute Command    $image_staging_sha256="${IMAGE_STAGING_SHA256}"
     Execute Command    $expected_exec_sha256="${EXPECTED_EXEC_SHA256}"
+    Execute Command    $previous_image_sha256="${PREVIOUS_IMAGE_SHA256}"
     Execute Command    $expected_image_name="${EXPECTED_IMAGE_NAME}"
     Execute Command    $allowed_image_hashes_b64="${ALLOWED_IMAGE_HASHES_B64}"
     Execute Command    $approved_image_running_b64="${APPROVED_IMAGE_RUNNING_B64}"

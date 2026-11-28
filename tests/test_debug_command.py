@@ -1160,3 +1160,71 @@ def test_resolve_external_nvm_and_shard_edge_targets(tmp_path):
     assert peer_target.fault_type_code == "p2:4:1:w:e"
 
 
+def test_debug_resolves_previous_image_finding_and_emits_previous_image_hash(tmp_path):
+    profile_path = ROOT / "profiles/mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_critical.yaml"
+    report = {
+        "profile": "mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_critical",
+        "profile_path": str(profile_path),
+        "verdict": "FAIL",
+        "control_result": {
+            "is_control": True,
+            "fault_at": -1,
+            "fault_requested": -1,
+            "fault_type": "control",
+            "fault_injected": False,
+            "boot_outcome": "previous_image",
+            "boot_slot": "exec",
+            "actual_writes": 0,
+            "signals": {"previous_image_evidence": "matched"},
+        },
+        "runtime_sweep_results": [
+            {
+                "fault_at": 1,
+                "fault_requested": 1,
+                "fault_type": "w",
+                "fault_injected": True,
+                "fault_address": "0x10100100",
+                "boot_outcome": "previous_image",
+                "boot_slot": "exec",
+                "actual_writes": 1,
+                "signals": {"previous_image_evidence": "matched"},
+            }
+        ],
+    }
+    report_path = tmp_path / "previous_image_report.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+
+    fault_target = resolve_debug_target(
+        report=report_path,
+        point="w[1]",
+        stop_at="recovery-reset",
+        repo_root=ROOT,
+    )
+    assert fault_target.expected_outcome == "previous_image"
+    assert fault_target.expected_fault_class == "previous_image"
+    robot_vars, cleanup_vars = build_debug_robot_vars(
+        fault_target,
+        stop_at="recovery-reset",
+        port=3333,
+        ready_file=tmp_path / "ready.json",
+        timeout_s=60,
+        repo_root=ROOT,
+    )
+    try:
+        vars_map = dict(item.split(":", 1) for item in robot_vars if ":" in item)
+        assert vars_map.get("PREVIOUS_IMAGE_SHA256")
+        assert vars_map["PREVIOUS_IMAGE_SHA256"] == vars_map["IMAGE_EXEC_SHA256"]
+    finally:
+        debug_point._cleanup_generated_robot_vars(cleanup_vars)
+
+    ctrl_target = resolve_debug_target(
+        report=report_path,
+        point="control",
+        stop_at="recovery-reset",
+        repo_root=ROOT,
+    )
+    assert ctrl_target.expected_outcome == "previous_image"
+    assert ctrl_target.expected_fault_class == "previous_image"
+
+
+

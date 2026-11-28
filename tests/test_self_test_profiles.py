@@ -1053,7 +1053,7 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
                 raw = yaml.safe_load(
                     (ROOT / "profiles" / name).read_text(encoding="utf-8")
                 )
-                self.assertEqual(raw["expect"]["control_outcome"], "wrong_image")
+                self.assertEqual(raw["expect"]["control_outcome"], "previous_image")
                 self.assertTrue(raw["expect"]["allow_control_only_issues"])
 
 

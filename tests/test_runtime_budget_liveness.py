@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "scripts" / "run_runtime_fault_sweep.py"
+sys.path.insert(0, str(RUNTIME.parent))
+import boot_outcomes
+
 ALLOWED_HASH = "11" * 32
 UNKNOWN_HASH = "22" * 32
 
@@ -57,6 +61,8 @@ def _runtime_evaluator():
         "image_staging_sha256": "",
         "success_marker_addr": 0,
         "success_marker_value": 0,
+        "sram_start": 0x20000000,
+        "sram_end": 0x20002000,
         "security_anti_rollback": False,
         "success_otadata_expect": {},
         "success_otadata_expect_scope": "all",
@@ -73,6 +79,8 @@ def _runtime_evaluator():
         "boot_outcome_after_stop": lambda outcome, _reason: outcome,
         "fmt_u32": lambda value: "0x{:08X}".format(value & 0xFFFFFFFF),
         "as_int": int,
+        "PREVIOUS_IMAGE_EXPLANATION": getattr(boot_outcomes, "PREVIOUS_IMAGE_EXPLANATION", ""),
+        "resolve_slot_hash_extent": lambda _base, _size: (0x800, "test_extent"),
     }
     exec(
         compile(ast.Module(body=selected, type_ignores=[]), str(RUNTIME), "exec"),
@@ -80,6 +88,108 @@ def _runtime_evaluator():
         namespace,
     )
     return namespace["evaluate_boot_outcome"], state
+
+
+def test_intact_previous_image_is_distinct_until_it_is_allowed() -> None:
+    evaluate, state = _runtime_evaluator()
+    evaluate.__globals__["image_exec_sha256"] = UNKNOWN_HASH
+    state["image_hash"] = UNKNOWN_HASH
+
+    outcome, slot, signals = evaluate(0x1000, 0x1101)
+    assert (outcome, slot) == ("previous_image", "exec")
+    assert signals["previous_image_evidence"] == "matched"
+    assert "intact" in signals["failure_reason"]
+    assert "success_criteria.allowed_images" in signals["failure_reason"]
+
+    evaluate.__globals__["allowed_image_hashes"].append({"name": "exec", "sha256": UNKNOWN_HASH})
+    assert evaluate(0x1000, 0x1101)[0] == "success"
+
+
+def test_mixed_image_keeps_wrong_image_with_digest_evidence() -> None:
+    evaluate, state = _runtime_evaluator()
+    evaluate.__globals__["image_exec_sha256"] = "33" * 32
+    state["image_hash"] = UNKNOWN_HASH
+
+    outcome, _, signals = evaluate(0x1000, 0x1101)
+    assert outcome == "wrong_image"
+    assert signals["previous_image_evidence"] == "different"
+
+
+def test_marker_mismatch_marks_previous_image_evidence_unavailable() -> None:
+    evaluate, _ = _runtime_evaluator()
+    evaluate.__globals__.update(
+        success_image_hash=False,
+        success_marker_addr=0x1100,
+        success_marker_value=2,
+        bus=type("Bus", (), {"ReadDoubleWord": lambda self, address: 1})(),
+    )
+
+    outcome, _, signals = evaluate(0x1000, 0x1101)
+    assert outcome == "wrong_image"
+    assert signals["previous_image_evidence"] == "unavailable"
+
+
+def test_previous_image_digest_requires_execution_inside_its_extent() -> None:
+    evaluate, state = _runtime_evaluator()
+    evaluate.__globals__["image_exec_sha256"] = UNKNOWN_HASH
+    state["image_hash"] = UNKNOWN_HASH
+
+    outcome, _, signals = evaluate(0x1000, 0x1901)
+    assert outcome == "wrong_image"
+    assert signals["previous_image_evidence"] == "matched"
+
+
+def test_image_scoped_checks_keep_their_reason_for_an_unmatched_image() -> None:
+    scoped = {"memory_checks": [{"image": "allowed", "address": 0x20000000, "expected": 1}]}
+
+    evaluate, state = _runtime_evaluator()
+    evaluate.__globals__.update(
+        image_exec_sha256=UNKNOWN_HASH, success_checks_config=scoped,
+        evaluate_structured_success_checks=lambda _image=None: state["structured"],
+    )
+    state["image_hash"] = UNKNOWN_HASH
+    outcome, _, signals = evaluate(0x1000, 0x1101)
+    assert outcome == "previous_image"
+    assert signals["failure_reason"].startswith(
+        "image-scoped checks require an allowed image digest match. The previous image booted intact."
+    )
+
+    evaluate, state = _runtime_evaluator()
+    evaluate.__globals__.update(
+        image_exec_sha256="33" * 32, success_checks_config=scoped,
+        evaluate_structured_success_checks=lambda _image=None: state["structured"],
+    )
+    state["image_hash"] = UNKNOWN_HASH
+    outcome, _, signals = evaluate(0x1000, 0x1101)
+    assert outcome == "wrong_image"
+    assert signals["previous_image_evidence"] == "different"
+    assert signals["failure_reason"] == "image-scoped checks require an allowed image digest match"
+
+
+def test_revert_trial_image_is_distinct_from_declared_previous_image() -> None:
+    evaluate, state = _runtime_evaluator()
+    evaluate.__globals__.update(
+        image_exec_sha256=UNKNOWN_HASH,
+        previous_image_sha256=ALLOWED_HASH,
+    )
+    state["image_hash"] = UNKNOWN_HASH
+
+    outcome, _, signals = evaluate(0x1000, 0x1101)
+    assert outcome == "wrong_image"
+    assert signals["previous_image_evidence"] == "different"
+
+    evaluate, state = _runtime_evaluator()
+    evaluate.__globals__.update(
+        image_exec_sha256=UNKNOWN_HASH,
+        success_marker_addr=0x1014,
+        success_marker_value=1,
+        bus=type("Bus", (), {"ReadDoubleWord": lambda self, address: 2})(),
+    )
+    state["image_hash"] = UNKNOWN_HASH
+
+    outcome, _, signals = evaluate(0x1000, 0x1101)
+    assert outcome == "wrong_image"
+    assert signals["previous_image_evidence"] == "matched"
 
 
 def _evaluate(*, fault_injected=False, status=None, vtor=0x1000, pc=0x1101):

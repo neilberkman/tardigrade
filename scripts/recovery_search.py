@@ -3018,7 +3018,7 @@ class RecoveryStateExplorer(object):
                 status = "pass"
             elif outcome in (
                 "no_boot", "hard_fault", "bus_fault", "wrong_pc",
-                "misaligned_vtor", "wrong_image", "memory_checks_unmet",
+                "misaligned_vtor", "wrong_image", "previous_image", "memory_checks_unmet",
             ):
                 status = "failure"
             records.append((row, search_cut_paths(row), status))

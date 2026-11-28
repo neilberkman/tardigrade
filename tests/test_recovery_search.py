@@ -2033,3 +2033,32 @@ def test_best_first_sharded_merge_matches_unsharded():
         merged["summary"]["runtime_sweep"]["recovery_state_search"]
         == single_summary
     )
+
+
+def test_state_search_treats_previous_image_as_failure_for_sibling_comparison():
+    writes = [_write(1, 0, 0x10), _write(2, 1, 0x20)]
+
+    def boot(state, chain, generation):
+        index = chain[-1]["operation_index"]
+        return {
+            "boot_outcome": ("success", "previous_image")[index],
+            "fault_class": ("recoverable", "previous_image")[index],
+        }, []
+
+    explorer = RecoveryStateExplorer(
+        PersistentState.from_bytes(b"abcd"),
+        merge_operation_traces(writes, []),
+        first_cuts=(0, 1),
+        max_cuts=1,
+        max_new_states=2,
+        max_wall_time_s=10,
+        clock=lambda: 1,
+        boot_state=boot,
+    )
+    rows, _ = explorer.run()
+    explorer.compare_boot_snapshots()
+    good, prev = rows
+    assert prev["boot_outcome"] == "previous_image"
+    comparison = prev["_sibling_snapshot_comparison"]
+    assert comparison["sibling"] == good["recovery_state_search"]["state_identity"]
+    assert comparison["comparison"]["ranges"]

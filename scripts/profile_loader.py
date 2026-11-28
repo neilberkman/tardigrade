@@ -1046,6 +1046,7 @@ class SuccessCriteria:
         "terminal_after_reset",
         "allow_fault_after_success",
         "approved_image_running",
+        "previous_image",
     )
 
     def __init__(
@@ -1071,6 +1072,7 @@ class SuccessCriteria:
         vector_table_offset_source: Optional[str] = None,
         approved_image_running: Optional[ApprovedImageRunning] = None,
         image_hash_extent: Union[int, str] = "auto",
+        previous_image: Optional[str] = None,
     ) -> None:
         self.image_hash_extent = parse_image_hash_extent(image_hash_extent)
         self.vtor_in_slot = vtor_in_slot
@@ -1103,6 +1105,7 @@ class SuccessCriteria:
         self.terminal_after_reset = bool(terminal_after_reset)
         self.allow_fault_after_success = bool(allow_fault_after_success)
         self.approved_image_running = approved_image_running
+        self.previous_image = previous_image
 
     @property
     def has_image_scoped_checks(self) -> bool:
@@ -4385,6 +4388,7 @@ class ProfileConfig:
             ),
             "image_exec_sha256": digests.get("exec", ""),
             "image_staging_sha256": digests.get("staging", ""),
+            "previous_image_sha256": digests.get(criteria.previous_image or "exec", ""),
             "expected_exec_sha256": expected_exec_sha256,
             "otadata_expect": criteria.otadata_expect,
             "otadata_expect_scope": criteria.otadata_expect_scope or "always",
@@ -5052,6 +5056,9 @@ class ProfileConfig:
             if sc.image_hash_slot:
                 vars_list.append("SUCCESS_IMAGE_HASH_SLOT:{}".format(sc.image_hash_slot))
             image_digests = self._compute_image_digests(repo_root, self.images, sc)
+            vars_list.append("PREVIOUS_IMAGE_SHA256:{}".format(
+                image_digests.get(sc.previous_image or "exec", "")
+            ))
             for img_name, digest in image_digests.items():
                 vars_list.append("IMAGE_{}_SHA256:{}".format(img_name.upper(), digest))
             # expected_image: which image should be in exec after a successful operation.
@@ -5966,6 +5973,13 @@ def _parse_success_criteria(raw: Optional[Dict[str, Any]]) -> SuccessCriteria:
                     "success_criteria.{}[{}].symbol={!r} requires "
                     "success_criteria.allowed_images".format(kind, index, check.symbol)
                 )
+    previous_image = raw.get("previous_image")
+    if previous_image is not None:
+        if not isinstance(previous_image, str) or not previous_image.strip():
+            raise ProfileError("success_criteria.previous_image: expected a non-empty image name")
+        if not image_hash:
+            raise ProfileError("success_criteria.previous_image requires success_criteria.image_hash: true")
+        previous_image = previous_image.strip()
     return SuccessCriteria(
         vtor_in_slot=raw.get("vtor_in_slot"),
         vector_table_offset=(
@@ -5984,6 +5998,7 @@ def _parse_success_criteria(raw: Optional[Dict[str, Any]]) -> SuccessCriteria:
         image_hash=image_hash,
         expected_image=raw.get("expected_image"),
         allowed_images=allowed_images,
+        previous_image=previous_image,
         image_hash_slot=raw.get("image_hash_slot"),
         image_hash_extent=parse_image_hash_extent(raw.get("image_hash_extent")),
         otadata_expect=_parse_otadata_expect(raw.get("otadata_expect")),
@@ -6018,6 +6033,12 @@ def _validate_success_image_names(
     images: Dict[str, str],
     context: str,
 ) -> None:
+    if criteria.previous_image is not None and criteria.previous_image not in images:
+        raise ProfileError(
+            "{}.previous_image={!r} is not present in the effective images mapping".format(
+                context, criteria.previous_image
+            )
+        )
     names = list(criteria.allowed_images)
     if criteria.expected_image:
         names.append(str(criteria.expected_image))
@@ -10272,6 +10293,7 @@ _STRICT_SUCCESS_CRITERIA_KEYS = frozenset(
     {
         "vtor_in_slot", "vector_table_offset", "pc_in_slot", "marker_address",
         "marker_value", "image_hash", "expected_image", "allowed_images",
+        "previous_image",
         "image_hash_slot", "image_hash_extent",
         "otadata_expect", "otadata_expect_scope", "bootloader_integrity",
         "config_checks", "boot_register_values", "max_reset_vector_offset",
@@ -11401,6 +11423,7 @@ def _load_profile(
     # exists in the current declaration.
     if (
         success_criteria.allowed_images
+        or success_criteria.previous_image is not None
         or success_criteria.approved_image_running is not None
     ):
         _validate_success_image_names(
@@ -11968,6 +11991,7 @@ def main() -> int:
         "image_hash": profile.success_criteria.image_hash,
         "expected_image": profile.success_criteria.expected_image,
         "allowed_images": profile.success_criteria.allowed_images,
+        "previous_image": profile.success_criteria.previous_image or "exec",
         "image_hash_slot": profile.success_criteria.image_hash_slot,
         "image_hash_extent": profile.success_criteria.image_hash_extent,
         "terminal_after_reset": profile.success_criteria.terminal_after_reset,

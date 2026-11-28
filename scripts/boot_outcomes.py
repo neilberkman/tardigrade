@@ -7,6 +7,7 @@ DEVICE_BOOT_OUTCOMES = frozenset(
         "memory_checks_unmet",
         "misaligned_vtor",
         "no_boot",
+        "previous_image",
         "success",
         "wrong_image",
         "wrong_pc",
@@ -14,6 +15,11 @@ DEVICE_BOOT_OUTCOMES = frozenset(
 )
 RUNNER_STATUS_OUTCOMES = frozenset({"infra_error", "skipped", "timeout"})
 SUPPORTED_BOOT_OUTCOMES = DEVICE_BOOT_OUTCOMES | RUNNER_STATUS_OUTCOMES
+
+PREVIOUS_IMAGE_EXPLANATION = (
+    "The previous image booted intact. Include it in the profile's allowed images "
+    "(success_criteria.allowed_images) to accept it."
+)
 
 
 def boot_outcome_after_stop(boot_outcome, stop_reason):

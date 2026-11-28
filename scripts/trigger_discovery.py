@@ -1106,7 +1106,7 @@ def _calibration_matches_expected_boot(data: Dict[str, Any]) -> bool:
         return True
     if signals.get("expectations_met") is False:
         return False
-    if str(data.get("boot_outcome") or "").strip().lower() == "wrong_image":
+    if str(data.get("boot_outcome") or "").strip().lower() in {"wrong_image", "previous_image"}:
         return False
     return True
 

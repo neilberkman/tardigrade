@@ -13,6 +13,7 @@ _CONCRETE_TERMINAL_BOOT_OUTCOMES = frozenset(
     {
         "success",
         "wrong_image",
+        "previous_image",
         "memory_checks_unmet",
         "hard_fault",
         "bus_fault",
@@ -26,8 +27,8 @@ _CONCRETE_TERMINAL_BOOT_OUTCOMES = frozenset(
 )
 
 # Terminal boot failure outcomes that turn a successful initial boot into a
-# failure when observed on a follow-up cycle.  ``success`` and ``wrong_image``
-# are intentionally excluded so an unconfirmed slot or image revert retains
+# failure when observed on a follow-up cycle. Image mismatches are
+# intentionally excluded so an unconfirmed slot or image revert retains
 # ``changed_unconfirmed`` / rollback treatment.
 _FAILURE_BOOT_OUTCOMES = frozenset(
     {

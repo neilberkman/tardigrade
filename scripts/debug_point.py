@@ -521,6 +521,7 @@ def _row_to_execution_spec(row: dict[str, Any], point_name: str, point_kind: str
 
     if row.get("is_control") or str(row.get("fault_type") or "") == "control" or int(row.get("fault_at", 0)) < 0:
         outcome, _ = _effective_boot_result(row)
+        fault_class = row.get("fault_class") or classify_failure_class(row)
         return {
             "point_name": point_name,
             "point_kind": "control",
@@ -532,7 +533,7 @@ def _row_to_execution_spec(row: dict[str, Any], point_name: str, point_kind: str
             "state_search_gated": False,
             "include_erase_fault_points": False,
             "expected_outcome": str(outcome) if outcome else None,
-            "expected_fault_class": str(row.get("fault_class") or "") or None,
+            "expected_fault_class": str(fault_class) if fault_class else None,
             "row": row,
         }
 

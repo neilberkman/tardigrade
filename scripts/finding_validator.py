@@ -65,7 +65,7 @@ def _security_property(result: Dict[str, Any], expected_outcome: str) -> str:
     outcome = str(eff_outcome or "unknown").strip().lower()
     if result_is_brick(result):
         return "availability"
-    if outcome == "wrong_image":
+    if outcome in {"wrong_image", "previous_image"}:
         return "rollback_integrity"
     if outcome in {"rollback_accepted", "toctou_corruption"}:
         return "auth_integrity"

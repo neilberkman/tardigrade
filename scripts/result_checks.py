@@ -564,6 +564,8 @@ def annotate_result_checks(
             result["matched_image"] = signals.get("matched_image")
         if isinstance(signals, dict) and signals.get("matched_allowed_image") is not None:
             result["matched_allowed_image"] = signals.get("matched_allowed_image")
+        if isinstance(signals, dict) and signals.get("previous_image_evidence") is not None:
+            result["previous_image_evidence"] = signals.get("previous_image_evidence")
         if isinstance(signals, dict) and isinstance(signals.get("success_checks"), dict):
             result.setdefault("criteria_observations", signals["success_checks"])
             result["success_checks"] = signals["success_checks"]

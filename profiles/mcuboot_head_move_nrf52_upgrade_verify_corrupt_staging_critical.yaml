@@ -29,7 +29,7 @@ success_criteria:
   expected_image: staging
 expect:
   should_find_issues: false
-  control_outcome: wrong_image
+  control_outcome: previous_image
   allow_control_only_issues: true
 fault_sweep:
   mode: runtime

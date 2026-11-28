@@ -315,7 +315,7 @@ def is_instruction_skip_nonsecurity_wrong_image(result: Dict[str, Any]) -> bool:
     if _base_fault_type_code(result) != "i":
         return False
     eff_outcome, _ = _effective_boot_result(result)
-    if str(eff_outcome or "unknown").strip().lower() != "wrong_image":
+    if str(eff_outcome or "unknown").strip().lower() not in {"wrong_image", "previous_image"}:
         return False
 
     signals = _effective_boot_signals(result)
@@ -622,8 +622,8 @@ def is_resilient_rollback(result: Dict[str, Any]) -> bool:
     A resilient rollback is when:
     - A fault was injected (fault_injected is True)
     - The device booted successfully (raw/initial boot_outcome is "success")
-    - The final boot outcome is "wrong_image" (booted original firmware, not the
-      expected post-update image)
+    - The final boot outcome is "previous_image" or the legacy
+      "wrong_image" outcome for an image mismatch after the initial success.
 
     This is correct bootloader behavior: the bootloader detected the corrupted
     update and fell back to the known-good image.
@@ -636,7 +636,7 @@ def is_resilient_rollback(result: Dict[str, Any]) -> bool:
         return False
     eff_outcome, _ = _effective_boot_result(result)
     eff_outcome = str(eff_outcome or "unknown").strip().lower()
-    return eff_outcome == "wrong_image"
+    return eff_outcome in {"wrong_image", "previous_image"}
 
 
 def result_recovered_after_failure(
@@ -698,7 +698,7 @@ def result_recovered_after_failure(
         return True
     if initial_outcome == "bus_fault" and rc_injection_availability_model(result):
         return True
-    if initial_outcome == "wrong_image" and initial_slot == _normalize_slot_name(eff_slot):
+    if initial_outcome in {"wrong_image", "previous_image"} and initial_slot == _normalize_slot_name(eff_slot):
         init_signals = _initial_boot_signals(result)
         if (
             init_signals.get("memory_checks_ok") is False
@@ -846,7 +846,12 @@ def classify_issue_category(
     if not reasons:
         return None
     reason_set = set(reasons)
-    if result_is_brick(result) or bool(reason_set & _BOOT_MISMATCH_ISSUE_REASONS):
+    if result_is_brick(result):
+        return "boot_mismatch"
+    if reason_set & _BOOT_MISMATCH_ISSUE_REASONS:
+        outcome, _ = _effective_boot_result(result)
+        if outcome == "previous_image":
+            return "previous_image"
         return "boot_mismatch"
     if "recovered_after_failure" in reason_set:
         return "recovered_after_failure"
@@ -998,6 +1003,7 @@ def classify_failure_class(result: Dict[str, Any]) -> str:
 
     Recognized classes:
       - recoverable: device booted successfully after fault
+      - previous_image: device booted the intact pre-update image
       - wrong_image: device booted the wrong firmware image
       - silent_corruption: device booted but image integrity is unknown
       - unrecoverable: device bricked (no boot, hard fault, etc.)
@@ -1008,6 +1014,8 @@ def classify_failure_class(result: Dict[str, Any]) -> str:
     eff_outcome, _ = _effective_boot_result(result)
     eff_outcome_norm = str(eff_outcome or "unknown").strip().lower()
     raw = str(result.get("fault_class", "") or "").strip().lower()
+    if raw == "wrong_image" and eff_outcome_norm == "previous_image":
+        raw = "previous_image"
     if (
         raw
         and not (availability_rc and raw == "safe_dos")
@@ -1082,6 +1090,10 @@ def classify_failure_class(result: Dict[str, Any]) -> str:
         return "memory_checks_unmet"
     if outcome == "bus_fault":
         return "unrecoverable" if availability_rc else "safe_dos"
+    if outcome == "previous_image":
+        if is_resilient_rollback(result):
+            return "resilient_rollback"
+        return "previous_image"
     if outcome == "wrong_image":
         if is_resilient_rollback(result):
             return "resilient_rollback"
@@ -1138,7 +1150,10 @@ def _interesting_multi_fault_points(
     point was selected (brick, wrong_image, semantic assertion failure,
     invariant violation, or generic boot-outcome mismatch).
     """
-    _REASON_SEVERITY = {"brick": 0, "wrong_image": 1, "semantic": 2, "invariant": 3, "issue": 4}
+    _REASON_SEVERITY = {
+        "brick": 0, "wrong_image": 1, "previous_image": 1,
+        "semantic": 2, "invariant": 3, "issue": 4,
+    }
     points: Dict[int, InterestingPoint] = {}
     point_types: Dict[int, set] = {}
     for result in results:
@@ -1154,8 +1169,8 @@ def _interesting_multi_fault_points(
                 # Determine the most specific reason.
                 if result_is_brick(result):
                     reason = "brick"
-                elif eff_outcome_str == "wrong_image":
-                    reason = "wrong_image"
+                elif eff_outcome_str in {"wrong_image", "previous_image"}:
+                    reason = eff_outcome_str
                 elif result.get("semantic_assertion_failures"):
                     reason = "semantic"
                 elif result.get("invariant_violations"):

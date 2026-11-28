@@ -128,6 +128,28 @@ class AllowedImagesProfileTests(unittest.TestCase):
                 with self.assertRaisesRegex(ProfileError, message):
                     load_profile(path, strict=True)
 
+    def test_explicit_previous_image_uses_the_declared_reference(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = self._profile(
+                root,
+                """
+                vtor_in_slot: exec
+                image_hash: true
+                expected_image: staging
+                previous_image: staging
+                """,
+            )
+            profile = load_profile(path, strict=True)
+            variables = dict(item.split(":", 1) for item in profile.robot_vars(root))
+            digest = variables["PREVIOUS_IMAGE_SHA256"]
+            self.assertEqual(digest, variables["IMAGE_STAGING_SHA256"])
+            self.assertNotEqual(digest, variables["IMAGE_EXEC_SHA256"])
+
+            path.write_text(path.read_text().replace("previous_image: staging", "previous_image: missing"))
+            with self.assertRaisesRegex(ProfileError, "previous_image.*not present"):
+                load_profile(path, strict=True)
+
     def test_calibration_stop_parses_and_emits_runtime_variables(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = self._profile(

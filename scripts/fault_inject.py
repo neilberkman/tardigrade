@@ -414,7 +414,7 @@ def classify_multi_component_outcome(
         outcomes[name] = outcome
 
     all_success = all(o in success_outcomes for o in outcomes.values())
-    failed_outcomes = brick_outcomes | {"wrong_image", "memory_checks_unmet"}
+    failed_outcomes = brick_outcomes | {"wrong_image", "previous_image", "memory_checks_unmet"}
     all_failed = all(o in failed_outcomes for o in outcomes.values())
     any_success = any(o in success_outcomes for o in outcomes.values())
     any_failed = any(o in failed_outcomes for o in outcomes.values())

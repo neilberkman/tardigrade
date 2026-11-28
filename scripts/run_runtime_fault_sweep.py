@@ -31,6 +31,7 @@ from boundary_snapshot import (
 from boundary_reserved import BOUNDARY_RESERVED_VARIABLES
 from boot_outcomes import boot_outcome_after_stop, count_followup_boot_cycles
 from flash_wear import FAILURE_MODELS, RATED_ENDURANCE, wear_counts, wear_failure
+from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION
 from writeback_reconstruction import (
     AmbiguousWriteEvent,
     ERASE_TRACE_CSV_HEADERS,
@@ -2182,6 +2183,7 @@ image_exec_sha256 = str(monitor.GetVariable('image_exec_sha256')).strip()
 image_staging_sha256 = str(monitor.GetVariable('image_staging_sha256')).strip()
 expected_exec_sha256 = str(monitor.GetVariable('expected_exec_sha256')).strip()
 expected_image_name = get_optional_var('expected_image_name', '')
+previous_image_sha256 = get_optional_var('previous_image_sha256', '') or image_exec_sha256
 image_pad_byte = get_optional_int_var('image_pad_byte', None)
 if image_pad_byte is not None and not (0 <= image_pad_byte <= 0xFF):
     raise RuntimeError('image_pad_byte must be 0x00-0xFF, got {}'.format(image_pad_byte))
@@ -2554,6 +2556,7 @@ _base_phase_context = {
         'image_hash_extents': dict(image_hash_extents),
         'image_exec_sha256': image_exec_sha256,
         'image_staging_sha256': image_staging_sha256,
+        'previous_image_sha256': previous_image_sha256,
         'expected_exec_sha256': expected_exec_sha256,
         'expected_image': expected_image_name,
         'allowed_image_hashes': list(allowed_image_hashes),
@@ -2572,6 +2575,7 @@ def _apply_phase_context(phase=None):
     global success_marker_addr, success_marker_value
     global success_image_hash, success_image_hash_slot, image_hash_extents
     global image_exec_sha256, image_staging_sha256, expected_exec_sha256
+    global previous_image_sha256
     global expected_image_name, allowed_image_hashes, approved_image_running_config
     global success_otadata_expect, success_otadata_expect_scope
     global success_allow_fault_after_success
@@ -2619,6 +2623,7 @@ def _apply_phase_context(phase=None):
     image_staging_sha256 = str(
         criteria.get('image_staging_sha256', _base_phase_context['success_criteria']['image_staging_sha256']) or ''
     ).strip()
+    previous_image_sha256 = str(criteria.get('previous_image_sha256', image_exec_sha256) or '').strip()
     expected_exec_sha256 = str(
         criteria.get('expected_exec_sha256', _base_phase_context['success_criteria']['expected_exec_sha256']) or ''
     ).strip()
@@ -3173,6 +3178,8 @@ def annotate_boot_span_result(result):
     if isinstance(signals, dict):
         if signals.get('matched_allowed_image') is not None:
             result['matched_allowed_image'] = signals['matched_allowed_image']
+        if signals.get('previous_image_evidence') is not None:
+            result['previous_image_evidence'] = signals['previous_image_evidence']
         observations = signals.get('success_checks')
         if isinstance(observations, dict):
             result['criteria_observations'] = observations
@@ -9467,9 +9474,9 @@ def _run_clean_update_phase(phase, phase_index):
 
     # Defensive final content check after follow-up cycles so an unexpected
     # rollback inside a clean update_sequence phase cannot slip past.
+    final_image_evidence = None
     if final_outcome == 'success' and success_image_hash and (allowed_image_hashes or expected_exec_sha256):
         from success_checks import match_allowed_image
-
         hash_slot = success_image_hash_slot if success_image_hash_slot not in ('', 'any') else final_slot
         actual_hash = compute_slot_hash(hash_slot)
         if allowed_image_hashes:
@@ -9479,7 +9486,12 @@ def _run_clean_update_phase(phase, phase_index):
         if not final_hash_ok:
             log('update_phase {}: content verification FAILED after followup cycles '
                 '(expected={}, actual={})'.format(phase_name, expected_exec_sha256[:16], actual_hash[:16]))
-            final_outcome = 'wrong_image'
+            observed_outcome, _, final_signals = evaluate_boot_outcome(
+                as_int(bus.ReadDoubleWord(0xE000ED08)),
+                as_int(cpu_ref.GetRegisterUnsafe(15)),
+            )
+            final_outcome = 'previous_image' if observed_outcome == 'previous_image' else 'wrong_image'
+            final_image_evidence = final_signals.get('previous_image_evidence', 'unavailable')
 
     # The final follow-up cycle is the durable observation for this clean
     # transaction.  Retain it for cross-transaction state isolation checks.
@@ -9508,6 +9520,10 @@ def _run_clean_update_phase(phase, phase_index):
         'multi_boot_analysis': multi_boot_analysis,
         'semantic_state': phase_semantic_state,
     }
+    if final_image_evidence is not None:
+        result['previous_image_evidence'] = final_image_evidence
+    if final_outcome == 'previous_image':
+        result['message'] = PREVIOUS_IMAGE_EXPLANATION
     if infrastructure_status is not None:
         result['infrastructure_error'] = True
         result['error_kind'] = infrastructure_status.get(
@@ -11036,6 +11052,7 @@ def evaluate_boot_outcome(
                 )
 
     marker_ok = True
+    marker_addr_ok = True
     hash_result = None
     matched_image = None
     matched_allowed_image = None
@@ -11043,6 +11060,8 @@ def evaluate_boot_outcome(
     actual_hash = None
     actual_hash_extent = None
     actual_hash_extent_source = None
+    hash_slot = None
+    image_policy_rejected = False
     image_hash_uncorrectable_words = []
     if enforce_content_criteria:
         if eff_image_hash:
@@ -11101,6 +11120,7 @@ def evaluate_boot_outcome(
                 else:
                     # No expected hash: any known image is success.
                     marker_ok = (hash_result != 'unknown')
+                image_policy_rejected = not marker_ok
             else:
                 hash_result = 'skipped'
         if success_marker_addr != 0:
@@ -11138,7 +11158,8 @@ def evaluate_boot_outcome(
                 if actual_marker_val != success_marker_value:
                     followup_skipped_criteria.append('marker_address')
             else:
-                marker_ok = marker_ok and (actual_marker_val == success_marker_value)
+                marker_addr_ok = (actual_marker_val == success_marker_value)
+                marker_ok = marker_ok and marker_addr_ok
 
     # Anti-rollback: when enabled, a boot that lands on the old (pre-upgrade)
     # image is a rollback failure even if other checks pass. Detected via
@@ -11215,6 +11236,7 @@ def evaluate_boot_outcome(
     memory_checks_requested = False
     memory_checks_ok = True
     non_memory_structured_ok = True
+    structured_ok_before_image_match = True
     failed_memory_checks = []
     if enforce_content_criteria:
         structured_observations = (
@@ -11326,6 +11348,7 @@ def evaluate_boot_outcome(
                     )
                 else:
                     signals['failure_reason'] = memory_checks_failure_reason
+        structured_ok_before_image_match = non_memory_structured_ok
         if image_scoped_checks and matched_allowed_image is None:
             non_memory_structured_ok = False
             if not signals.get('failure_reason'):
@@ -11674,6 +11697,45 @@ def evaluate_boot_outcome(
     else:
         boot_outcome = 'success'
 
+    if boot_outcome == 'wrong_image':
+        # Only a digest from the booted slot can identify its previous image.
+        # Approved-image digest failures retain their explicit rejection.
+        previous_hash = str(globals().get('previous_image_sha256', globals().get('image_exec_sha256')) or '').lower()
+        observed_hash = actual_hash if hash_slot == boot_slot else None
+        if not observed_hash and approved_failed_part == 'digest':
+            if approved_digest.get('slot') == boot_slot:
+                observed_hash = approved_digest.get('observed_sha256')
+                if not previous_hash:
+                    previous_hash = (eff_approved_image_running.get('known_images') or {}).get('exec')
+        if not previous_hash or not observed_hash:
+            signals['previous_image_evidence'] = 'unavailable'
+        elif observed_hash != previous_hash:
+            signals['previous_image_evidence'] = 'different'
+        elif image_hash_uncorrectable_words:
+            signals['previous_image_evidence'] = 'unavailable'
+        else:
+            signals['previous_image_evidence'] = 'matched'
+            if (
+                vtor_ok
+                and image_policy_rejected
+                and marker_addr_ok
+                and otadata_expect_ok
+                and rollback_ok
+                and reset_vector_offset_ok
+                and structured_ok_before_image_match
+                and approved_failed_part is None
+            ):
+                slot_base, slot_end = slot_ranges[boot_slot]
+                # The digest above covers this extent of the booted slot.
+                extent = actual_hash_extent if hash_slot == boot_slot else None
+                if extent is None:
+                    extent, _source = resolve_slot_hash_extent(slot_base, slot_end - slot_base)
+                pc = as_int(pc_value) & ~1
+                if slot_base + eff_vector_offset <= pc < slot_base + extent:
+                    boot_outcome = 'previous_image'
+                    reasons = [signals.get('failure_reason'), PREVIOUS_IMAGE_EXPLANATION]
+                    signals['failure_reason'] = '. '.join(reason.rstrip('.') for reason in reasons if reason) + '.'
+
     return boot_outcome, boot_slot, signals
 
 
@@ -11935,6 +11997,7 @@ def run_state_fault(fault_at):
         )
     if not structured_observations.get('all_ok'):
         boot_outcome = 'wrong_image'
+        signals['previous_image_evidence'] = 'unavailable'
     if (boundary_setup_env and boundary_durable_state_file and not calibration_mode
             and boundary_phase.strip().lower() != 'follow_up'):
         _write_boundary_snapshot(boundary_durable_state_file)
@@ -11979,6 +12042,8 @@ def run_state_fault(fault_at):
         result['matched_image'] = signals.get('matched_image')
     if signals.get('matched_allowed_image') is not None:
         result['matched_allowed_image'] = signals.get('matched_allowed_image')
+    if signals.get('previous_image_evidence') is not None:
+        result['previous_image_evidence'] = signals.get('previous_image_evidence')
     if isinstance(signals.get('success_checks'), dict):
         result['success_checks'] = signals.get('success_checks')
     if isinstance(signals.get('approved_image_running'), dict):
@@ -12247,7 +12312,7 @@ def _reset_gated_success_stop_observation(
     ):
         reset_observation['post_reset_checks_pending'] = True
         return None
-    elif outcome == 'wrong_image' and signals.get('liveness_established'):
+    elif outcome in ('wrong_image', 'previous_image') and signals.get('liveness_established'):
         reset_observation['post_reset_checks_pending'] = False
         reset_observation.pop('last_unmet_memory_checks', None)
     elif outcome == 'memory_checks_unmet' and signals.get('liveness_established'):
@@ -15955,6 +16020,8 @@ def run_metadata_fault(fault_at, fault_type='w'):
 def classify_fault_result(boot_outcome, boot_slot, signals, effective_criteria=None):
     if boot_outcome == 'success':
         return 'recoverable'
+    if boot_outcome == 'previous_image':
+        return 'previous_image'
     if boot_outcome == 'memory_checks_unmet':
         return 'memory_checks_unmet'
     if boot_outcome == 'timeout':
@@ -16246,6 +16313,8 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
         result['matched_image'] = signals.get('matched_image')
     if signals.get('matched_allowed_image') is not None:
         result['matched_allowed_image'] = signals.get('matched_allowed_image')
+    if signals.get('previous_image_evidence') is not None:
+        result['previous_image_evidence'] = signals.get('previous_image_evidence')
     if isinstance(signals.get('success_checks'), dict):
         result['success_checks'] = signals.get('success_checks')
     if isinstance(signals.get('approved_image_running'), dict):
@@ -16331,7 +16400,7 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
                 }
                 # Tag fault_class when boot failed and overlay had pending data.
                 if (
-                    fault_class in ('unrecoverable', 'wrong_image', 'silent_corruption')
+                    fault_class in ('unrecoverable', 'wrong_image', 'previous_image', 'silent_corruption')
                     and _wb_total_pending > 0
                     and fault_injected
                 ):

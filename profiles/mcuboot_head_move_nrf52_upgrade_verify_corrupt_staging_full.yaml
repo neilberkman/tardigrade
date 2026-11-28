@@ -54,5 +54,5 @@ fault_sweep:
 skip_self_test: true
 expect:
   should_find_issues: false
-  control_outcome: wrong_image
+  control_outcome: previous_image
   allow_control_only_issues: true
