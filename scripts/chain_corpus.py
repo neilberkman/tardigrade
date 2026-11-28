@@ -1,0 +1,555 @@
+# Copyright (c) 2026 Neil Berkman
+# SPDX-License-Identifier: Apache-2.0
+
+"""Deterministic persistence and result classification for chain corpora."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Sequence
+
+import yaml
+
+from chain_keys import canonical, cut_identity, entry_id
+from fault_classification import result_has_issues, result_issue_reasons
+
+
+SCHEMA_VERSION = 1
+DELTA_SCHEMA_VERSION = 1
+_POINT = re.compile(r"^\s*([we])\[(\d+)\]\s*$", re.IGNORECASE)
+
+
+class ChainCorpusError(ValueError):
+    pass
+
+
+def empty_corpus() -> Dict[str, Any]:
+    return {"schema_version": SCHEMA_VERSION, "entries": [], "retired": []}
+
+
+def parse_point_chain(value: Any) -> List[Dict[str, Any]]:
+    """Parse a point-id chain such as ``w[14] -> e[2] -> w[3]``."""
+    if isinstance(value, str):
+        tokens = re.split(r"\s*(?:->|,)\s*", value.strip())
+    elif isinstance(value, (list, tuple)):
+        tokens = list(value)
+    else:
+        raise ChainCorpusError("corpus seed chain must be point-id text or a list")
+    points: List[Dict[str, Any]] = []
+    for token in tokens:
+        match = _POINT.fullmatch(str(token))
+        if not match:
+            raise ChainCorpusError(
+                "invalid corpus point id {!r}; expected w[index] or e[index]".format(token)
+            )
+        points.append({
+            "kind": "write" if match.group(1).lower() == "w" else "erase",
+            "index": int(match.group(2)),
+        })
+    if not points:
+        raise ChainCorpusError("corpus seed chain must not be empty")
+    return points
+
+
+def seed_entry(value: Any) -> Dict[str, Any]:
+    points = parse_point_chain(value)
+    token = "seed-" + __import__("hashlib").sha256(
+        canonical(points).encode("ascii")
+    ).hexdigest()[:24]
+    return {
+        "id": token,
+        "point_ids": [
+            ("w" if point["kind"] == "write" else "e") + "[{}]".format(point["index"])
+            for point in points
+        ],
+        "purposes": ["seed"],
+        "not_found_runs": 0,
+        "ever_passed": False,
+    }
+
+
+def _validate_key(key: Any, context: str) -> Dict[str, Any]:
+    if not isinstance(key, dict):
+        raise ChainCorpusError(context + " must be a mapping")
+    required = {"kind", "function", "call_chain", "target", "occurrence", "index_hint"}
+    missing = sorted(required - set(key))
+    unknown = sorted(set(key) - required)
+    if missing or unknown:
+        details = []
+        if missing:
+            details.append("missing " + ", ".join(missing))
+        if unknown:
+            details.append("unknown " + ", ".join(unknown))
+        raise ChainCorpusError(context + ": " + "; ".join(details))
+    if key["kind"] not in ("write", "erase"):
+        raise ChainCorpusError(context + ".kind must be write or erase")
+    if not isinstance(key["function"], str) or not key["function"]:
+        raise ChainCorpusError(context + ".function must be non-empty text")
+    if not isinstance(key["call_chain"], list) or not all(
+        isinstance(item, str) and item for item in key["call_chain"]
+    ):
+        raise ChainCorpusError(context + ".call_chain must be a list of function names")
+    target = key["target"]
+    if not isinstance(target, dict) or set(target) not in ({"address"}, {"range", "offset"}):
+        raise ChainCorpusError(context + ".target must contain address or range and offset")
+    if type(key["occurrence"]) is not int or key["occurrence"] < 1:
+        raise ChainCorpusError(context + ".occurrence must be a positive integer")
+    if type(key["index_hint"]) is not int or key["index_hint"] < 0:
+        raise ChainCorpusError(context + ".index_hint must be a non-negative integer")
+    return copy.deepcopy(key)
+
+
+def _normalize_entry(raw: Any, context: str) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ChainCorpusError(context + " must be a mapping")
+    allowed = {
+        "id", "keys", "point_ids", "signature", "state_identity", "purposes",
+        "last_outcome", "last_classification", "last_resolution", "not_found_runs",
+        "ever_passed", "pass_streak", "failure_streak", "retired_reason",
+    }
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise ChainCorpusError(context + " has unknown keys: " + ", ".join(unknown))
+    keys = raw.get("keys")
+    points = raw.get("point_ids")
+    if bool(keys) == bool(points):
+        raise ChainCorpusError(context + " must contain exactly one of keys or point_ids")
+    entry = copy.deepcopy(raw)
+    if keys:
+        if not isinstance(keys, list):
+            raise ChainCorpusError(context + ".keys must be a list")
+        entry["keys"] = [
+            _validate_key(key, "{}.keys[{}]".format(context, index))
+            for index, key in enumerate(keys)
+        ]
+        expected_id = entry_id(entry["keys"])
+        if entry.get("id") not in (None, expected_id):
+            raise ChainCorpusError(context + ".id does not match its keys")
+        entry["id"] = expected_id
+    else:
+        parsed = parse_point_chain(points)
+        entry.update(seed_entry([
+            ("w" if point["kind"] == "write" else "e") + "[{}]".format(point["index"])
+            for point in parsed
+        ]))
+        entry["point_ids"] = [
+            ("w" if point["kind"] == "write" else "e") + "[{}]".format(point["index"])
+            for point in parsed
+        ]
+    purposes = entry.get("purposes") or []
+    if not isinstance(purposes, list) or not all(isinstance(item, str) for item in purposes):
+        raise ChainCorpusError(context + ".purposes must be a list of strings")
+    entry["purposes"] = sorted(set(purposes))
+    for field, default in (("not_found_runs", 0), ("pass_streak", 0), ("failure_streak", 0)):
+        value = entry.get(field, default)
+        if type(value) is not int or value < 0:
+            raise ChainCorpusError(context + "." + field + " must be a non-negative integer")
+        entry[field] = value
+    entry["ever_passed"] = bool(entry.get("ever_passed", False))
+    return entry
+
+
+def normalize_corpus(raw: Any) -> Dict[str, Any]:
+    if raw is None:
+        return empty_corpus()
+    if not isinstance(raw, dict):
+        raise ChainCorpusError("chain corpus must be a mapping")
+    unknown = sorted(set(raw) - {"schema_version", "entries", "retired"})
+    if unknown:
+        raise ChainCorpusError("chain corpus has unknown keys: " + ", ".join(unknown))
+    if raw.get("schema_version") != SCHEMA_VERSION:
+        raise ChainCorpusError("unsupported chain corpus schema version")
+    normalized = empty_corpus()
+    seen = set()
+    for section in ("entries", "retired"):
+        values = raw.get(section, [])
+        if not isinstance(values, list):
+            raise ChainCorpusError("chain corpus {} must be a list".format(section))
+        for index, value in enumerate(values):
+            entry = _normalize_entry(value, "{}[{}]".format(section, index))
+            if entry["id"] in seen:
+                raise ChainCorpusError("duplicate chain corpus entry " + entry["id"])
+            seen.add(entry["id"])
+            normalized[section].append(entry)
+        normalized[section].sort(key=lambda item: item["id"])
+    return normalized
+
+
+def load_corpus(path: Path | str, seeds: Sequence[Any] = ()) -> Dict[str, Any]:
+    source = Path(path)
+    if source.exists():
+        try:
+            raw = yaml.safe_load(source.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError) as exc:
+            raise ChainCorpusError("cannot read chain corpus {}: {}".format(source, exc)) from exc
+        corpus = normalize_corpus(raw)
+    else:
+        corpus = empty_corpus()
+    by_id = {entry["id"]: entry for entry in corpus["entries"]}
+    for value in seeds:
+        entry = seed_entry(value)
+        by_id.setdefault(entry["id"], entry)
+    corpus["entries"] = sorted(by_id.values(), key=lambda item: item["id"])
+    return corpus
+
+
+def _plain(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _plain(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    return value
+
+
+def corpus_text(corpus: Mapping[str, Any]) -> str:
+    normalized = normalize_corpus(dict(corpus))
+    return yaml.safe_dump(
+        _plain(normalized), sort_keys=False, default_flow_style=False,
+        allow_unicode=False, width=1000,
+    )
+
+
+def write_corpus_atomic(path: Path | str, corpus: Mapping[str, Any]) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = corpus_text(corpus)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix="." + target.name + ".", suffix=".tmp", dir=str(target.parent)
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_name, target)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+
+
+def replay_order(entries: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    def priority(entry: Mapping[str, Any]):
+        outcome = str(entry.get("last_outcome") or "")
+        purposes = set(entry.get("purposes") or ())
+        if outcome == "pass":
+            bucket = 0
+        elif outcome == "fail" or "failure" in purposes:
+            bucket = 1
+        else:
+            bucket = 2
+        return bucket, str(entry.get("id") or "")
+    return [copy.deepcopy(dict(entry)) for entry in sorted(entries, key=priority)]
+
+
+def result_signature(row: Mapping[str, Any], expected_outcome: str = "success") -> Dict[str, Any]:
+    findings = set()
+    failed_checks = set()
+    for evidence in row.get("fault_evidence") or ():
+        if not isinstance(evidence, dict):
+            continue
+        for field in ("finding", "finding_code", "code"):
+            if evidence.get(field):
+                findings.add(str(evidence[field]))
+        if evidence.get("check") and evidence.get("passed") is False:
+            failed_checks.add(str(evidence["check"]))
+    for violation in row.get("invariant_violations") or ():
+        if isinstance(violation, dict):
+            if violation.get("name"):
+                failed_checks.add(str(violation["name"]))
+            if violation.get("finding"):
+                findings.add(str(violation["finding"]))
+        elif violation:
+            failed_checks.add(str(violation))
+    signature = {
+        "outcome": str(row.get("boot_outcome") or "unknown"),
+        "issue_reasons": sorted(result_issue_reasons(dict(row), expected_outcome)),
+    }
+    if row.get("fault_class"):
+        signature["fault_class"] = str(row["fault_class"])
+    if findings:
+        signature["finding_codes"] = sorted(findings)
+    if failed_checks:
+        signature["failed_checks"] = sorted(failed_checks)
+    return signature
+
+
+def result_outcome(row: Mapping[str, Any], expected_outcome: str = "success") -> str:
+    return "fail" if result_has_issues(dict(row), expected_outcome) else "pass"
+
+
+def replay_classification(previous: Mapping[str, Any], current_outcome: str,
+                          current_signature: Mapping[str, Any]) -> str:
+    prior_outcome = previous.get("last_outcome")
+    prior_signature = previous.get("signature")
+    ever_passed = bool(previous.get("ever_passed"))
+    if current_outcome == "pass":
+        return "still_passes" if prior_outcome == "pass" else "now_passes"
+    if ever_passed or prior_outcome == "pass":
+        return "fails_again_after_passing"
+    if prior_signature and canonical(prior_signature) != canonical(current_signature):
+        return "fails_differently"
+    return "fails_the_same_way"
+
+
+def _keys_from_row(row: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    search = row.get("recovery_state_search") or {}
+    cuts = (search.get("chain") or {}).get("cuts") or ()
+    keys = [cut.get("corpus_key") for cut in cuts if isinstance(cut, dict)]
+    if not keys or any(not isinstance(key, dict) for key in keys):
+        return []
+    return [copy.deepcopy(key) for key in keys]
+
+
+def _coverage_contribution(row: Mapping[str, Any]) -> List[Any]:
+    coverage = (row.get("recovery_state_search") or {}).get("coverage") or {}
+    if not coverage.get("reached_new_coverage"):
+        return []
+    raw = row.get("recovery_coverage") or {}
+    return list(raw.get("executed_pcs") or ())
+
+
+def _candidate(row: Mapping[str, Any], expected_outcome: str, purposes: Sequence[str]) -> Dict[str, Any] | None:
+    keys = _keys_from_row(row)
+    if not keys:
+        return None
+    signature = result_signature(row, expected_outcome)
+    outcome = result_outcome(row, expected_outcome)
+    return {
+        "id": entry_id(keys),
+        "keys": keys,
+        "signature": signature,
+        "state_identity": str((row.get("recovery_state_search") or {}).get("state_identity") or ""),
+        "purposes": sorted(set(purposes)),
+        "last_outcome": outcome,
+        "last_classification": "new",
+        "not_found_runs": 0,
+        "ever_passed": outcome == "pass",
+        "pass_streak": 1 if outcome == "pass" else 0,
+        "failure_streak": 1 if outcome == "fail" else 0,
+    }
+
+
+def discovery_candidates(rows: Sequence[Mapping[str, Any]], expected_outcome: str = "success") -> List[Dict[str, Any]]:
+    """Select failures, first recovery coverage, and outcome-band boundaries."""
+    search_rows = [row for row in rows if isinstance(row.get("recovery_state_search"), dict)]
+    purposes: Dict[int, set[str]] = {id(row): set() for row in search_rows}
+    failure_representatives = set()
+    for row in search_rows:
+        if result_outcome(row, expected_outcome) == "fail":
+            key = (canonical(result_signature(row, expected_outcome)),
+                   str((row.get("recovery_state_search") or {}).get("state_identity") or ""))
+            if key not in failure_representatives:
+                failure_representatives.add(key)
+                purposes[id(row)].add("failure")
+        if _coverage_contribution(row):
+            purposes[id(row)].add("new_coverage")
+
+    # A band is local to its parent chain and operation kind. Trace sequence is
+    # the only index domain that is contiguous across interleaved writes/erases.
+    ordered = sorted(search_rows, key=lambda row: (
+        canonical(((row.get("recovery_state_search") or {}).get("chain") or {}).get("cuts", [])[:-1]),
+        (((row.get("recovery_state_search") or {}).get("chain") or {}).get("cuts") or [{}])[-1].get("operation", ""),
+        int((((row.get("recovery_state_search") or {}).get("chain") or {}).get("cuts") or [{}])[-1].get("trace_sequence", -1)),
+    ))
+    bands: List[List[Mapping[str, Any]]] = []
+    for row in ordered:
+        cuts = ((row.get("recovery_state_search") or {}).get("chain") or {}).get("cuts") or []
+        if not cuts:
+            continue
+        band_key = (canonical(cuts[:-1]), cuts[-1].get("operation"), result_outcome(row, expected_outcome))
+        sequence = int(cuts[-1].get("trace_sequence", -1))
+        if bands:
+            previous = bands[-1][-1]
+            prior_cuts = ((previous.get("recovery_state_search") or {}).get("chain") or {}).get("cuts") or []
+            prior_key = (canonical(prior_cuts[:-1]), prior_cuts[-1].get("operation"),
+                         result_outcome(previous, expected_outcome))
+            prior_sequence = int(prior_cuts[-1].get("trace_sequence", -1))
+            if band_key == prior_key and sequence == prior_sequence + 1:
+                bands[-1].append(row)
+                continue
+        bands.append([row])
+    for band in bands:
+        purposes[id(band[0])].add("boundary")
+        purposes[id(band[-1])].add("boundary")
+
+    candidates = []
+    for row in search_rows:
+        if purposes[id(row)]:
+            item = _candidate(row, expected_outcome, sorted(purposes[id(row)]))
+            if item:
+                candidates.append(item)
+    return sorted(candidates, key=lambda item: item["id"])
+
+
+def _merge_candidate(existing: MutableMapping[str, Any], candidate: Mapping[str, Any]) -> None:
+    existing["purposes"] = sorted(set(existing.get("purposes") or ()) | set(candidate.get("purposes") or ()))
+
+
+def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
+                  replay_records: Sequence[Mapping[str, Any]], *, expected_outcome: str = "success",
+                  retain_not_found_runs: int = 3, max_entries: int = 1000) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    updated = normalize_corpus(dict(corpus))
+    active = {entry["id"]: copy.deepcopy(entry) for entry in updated["entries"]}
+    retired = list(updated["retired"])
+    rows_by_entry = {
+        str((row.get("corpus_replay") or {}).get("entry_id")): row
+        for row in rows if isinstance(row.get("corpus_replay"), dict)
+    }
+    classifications: Dict[str, int] = {}
+    details = []
+    for record in replay_records:
+        entry_id_value = str(record.get("entry_id") or "")
+        entry = active.get(entry_id_value)
+        if entry is None:
+            continue
+        resolutions = copy.deepcopy(record.get("resolutions") or [])
+        entry["last_resolution"] = resolutions
+        if record.get("status") == "not_found":
+            entry["not_found_runs"] = int(entry.get("not_found_runs", 0)) + 1
+            classification = "not_found"
+            if entry["not_found_runs"] > retain_not_found_runs:
+                entry["retired_reason"] = "not_found_for_{}_runs".format(entry["not_found_runs"])
+                retired.append(entry)
+                del active[entry_id_value]
+                classification = "retired_not_found"
+            classifications[classification] = classifications.get(classification, 0) + 1
+            details.append({"entry_id": entry_id_value, "classification": classification,
+                            "resolutions": resolutions, "key": record.get("key")})
+            continue
+        row = rows_by_entry.get(entry_id_value)
+        if row is None:
+            continue
+        outcome = result_outcome(row, expected_outcome)
+        signature = result_signature(row, expected_outcome)
+        classification = replay_classification(entry, outcome, signature)
+        entry["signature"] = signature
+        entry["last_outcome"] = outcome
+        entry["last_classification"] = classification
+        entry["not_found_runs"] = 0
+        entry["ever_passed"] = bool(entry.get("ever_passed")) or outcome == "pass"
+        entry["pass_streak"] = int(entry.get("pass_streak", 0)) + 1 if outcome == "pass" else 0
+        entry["failure_streak"] = int(entry.get("failure_streak", 0)) + 1 if outcome == "fail" else 0
+        resolved_keys = record.get("resolved_keys")
+        if resolved_keys:
+            new_id = entry_id(resolved_keys)
+            entry["keys"] = copy.deepcopy(resolved_keys)
+            entry.pop("point_ids", None)
+            entry["id"] = new_id
+            if new_id != entry_id_value:
+                del active[entry_id_value]
+                active[new_id] = entry
+                entry_id_value = new_id
+        classifications[classification] = classifications.get(classification, 0) + 1
+        details.append({"entry_id": entry_id_value, "classification": classification,
+                        "previous_outcome": record.get("previous_outcome"),
+                        "current_outcome": outcome, "resolutions": resolutions})
+
+    for candidate in discovery_candidates(rows, expected_outcome):
+        previous = active.get(candidate["id"])
+        if previous is None:
+            active[candidate["id"]] = candidate
+        else:
+            _merge_candidate(previous, candidate)
+
+    # Failure signatures are protected. Remaining entries are kept in stable
+    # regression-first order until the configured bound is reached.
+    values = list(active.values())
+    protected_ids = set()
+    signature_owner = {}
+    for entry in sorted(values, key=lambda item: item["id"]):
+        if entry.get("last_outcome") != "fail" or not entry.get("signature"):
+            continue
+        sig = canonical(entry["signature"])
+        signature_owner.setdefault(sig, entry["id"])
+    protected_ids.update(signature_owner.values())
+    keep = []
+    ordered_values = replay_order(values)
+    for entry in ordered_values:
+        if entry["id"] in protected_ids:
+            keep.append(entry)
+    for entry in ordered_values:
+        if entry in keep:
+            continue
+        if len(keep) >= max_entries:
+            break
+        keep.append(entry)
+    kept_ids = {entry["id"] for entry in keep}
+    for entry in values:
+        if entry["id"] not in kept_ids:
+            dropped = copy.deepcopy(entry)
+            dropped["retired_reason"] = "corpus_size_limit"
+            retired.append(dropped)
+    result = {
+        "schema_version": SCHEMA_VERSION,
+        "entries": sorted(keep, key=lambda item: item["id"]),
+        "retired": sorted(retired, key=lambda item: item["id"]),
+    }
+    summary = {
+        "known_failing": sum(1 for entry in result["entries"] if entry.get("last_outcome") == "fail"),
+        "fixed": classifications.get("now_passes", 0),
+        "regressed": classifications.get("fails_again_after_passing", 0),
+        "new": sum(1 for entry in result["entries"] if entry.get("last_classification") == "new"),
+        "not_found": classifications.get("not_found", 0) + classifications.get("retired_not_found", 0),
+        "classifications": dict(sorted(classifications.items())),
+        "entries": details,
+    }
+    return result, summary
+
+
+def make_delta(base: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
+               replay_records: Sequence[Mapping[str, Any]], expected_outcome: str = "success") -> Dict[str, Any]:
+    return {
+        "delta_schema_version": DELTA_SCHEMA_VERSION,
+        "base": normalize_corpus(dict(base)),
+        "expected_outcome": expected_outcome,
+        "replay_records": copy.deepcopy(list(replay_records)),
+        "rows": copy.deepcopy([row for row in rows if row.get("recovery_state_search")]),
+    }
+
+
+def merge_deltas(deltas: Sequence[Mapping[str, Any]], *, retain_not_found_runs: int = 3,
+                 max_entries: int = 1000) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    if not deltas:
+        raise ChainCorpusError("no chain corpus deltas")
+    first = deltas[0]
+    if first.get("delta_schema_version") != DELTA_SCHEMA_VERSION:
+        raise ChainCorpusError("unsupported chain corpus delta schema version")
+    base = normalize_corpus(dict(first.get("base") or {}))
+    expected = str(first.get("expected_outcome") or "success")
+    rows_by_state: Dict[str, Mapping[str, Any]] = {}
+    replay_by_entry: Dict[str, Mapping[str, Any]] = {}
+    for index, delta in enumerate(deltas):
+        if delta.get("delta_schema_version") != DELTA_SCHEMA_VERSION:
+            raise ChainCorpusError("unsupported chain corpus delta schema version")
+        if canonical(normalize_corpus(dict(delta.get("base") or {}))) != canonical(base):
+            raise ChainCorpusError("chain corpus delta {} has a different base".format(index))
+        if str(delta.get("expected_outcome") or "success") != expected:
+            raise ChainCorpusError("chain corpus deltas disagree on expected outcome")
+        for row in delta.get("rows") or ():
+            search = row.get("recovery_state_search") or {}
+            key = str(search.get("state_identity") or canonical(search.get("chain") or {}))
+            rows_by_state.setdefault(key, row)
+        for record in delta.get("replay_records") or ():
+            replay_by_entry.setdefault(str(record.get("entry_id") or ""), record)
+    return update_corpus(
+        base, list(rows_by_state.values()), list(replay_by_entry.values()),
+        expected_outcome=expected, retain_not_found_runs=retain_not_found_runs,
+        max_entries=max_entries,
+    )
+
+
+def load_delta(path: Path | str) -> Dict[str, Any]:
+    try:
+        value = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ChainCorpusError("cannot read chain corpus delta {}: {}".format(path, exc)) from exc
+    if not isinstance(value, dict):
+        raise ChainCorpusError("chain corpus delta must be a mapping")
+    return value

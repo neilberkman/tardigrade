@@ -1,0 +1,209 @@
+# Copyright (c) 2026 Neil Berkman
+# SPDX-License-Identifier: Apache-2.0
+
+from pathlib import Path
+import sys
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from chain_corpus import (  # noqa: E402
+    ChainCorpusError,
+    corpus_text,
+    discovery_candidates,
+    empty_corpus,
+    load_corpus,
+    make_delta,
+    merge_deltas,
+    parse_point_chain,
+    replay_classification,
+    replay_order,
+    update_corpus,
+    write_corpus_atomic,
+)
+from chain_keys import cut_keys, entry_id  # noqa: E402
+
+
+def operation(index, offset=0, pc="0x1000"):
+    return {
+        "kind": "write", "operation_index": index, "offset": offset,
+        "pc": pc, "sequence": index,
+    }
+
+
+def key_chain(function="copy_image", indices=(0,), offsets=None):
+    offsets = list(offsets if offsets is not None else indices)
+    operations = [operation(index, offset) for index, offset in zip(indices, offsets)]
+    return cut_keys(operations, [(function, "boot_go")] * len(operations), 0x1000, ())
+
+
+def row(keys, *, outcome="wrong_image", state="a" * 64, new_coverage=False,
+        entry=None, index=None):
+    cuts = []
+    for position, key in enumerate(keys):
+        cut_index = key["index_hint"] if index is None or position + 1 < len(keys) else index
+        cuts.append({
+            "operation": key["kind"], "operation_index": cut_index,
+            "trace_sequence": cut_index, "address": "0x{:08X}".format(
+                key["target"].get("address", 0x1000)
+            ), "fault_type": "power_loss", "corpus_key": key,
+        })
+    result = {
+        "boot_outcome": outcome,
+        "fault_class": "unrecoverable" if outcome != "success" else "recoverable",
+        "fault_injected": True,
+        "signals": {},
+        "recovery_state_search": {
+            "generation": len(keys), "state_identity": state,
+            "chain": {"cuts": cuts},
+            "coverage": {"reached_new_coverage": new_coverage},
+        },
+    }
+    if new_coverage:
+        result["recovery_coverage"] = {"executed_pcs": [0x2000]}
+    if entry:
+        result["corpus_replay"] = {"entry_id": entry}
+    return result
+
+
+def corpus_entry(keys, outcome="fail", ever_passed=False, purposes=None):
+    return {
+        "id": entry_id(keys), "keys": keys,
+        "signature": {"outcome": "wrong_image", "issue_reasons": ["boot_outcome"]},
+        "state_identity": "a" * 64, "purposes": purposes or ["failure"],
+        "last_outcome": outcome, "last_classification": "new",
+        "not_found_runs": 0, "ever_passed": ever_passed,
+        "pass_streak": 1 if outcome == "pass" else 0,
+        "failure_streak": 1 if outcome == "fail" else 0,
+    }
+
+
+def test_point_id_seed_import_is_one_step_and_deterministic(tmp_path):
+    path = tmp_path / "nightly.yaml"
+    corpus = load_corpus(path, seeds=["w[9] -> e[2]", ["w[1]", "w[3]"]])
+    write_corpus_atomic(path, corpus)
+    reloaded = load_corpus(path)
+
+    assert parse_point_chain("w[9] -> e[2]") == [
+        {"kind": "write", "index": 9}, {"kind": "erase", "index": 2}
+    ]
+    assert len(reloaded["entries"]) == 2
+    assert corpus_text(reloaded) == path.read_text()
+    assert "/" not in path.read_text()
+
+
+def test_corpus_validation_rejects_unknown_fields_and_silent_id_changes(tmp_path):
+    keys = key_chain()
+    payload = empty_corpus()
+    payload["entries"] = [dict(corpus_entry(keys), mystery=True)]
+    path = tmp_path / "bad.yaml"
+    path.write_text(yaml.safe_dump(payload))
+    with pytest.raises(ChainCorpusError, match="unknown keys: mystery"):
+        load_corpus(path)
+
+    payload["entries"] = [dict(corpus_entry(keys), id="chain-incorrect")]
+    path.write_text(yaml.safe_dump(payload))
+    with pytest.raises(ChainCorpusError, match="id does not match"):
+        load_corpus(path)
+
+
+def test_replay_order_prioritizes_previous_passes_then_failures_then_coverage():
+    pass_entry = corpus_entry(key_chain(indices=(0,)), outcome="pass")
+    fail_entry = corpus_entry(key_chain(indices=(1,)), outcome="fail")
+    coverage_entry = corpus_entry(key_chain(indices=(2,)), outcome="", purposes=["new_coverage"])
+
+    assert [item["id"] for item in replay_order([coverage_entry, fail_entry, pass_entry])] == [
+        pass_entry["id"], fail_entry["id"], coverage_entry["id"]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("prior", "current", "signature", "expected"),
+    [
+        (corpus_entry(key_chain()), "fail", {"outcome": "wrong_image", "issue_reasons": ["boot_outcome"]},
+         "fails_the_same_way"),
+        (corpus_entry(key_chain()), "fail", {"outcome": "no_boot", "issue_reasons": ["boot_outcome"]},
+         "fails_differently"),
+        (corpus_entry(key_chain()), "pass", {"outcome": "success", "issue_reasons": []},
+         "now_passes"),
+        (corpus_entry(key_chain(), outcome="pass", ever_passed=True), "fail",
+         {"outcome": "wrong_image", "issue_reasons": ["boot_outcome"]}, "fails_again_after_passing"),
+    ],
+)
+def test_replay_classifications(prior, current, signature, expected):
+    assert replay_classification(prior, current, signature) == expected
+
+
+def test_update_keeps_passing_regression_and_retires_not_found_with_a_record():
+    keys = key_chain()
+    entry = corpus_entry(keys)
+    corpus = {"schema_version": 1, "entries": [entry], "retired": []}
+    current = row(keys, outcome="success", entry=entry["id"])
+    replay = [{
+        "entry_id": entry["id"], "status": "replayed", "previous_outcome": "fail",
+        "resolutions": [{"status": "exact"}], "resolved_keys": keys,
+    }]
+    updated, summary = update_corpus(corpus, [current], replay)
+
+    assert updated["entries"][0]["last_classification"] == "now_passes"
+    assert updated["entries"][0]["ever_passed"] is True
+    assert summary["fixed"] == 1
+
+    missing = [{
+        "entry_id": entry["id"], "status": "not_found", "key": keys[0],
+        "resolutions": [{
+            "status": "not_found",
+            "reason": "The write this cut landed on no longer happens",
+        }],
+    }]
+    once, _ = update_corpus(updated, [], missing, retain_not_found_runs=1)
+    retired, summary = update_corpus(once, [], missing, retain_not_found_runs=1)
+    assert retired["entries"] == []
+    assert retired["retired"][0]["retired_reason"] == "not_found_for_2_runs"
+    assert summary["not_found"] == 1
+
+
+def test_discovery_selects_failure_coverage_and_both_band_boundaries():
+    keys = [key_chain(indices=(index,), offsets=(index,))[0] for index in range(4)]
+    rows = [
+        row([key], outcome=("success" if index < 3 else "wrong_image"),
+            state=(str(index) * 64), new_coverage=index == 1, index=index)
+        for index, key in enumerate(keys)
+    ]
+    candidates = discovery_candidates(rows)
+    by_hint = {item["keys"][-1]["index_hint"]: item for item in candidates}
+
+    assert set(by_hint) == {0, 1, 2, 3}
+    assert "boundary" in by_hint[0]["purposes"]
+    assert "new_coverage" in by_hint[1]["purposes"]
+    assert "boundary" in by_hint[2]["purposes"]
+    assert "failure" in by_hint[3]["purposes"]
+
+
+def test_size_bound_never_evicts_last_failure_signature_representative():
+    first = corpus_entry(key_chain(function="a", indices=(0,)))
+    second = corpus_entry(key_chain(function="b", indices=(1,)))
+    second["signature"] = {"outcome": "no_boot", "issue_reasons": ["boot_outcome"]}
+    corpus = {"schema_version": 1, "entries": [first, second], "retired": []}
+
+    updated, _ = update_corpus(corpus, [], [], max_entries=1)
+    assert len(updated["entries"]) == 2
+    assert {item["signature"]["outcome"] for item in updated["entries"]} == {"wrong_image", "no_boot"}
+
+
+def test_shard_deltas_merge_to_same_corpus_as_unsharded_rows():
+    base = empty_corpus()
+    keys = [key_chain(indices=(index,), offsets=(index,))[0] for index in range(4)]
+    rows = [
+        row([key], outcome=("success" if index < 2 else "wrong_image"), state=str(index) * 64, index=index)
+        for index, key in enumerate(keys)
+    ]
+    whole, _ = update_corpus(base, rows, [])
+    merged, _ = merge_deltas([
+        make_delta(base, rows[::2], []),
+        make_delta(base, rows[1::2], []),
+    ])
+    assert merged == whole
