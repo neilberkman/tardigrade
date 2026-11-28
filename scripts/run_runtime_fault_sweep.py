@@ -2145,6 +2145,37 @@ success_marker_value = int(success_marker_value_raw, 0) if success_marker_value_
 # Image hash mode.
 success_image_hash = str(monitor.GetVariable('success_image_hash')).strip().lower() in ('1', 'true', 'yes')
 success_image_hash_slot = str(monitor.GetVariable('success_image_hash_slot')).strip()
+
+
+def parse_image_hash_extents(raw):
+    # 'slot=bytes:source,...' (robot variable) or {slot: {'extent', 'source'}}
+    # (update_sequence phase) -> {slot: (bytes, source)}.  The host resolves
+    # these once per profile; see ProfileConfig.image_hash_extents.
+    parsed = {}
+    if isinstance(raw, dict):
+        for name, entry in raw.items():
+            try:
+                if isinstance(entry, dict):
+                    parsed[str(name)] = (int(entry['extent']), str(entry['source']))
+                else:
+                    parsed[str(name)] = (int(entry[0]), str(entry[1]))
+            except Exception:
+                continue
+        return parsed
+    for item in str(raw or '').split(','):
+        name, sep, value = item.strip().partition('=')
+        size, sep2, source = value.partition(':')
+        if not sep or not sep2 or not name.strip():
+            continue
+        try:
+            parsed[name.strip()] = (int(size.strip(), 0), source.strip())
+        except Exception:
+            continue
+    return parsed
+
+
+image_hash_extents = parse_image_hash_extents(get_optional_var('image_hash_extents', ''))
+last_slot_hash_evidence = None
 image_exec_sha256 = str(monitor.GetVariable('image_exec_sha256')).strip()
 image_staging_sha256 = str(monitor.GetVariable('image_staging_sha256')).strip()
 expected_exec_sha256 = str(monitor.GetVariable('expected_exec_sha256')).strip()
@@ -2518,6 +2549,7 @@ _base_phase_context = {
         'marker_value': int(success_marker_value),
         'image_hash': bool(success_image_hash),
         'image_hash_slot': success_image_hash_slot or '',
+        'image_hash_extents': dict(image_hash_extents),
         'image_exec_sha256': image_exec_sha256,
         'image_staging_sha256': image_staging_sha256,
         'expected_exec_sha256': expected_exec_sha256,
@@ -2536,7 +2568,7 @@ def _apply_phase_context(phase=None):
     global boot_cycles, boot_cycle_hook, expected_rollback_at_cycle
     global success_vtor_slot, success_vector_offset, success_pc_slot
     global success_marker_addr, success_marker_value
-    global success_image_hash, success_image_hash_slot
+    global success_image_hash, success_image_hash_slot, image_hash_extents
     global image_exec_sha256, image_staging_sha256, expected_exec_sha256
     global expected_image_name, allowed_image_hashes, approved_image_running_config
     global success_otadata_expect, success_otadata_expect_scope
@@ -2574,6 +2606,11 @@ def _apply_phase_context(phase=None):
     success_image_hash_slot = str(
         criteria.get('image_hash_slot', _base_phase_context['success_criteria']['image_hash_slot']) or ''
     ).strip()
+    image_hash_extents = parse_image_hash_extents(
+        criteria.get('image_hash_extents')
+        or _base_phase_context['success_criteria'].get('image_hash_extents')
+        or {}
+    )
     image_exec_sha256 = str(
         criteria.get('image_exec_sha256', _base_phase_context['success_criteria']['image_exec_sha256']) or ''
     ).strip()
@@ -9598,7 +9635,14 @@ def resolve_slot_hash_extent(
     slot_bytes=None,
     erase_regions=None,
     declared_sector_size=None,
+    raw_extent=None,
 ):
+    # Returns (extent_bytes, source).
+    # 1. A valid MCUboot header and TLV block in the slot decide the extent.
+    # 2. Otherwise the extent the host resolved for this slot
+    #    (image_hash_extents; raw_extent overrides the lookup).
+    # 3. Without one: the slot minus its last erase sector when the geometry
+    #    is known, else the whole slot.
     import struct as _struct
 
     slot_base = int(slot_base)
@@ -9654,6 +9698,19 @@ def resolve_slot_hash_extent(
                     if mcu_ext is not None:
                         return mcu_ext, 'mcuboot_header'
 
+    if raw_extent is None:
+        _host_extents = globals().get('image_hash_extents') or {}
+        for _name, _range in (globals().get('slot_ranges') or {}).items():
+            if (
+                _name in _host_extents
+                and int(_range[0]) == slot_base
+                and int(_range[1]) - int(_range[0]) == slot_size
+            ):
+                raw_extent = _host_extents[_name]
+                break
+    if raw_extent is not None and 0 < int(raw_extent[0]) <= slot_size:
+        return int(raw_extent[0]), str(raw_extent[1])
+
     if erase_regions is None:
         _layout = globals().get('postmortem_layout')
         if isinstance(_layout, dict):
@@ -9708,15 +9765,13 @@ def resolve_slot_hash_extent(
         if declared_sector_size is not None and 0 < int(declared_sector_size) < slot_size:
             return slot_size - int(declared_sector_size), 'last_erase_sector'
 
-    data_size = slot_size - 4096 if slot_size > 4096 else slot_size
-    return data_size, 'fallback_4096'
+    return slot_size, 'slot'
 
 
 def compute_slot_hash(slot_name='exec'):
-    # Compute SHA-256 of the selected slot image data:
-    # 1. Exact MCUboot-validated image + TLV extent when an MCUboot header is present.
-    # 2. Slot minus its last erase sector when sector geometry is declared.
-    # 3. Slot minus 4096 bytes as the final fallback.
+    # SHA-256 of the selected slot over the extent chosen by
+    # resolve_slot_hash_extent.  The slot, extent and its source are kept in
+    # last_slot_hash_evidence for the result record.
     import hashlib
     slot_key = str(slot_name or 'exec')
     if slot_key not in slot_ranges:
@@ -9733,7 +9788,32 @@ def compute_slot_hash(slot_name='exec'):
             )
         )
     data = read_flash_bytes(slot_base, data_size)
-    return hashlib.sha256(data).hexdigest()
+    digest = hashlib.sha256(data).hexdigest()
+    globals()['last_slot_hash_evidence'] = {
+        'slot': slot_key,
+        'sha256': digest,
+        'extent': int(data_size),
+        'extent_source': extent_path,
+    }
+    return digest
+
+
+def slot_hash_extent_evidence(slot_name, digest):
+    # (extent, source) used for `digest` of `slot_name`, or (None, None).
+    evidence = globals().get('last_slot_hash_evidence')
+    if (
+        isinstance(evidence, dict)
+        and evidence.get('sha256') == digest
+        and evidence.get('slot') == str(slot_name or 'exec')
+    ):
+        return evidence.get('extent'), evidence.get('extent_source')
+    if str(slot_name) in slot_ranges:
+        try:
+            _lo, _hi = slot_ranges[str(slot_name)]
+            return resolve_slot_hash_extent(_lo, _hi - _lo)
+        except Exception:
+            pass
+    return None, None
 
 def compute_exec_slot_hash():
     return compute_slot_hash('exec')
@@ -9893,8 +9973,8 @@ def analyze_fault_snapshot(snapshot_bytes, boot_slot=None, uncorrectable_words=N
             slot_base, slot_size, slot_bytes=slot_view
         )
     else:
-        data_size = slot_size - 4096 if slot_size > 4096 else slot_size
-        extent_path = 'fallback_4096'
+        data_size = slot_size
+        extent_path = 'slot'
     if data_size <= 0:
         data_size = slot_size
     actual = snapshot[slot_offset:slot_offset + data_size]
@@ -10035,7 +10115,9 @@ def _evaluate_approved_image_digest(approved_cfg, digest_cache=None):
         actual_hash = str(compute_slot_hash(slot_name) or '').strip().lower()
         extent_size = None
         extent_source = None
-        if 'resolve_slot_hash_extent' in globals():
+        if 'slot_hash_extent_evidence' in globals():
+            extent_size, extent_source = slot_hash_extent_evidence(slot_name, actual_hash)
+        elif 'resolve_slot_hash_extent' in globals():
             try:
                 extent_size, extent_source = resolve_slot_hash_extent(slot_base, slot_size)
             except Exception:
@@ -10957,6 +11039,8 @@ def evaluate_boot_outcome(
     matched_allowed_image = None
     actual_marker_val = 0
     actual_hash = None
+    actual_hash_extent = None
+    actual_hash_extent_source = None
     image_hash_uncorrectable_words = []
     if enforce_content_criteria:
         if eff_image_hash:
@@ -10968,6 +11052,10 @@ def evaluate_boot_outcome(
             if enforce_hash:
                 hash_slot = eff_image_hash_slot if eff_image_hash_slot not in ('', 'any') else boot_slot
                 actual_hash = compute_slot_hash(hash_slot)
+                if 'slot_hash_extent_evidence' in globals():
+                    actual_hash_extent, actual_hash_extent_source = slot_hash_extent_evidence(
+                        hash_slot, actual_hash
+                    )
                 _range_uncorr_fn = globals().get('_mram_uncorrectable_words_in_range')
                 if _range_uncorr_fn is not None and hash_slot in slot_ranges:
                     _hs_lo, _hs_hi = slot_ranges[hash_slot]
@@ -11101,6 +11189,9 @@ def evaluate_boot_outcome(
         signals['image_hash_match'] = hash_result
     if actual_hash is not None:
         signals['image_hash_actual'] = actual_hash
+    if actual_hash_extent is not None:
+        signals['image_hash_extent'] = int(actual_hash_extent)
+        signals['image_hash_extent_source'] = str(actual_hash_extent_source)
     if image_hash_uncorrectable_words:
         signals['image_hash_contains_uncorrectable'] = True
         signals['image_hash_uncorrectable_words'] = list(image_hash_uncorrectable_words)
@@ -11363,6 +11454,11 @@ def evaluate_boot_outcome(
         if approved_digest.get('observed_sha256') and actual_hash is None:
             actual_hash = approved_digest.get('observed_sha256')
             signals['image_hash_actual'] = actual_hash
+            if approved_digest.get('digest_extent') is not None:
+                signals['image_hash_extent'] = int(approved_digest.get('digest_extent'))
+                signals['image_hash_extent_source'] = str(
+                    approved_digest.get('digest_extent_source')
+                )
         if approved_verdict.get('matched_image') is not None:
             matched_image = approved_verdict.get('matched_image')
             signals['matched_image'] = matched_image

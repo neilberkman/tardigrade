@@ -92,6 +92,7 @@ ${BOOT_CYCLE_HOOK}            ${EMPTY}
 ${EXPECTED_ROLLBACK_AT_CYCLE}    ${EMPTY}
 ${SUCCESS_IMAGE_HASH}          false
 ${SUCCESS_IMAGE_HASH_SLOT}     ${EMPTY}
+${IMAGE_HASH_EXTENTS}          ${EMPTY}
 ${IMAGE_EXEC_SHA256}           ${EMPTY}
 ${IMAGE_STAGING_SHA256}        ${EMPTY}
 ${EXPECTED_EXEC_SHA256}        ${EMPTY}
@@ -328,6 +329,7 @@ Run Runtime Fault Point
     Run Keyword If    '${EXPECTED_ROLLBACK_AT_CYCLE}' != ''    Execute Command    $expected_rollback_at_cycle=${EXPECTED_ROLLBACK_AT_CYCLE}
     Execute Command    $success_image_hash="${SUCCESS_IMAGE_HASH}"
     Execute Command    $success_image_hash_slot="${SUCCESS_IMAGE_HASH_SLOT}"
+    Execute Command    $image_hash_extents="${IMAGE_HASH_EXTENTS}"
     Execute Command    $image_exec_sha256="${IMAGE_EXEC_SHA256}"
     Execute Command    $image_staging_sha256="${IMAGE_STAGING_SHA256}"
     Execute Command    $expected_exec_sha256="${EXPECTED_EXEC_SHA256}"
