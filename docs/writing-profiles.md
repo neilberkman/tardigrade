@@ -724,7 +724,45 @@ a failure. Trigger discovery also rejects an unchanged starting image when it
 is merely one member of the allowed set; discovery still has to demonstrate
 the configured update effect.
 
-Both `ProfileConfig._compute_image_digests` and `compute_slot_hash` hash the MCUboot-validated image extent `ih_hdr_size + ih_img_size + ih_protect_tlv_size` plus the unprotected TLV area `it_tlv_tot` when the image or slot begins with `IMAGE_MAGIC = 0x96F3B83D` and carries a valid `IMAGE_TLV_INFO_MAGIC = 0x6907` header. When the slot does not start with a valid MCUboot header and TLV block, `resolve_slot_hash_extent` falls back to `slot_size` minus the size of the slot's last erase sector from `flash.sectors`, `flash.page_size`, or the platform `.repl` flash geometry, and uses `slot_size - 4096` only when neither an MCUboot header nor erase-sector geometry is available.
+#### What `image_hash` hashes
+
+The digest covers the first *extent* bytes of the slot. The extent depends on the kind of image:
+
+| Image kind | Bytes hashed | `image_hash_extent_source` |
+| --- | --- | --- |
+| MCUboot image: the image file or the slot begins with `IMAGE_MAGIC = 0x96F3B83D` and carries a valid `IMAGE_TLV_INFO_MAGIC = 0x6907` block | header, payload, protected TLVs and the unprotected TLV area: `ih_hdr_size + ih_img_size + ih_protect_tlv_size + it_tlv_tot`. The slot trailer is never included. | `mcuboot_header` |
+| Raw image (no MCUboot header), erase geometry known, no configured image has content in the slot's last erase sector | the slot minus its last erase sector, where swap-style bootloaders keep their status. Geometry comes from `memory.erase_regions`, `persistent_state_layout.erase_regions`, an explicit `memory.page_size`, or the platform `.repl`. | `last_erase_sector` |
+| Raw image, erase geometry known, a configured image has content in the last erase sector | the length of the longest configured raw image file | `image_size` |
+| Raw image, no erase geometry | the length of the longest configured raw image file | `image_size` |
+| No image file available and no geometry | the whole slot | `slot` |
+
+A raw image that fills its slot is therefore hashed to its last byte. Nothing is subtracted from a slot on the assumption that a trailer might be there.
+
+"Configured images" are all entries of `images` (or the phase's `start_images`) that exist and have no MCUboot header. One extent is used for all of them, because the runtime computes one digest of the slot and compares it with each candidate; a shorter image is padded with the erased-memory byte up to the extent, as described below. Trailing erased bytes of an image file do not count as content when deciding whether an image reaches into the last erase sector.
+
+`success_criteria.image_hash_extent` states the extent for raw images instead:
+
+```yaml
+success_criteria:
+  image_hash: true
+  image_hash_extent: slot   # auto (default) | slot | image | <byte count>
+```
+
+- `slot`: the whole slot. Use this when everything in the slot matters, including bytes after the image, for example to catch a tail left behind by a longer previous image.
+- `image`: the length of the longest configured raw image, even when erase geometry would allow the last-sector reserve.
+- a byte count such as `0x5000`: exactly that many bytes (`image_hash_extent_source: profile`).
+
+The option does not change the extent of an MCUboot image. It also applies to the digest of `approved_image_running`.
+
+The loader refuses a profile, when it prepares a run or an `export-repro` bundle, if the hash would leave out part of a configured raw image:
+
+- an image file longer than the slot its digest is compared in (`image_hash_slot`, default `exec`, and the `approved_image_running` slot);
+- an image with content beyond a stated byte count;
+- a stated byte count larger than that slot.
+
+An MCUboot image file may be longer than its hashed extent: the bytes after the TLV area are padding or a pre-built trailer, and the header states where the image ends.
+
+The extent is resolved once on the host by `ProfileConfig.image_hash_extents` and handed to every evaluator: the in-emulator sweep (`IMAGE_HASH_EXTENTS`), the offline MCUboot state evaluator and the standalone reproducer written by `tardigrade export-repro` (`success_criteria.image_hash_extents` in its config). Each of them only decides for itself whether the slot currently holds an MCUboot header. The control result and every point that evaluated a hash record `image_hash_actual`, `image_hash_slot`, `image_hash_extent` and `image_hash_extent_source` in `signals`; the report repeats them in the control summary and in each failure record, and the reproducer writes them to `result.json`.
 
 When an image binary is shorter than the slot's hash extent, image digests (in the loader, `sweep.py`, `trigger_discovery.py`, and writeback reconstruction) pad the tail with the erased-memory byte:
 
