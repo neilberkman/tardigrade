@@ -1,0 +1,21 @@
+base_profile: ../recovery_boot_path_parity/profile.yaml
+name: recovery_coverage_fault_loop
+description: >-
+  Recovery firmware that rereads an uncorrectable journal word forever, so
+  HardFault repeats. The profile's own block-begin hook ends such a boot; the
+  block-begin recorder has to keep that hook working.
+bootloader:
+  elf: examples/recovery_coverage_parity/fault_loop.elf
+setup_script: examples/recovery_coverage_parity/setup_fault_loop.resc
+fault_sweep:
+  mram_torn_word: uncorrectable
+  run_duration: "2.0"
+  progress_stall_timeout_s: 2.0
+  recovery_coverage:
+    source_files: [firmware.c]
+    mechanism: block_begin_hook
+  phase2_fault:
+    state_search:
+      determinism_preflight: 1
+expect:
+  should_find_issues: true

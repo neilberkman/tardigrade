@@ -1,0 +1,14 @@
+base_profile: ../recovery_boot_path_parity/profile.yaml
+name: recovery_coverage_parity
+description: >-
+  Recovery coverage on firmware that persists a free-running counter sampled
+  in the middle of recovery. The mechanism is left to the default, which must
+  pick one whose recorded boot matches an unrecorded one.
+bootloader:
+  elf: examples/recovery_coverage_parity/firmware.elf
+fault_sweep:
+  recovery_coverage:
+    source_files: [firmware.c]
+  phase2_fault:
+    state_search:
+      determinism_preflight: 1

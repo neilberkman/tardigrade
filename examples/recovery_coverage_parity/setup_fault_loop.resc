@@ -1,0 +1,40 @@
+python """
+_cpu = monitor.Machine['sysbus.cpu']
+_tracker = monitor.Machine['sysbus.mramTracker']
+_bus = monitor.Machine.SystemBus
+
+if not globals().get('_fault_loop_hooks_installed'):
+    from System import Action, UInt64, UInt32
+
+    _fault_loop_state = {'entries': 0, 'handler': None}
+
+    def _fault_loop_on_block_begin(pc, size):
+        if bool(_tracker.FaultRequiresImmediateStop):
+            _cpu.IsHalted = True
+            return
+        # Three HardFault entries in one boot are a fault loop: stop there.
+        if int(pc) == _fault_loop_state['handler']:
+            _fault_loop_state['entries'] += 1
+            if _fault_loop_state['entries'] >= 3:
+                _cpu.IsHalted = True
+
+    _fault_loop_block_delegate = Action[UInt64, UInt32](_fault_loop_on_block_begin)
+    _fault_loop_hooks_installed = True
+
+_fault_loop_state['entries'] = 0
+_fault_loop_state['handler'] = int(_bus.ReadDoubleWord(0x1000000C)) & ~1
+_cpu.SetHookAtBlockBegin(_fault_loop_block_delegate)
+
+_role = globals().get('boot_role')
+_phase = _role.get('phase') if isinstance(_role, dict) else globals().get('boot_phase')
+if not _phase:
+    try:
+        _phase = str(monitor.GetVariable('boot_phase') or '').strip('\"')
+    except Exception:
+        _phase = None
+
+if _phase == 'recovery':
+    _bus.WriteDoubleWord(0x20000410, 0x52454356)
+else:
+    _bus.WriteDoubleWord(0x20000410, 0x00000000)
+"""
