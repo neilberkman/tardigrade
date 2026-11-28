@@ -43,6 +43,13 @@ from debug_point import (  # noqa: E402
     resolve_debug_target,
 )
 from export_repro_licenses import detect_gpl_license_marker, load_license_policy  # noqa: E402
+from peripheral_sources import (  # noqa: E402
+    PeripheralSourceError,
+    PeripheralSources,
+    platform_description_files,
+    platform_included_sources,
+    resolve_platform_peripherals,
+)
 from profile_loader import ProfileError, load_profile_raw  # noqa: E402
 from recovery_checkpoint import restore_snapshots  # noqa: E402
 from recovery_search import first_persistent_difference  # noqa: E402
@@ -107,132 +114,6 @@ KNOWN_NON_REDISTRIBUTABLE_TARGETS: dict[str, dict[str, str]] = {
         "recipe": "none",
     },
 }
-
-# Canonical peripheral compilation order matching tests/ota_fault_point.robot
-PERIPHERAL_LOAD_ORDER: tuple[str, ...] = (
-    "ITardigradeFaultInjectable.cs",
-    "NVMemoryController.cs",
-    "GenericNvmController.cs",
-    "FaultTracker.cs",
-    "CFIFlash.cs",
-    "MappedMRAMTracker.cs",
-    "An521NvmInterceptor.cs",
-    "NRF52NVMC.cs",
-    "NRF52UARTE.cs",
-    "SimpleCacheController.cs",
-    "TraceReplayEngine.cs",
-    "Sse200MpcStub.cs",
-    "CMSDKAPBWatchdog.cs",
-    "STM32F1FlashController.cs",
-    "STM32F4FlashController.cs",
-    "STM32F4FlashInterceptor.cs",
-    "STM32F4FastFlash.cs",
-    "STM32F4RCCStub.cs",
-    "STM32H7FlashController.cs",
-    "STM32H7FastFlash.cs",
-    "STM32H7RCCStub.cs",
-    "STM32H7PWRStub.cs",
-    "STM32L4FlashController.cs",
-    "STM32DummyUSART.cs",
-    "OTPMemory.cs",
-    "I2CFaultProxy.cs",
-    "SPINORFlash.cs",
-    "I2CEEPROM.cs",
-    "PowerResetDomain.cs",
-    "ARM_SP804PrimeCellTimer.cs",
-    "PL061Stub.cs",
-    "QEMUFwCfg.cs",
-    "QEMUVirtARMv7A.cs",
-)
-
-PERIPHERAL_CLASS_TO_FILE: dict[str, str] = {
-    "ITardigradeFaultInjectable": "ITardigradeFaultInjectable.cs",
-    "NVMemory": "NVMemoryController.cs",
-    "NVMemoryController": "NVMemoryController.cs",
-    "GenericNvmController": "GenericNvmController.cs",
-    "FaultTracker": "FaultTracker.cs",
-    "CFIFlash": "CFIFlash.cs",
-    "MappedMRAMTracker": "MappedMRAMTracker.cs",
-    "An521NvmInterceptor": "An521NvmInterceptor.cs",
-    "NRF52NVMC": "NRF52NVMC.cs",
-    "NRF52UARTE": "NRF52UARTE.cs",
-    "SimpleCacheController": "SimpleCacheController.cs",
-    "TraceReplayEngine": "TraceReplayEngine.cs",
-    "Sse200MpcStub": "Sse200MpcStub.cs",
-    "CMSDKAPBWatchdog": "CMSDKAPBWatchdog.cs",
-    "STM32F1FlashController": "STM32F1FlashController.cs",
-    "STM32F1RCCStub": "STM32F1FlashController.cs",
-    "STM32F1DeviceInfoStub": "STM32F1FlashController.cs",
-    "STM32F4FlashController": "STM32F4FlashController.cs",
-    "STM32F4FlashInterceptor": "STM32F4FlashInterceptor.cs",
-    "STM32F4FastFlash": "STM32F4FastFlash.cs",
-    "STM32F4RCCStub": "STM32F4RCCStub.cs",
-    "STM32H7FlashController": "STM32H7FlashController.cs",
-    "STM32H7FastFlash": "STM32H7FastFlash.cs",
-    "STM32H7RCCStub": "STM32H7RCCStub.cs",
-    "STM32H7PWRStub": "STM32H7PWRStub.cs",
-    "STM32L4FlashController": "STM32L4FlashController.cs",
-    "STM32L4RCCStub": "STM32L4FlashController.cs",
-    "STM32L4DeviceInfoStub": "STM32L4FlashController.cs",
-    "STM32DummyUSART": "STM32DummyUSART.cs",
-    "OTPMemory": "OTPMemory.cs",
-    "I2CFaultProxy": "I2CFaultProxy.cs",
-    "SPINORFlash": "SPINORFlash.cs",
-    "I2CEEPROM": "I2CEEPROM.cs",
-    "PowerResetDomain": "PowerResetDomain.cs",
-    "ARM_SP804PrimeCellTimer": "ARM_SP804PrimeCellTimer.cs",
-    "PL061Stub": "PL061Stub.cs",
-    "QEMUFwCfg": "QEMUFwCfg.cs",
-    "QEMUVirtARMv7A": "QEMUVirtARMv7A.cs",
-}
-
-PERIPHERAL_FILE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
-    "NVMemoryController.cs": ("ITardigradeFaultInjectable.cs",),
-    "GenericNvmController.cs": ("ITardigradeFaultInjectable.cs", "NVMemoryController.cs"),
-    "FaultTracker.cs": ("ITardigradeFaultInjectable.cs",),
-    "CFIFlash.cs": ("ITardigradeFaultInjectable.cs", "FaultTracker.cs"),
-    "MappedMRAMTracker.cs": (
-        "ITardigradeFaultInjectable.cs",
-        "FaultTracker.cs",
-        "NVMemoryController.cs",
-    ),
-    "An521NvmInterceptor.cs": ("ITardigradeFaultInjectable.cs", "FaultTracker.cs"),
-    "NRF52NVMC.cs": (
-        "ITardigradeFaultInjectable.cs",
-        "FaultTracker.cs",
-        "NVMemoryController.cs",
-    ),
-    "TraceReplayEngine.cs": ("ITardigradeFaultInjectable.cs",),
-    "STM32F1FlashController.cs": ("ITardigradeFaultInjectable.cs", "FaultTracker.cs"),
-    "STM32F4FlashController.cs": ("ITardigradeFaultInjectable.cs", "FaultTracker.cs"),
-    "STM32F4FlashInterceptor.cs": (
-        "ITardigradeFaultInjectable.cs",
-        "FaultTracker.cs",
-        "STM32F4FlashController.cs",
-    ),
-    "STM32F4FastFlash.cs": ("ITardigradeFaultInjectable.cs", "FaultTracker.cs"),
-    "STM32H7FlashController.cs": ("ITardigradeFaultInjectable.cs", "FaultTracker.cs"),
-    "STM32H7FastFlash.cs": (
-        "ITardigradeFaultInjectable.cs",
-        "FaultTracker.cs",
-        "STM32H7FlashController.cs",
-    ),
-    "STM32L4FlashController.cs": ("ITardigradeFaultInjectable.cs", "FaultTracker.cs"),
-    "OTPMemory.cs": ("ITardigradeFaultInjectable.cs", "FaultTracker.cs"),
-    "I2CFaultProxy.cs": ("ITardigradeFaultInjectable.cs", "FaultTracker.cs"),
-    "SPINORFlash.cs": (
-        "ITardigradeFaultInjectable.cs",
-        "FaultTracker.cs",
-        "NRF52NVMC.cs",
-        "TraceReplayEngine.cs",
-    ),
-    "I2CEEPROM.cs": (
-        "ITardigradeFaultInjectable.cs",
-        "FaultTracker.cs",
-        "TraceReplayEngine.cs",
-    ),
-}
-
 
 class ExportReproError(DebugError):
     """Raised when a finding cannot be exported as a standalone reproducer."""
@@ -812,14 +693,8 @@ def resolve_platform_and_peripherals(
         raise ExportReproError(f"platform description not found: {main_repl}")
 
     repl_files: list[Path] = []
-    seen_repls: set[Path] = set()
     combined_repl_text: list[str] = []
-
-    def _visit_repl(repl_path: Path) -> None:
-        resolved = repl_path.resolve()
-        if resolved in seen_repls or not resolved.is_file():
-            return
-        seen_repls.add(resolved)
+    for resolved in platform_description_files(main_repl, repo_root):
         marker = (
             detect_gpl_license_marker(repo_root, resolved.relative_to(repo_root))
             if _is_under(resolved, repo_root)
@@ -830,61 +705,30 @@ def resolve_platform_and_peripherals(
                 f"cannot bundle platform description {resolved.name}: prohibited license ({marker})"
             )
         repl_files.append(resolved)
-        text = resolved.read_text(encoding="utf-8", errors="ignore")
-        combined_repl_text.append(text)
-        for match in re.finditer(r'using\s+"([^"]+)"', text):
-            inc_rel = match.group(1)
-            for cand in (resolved.parent / inc_rel, repo_root / inc_rel):
-                if cand.is_file():
-                    _visit_repl(cand)
-                    break
+        combined_repl_text.append(resolved.read_text(encoding="utf-8", errors="ignore"))
 
-    _visit_repl(main_repl)
-    full_repl_text = "\n".join(
-        re.sub(r"//[^\r\n]*", "", chunk) for chunk in combined_repl_text
-    )
-
-    needed_cs_names: set[str] = set()
-    for class_name, cs_filename in PERIPHERAL_CLASS_TO_FILE.items():
-        if re.search(r"\b" + re.escape(class_name) + r"\b", full_repl_text):
-            needed_cs_names.add(cs_filename)
-
-    if "@../peripherals/STM32H7Constructors.cs" in full_repl_text or "STM32H7" in full_repl_text:
-        for h7_helper in ("STM32H7Constructors.cs", "STM32H7LegacyConstructors.cs"):
-            if (repo_root / "peripherals" / h7_helper).is_file():
-                needed_cs_names.add(h7_helper)
-
+    # Types the run attaches from a script, which no platform description names.
+    script_types: list[str] = []
     if getattr(target.profile, "otp_peripheral", None):
-        needed_cs_names.add("OTPMemory.cs")
+        script_types.append("OTPMemory")
     if getattr(target.profile, "nvm_controller", None):
-        needed_cs_names.add("GenericNvmController.cs")
-        needed_cs_names.add("NVMemoryController.cs")
+        script_types.append("GenericNvmController")
 
-    # Add transitive dependencies
-    added = True
-    while added:
-        added = False
-        for cs_name in list(needed_cs_names):
-            for dep in PERIPHERAL_FILE_DEPENDENCIES.get(cs_name, ()):
-                if dep not in needed_cs_names:
-                    needed_cs_names.add(dep)
-                    added = True
-
-    if not needed_cs_names:
-        needed_cs_names.update(("ITardigradeFaultInjectable.cs", "FaultTracker.cs"))
-
-    ordered_cs_paths: list[Path] = []
     peripherals_dir = repo_root / "peripherals"
-    for cs_name in PERIPHERAL_LOAD_ORDER:
-        if cs_name in needed_cs_names:
-            cs_path = (peripherals_dir / cs_name).resolve()
-            if cs_path.is_file():
-                ordered_cs_paths.append(cs_path)
-    for cs_name in sorted(needed_cs_names):
-        if cs_name not in PERIPHERAL_LOAD_ORDER:
-            cs_path = (peripherals_dir / cs_name).resolve()
-            if cs_path.is_file():
-                ordered_cs_paths.append(cs_path)
+    try:
+        sources = PeripheralSources.scan(peripherals_dir)
+        needed = resolve_platform_peripherals(sources, combined_repl_text, script_types)
+        if not needed.all_files:
+            needed = resolve_platform_peripherals(
+                sources, combined_repl_text, [*script_types, "FaultTracker"]
+            )
+    except PeripheralSourceError as exc:
+        raise ExportReproError(f"cannot resolve peripheral sources: {exc}") from exc
+    # reproduce.resc includes every bundled file except the ones the platform
+    # description compiles itself; those come last and are only copied.
+    ordered_cs_paths: list[Path] = [
+        (peripherals_dir / cs_name).resolve() for cs_name in needed.all_files
+    ]
 
     for extra in getattr(target.profile, "extra_peripherals", None) or ():
         extra_path = Path(target.profile.resolve_path(repo_root, extra)).resolve()
@@ -2407,8 +2251,13 @@ def _render_reproduce_resc(
         f"# Observed outcome in report: {report_outcome}",
         "",
     ]
+    # A source the platform description includes itself is compiled when the
+    # description loads; including it here as well would declare it twice.
+    platform_included = platform_included_sources(
+        repl.read_text(encoding="utf-8", errors="ignore") for repl in repl_files
+    )
     for cs_path in peripheral_files:
-        if cs_path.name in ("STM32H7Constructors.cs", "STM32H7LegacyConstructors.cs"):
+        if cs_path.name in platform_included:
             continue
         lines.append(f'include @peripherals/{cs_path.name}')
     lines.extend([

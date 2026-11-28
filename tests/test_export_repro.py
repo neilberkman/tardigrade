@@ -311,10 +311,11 @@ def test_resolve_platform_and_peripherals_bundles_only_needed_sources(tmp_path):
     assert [p.name for p in repls] == ["cortex_m4_flash_fast.repl"]
     assert [p.name for p in periphs] == [
         "ITardigradeFaultInjectable.cs",
-        "NVMemoryController.cs",
         "FaultTracker.cs",
-        "NRF52NVMC.cs",
+        "FlashTiming.cs",
         "NRF52UARTE.cs",
+        "NVMemoryController.cs",
+        "NRF52NVMC.cs",
         "TraceReplayEngine.cs",
     ]
 
@@ -325,7 +326,6 @@ def test_resolve_platform_and_peripherals_bundles_only_needed_sources(tmp_path):
     assert [p.name for p in repls_mram] == ["cortex_m0_mram_tracked_16.repl"]
     assert [p.name for p in periphs_mram] == [
         "ITardigradeFaultInjectable.cs",
-        "NVMemoryController.cs",
         "FaultTracker.cs",
         "MappedMRAMTracker.cs",
     ]
@@ -365,7 +365,6 @@ def test_export_directory_and_archive_layout_for_mram_state_search(tmp_path):
         "FaultTracker.cs",
         "ITardigradeFaultInjectable.cs",
         "MappedMRAMTracker.cs",
-        "NVMemoryController.cs",
     ]
     assert (out_dir / "firmware/firmware_deferred.elf").is_file()
     assert (out_dir / "state/persistent_state.bin").is_file()
@@ -474,6 +473,7 @@ def test_export_reconstructs_state_via_renode_and_verifies_explanation(tmp_path)
     assert (out_dir / "platforms/cortex_m4_flash_fast.repl").is_file()
     assert [p.name for p in sorted((out_dir / "peripherals").iterdir())] == [
         "FaultTracker.cs",
+        "FlashTiming.cs",
         "ITardigradeFaultInjectable.cs",
         "NRF52NVMC.cs",
         "NRF52UARTE.cs",
