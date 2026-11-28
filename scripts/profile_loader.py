@@ -129,6 +129,8 @@ VALID_TORN_WORD_MODES: FrozenSet[str] = frozenset(
     }
 )
 
+from marginal_operations import parse_decay_trigger
+
 VALID_SWEEP_STRATEGIES: FrozenSet[str] = frozenset(
     {
         "heuristic",
@@ -2389,6 +2391,115 @@ class CalibrationStopConfig:
         return self.address is not None or self.success_criteria
 
 
+class MarginalOperationsConfig:
+    """Completed operations that decay after a later physical trigger."""
+
+    __slots__ = (
+        "enabled", "window_us", "bit_fraction", "decay", "seed", "direction",
+    )
+
+    def __init__(
+        self,
+        enabled: bool = False,
+        window_us: Optional[float] = None,
+        bit_fraction: Optional[float] = None,
+        decay: Any = "next_reset",
+        seed: int = 0,
+        direction: str = "auto",
+    ) -> None:
+        self.enabled = bool(enabled)
+        if not self.enabled:
+            self.window_us = 0.0
+            self.bit_fraction = 0.0
+            self.decay = parse_decay_trigger("next_reset")
+            self.seed = 0
+            self.direction = "auto"
+            return
+        if isinstance(window_us, bool):
+            raise ProfileError(
+                "fault_sweep.marginal_operations.window_us must be a positive number"
+            )
+        try:
+            self.window_us = float(window_us)
+        except (TypeError, ValueError) as exc:
+            raise ProfileError(
+                "fault_sweep.marginal_operations.window_us must be a positive number"
+            ) from exc
+        if not math.isfinite(self.window_us) or self.window_us <= 0:
+            raise ProfileError(
+                "fault_sweep.marginal_operations.window_us must be a positive number"
+            )
+        if isinstance(bit_fraction, bool):
+            raise ProfileError(
+                "fault_sweep.marginal_operations.bit_fraction must be greater than 0 and at most 1"
+            )
+        try:
+            self.bit_fraction = float(bit_fraction)
+        except (TypeError, ValueError) as exc:
+            raise ProfileError(
+                "fault_sweep.marginal_operations.bit_fraction must be greater than 0 and at most 1"
+            ) from exc
+        if not math.isfinite(self.bit_fraction) or not 0 < self.bit_fraction <= 1:
+            raise ProfileError(
+                "fault_sweep.marginal_operations.bit_fraction must be greater than 0 and at most 1"
+            )
+        try:
+            self.decay = parse_decay_trigger(decay)
+        except ValueError as exc:
+            raise ProfileError(
+                "fault_sweep.marginal_operations.{}".format(exc)
+            ) from exc
+        if isinstance(seed, bool):
+            raise ProfileError(
+                "fault_sweep.marginal_operations.seed must be an integer from 0 to 0xFFFFFFFF"
+            )
+        try:
+            self.seed = int(seed)
+        except (TypeError, ValueError) as exc:
+            raise ProfileError(
+                "fault_sweep.marginal_operations.seed must be an integer from 0 to 0xFFFFFFFF"
+            ) from exc
+        if not 0 <= self.seed <= 0xFFFFFFFF:
+            raise ProfileError(
+                "fault_sweep.marginal_operations.seed must be an integer from 0 to 0xFFFFFFFF"
+            )
+        self.direction = str(direction or "auto").strip().lower()
+        if self.direction not in ("auto", "erased", "programmed"):
+            raise ProfileError(
+                "fault_sweep.marginal_operations.direction must be auto, erased, or programmed"
+            )
+
+    def to_runtime_dict(self) -> Dict[str, Any]:
+        return {
+            "window_us": self.window_us,
+            "bit_fraction": self.bit_fraction,
+            "decay": self.decay.to_dict(),
+            "seed": self.seed,
+            "direction": self.direction,
+        }
+
+
+def _parse_marginal_operations(raw: Any) -> MarginalOperationsConfig:
+    if raw is None or raw is False:
+        return MarginalOperationsConfig()
+    if not isinstance(raw, dict):
+        raise ProfileError(
+            "fault_sweep.marginal_operations expects a mapping or false"
+        )
+    enabled = _parse_bool(
+        raw.get("enabled", True),
+        "fault_sweep.marginal_operations.enabled",
+    )
+    return MarginalOperationsConfig(
+        enabled=enabled,
+        window_us=raw.get("window_us"),
+        bit_fraction=raw.get("bit_fraction"),
+        decay=raw.get("decay", "next_reset"),
+        seed=raw.get("seed", 0),
+        direction=raw.get("direction", "auto"),
+    )
+
+
 class FaultSweepConfig:
     __slots__ = (
         "mode",
@@ -2457,6 +2568,7 @@ class FaultSweepConfig:
         "trace_replay_cross_check_every",
         "_driver_functions",
         "recovery_coverage",
+        "marginal_operations",
     )
 
     def __init__(
@@ -2523,6 +2635,7 @@ class FaultSweepConfig:
         recovery_tracking_start_address: Optional[int] = None,
         driver_functions: Optional[List[str]] = None,
         recovery_coverage: Optional["RecoveryCoverageConfig"] = None,
+        marginal_operations: Optional["MarginalOperationsConfig"] = None,
     ) -> None:
         self._driver_functions: Tuple[str, ...] = tuple(driver_functions or ())
         self.mode = mode
@@ -2828,6 +2941,7 @@ class FaultSweepConfig:
                 "fault_sweep.trace_replay_cross_check_every must be a non-negative integer"
             )
         self.recovery_coverage = recovery_coverage or RecoveryCoverageConfig()
+        self.marginal_operations = marginal_operations or MarginalOperationsConfig()
 
 
 class StateFuzzerConfig:
@@ -4730,6 +4844,7 @@ class ProfileConfig:
                     bool(set(fs.fault_types) & TRACE_COVERAGE_FAULT_TYPES)
                     or fs.phase2_fault.state_search.enabled
                     or fs.sweep_strategy == "distinct_states"
+                    or fs.marginal_operations.enabled
                 ).lower()
             ),
             "RUNTIME_MODE:true",
@@ -4766,6 +4881,17 @@ class ProfileConfig:
                         )
                     )
                 )
+        if fs.marginal_operations.enabled:
+            marginal_payload = base64.b64encode(
+                json.dumps(
+                    fs.marginal_operations.to_runtime_dict(),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).decode("ascii")
+            vars_list.append(
+                "MARGINAL_OPERATIONS_B64:{}".format(marginal_payload)
+            )
         if mem.erase_fill is not None:
             vars_list.append("MEMORY_ERASE_FILL:0x{:02X}".format(mem.erase_fill))
         if mem.volatile_regions:
@@ -6801,6 +6927,9 @@ def _parse_fault_sweep(
             bootloader_elf=bootloader_elf,
             profile_path=profile_path,
         ),
+        marginal_operations=_parse_marginal_operations(
+            raw.get("marginal_operations")
+        ),
     )
     fs_cfg._raw_boot_cycle_hook = raw_boot_cycle_hook
     fs_cfg._resolved_boot_cycle_hook = resolved_boot_cycle_hook
@@ -6855,6 +6984,42 @@ def _parse_fault_sweep(
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search does not support the "
                 "writeback durability model"
+            )
+    if fs_cfg.marginal_operations.enabled:
+        if str(fs_cfg.evaluation_mode or "").strip().lower() != "execute":
+            raise ProfileError(
+                "fault_sweep.marginal_operations requires "
+                "fault_sweep.evaluation_mode execute"
+            )
+        if fs_cfg.durability_model != "direct":
+            raise ProfileError(
+                "fault_sweep.marginal_operations does not support the "
+                "writeback durability model"
+            )
+        if fs_cfg.phase2_fault.state_search.enabled:
+            raise ProfileError(
+                "recovery-state search does not support marginal operations; "
+                "disable fault_sweep.phase2_fault.state_search"
+            )
+        if fs_cfg.sweep_strategy == "distinct_states":
+            raise ProfileError(
+                "recovery-state search does not support marginal operations; "
+                "use an execute sweep strategy"
+            )
+        unsupported_faults = sorted(
+            set(fs_cfg.fault_types) - {"power_loss", "interrupted_erase"}
+        )
+        if unsupported_faults:
+            raise ProfileError(
+                "fault_sweep.marginal_operations supports only power_loss and "
+                "interrupted_erase points (got {})".format(
+                    ", ".join(unsupported_faults)
+                )
+            )
+        if fs_cfg.torn_word_explicit or fs_cfg.mram_torn_word_explicit:
+            raise ProfileError(
+                "fault_sweep.marginal_operations cannot be combined with "
+                "torn_word or mram_torn_word"
             )
     if (
         fs_cfg.phase2_fault.chains
@@ -10334,6 +10499,7 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "trace_replay_cross_check_every",
         "driver_functions",
         "recovery_coverage",
+        "marginal_operations",
     }
 )
 
@@ -10682,6 +10848,10 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
             "recovery_coverage": {
                 "enabled", "functions", "source_files", "address_ranges",
                 "mechanism",
+            },
+            "marginal_operations": {
+                "enabled", "window_us", "bit_fraction", "decay", "seed",
+                "direction",
             },
         }
         for field_name, allowed in nested_fault_schemas.items():
