@@ -1,11 +1,8 @@
 """Exercise verdict bisection through a real Git history and subprocesses."""
 import json
-import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
-import time
 
 import pytest
 
@@ -133,39 +130,30 @@ def test_adjacent_endpoints_must_be_observed(history, tmp_path):
     assert "first_changed_commit" not in data
 
 
-def test_resume_preserves_completed_trials(history, tmp_path):
+def test_resume_preserves_completed_trials(history, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT))
+    from tardigrade import verdict_bisect
+
     _, commits, driver, args = history
-    gate = tmp_path / "started"
-    driver.write_text(driver.read_text() + f"""
-gate = Path({str(gate)!r})
-if not gate.exists():
-    gate.write_text('one')
-elif gate.read_text() == 'one':
-    gate.write_text('two')
-    import time
-    time.sleep(20)
-""")
     args += ["--good", commits[1], "--bad", commits[2]]
-    p = subprocess.Popen([sys.executable, SCRIPT, *args], start_new_session=True,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        for _ in range(300):
-            if gate.exists() and gate.read_text() == "two":
-                break
-            if p.poll() is not None:
-                pytest.fail(f"bisector exited {p.returncode} before second trial")
-            time.sleep(.025)
-        assert gate.read_text() == "two"
-        os.killpg(p.pid, signal.SIGINT)
-        p.wait(timeout=8)
-    finally:
-        if p.poll() is None:
-            os.killpg(p.pid, signal.SIGKILL)
-            p.wait()
+    real_trial = verdict_bisect.trial
+    attempted = []
+
+    def trial(config, artifacts, logs, number):
+        attempted.append((logs.name, number))
+        if attempted == [(commits[1], 1), (commits[1], 2)]:
+            raise KeyboardInterrupt
+        return real_trial(config, artifacts, logs, number)
+
+    monkeypatch.setattr(verdict_bisect, "trial", trial)
+    assert verdict_bisect.main(args) == 130
     before = report(tmp_path)["steps"][0]
     assert len(before["runs"]) == 1
-    result = invoke(args)
-    assert result.returncode == 0, result.stderr
+    assert verdict_bisect.main(args) == 0
+    assert attempted == [
+        (commits[1], 1), (commits[1], 2), (commits[1], 2), (commits[1], 3),
+        (commits[2], 1), (commits[2], 2), (commits[2], 3),
+    ]
     after = report(tmp_path)["steps"][0]
     assert after["runs"][0] == before["runs"][0]
     assert after["build"] == before["build"]
