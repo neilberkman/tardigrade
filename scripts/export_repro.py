@@ -718,7 +718,17 @@ def resolve_platform_and_peripherals(
     if getattr(target.profile, "nvm_controller", None):
         script_types.append("GenericNvmController")
 
-    peripherals_dir = repo_root / "peripherals"
+    peripherals_dir = (repo_root / "peripherals").resolve()
+    # A profile's extra peripherals load after the tracked ones.  One that is
+    # itself a tracked source, or uses a tracked type, brings in what it needs.
+    extra_paths: list[Path] = []
+    for extra in getattr(target.profile, "extra_peripherals", None) or ():
+        extra_path = Path(target.profile.resolve_path(repo_root, extra)).resolve()
+        if not extra_path.is_file():
+            raise ExportReproError(f"extra peripheral not found: {extra_path}")
+        if extra_path not in extra_paths:
+            extra_paths.append(extra_path)
+
     try:
         sources = PeripheralSources.scan(peripherals_dir)
         needed = resolve_platform_peripherals(sources, combined_repl_text, script_types)
@@ -726,20 +736,31 @@ def resolve_platform_and_peripherals(
             needed = resolve_platform_peripherals(
                 sources, combined_repl_text, [*script_types, "FaultTracker"]
             )
+        tracked = set(needed.include)
+        untracked_extras: list[Path] = []
+        for extra_path in extra_paths:
+            if extra_path.parent == peripherals_dir and extra_path.name in sources.declares:
+                tracked.add(extra_path.name)
+            else:
+                untracked_extras.append(extra_path)
+                tracked.update(
+                    sources.files_used_by(
+                        extra_path.read_text(encoding="utf-8", errors="replace")
+                    )
+                )
+        include_names = [
+            name for name in sources.closure(tracked)
+            if name not in needed.platform_included
+        ]
     except PeripheralSourceError as exc:
         raise ExportReproError(f"cannot resolve peripheral sources: {exc}") from exc
     # reproduce.resc includes every bundled file except the ones the platform
-    # description compiles itself; those come last and are only copied.
+    # description compiles itself; those are only copied.
     ordered_cs_paths: list[Path] = [
-        (peripherals_dir / cs_name).resolve() for cs_name in needed.all_files
+        peripherals_dir / cs_name
+        for cs_name in (*include_names, *needed.platform_included)
     ]
-
-    for extra in getattr(target.profile, "extra_peripherals", None) or ():
-        extra_path = Path(target.profile.resolve_path(repo_root, extra)).resolve()
-        if not extra_path.is_file():
-            raise ExportReproError(f"extra peripheral not found: {extra_path}")
-        if extra_path not in ordered_cs_paths:
-            ordered_cs_paths.append(extra_path)
+    ordered_cs_paths.extend(untracked_extras)
 
     for cs_path in ordered_cs_paths:
         marker = (
@@ -2042,14 +2063,14 @@ def _slot_scrub_extent(
     """
     if slot_size <= 0:
         return 0, "slot"
-    image_paths: dict[str, str] = {}
+    image_paths: list[str] = []
     image_sets = [prof.images or {}]
     for phase in getattr(prof, "update_sequence", None) or ():
         image_sets.append(getattr(phase, "start_images", None) or {})
     for image_set in image_sets:
-        for name, rel in image_set.items():
+        for rel in image_set.values():
             if rel:
-                image_paths[str(Path(prof.resolve_path(repo_root, rel)).resolve())] = name
+                image_paths.append(str(Path(prof.resolve_path(repo_root, rel)).resolve()))
     if not image_paths:
         return slot_size, "slot"
     extent = 0

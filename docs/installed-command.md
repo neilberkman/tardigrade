@@ -272,6 +272,8 @@ derives:
 - an include order in which every file follows the files it needs.
 
 `export-repro` bundles that set and writes `reproduce.resc` in that order. A
+profile's `extra_peripherals` come after it; one that is a tracked source, or
+an outside source that uses a tracked type, adds the tracked files it needs. A
 `.cs` file the platform description includes itself (the STM32H7 constructor
 shims, chosen by Renode version when the description loads) is bundled and
 left out of `reproduce.resc`.

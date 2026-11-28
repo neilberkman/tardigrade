@@ -121,11 +121,10 @@ def declared_top_level_types(text: str) -> tuple[str, ...]:
             depth = max(0, depth - 1)
             while namespace_depths and namespace_depths[-1] >= depth:
                 namespace_depths.pop()
-        else:
-            if len(namespace_depths) == depth:
-                for match in _DELEGATE_DECLARATION.finditer(head):
-                    names.append(match.group(1))
-                # File-scoped namespace: everything after it is top-level.
+        elif len(namespace_depths) == depth:
+            # A delegate is the one type declaration that ends in a semicolon.
+            for match in _DELEGATE_DECLARATION.finditer(head):
+                names.append(match.group(1))
         statement_start = index + 1
     seen: dict[str, None] = {}
     for name in names:
@@ -211,6 +210,21 @@ class PeripheralSources:
         return tuple(
             name for name, types in self.declares.items() if type_name in types
         )
+
+    def files_used_by(self, text: str) -> tuple[str, ...]:
+        """The files that declare a type ``text`` (C# source from outside this
+        directory) mentions."""
+        needed: set[str] = set()
+        for identifier in referenced_identifiers(text):
+            files = self.files_declaring(identifier)
+            if len(files) > 1:
+                raise PeripheralSourceError(
+                    "an extra peripheral uses {}, which {} all declare".format(
+                        identifier, ", ".join(sorted(files))
+                    )
+                )
+            needed.update(files)
+        return tuple(sorted(needed))
 
     def closure(self, names: Iterable[str]) -> list[str]:
         """``names`` and everything they need, each file after what it needs.

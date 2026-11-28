@@ -277,6 +277,42 @@ def test_the_reproducer_script_includes_each_bundled_file_once_in_order():
     assert "FlashTiming.cs" in included
 
 
+def _exporter_files_with_extras(platform: str, extras: list[str]) -> list[str]:
+    profile = SimpleNamespace(
+        platform=str(ROOT / "platforms" / platform),
+        resolve_path=lambda _root, value: value,
+        extra_peripherals=extras, otp_peripheral=None, nvm_controller=None,
+    )
+    _repls, cs_files = export_repro.resolve_platform_and_peripherals(
+        SimpleNamespace(profile=profile), ROOT
+    )
+    return [path.name for path in cs_files]
+
+
+def test_a_tracked_extra_peripheral_brings_the_files_it_needs():
+    # cortex_m0_mapped names no flash model; the profile adds one.
+    without = _exporter_files_with_extras("cortex_m0_mapped.repl", [])
+    assert "FlashTiming.cs" not in without
+    names = _exporter_files_with_extras(
+        "cortex_m0_mapped.repl", [str(PERIPHERALS / "STM32H7FlashController.cs")]
+    )
+    assert names.count("STM32H7FlashController.cs") == 1
+    assert SOURCES.include_order_problems(names) == []
+    assert names.index("FlashTiming.cs") < names.index("STM32H7FlashController.cs")
+
+
+def test_an_extra_peripheral_from_outside_brings_the_tracked_types_it_uses(tmp_path):
+    extra = tmp_path / "VendorFlash.cs"
+    extra.write_text(
+        "namespace Vendor { public class VendorFlash { FlashOperationTimer timer; } }",
+        encoding="utf-8",
+    )
+    names = _exporter_files_with_extras("cortex_m0_mapped.repl", [str(extra)])
+    assert names[-1] == "VendorFlash.cs"
+    assert "FlashTiming.cs" in names
+    assert SOURCES.include_order_problems(names[:-1]) == []
+
+
 # --- every other place that lists peripheral sources -------------------------
 
 _CS_NAME = re.compile(r"([A-Za-z0-9_]+)\.cs\b")
