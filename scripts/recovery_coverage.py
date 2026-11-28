@@ -1114,6 +1114,11 @@ def coverage_signature_hex(units):
 
 
 def _format_point_descriptor(result, boot_index=None):
+    # Only host-side reporting calls this function. The runtime imports this
+    # module for the probe resolver as well.
+    from report_points import point_label
+
+    point_id = result.get("point_id") or point_label(result)
     rss = result.get("recovery_state_search")
     if isinstance(rss, dict):
         chain = rss.get("chain") or {}
@@ -1142,6 +1147,7 @@ def _format_point_descriptor(result, boot_index=None):
             "cuts": copy.deepcopy(cuts),
             "fault_type": str(result.get("fault_type") or "rs"),
             "fault_at": int(result.get("fault_at", 0) or 0),
+            "point_id": point_id,
             "operation_kind": op_kind,
         }
 
@@ -1164,6 +1170,7 @@ def _format_point_descriptor(result, boot_index=None):
             "label": label,
             "fault_type": str(result.get("fault_type") or "pc"),
             "fault_at": int(result.get("fault_at", 0) or 0),
+            "point_id": point_id,
             "operation_kind": op_kind,
             "fault_address": result.get("fault_address"),
         }
@@ -1190,6 +1197,7 @@ def _format_point_descriptor(result, boot_index=None):
             "label": label,
             "fault_type": str(result.get("fault_type") or "p2"),
             "fault_at": int(result.get("fault_at", 0) or 0),
+            "point_id": point_id,
             "operation_kind": op_kind,
             "fault_address": result.get("fault_address"),
         }
@@ -1216,6 +1224,7 @@ def _format_point_descriptor(result, boot_index=None):
         "label": "{}@{}".format(ft, fp),
         "fault_type": ft,
         "fault_at": fp,
+        "point_id": point_id,
         "operation_kind": op_kind,
         "fault_address": result.get("fault_address"),
     }
@@ -1374,6 +1383,7 @@ def summarize_recovery_coverage(results, scope, state_search_summary=None):
             "label": descriptor["label"],
             "kind": descriptor["kind"],
             "fault_at": descriptor.get("fault_at"),
+            "point_id": descriptor["point_id"],
             "fault_type": descriptor.get("fault_type"),
             "operation_kind": descriptor.get("operation_kind"),
             "boot_executed_units": len(boot_pcs),

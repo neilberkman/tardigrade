@@ -404,8 +404,8 @@ def test_report_finding_records_each_stage_type_and_outcome() -> None:
     result.update({"boot_outcome": "no_boot", "fault_address": "0x00000000"})
     finding = categorize_failure(result, total_writes=256, profile=profile)
     assert finding["fault_stages"] == [
-        {"stage": 1, "fault_at": 3, "fault_type": "bit_corruption", "outcome": "injected"},
-        {"stage": 2, "fault_at": 9, "fault_type": "interrupted_erase", "outcome": "injected"},
+        {"stage": 1, "fault_at": 3, "fault_type": "bit_corruption", "outcome": "injected", "point_id": "b[3]"},
+        {"stage": 2, "fault_at": 9, "fault_type": "interrupted_erase", "outcome": "injected", "point_id": "e[9]"},
     ]
 
 

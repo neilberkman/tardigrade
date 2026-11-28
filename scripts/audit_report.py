@@ -58,6 +58,7 @@ from read_fault_translation import (
     read_fault_warning,
 )
 from recovery_coverage import summarize_recovery_coverage
+from report_points import annotate_point_ids, point_label
 from verdicts import expectation_requires_findings, is_exploratory_expectation
 
 
@@ -237,6 +238,7 @@ def categorize_failure(
 
     payload = {
         "fault_at": fp,
+        "point_id": result.get("point_id") or point_label(result),
         "outcome": outcome,
         "failure_class": classify_failure_class(result),
         "fault_address": fault_addr,
@@ -282,8 +284,11 @@ def categorize_failure(
     if isinstance(stages, list) and stages:
         payload["fault_stages"] = [
             {
-                key: stage.get(key)
-                for key in ("stage", "fault_at", "fault_type", "outcome")
+                **{
+                    key: stage.get(key)
+                    for key in ("stage", "fault_at", "fault_type", "outcome")
+                },
+                "point_id": point_label(stage),
             }
             for stage in stages
             if isinstance(stage, dict)
@@ -440,6 +445,7 @@ def summarize_runtime_sweep(
     repo_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Compute summary statistics from runtime sweep results."""
+    annotate_point_ids(results)
     non_control = [r for r in results if not r.get("is_control", False)]
     control = [r for r in results if r.get("is_control", False)]
     rc_telemetry = [
@@ -1018,6 +1024,7 @@ def summarize_runtime_sweep(
         )
         item: Dict[str, Any] = {
             "fault_at": result.get("fault_at"),
+            "point_id": result.get("point_id") or point_label(result),
             "operation_kind": str(ev_op_kind),
             "fault_address": result.get("fault_address"),
             "boot_outcome": effective_outcome,
@@ -1122,6 +1129,7 @@ def summarize_runtime_sweep(
             )
             obs_item: Dict[str, Any] = {
                 "fault_at": result.get("fault_at"),
+                "point_id": result.get("point_id") or point_label(result),
                 "operation_kind": str(obs_op_kind),
                 "word_address": uncorr_read.get("word_address"),
                 "word_addresses": list(uncorr_read.get("word_addresses") or []),

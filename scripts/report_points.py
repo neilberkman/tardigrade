@@ -94,6 +94,27 @@ def point_label(row):
     return f"{point['FAULT_TYPE_CSV']}[{point['FAULT_POINTS_CSV']}]"
 
 
+def annotate_point_ids(value, parent=None):
+    """Identify result rows and nested records that name a fault point."""
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            annotate_point_ids(item, parent)
+    elif isinstance(value, dict):
+        if value.get("is_control") or value.get("fault_at") is not None:
+            if (
+                parent is not None
+                and value.get("fault_at") == parent.get("fault_at")
+                and not (value.get("fault_type") or value.get("fault_requested_type"))
+                and value.get("operation_kind") in (None, parent.get("operation_kind"))
+            ):
+                value["point_id"] = parent["point_id"]
+            else:
+                value["point_id"] = point_label(value)
+            parent = value
+        for item in value.values():
+            annotate_point_ids(item, parent)
+
+
 def _seconds(value, divisor=1):
     if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
         return value / divisor

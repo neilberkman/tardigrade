@@ -368,6 +368,34 @@ def _build_mixed_same_index_payload(tmp_path: Path) -> tuple[ Any, Dict[str, Any
     return profile, payload
 
 
+def test_point_ids_in_runtime_results_and_summary(tmp_path: Path) -> None:
+    _, payload = _build_mixed_same_index_payload(tmp_path)
+    payload = json.loads(json.dumps(payload))
+    seen = {}
+
+    def visit(value, path=()):
+        if isinstance(value, list):
+            for index, item in enumerate(value):
+                visit(item, (*path, index))
+        elif isinstance(value, dict):
+            if "fault_at" in value:
+                expected = {
+                    "program": "w[0]", "erase": "e[0]", None: "clean control",
+                }[value.get("operation_kind")]
+                assert value.get("point_id") == expected, path
+                seen[path] = expected
+            for key, item in value.items():
+                visit(item, (*path, key))
+
+    visit(payload)
+    assert len(seen) >= 14
+    for section in (
+        "runtime_sweep_results", "failures", "fault_evidence", "observations",
+        "details", "first_reached_by", "first_cut_only_block_reached_by", "coverage_by_boot",
+    ):
+        assert any(section in path for path in seen), section
+
+
 def test_mixed_sweep_same_index_keeps_evidence_apart_across_all_formats(tmp_path: Path) -> None:
     profile, payload = _build_mixed_same_index_payload(tmp_path)
     summary = payload["summary"]["runtime_sweep"]
@@ -919,7 +947,7 @@ def test_zero_point_requested_kind_reported_in_summary_and_fails_under_strict_op
     assert "zero planned points" in strict_verdict
 
 
-def test_profile_without_erase_cuts_unchanged_apart_from_added_kind_field(tmp_path: Path) -> None:
+def test_profile_without_erase_cuts_keeps_program_only_evidence(tmp_path: Path) -> None:
     prof_path = _write_profile(
         tmp_path,
         "program_only",
@@ -987,6 +1015,7 @@ def test_profile_without_erase_cuts_unchanged_apart_from_added_kind_field(tmp_pa
     assert summary["fault_evidence"] == [
         {
             "fault_at": 0,
+            "point_id": "w[0]",
             "operation_kind": "program",
             "fault_address": "0x10100000",
             "boot_outcome": "hard_fault",
