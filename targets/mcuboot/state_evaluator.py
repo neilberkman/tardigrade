@@ -220,11 +220,16 @@ def resolve_slot_hash_extent(
     slot_base: int = 0,
     erase_regions: Any = None,
     declared_sector_size: Optional[int] = None,
+    raw_extent: Any = None,
 ) -> tuple[int, str]:
+    """Return `(extent, source)`: MCUboot header, else the host-resolved
+    `raw_extent`, else slot minus last erase sector, else the whole slot."""
     slot_size = int(slot_size)
     mcu_extent = _mcuboot_validated_image_extent(slot_bytes, slot_size=slot_size)
     if mcu_extent is not None:
         return mcu_extent, "mcuboot_header"
+    if raw_extent is not None and 0 < int(raw_extent[0]) <= slot_size:
+        return int(raw_extent[0]), str(raw_extent[1])
     if slot_size > 0:
         slot_end = int(slot_base) + slot_size
         last_addr = slot_end - 1
@@ -259,8 +264,14 @@ def resolve_slot_hash_extent(
                     return slot_size - last_sector, "last_erase_sector"
         if declared_sector_size is not None and 0 < int(declared_sector_size) < slot_size:
             return slot_size - int(declared_sector_size), "last_erase_sector"
-    data_size = slot_size - 4096 if slot_size > 4096 else slot_size
-    return data_size, "fallback_4096"
+    return slot_size, "slot"
+
+
+def _slot_raw_extent(slot_config: Mapping[str, Any], slot_name: str) -> Any:
+    entry = (slot_config.get("image_hash_extents") or {}).get(slot_name)
+    if isinstance(entry, Mapping):
+        return int(entry["extent"]), str(entry["source"])
+    return entry
 
 
 def _hash_slot_bytes(
@@ -272,16 +283,42 @@ def _hash_slot_bytes(
     slot_base: int = 0,
     erase_regions: Any = None,
     declared_sector_size: Optional[int] = None,
+    raw_extent: Any = None,
 ) -> str:
+    return _slot_hash_evidence(
+        slot_bytes,
+        slot_size=slot_size,
+        page_size=page_size,
+        pad_byte=pad_byte,
+        slot_base=slot_base,
+        erase_regions=erase_regions,
+        declared_sector_size=declared_sector_size,
+        raw_extent=raw_extent,
+    )[0]
+
+
+def _slot_hash_evidence(
+    slot_bytes: bytes,
+    *,
+    slot_size: int,
+    page_size: int = 4096,
+    pad_byte: int = 0xFF,
+    slot_base: int = 0,
+    erase_regions: Any = None,
+    declared_sector_size: Optional[int] = None,
+    raw_extent: Any = None,
+) -> tuple[str, int, str]:
+    """Return `(sha256, extent, extent_source)` for the slot content."""
     eff_sector_size = declared_sector_size
     if eff_sector_size is None and int(page_size) != 4096:
         eff_sector_size = int(page_size)
-    data_size, _path = resolve_slot_hash_extent(
+    data_size, extent_source = resolve_slot_hash_extent(
         slot_bytes,
         slot_size=int(slot_size),
         slot_base=int(slot_base),
         erase_regions=erase_regions,
         declared_sector_size=eff_sector_size,
+        raw_extent=raw_extent,
     )
     raw = bytes(slot_bytes)
     if data_size > 0:
@@ -289,7 +326,7 @@ def _hash_slot_bytes(
             raw = raw[:data_size]
         else:
             raw = raw + (bytes([int(pad_byte) & 0xFF]) * (data_size - len(raw)))
-    return hashlib.sha256(raw).hexdigest()
+    return hashlib.sha256(raw).hexdigest(), int(data_size), extent_source
 
 
 def predict_boot_outcome(
@@ -346,7 +383,7 @@ def predict_boot_outcome(
     matched_image = None
     actual_hash = None
     if bool(slot_config.get("image_hash")) and final_vector["valid"]:
-        actual_hash = _hash_slot_bytes(
+        actual_hash, actual_hash_extent, actual_hash_extent_source = _slot_hash_evidence(
             final_slot["bytes"],
             slot_size=int(slots["exec"]["size"]),
             page_size=int(slot_config.get("page_size", 4096)),
@@ -354,6 +391,7 @@ def predict_boot_outcome(
             slot_base=int(slots["exec"]["base"]),
             erase_regions=slot_config.get("erase_regions"),
             declared_sector_size=slot_config.get("declared_sector_size"),
+            raw_extent=_slot_raw_extent(slot_config, "exec"),
         )
         exec_hash = str(slot_config.get("image_exec_sha256", "") or "")
         staging_hash = str(slot_config.get("image_staging_sha256", "") or "")
@@ -424,6 +462,8 @@ def predict_boot_outcome(
         signals["image_hash_match"] = hash_result
     if actual_hash is not None:
         signals["image_hash_actual"] = actual_hash
+        signals["image_hash_extent"] = int(actual_hash_extent)
+        signals["image_hash_extent_source"] = actual_hash_extent_source
     if matched_image is not None:
         signals["matched_image"] = matched_image
     image_hash_slot = str(slot_config.get("image_hash_slot", "") or "")

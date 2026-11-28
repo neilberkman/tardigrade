@@ -353,6 +353,14 @@ def categorize_failure(
             payload["matched_image"] = signals.get("matched_image")
         if signals.get("matched_allowed_image") is not None:
             payload["matched_allowed_image"] = signals["matched_allowed_image"]
+        for hash_key in (
+            "image_hash_actual",
+            "image_hash_slot",
+            "image_hash_extent",
+            "image_hash_extent_source",
+        ):
+            if signals.get(hash_key) is not None:
+                payload[hash_key] = signals.get(hash_key)
         if isinstance(signals.get("success_checks"), dict):
             payload["success_checks"] = signals["success_checks"]
         if signals.get("unmet_memory_checks"):
@@ -1260,6 +1268,9 @@ def summarize_runtime_sweep(
                 "matched_allowed_image",
                 "success_checks",
                 "image_hash_actual",
+                "image_hash_slot",
+                "image_hash_extent",
+                "image_hash_extent_source",
                 "approved_image_running",
             )
             if ctrl_signals.get(key) is not None

@@ -532,6 +532,7 @@ def _build_mcuboot_state_slot_config(
         "marker_value": profile.success_criteria.marker_value,
         "image_hash": bool(profile.success_criteria.image_hash),
         "image_hash_slot": profile.success_criteria.image_hash_slot or "",
+        "image_hash_extents": dict(criteria_runtime.get("image_hash_extents") or {}),
         "image_exec_sha256": str(criteria_runtime.get("image_exec_sha256", "") or ""),
         "image_staging_sha256": str(criteria_runtime.get("image_staging_sha256", "") or ""),
         "expected_exec_sha256": str(criteria_runtime.get("expected_exec_sha256", "") or ""),

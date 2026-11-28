@@ -43,7 +43,7 @@ from debug_point import (  # noqa: E402
     resolve_debug_target,
 )
 from export_repro_licenses import detect_gpl_license_marker, load_license_policy  # noqa: E402
-from profile_loader import load_profile_raw  # noqa: E402
+from profile_loader import ProfileError, load_profile_raw  # noqa: E402
 from recovery_checkpoint import restore_snapshots  # noqa: E402
 from recovery_search import first_persistent_difference  # noqa: E402
 from recovery_state import PersistentState  # noqa: E402
@@ -2214,10 +2214,27 @@ def _build_recovery_config_dict(
     # Pre-compute slot image digests matching ProfileConfig._compute_image_digests / approved_image_running
     slot_image_digests: dict[str, str] = {}
     try:
-        slot_image_digests = prof._compute_image_digests(repo_root, check_images)
+        slot_image_digests = prof._compute_image_digests(repo_root, check_images, sc)
+    except ProfileError as exc:
+        # An image that the hashed extent does not cover is refused, not skipped.
+        if sc.image_hash or sc.approved_image_running is not None:
+            raise DebugError(str(exc)) from exc
     except Exception:
         if sc.has_image_scoped_checks:
             raise
+    # The same per-slot extents the sweep runtime received; the reproducer
+    # hashes a slot without an MCUboot header over exactly these.
+    image_hash_extents: dict[str, dict[str, Any]] = {}
+    if sc.image_hash or sc.approved_image_running is not None:
+        try:
+            image_hash_extents = {
+                name: {"extent": int(extent), "source": source}
+                for name, (extent, source) in prof.image_hash_extents(
+                    repo_root, check_images, sc
+                ).items()
+            }
+        except ProfileError as exc:
+            raise DebugError(str(exc)) from exc
 
     approved_running_dict = None
     try:
@@ -2354,6 +2371,7 @@ def _build_recovery_config_dict(
             "marker_value": f"0x{int(sc.marker_value):08X}" if sc.marker_value is not None else "0x00000000",
             "image_hash": bool(sc.image_hash),
             "image_hash_slot": overrides.get("image_hash_slot", sc.image_hash_slot) or "",
+            "image_hash_extents": image_hash_extents,
             "image_digests": slot_image_digests,
             "expected_exec_sha256": expected_exec_sha,
             "allowed_image_hashes": allowed_hashes,
@@ -2541,7 +2559,12 @@ def _read_nvm_bytes(bus, backend_dev, backend_kind, nvm_base, start_addr, count)
     return bytes(bytearray(int(b) & 0xFF for b in clr_arr))
 
 
-def _resolve_slot_hash_extent(bus, backend_dev, backend_kind, nvm_base, slot_base, slot_size, erase_regions, page_size):
+def _resolve_slot_hash_extent(bus, backend_dev, backend_kind, nvm_base, slot_base, slot_size, erase_regions, page_size, raw_extent=None):
+    # Returns (extent, source): MCUboot header in the slot, else the extent
+    # recorded at export time (raw_extent), else slot minus last erase
+    # sector, else the whole slot.  Same order as the sweep runtime.
+    if isinstance(raw_extent, dict):
+        raw_extent = (raw_extent.get('extent'), raw_extent.get('source'))
     slot_base = int(slot_base)
     slot_size = int(slot_size)
     if slot_size >= 32:
@@ -2558,7 +2581,9 @@ def _resolve_slot_hash_extent(bus, backend_dev, backend_kind, nvm_base, slot_bas
                         if tlv_magic == 0x6907 and tlv_tot >= 4:
                             ext = unprot_off + int(tlv_tot)
                             if 0 < ext <= slot_size:
-                                return ext
+                                return ext, 'mcuboot_header'
+    if raw_extent is not None and raw_extent[0] is not None and 0 < int(raw_extent[0]) <= slot_size:
+        return int(raw_extent[0]), str(raw_extent[1])
     if slot_size > 0:
         slot_end = slot_base + slot_size
         last_addr = slot_end - 1
@@ -2571,10 +2596,10 @@ def _resolve_slot_hash_extent(bus, backend_dev, backend_kind, nvm_base, slot_bas
                 sec_start = r_base + ((last_addr - r_base) // sec_size) * sec_size
                 last_sec = min(sec_size, slot_end - max(slot_base, sec_start))
                 if 0 < last_sec < slot_size:
-                    return slot_size - last_sec
+                    return slot_size - last_sec, 'last_erase_sector'
         if page_size and 0 < int(page_size) < slot_size:
-            return slot_size - int(page_size)
-    return slot_size - 4096 if slot_size > 4096 else slot_size
+            return slot_size - int(page_size), 'last_erase_sector'
+    return slot_size, 'slot'
 
 
 def run_standalone_reproducer():
@@ -2816,6 +2841,8 @@ def run_standalone_reproducer():
 
     page_size = int(rcfg.get('page_size', 4096) or 4096)
     erase_regions = rcfg.get('erase_regions') or []
+    hash_extents = sc.get('image_hash_extents') or {}
+    hash_evidence = {}
     poll_address_checks = bool(sc.get('memory_checks') or image_scoped_checks)
     if image_scoped_checks:
         max_iters = DEFAULT_BOOT_OBSERVATION_SLICES
@@ -2831,12 +2858,19 @@ def run_standalone_reproducer():
                 hash_slot = boot_slot
             if hash_slot == boot_slot and hash_slot in slot_ranges:
                 hs_lo, hs_hi = slot_ranges[hash_slot]
-                extent = _resolve_slot_hash_extent(
+                extent, extent_source = _resolve_slot_hash_extent(
                     bus, backend_dev, backend_kind, nvm_base,
                     hs_lo, hs_hi - hs_lo, erase_regions, page_size,
+                    hash_extents.get(hash_slot),
                 )
                 contents = _read_nvm_bytes(bus, backend_dev, backend_kind, nvm_base, hs_lo, extent)
                 digest = hashlib.sha256(contents).hexdigest()
+                hash_evidence.update({
+                    'image_hash_actual': digest,
+                    'image_hash_slot': hash_slot,
+                    'image_hash_extent': int(extent),
+                    'image_hash_extent_source': extent_source,
+                })
                 allowed_hashes = sc.get('allowed_image_hashes') or []
                 matched_image = match_allowed_image(digest, allowed_hashes)
                 if allowed_hashes:
@@ -3009,11 +3043,19 @@ def run_standalone_reproducer():
         app_slot = str(approved_cfg.get('slot') or 'exec').strip()
         if app_slot in slot_ranges:
             as_lo, as_hi = slot_ranges[app_slot]
-            ext = _resolve_slot_hash_extent(
-                bus, backend_dev, backend_kind, nvm_base, as_lo, as_hi - as_lo, erase_regions, page_size
+            ext, ext_source = _resolve_slot_hash_extent(
+                bus, backend_dev, backend_kind, nvm_base, as_lo, as_hi - as_lo, erase_regions, page_size,
+                hash_extents.get(app_slot),
             )
             slot_data = _read_nvm_bytes(bus, backend_dev, nvm_base if False else backend_kind, nvm_base, as_lo, ext)
             actual_hash = hashlib.sha256(slot_data).hexdigest().lower()
+            if not hash_evidence:
+                hash_evidence.update({
+                    'image_hash_actual': actual_hash,
+                    'image_hash_slot': app_slot,
+                    'image_hash_extent': int(ext),
+                    'image_hash_extent_source': ext_source,
+                })
             app_images = approved_cfg.get('images') or []
             digest_ok = False
             for entry in app_images:
@@ -3096,6 +3138,10 @@ def run_standalone_reproducer():
         'uncorrectable_words': pstate.get('uncorrectable_words') or [],
         'matched_image': matched_image,
         'matched_allowed_image': matched_image,
+        'image_hash_actual': hash_evidence.get('image_hash_actual'),
+        'image_hash_slot': hash_evidence.get('image_hash_slot'),
+        'image_hash_extent': hash_evidence.get('image_hash_extent'),
+        'image_hash_extent_source': hash_evidence.get('image_hash_extent_source'),
         'success_checks': check_results,
         'failed_memory_checks': failed_mem_checks,
         'unmet_memory_checks': unmet_mem_checks,

@@ -30,6 +30,7 @@ from renode_runner import (
 from profile_loader import (
     ELFFile,
     ProfileConfig,
+    ProfileError,
     UpdateTrigger,
     mcuboot_validated_image_extent,
 )
@@ -1289,20 +1290,28 @@ def _image_digest_for_evidence(
     if path is None:
         return None
     try:
+        compute_fn = getattr(profile, "_compute_image_digests", None)
+        if callable(compute_fn):
+            # Same extent as the runtime: it depends on all configured images.
+            present = {
+                name: rel
+                for name, rel in (getattr(profile, "images", None) or {}).items()
+                if _image_path(profile, repo_root, name) is not None
+            }
+            return compute_fn(repo_root, present)[image_name]
         raw = path.read_bytes()
         memory = getattr(profile, "memory", None)
         slots = getattr(memory, "slots", None)
         exec_slot = slots.get("exec") if isinstance(slots, dict) else None
         if exec_slot is None:
             return None
-        page_size = 4096
         mcu_extent = mcuboot_validated_image_extent(
             raw, slot_size=int(exec_slot.size)
         )
         if mcu_extent is not None:
             raw = raw[:mcu_extent]
         else:
-            data_size = int(exec_slot.size) - page_size
+            data_size = min(len(raw), int(exec_slot.size))
             if data_size > 0:
                 pad_byte_fn = getattr(profile, "image_pad_byte", None)
                 if callable(pad_byte_fn):
@@ -1315,7 +1324,7 @@ def _image_digest_for_evidence(
                     )
                 raw = raw[:data_size].ljust(data_size, bytes([pad_byte]))
         return hashlib.sha256(raw).hexdigest()
-    except (OSError, TypeError, ValueError):
+    except (OSError, ProfileError, KeyError, TypeError, ValueError):
         return None
 
 
