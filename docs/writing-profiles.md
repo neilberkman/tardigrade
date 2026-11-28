@@ -2,6 +2,8 @@
 
 This guide walks through creating a tardigrade profile for your bootloader, from minimal to advanced. By the end you'll know how to describe your memory layout, define success, configure fault injection, and add semantic checks that catch state-correctness bugs.
 
+For recovery searches carried across firmware builds, see [Recovery chain corpus](chain-corpus.md).
+
 ## Starting point
 
 Every profile is a YAML file with `schema_version: 1`. The simplest useful profile needs five things: a platform, a bootloader ELF, memory layout, at least one slot image, and success criteria.

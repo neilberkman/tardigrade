@@ -80,6 +80,10 @@ same flags as `scripts/audit_bootloader.py` (such as `--quick`, `--workers`,
 budget in seconds. `init --control` runs the same clean-control path on the
 generated starter profile and writes `<output>.control.json`.
 
+Recovery state searches can replay and update a persistent chain corpus with
+`--corpus`. See [Recovery chain corpus](chain-corpus.md) for profile policy,
+shard merge, entry classifications, and nightly operation.
+
 `demo` runs the broken-versus-recovering power-loss demo directly from the
 installed package without requiring a checkout. The existing `./demo --docker`
 command in a checkout remains available for Docker-only hosts.
