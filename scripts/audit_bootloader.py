@@ -68,6 +68,14 @@ from audit_report import (
     summarize_runtime_sweep,
 )
 from recovery_checkpoint import json_digest, remaining_wall_time, validate_checkpoint
+from chain_corpus import (
+    load_corpus,
+    make_delta,
+    replay_order,
+    update_corpus,
+    write_corpus_atomic,
+    write_delta_atomic,
+)
 from result_checks import annotate_result_checks
 from state_fuzz import (
     derive_default_metadata_base,
@@ -1133,6 +1141,10 @@ def parse_args() -> argparse.Namespace:
         "--resume-state-search", metavar="CHECKPOINT", type=Path,
         help="Continue a limited recovery search with this invocation's state and time budgets.",
     )
+    parser.add_argument(
+        "--corpus", type=Path,
+        help="Read and atomically update this recovery-chain corpus (overrides the profile path).",
+    )
     from clause_mapping import load_mapping
     parser.add_argument("--clause-map", type=Path, help="Replacement YAML mapping for report evidence.")
     add_report_options(parser)
@@ -1292,7 +1304,7 @@ def parse_args() -> argparse.Namespace:
         help=argparse.SUPPRESS,
     )
     args = parser.parse_args()
-    validate_report_paths(parser, args, [args.profile, args.resume_state_search, args.clause_map])
+    validate_report_paths(parser, args, [args.profile, args.resume_state_search, args.clause_map, args.corpus])
     if args.clause_map:
         if args.clause_map.resolve() == Path(args.output).resolve():
             parser.error("--output must be distinct from --clause-map")
@@ -1302,6 +1314,8 @@ def parse_args() -> argparse.Namespace:
             parser.error(str(exc))
     if args.resume_state_search and args.resume_state_search.resolve() == Path(args.output).resolve():
         parser.error("--output must be distinct from --resume-state-search")
+    if args.corpus and args.corpus.resolve() == Path(args.output).resolve():
+        parser.error("--output must be distinct from --corpus")
     if args.workers < 1 or args.workers > 64:
         parser.error("--workers must be between 1 and 64")
     if args.fault_step < 1:
@@ -1997,6 +2011,116 @@ def run_fuzz_crash_campaign(
 
 
 
+def _chain_corpus_context(args, profile, repo_root, robot_vars):
+    search = profile.fault_sweep.phase2_fault.state_search
+    configured = search.corpus
+    raw_path = args.corpus if args.corpus is not None else configured.path
+    if raw_path is None:
+        return None
+    if not search.enabled:
+        raise ValueError("--corpus requires an enabled phase2_fault.state_search")
+    path = (
+        Path(raw_path).expanduser().resolve()
+        if args.corpus is not None
+        else Path(profile.resolve_path(repo_root, str(raw_path))).resolve()
+    )
+    corpus = load_corpus(path, seeds=configured.seed_chains)
+    named_ranges = []
+    for region in getattr(profile, "metadata_fault_regions", ()) or ():
+        named_ranges.append({
+            "name": str(region.name), "start": int(region.start), "end": int(region.end),
+        })
+    for name, slot in sorted(profile.memory.slots.items()):
+        named_ranges.append({
+            "name": str(name), "start": int(slot.base), "end": int(slot.base + slot.size),
+        })
+    envelope = {
+        "entries": replay_order(corpus["entries"]),
+        "config": configured.to_runtime_dict(),
+        "named_ranges": named_ranges,
+    }
+    encoded = base64.b64encode(
+        json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    command = [
+        sys.executable,
+        str((repo_root / "scripts" / "chain_corpus_symbols.py").resolve()),
+        str(Path(profile.resolve_path(repo_root, profile.bootloader_elf)).resolve()),
+    ]
+    encoded_command = base64.b64encode(
+        json.dumps(command, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    robot_vars.extend([
+        "CHAIN_CORPUS_B64:" + encoded,
+        "CHAIN_CORPUS_SYMBOL_COMMAND_B64:" + encoded_command,
+    ])
+    return {"path": path, "base": corpus, "config": configured}
+
+
+def _search_corpus_records(rows):
+    for row in rows:
+        summary = row.get("recovery_state_search_summary")
+        if isinstance(summary, dict) and isinstance(summary.get("corpus"), dict):
+            return summary["corpus"].get("records") or [], summary["corpus"]
+    return [], {
+        "entries_available": 0, "entries_replayed": 0, "entries_not_found": 0,
+        "entries_deferred": 0, "replay_boots": 0, "exploration_boots": 0,
+        "replay_elapsed_s": 0.0,
+    }
+
+
+def _finish_chain_corpus(context, profile, rows):
+    if context is None:
+        return None, None
+    records, budget = _search_corpus_records(rows)
+    config = context["config"]
+    expected = getattr(profile.expect, "control_outcome", "success") or "success"
+    search = profile.fault_sweep.phase2_fault.state_search
+    if search.shard_count > 1:
+        delta = make_delta(context["base"], rows, records, expected)
+        path = context["path"].with_name(
+            context["path"].name + ".shard-{}.delta.yaml".format(search.shard_index)
+        )
+        write_delta_atomic(path, delta)
+        report = {
+            **budget,
+            "delta": path.name,
+            "summary": {
+                "known_failing": sum(
+                    1 for entry in context["base"]["entries"]
+                    if entry.get("last_outcome") == "fail"
+                ),
+                "fixed": 0, "regressed": 0, "new": 0,
+                "not_found": int(budget.get("entries_not_found", 0)),
+            },
+        }
+        return report, None
+
+    updated, summary = update_corpus(
+        context["base"], rows, records,
+        expected_outcome=expected,
+        retain_not_found_runs=config.retain_not_found_runs,
+        max_entries=config.max_entries,
+    )
+    write_corpus_atomic(context["path"], updated)
+    details_by_id = {item["entry_id"]: item for item in summary["entries"]}
+    for row in rows:
+        replay = row.get("corpus_replay")
+        if not isinstance(replay, dict):
+            continue
+        detail = details_by_id.get(str(replay.get("entry_id") or ""))
+        if detail:
+            replay.update(copy.deepcopy(detail))
+    errors = []
+    classifications = summary.get("classifications") or {}
+    if config.error_on_regression and classifications.get("fails_again_after_passing"):
+        errors.append("fails again after passing")
+    if config.error_on_different_failure and classifications.get("fails_differently"):
+        errors.append("fails differently")
+    report = {**budget, "file": context["path"].name, "summary": summary}
+    return report, ", ".join(errors) if errors else None
+
+
 def _main_single() -> int:
     args = parse_args()
     repo_root = Path(args.repo_root) if args.repo_root else REPO_ROOT
@@ -2087,6 +2211,19 @@ def _main_single() -> int:
             evaluation_mode=eval_mode,
             stall_timeout=stall_timeout,
             extra_robot_vars=extra_robot_vars,
+        )
+        if profile.is_multi_component and (
+            args.corpus is not None
+            or any(
+                component.to_profile_config(profile).fault_sweep.phase2_fault.state_search.corpus.enabled
+                for component in profile.multi_component.components
+            )
+        ):
+            raise ValueError("chain corpus does not support multi-component state searches")
+        chain_corpus_context = (
+            None
+            if profile.is_multi_component
+            else _chain_corpus_context(args, profile, repo_root, robot_vars)
         )
         # Follow-up children intentionally reuse the candidate initial-state
         # profile while overriding only the fixed transport value.  Echo the
@@ -2943,6 +3080,9 @@ def _main_single() -> int:
                 for name, slot in (getattr(profile.memory, "slots", None) or {}).items()
             },
         )
+        chain_corpus_report, chain_corpus_error = _finish_chain_corpus(
+            chain_corpus_context, profile, sweep_results
+        )
         for row in sweep_results:
             if row.get("recovery_trace_comparison"):
                 print(row["error"], file=sys.stderr)
@@ -3194,6 +3334,8 @@ def _main_single() -> int:
                 verdict = "FAIL -- authorization review analysis found a mismatch"
             elif authorization_review_analysis["verdict"] != "PASS":
                 verdict = "INCONCLUSIVE -- authorization review evidence incomplete"
+        if chain_corpus_error:
+            verdict = "FAIL -- chain corpus " + chain_corpus_error
         ownership_plan = ownership_plan_for_report(
             getattr(profile, "ownership_plan", None)
         )
@@ -3273,6 +3415,7 @@ def _main_single() -> int:
             "verdict": verdict,
             "summary": {
                 "runtime_sweep": sweep_summary,
+                **({"chain_corpus": chain_corpus_report} if chain_corpus_report else {}),
             },
             "expect": {
                 "should_find_issues": profile.expect.should_find_issues,

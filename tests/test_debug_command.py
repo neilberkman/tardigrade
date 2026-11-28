@@ -346,6 +346,27 @@ def test_resolve_state_search_by_state_prefix_and_by_point_chain(tmp_path):
         )
 
 
+def test_resolve_state_search_by_corpus_entry_id(tmp_path):
+    report_path, state_id = _make_mram_state_search_report(tmp_path)
+    report = json.loads(report_path.read_text())
+    target_row = next(
+        row for row in report["runtime_sweep_results"]
+        if (row.get("recovery_state_search") or {}).get("state_identity") == state_id
+    )
+    target_row["corpus_replay"] = {"entry_id": "chain-0123456789abcdef01234567"}
+    report_path.write_text(json.dumps(report))
+
+    for selector_name in ("point", "state"):
+        target = resolve_debug_target(
+            report=report_path,
+            stop_at="recovery-reset",
+            repo_root=ROOT,
+            **{selector_name: "chain-0123456789abcdef01234567"},
+        )
+        assert target.state_identity == state_id
+        assert target.cuts == ((2, "w"), (0, "w"))
+
+
 def test_resolve_from_sarif_report_and_reproduction_blocks(tmp_path):
     sarif_path = tmp_path / "mram.sarif"
     fixture_data = json.loads(MRAM_FIXTURE.read_text(encoding="utf-8"))

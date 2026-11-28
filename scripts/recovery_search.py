@@ -13,6 +13,7 @@ from collections import defaultdict, deque
 
 from recovery_trace_comparison import RecoveryTraceMismatch
 from recovery_checkpoint import SnapshotWriter, restore_snapshots, validate_checkpoint
+from chain_keys import TraceKeys, canonical
 from recovery_state import (
     normalize_trace,
     apply_completed_operation,
@@ -385,6 +386,8 @@ def format_cut(operation, flash_base, fault_type="power_loss"):
         cut["pc"] = str(operation["pc"])
     if operation.get("call_context"):
         cut["call_context"] = str(operation["call_context"])
+    if operation.get("corpus_key"):
+        cut["corpus_key"] = copy.deepcopy(operation["corpus_key"])
     return cut
 
 
@@ -1181,6 +1184,9 @@ class RecoveryStateExplorer(object):
         trailer_regions=(),
         boundary_regions=(),
         starvation_guard_interval=4,
+        corpus_entries=(),
+        corpus_replay_max_entries=0,
+        corpus_replay_max_wall_time_s=None,
     ):
         self.initial_state = initial_state
         self.calibration_operations = self._normalize_trace(calibration_operations)
@@ -1286,6 +1292,15 @@ class RecoveryStateExplorer(object):
         self._bf_gen1_state_to_index = None
         self._last_expanded_parent = None
         self._last_expanded_index = None
+        self.corpus_entries = tuple(corpus_entries or ())
+        self.corpus_replay_max_entries = max(0, int(corpus_replay_max_entries or 0))
+        self.corpus_replay_max_wall_time_s = (
+            None
+            if corpus_replay_max_wall_time_s is None
+            else float(corpus_replay_max_wall_time_s)
+        )
+        self._corpus_replayed = False
+        self._corpus_prior_states_booted = 0
         self.results = []
         self.summary = {
             "order": self.order,
@@ -1327,7 +1342,228 @@ class RecoveryStateExplorer(object):
             "max_consecutive_boots_without_new_coverage": 0,
             "coverage_by_boot": [],
             "stopped_reason": None,
+            "corpus": {
+                "entries_available": len(self.corpus_entries),
+                "entries_replayed": 0,
+                "entries_not_found": 0,
+                "entries_deferred": 0,
+                "replay_boots": 0,
+                "exploration_boots": 0,
+                "replay_elapsed_s": 0.0,
+                "records": [],
+            },
         }
+
+    @staticmethod
+    def _corpus_point_ids(entry):
+        points = []
+        for raw in entry.get("point_ids") or ():
+            text = str(raw).strip().lower()
+            if len(text) < 4 or text[0] not in "we" or text[1] != "[" or text[-1] != "]":
+                raise RecoverySearchError("invalid corpus point id {!r}".format(raw))
+            try:
+                index = int(text[2:-1])
+            except ValueError:
+                raise RecoverySearchError("invalid corpus point id {!r}".format(raw))
+            points.append(("write" if text[0] == "w" else "erase", index))
+        return points
+
+    @staticmethod
+    def _corpus_operation_position(operations, observed):
+        for index, operation in enumerate(operations):
+            key = operation.get("corpus_key")
+            if key is not None and canonical(key) == canonical(observed):
+                return index
+        for index, operation in enumerate(operations):
+            if (
+                operation.get("kind") == observed.get("kind")
+                and int(operation.get("operation_index", -1))
+                == int(observed.get("index_hint", -2))
+            ):
+                return index
+        return None
+
+    def _resolve_corpus_cut(self, entry, cut_index, operations):
+        keys = entry.get("keys") or ()
+        if keys:
+            key = keys[cut_index]
+            trace_keys = TraceKeys([operation.get("corpus_key") for operation in operations])
+            resolution = trace_keys.resolve(key)
+            if resolution.get("observed") is not None:
+                position = self._corpus_operation_position(operations, resolution["observed"])
+                if position is None:
+                    return None, {
+                        "status": "not_found",
+                        "reason": "resolved corpus key has no operation in the current trace",
+                    }, key
+                return position, resolution, key
+            return None, resolution, key
+
+        points = self._corpus_point_ids(entry)
+        kind, operation_index = points[cut_index]
+        matches = [
+            index
+            for index, operation in enumerate(operations)
+            if operation.get("kind") == kind
+            and int(operation.get("operation_index", -1)) == operation_index
+        ]
+        if len(matches) == 1:
+            observed = operations[matches[0]].get("corpus_key")
+            if observed is None:
+                return None, {
+                    "status": "not_found",
+                    "reason": "point-id operation has no firmware function key",
+                }, {"kind": kind, "index_hint": operation_index}
+            return matches[0], {
+                "status": "exact",
+                "observed": observed,
+                "imported_from": entry["point_ids"][cut_index],
+            }, {"kind": kind, "index_hint": operation_index}
+        return None, {
+            "status": "not_found",
+            "reason": "The {} this cut landed on no longer happens".format(
+                "write" if kind == "write" else "erase"
+            ),
+        }, {"kind": kind, "index_hint": operation_index}
+
+    def _corpus_boot(self, state, chain, operation):
+        """Boot one replay step without consulting computed verdict caches."""
+        generation = len(chain)
+        self.budget.booted += 1
+        booted = self.boot_state(state, chain, generation)
+        if len(booted) == 2:
+            result, operations = booted
+            trace_base_state = state
+        elif len(booted) == 3:
+            result, operations, trace_base_state = booted
+        else:
+            raise RecoverySearchError(
+                "boot_state must return result, operations, and optional trace base"
+            )
+        attach_search_metadata(result, chain, state, generation)
+        result["corpus_replay_step"] = True
+        parent = len(self.results)
+        identity = state.identity_hex()
+        self._seen[identity] = result
+        self._state_result_index[identity] = parent
+        self._trace_bases[parent] = trace_base_state
+        self._booted_states[identity] = {"state": state, "parent": None, "chain": chain}
+        self.results.append(result)
+        normalized = self._normalize_trace(operations)
+        self._traces.append(normalized)
+        if normalized:
+            self._frames.append((parent, 0, trace_base_state, 0))
+        self.summary["states_booted"] += 1
+        if generation == 1:
+            self.summary["single_cut_states_booted"] += 1
+            field = (
+                "single_cut_erase_states_booted"
+                if chain[0].get("operation") == "erase"
+                else "single_cut_program_states_booted"
+            )
+            self.summary[field] += 1
+        else:
+            self.summary["deeper_cut_states_booted"] += 1
+        self._record_boot_coverage(parent, result, state, chain, generation)
+        return result, normalized, trace_base_state
+
+    def _replay_corpus(self):
+        if self._corpus_replayed or not self.corpus_entries:
+            return
+        self._corpus_replayed = True
+        self._corpus_prior_states_booted = int(self.summary.get("states_booted", 0))
+        self.summary["corpus"] = {
+            "entries_available": len(self.corpus_entries),
+            "entries_replayed": 0,
+            "entries_not_found": 0,
+            "entries_deferred": 0,
+            "replay_boots": 0,
+            "exploration_boots": 0,
+            "replay_elapsed_s": 0.0,
+            "records": [],
+        }
+        started = self.budget.clock()
+        replay_boots_before = self.budget.booted
+        records = self.summary["corpus"]["records"]
+        for entry_ordinal, entry in enumerate(self.corpus_entries):
+            if entry_ordinal >= self.corpus_replay_max_entries:
+                self.summary["corpus"]["entries_deferred"] += 1
+                continue
+            if (
+                self.corpus_replay_max_wall_time_s is not None
+                and self.budget.clock() - started >= self.corpus_replay_max_wall_time_s
+            ):
+                self.summary["corpus"]["entries_deferred"] += (
+                    len(self.corpus_entries) - entry_ordinal
+                )
+                break
+            expected_cuts = len(entry.get("keys") or entry.get("point_ids") or ())
+            record = {
+                "entry_id": str(entry.get("id") or ""),
+                "status": "replayed",
+                "previous_outcome": entry.get("last_outcome"),
+                "resolutions": [],
+                "resolved_keys": [],
+            }
+            operations = self.calibration_operations
+            trace_base = self.initial_state
+            chain = ()
+            final_result = None
+            for cut_index in range(expected_cuts):
+                position, resolution, requested_key = self._resolve_corpus_cut(
+                    entry, cut_index, operations
+                )
+                public_resolution = dict(resolution)
+                observed = public_resolution.pop("observed", None)
+                if observed is not None:
+                    public_resolution["observed_key"] = observed
+                record["resolutions"].append(public_resolution)
+                if position is None:
+                    record["status"] = "not_found"
+                    record["key"] = requested_key
+                    self.summary["corpus"]["entries_not_found"] += 1
+                    break
+                observed = resolution["observed"]
+                record["resolved_keys"].append(observed)
+                operation = operations[position]
+                if self.plan_only:
+                    if cut_index + 1 < expected_cuts:
+                        record["status"] = "plan_requires_recovery_trace"
+                    continue
+                walker = _PrefixWalker(trace_base, operations, self.erase_fill)
+                prefix, erases = walker.state_at(position)
+                candidate = apply_interrupted_operation(
+                    prefix,
+                    operation,
+                    backend_kind=self.backend_kind,
+                    torn_word_mode=self._mode_for_cut(operation, cut_index + 1, chain),
+                    erase_fill=self.erase_fill,
+                    corruption_seed=self.corruption_seed,
+                    total_erases=erases,
+                    page_size=self.page_size,
+                    program_unit=self.program_unit,
+                )
+                chain = chain + (format_cut(operation, self.flash_base),)
+                final_result, operations, trace_base = self._corpus_boot(
+                    candidate, chain, operation
+                )
+            if record["status"] == "replayed" and final_result is not None:
+                final_result["corpus_replay"] = {
+                    "entry_id": record["entry_id"],
+                    "previous_outcome": entry.get("last_outcome"),
+                    "previous_signature": copy.deepcopy(entry.get("signature")),
+                    "resolutions": copy.deepcopy(record["resolutions"]),
+                }
+                self.summary["corpus"]["entries_replayed"] += 1
+            records.append(record)
+        replay_boots = self.budget.booted - replay_boots_before
+        self.summary["corpus"]["replay_boots"] = replay_boots
+        replay_elapsed = max(0.0, self.budget.clock() - started)
+        self.summary["corpus"]["replay_elapsed_s"] = round(replay_elapsed, 3)
+        # Exploration has an independent count budget. Replayed boots remain
+        # in total accounting but do not reduce the configured exploration cap.
+        self.budget.max_new_states += replay_boots
+        self.budget.max_wall_time_s += replay_elapsed
 
     def _mode_for_cut(self, operation, generation, chain):
         if self.torn_word_for_cut is None:
@@ -2879,6 +3115,14 @@ class RecoveryStateExplorer(object):
         self.results = checkpoint["results"]
         self._traces = checkpoint["recovery_traces"]
         self.summary = checkpoint["counters"]
+        checkpoint_corpus = self.summary.get("corpus") or {}
+        if checkpoint_corpus.get("entries_available"):
+            # Corpus replay precedes all checkpointable exploration. Its live
+            # results and recovery traces are already in the checkpoint, so a
+            # resume must continue the saved frontier instead of booting those
+            # entries a second time.
+            self._corpus_replayed = True
+            self._corpus_prior_states_booted = 0
         self._state_result_index = {}
         for idx, result in enumerate(self.results):
             metadata = result["recovery_state_search"]
@@ -2936,6 +3180,8 @@ class RecoveryStateExplorer(object):
     def _first_cut_traces(self, results):
         rows = []
         for index, result in enumerate(results):
+            if result.get("corpus_replay_step"):
+                continue
             meta = result["recovery_state_search"]
             if meta["generation"] != 1:
                 if self.order == "best_first":
@@ -3065,6 +3311,7 @@ class RecoveryStateExplorer(object):
 
     def run(self):
         self.budget.started_at = self.budget.clock() - self._prior_elapsed
+        self._replay_corpus()
         selected = set(self.first_cuts)
         reason = "complete"
         while self._pending or self._frames:
@@ -3125,6 +3372,13 @@ class RecoveryStateExplorer(object):
             reason = "plan_complete"
         self._elapsed = self.budget.wall_time_s()
         summary = dict(self.summary)
+        summary["corpus"] = copy.deepcopy(self.summary["corpus"])
+        summary["corpus"]["exploration_boots"] = max(
+            0,
+            int(summary["states_booted"])
+            - int(self._corpus_prior_states_booted)
+            - int(summary["corpus"].get("replay_boots", 0)),
+        )
         omitted = list(self._pending)
         if reason in ("max_new_states", "coverage_plateau"):
             # Count the known frontier for this report without advancing the

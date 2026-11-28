@@ -3937,7 +3937,7 @@ def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--state",
-        help="State identity (full 64-character hex or unique prefix) from recovery_state_search.",
+        help="State identity/prefix or chain corpus entry id from recovery_state_search.",
     )
     parser.add_argument(
         "--reproduction",

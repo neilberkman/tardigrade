@@ -159,6 +159,8 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
         evidence = self._preview_evidence or self._evidence
         results = [dict(row) for row in results]
         for index, row in enumerate(results):
+            if row.get("corpus_replay_step"):
+                continue
             if row["recovery_state_search"]["generation"] == self.max_cuts:
                 row["shard_depth_excluded"] = self._eligible_count(self._traces[index])
             else:
@@ -169,6 +171,7 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
             row
             for row in results
             if row["recovery_state_search"]["generation"] == 1
+            and not row.get("corpus_replay_step")
         ]
         for row, trace in zip(gen1_rows, summary["first_cut_traces"]):
             expansion = row["shard_expansion"]

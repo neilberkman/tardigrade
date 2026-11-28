@@ -123,6 +123,8 @@ def main(argv=None):
     audit.add_argument("--renode-test", default=runner)
     audit.add_argument("--resume-state-search", type=Path, metavar="CHECKPOINT",
                        help="continue a recovery search from its checkpoint")
+    audit.add_argument("--corpus", type=Path,
+                       help="read and update a recovery-chain corpus")
     audit.add_argument("--timeout", type=int, default=None, help="optional wall-clock budget in seconds")
     demo = commands.add_parser("demo", help="run the two-profile power-loss demo")
     demo.add_argument("--renode-test", default=runner)
@@ -139,10 +141,17 @@ def main(argv=None):
     merge = commands.add_parser("merge-state-search", help="merge recovery state search shard reports")
     merge.add_argument("shards", nargs="+", type=Path, metavar="SHARD.json")
     merge.add_argument("--output", required=True, type=Path)
+    corpus = commands.add_parser("corpus", help="manage recovery-chain corpus files")
+    corpus_commands = corpus.add_subparsers(dest="corpus_command", required=True)
+    corpus_merge = corpus_commands.add_parser("merge", help="merge shard corpus deltas")
+    corpus_merge.add_argument("deltas", nargs="+", type=Path, metavar="DELTA.yaml")
+    corpus_merge.add_argument("--output", required=True, type=Path)
+    corpus_merge.add_argument("--retain-not-found-runs", type=int, default=3)
+    corpus_merge.add_argument("--max-entries", type=int, default=1000)
     debug = commands.add_parser("debug", help="open a failing point or state in a Renode GDB session")
     debug.add_argument("--report", "--input", "--sarif", dest="report", type=Path)
     debug.add_argument("--point")
-    debug.add_argument("--state")
+    debug.add_argument("--state", help="state identity/prefix or chain corpus entry id")
     debug.add_argument("--reproduction")
     debug.add_argument("--profile", type=Path)
     debug.add_argument("--elf", type=Path)
@@ -160,7 +169,7 @@ def main(argv=None):
     export_repro.add_argument("positional", nargs="*", help="<report> <point or state id> [output]")
     export_repro.add_argument("--report", "--input", "--sarif", dest="report", type=Path)
     export_repro.add_argument("--point")
-    export_repro.add_argument("--state")
+    export_repro.add_argument("--state", help="state identity/prefix or chain corpus entry id")
     export_repro.add_argument("--reproduction")
     export_repro.add_argument("--profile", type=Path)
     export_repro.add_argument("--elf", type=Path)
@@ -278,6 +287,21 @@ def main(argv=None):
             from merge_state_search import merge_files
             merge_files(args.shards, args.output)
             return 0
+        if args.command == "corpus":
+            sys.path.insert(0, str(RUNTIME / "scripts"))
+            from chain_corpus import load_delta, merge_deltas, write_corpus_atomic
+            if args.corpus_command == "merge":
+                if args.retain_not_found_runs < 0:
+                    raise ValueError("--retain-not-found-runs must be non-negative")
+                if args.max_entries < 1:
+                    raise ValueError("--max-entries must be positive")
+                merged, _summary = merge_deltas(
+                    [load_delta(path) for path in args.deltas],
+                    retain_not_found_runs=args.retain_not_found_runs,
+                    max_entries=args.max_entries,
+                )
+                write_corpus_atomic(args.output, merged)
+                return 0
         if args.command == "init":
             if args.timeout is not None and args.timeout <= 0:
                 raise ValueError("--timeout must be positive")
@@ -296,6 +320,8 @@ def main(argv=None):
             unknown.extend(["--clause-map", str(args.clause_map.expanduser().resolve())])
         if args.resume_state_search:
             unknown.extend(["--resume-state-search", str(args.resume_state_search.expanduser().resolve())])
+        if args.corpus:
+            unknown.extend(["--corpus", str(args.corpus.expanduser().resolve())])
         return run_audit(
             args.profile,
             args.output,

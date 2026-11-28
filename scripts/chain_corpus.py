@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import copy
-import json
 import os
 import re
 import tempfile
@@ -15,7 +14,7 @@ from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Sequence
 
 import yaml
 
-from chain_keys import canonical, cut_identity, entry_id
+from chain_keys import canonical, digest, entry_id
 from fault_classification import result_has_issues, result_issue_reasons
 
 
@@ -111,6 +110,7 @@ def _normalize_entry(raw: Any, context: str) -> Dict[str, Any]:
         "id", "keys", "point_ids", "signature", "state_identity", "purposes",
         "last_outcome", "last_classification", "last_resolution", "not_found_runs",
         "ever_passed", "pass_streak", "failure_streak", "retired_reason",
+        "coverage_signature",
     }
     unknown = sorted(set(raw) - allowed)
     if unknown:
@@ -234,6 +234,29 @@ def write_corpus_atomic(path: Path | str, corpus: Mapping[str, Any]) -> None:
             pass
 
 
+def write_delta_atomic(path: Path | str, delta: Mapping[str, Any]) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = yaml.safe_dump(
+        _plain(copy.deepcopy(dict(delta))), sort_keys=False,
+        default_flow_style=False, allow_unicode=False, width=1000,
+    )
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix="." + target.name + ".", suffix=".tmp", dir=str(target.parent)
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_name, target)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+
+
 def replay_order(entries: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     def priority(entry: Mapping[str, Any]):
         outcome = str(entry.get("last_outcome") or "")
@@ -321,7 +344,7 @@ def _candidate(row: Mapping[str, Any], expected_outcome: str, purposes: Sequence
         return None
     signature = result_signature(row, expected_outcome)
     outcome = result_outcome(row, expected_outcome)
-    return {
+    candidate = {
         "id": entry_id(keys),
         "keys": keys,
         "signature": signature,
@@ -334,13 +357,22 @@ def _candidate(row: Mapping[str, Any], expected_outcome: str, purposes: Sequence
         "pass_streak": 1 if outcome == "pass" else 0,
         "failure_streak": 1 if outcome == "fail" else 0,
     }
+    coverage = _coverage_contribution(row)
+    if coverage:
+        candidate["coverage_signature"] = digest(sorted(str(item) for item in coverage))
+    return candidate
 
 
 def discovery_candidates(rows: Sequence[Mapping[str, Any]], expected_outcome: str = "success") -> List[Dict[str, Any]]:
     """Select failures, first recovery coverage, and outcome-band boundaries."""
-    search_rows = [row for row in rows if isinstance(row.get("recovery_state_search"), dict)]
+    search_rows = [
+        row for row in rows
+        if isinstance(row.get("recovery_state_search"), dict)
+        and not row.get("corpus_replay_step")
+    ]
     purposes: Dict[int, set[str]] = {id(row): set() for row in search_rows}
     failure_representatives = set()
+    coverage_representatives = set()
     for row in search_rows:
         if result_outcome(row, expected_outcome) == "fail":
             key = (canonical(result_signature(row, expected_outcome)),
@@ -348,8 +380,12 @@ def discovery_candidates(rows: Sequence[Mapping[str, Any]], expected_outcome: st
             if key not in failure_representatives:
                 failure_representatives.add(key)
                 purposes[id(row)].add("failure")
-        if _coverage_contribution(row):
-            purposes[id(row)].add("new_coverage")
+        contribution = _coverage_contribution(row)
+        if contribution:
+            coverage_key = digest(sorted(str(item) for item in contribution))
+            if coverage_key not in coverage_representatives:
+                coverage_representatives.add(coverage_key)
+                purposes[id(row)].add("new_coverage")
 
     # A band is local to its parent chain and operation kind. Trace sequence is
     # the only index domain that is contiguous across interleaved writes/erases.
@@ -390,6 +426,8 @@ def discovery_candidates(rows: Sequence[Mapping[str, Any]], expected_outcome: st
 
 def _merge_candidate(existing: MutableMapping[str, Any], candidate: Mapping[str, Any]) -> None:
     existing["purposes"] = sorted(set(existing.get("purposes") or ()) | set(candidate.get("purposes") or ()))
+    if candidate.get("coverage_signature") and not existing.get("coverage_signature"):
+        existing["coverage_signature"] = candidate["coverage_signature"]
 
 
 def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
@@ -464,7 +502,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     protected_ids = set()
     signature_owner = {}
     for entry in sorted(values, key=lambda item: item["id"]):
-        if entry.get("last_outcome") != "fail" or not entry.get("signature"):
+        if not entry.get("signature"):
             continue
         sig = canonical(entry["signature"])
         signature_owner.setdefault(sig, entry["id"])

@@ -738,6 +738,12 @@ def _candidate_state_ids(point: Point) -> list[str]:
     return []
 
 
+def _candidate_corpus_ids(point: Point) -> list[str]:
+    replay = (point.row or {}).get("corpus_replay") or {}
+    entry_id = str(replay.get("entry_id") or "").strip().lower()
+    return [entry_id] if entry_id else []
+
+
 def _select_point_from_candidates(
     candidates: list[Point],
     *,
@@ -753,34 +759,59 @@ def _select_point_from_candidates(
         query = state_selector.strip().lower()
         if query.startswith("state:"):
             query = query[6:].strip()
-        if not query or not all(ch in "0123456789abcdef" for ch in query):
+        if query.startswith("chain-") or query.startswith("seed-"):
+            corpus_matches = {
+                entry_id: pt
+                for pt in candidates
+                for entry_id in _candidate_corpus_ids(pt)
+                if entry_id == query or entry_id.startswith(query)
+            }
+            if not corpus_matches:
+                raise DebugError(
+                    f"corpus entry {state_selector!r} not found in report"
+                )
+            if len(corpus_matches) > 1:
+                raise DebugError(
+                    f"ambiguous corpus entry {state_selector!r} matches "
+                    f"{len(corpus_matches)} entries"
+                )
+            selected = next(iter(corpus_matches.values()))
+            if not point_selector:
+                return selected
+            candidates = [selected]
+            query = ""
+        if query and not all(ch in "0123456789abcdef" for ch in query):
             raise DebugError(f"--state must be a hexadecimal state identity or prefix, got {state_selector!r}")
         matched_by_state: dict[str, Point] = {}
-        for pt in candidates:
-            if (pt.row or {}).get("recovery_state_search", {}).get("reused"):
-                continue
-            for sid in _candidate_state_ids(pt):
-                if sid == query or sid.startswith(query):
-                    matched_by_state.setdefault(sid, pt)
-        if not matched_by_state:
+        if not query:
+            matched_by_state = {}
+        else:
+            for pt in candidates:
+                if (pt.row or {}).get("recovery_state_search", {}).get("reused"):
+                    continue
+                for sid in _candidate_state_ids(pt):
+                    if sid == query or sid.startswith(query):
+                        matched_by_state.setdefault(sid, pt)
+        if query and not matched_by_state:
             # Check reused entries as fallback
             for pt in candidates:
                 for sid in _candidate_state_ids(pt):
                     if sid == query or sid.startswith(query):
                         matched_by_state.setdefault(sid, pt)
-        if not matched_by_state:
+        if query and not matched_by_state:
             available = [sid for pt in candidates for sid in _candidate_state_ids(pt)]
             hint = f" (available states: {', '.join(available[:8])})" if available else " (report has no state_search records)"
             raise DebugError(f"state identifier {state_selector!r} not found in report{hint}")
-        if len(matched_by_state) > 1:
+        if query and len(matched_by_state) > 1:
             raise DebugError(
                 f"ambiguous state identifier {state_selector!r} matches {len(matched_by_state)} states: "
                 + ", ".join(sorted(matched_by_state))
             )
-        selected = next(iter(matched_by_state.values()))
-        if not point_selector:
-            return selected
-        candidates = [selected]
+        if query:
+            selected = next(iter(matched_by_state.values()))
+            if not point_selector:
+                return selected
+            candidates = [selected]
 
     assert point_selector is not None
     raw_query = point_selector.strip()
@@ -793,6 +824,7 @@ def _select_point_from_candidates(
     for pt in candidates:
         labels = {_normalize_arrow_text(pt.name)}
         if pt.row:
+            labels.update(_candidate_corpus_ids(pt))
             labels.add(_normalize_arrow_text(point_label(pt.row)))
             search_chain = ((pt.row.get("recovery_state_search") or {}).get("chain") or {}).get("text")
             if search_chain:
@@ -2393,7 +2425,7 @@ def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--state",
-        help="State identity (full 64-character hex or unique prefix) from recovery_state_search.",
+        help="State identity/prefix or chain corpus entry id from recovery_state_search.",
     )
     parser.add_argument(
         "--reproduction",

@@ -24,7 +24,12 @@ from recovery_search import (  # noqa: E402
     select_first_cut_operations,
     select_first_cuts,
 )
-from recovery_state import PersistentState, merge_operation_traces  # noqa: E402
+from recovery_state import (  # noqa: E402
+    PersistentState,
+    apply_completed_operation,
+    apply_interrupted_operation,
+    merge_operation_traces,
+)
 
 
 def test_byte_value_accepts_ironpython_character_bytes():
@@ -459,6 +464,215 @@ def test_first_cut_trace_counts_use_full_filtered_trace(plan_only, fault_types, 
     assert len(results) == 1
     if plan_only:
         assert summary["generation_two_plan"]["generation_two_candidates"] == expected
+
+
+def _key_trace(operations, functions):
+    from chain_keys import cut_keys
+
+    keys = cut_keys(operations, [(name, "boot_go") for name in functions], 0x1000, ())
+    enriched = []
+    for operation, key in zip(operations, keys):
+        item = dict(operation)
+        item["corpus_key"] = key
+        enriched.append(item)
+    return tuple(enriched), keys
+
+
+@pytest.mark.parametrize("order", ["breadth_first", "coverage_guided", "best_first"])
+def test_corpus_replay_resolves_shifted_operation_key_before_exploration(order):
+    old_operations, old_keys = _key_trace(
+        merge_operation_traces(
+            [_write(1, 0, 0x10), _write(2, 2, 0x77), _write(3, 3, 0x30)], []
+        ),
+        ["setup", "repair", "finish"],
+    )
+    target_key = old_keys[1]
+    entry = {
+        "id": "chain-fixture", "keys": [target_key], "last_outcome": "fail",
+        "signature": {"outcome": "wrong_image"}, "purposes": ["failure"],
+    }
+    # Two new writes ahead of repair move its operation index from 1 to 3.
+    new_operations, _ = _key_trace(
+        merge_operation_traces(
+            [
+                _write(1, 0, 0x10), _write(2, 1, 0x20),
+                _write(3, 1, 0x21), _write(4, 2, 0x77), _write(5, 3, 0x30),
+            ],
+            [],
+        ),
+        ["setup", "inserted", "inserted", "repair", "finish"],
+    )
+    booted = []
+
+    def boot(state, chain, _generation):
+        booted.append((state.materialize()["nvm"], chain[-1]["operation_index"]))
+        return {
+            "boot_outcome": "wrong_image", "fault_injected": True, "signals": {},
+            "recovery_coverage": {"executed_pcs": [0x2000 + len(booted)]},
+        }, ()
+
+    explorer = RecoveryStateExplorer(
+        PersistentState.from_bytes(b"\xff" * 4, base_address=0x1000),
+        new_operations,
+        first_cuts=(("write", 0),),
+        max_cuts=2,
+        max_new_states=1,
+        max_wall_time_s=30,
+        clock=lambda: 1.0,
+        boot_state=boot,
+        flash_base=0x1000,
+        corpus_entries=[entry],
+        corpus_replay_max_entries=1,
+        order=order,
+    )
+    _results, summary = explorer.run()
+
+    assert booted[0] == (b"\x10\x21\xff\xff", 3)
+    # The old index hint now points at an inserted write and does not reproduce
+    # the target persistent state.
+    prefix = apply_completed_operation(
+        apply_completed_operation(
+            PersistentState.from_bytes(b"\xff" * 4, base_address=0x1000),
+            new_operations[0], 0xFF,
+        ),
+        new_operations[1], 0xFF,
+    )
+    index_replay = apply_interrupted_operation(prefix, new_operations[2])
+    assert index_replay.materialize()["nvm"] != booted[0][0]
+    record = summary["corpus"]["records"][0]
+    assert record["resolutions"][0]["status"] == "exact"
+    assert record["resolved_keys"][0]["index_hint"] == 3
+
+
+def test_plan_only_resolves_corpus_entry_without_booting_it():
+    operations, keys = _key_trace(
+        merge_operation_traces([_write(1, 0, 0x10)], []), ["target"]
+    )
+    explorer = RecoveryStateExplorer(
+        PersistentState.from_bytes(b"\xff", base_address=0x1000),
+        operations,
+        first_cuts=(("write", 0),), max_cuts=2, max_new_states=1,
+        max_wall_time_s=30, clock=lambda: 1.0,
+        boot_state=lambda *_: ({"boot_outcome": "success", "signals": {}}, ()),
+        flash_base=0x1000, plan_only=True,
+        corpus_entries=[{"id": "planned", "keys": keys}],
+        corpus_replay_max_entries=1,
+    )
+    _results, summary = explorer.run()
+
+    assert summary["stopped_reason"] == "plan_complete"
+    assert summary["corpus"]["records"] == [{
+        "entry_id": "planned",
+        "status": "replayed",
+        "previous_outcome": None,
+        "resolutions": [{"status": "exact", "observed_key": keys[0]}],
+        "resolved_keys": keys,
+    }]
+    assert summary["corpus"]["replay_boots"] == 0
+    assert not any(row.get("corpus_replay") for row in _results)
+
+
+def test_checkpoint_resume_does_not_replay_saved_corpus_boots():
+    import json
+
+    operations, keys = _key_trace(
+        merge_operation_traces([
+            _write(1, 0, 0x10), _write(2, 1, 0x20), _write(3, 2, 0x30),
+        ], []),
+        ["corpus_target", "exploration_target", "remaining_target"],
+    )
+    recovery, _ = _key_trace(
+        merge_operation_traces([_write(6, 3, 0x40)], []), ["recovery_write"]
+    )
+    entry = {"id": "saved-corpus", "keys": [keys[0]], "last_outcome": "fail"}
+
+    def first_boot(_state, _chain, generation):
+        return ({"boot_outcome": "success", "signals": {}}, recovery if generation == 1 else ())
+
+    first = RecoveryStateExplorer(
+        PersistentState.from_bytes(b"\xff\xff\xff\xff", base_address=0x1000),
+        operations, first_cuts=(("write", 1), ("write", 2)), max_cuts=2,
+        max_new_states=1, max_wall_time_s=30, clock=lambda: 1.0,
+        boot_state=first_boot, flash_base=0x1000,
+        corpus_entries=[entry], corpus_replay_max_entries=1,
+    )
+    _rows, summary = first.run()
+    assert summary["stopped_reason"] == "max_new_states"
+    saved = json.loads(json.dumps(first.checkpoint({})))
+
+    resumed_chains = []
+
+    def resumed_boot(_state, chain, generation):
+        resumed_chains.append(chain)
+        return ({"boot_outcome": "success", "signals": {}}, recovery if generation == 1 else ())
+
+    resumed = RecoveryStateExplorer(
+        PersistentState.from_bytes(b"\xff\xff\xff\xff", base_address=0x1000),
+        operations, first_cuts=(("write", 1), ("write", 2)), max_cuts=2,
+        max_new_states=10, max_wall_time_s=30, clock=lambda: 1.0,
+        boot_state=resumed_boot, flash_base=0x1000,
+        corpus_entries=[entry], corpus_replay_max_entries=1,
+    )
+    resumed.restore(saved, {})
+    _rows, resumed_summary = resumed.run()
+
+    assert not any(
+        len(chain) == 1 and chain[0]["operation_index"] == 0
+        for chain in resumed_chains
+    )
+    assert resumed_summary["corpus"]["replay_boots"] == 1
+
+
+def test_corpus_not_found_reports_key_and_exact_required_sentence():
+    old_operations, keys = _key_trace(
+        merge_operation_traces([_write(1, 0, 0x10)], []), ["removed_write"]
+    )
+    new_operations, _ = _key_trace(
+        merge_operation_traces([_write(1, 1, 0x20)], []), ["other_write"]
+    )
+    explorer = RecoveryStateExplorer(
+        PersistentState.from_bytes(b"\xff\xff", base_address=0x1000),
+        new_operations,
+        first_cuts=(("write", 0),), max_cuts=2, max_new_states=1,
+        max_wall_time_s=30, clock=lambda: 1.0,
+        boot_state=lambda *_: ({"boot_outcome": "success", "signals": {}}, ()),
+        flash_base=0x1000,
+        corpus_entries=[{"id": "removed", "keys": [keys[0]]}],
+        corpus_replay_max_entries=1,
+    )
+    _results, summary = explorer.run()
+    record = summary["corpus"]["records"][0]
+    assert record["status"] == "not_found"
+    assert record["key"] == keys[0]
+    assert record["resolutions"][0]["reason"] == (
+        "The write this cut landed on no longer happens"
+    )
+
+
+def test_corpus_replay_cap_preserves_independent_exploration_budget_and_split():
+    operations, keys = _key_trace(
+        merge_operation_traces([_write(1, 0, 0x10), _write(2, 1, 0x20)], []),
+        ["first", "second"],
+    )
+    entries = [
+        {"id": "one", "keys": [keys[0]], "last_outcome": "fail"},
+        {"id": "two", "keys": [keys[1]], "last_outcome": "fail"},
+    ]
+    explorer = RecoveryStateExplorer(
+        PersistentState.from_bytes(b"\xff\xff", base_address=0x1000),
+        operations,
+        first_cuts=(("write", 1),), max_cuts=2, max_new_states=1,
+        max_wall_time_s=30, clock=lambda: 1.0,
+        boot_state=lambda *_: ({"boot_outcome": "success", "signals": {}}, ()),
+        flash_base=0x1000,
+        corpus_entries=entries,
+        corpus_replay_max_entries=1,
+    )
+    _results, summary = explorer.run()
+    assert summary["corpus"]["entries_replayed"] == 1
+    assert summary["corpus"]["entries_deferred"] == 1
+    assert summary["corpus"]["replay_boots"] == 1
+    assert summary["corpus"]["exploration_boots"] == 1
 
 
 def test_plan_counts_identities_and_boots_in_full_search_order():

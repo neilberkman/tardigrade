@@ -123,8 +123,15 @@ class RecordedSearch(RecoveryStateExplorer):
             collect_edges(roots, part["roots"])
             for key, check in part["cross_checks"]:
                 self.record_check(index, tuple(key), check)
-            rows = [r for r in report["runtime_sweep_results"] if "recovery_state_search" in r]
-            if len(rows) != summary["states_booted"]:
+            rows = [
+                r for r in report["runtime_sweep_results"]
+                if "recovery_state_search" in r and not r.get("corpus_replay_step")
+            ]
+            corpus_summary = summary.get("corpus") or {}
+            exploration_boots = int(summary["states_booted"]) - int(
+                corpus_summary.get("replay_boots", 0)
+            )
+            if len(rows) != exploration_boots:
                 raise ValueError(f"shard {index} is missing boot records")
             roots_by_cut = {chain_key(r["recovery_state_search"]["chain"]["cuts"]):
                             r["recovery_state_search"]["state_identity"] for r in rows

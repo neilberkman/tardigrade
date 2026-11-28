@@ -99,6 +99,7 @@ class BoundaryCampaignTest(unittest.TestCase):
         for name in (
             "IMAGE_EXEC_PATH", "NVS_REGION_ADDR", "CONFIRM_CYCLE_ENABLED",
             "BACKEND_BUS_BASE", "BACKEND_BUS_SIZE", "FUNCTION_RETURN_PROBES",
+            "CHAIN_CORPUS_B64", "CHAIN_CORPUS_SYMBOL_COMMAND_B64",
         ):
             self.assertIn(name, BOUNDARY_RESERVED_VARIABLES)
             with self.assertRaises(BoundaryCampaignError):

@@ -25,6 +25,9 @@ from chain_corpus import (  # noqa: E402
     write_corpus_atomic,
 )
 from chain_keys import cut_keys, entry_id  # noqa: E402
+from chain_keys import TraceKeys  # noqa: E402
+from chain_corpus_symbols import OperationNames  # noqa: E402
+from profile_loader import ChainCorpusConfig, ProfileError  # noqa: E402
 
 
 def operation(index, offset=0, pc="0x1000"):
@@ -207,3 +210,59 @@ def test_shard_deltas_merge_to_same_corpus_as_unsharded_rows():
         make_delta(base, rows[1::2], []),
     ])
     assert merged == whole
+
+
+def test_profile_corpus_policy_validates_budgets_strict_modes_and_seeds():
+    config = ChainCorpusConfig(
+        path="results/nightly-chains.yaml",
+        replay_max_entries=7,
+        replay_max_wall_time_s=12.5,
+        retain_not_found_runs=4,
+        max_entries=30,
+        error_on_regression=True,
+        error_on_different_failure=True,
+        seed_chains=["w[1] -> e[2]"],
+    )
+    assert config.enabled is True
+    assert config.to_runtime_dict() == {
+        "replay_max_entries": 7,
+        "replay_max_wall_time_s": 12.5,
+        "retain_not_found_runs": 4,
+        "max_entries": 30,
+        "error_on_regression": True,
+        "error_on_different_failure": True,
+    }
+    with pytest.raises(ProfileError, match="invalid point-id"):
+        ChainCorpusConfig(seed_chains=["1,2"])
+    with pytest.raises(ProfileError, match="replay_max_entries"):
+        ChainCorpusConfig(replay_max_entries=-1)
+
+
+def test_cut_key_uses_named_range_and_reports_call_chain_approximation():
+    old_key = cut_keys(
+        [operation(7, offset=0x24)],
+        [("flash_write", "swap_run", "boot_go")],
+        0x1000,
+        [("primary_trailer", 0x1020, 0x1040)],
+    )[0]
+    new_key = cut_keys(
+        [operation(19, offset=0x24)],
+        [("flash_write", "swap_resume", "boot_go")],
+        0x1000,
+        [("primary_trailer", 0x1020, 0x1040)],
+    )[0]
+
+    resolution = TraceKeys([new_key]).resolve(old_key)
+    assert old_key["target"] == {"range": "primary_trailer", "offset": 4}
+    assert resolution["status"] == "approximate"
+    assert resolution["differences"] == ["call_chain"]
+    assert resolution["observed"]["index_hint"] == 19
+
+
+def test_dwarf_symbol_resolver_returns_function_names_without_persisting_pcs():
+    names = OperationNames(ROOT / "examples/phase2_mram_parity/firmware.elf")
+    frames = names.resolve("0x10000024", None)
+    assert frames[0] == "Reset_Handler"
+    key = cut_keys([operation(0, pc="0x10000024")], [frames], 0x1000, ())[0]
+    assert key["function"] == "Reset_Handler"
+    assert "pc" not in key

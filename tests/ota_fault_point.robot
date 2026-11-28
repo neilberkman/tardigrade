@@ -135,6 +135,8 @@ ${ENABLE_MACHINE_SNAPSHOTS}    false
 ${PHASE2_FAULT_ENABLED}        false
 ${PHASE2_FAULT_MAX_POINTS}     0
 ${PHASE2_STATE_SEARCH_B64}     ${EMPTY}
+${CHAIN_CORPUS_B64}            ${EMPTY}
+${CHAIN_CORPUS_SYMBOL_COMMAND_B64}    ${EMPTY}
 ${STATE_SEARCH_CHECKPOINT}     ${EMPTY}
 ${STATE_SEARCH_RESUME}         ${EMPTY}
 ${RECOVERY_COVERAGE_B64}       ${EMPTY}
@@ -256,6 +258,8 @@ Run Runtime Fault Point
     Execute Command    $state_search_checkpoint="${STATE_SEARCH_CHECKPOINT}"
     Execute Command    $state_search_resume="${STATE_SEARCH_RESUME}"
     Execute Command    $phase2_state_search_b64="${PHASE2_STATE_SEARCH_B64}"
+    Execute Command    $chain_corpus_b64="${CHAIN_CORPUS_B64}"
+    Execute Command    $chain_corpus_symbol_command_b64="${CHAIN_CORPUS_SYMBOL_COMMAND_B64}"
     Execute Command    $recovery_coverage_b64="${RECOVERY_COVERAGE_B64}"
     Execute Command    $volatile_regions_b64="${VOLATILE_REGIONS_B64}"
     Run Keyword If    '${RETAINED_REGIONS_B64}' != ''    Execute Command    $retained_regions_b64="${RETAINED_REGIONS_B64}"

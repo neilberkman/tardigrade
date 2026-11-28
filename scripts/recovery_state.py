@@ -485,6 +485,10 @@ def _normalize_operation(raw, kind=None, sequence=None):
         normalized["virtual_us_since_reset"] = operation["virtual_us_since_reset"]
     if operation.get("call_context") not in (None, ""):
         normalized["call_context"] = str(operation["call_context"])
+    if isinstance(operation.get("corpus_key"), dict):
+        # The key is metadata only; persistent-state transitions never inspect
+        # it. Keep it on normalized traces so replay can resolve every boot.
+        normalized["corpus_key"] = dict(operation["corpus_key"])
     return normalized
 
 

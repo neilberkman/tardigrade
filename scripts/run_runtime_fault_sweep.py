@@ -1446,6 +1446,34 @@ if phase2_state_search_raw:
         )
     if not isinstance(phase2_state_search, dict):
         raise RuntimeError('phase2 state search configuration must be a mapping')
+
+chain_corpus_raw = get_optional_var('chain_corpus_b64', '').strip()
+chain_corpus = None
+if chain_corpus_raw:
+    try:
+        chain_corpus = json.loads(
+            base64.b64decode(chain_corpus_raw).decode('utf-8')
+        )
+    except Exception as exc:
+        raise RuntimeError('chain corpus configuration is malformed: {}'.format(exc))
+    if not isinstance(chain_corpus, dict):
+        raise RuntimeError('chain corpus configuration must be a mapping')
+    if not isinstance(chain_corpus.get('entries'), list):
+        raise RuntimeError('chain corpus entries must be a list')
+
+chain_corpus_symbol_command_raw = get_optional_var(
+    'chain_corpus_symbol_command_b64', ''
+).strip()
+chain_corpus_symbol_command = None
+if chain_corpus_symbol_command_raw:
+    try:
+        chain_corpus_symbol_command = json.loads(
+            base64.b64decode(chain_corpus_symbol_command_raw).decode('utf-8')
+        )
+    except Exception as exc:
+        raise RuntimeError('chain corpus symbol command is malformed: {}'.format(exc))
+    if not isinstance(chain_corpus_symbol_command, list) or len(chain_corpus_symbol_command) != 3:
+        raise RuntimeError('chain corpus symbol command must contain Python, helper, and ELF paths')
 recovery_coverage_raw = get_optional_var('recovery_coverage_b64', '').strip()
 recovery_coverage_config = None
 if recovery_coverage_raw:
@@ -22812,6 +22840,100 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
 # batch so its verdict cache is shared by first and deeper cuts.
 # ---------------------------------------------------------------------------
 
+_chain_corpus_symbol_process = None
+
+
+def _chain_corpus_quote_argument(value):
+    text = str(value)
+    return '"{}"'.format(text.replace('\\', '\\\\').replace('"', '\\"'))
+
+
+def _chain_corpus_start_symbols():
+    global _chain_corpus_symbol_process
+    if _chain_corpus_symbol_process is not None:
+        return _chain_corpus_symbol_process
+    if not chain_corpus_symbol_command:
+        raise RuntimeError(
+            'chain corpus requires the host DWARF symbol resolver command'
+        )
+    from System.Diagnostics import Process, ProcessStartInfo
+    info = ProcessStartInfo()
+    info.FileName = str(chain_corpus_symbol_command[0])
+    info.Arguments = ' '.join(
+        _chain_corpus_quote_argument(item)
+        for item in chain_corpus_symbol_command[1:]
+    )
+    info.UseShellExecute = False
+    info.RedirectStandardInput = True
+    info.RedirectStandardOutput = True
+    info.RedirectStandardError = True
+    info.CreateNoWindow = True
+    process = Process()
+    process.StartInfo = info
+    if not process.Start():
+        raise RuntimeError('chain corpus could not start the DWARF symbol resolver')
+    ready_line = str(process.StandardOutput.ReadLine() or '')
+    try:
+        ready = json.loads(ready_line)
+    except Exception:
+        error = str(process.StandardError.ReadToEnd() or '').strip()
+        raise RuntimeError(
+            'chain corpus DWARF symbol resolver did not start: {}'.format(
+                error or ready_line or 'no response'
+            )
+        )
+    if ready.get('ready') is not True:
+        raise RuntimeError(
+            'chain corpus DWARF symbol resolver refused the firmware: {}'.format(
+                ready.get('error') or 'unknown error'
+            )
+        )
+    _chain_corpus_symbol_process = process
+    return process
+
+
+def _chain_corpus_enrich_operations(operations, flash_base):
+    if chain_corpus is None:
+        return operations
+    from chain_keys import cut_keys
+    process = _chain_corpus_start_symbols()
+    request = [
+        [operation.get('pc'), operation.get('call_context')]
+        for operation in operations
+    ]
+    process.StandardInput.WriteLine(json.dumps(request, separators=(',', ':')))
+    process.StandardInput.Flush()
+    response_line = str(process.StandardOutput.ReadLine() or '')
+    try:
+        response = json.loads(response_line)
+    except Exception:
+        raise RuntimeError(
+            'chain corpus DWARF symbol resolver returned malformed output'
+        )
+    if response.get('error'):
+        raise RuntimeError(
+            'chain corpus DWARF symbol resolution failed: {}'.format(
+                response['error']
+            )
+        )
+    frames = response.get('frames')
+    if not isinstance(frames, list) or len(frames) != len(operations):
+        raise RuntimeError(
+            'chain corpus DWARF symbol resolver returned the wrong operation count'
+        )
+    ranges = []
+    for item in chain_corpus.get('named_ranges') or ():
+        ranges.append((str(item['name']), int(item['start']), int(item['end'])))
+    keys = cut_keys(operations, frames, int(flash_base), ranges)
+    enriched = []
+    for operation, key in zip(operations, keys):
+        item = dict(operation)
+        if key is not None:
+            item['corpus_key'] = key
+        enriched.append(item)
+    return enriched
+
+
 def _state_search_trace_target():
     data = backend.get('data')
     if backend.get('kind') == 'slow':
@@ -23451,6 +23573,11 @@ def _state_search_boot_state(state, chain, generation):
         state, capture_recovery_trace, recovery_start
     )
     _state_search_timestamp(recovery_operations, trace_clock)
+    _corpus_enrich = globals().get('_chain_corpus_enrich_operations')
+    if callable(_corpus_enrich):
+        recovery_operations = _corpus_enrich(
+            recovery_operations, state.region('nvm').base_address
+        )
     _state_breakdown['trace_export_s'] = round(
         max(0.0, _time.time() - trace_export_started), 6
     )
@@ -23685,6 +23812,11 @@ def run_recovery_state_search():
         apply_hash_bypass()
     _clear_mram_uncorrectable_words()
     flash_base, flash_size, page_size, erase_fill = _replay_storage_geometry()
+    _corpus_enrich = globals().get('_chain_corpus_enrich_operations')
+    if callable(_corpus_enrich):
+        calibration_operations = _corpus_enrich(
+            calibration_operations, flash_base
+        )
     initial_state = _load_tracking_base_state(
         required=True, feature='recovery state search'
     ) if (
@@ -23818,6 +23950,17 @@ def run_recovery_state_search():
         critical_regions=phase2_state_search.get('critical_regions') or (),
         metadata_regions=_ss_metadata_regions,
         bootloader_region=_ss_bootloader_region,
+        corpus_entries=(chain_corpus or {}).get('entries') or (),
+        corpus_replay_max_entries=int(
+            ((chain_corpus or {}).get('config') or {}).get(
+                'replay_max_entries', 0
+            )
+        ),
+        corpus_replay_max_wall_time_s=(
+            ((chain_corpus or {}).get('config') or {}).get(
+                'replay_max_wall_time_s'
+            )
+        ),
         **shard_options
     )
     checkpoint_path = get_optional_var('state_search_checkpoint', '').strip()

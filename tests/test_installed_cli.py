@@ -66,12 +66,14 @@ def test_dispatch_audit_uses_existing_audit_runtime_and_forwards_flags(cli, tmp_
     monkeypatch.chdir(tmp_path)
     profile = ROOT / "profiles/naive_bare_copy.yaml"
     output = tmp_path / "audit.json"
+    corpus = tmp_path / "chains.yaml"
     assert cli.main([
         "audit",
         "--profile", str(profile),
         "--output", str(output),
         "--renode-test", "my-renode",
         "--timeout", "180",
+        "--corpus", str(corpus),
         "--quick",
         "--workers", "1",
     ]) == 0
@@ -83,10 +85,28 @@ def test_dispatch_audit_uses_existing_audit_runtime_and_forwards_flags(cli, tmp_
         "--renode-test", "my-renode",
         "--quick",
         "--workers", "1",
+        "--corpus", str(corpus.resolve()),
     ]
     assert recorded["cwd"] == str(ROOT)
     assert recorded["timeout"] == 180
     assert recorded["env"]["OTA_RENODE_POINT_TIMEOUT_S"] == "180"
+
+
+def test_dispatch_corpus_merge_writes_unsharded_format(cli, tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from chain_corpus import empty_corpus, make_delta, write_delta_atomic
+
+    base = empty_corpus()
+    first = tmp_path / "one.delta.yaml"
+    second = tmp_path / "two.delta.yaml"
+    write_delta_atomic(first, make_delta(base, [], []))
+    write_delta_atomic(second, make_delta(base, [], []))
+    output = tmp_path / "chains.yaml"
+
+    assert cli.main([
+        "corpus", "merge", str(first), str(second), "--output", str(output)
+    ]) == 0
+    assert yaml.safe_load(output.read_text()) == base
 
 
 def test_dispatch_debug_forwards_resolved_paths_and_flags(cli, tmp_path, monkeypatch):
