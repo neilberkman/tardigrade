@@ -1,0 +1,45 @@
+schema_version: 1
+name: marginal_verify_next_reset
+description: >
+  A 256-byte copy whose bootloader verifies the destination CRC immediately.
+  One completed destination program operation becomes marginal and decays at
+  the next reset; the later full-image CRC then refuses to start it.
+platform: platforms/cortex_m4_flash_fast.repl
+flash_backend: faultFlash
+bootloader:
+  elf: examples/marginal_verify/bootloader.elf
+  entry: 0x00000000
+memory:
+  sram: { start: 0x20000000, end: 0x20040000 }
+  write_granularity: 4
+  erase_fill: 0xFF
+  slots:
+    exec: { base: 0x0000C000, size: 0x100 }
+    staging: { base: 0x0000D000, size: 0x100 }
+images:
+  staging: examples/marginal_verify/application.bin
+pre_boot_state:
+  - { address: 0x0000E000, u32: 0x50454E44 }
+  - { address: 0x0000E004, u32: 0x36F3B4AA }
+  - { address: 0x0000E008, u32: 0xFFFFFFFF }
+success_criteria:
+  vtor_in_slot: exec
+  marker_address: 0x20000000
+  marker_value: 0xA11CE55A
+fault_sweep:
+  mode: runtime
+  evaluation_mode: execute
+  fault_types: [power_loss]
+  points: ["w[31]"]
+  max_writes: auto
+  max_writes_cap: 128
+  run_duration: "0.05"
+  max_step_limit: 5000000
+  boot_cycles: 1
+  marginal_operations:
+    window_us: 50
+    bit_fraction: 0.125
+    decay: next_reset
+    seed: 20261128
+expect:
+  should_find_issues: true
