@@ -11,8 +11,10 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION, PREVIOUS_IMAGE_VERDICT_NOTE
 from fault_classification import (
     _effective_boot_result,
+    _effective_boot_signals,
     annotate_instruction_skip_severity,
     classify_failure_class,
     classify_instruction_skip_severity,
@@ -351,6 +353,11 @@ def categorize_failure(
     if result.get("fault_snapshot_file"):
         payload["fault_snapshot_file"] = result.get("fault_snapshot_file")
     signals = result.get("signals") or {}
+    effective_signals = _effective_boot_signals(result)
+    if effective_signals.get("previous_image_evidence") is not None:
+        payload["previous_image_evidence"] = effective_signals["previous_image_evidence"]
+    if outcome == "previous_image":
+        payload["message"] = PREVIOUS_IMAGE_EXPLANATION
     if isinstance(signals, dict):
         if signals.get("uncorrectable_read") is not None:
             payload["uncorrectable_read"] = signals.get("uncorrectable_read")
@@ -788,7 +795,7 @@ def summarize_runtime_sweep(
     operation_kind_issue_counts: Dict[str, int] = {}
     operation_kind_brick_counts: Dict[str, int] = {}
     validation_dispositions: Dict[str, int] = {}
-    validation_stages: Dict[str, int] = {}
+    validation_stages = dict(validated=0, candidate=0, dismissed=0)
     glitch_realism_counts: Dict[str, int] = {}
     verification_probe_class_counts: Dict[str, int] = {}
     success_effect_points: List[Any] = []
@@ -837,10 +844,8 @@ def summarize_runtime_sweep(
             if signals.get("verification_defense_in_depth") == "held":
                 defense_in_depth_held += 1
         validation_stage = finding_validation_stage(r)
-        if validation_stage:
-            validation_stages[validation_stage] = (
-                validation_stages.get(validation_stage, 0) + 1
-            )
+        if validation_stage in validation_stages:
+            validation_stages[validation_stage] += 1
         validation_disposition = finding_validation_disposition(r)
         if validation_disposition:
             validation_dispositions[validation_disposition] = (
@@ -1175,11 +1180,17 @@ def summarize_runtime_sweep(
         summary["issue_reasons"] = issue_reason_counts
     if validation_dispositions:
         summary["validation_dispositions"] = validation_dispositions
-    if validation_stages:
+    staged_findings = sum(validation_stages.values())
+    if staged_findings:
         summary["finding_stages"] = validation_stages
-        summary["validated_findings"] = validation_stages.get("validated", 0)
-        summary["candidate_findings"] = validation_stages.get("candidate", 0)
-        summary["dismissed_findings"] = validation_stages.get("dismissed", 0)
+        summary["finding_stages_total"] = staged_findings
+        summary["finding_stages_summary"] = (
+            "The finding validator staged {} records: {} validated, {} candidate, {} dismissed. "
+            "Each record is counted in exactly one stage; validated_findings, candidate_findings "
+            "and dismissed_findings repeat these counts."
+        ).format(staged_findings, *validation_stages.values())
+        for stage, count in validation_stages.items():
+            summary[stage + "_findings"] = count
     if glitch_realism_counts:
         summary["glitch_realism"] = glitch_realism_counts
     if verification_probe_class_counts:
@@ -1274,6 +1285,7 @@ def summarize_runtime_sweep(
                 "reset_vector_offset_ok",
                 "matched_image",
                 "matched_allowed_image",
+                "previous_image_evidence",
                 "success_checks",
                 "image_hash_actual",
                 "image_hash_slot",
@@ -1737,6 +1749,8 @@ def compute_verdict(
         isinstance(campaign_integrity, dict)
         and campaign_integrity.get("intentional_control_only")
     )
+    issue_breakdown = sweep_summary.get("issue_breakdown") or {}
+    previous_image_points = int(issue_breakdown.get("previous_image", 0) or 0)
 
     def _append_warnings(text):
         """Append timeout + read-fault coverage warnings to a verdict string.
@@ -1747,6 +1761,15 @@ def compute_verdict(
         tail), matching how the timeout warning is surfaced everywhere.
         """
         out = text
+        if previous_image_points:
+            if "previous_image" not in out:
+                out += " ({} previous_image points)".format(previous_image_points)
+            out += " \u2014 previous_image: " + PREVIOUS_IMAGE_VERDICT_NOTE
+        elif control_outcome == "previous_image":
+            if "previous_image" in out:
+                out += " (the previous image booted intact)"
+            else:
+                out += " (control outcome previous_image: the previous image booted intact)"
         timeouts = int(sweep_summary.get("timeout_points", 0))
         if timeouts > 0:
             out += (
@@ -1863,9 +1886,11 @@ def compute_verdict(
                 + metadata_delta_count
             )
             other_count = max(0, sweep_issues - accounted)
-        parts_fmt = [
-            "{} boot mismatches".format(boot_mismatches),
-        ]
+        parts_fmt = []
+        if boot_mismatches or not previous_image_points:
+            parts_fmt.append("{} boot mismatches".format(boot_mismatches))
+        if previous_image_points:
+            parts_fmt.append("{} previous_image".format(previous_image_points))
         if recovered_after_failure > 0:
             parts_fmt.append(
                 "{} recovered after failure".format(recovered_after_failure)

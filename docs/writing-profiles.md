@@ -3622,7 +3622,7 @@ The fuzzer generates a mix of fully valid states, single-field boundary violatio
 The top-level verdict begins with `PASS`, `FAIL`, or `INCONCLUSIVE`. CI must
 treat only `PASS` as passing.
 
-- **PASS + `should_find_issues: false`**: No bricks, no wrong-image, no invariant violations. The bootloader survived all faults.
+- **PASS + `should_find_issues: false`**: No issue points: no bricks, no wrong-image boots, no previous-image boots that the profile does not allow, no invariant violations.
 - **PASS + `should_find_issues: true`**: Issues were found (expected for known-vulnerable code).
 - **PASS + `mode: exploratory`**: The campaign completed; zero findings are allowed because this is a hunt rather than a finding-required regression.
 - **FAIL**: Unexpected result — either issues found when none expected, or no issues found when expected.
@@ -3637,6 +3637,51 @@ all runtime or infrastructure failures, remain fail-closed.
 
 For write/erase-style campaigns, a clean `PASS` also requires calibration coverage. If calibration never shows slot data movement, tardigrade treats the run as a failed setup rather than evidence that the bootloader is clean. The report records the authoritative coverage representation in `calibration.coverage.write_trace_source`; exact-only MRAM calibration reports `exact_mram_program_trace` instead of declaring coverage unavailable.
 
+### Finding validation stages
+
+After a sweep, the finding validator (`scripts/finding_validator.py`) reviews
+each injected point that is an issue point, plus every instruction-skip point
+that ended in a denial of service. It assigns each reviewed record exactly one
+stage. `summary.runtime_sweep.finding_stages` holds the three counts,
+`finding_stages_total` is their sum, and `finding_stages_summary` states the
+same numbers in one sentence. `validated_findings`, `candidate_findings` and
+`dismissed_findings` repeat the three counts under their older names; they are
+the same records, not additional findings.
+
+The stage counts and the verdict's issue-point count measure different things.
+The verdict counts reportable issue points. The staged total can be larger,
+because a dismissed record (for example an instruction-skip denial of service
+under the `security` severity model) is staged without being an issue point.
+
+- **Validated**: the validator found no reason to discount the observation
+  under the declared fault model. What that involves depends on the fault type:
+  - Power-loss cuts (interrupted writes and erases) get no additional run.
+    Every such issue point is staged `validated` from its original
+    observation.
+  - Bit-corruption and other continue-after-fault write faults are validated
+    unless one of the dismissal conditions below applies.
+  - Instruction skips are validated when a replay with the primary NOP skip
+    model reproduces the failure, or, under the `availability` severity
+    model, when the skip caused a denial of service.
+- **Candidate**: an instruction-skip observation that the primary NOP replay
+  did not reproduce but a branch-inversion replay did, or whose skip address
+  the validator was unable to resolve for replay.
+- **Dismissed**: excluded from reportable findings. The conditions are: a
+  later verification layer rejected the faulted path; the skip never produced
+  a successful return from the targeted verification layer; the result was a
+  denial of service under the `security` severity model; no replay model
+  reproduced it; a non-power write fault halted the first phase (a harness
+  artifact); or a later write replaced the faulted word.
+
+"Validated" establishes that the emulated run produced the recorded outcome
+under the profile's fault model and success criteria. It does not establish a
+firmware defect, and it does not judge whether the profile's expectation is
+the right one. A cut that leaves the previous image installed and booting is
+staged `validated` when the profile expects only the new image: the
+observation is real, and whether it is a defect depends on whether the product
+accepts staying on the previous image (see `previous_image` below). It also
+says nothing about boots that were not observed or about physical hardware.
+
 ### Boot outcomes
 
 Each fault point produces one of:
@@ -3644,12 +3689,36 @@ Each fault point produces one of:
 | Outcome               | Meaning                                                                             |
 | --------------------- | ----------------------------------------------------------------------------------- |
 | `success`             | Device booted to the correct slot and satisfied all configured checks               |
+| `previous_image`      | The CPU ran inside the intact pre-update image excluded by the image expectation    |
 | `wrong_image`         | Device booted to the wrong slot or with mismatched image/content criteria           |
 | `memory_checks_unmet` | Device booted valid image content, but one or more `memory_checks` never all held before the budget ended |
 | `no_boot`             | Device did not reach any valid vector table                                         |
 | `wrong_pc`            | PC ended up outside all known slots                                                 |
 | `hard_fault`          | Recovery fault evidence or an invalid reset vector was observed                     |
 | `timeout`             | An emulation, instruction, or wall-clock limit expired; evidence is incomplete      |
+
+`previous_image` requires a matching digest from the booted slot and a PC
+inside the verified image extent. The digest normally comes from `images.exec`.
+With `image_hash: true`, set `success_criteria.previous_image` to a different
+declared image name if the previous image starts in another slot. For example,
+a revert profile can set `previous_image: staging` when `exec` starts with a
+trial image. This reference affects reporting only.
+
+`previous_image` remains an issue point when the profile excludes that image.
+Use `success_criteria.allowed_images` in place of `expected_image` to accept
+both images. Other configured success checks still apply. An explicit
+anti-rollback or approved-image rejection keeps `wrong_image`. Mixed image
+content also keeps `wrong_image`. `signals.previous_image_evidence` is
+`unavailable` when the runtime lacks a trustworthy comparison, such as when a
+profile uses only a version marker. A comparison records `matched` or `different`.
+
+In `summary.runtime_sweep`, `failure_outcomes` and `failure_classes` count
+`previous_image` under its own key, and `issue_breakdown` gains a
+`previous_image` key when such points exist. `issue_breakdown.boot_mismatch`
+keeps counting every other boot mismatch, including `wrong_image`. The verdict
+line follows the same split, for example `found 766 issue points (512 boot
+mismatches, 254 previous_image, 0 semantic, 0 invariant)`, followed by a note
+that names `success_criteria.allowed_images`.
 
 Execution failure has precedence over content identity. An observed recovery
 HardFault, active fault handler, invalid reset vector, or terminal liveness
@@ -3688,6 +3757,7 @@ Outcomes are grouped into classes:
 | Class                 | Meaning                                                                         |
 | --------------------- | ------------------------------------------------------------------------------- |
 | `recoverable`         | Device booted successfully to the expected slot                                 |
+| `previous_image`      | Device booted the intact previous image outside the profile's allowed images    |
 | `wrong_image`         | Booted but with wrong firmware or content mismatch — state-correctness bug      |
 | `memory_checks_unmet` | Booted valid firmware content, but required runtime `memory_checks` never held  |
 | `silent_corruption`   | Booted successfully but invariant/assertion violated                            |
@@ -3720,8 +3790,8 @@ runtime_sweep_results[]                 -- per-point detail
   .fault_type                           -- wire code ("w", "e", "b", "p2:...", etc.)
   .operation_kind                       -- "program" or "erase" (carried on every per-point structure with fault_at)
   .point_id                             -- point label used by the reports, such as "w[0]" or "e[0]"
-  .boot_outcome                         -- success/wrong_image/no_boot/...
-  .fault_class                          -- recoverable/wrong_image/unrecoverable
+  .boot_outcome                         -- success/previous_image/wrong_image/no_boot/...
+  .fault_class                          -- recoverable/previous_image/wrong_image/unrecoverable
   .signals                              -- raw harness signals (VTOR, markers, etc.)
   .recovery_coverage                    -- (when recovery_coverage is enabled) per-boot executed probe PCs and recording overhead
   .mram_fault_evidence                  -- exact program/erase bytes, address, width/size, uncorrectable marks, trace

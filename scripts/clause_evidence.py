@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from html import escape
 
 from audit_report import _campaign_integrity_gate_reason
+from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION
 from clause_mapping import load_mapping, profile_label, validate_mapping
 from fault_classification import (
     _effective_boot_result, _effective_boot_signals, is_resilient_rollback,
@@ -182,12 +183,12 @@ def _select(campaign, clause, name, expected):
                 criteria[key][measured[key]] += 1
             verdicts["finding" if result_has_issues(row, expected) else "observation"] += 1
             outcome, _ = _effective_boot_result(row)
-            if is_resilient_rollback(row):
+            if outcome != "previous_image" and is_resilient_rollback(row):
                 outcome = "resilient_rollback"
             outcomes[profile_label(outcome)] += 1
         if not evaluated:
             gaps.append("No fault point with a selected observation.")
-    return {
+    evidence = {
         "campaign": name, "requested_fault_points": campaign.requested, "returned_fault_points": len(campaign.fault_rows),
         "points_evaluated": evaluated, "returned_points_omitted": len(campaign.fault_rows) - evaluated,
         "verdicts": dict(verdicts), "boot_outcomes": dict(outcomes),
@@ -195,6 +196,9 @@ def _select(campaign, clause, name, expected):
         "absent_criteria": [key for key, values in criteria.items() if not values],
         "campaign_coverage": campaign.coverage, "gaps": gaps,
     }
+    if outcomes["previous_image"]:
+        evidence["previous_image"] = PREVIOUS_IMAGE_EXPLANATION
+    return evidence
 
 
 def clause_evidence(report, mapping=None):
@@ -256,6 +260,8 @@ def clause_html(section):
                 label = _counts(counts) if counts else "no observation"
                 parts.append(f"<li>{escape(key)} · {label}</li>")
             parts.append("</ul>")
+            if campaign.get("previous_image"):
+                parts.append(f'<p>{escape(campaign["previous_image"])}</p>')
             coverage = campaign["campaign_coverage"]
             if not coverage:
                 parts.append("<p>Campaign calibration coverage unavailable.</p>")

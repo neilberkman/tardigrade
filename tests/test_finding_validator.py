@@ -772,6 +772,13 @@ class ValidationReportingTests(unittest.TestCase):
         self.assertEqual(summary["finding_stages"]["validated"], 1)
         self.assertEqual(summary["finding_stages"]["candidate"], 1)
         self.assertEqual(summary["finding_stages"]["dismissed"], 1)
+        self.assertEqual(summary["finding_stages_total"], 3)
+        self.assertEqual(
+            summary["finding_stages_summary"],
+            "The finding validator staged 3 records: 1 validated, 1 candidate, 1 dismissed. "
+            "Each record is counted in exactly one stage; validated_findings, candidate_findings "
+            "and dismissed_findings repeat these counts.",
+        )
         self.assertEqual(summary["validated_findings"], 1)
         self.assertEqual(summary["candidate_findings"], 1)
         self.assertEqual(summary["dismissed_findings"], 1)

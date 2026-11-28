@@ -473,6 +473,7 @@ PARTIAL_STAGING_OUTCOMES = {
     "complete_image_ok",   # Control: complete image booted successfully.
     "complete_image_failed",  # Control returned a conclusive non-success outcome.
     "wrong_image",         # Content validation selected an unexpected image.
+    "previous_image",      # Booted the intact previous image outside the profile's allowed images.
     "timeout",             # The point did not complete within its wall deadline.
     "infrastructure_error",  # The harness did not produce a trustworthy result.
 }
@@ -518,8 +519,8 @@ def classify_partial_staging_outcome(
     # If the device didn't boot at all, it's a brick.
     if outcome in {"no_boot", "hard_fault", "wrong_pc", "misaligned_vtor"}:
         return "brick"
-    if outcome == "wrong_image":
-        return "wrong_image"
+    if outcome in {"wrong_image", "previous_image"}:
+        return outcome
 
     # If it booted and landed in the exec/safe slot, that's correct behavior.
     exec_names = {"exec", "primary", "slot_a", "slot0", "a"}
@@ -628,6 +629,7 @@ def summarize_partial_staging(
         "complete_image_ok": control_ok,
         "complete_image_failed": complete_failures,
         "wrong_image": classification_counts.get("wrong_image", 0),
+        "previous_image": classification_counts.get("previous_image", 0),
         "timeout": timeouts,
         "infrastructure_error": infrastructure_errors,
         "control_succeeded": control_ok > 0,

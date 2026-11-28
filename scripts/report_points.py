@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
+from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION
 from fault_classification import (
     _effective_boot_result, _effective_boot_signals, classify_failure_class, result_has_initial_timeout,
     result_is_brick, result_is_infrastructure_error, result_is_skipped,
@@ -210,7 +211,11 @@ def point_findings(row, expected, campaign):
     else:
         reasons = result_issue_reasons(row, expected)
     for reason in reasons:
-        if reason == "boot_outcome":
+        if outcome == "previous_image" and (
+            reason == "boot_outcome" or (reason == "content_criteria" and "boot_outcome" not in reasons)
+        ):
+            yield Finding("previous_image", str(outcome), PREVIOUS_IMAGE_EXPLANATION)
+        elif reason == "boot_outcome":
             rule = classify_failure_class(row)
             if rule == "unrecoverable" and result_is_brick(row):
                 rule = "brick"
@@ -323,7 +328,10 @@ class ReportRun:
         if row.get("component_reliable") and row.get("component_issue") and not row.get("non_reportable"):
             for reason in row.get("component_issue_reasons", []):
                 rule = (row.get("fault_class") or record.get("boot_outcome")) if reason == "boot_outcome" else reason
-                findings.append(Finding(rule or reason, component, str(record.get("boot_outcome") or reason)))
+                message = str(record.get("boot_outcome") or reason)
+                if rule == "previous_image":
+                    message = PREVIOUS_IMAGE_EXPLANATION
+                findings.append(Finding(rule or reason, component, message))
         status = "failure" if findings else ("" if row.get("reliable") else "skipped")
         message = ", ".join(f.message for f in findings) or ("incomplete component observation" if status else "")
         return Point(classify_point_kind(row), f"{component} / {point_label(row)}", row, status, message,
@@ -333,10 +341,11 @@ class ReportRun:
         """Finding-bearing evidence outside the canonical runtime point counts."""
         for row in self.data.get("partial_staging_results", []):
             rule = row["classification"]
-            if rule in ("brick", "wrong_image", "partial_image_booted"):
+            if rule in ("brick", "wrong_image", "previous_image", "partial_image_booted"):
                 offset = row["truncation_point"]["offset"]
-                yield Point("partial_staging", f"staging prefix {offset}", row, "failure", rule,
-                            [Finding(rule, "", rule)], {"fault_sweep": {"partial_staging": {"truncation_points": "explicit", "offsets": [offset]}}})
+                message = PREVIOUS_IMAGE_EXPLANATION if rule == "previous_image" else rule
+                yield Point("partial_staging", f"staging prefix {offset}", row, "failure", message,
+                            [Finding(rule, "", message)], {"fault_sweep": {"partial_staging": {"truncation_points": "explicit", "offsets": [offset]}}})
         for row in self.data.get("state_fuzz_results", []):
             if row.get("finding"):
                 findings = [Finding(reason, "", reason) for reason in row["issue_reasons"]]

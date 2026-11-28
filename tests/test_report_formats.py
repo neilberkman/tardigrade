@@ -76,6 +76,65 @@ def test_junit_counts_cases_and_statuses():
     assert [c.get("time") for c in suite.findall("testcase") if c.get("time") is not None] == ["0.105", "0.250"]
 
 
+def test_previous_image_stays_distinct_across_report_formats(tmp_path):
+    from audit_report import compute_verdict, summarize_runtime_sweep
+    from profile_loader import ExpectConfig
+    from recovery_explanation import explain_recovery_failures
+
+    control = result("control", is_control=True, fault_injected=False)
+    previous = result(
+        outcome="previous_image", boot_slot="exec", finding_stage="validated",
+        effective_success_criteria={"image_hash": True},
+        signals={"image_hash_match": "exec_image", "image_hash_actual": "a" * 64,
+                 "previous_image_evidence": "matched", "phase2_executed_instructions": 10,
+                 "execution_observed": True, "pc": "0x10100040"},
+    )
+    wrong = result(
+        "b", "wrong_image", finding_stage="validated",
+        effective_success_criteria={"image_hash": True},
+        signals={"image_hash_match": "staging_image", "image_hash_actual": "b" * 64},
+    )
+    rows = [control, previous, wrong]
+    explain_recovery_failures(rows, "success", None, ROOT)
+    assert "booted intact" in previous["failure_explanation"]["message"]
+
+    sweep = summarize_runtime_sweep(rows, expected_fault_points=2, expected_control_points=1)
+    assert sweep["issue_points"] == 2
+    assert sweep["failure_outcomes"] == sweep["failure_classes"] == {"previous_image": 1, "wrong_image": 1}
+    verdict = compute_verdict(sweep, ExpectConfig(should_find_issues=False))
+    assert sweep["issue_breakdown"]["previous_image"] == 1
+    assert sweep["issue_breakdown"]["boot_mismatch"] == 1
+    assert "found 2 issue points (1 boot mismatches, 1 previous_image," in verdict
+    assert verdict.count("the previous image booted intact") == 1
+    expected_control = dict(control, boot_outcome="previous_image")
+    control_verdict = compute_verdict(
+        summarize_runtime_sweep([expected_control], expected_fault_points=0, expected_control_points=1,
+                                expected_outcome_override="previous_image"),
+        ExpectConfig(should_find_issues=False, control_outcome="previous_image", allow_control_only_issues=True),
+    )
+    assert "(the previous image booted intact)" in control_verdict
+    assert "allowed_images" not in control_verdict
+    assert "success_criteria.allowed_images" in verdict
+
+    data = {"engine": "renode-test", "profile": "test", "verdict": verdict,
+            "runtime_sweep_results": rows, "summary": {"runtime_sweep": sweep}}
+    args = argparse.Namespace(**{key: tmp_path / f"report.{suffix}" for key, suffix in (
+        ("output", "json"), ("html", "html"), ("junit", "xml"), ("sarif", "sarif"),
+    )})
+    write_audit_report(args, data, None, ROOT, runs=[ReportRun(data, "test", Path("profiles/test.yaml"))])
+    clause = json.loads(args.output.read_text())["clause_evidence"]["clauses"][-1]["campaigns"][0]
+    assert clause["boot_outcomes"] == {"previous_image": 1, "wrong_image": 1}
+    assert "booted intact" in clause["previous_image"]
+    failure = ET.parse(args.junit).find(".//failure[@type='previous_image']")
+    assert "allowed_images" in failure.get("message")
+    findings = json.loads(args.sarif.read_text())["runs"][0]["results"]
+    assert {item["ruleId"] for item in findings} == {"previous_image", "wrong_image"}
+    assert "allowed_images" in next(item["message"]["text"] for item in findings if item["ruleId"] == "previous_image")
+    markup = args.html.read_text()
+    assert "booted intact" in markup
+    assert markup.count("The finding validator staged 2 records: 2 validated, 0 candidate, 0 dismissed.") == 1
+
+
 def test_junit_suite_and_case_times_from_report_timing():
     rows = [
         result("e", signals={"phase1_ms": 632, "phase2_ms": 759, "followup_ms": 1313}),

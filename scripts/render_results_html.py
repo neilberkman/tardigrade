@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION
 from clause_evidence import clause_evidence, clause_html
 from point_counts import point_count_rows
 from report_points import CAMPAIGNS, ReportRun, point_label, point_status
@@ -231,6 +232,7 @@ def status_class(value: Any) -> str:
         "hard_fault",
         "memory_checks_unmet",
         "no_boot",
+        "previous_image",
         "wrong_image",
     }:
         return "status-fail"
@@ -307,6 +309,8 @@ def render_fault_grid(results: List[Dict[str, Any]], expected_outcome: str = "su
                 + "</summary><pre>" + html.escape(json.dumps(explanation, indent=2))
                 + "</pre></details>"
             )
+        elif "previous_image" in (initial_outcome, final_outcome):
+            title += " " + PREVIOUS_IMAGE_EXPLANATION
         cells.append(
             "<div class='cell cell-{}' style='--cell-color:{}' title='{}' "
             "aria-label='{}'></div>".format(
@@ -1000,6 +1004,11 @@ def render_audit_card(path: Path, payload: Dict[str, Any], mapping=None) -> Tupl
     count_totals = point_counts.get("totals") or {}
     evaluated_points = int(count_totals.get("evaluated", total) or 0)
     counted_issues = int(count_totals.get("issues", issues) or 0)
+    finding_stages_summary = sweep.get("finding_stages_summary")
+    finding_stages_html = (
+        f"<p>{html.escape(finding_stages_summary)}</p>"
+        if isinstance(finding_stages_summary, str) else ""
+    )
 
     metrics = (
         "<div class='metrics'>"
@@ -1065,6 +1074,7 @@ def render_audit_card(path: Path, payload: Dict[str, Any], mapping=None) -> Tupl
         f"{render_point_counts_panel(payload)}"
         f"{clause_html(clause_evidence(payload, mapping))}"
         f"{metrics}"
+        f"{finding_stages_html}"
         f"{rc_panel}"
         f"{render_ownership_layout_panel(payload)}"
         f"{render_security_erase_panel(payload)}"

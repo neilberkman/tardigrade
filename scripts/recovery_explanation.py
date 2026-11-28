@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import zlib
 
+from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION
 from fault_classification import (
     _effective_boot_result, _effective_boot_signals, result_has_issues, result_is_timeout,
     result_recovered_after_failure,
@@ -153,6 +154,8 @@ def _endpoint(row, expected, source):
         signals = row.get("signals") or {}
     execution = signals.get("recovery_execution") or {}
     endpoint = {"outcome": outcome, "boot_slot": slot, "execution_evidence": "observed"}
+    if signals.get("previous_image_evidence") is not None:
+        endpoint["previous_image_evidence"] = signals["previous_image_evidence"]
     if not (execution or signals.get("phase2_executed_instructions")):
         endpoint["execution_evidence"] = "unavailable"
         if "copy_completed" in signals:
@@ -968,7 +971,10 @@ def _message(endpoint, comparison, cuts=()):
     else:
         recovery_clause = f"recovery observed {endpoint['outcome']} with no recovery execution evidence"
 
-    return f"{cut_clause} {state_clause}; {recovery_clause}"
+    message = f"{cut_clause} {state_clause}; {recovery_clause}"
+    if endpoint["outcome"] == "previous_image":
+        message += ". " + PREVIOUS_IMAGE_EXPLANATION
+    return message
 
 
 def _resolve_trace_comparison(comparison, source, drivers):
@@ -1037,7 +1043,7 @@ def explain_recovery_failures(
             if "failure_explanation" not in row and (
                 _effective_boot_result(row)[0] in (
                     "no_boot", "hard_fault", "bus_fault", "wrong_pc",
-                    "misaligned_vtor", "wrong_image", "memory_checks_unmet",
+                    "misaligned_vtor", "wrong_image", "previous_image", "memory_checks_unmet",
                 )
                 or result_recovered_after_failure(row, expected)
             ):

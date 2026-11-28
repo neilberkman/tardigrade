@@ -20,6 +20,10 @@ PREVIOUS_IMAGE_EXPLANATION = (
     "The previous image booted intact. Include it in the profile's allowed images "
     "(success_criteria.allowed_images) to accept it."
 )
+PREVIOUS_IMAGE_VERDICT_NOTE = (
+    "the previous image booted intact; include it in the profile's allowed images "
+    "(success_criteria.allowed_images) to accept it"
+)
 
 
 def boot_outcome_after_stop(boot_outcome, stop_reason):

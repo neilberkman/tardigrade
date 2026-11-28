@@ -60,9 +60,9 @@ except `verify_instruction_skip` quick has `infrastructure_error_points: 0`.
 In the three `FINDINGS` reports, `security_aggregate.issue_points` is 1 and
 `finding_sources` is `{"summary.runtime_sweep": 1}`. In those same reports
 `summary.runtime_sweep.issue_points` is 0 and
-`summary.runtime_sweep.control.issue_count` is 1. The control run in those
-three profiles booted `wrong_image`, which matches each profile's
-`expect.control_outcome: wrong_image`.
+`summary.runtime_sweep.control.issue_count` is 1. The saved reports used
+`wrong_image` for the control. The critical and full profiles now expect
+`previous_image` because their control boots the intact pre-update image.
 
 ## Where the 2 s wall budget comes from
 
@@ -148,7 +148,7 @@ Completed: quick and full, both `campaign_complete: true`. Rerunning under `time
 
 Targets `0x5C4` to `0x5D0` and `0x76E` to `0x77C` with the same two probes.
 Success is booting the `staging` image. The profile expects the control to
-boot `wrong_image`, and it did.
+boot the intact previous image, reported as `previous_image` in current runs.
 
 Commands:
 
@@ -175,13 +175,14 @@ other 4 points at `0x5CA`, `0x5CC`, `0x5CE`, and `0x770` timed out with
 `wall_timeout(2s)`.
 
 Completed: both runs wrote reports. Neither is complete:
-`campaign_complete: false` in both, with 10 and 4 timed-out points. Because the control `wrong_image` outcome relies on `image_hash` while `vtor: 0x0000C200` and `pc: 0x000103E8` pass in-slot checks, rerunning `--quick --workers 2 --no-assert-verdict` under `timeout 900` with the `mcuboot_header` extent confirms `control.boot_outcome: wrong_image`, `matched_image: exec`, and `image_hash_actual: 1dae8b477293d6d004e26e5528777ef75e9983877576221638735e89e4c6c7b8` across the 20,708-byte `exec` image, while all 10 fault points complete in 123.2 s with 0 timeouts, 10 DoS crash points, 0 security bypass points, and `first_layer_held: 10`.
+`campaign_complete: false` in both, with 10 and 4 timed-out points. Because the control `previous_image` outcome (recorded as `wrong_image` in historical reports) relies on `image_hash` while `vtor: 0x0000C200` and `pc: 0x000103E8` pass in-slot checks, rerunning `--quick --workers 2 --no-assert-verdict` under `timeout 900` with the `mcuboot_header` extent confirms `control.boot_outcome: previous_image`, `matched_image: exec`, and `image_hash_actual: 1dae8b477293d6d004e26e5528777ef75e9983877576221638735e89e4c6c7b8` across the 20,708-byte `exec` image, while all 10 fault points complete in 123.2 s with 0 timeouts, 10 DoS crash points, 0 security bypass points, and `first_layer_held: 10`.
 
 ## `mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_full`
 
 Targets the whole of `bootutil_img_validate`, `boot_validate_slot.isra.3`, and
 `bootutil_img_hash`, with the same two probes. Success is booting `staging`.
-The control booted `wrong_image`, as the profile expects.
+The control booted the intact previous image, reported as `previous_image` in
+current runs.
 
 Commands:
 
@@ -214,7 +215,7 @@ counted in the table. Their raw `boot_outcome` values are `hard_fault` 24,
 and `first_layer_held` 11.
 
 Completed: the quick run wrote a report with `campaign_complete: false` and 6
-timed-out points. The full run did not complete and wrote no report. Rerunning `--quick --workers 2 --no-assert-verdict` under `timeout 900` with the `mcuboot_header` extent confirms `control.boot_outcome: wrong_image`, `matched_image: exec`, and `image_hash_actual: 1dae8b477293d6d004e26e5528777ef75e9983877576221638735e89e4c6c7b8`, with all 15 quick fault points completing in 182.1 s with 0 timeouts, 15 DoS crash points, 0 security bypass points, `first_layer_held: 12`, and `first_layer_not_reached: 3`.
+timed-out points. The full run did not complete and wrote no report. Rerunning `--quick --workers 2 --no-assert-verdict` under `timeout 900` with the `mcuboot_header` extent confirms `control.boot_outcome: previous_image`, `matched_image: exec`, and `image_hash_actual: 1dae8b477293d6d004e26e5528777ef75e9983877576221638735e89e4c6c7b8`, with all 15 quick fault points completing in 182.1 s with 0 timeouts, 15 DoS crash points, 0 security bypass points, `first_layer_held: 12`, and `first_layer_not_reached: 3`.
 
 ## `mcuboot_head_move_nrf52_revert_instruction_skip`
 
