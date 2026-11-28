@@ -124,6 +124,7 @@ ${FLASH_BACKEND}               ${EMPTY}
 ${FLASH_TIMING}                ${EMPTY}
 ${FLASH_TIMING_PROBE}          false
 ${FLASH_TIMING_PHASE_WALL_S}   0
+${FLASH_WEAR_B64}              ${EMPTY}
 ${NVM_CONTROLLER}              ${EMPTY}
 ${BOOT_REGISTER_PRE_WRITES}    ${EMPTY}
 ${BOOT_REGISTERS}              ${EMPTY}
@@ -277,6 +278,7 @@ Run Runtime Fault Point
     Execute Command    $flash_timing="${FLASH_TIMING}"
     Execute Command    $flash_timing_probe="${FLASH_TIMING_PROBE}"
     Execute Command    $flash_timing_phase_wall_s="${FLASH_TIMING_PHASE_WALL_S}"
+    Execute Command    $flash_wear_b64="${FLASH_WEAR_B64}"
     Run Keyword If    '${NVM_CONTROLLER}' != ''    Execute Command    $nvm_controller="${NVM_CONTROLLER}"
     Execute Command    $enable_machine_snapshots="${ENABLE_MACHINE_SNAPSHOTS}"
     Execute Command    $success_vtor_slot="${SUCCESS_VTOR_SLOT}"

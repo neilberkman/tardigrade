@@ -936,6 +936,10 @@ def run_single_point(
     env = prepare_run_environment(os.environ.copy(), bundle_dir, temp_root)
     profile_timeout_m = profile_robot_timeout_minutes(profile)
     phase_count = 2 if calibration else 1 + int(getattr(getattr(profile, "fault_sweep", None), "boot_cycles", 1) or 1)
+    wear = getattr(getattr(profile, "memory", None), "flash_wear", None)
+    if is_control and not calibration and wear and wear["cycles"] > 1:
+        phase_count = 2 * wear["cycles"]
+        profile_timeout_m = 2 + phase_count * max(2, profile_timeout_m or 0)
     profile_timeout_m = max(profile_timeout_m or 0, timed_suite_minutes(robot_vars, phase_count)) or None
     if profile_timeout_m is not None:
         single_point_timeout_m = max(single_point_timeout_m, profile_timeout_m)

@@ -7,6 +7,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 
+from flash_wear import run_wear_evidence
 from report_points import point_time, suite_time
 
 # XML 1.0 forbids a subset of characters JSON strings can contain.
@@ -20,6 +21,10 @@ def junit_report(runs):
         properties = ET.SubElement(suite, "properties")
         ET.SubElement(properties, "property", name="point_counts", value=json.dumps(run.counts, sort_keys=True))
         ET.SubElement(properties, "property", name="verdict", value=str(run.data.get("verdict", "")))
+        wear = run_wear_evidence(run.data)
+        if wear is not None:
+            ET.SubElement(properties, "property", name="flash_wear",
+                          value=json.dumps(wear, sort_keys=True))
         summary = run.data.get("summary") or {}
         sweep = summary.get("runtime_sweep") if isinstance(summary.get("runtime_sweep"), dict) else summary
         if isinstance(sweep, dict) and sweep.get("fault_evidence"):

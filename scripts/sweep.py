@@ -1563,7 +1563,10 @@ def run_runtime_sweep(
             keep_run_artifacts=keep_run_artifacts,
         )
         control_result["is_control"] = True
-        _validate_runtime_control_result(profile, control_result)
+        wear = control_result.get("flash_wear") or {}
+        failure = wear.get("first_failure") or {}
+        if fault_points or (failure.get("cycle"), failure.get("phase")) != (1, "upgrade"):
+            _validate_runtime_control_result(profile, control_result)
 
     hybrid_eval_results: List[Dict[str, Any]] = []
     hybrid_selection = None

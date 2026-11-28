@@ -172,6 +172,7 @@ $debug_expected_state_file?=""
 $debug_state_search_gated?="false"
 $retained_regions_b64?=""
 $vbat_present?=""
+$flash_wear_b64?=""
 
 python """
 import os as _os

@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import defaultdict
 from itertools import chain
 
+from flash_wear import run_wear_evidence
 from report_points import reproduction
 from source_locations import SourceLocations
 
@@ -91,6 +92,9 @@ def sarif_run(run, root):
     summary = run.data.get("summary") or {}
     sweep = summary.get("runtime_sweep") if isinstance(summary.get("runtime_sweep"), dict) else summary
     run_props = {}
+    wear = run_wear_evidence(run.data)
+    if wear is not None:
+        run_props["flash_wear"] = wear
     if first_cuts.get("available"):
         run_props["first_cut_states"] = first_cuts
     if isinstance(sweep, dict) and sweep.get("fault_evidence"):

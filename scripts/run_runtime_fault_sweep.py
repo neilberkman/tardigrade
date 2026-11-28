@@ -30,6 +30,7 @@ from boundary_snapshot import (
 )
 from boundary_reserved import BOUNDARY_RESERVED_VARIABLES
 from boot_outcomes import boot_outcome_after_stop, count_followup_boot_cycles
+from flash_wear import FAILURE_MODELS, RATED_ENDURANCE, wear_counts, wear_failure
 from writeback_reconstruction import (
     AmbiguousWriteEvent,
     ERASE_TRACE_CSV_HEADERS,
@@ -1457,6 +1458,7 @@ if evaluation_mode not in ('execute', 'state'):
 if recovery_tracking_start_address is not None and evaluation_mode != 'execute':
     raise ValueError('recovery_tracking_start_address requires execute evaluation mode')
 flash_timing_probe = get_optional_var('flash_timing_probe', 'false').lower() == 'true'
+flash_wear_config_raw = get_optional_var('flash_wear_b64', '')
 if (get_optional_var('flash_timing', '').lower() not in ('', 'off')
         and not flash_timing_probe
         and int(get_optional_var('flash_timing_phase_wall_s', '0')) <= 0):
@@ -14760,6 +14762,139 @@ def configure_control_flash_timing(timing):
         storage.EraseLatencyMicros = int(erase_us)
 
 
+def _configure_flash_wear(raw):
+    if calibration_mode or flash_timing_probe:
+        return None
+    config = json.loads(base64.b64decode(raw).decode('utf-8'))
+    device = backend['data']
+    target = device if hasattr(device, 'Wear') else getattr(device, 'Nvm', None)
+    wear = getattr(target, 'Wear', None)
+    if wear is None:
+        raise ValueError('flash wear accounting is unavailable on the selected backend')
+    model = target.GetType().Name
+    rated = RATED_ENDURANCE.get(model)
+    endurance = config['endurance_cycles'] or rated
+    if config['mode'] == 'fail' and (model not in FAILURE_MODELS or not endurance
+            or int(target.EraseFill) != 0xFF):
+        raise ValueError('flash wear failure requires a supported erase/write model and an endurance rating')
+    wear.Configure(endurance if config['mode'] == 'fail' else 0, config['seed'])
+    evidence = {
+        'model': model, 'mode': config['mode'], 'seed': config['seed'],
+        'rated_endurance_cycles': rated, 'endurance_cycles': endurance,
+        'requested_cycles': config['cycles'], 'base_address': backend.get('bus_base'),
+    }
+    return wear, evidence
+
+
+def _prepare_wear_cycles(evidence):
+    if evidence['requested_cycles'] == 1:
+        return None
+    if backend['kind'] != 'fast' or int(backend['data'].EraseFill) != 0xFF:
+        raise ValueError('repeat flash wear cycles require memory-mapped NOR flash')
+    if image_exec_load_addr != slot_exec_base or image_staging_load_addr < slot_staging_base:
+        raise ValueError('invalid image placement for repeat flash wear cycles')
+    artifacts = {}
+    for name, path in (('original', image_exec_path), ('upgrade', image_staging_path)):
+        with open(path, 'rb') as stream:
+            artifact = bytearray(stream.read())
+        if len(artifact) < 32 or struct.unpack_from('<I', artifact)[0] != 0x96f3b83d:
+            raise ValueError('repeat flash wear cycles require unpadded MCUboot images')
+        if len(artifact) > slot_exec_size or (name == 'upgrade' and
+                image_staging_load_addr + len(artifact) > slot_staging_base + slot_staging_size - 16):
+            raise ValueError('image overlaps flash wear campaign trailer or exceeds the execution slot')
+        artifacts[name] = artifact
+    if artifacts['original'] == artifacts['upgrade']:
+        raise ValueError('repeat flash wear cycles require distinct images')
+    device = backend['data']
+    offset = slot_staging_base - int(device.FlashBaseAddress)
+    if offset < 0 or offset + slot_staging_size > int(device.FlashSize):
+        raise ValueError('staging slot is outside the flash wear device')
+    return artifacts, offset, device.Flash.ReadBytes(offset, slot_staging_size)
+
+
+def _wear_boot_record(wear, evidence, artifacts, phase, status):
+    cpu_ref = monitor.Machine['sysbus.cpu']
+    vtor = as_int(bus.ReadDoubleWord(0xE000ED08))
+    pc = as_int(cpu_ref.GetRegisterUnsafe(15))
+    image = None
+    for name, artifact in sorted(artifacts.items()):
+        header_size = struct.unpack_from('<H', artifact, 8)[0]
+        if vtor == slot_exec_base + header_size and slot_exec_base <= pc < slot_exec_base + slot_exec_size:
+            if to_py_bytes(_read_bus_bytes(slot_exec_base, len(artifact))) == artifact:
+                image = name
+                break
+    return {
+        'phase': phase, 'image': image, 'vtor': vtor, 'pc': pc,
+        'stop_reason': (status or {}).get('reason'), 'erases': int(wear.ObservedErases),
+        'failed_erases': int(wear.EraseFailures), 'failed_programs': int(wear.ProgramFailures),
+        'failure': wear_failure(str(wear.FirstFailure), evidence['base_address']),
+    }
+
+
+def _run_wear_cycle_boot(wear, evidence, artifacts, phase, staged=None):
+    _set_next_reset_kind('warm')
+    _machine_reset(apply_tracking_gate=False)
+    monitor.Parse('machine Pause')
+    _clear_volatile_memory()
+    restore_hw_init()
+    if staged is not None:
+        offset, payload = staged
+        backend['data'].Flash.WriteBytes(offset, payload, 0, len(payload))
+    prime_bootloader_entry()
+    reset_nvmc_for_recovery(tracking_start=None)
+    cpu_ref = monitor.Machine['sysbus.cpu']
+    cpu_ref.IsHalted = False
+    wear.BeginObservation()
+    arm_vtor_watchpoint()
+    try:
+        status = run_control_phase1(cpu_ref, label='wear_' + phase)
+    finally:
+        disarm_vtor_watchpoint()
+    return _wear_boot_record(wear, evidence, artifacts, phase, status)
+
+
+def _complete_flash_wear(wear, evidence, inputs, initial_status):
+    base = evidence['base_address']
+    sectors = wear_counts(str(wear.CountsToString()), base, evidence['endurance_cycles'])
+    evidence['sectors'] = sectors
+    evidence['total_erases'] = sum(sector['erases'] for sector in sectors)
+    evidence['failed_erases'] = int(wear.EraseFailures)
+    evidence['failed_programs'] = int(wear.ProgramFailures)
+    hottest = sectors[0]['erases'] if sectors else 0
+    evidence['hottest_offsets'] = [sector['offset'] for sector in sectors if sector['erases'] == hottest]
+    first_failure = wear_failure(str(wear.FirstFailure), base)
+    evidence['first_failure'] = dict(first_failure, cycle=1, phase='upgrade') if first_failure else None
+    evidence['emulated_cycles'] = 1
+    if inputs is None:
+        return
+
+    artifacts, offset, staged = inputs
+    upgrade = _wear_boot_record(wear, evidence, artifacts, 'upgrade', initial_status)
+    cycles = []
+    cycle = 1
+    while cycle <= evidence['requested_cycles']:
+        if cycle > 1:
+            upgrade = _run_wear_cycle_boot(wear, evidence, artifacts, 'upgrade', (offset, staged))
+        revert = _run_wear_cycle_boot(wear, evidence, artifacts, 'revert')
+        cycles.append({'cycle': cycle, 'boots': [upgrade, revert]})
+        for boot in (upgrade, revert):
+            if boot['failure'] and evidence['first_failure'] is None:
+                evidence['first_failure'] = dict(boot['failure'], cycle=cycle, phase=boot['phase'])
+        if evidence['first_failure']:
+            evidence['stop_reason'] = 'wear_failure'
+            break
+        if upgrade['image'] != 'upgrade' or revert['image'] != 'original':
+            evidence['stop_reason'] = 'unexpected_boot'
+            break
+        cycle += 1
+    else:
+        evidence['stop_reason'] = 'cycle_limit'
+    evidence['cycles'] = cycles
+    evidence['emulated_cycles'] = len(cycles)
+    evidence['skipped_cycles'] = 0
+    evidence['cumulative_sectors'] = wear_counts(str(wear.CountsToString()), base)
+
+
 def run_control_phase1(cpu_ref, label='control_p1', vtor_settle_iters=0):
     global progress_stall_timeout_s
     timing = get_optional_var('flash_timing', '')
@@ -16996,6 +17131,9 @@ def run_execute_fault(
         reset_nvmc_for_recovery(tracking_start=None)
         disarm_fault()
 
+        wear_config = globals().get('flash_wear_config_raw')
+        wear_run = _configure_flash_wear(wear_config) if wear_config else None
+        wear_inputs = _prepare_wear_cycles(wear_run[1]) if wear_run else None
         arm_vtor_watchpoint()
         phase1_run_started = _time.time()
         _start_cov_fn = globals().get('_start_recovery_coverage_boot')
@@ -17093,6 +17231,10 @@ def run_execute_fault(
             fault_snapshot_bytes=control_snapshot_bytes,
             persist_snapshot=(control_snapshot_bytes is not None),
         )
+        if wear_run:
+            wear, wear_evidence = wear_run
+            _complete_flash_wear(wear, wear_evidence, wear_inputs, phase1_status)
+            control_result['flash_wear'] = wear_evidence
         control_cov = (
             control_result.get('recovery_coverage')
             if isinstance(control_result, dict)

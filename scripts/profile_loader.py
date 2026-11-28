@@ -852,6 +852,7 @@ class MemoryConfig:
         "page_size",
         "page_size_explicit",
         "flash_timing",
+        "flash_wear",
         "erase_fill",
         "slots",
         "bootloader_region",
@@ -880,8 +881,10 @@ class MemoryConfig:
         retained_regions: Optional[List[MemoryRegionConfig]] = None,
         vbat_present: Optional[bool] = None,
         flash_timing: Optional[str | Dict[str, int]] = None,
+        flash_wear: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.flash_timing = flash_timing
+        self.flash_wear = flash_wear
         self.sram_start = sram_start
         self.sram_end = sram_end
         self.write_granularity = write_granularity
@@ -3783,6 +3786,11 @@ class ProfileConfig:
             or fault_sweep.evaluation_mode != "execute"
         ):
             raise ProfileError("memory.flash_timing requires a runtime execute profile")
+        if memory.flash_wear and (
+            scenario != "runtime" or fault_sweep.mode != "runtime"
+            or fault_sweep.evaluation_mode != "execute"
+        ):
+            raise ProfileError("memory.flash_wear requires a runtime execute profile")
         self.state_fuzzer = state_fuzzer
         self.expect = expect
         self.profile_path = profile_path
@@ -5162,6 +5170,12 @@ class ProfileConfig:
             else:
                 vars_list.append("FLASH_TIMING:{}".format(timing))
 
+        wear = self.memory.flash_wear
+        if wear:
+            _validate_flash_wear_campaign(self)
+            encoded_wear = base64.b64encode(json.dumps(wear).encode("utf-8")).decode("ascii")
+            vars_list.append("FLASH_WEAR_B64:{}".format(encoded_wear))
+
         # NVM controller: optional separate command-based controller peripheral
         # (e.g. for MRAM platforms where flash_backend is the memory, not the
         # controller).  Enables command_drop fault injection on MRAM paths.
@@ -5706,6 +5720,54 @@ def _parse_flash_timing(raw: Any) -> Optional[str | Dict[str, int]]:
     )
 
 
+def _parse_flash_wear(raw: Any) -> Optional[Dict[str, Any]]:
+    if raw is None or raw is False or raw == "off":
+        return None
+    if not isinstance(raw, dict) or set(raw) - {"mode", "endurance_cycles", "seed", "cycles"}:
+        raise ProfileError("memory.flash_wear expects off or a mapping with mode, endurance_cycles, seed and cycles")
+    mode = raw.get("mode", "count")
+    if mode not in ("count", "fail"):
+        raise ProfileError("memory.flash_wear.mode expects count or fail")
+    wear = {"mode": mode}
+    for field, default, minimum in (
+        ("endurance_cycles", None, 1), ("seed", 0, 0), ("cycles", 1, 1)
+    ):
+        value = raw.get(field, default)
+        if (field in raw or value is not None) and (type(value) is not int or not minimum <= value <= 0xFFFFFFFF):
+            raise ProfileError("memory.flash_wear.{} must be a uint32 >= {}".format(field, minimum))
+        wear[field] = value
+    return wear
+
+
+def _validate_flash_wear_campaign(profile: ProfileConfig) -> None:
+    wear = profile.memory.flash_wear
+    assert wear is not None
+    sweep = profile.fault_sweep
+    if wear["mode"] == "fail" or wear["cycles"] > 1:
+        if (sweep.max_writes != 0 or sweep.fault_types or sweep.boot_cycles != 1
+                or sweep.durability_model != "direct" or sweep.reset_mode != "warm"
+                or sweep.boot_cycle_hook or profile.update_sequence or profile.multi_component
+                or profile.initial_states or profile.setup_script or profile.residual_image):
+            raise ProfileError(
+                "flash wear failure and repeat cycles require an independent control: "
+                "max_writes: 0, fault_types: [], boot_cycles: 1, warm resets, direct durability, "
+                "and no custom boot or setup sequence"
+            )
+    if wear["cycles"] > 1:
+        trigger = profile.update_trigger
+        if (trigger is None or trigger.type != "mcuboot_trailer_magic" or trigger.slot != "staging"
+                or set(trigger.fields) - {"max_align"}
+                or set(profile.images) != {"exec", "staging"}):
+            raise ProfileError(
+                "repeat flash wear cycles require two images and an explicit "
+                "staging mcuboot_trailer_magic test-upgrade trigger"
+            )
+        if [(w.address, w.u32) for w in profile.pre_boot_state] != [
+            (w.address, w.u32) for w in profile.expand_update_trigger()
+        ]:
+            raise ProfileError("repeat flash wear cycles require only the generated staging trailer writes")
+
+
 def _parse_memory(raw: Dict[str, Any]) -> MemoryConfig:
     sram = _require(raw, "sram", "memory")
     sram_start = _parse_int(_require(sram, "start", "memory.sram"), "memory.sram.start")
@@ -5802,6 +5864,7 @@ def _parse_memory(raw: Dict[str, Any]) -> MemoryConfig:
         vbat_present=_parse_bool(raw["vbat_present"], "memory.vbat_present") if "vbat_present" in raw else None,
         page_size_explicit=("page_size" in raw),
         flash_timing=_parse_flash_timing(raw.get("flash_timing")),
+        flash_wear=_parse_flash_wear(raw.get("flash_wear")),
         erase_fill=erase_fill,
     )
 
@@ -10304,7 +10367,7 @@ def _validate_strict_memory(raw: Any, context: str) -> None:
         raw,
         frozenset(
             {
-                "sram", "write_granularity", "page_size", "erase_fill", "slots", "flash_timing",
+                "sram", "write_granularity", "page_size", "erase_fill", "slots", "flash_timing", "flash_wear",
                 "bootloader_region", "trace_address_map", "erase_regions",
                 "postmortem_partitions", "volatile_regions", "retained_regions", "vbat_present",
             }
@@ -11742,6 +11805,9 @@ def _load_profile(
     # If update_trigger is set and pre_boot_state is empty, expand the trigger.
     if update_trigger and not profile.pre_boot_state:
         profile.pre_boot_state = profile.expand_update_trigger()
+
+    if memory.flash_wear:
+        _validate_flash_wear_campaign(profile)
 
     if profile.has_update_sequence:
         faulted_phase = profile.faulted_update_phase

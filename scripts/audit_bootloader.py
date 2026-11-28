@@ -2069,6 +2069,8 @@ def _main_single() -> int:
         ):
             eval_mode = profile.fault_sweep.evaluation_mode
         validate_runtime_fault_mode_compat(profile, eval_mode)
+        if profile.memory.flash_wear and (eval_mode != "execute" or args.no_control):
+            raise ProfileError("flash wear requires an execute control")
         renode_test = ensure_tool(args.renode_test)
 
         # Stall timeout: CLI overrides profile, profile overrides default.
@@ -2791,6 +2793,14 @@ def _main_single() -> int:
             profile_initial_state_name=args.initial_state or None,
         )
 
+        wear_evidence = next((row["flash_wear"] for row in sweep_results if "flash_wear" in row), None)
+        if wear_evidence is not None:
+            from flash_wear import resolve_wear_issuers
+            from source_locations import SourceLocations
+
+            elf = Path(profile.resolve_path(repo_root, profile.bootloader_elf))
+            resolve_wear_issuers(wear_evidence, SourceLocations(elf, repo_root).resolve_pc)
+
         sweep_wall_s = _time_mod.time() - sweep_wall_t0
         print(
             "Main runtime sweep completed: {} requested points in {:.1f}s "
@@ -3425,6 +3435,8 @@ def _main_single() -> int:
             "program_trace_file": program_trace_file,
             "barrier_audit": cal.barrier_audit if cal is not None else None,
         }
+        if wear_evidence is not None:
+            payload["flash_wear"] = wear_evidence
         if timing_budget is not None:
             payload["calibration"]["flash_timing_budget"] = timing_budget
         payload["calibration"]["stop"] = _calibration_stop_summary(

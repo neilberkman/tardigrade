@@ -821,6 +821,50 @@ def render_point_counts_panel(payload: Dict[str, Any]) -> str:
     )
 
 
+def render_flash_wear_panel(payload: Dict[str, Any]) -> str:
+    from flash_wear import run_wear_evidence
+
+    evidence = run_wear_evidence(payload)
+    if evidence is None:
+        return ""
+
+    def units(rows, projection):
+        body = []
+        for row in rows:
+            addr = row.get("address")
+            label = f"0x{addr:08X}" if addr is not None else f"+0x{row['offset']:X}"
+            issuers = ", ".join(
+                f"{item.get('function', 'unknown')} ({item['pc']:#x}, {item['erases']})"
+                if item.get("pc") is not None else f"unknown ({item['erases']})"
+                for item in row["issuers"]
+            )
+            updates = f"<td>{row.get('updates_to_endurance') or '—'}</td>" if projection else ""
+            body.append(f"<tr><td>{label}</td><td>{row['size']}</td><td>{row['erases']}</td>"
+                        f"{updates}<td>{html.escape(issuers)}</td></tr>")
+        updates_header = "<th>Updates to endurance</th>" if projection else ""
+        return ("<table><thead><tr><th>Address</th><th>Bytes</th><th>Erases</th>"
+                f"{updates_header}<th>Issuing function, PC and erases</th></tr></thead>"
+                f"<tbody>{''.join(body)}</tbody></table>")
+
+    failure = evidence.get("first_failure")
+    failure_text = (f"First failure in cycle {failure['cycle']} during {failure['phase']} "
+                    f"at sector offset 0x{failure['offset']:X}" if failure else "No wear failure observed")
+    cycles = evidence.get("cycles") or []
+    campaign = ""
+    if cycles:
+        campaign = ("<details><summary>Cycle observations and cumulative wear</summary>"
+                    f"{units(evidence['cumulative_sectors'], False)}"
+                    f"<pre>{html.escape(json.dumps(cycles, indent=2))}</pre></details>")
+    return (
+        "<section><h3>Flash wear</h3>"
+        f"<p>{evidence['total_erases']} erases in the first update. "
+        f"{evidence['emulated_cycles']} of {evidence['requested_cycles']} cycles emulated. "
+        f"{html.escape(failure_text)}.</p>"
+        f"<details><summary>Erases by sector for the first update</summary>"
+        f"{units(evidence['sectors'], True)}</details>{campaign}</section>"
+    )
+
+
 def render_fault_evidence_panel(payload: Dict[str, Any]) -> str:
     """Render per-point fault evidence keeping program and erase cuts distinct."""
     sweep = (payload.get("summary") or {}).get("runtime_sweep") or {}
@@ -1030,6 +1074,7 @@ def render_audit_card(path: Path, payload: Dict[str, Any], mapping=None) -> Tupl
         f"{render_multi_component_panel(payload)}"
         f"{render_terminal_error_panel(payload)}"
         f"{render_recovery_coverage_panel(payload)}"
+        f"{render_flash_wear_panel(payload)}"
         f"{render_fault_evidence_panel(payload)}"
         f"{grid}"
         "</section>"
