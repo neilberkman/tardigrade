@@ -896,7 +896,7 @@ def test_state_search_accepts_mram_trace_with_complete_deferred_base() -> None:
         "program_trace_file_path": "/calibration/program_trace.csv",
         "tracking_start_address_config": 0x20000400,
         "_tracking_base_capability_error": lambda: None,
-        "_load_tracking_base_state": lambda required: (
+        "_load_tracking_base_state": lambda required, feature: (
             "complete-base" if required else None
         ),
         "os": SimpleNamespace(path=SimpleNamespace(exists=lambda _path: True)),
@@ -934,8 +934,9 @@ def test_state_search_refuses_incomplete_deferred_tracking_base(
         EraseTraceToString=lambda: "",
     )
 
-    def load_base(required):
+    def load_base(required, feature):
         assert required is True
+        assert feature == "recovery state search"
         if load_error is not None:
             raise RuntimeError(load_error)
         return "base"

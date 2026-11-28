@@ -3242,6 +3242,21 @@ Third-party C# storage and bus peripherals loaded through `extra_peripherals` re
 
 External fault-injectable models that implement `ITardigradeFaultInjectable` or expose write counters to `run_runtime_fault_sweep.py` should also expose `bool PreserveCountersAcrossReset { get; set; }`. `run_runtime_fault_sweep.py` sets `PreserveCountersAcrossReset = true` during active calibration and fault runs so `Reset()` keeps `TotalWordWrites`, `TotalPageErases`, write traces, shadow buffers, and an already-activated `TrackingStartAddress` state across a firmware-initiated reset while no fault has fired and `TrackingStopAddress` has not been hit. Before issuing its own `machine Reset` for cold-reset preparation or Phase 2 recovery, `run_runtime_fault_sweep.py` sets `PreserveCountersAcrossReset = false` and zeroes counters and traces so the next boot starts cleanly.
 
+MRAM trace replay and recovery-state search require a complete persistent
+snapshot at a deferred tracking boundary. First-cut state accounting also uses
+the snapshot when available. Live execute sweeps can use an exact program
+trace without these members. A snapshot-capable backend captures the following
+together when tracking starts, before the first tracked operation:
+
+- `bool TrackingBaseSnapshotAvailable` indicates that the gate was reached
+  and the snapshot was captured.
+- `byte[] TrackingBaseSnapshot` contains the bytes of the entire MRAM region.
+- `int TrackingBaseSnapshotSize` gives the number of captured bytes and must
+  match the backend's `Size` when the snapshot is available.
+- `string TrackingBaseUncorrectableWordsToString()` enumerates the
+  uncorrectable program units at that same boundary, using the backend's
+  uncorrectable-word table format with region-relative byte offsets.
+
 ### NVM controller
 
 For MRAM platforms with a separate command-register controller:

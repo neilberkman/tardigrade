@@ -2303,6 +2303,9 @@ def run_multi_component_sweep(
 
         if checkpoint_vars and comp_profile.fault_sweep.phase2_fault.state_search.enabled:
             comp_robot_vars = checkpoint_vars(comp_idx, comp_profile, comp_robot_vars)
+        use_calibration_traces = (
+            comp_profile.fault_sweep.phase2_fault.state_search.enabled or not no_trace_replay
+        )
         # Sweep this component.
         comp_results = run_runtime_sweep(
             repo_root=repo_root,
@@ -2317,13 +2320,11 @@ def run_multi_component_sweep(
             num_workers=num_workers,
             evaluation_mode=comp_eval_mode,
             max_batch_points=max_batch_points,
-            trace_file=trace_file if not no_trace_replay else None,
-            program_trace_file=(
-                program_trace_file if not no_trace_replay else None
-            ),
-            erase_trace_file=erase_trace_file if not no_trace_replay else None,
-            trace_file_bin=trace_file_bin if not no_trace_replay else None,
-            erase_trace_file_bin=erase_trace_file_bin if not no_trace_replay else None,
+            trace_file=trace_file if use_calibration_traces else None,
+            program_trace_file=program_trace_file if use_calibration_traces else None,
+            erase_trace_file=erase_trace_file if use_calibration_traces else None,
+            trace_file_bin=trace_file_bin if use_calibration_traces else None,
+            erase_trace_file_bin=erase_trace_file_bin if use_calibration_traces else None,
             fault_types_list=fault_types_list,
             keep_run_artifacts=keep_run_artifacts,
             no_hash_bypass=no_hash_bypass,

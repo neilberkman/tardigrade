@@ -20111,11 +20111,7 @@ def _tracking_base_geometry():
 
 def _tracking_base_capability_error():
     if backend.get('kind') != 'mram':
-        return 'deferred exact replay requires an MRAM backend'
-    if backend.get('controller') is not None:
-        return 'a separate persistent NVM controller is not captured'
-    if backend.get('otp') is not None:
-        return 'declared persistent OTP values are not captured at the tracking boundary'
+        return 'deferred tracking base requires an MRAM backend'
     target = backend.get('data')
     required = (
         'TrackingBaseSnapshotAvailable', 'TrackingBaseSnapshot',
@@ -20127,6 +20123,10 @@ def _tracking_base_capability_error():
         return 'backend lacks tracking-base snapshot members: {}'.format(
             ', '.join(missing)
         )
+    if backend.get('controller') is not None:
+        return 'a separate persistent NVM controller is not captured'
+    if backend.get('otp') is not None:
+        return 'declared persistent OTP values are not captured at the tracking boundary'
     try:
         _tracking_base_geometry()
     except Exception as exc:
@@ -20176,9 +20176,11 @@ def _tracking_base_marks_from_bytes(encoded, size, unit):
     )
 
 
-def _tracking_base_state_from_peripheral(require_available=True):
+def _tracking_base_state_from_peripheral(require_available=True, require_capability=True):
     error = _tracking_base_capability_error()
     if error is not None:
+        if not require_capability:
+            return None
         raise RuntimeError(
             'deferred tracking base cannot cover complete persistent state: {}'.format(
                 error
@@ -20187,14 +20189,13 @@ def _tracking_base_state_from_peripheral(require_available=True):
     target = backend.get('data')
     size, unit = _tracking_base_geometry()
     available = bool(target.TrackingBaseSnapshotAvailable)
-    snapshot_size = int(target.TrackingBaseSnapshotSize)
     if not available:
         if not require_available:
             return None
         raise RuntimeError(
             'deferred tracking base snapshot was not captured at the configured address'
         )
-    if snapshot_size != size:
+    if int(target.TrackingBaseSnapshotSize) != size:
         raise RuntimeError(
             'deferred tracking base snapshot does not cover the complete backend region'
         )
@@ -20219,7 +20220,18 @@ def _tracking_base_state_from_peripheral(require_available=True):
 
 
 def _write_tracking_base_artifact(program_path):
-    state = _tracking_base_state_from_peripheral(require_available=True)
+    # Preserve the snapshot for consumers that use it. Calibration and live
+    # execute can still use the exact program trace when no snapshot exists.
+    state = _tracking_base_state_from_peripheral(
+        require_available=False, require_capability=False
+    )
+    path = _tracking_base_artifact_path(program_path)
+    if state is None:
+        # Calibration can reuse a result directory. An absent capture must
+        # not leave the previous calibration's sidecar available to consumers.
+        if os.path.isfile(path):
+            os.remove(path)
+        return None
     size, unit = _tracking_base_geometry()
     marks = tuple(
         offset
@@ -20232,14 +20244,13 @@ def _write_tracking_base_artifact(program_path):
             marks, size, unit
         ),
     }
-    path = _tracking_base_artifact_path(program_path)
     header = _write_boundary_snapshot_artifact(
         path, components, _tracking_base_identity(program_path)
     )
     return path, state, header
 
 
-def _load_tracking_base_state(required=None):
+def _load_tracking_base_state(required=None, feature='trace replay'):
     global tracking_base_state_loaded
     deferred = bool(int(tracking_start_address_config or 0))
     if required is None:
@@ -20251,8 +20262,8 @@ def _load_tracking_base_state(required=None):
     error = _tracking_base_capability_error()
     if error is not None:
         raise RuntimeError(
-            'deferred tracking base cannot cover complete persistent state: {}'.format(
-                error
+            '{} requires a complete deferred tracking base: {}'.format(
+                feature, error
             )
         )
     path = _tracking_base_artifact_path()
@@ -20260,7 +20271,9 @@ def _load_tracking_base_state(required=None):
         if not required:
             return None
         raise RuntimeError(
-            'deferred tracking base snapshot artifact is missing for the exact MRAM trace'
+            '{} requires a deferred tracking base snapshot artifact for the exact MRAM trace'.format(
+                feature
+            )
         )
     size, unit = _tracking_base_geometry()
     expected_lengths = {
@@ -20273,8 +20286,8 @@ def _load_tracking_base_state(required=None):
         )
     except Exception as exc:
         raise RuntimeError(
-            'deferred tracking base snapshot artifact is incomplete or invalid: {}'.format(
-                exc
+            '{} deferred tracking base snapshot artifact is incomplete or invalid: {}'.format(
+                feature, exc
             )
         )
     marks = _tracking_base_marks_from_bytes(
@@ -22320,7 +22333,7 @@ def _state_search_preflight():
                 'complete persistent state: {}'.format(capability_error)
             )
         if tracking_start_address_config:
-            _load_tracking_base_state(required=True)
+            _load_tracking_base_state(required=True, feature='recovery state search')
     if not uses_program_trace and not backend.get('write_trace_width_explicit'):
         raise RuntimeError('recovery state search requires width-explicit write traces')
     if not bool(backend.get('per_write_accurate')):
@@ -23153,7 +23166,9 @@ def run_recovery_state_search():
         apply_hash_bypass()
     _clear_mram_uncorrectable_words()
     flash_base, flash_size, page_size, erase_fill = _replay_storage_geometry()
-    initial_state = _load_tracking_base_state(required=True) if (
+    initial_state = _load_tracking_base_state(
+        required=True, feature='recovery state search'
+    ) if (
         backend.get('kind') == 'mram'
         and int(tracking_start_address_config or 0)
     ) else None
@@ -25928,11 +25943,15 @@ if calibration_mode:
                 except Exception:
                     pass
             if int(tracking_start_address_config or 0):
+                tracking_base = _write_tracking_base_artifact(program_trace_file)
+            else:
+                tracking_base = None
+            if tracking_base is not None:
                 (
                     tracking_base_file,
                     tracking_base_state,
                     tracking_base_header,
-                ) = _write_tracking_base_artifact(program_trace_file)
+                ) = tracking_base
                 log(
                     'calibration: wrote deferred tracking base state {} to {}'.format(
                         tracking_base_state.identity_hex(), tracking_base_file

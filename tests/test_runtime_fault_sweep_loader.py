@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import unittest
 from pathlib import Path
 import re
@@ -283,6 +284,30 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "complete persistent state"):
             namespace["_tracking_base_state_from_peripheral"]()
+
+    def test_calibration_clears_stale_tracking_base_without_snapshot(self) -> None:
+        tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))
+        names = {"_write_tracking_base_artifact", "_tracking_base_state_from_peripheral"}
+        functions = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in names
+        ]
+        namespace = {
+            "os": os,
+            "_tracking_base_capability_error": lambda: "backend lacks tracking-base snapshot members",
+            "_tracking_base_artifact_path": lambda path: path + ".tracking_base.bin",
+        }
+        exec(
+            compile(ast.Module(body=functions, type_ignores=[]), str(PY_PATH), "exec"),
+            namespace,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            program_path = str(Path(directory) / "program.csv")
+            stale = Path(program_path + ".tracking_base.bin")
+            stale.write_bytes(b"previous calibration")
+            self.assertIsNone(namespace["_write_tracking_base_artifact"](program_path))
+            self.assertFalse(stale.exists())
 
     def test_state_search_boot_before_deferred_gate_has_no_candidates(self) -> None:
         tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))
