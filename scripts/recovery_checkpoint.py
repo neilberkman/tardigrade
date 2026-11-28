@@ -73,6 +73,25 @@ def _decode_bytes(value):
     return bytes(bytearray(raw, "latin-1"))
 
 
+def select_snapshot(data, identity):
+    """Return one snapshot with only the chunks it references."""
+    entry = data["snapshots"][identity]
+    source_chunks = data["chunks"]
+    chunks = []
+    remapped = {}
+    regions = []
+    for name, base, size, indices in entry["regions"]:
+        selected_indices = []
+        for index in indices:
+            if index not in remapped:
+                remapped[index] = len(chunks)
+                chunks.append(source_chunks[index])
+            selected_indices.append(remapped[index])
+        regions.append([name, base, size, selected_indices])
+    snapshot = dict(entry, regions=regions)
+    return {"version": 1, "snapshots": {identity: snapshot}, "chunks": chunks}
+
+
 def restore_snapshots(data):
     chunks = [_decode_bytes(chunk) for chunk in data["chunks"]]
     states = {}

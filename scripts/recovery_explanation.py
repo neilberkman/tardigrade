@@ -987,6 +987,33 @@ def _resolve_trace_comparison(comparison, source, drivers):
                 _attach_call_chain(op, op.get("pc"), op.get("call_context"), source, drivers)
 
 
+def _prepare_report_row(row, source, driver_functions):
+    comparison = row.get("recovery_trace_comparison")
+    if comparison:
+        _resolve_trace_comparison(comparison, source, driver_functions)
+        row["error"] = row["error_reason"] + ": " + comparison_message(comparison)
+    for sample in row.get("determinism_preflight", ()):
+        for name in ("computed_vs_live", "computed_vs_repeat"):
+            _resolve_trace_comparison(sample[name], source, driver_functions)
+    # A saved report can retain an earlier symbol for a PC outside the ELF.
+    explanation = row.get("failure_explanation")
+    recovery = explanation.get("recovery") if isinstance(explanation, dict) else None
+    if isinstance(recovery, dict):
+        if recovery.get("last_observed"):
+            recovery["last_function"] = recovery["last_observed"]
+        else:
+            recovery.pop("last_function", None)
+
+
+def _needs_failure_explanation(row, expected):
+    return "failure_explanation" not in row and (
+        _effective_boot_result(row)[0] in (
+            "no_boot", "hard_fault", "bus_fault", "wrong_pc",
+            "misaligned_vtor", "wrong_image", "previous_image", "memory_checks_unmet",
+        ) or result_recovered_after_failure(row, expected)
+    )
+
+
 def explain_recovery_failures(
     rows,
     expected,
@@ -1003,36 +1030,31 @@ def explain_recovery_failures(
     state_probe=None,
     slots=None,
     trailer_align=8,
+    selected=None,
+    snapshot_for_row=None,
 ):
     source = SourceLocations(elf, root)
+    if selected is not None:
+        _prepare_report_row(selected, source, driver_functions)
+        if (selected.get("is_control") or point_status(selected)[0]
+                or not result_has_issues(selected, expected)
+                or not _needs_failure_explanation(selected, expected)):
+            return
+
     records = []
     comparisons = {}
     pre_states = {}
     for row in rows:
-        comparison = row.get("recovery_trace_comparison")
-        if comparison:
-            _resolve_trace_comparison(comparison, source, driver_functions)
-            row["error"] = row["error_reason"] + ": " + comparison_message(comparison)
-        for sample in row.get("determinism_preflight", ()):
-            for name in ("computed_vs_live", "computed_vs_repeat"):
-                _resolve_trace_comparison(sample[name], source, driver_functions)
-        # Saved reports can have an earlier symbol in last_function even
-        # when the terminal PC was outside the supplied ELF.
-        explanation = row.get("failure_explanation")
-        recovery = explanation.get("recovery") if isinstance(explanation, dict) else None
-        if isinstance(recovery, dict):
-            if recovery.get("last_observed"):
-                recovery["last_function"] = recovery["last_observed"]
-            else:
-                recovery.pop("last_function", None)
-        candidate = row.pop("_sibling_snapshot_comparison", None)
-        if candidate:
-            comparisons[id(row)] = candidate
-        raw_pre = row.pop("_pre_recovery_state", None)
-        if raw_pre:
-            decoded_pre = _decode_pre_recovery_state(raw_pre)
-            if decoded_pre is not None:
-                pre_states[id(row)] = decoded_pre
+        if selected is None:
+            _prepare_report_row(row, source, driver_functions)
+            candidate = row.pop("_sibling_snapshot_comparison", None)
+            if candidate:
+                comparisons[id(row)] = candidate
+            raw_pre = row.pop("_pre_recovery_state", None)
+            if raw_pre:
+                decoded_pre = _decode_pre_recovery_state(raw_pre)
+                if decoded_pre is not None:
+                    pre_states[id(row)] = decoded_pre
         if row.get("is_control") or point_status(row)[0]:
             continue
         paths = list(_cut_paths(row))
@@ -1040,13 +1062,7 @@ def explain_recovery_failures(
             continue
         status = "other"
         if result_has_issues(row, expected):
-            if "failure_explanation" not in row and (
-                _effective_boot_result(row)[0] in (
-                    "no_boot", "hard_fault", "bus_fault", "wrong_pc",
-                    "misaligned_vtor", "wrong_image", "previous_image", "memory_checks_unmet",
-                )
-                or result_recovered_after_failure(row, expected)
-            ):
+            if (selected is None or row is selected) and _needs_failure_explanation(row, expected):
                 status = "failure"
         elif not result_is_timeout(row) and not row.get("semantic_observation_failures"):
             status = "pass"
@@ -1111,13 +1127,19 @@ def explain_recovery_failures(
                         if len(p) == len(row_path) and p[-1][0] == index:
                             sibling["parent_operation_index"] = p[-2][0]
                             break
-            candidate = comparisons.get(id(row))
+            candidate = comparisons.get(id(row)) if selected is None else row.get("_sibling_snapshot_comparison")
             if candidate and candidate["sibling"] == sibling.get("state_identity"):
                 comparison = candidate["comparison"]
-            elif id(row) in pre_states and id(other) in pre_states:
-                comparison = compare_persistent_states(pre_states[id(row)], pre_states[id(other)])
             else:
-                comparison = compare_snapshots(row.get("fault_snapshot"), other.get("fault_snapshot"))
+                left, right = pre_states.get(id(row)), pre_states.get(id(other))
+                if selected is not None:
+                    get_snapshot = snapshot_for_row or (lambda item: item.get("_pre_recovery_state"))
+                    left = _decode_pre_recovery_state(get_snapshot(row))
+                    right = _decode_pre_recovery_state(get_snapshot(other))
+                if left is not None and right is not None:
+                    comparison = compare_persistent_states(left, right)
+                else:
+                    comparison = compare_snapshots(row.get("fault_snapshot"), other.get("fault_snapshot"))
             _attribute_comparison_ranges(
                 row,
                 other,

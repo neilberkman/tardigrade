@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -48,7 +48,7 @@ from profile_loader import (  # noqa: E402
     _resolve_profile_input_path,
     load_profile,
 )
-from recovery_checkpoint import restore_snapshots  # noqa: E402
+from recovery_checkpoint import restore_snapshots, select_snapshot  # noqa: E402
 from recovery_explanation import explain_recovery_failures  # noqa: E402
 from recovery_state import PersistentState  # noqa: E402
 from renode_runner import (  # noqa: E402
@@ -57,7 +57,7 @@ from renode_runner import (  # noqa: E402
     prepare_renode_command,
     prepare_run_environment,
 )
-from report_formats import saved_run  # noqa: E402
+from report_formats import explain_saved_run, saved_run  # noqa: E402
 from report_points import Point, ReportRun, point_cuts, point_label, wire_point  # noqa: E402
 from result_checks import annotate_result_checks  # noqa: E402
 from sweep import (  # noqa: E402
@@ -140,6 +140,7 @@ class DebugTarget:
     pre_recovery_state: dict[str, Any] | None = None
     checkpoint_snapshot: dict[str, Any] | None = None
     expected_explanation: dict[str, Any] | None = None
+    _report_data: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
 
 def normalize_stop_at(value: str) -> str:
@@ -1135,14 +1136,20 @@ def _validate_stop_at_compatibility(target: DebugTarget, stop_at: str) -> None:
             )
 
 
-def _load_json_or_yaml_input(raw: str | Path) -> tuple[Any, Path | None]:
+def _load_input_file(path: Path) -> Any:
+    if not path.is_file():
+        raise DebugError(f"input file not found: {path}")
+    load = yaml.safe_load if path.suffix.lower() in (".yaml", ".yml") else json.load
+    try:
+        with path.open(encoding="utf-8") as stream:
+            return load(stream)
+    except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
+        raise DebugError(f"failed to parse {path}: {exc}") from exc
+
+
+def _load_reproduction(raw: str | Path) -> tuple[Any, Path | None]:
     if isinstance(raw, Path):
-        if not raw.is_file():
-            raise DebugError(f"input file not found: {raw}")
-        try:
-            return yaml.safe_load(raw.read_text(encoding="utf-8")), raw.resolve()
-        except Exception as exc:
-            raise DebugError(f"failed to parse {raw}: {exc}") from exc
+        return _load_input_file(raw), raw.resolve()
 
     text = str(raw).strip()
     if not text:
@@ -1150,11 +1157,8 @@ def _load_json_or_yaml_input(raw: str | Path) -> tuple[Any, Path | None]:
     if not text.startswith(("{", "[")):
         candidate = Path(text).expanduser()
         if candidate.is_file():
-            try:
-                return yaml.safe_load(candidate.read_text(encoding="utf-8")), candidate.resolve()
-            except Exception as exc:
-                raise DebugError(f"failed to parse {candidate}: {exc}") from exc
-        if candidate.suffix in (".json", ".sarif", ".yaml", ".yml") or "/" in text:
+            return _load_input_file(candidate), candidate.resolve()
+        if candidate.suffix.lower() in (".json", ".sarif", ".yaml", ".yml") or "/" in text:
             raise DebugError(f"reproduction file not found: {text}")
     try:
         return yaml.safe_load(text), None
@@ -1265,65 +1269,51 @@ def _encode_persistent_state_for_debug(state: PersistentState) -> dict[str, Any]
     return payload
 
 
-def _preserve_pre_recovery_states(report_data: Any) -> dict[tuple[Any, ...], dict[str, Any]]:
-    preserved: dict[tuple[Any, ...], dict[str, Any]] = {}
-
-    def _visit_rows(rows: Any) -> None:
-        if not isinstance(rows, list):
-            return
-        for idx, row in enumerate(rows):
-            if not isinstance(row, dict):
-                continue
-            pre = row.get("_pre_recovery_state")
-            if isinstance(pre, dict) and pre.get("zlib_b64"):
-                preserved[("id", id(row))] = dict(pre)
-                sid = str((row.get("recovery_state_search") or {}).get("state_identity") or "").strip().lower()
-                if sid:
-                    preserved[("state", sid)] = dict(pre)
-                preserved[("row", idx, row.get("fault_at"), row.get("fault_type"), row.get("operation_kind"))] = dict(pre)
-
-    if isinstance(report_data, list):
-        _visit_rows(report_data)
-    elif isinstance(report_data, dict):
-        _visit_rows(report_data.get("runtime_sweep_results"))
-        _visit_rows(report_data.get("results"))
-        for comp in (report_data.get("components") or {}).values():
-            if isinstance(comp, dict):
-                _visit_rows(comp.get("runtime_sweep_results"))
-    return preserved
-
-
-def _lookup_preserved_pre_state(
-    row: dict[str, Any] | None,
-    preserved: dict[tuple[Any, ...], dict[str, Any]],
-) -> dict[str, Any] | None:
+def _lookup_pre_recovery_state(row: dict[str, Any] | None, report_data: Any) -> dict[str, Any] | None:
     if not isinstance(row, dict):
         return None
     direct = row.get("_pre_recovery_state")
     if isinstance(direct, dict) and direct.get("zlib_b64"):
         return dict(direct)
-    if ("id", id(row)) in preserved:
-        return preserved[("id", id(row))]
+    if isinstance(report_data, list):
+        row_lists = [report_data]
+    elif isinstance(report_data, dict):
+        row_lists = [report_data.get("runtime_sweep_results"), report_data.get("results")]
+        row_lists.extend(comp.get("runtime_sweep_results") for comp in (report_data.get("components") or {}).values()
+                         if isinstance(comp, dict))
+    else:
+        return None
     sid = str((row.get("recovery_state_search") or {}).get("state_identity") or "").strip().lower()
-    if sid and ("state", sid) in preserved:
-        return preserved[("state", sid)]
-    for key, val in preserved.items():
-        if (
-            len(key) == 5
-            and key[0] == "row"
-            and key[2] == row.get("fault_at")
-            and key[3] == row.get("fault_type")
-            and (key[4] is None or row.get("operation_kind") is None or key[4] == row.get("operation_kind"))
-        ):
-            return val
-    return None
+    matching_state = None
+    matching_points = {}
+    for rows in row_lists:
+        if not isinstance(rows, list):
+            continue
+        for index, candidate in enumerate(rows):
+            if not isinstance(candidate, dict):
+                continue
+            pre = candidate.get("_pre_recovery_state")
+            if not isinstance(pre, dict) or not pre.get("zlib_b64"):
+                continue
+            state = (candidate.get("recovery_state_search") or {}).get("state_identity") or ""
+            if sid and sid == str(state).strip().lower():
+                matching_state = pre
+            operation = candidate.get("operation_kind")
+            if (candidate.get("fault_at") == row.get("fault_at")
+                    and candidate.get("fault_type") == row.get("fault_type")
+                    and (operation is None or row.get("operation_kind") in (None, operation))):
+                matching_points[index, operation] = pre
+    snapshot = matching_state or next(iter(matching_points.values()), None)
+    return dict(snapshot) if snapshot is not None else None
 
 
-def _extract_shard_edge_points(run_obj: ReportRun) -> list[Point]:
+def _extract_shard_edge_points(points: list[Point]) -> list[Point]:
     """Synthesize candidate Points for generation-2 edges recorded in a single state-search shard."""
+    if not any("shard_expansion" in pt.row or "state_search_shard" in pt.row for pt in points):
+        return []
     existing_sids = {
         sid
-        for pt in run_obj.points()
+        for pt in points
         for sid in _candidate_state_ids(pt)
     }
     extra_points: list[Point] = []
@@ -1373,7 +1363,7 @@ def _extract_shard_edge_points(run_obj: ReportRun) -> list[Point]:
             )
         )
 
-    for pt in run_obj.points():
+    for pt in points:
         row = pt.row or {}
         parent_cuts = list((row.get("recovery_state_search") or {}).get("cuts") or [])
         expansion = row.get("shard_expansion")
@@ -1454,10 +1444,16 @@ def _resolve_target_from_checkpoint(
         raise DebugError(
             f"unsupported state-search checkpoint version {checkpoint_data.get('version')!r}"
         )
-    try:
-        restored_snapshots = restore_snapshots(checkpoint_data)
-    except Exception as exc:
-        raise DebugError(f"corrupt state-search checkpoint {checkpoint_path}: {exc}") from exc
+    snapshots = checkpoint_data.get("snapshots")
+    if not isinstance(snapshots, dict) or not isinstance(checkpoint_data.get("chunks"), list):
+        raise DebugError(f"corrupt state-search checkpoint {checkpoint_path}: invalid snapshots or chunks")
+
+    def restore_snapshot(sid):
+        try:
+            subset = select_snapshot(checkpoint_data, sid)
+            return subset, restore_snapshots(subset)[sid]
+        except Exception as exc:
+            raise DebugError(f"corrupt state-search checkpoint {checkpoint_path}: {exc}") from exc
 
     inputs = checkpoint_data.get("inputs") if isinstance(checkpoint_data.get("inputs"), dict) else {}
     prof_path = _resolve_profile_path(
@@ -1483,42 +1479,13 @@ def _resolve_target_from_checkpoint(
         recovery_traces = []
 
     booted_rows: list[dict[str, Any]] = []
-    preserved_pre: dict[int, dict[str, Any]] = {}
     for raw_row in raw_results:
         if not isinstance(raw_row, dict):
             continue
         row_copy = dict(raw_row)
         if not row_copy.get("is_control") and "fault_injected" not in row_copy and not row_copy.get("skip_reason"):
             row_copy["fault_injected"] = True
-        sid = str((row_copy.get("recovery_state_search") or {}).get("state_identity") or "").strip().lower()
-        if sid and sid in restored_snapshots and "_pre_recovery_state" not in row_copy:
-            row_copy["_pre_recovery_state"] = _encode_persistent_state_for_debug(restored_snapshots[sid])
-        if isinstance(row_copy.get("_pre_recovery_state"), dict):
-            preserved_pre[id(row_copy)] = dict(row_copy["_pre_recovery_state"])
         booted_rows.append(row_copy)
-
-    if booted_rows:
-        try:
-            annotate_result_checks(booted_rows, loaded_profile, repo_root=repo_root)
-            expected_slot = loaded_profile.success_criteria.vtor_in_slot or loaded_profile.success_criteria.pc_in_slot
-            explain_recovery_failures(
-                booted_rows,
-                expected_slot,
-                elf_path,
-                repo_root,
-                flash_base=loaded_profile.slots.exec_base,
-                write_granularity=loaded_profile.memory.write_granularity,
-                state_probe=loaded_profile.state_probe,
-                slots={
-                    "exec": (loaded_profile.slots.exec_base, loaded_profile.slots.exec_size),
-                    "staging": (loaded_profile.slots.staging_base, loaded_profile.slots.staging_size),
-                },
-            )
-        except Exception:
-            pass
-        for row_copy in booted_rows:
-            if id(row_copy) in preserved_pre:
-                row_copy["_pre_recovery_state"] = preserved_pre[id(row_copy)]
 
     candidates: list[Point] = []
     seen_sids: set[str] = set()
@@ -1567,9 +1534,11 @@ def _resolve_target_from_checkpoint(
                 op = trace_ops[int(op_idx)]
                 if isinstance(op, dict):
                     next_cut = _operation_to_cut_dict(len(base_cuts) + 1, op)
-                    if "address" not in next_cut and target_sid in restored_snapshots:
-                        base_addr = int(restored_snapshots[target_sid].region("nvm").base_address)
-                        next_cut["address"] = f"0x{base_addr + int(next_cut.get('offset', 0)):08X}"
+                    if "address" not in next_cut and target_sid in snapshots:
+                        regions = snapshots[target_sid].get("regions", ())
+                        base = next((int(region[1]) for region in regions if region[0] == "nvm"), None)
+                        if base is not None:
+                            next_cut["address"] = f"0x{base + int(next_cut.get('offset', 0)):08X}"
                     return base_cuts + [next_cut]
         return []
 
@@ -1606,10 +1575,6 @@ def _resolve_target_from_checkpoint(
                     "chain": {"cut_count": len(chain_cuts), "text": chain_text} if chain_text else {},
                 },
             }
-            if sid in restored_snapshots:
-                synth_row["_pre_recovery_state"] = _encode_persistent_state_for_debug(
-                    restored_snapshots[sid]
-                )
             pt_kind = "state_search_multi" if len(chain_cuts) >= 2 else "state_search"
             pt_name = (
                 f"{pt_kind} checkpoint state {sid[:12]} ({chain_text})"
@@ -1628,7 +1593,7 @@ def _resolve_target_from_checkpoint(
                 )
             )
 
-    for sid, snap_state in restored_snapshots.items():
+    for sid in snapshots:
         sid_low = str(sid).strip().lower()
         if sid_low in seen_sids:
             continue
@@ -1646,7 +1611,6 @@ def _resolve_target_from_checkpoint(
                 "reused": False,
                 "cuts": [],
             },
-            "_pre_recovery_state": _encode_persistent_state_for_debug(snap_state),
         }
         candidates.append(
             Point(
@@ -1667,23 +1631,46 @@ def _resolve_target_from_checkpoint(
     sid = str((row.get("recovery_state_search") or {}).get("state_identity") or "").strip().lower() or None
     cuts_named = _extract_row_cuts(row)
 
-    ckpt_single_snapshot: dict[str, Any] | None = None
-    raw_snapshots_map = checkpoint_data.get("snapshots")
-    if (
-        sid
-        and isinstance(raw_snapshots_map, dict)
-        and sid in raw_snapshots_map
-        and isinstance(checkpoint_data.get("chunks"), list)
-    ):
-        ckpt_single_snapshot = {
-            "version": 1,
-            "snapshots": {sid: raw_snapshots_map[sid]},
-            "chunks": checkpoint_data["chunks"],
-        }
-
+    ckpt_single_snapshot = None
     pre_state = row.get("_pre_recovery_state")
-    if pre_state is None and sid and sid in restored_snapshots:
-        pre_state = _encode_persistent_state_for_debug(restored_snapshots[sid])
+    if sid in snapshots:
+        ckpt_single_snapshot, snapshot = restore_snapshot(sid)
+        if pre_state is None:
+            pre_state = _encode_persistent_state_for_debug(snapshot)
+            row["_pre_recovery_state"] = pre_state
+
+    if any(other is row for other in booted_rows):
+        def snapshot_for_row(other):
+            if "_pre_recovery_state" in other:
+                return other["_pre_recovery_state"]
+            other_sid = str((other.get("recovery_state_search") or {}).get("state_identity") or "").strip().lower()
+            if other_sid in snapshots:
+                _, snapshot = restore_snapshot(other_sid)
+                return _encode_persistent_state_for_debug(snapshot)
+            return None
+
+        try:
+            annotate_result_checks(booted_rows, loaded_profile, repo_root=repo_root)
+            expected_slot = loaded_profile.success_criteria.vtor_in_slot or loaded_profile.success_criteria.pc_in_slot
+            explain_recovery_failures(
+                booted_rows,
+                expected_slot,
+                elf_path,
+                repo_root,
+                flash_base=loaded_profile.slots.exec_base,
+                write_granularity=loaded_profile.memory.write_granularity,
+                state_probe=loaded_profile.state_probe,
+                slots={
+                    "exec": (loaded_profile.slots.exec_base, loaded_profile.slots.exec_size),
+                    "staging": (loaded_profile.slots.staging_base, loaded_profile.slots.staging_size),
+                },
+                selected=row,
+                snapshot_for_row=snapshot_for_row,
+            )
+        except DebugError:
+            raise
+        except Exception:
+            pass
 
     if cuts_named:
         exec_spec = _row_to_execution_spec(row, selected_pt.name, selected_pt.kind)
@@ -1737,6 +1724,9 @@ def _resolve_target_from_checkpoint(
     return target
 
 
+_UNREAD_REPORT = object()
+
+
 def resolve_debug_target(
     *,
     report: Path | None = None,
@@ -1747,28 +1737,33 @@ def resolve_debug_target(
     elf: Path | None = None,
     stop_at: str = "recovery-reset",
     repo_root: Path = REPO_ROOT,
+    _report_data: Any = _UNREAD_REPORT,
 ) -> DebugTarget:
     canonical_stop = normalize_stop_at(stop_at)
     repo_root = Path(repo_root).resolve()
 
     if report is None and reproduction is None:
         raise DebugError("either --report or --reproduction is required")
+    report_path = None
+    report_data = None
+    if report is not None:
+        report_path = report.resolve()
+        report_data = _load_input_file(report) if _report_data is _UNREAD_REPORT else _report_data
 
     # Case 1: Explicit --reproduction provided
     if reproduction is not None:
-        repro_data, repro_path = _load_json_or_yaml_input(reproduction)
+        repro_data, repro_path = _load_reproduction(reproduction)
         if not isinstance(repro_data, dict):
             raise DebugError("reproduction block must be a JSON/YAML object")
 
         report_profile_path = None
         report_profile_name = repro_data.get("profile") if isinstance(repro_data.get("profile"), str) else None
         report_dir = repro_path.parent if repro_path else None
-        if report is not None:
-            rep_obj, rep_path = _load_json_or_yaml_input(report)
-            report_dir = rep_path.parent if rep_path else report_dir
-            if isinstance(rep_obj, dict):
-                report_profile_path = rep_obj.get("profile_path")
-                report_profile_name = report_profile_name or rep_obj.get("profile")
+        if report_path is not None:
+            report_dir = report_path.parent
+            if isinstance(report_data, dict):
+                report_profile_path = report_data.get("profile_path")
+                report_profile_name = report_profile_name or report_data.get("profile")
 
         sarif_entries = _extract_sarif_points(repro_data)
         if sarif_entries:
@@ -1902,8 +1897,6 @@ def resolve_debug_target(
         return target
 
     # Case 2: --report provided (audit JSON, raw batch JSON, or SARIF 2.1.0 report)
-    assert report is not None
-    report_data, report_path = _load_json_or_yaml_input(report)
     assert report_path is not None
 
     # Check if --report is a state-search checkpoint file (*.checkpoint.json)
@@ -1987,7 +1980,6 @@ def resolve_debug_target(
             _validate_stop_at_compatibility(target, canonical_stop)
             return target
 
-    preserved_pre_states = _preserve_pre_recovery_states(report_data)
     try:
         run_obj: ReportRun = saved_run(
             report_data,
@@ -1995,18 +1987,14 @@ def resolve_debug_target(
             repo_root,
             profile_path=profile,
             elf=elf,
+            explain=False,
         )
     except ValueError as exc:
         raise DebugError(str(exc)) from exc
 
-    all_points = (
-        list(run_obj.points())
-        + _extract_shard_edge_points(run_obj)
-        + [
-            pt for pt in run_obj.additional_findings()
-            if pt.kind in AUXILIARY_UNSUPPORTED_KINDS
-        ]
-    )
+    all_points = list(run_obj.points(diagnostics=False))
+    all_points.extend(_extract_shard_edge_points(all_points))
+    all_points.extend(pt for pt in run_obj.additional_findings() if pt.kind in AUXILIARY_UNSUPPORTED_KINDS)
     if isinstance(report_data, dict) and isinstance(report_data.get("control_result"), dict):
         if not any(pt.kind == "control" or (pt.row or {}).get("is_control") for pt in all_points):
             ctrl_row = dict(report_data["control_result"])
@@ -2032,7 +2020,8 @@ def resolve_debug_target(
     if selected_pt.component and isinstance((row.get("per_component") or {}).get(selected_pt.component), dict):
         row = row["per_component"][selected_pt.component]
 
-    pre_recovery_state = _lookup_preserved_pre_state(row, preserved_pre_states)
+    explain_saved_run(run_obj, repo_root, selected=selected_pt.row)
+    pre_recovery_state = _lookup_pre_recovery_state(row, report_data)
     if pre_recovery_state is not None and isinstance(row, dict):
         row.setdefault("_pre_recovery_state", pre_recovery_state)
 

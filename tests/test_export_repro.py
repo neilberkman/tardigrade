@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import sys
 import tarfile
 import zlib
@@ -301,6 +302,110 @@ def _make_mram_report_with_snapshot(tmp_path: Path) -> tuple[Path, str, bytes]:
     path = tmp_path / "mram_report.json"
     path.write_text(json.dumps(report), encoding="utf-8")
     return path, state_id, bytes(mram_bytes)
+
+
+def test_export_reads_report_once(tmp_path, monkeypatch):
+    report, state_id, _ = _make_mram_report_with_snapshot(tmp_path)
+    original_open = Path.open
+    reads = []
+
+    def track_report_open(path, *args, **kwargs):
+        if path == report:
+            reads.append(path)
+        return original_open(path, *args, **kwargs)
+
+    class ReachedLicenseCheck(Exception):
+        pass
+
+    def check_license(target, report_data, raw_profile, repo_root):
+        assert target.state_identity == state_id
+        assert report_data["profile"] == target.profile.name
+        raise ReachedLicenseCheck
+
+    monkeypatch.setattr(Path, "open", track_report_open)
+    monkeypatch.setattr(export_repro, "classify_target_license", check_license)
+    with pytest.raises(ReachedLicenseCheck):
+        export_reproducer(report=report, state=state_id, repo_root=ROOT)
+    assert reads == [report]
+
+
+def test_cli_reads_relocated_corpus_report_once_per_command(tmp_path, monkeypatch):
+    import debug_point
+    from tardigrade.cli import main
+
+    repo_root = tmp_path / "target"
+    profile_path = repo_root / "profiles" / "relocated.yaml"
+    profile_path.parent.mkdir(parents=True)
+    profile = yaml.safe_load(PR3011_PROFILE.read_text(encoding="utf-8"))
+    profile["name"] = "relocated_corpus_profile"
+    profile_path.write_text(yaml.safe_dump(profile), encoding="utf-8")
+    for name in (profile["bootloader"]["elf"], *profile["images"].values(), profile["platform"]):
+        destination = repo_root / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, destination)
+    shutil.copytree(ROOT / "peripherals", repo_root / "peripherals")
+
+    report_path = _make_pr3011_report_with_explanation(tmp_path)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["profile"] = profile["name"]
+    report["profile_path"] = str(profile_path.relative_to(repo_root))
+    row = report["runtime_sweep_results"][0]
+    row.pop("failure_explanation")
+    entry_id = "chain-0123456789abcdef01234567"
+    evidence = {
+        "enabled": True,
+        "operations": [{"operation_selector": "w[3]", "decayed_at": {"trigger": "next_reset", "boot": 1}}],
+    }
+    contents = b"\xff" * 0xF4000
+    state_id = PersistentState.from_bytes(contents, name="nvm", base_address=0xC000).identity_hex()
+    row.update(
+        boot_outcome="previous_image",
+        fault_class="previous_image",
+        finding_stage="validated",
+        signals={"previous_image_evidence": "matched"},
+        corpus_replay={"entry_id": entry_id},
+        recovery_state_search={"state_identity": state_id},
+        marginal_operations=evidence,
+        _pre_recovery_state={
+            "base_address": "0x0000C000",
+            "zlib_b64": base64.b64encode(zlib.compress(contents)).decode("ascii"),
+        },
+    )
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+
+    def check_debug_target(target, **options):
+        assert options["repo_root"] == repo_root
+        assert target.profile_path == profile_path
+        assert target.elf_path == repo_root / profile["bootloader"]["elf"]
+        assert target.state_identity == state_id
+        assert target.cuts == ((3, "w"), (0, "w"))
+        assert target.expected_outcome == target.expected_fault_class == "previous_image"
+        assert target.row["finding_stage"] == "validated"
+        assert target.row["marginal_operations"] == evidence
+        assert "booted intact" in target.row["failure_explanation"]["message"]
+
+    original_open = Path.open
+    reads = []
+
+    def track_report_open(path, *args, **kwargs):
+        if path == report_path:
+            reads.append(path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(debug_point, "run_debug", check_debug_target)
+    monkeypatch.setattr(Path, "open", track_report_open)
+    common_args = ["--report", str(report_path), "--repo-root", str(repo_root)]
+    assert main(["debug", *common_args, "--state", entry_id[:16]]) == 0
+    output = tmp_path / "bundle"
+    assert main(["export-repro", *common_args, "--point", entry_id, "--output", str(output)]) == 0
+    state = json.loads((output / "state" / "persistent_state.json").read_text(encoding="utf-8"))
+    assert (output / "state" / "persistent_state.bin").read_bytes() == contents
+    assert state["profile"] == profile["name"]
+    assert state["persistent_state"]["state_identity"] == state_id
+    assert state["report_outcome"] == state["report_fault_class"] == "previous_image"
+    assert state["marginal_operations"] == evidence
+    assert "booted intact" in state["failure_explanation"]["message"]
+    assert reads == [report_path, report_path]
 
 
 def test_resolve_platform_and_peripherals_bundles_only_needed_sources(tmp_path):

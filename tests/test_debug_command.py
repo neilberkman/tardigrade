@@ -11,6 +11,7 @@ import sys
 from typing import Any
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = ROOT / "scripts"
@@ -305,6 +306,32 @@ def test_resolve_two_cut_pair_from_report_with_multiple_selector_syntaxes(tmp_pa
         assert target.cuts == ((3, "w"), (0, "w"))
         assert not target.is_control
         assert target.expected_outcome == "wrong_image"
+
+
+def test_json_report_does_not_use_yaml(tmp_path, monkeypatch):
+    report = _make_pr3011_report(tmp_path)
+    yaml_load = yaml.safe_load
+
+    def load_profile_only(stream):
+        assert getattr(stream, "name", "").endswith((".yaml", ".yml")), "JSON report sent to YAML loader"
+        return yaml_load(stream)
+
+    monkeypatch.setattr(yaml, "safe_load", load_profile_only)
+    target = resolve_debug_target(report=report, point="3,0", repo_root=ROOT)
+    assert target.cuts == ((3, "w"), (0, "w"))
+
+
+def test_reproduction_file_uses_its_declared_format(tmp_path):
+    block = 'FAULT_POINTS_CSV: "3"\nFAULT_TYPE_CSV: w\n'
+    json_path = tmp_path / "reproduction.json"
+    json_path.write_text(block, encoding="utf-8")
+    with pytest.raises(DebugError, match=r"failed to parse .*reproduction\.json"):
+        resolve_debug_target(reproduction=json_path, profile=PR3011_PROFILE, repo_root=ROOT)
+
+    yaml_path = tmp_path / "reproduction.YML"
+    yaml_path.write_text(block, encoding="utf-8")
+    target = resolve_debug_target(reproduction=str(yaml_path), profile=PR3011_PROFILE, repo_root=ROOT)
+    assert target.cuts == ((3, "w"),)
 
 
 def test_resolve_state_search_by_state_prefix_and_by_point_chain(tmp_path):
@@ -926,6 +953,7 @@ def test_resolve_from_state_search_checkpoint_and_verify_rebuilt_state(tmp_path)
     assert t_booted.state_identity == sid_booted
     assert t_booted.cuts == ((2, "w"),)
     assert t_booted.checkpoint_snapshot is not None
+    assert len(t_booted.checkpoint_snapshot["chunks"]) < len(chunks)
     assert t_booted.pre_recovery_state is not None
 
     # 2. Unbooted pending_visits state in checkpoint reconstructs 2-cut chain + snapshot

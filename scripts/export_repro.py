@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -38,7 +38,7 @@ from debug_point import (  # noqa: E402
     DebugTarget,
     _cleanup_generated_robot_vars,
     _kill_process_group,
-    _load_json_or_yaml_input,
+    _load_input_file,
     build_debug_robot_vars,
     resolve_debug_target,
 )
@@ -55,7 +55,7 @@ from profile_loader import (  # noqa: E402
     load_profile_raw,
     mcuboot_validated_image_extent,
 )
-from recovery_checkpoint import restore_snapshots  # noqa: E402
+from recovery_checkpoint import restore_snapshots, select_snapshot  # noqa: E402
 from recovery_search import first_persistent_difference  # noqa: E402
 from recovery_state import PersistentState  # noqa: E402
 from renode_runner import (  # noqa: E402
@@ -203,6 +203,7 @@ def resolve_export_target(
 
     _dp._load_profile_and_elf = _export_load_profile_and_elf
     try:
+        report_data = _load_input_file(report) if report is not None else None
         target = resolve_debug_target(
             report=report,
             point=point,
@@ -212,17 +213,12 @@ def resolve_export_target(
             elf=elf,
             stop_at="recovery-reset",
             repo_root=repo_root,
+            _report_data=report_data,
         )
     except DebugError as exc:
         raise ExportReproError(_reword_debug_error(str(exc))) from exc
     finally:
         _dp._load_profile_and_elf = orig_loader
-
-    if report is not None:
-        try:
-            object.__setattr__(target, "_report_path", Path(report).expanduser().resolve())
-        except Exception:
-            pass
 
     if target.is_control:
         raise ExportReproError(
@@ -255,7 +251,7 @@ def resolve_export_target(
                 "power-loss recovery state"
             )
 
-    return target
+    return replace(target, _report_data=report_data) if isinstance(report_data, dict) else target
 
 
 def _is_license_allowed(spdx_expr: str, policy_decisions: dict[str, str]) -> bool:
@@ -1070,11 +1066,10 @@ def _decode_preloaded_state_from_target(
 ) -> PersistentState | None:
     for ckpt_source in (target.checkpoint_snapshot, report_data):
         if isinstance(ckpt_source, dict) and ckpt_source.get("snapshots") and ckpt_source.get("chunks") is not None:
-            restored = restore_snapshots(ckpt_source)
-            if restored:
-                if target.state_identity and target.state_identity in restored:
-                    return restored[target.state_identity]
-                return next(iter(restored.values()))
+            snapshots = ckpt_source["snapshots"]
+            sid = target.state_identity if target.state_identity in snapshots else next(iter(snapshots))
+            subset = ckpt_source if ckpt_source is target.checkpoint_snapshot else select_snapshot(ckpt_source, sid)
+            return restore_snapshots(subset)[sid]
     if isinstance(target.pre_recovery_state, dict) and target.pre_recovery_state.get("zlib_b64"):
         encoded = target.pre_recovery_state
         raw = zlib.decompress(base64.b64decode(encoded["zlib_b64"]))
@@ -1564,16 +1559,6 @@ def _synthesize_offline_state(
     report_data: dict[str, Any] | None = None,
 ) -> ReconstructedState:
     """Reconstruct persistent state offline from profile images, pre_boot_state, trace operations, and report ranges."""
-    if report_data is None:
-        rep_path = getattr(target, "_report_path", None)
-        if isinstance(rep_path, Path) and rep_path.is_file():
-            try:
-                loaded_rep, _ = _load_json_or_yaml_input(rep_path)
-                if isinstance(loaded_rep, dict):
-                    report_data = loaded_rep
-            except Exception:
-                pass
-
     base_addr, nvm_size, backend_kind, erase_fill = _infer_platform_nvm_geometry(target, repo_root)
     buf = bytearray([erase_fill & 0xFF]) * nvm_size
     explicit_spans: list[tuple[int, int]] = []
@@ -1791,14 +1776,7 @@ def reconstruct_persistent_state(
     repo_root: Path = REPO_ROOT,
 ) -> ReconstructedState:
     if report_data is None:
-        rep_path = getattr(target, "_report_path", None)
-        if isinstance(rep_path, Path) and rep_path.is_file():
-            try:
-                loaded_rep, _ = _load_json_or_yaml_input(rep_path)
-                if isinstance(loaded_rep, dict):
-                    report_data = loaded_rep
-            except Exception:
-                pass
+        report_data = target._report_data
 
     preloaded = _decode_preloaded_state_from_target(target, report_data=report_data)
     if preloaded is not None:
@@ -3628,11 +3606,7 @@ def export_reproducer(
         repo_root=repo_root,
     )
 
-    report_data: dict[str, Any] | None = None
-    if report is not None:
-        loaded_rep, _ = _load_json_or_yaml_input(report)
-        if isinstance(loaded_rep, dict):
-            report_data = loaded_rep
+    report_data = target._report_data
 
     raw_profile: dict[str, Any] = {}
     if target.profile_path.is_file():

@@ -22,9 +22,9 @@ sys.path.insert(0, str(SCRIPTS))
 from audit_report import categorize_failure, compute_verdict, summarize_runtime_sweep  # noqa: E402
 from compare_heuristic_vs_exhaustive import compare_results  # noqa: E402
 from debug_point import (  # noqa: E402
+    _lookup_pre_recovery_state,
     _parse_reproduction_dict,
     _parse_selector_cuts,
-    _preserve_pre_recovery_states,
     resolve_debug_target,
 )
 from fault_inject import generate_multi_fault_sequences  # noqa: E402
@@ -771,15 +771,15 @@ def test_explicit_point_syntax_roundtrips_through_profile_and_debug(tmp_path: Pa
     ]
     assert p2_items == [(0, "p2:0:1:e:w"), (0, "p2:0:1:w:e")]
 
-    # 4. Pre-recovery state preservation keeps operation_kind alongside fault_at.
-    preserved = _preserve_pre_recovery_states(
-        [
-            {"fault_at": 0, "fault_type": "w", "operation_kind": "program", "_pre_recovery_state": {"zlib_b64": "prog_b64"}},
-            {"fault_at": 0, "fault_type": "e", "operation_kind": "erase", "_pre_recovery_state": {"zlib_b64": "erase_b64"}},
-        ]
-    )
-    assert preserved[("row", 0, 0, "w", "program")]["zlib_b64"] == "prog_b64"
-    assert preserved[("row", 1, 0, "e", "erase")]["zlib_b64"] == "erase_b64"
+    # 4. Fallback snapshot lookup distinguishes equal indices and fault types by operation.
+    program = {"fault_at": 0, "fault_type": "rs", "operation_kind": "program"}
+    erase = {"fault_at": 0, "fault_type": "rs", "operation_kind": "erase"}
+    rows = [
+        {**program, "_pre_recovery_state": {"zlib_b64": "prog_b64"}},
+        {**erase, "_pre_recovery_state": {"zlib_b64": "erase_b64"}},
+    ]
+    assert _lookup_pre_recovery_state(program, rows) == {"zlib_b64": "prog_b64"}
+    assert _lookup_pre_recovery_state(erase, rows) == {"zlib_b64": "erase_b64"}
 
     # 5. State search attach_search_metadata sets operation_kind from first cut.
     search_row: Dict[str, Any] = {"fault_at": 0, "fault_type": "rs"}

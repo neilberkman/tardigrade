@@ -281,58 +281,64 @@ class ReportRun:
         return build_point_counts(rows, expected_control_points=sum(bool(r.get("is_control")) for r in rows),
                                   issue_predicate=has_issue, first_cut_states=self.data.get("first_cut_states"))
 
-    def points(self):
+    def points(self, *, diagnostics=True):
         for component in self.components:
-            for point in component.points():
+            for point in component.points(diagnostics=diagnostics):
                 point.name = f"{component.name} / {point.name}"
                 point.component = component.name
                 point.elf = component.elf
                 yield point
         expected = (self.data.get("expect") or {}).get("control_outcome") or "success"
-        kinds = self.counts["kinds"]
+        kinds = self.counts["kinds"] if diagnostics else None
         for campaign in CAMPAIGNS:
             for index, row in enumerate(self.data.get(campaign, [])):
                 kind = classify_point_kind(row)
                 # Older pair records only identify their selection in the counts.
-                if (kind == "two_cut_grid" and not kinds.get("two_cut_grid", {}).get("run")
-                        and kinds.get("two_cut_pairs", {}).get("run")):
-                    kind = "two_cut_pairs"
-                status, message = point_status(row)
-                findings = [] if status else list(point_findings(row, expected, campaign))
-                if findings:
-                    status = "failure"
-                    message = "; ".join(f.message for f in findings)
-                elif not status and (result_is_timeout(row) or row.get("semantic_observation_failures")):
-                    status, message = "skipped", "incomplete follow-up or semantic observation"
+                if kind == "two_cut_grid":
+                    if kinds is None:
+                        kinds = self.counts["kinds"]
+                    if not kinds.get("two_cut_grid", {}).get("run") and kinds.get("two_cut_pairs", {}).get("run"):
+                        kind = "two_cut_pairs"
+                status, message, findings = "", "", []
+                if diagnostics:
+                    status, message = point_status(row)
+                    if not status:
+                        findings = list(point_findings(row, expected, campaign))
+                        if findings:
+                            status = "failure"
+                            message = "; ".join(f.message for f in findings)
+                        elif result_is_timeout(row) or row.get("semantic_observation_failures"):
+                            status, message = "skipped", "incomplete follow-up or semantic observation"
                 name = f"{campaign.removesuffix('_results')} #{index + 1} {point_label(row)}"
                 yield Point(kind, name, row, status, message, findings)
         if not self.components and self.data.get("multi_component"):
-            yield from self.saved_component_points()
+            yield from self.saved_component_points(diagnostics=diagnostics)
         if not any(key in self.data for key in (*CAMPAIGNS, "combined_results")) and not self.components:
             verdict = str(self.data.get("verdict", ""))
             if self.data.get("error") or verdict.startswith("INCONCLUSIVE"):
                 message = str(self.data.get("error") or verdict)
                 yield Point("infrastructure", "audit setup", {}, "error", message, [])
 
-    def saved_component_points(self):
+    def saved_component_points(self, *, diagnostics=True):
         # Combined JSON stores the reliable point observations and observed
         # controls. The live writer additionally has the complete raw sweeps.
         for component, row in (self.data.get("control_state") or {}).items():
-            yield self._combined_point({**row, "is_control": True}, component)
+            yield self._combined_point({**row, "is_control": True}, component, diagnostics)
         for row in self.data.get("combined_results", []):
-            yield self._combined_point(row, row["faulted_component"])
+            yield self._combined_point(row, row["faulted_component"], diagnostics)
 
-    def _combined_point(self, row, component):
-        record = (row.get("per_component") or {}).get(component, row)
+    def _combined_point(self, row, component, diagnostics):
         findings = []
-        if row.get("component_reliable") and row.get("component_issue") and not row.get("non_reportable"):
+        if (diagnostics and row.get("component_reliable") and row.get("component_issue")
+                and not row.get("non_reportable")):
+            record = (row.get("per_component") or {}).get(component, row)
             for reason in row.get("component_issue_reasons", []):
                 rule = (row.get("fault_class") or record.get("boot_outcome")) if reason == "boot_outcome" else reason
                 message = str(record.get("boot_outcome") or reason)
                 if rule == "previous_image":
                     message = PREVIOUS_IMAGE_EXPLANATION
                 findings.append(Finding(rule or reason, component, message))
-        status = "failure" if findings else ("" if row.get("reliable") else "skipped")
+        status = "failure" if findings else ("skipped" if diagnostics and not row.get("reliable") else "")
         message = ", ".join(f.message for f in findings) or ("incomplete component observation" if status else "")
         return Point(classify_point_kind(row), f"{component} / {point_label(row)}", row, status, message,
                      findings, component=component)

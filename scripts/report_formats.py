@@ -134,7 +134,7 @@ def collect_child_reports(args, children, root=None):
                                          indent=2) + "\n", encoding="utf-8")
 
 
-def saved_run(data, path, root, profile_path=None, elf=None, name=None):
+def saved_run(data, path, root, profile_path=None, elf=None, name=None, *, explain=True):
     from render_results_html import classify_payload, runtime_payload
     kind = classify_payload(data)
     if kind not in {"audit", "runtime"}:
@@ -155,7 +155,26 @@ def saved_run(data, path, root, profile_path=None, elf=None, name=None):
             elf = _resolve_profile_input_path(raw_elf, repo_root=root, profile_path=profile_path)
     if kind == "runtime":
         data = runtime_payload(data, name or raw_profile.get("name") or path.stem, raw_profile)
+    run = ReportRun(data, name or data.get("profile") or path.stem, profile_path, elf)
+    if explain:
+        explain_saved_run(run, root, raw_profile=raw_profile)
+    return run
+
+
+def explain_saved_run(run, root, *, raw_profile=None, selected=None):
     from recovery_explanation import explain_recovery_failures
+
+    data = run.data
+    rows = data.get("runtime_sweep_results", [])
+    if selected is not None and not any(row is selected for row in rows):
+        return
+    profile_path = run.profile_path
+    if raw_profile is None:
+        if profile_path and profile_path.is_file():
+            from profile_loader import load_profile_raw
+            raw_profile = load_profile_raw(profile_path)
+        else:
+            raw_profile = {}
     expected = (data.get("expect") or {}).get("control_outcome") or "success"
     raw_bootloader = raw_profile.get("bootloader") if isinstance(raw_profile.get("bootloader"), dict) else {}
     raw_fs = raw_profile.get("fault_sweep") if isinstance(raw_profile.get("fault_sweep"), dict) else {}
@@ -189,16 +208,16 @@ def saved_run(data, path, root, profile_path=None, elf=None, name=None):
     except Exception:
         page_size = 4096
     explain_recovery_failures(
-        data.get("runtime_sweep_results", []),
+        rows,
         expected,
-        elf,
+        run.elf,
         root,
         page_size=page_size,
         driver_functions=driver_functions,
         state_probe=probe_path,
         slots=raw_slots,
+        selected=selected,
     )
-    return ReportRun(data, name or data.get("profile") or path.stem, profile_path, elf)
 
 
 def main():
