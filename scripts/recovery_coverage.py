@@ -26,6 +26,27 @@ SUPPORTED_COVERAGE_MECHANISMS = (
     "block_begin_hook",
     "execution_tracing",
 )
+# "auto" tries the mechanisms in AUTO_COVERAGE_MECHANISM_ORDER and keeps the
+# first one that passes the recording parity check; without that check it
+# means the first.
+AUTO_COVERAGE_MECHANISM = "auto"
+AUTO_COVERAGE_MECHANISM_ORDER = (
+    "block_begin_hook",
+    "oneshot_address_hooks",
+    "execution_tracing",
+)
+COVERAGE_MECHANISM_CHOICES = (AUTO_COVERAGE_MECHANISM,) + SUPPORTED_COVERAGE_MECHANISMS
+
+
+def reported_coverage_mechanism(requested, boot_mechanisms=()):
+    """Name the mechanism that recorded the boots of a run."""
+    requested = str(requested or AUTO_COVERAGE_MECHANISM)
+    if requested != AUTO_COVERAGE_MECHANISM:
+        return requested
+    used = [str(name) for name in boot_mechanisms if name]
+    if used:
+        return used[-1]
+    return AUTO_COVERAGE_MECHANISM_ORDER[0]
 
 SUPPORTED_STATE_SEARCH_ORDERS = (
     "breadth_first",
@@ -737,15 +758,15 @@ def build_recovery_coverage_scope(
     functions=(),
     source_files=(),
     address_ranges=(),
-    mechanism="oneshot_address_hooks",
+    mechanism=AUTO_COVERAGE_MECHANISM,
     repo_root=None,
 ):
     """Resolve configured functions, source files, or address ranges into a coverage scope."""
-    mechanism = str(mechanism or "oneshot_address_hooks").strip().lower()
-    if mechanism not in SUPPORTED_COVERAGE_MECHANISMS:
+    mechanism = str(mechanism or AUTO_COVERAGE_MECHANISM).strip().lower()
+    if mechanism not in COVERAGE_MECHANISM_CHOICES:
         raise RecoveryCoverageError(
             "unsupported recovery_coverage mechanism {!r}; expected one of {}".format(
-                mechanism, list(SUPPORTED_COVERAGE_MECHANISMS)
+                mechanism, list(COVERAGE_MECHANISM_CHOICES)
             )
         )
 
@@ -1380,6 +1401,10 @@ def summarize_recovery_coverage(results, scope, state_search_summary=None):
 
         boot_entry = {
             "boot_index": boot_index,
+            "mechanism": str(
+                (cov_meta.get("mechanism") if isinstance(cov_meta, dict) else None)
+                or reported_coverage_mechanism(scope.get("mechanism"))
+            ),
             "label": descriptor["label"],
             "kind": descriptor["kind"],
             "fault_at": descriptor.get("fault_at"),
@@ -1622,9 +1647,19 @@ def summarize_recovery_coverage(results, scope, state_search_summary=None):
         else 0.0
     )
 
+    selection = None
+    if isinstance(state_search_summary, dict):
+        selection = state_search_summary.get("recovery_coverage_mechanism_selection")
+    mechanism = reported_coverage_mechanism(
+        scope.get("mechanism"),
+        [(selection or {}).get("selected")]
+        if isinstance(selection, dict) and selection.get("selected")
+        else [boot["mechanism"] for boot in cut_boot_records],
+    )
     report = {
         "enabled": True,
-        "mechanism": str(scope.get("mechanism") or "oneshot_address_hooks"),
+        "mechanism": mechanism,
+        "requested_mechanism": str(scope.get("mechanism") or AUTO_COVERAGE_MECHANISM),
         "granularity": (
             "function_and_line" if line_info_available else "function_only"
         ),
@@ -1668,7 +1703,7 @@ def summarize_recovery_coverage(results, scope, state_search_summary=None):
         "boots_reaching_new_coverage": boots_with_new,
         "max_consecutive_boots_without_new_coverage": max_consecutive_no_new,
         "recording_overhead": {
-            "mechanism": str(scope.get("mechanism") or "oneshot_address_hooks"),
+            "mechanism": mechanism,
             "boots_measured": len(overhead_samples),
             "total_recording_overhead_s": round(total_overhead_s, 6),
             "mean_recording_overhead_s": round(mean_overhead_s, 6),
@@ -1677,6 +1712,8 @@ def summarize_recovery_coverage(results, scope, state_search_summary=None):
             "overhead_ratio": round(overhead_fraction, 6),
         },
     }
+    if isinstance(selection, dict):
+        report["mechanism_selection"] = selection
     if isinstance(state_search_summary, dict):
         report["state_search"] = {
             "order": state_search_summary.get("order", "breadth_first"),
@@ -1804,7 +1841,7 @@ def describe_coverage_sizing(scope, first_cuts=(), order="breadth_first", max_bo
         )
     return {
         "enabled": True,
-        "mechanism": scope.get("mechanism", "oneshot_address_hooks"),
+        "mechanism": scope.get("mechanism", AUTO_COVERAGE_MECHANISM),
         "granularity": scope.get("granularity", "function_only"),
         "line_info_available": bool(scope.get("line_info_available")),
         "total_functions": len(scope.get("functions") or ()),

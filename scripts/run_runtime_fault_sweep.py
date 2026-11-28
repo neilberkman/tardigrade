@@ -1489,6 +1489,7 @@ if recovery_coverage_raw:
         raise RuntimeError('recovery coverage configuration must be a mapping')
 _control_recovery_coverage_pcs = set()
 _in_live_cross_check = False
+_recovery_coverage_suppressed = False
 calibration_mode = str(monitor.GetVariable('calibration_mode')).lower() in ('1', 'true', 'yes')
 heuristic_trace_required = get_optional_var(
     'heuristic_trace_required', 'false'
@@ -14468,10 +14469,62 @@ def _recovery_coverage_active():
     cfg = globals().get('recovery_coverage_config')
     return bool(
         not globals().get('calibration_mode', False)
-        and not globals().get('_in_live_cross_check', False)
+        and not globals().get('_recovery_coverage_suppressed', False)
         and isinstance(cfg, dict)
         and cfg.get('enabled')
     )
+
+
+# block_begin_hook first: address hooks make Renode report elapsed virtual
+# time where they fire, which an unrecorded boot does not do.
+_RECOVERY_COVERAGE_AUTO_ORDER = (
+    'block_begin_hook',
+    'oneshot_address_hooks',
+    'execution_tracing',
+)
+_RECOVERY_COVERAGE_BUDGET_SCALE = {
+    'oneshot_address_hooks': 1.25,
+    'block_begin_hook': 2.0,
+    'execution_tracing': 6.0,
+}
+
+
+def _recovery_coverage_requested_mechanism():
+    cfg = globals().get('recovery_coverage_config') or {}
+    if not isinstance(cfg, dict):
+        return 'auto'
+    return str(cfg.get('mechanism') or 'auto').strip().lower()
+
+
+def _recovery_coverage_mechanism():
+    # The mechanism the next recorded boot uses. An automatic choice starts
+    # with the first candidate until the parity preflight selects one.
+    cfg = globals().get('recovery_coverage_config') or {}
+    selected = cfg.get('selected_mechanism') if isinstance(cfg, dict) else None
+    if selected:
+        return str(selected)
+    requested = _recovery_coverage_requested_mechanism()
+    if requested == 'auto':
+        return _RECOVERY_COVERAGE_AUTO_ORDER[0]
+    return requested
+
+
+def _recovery_coverage_candidates():
+    requested = _recovery_coverage_requested_mechanism()
+    if requested == 'auto':
+        return list(_RECOVERY_COVERAGE_AUTO_ORDER)
+    return [requested]
+
+
+def _recovery_coverage_preflight_budget_scale(mechanisms=None):
+    cfg = globals().get('recovery_coverage_config') or {}
+    if not isinstance(cfg, dict) or not cfg.get('enabled'):
+        return 1.0
+    if mechanisms is None:
+        mechanisms = [_recovery_coverage_mechanism()]
+    return float(sum(
+        _RECOVERY_COVERAGE_BUDGET_SCALE.get(name, 1.0) for name in mechanisms
+    ) or 1.0)
 
 
 def _recovery_coverage_probe_pcs():
@@ -14506,13 +14559,33 @@ def _pc_in_recovery_coverage_intervals(pc, intervals):
     return False
 
 
+def _recovery_coverage_installed_block_hook(cpu_ref):
+    # Renode keeps one block-begin hook per CPU and offers no getter. Returns
+    # (hook or None, True when the slot could be read).
+    try:
+        from System.Reflection import BindingFlags
+        flags = BindingFlags.Instance | BindingFlags.NonPublic
+        cpu_type = cpu_ref.GetType()
+        while cpu_type is not None:
+            field = cpu_type.GetField('blockBeginUserHook', flags)
+            if field is not None:
+                return field.GetValue(cpu_ref), True
+            cpu_type = cpu_type.BaseType
+    except Exception:
+        pass
+    return None, False
+
+
 def _start_recovery_coverage_boot(cpu_ref, label=''):
     if not _recovery_coverage_active() or cpu_ref is None:
         return None
     cfg = globals().get('recovery_coverage_config') or {}
     mechanism = str(
-        cfg.get('mechanism') or 'oneshot_address_hooks'
+        cfg.get('selected_mechanism') or cfg.get('mechanism') or 'auto'
     ).strip().lower()
+    if mechanism == 'auto':
+        # Not yet qualified by the parity preflight: the first candidate.
+        mechanism = 'block_begin_hook'
     probe_pcs = _recovery_coverage_probe_pcs()
     intervals = _recovery_coverage_intervals()
     t0 = _time.time()
@@ -14565,8 +14638,17 @@ def _start_recovery_coverage_boot(cpu_ref, label=''):
                     pass
     elif mechanism == 'block_begin_hook':
         probe_set = set(probe_pcs)
+        # A profile's own block-begin hook (for example one that halts the
+        # CPU on a fault) keeps running first and is put back at teardown.
+        profile_hook, hook_slot_read = _recovery_coverage_installed_block_hook(
+            cpu_ref
+        )
+        session['profile_block_hook'] = profile_hook
+        session['block_hook_slot_read'] = hook_slot_read
 
         def _on_coverage_block_begin(address, size):
+            if profile_hook is not None:
+                profile_hook(address, size)
             cb_t0 = _time.time()
             pc = as_int(address) & ~1
             if pc in probe_set or (
@@ -14621,7 +14703,10 @@ def _stop_recovery_coverage_boot(cpu_ref, session, stop_status=None):
                     pass
         session['armed_pcs'].clear()
     elif mechanism == 'block_begin_hook':
-        if cpu_ref is not None:
+        profile_hook = session.get('profile_block_hook')
+        if cpu_ref is not None and profile_hook is not None:
+            cpu_ref.SetHookAtBlockBegin(profile_hook)
+        elif cpu_ref is not None:
             if hasattr(cpu_ref, 'ClearHookAtBlockBegin'):
                 try:
                     cpu_ref.ClearHookAtBlockBegin()
@@ -14699,6 +14784,12 @@ def _stop_recovery_coverage_boot(cpu_ref, session, stop_status=None):
         'boot_wall_time_s': round(boot_wall_s, 6),
         'boots_recorded': 1,
     }
+    if mechanism == 'block_begin_hook':
+        cov_record['profile_block_begin_hook'] = (
+            'chained' if session.get('profile_block_hook') is not None
+            else 'none' if session.get('block_hook_slot_read')
+            else 'unknown'
+        )
     if isinstance(stop_status, dict):
         stop_status['recovery_coverage'] = cov_record
         breakdown = stop_status.setdefault('wall_time_breakdown', {})
@@ -19662,14 +19753,16 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
         observation = _state_search_begin_live_trace(diagnostic)
         if diagnostic.get('preflight'):
             disarm_fault()
-            status = run_until_done(
+            status = globals().get(
+                '_run_recovery_boot_until_done', run_until_done
+            )(
                 cpu_ref,
                 label='preflight_live_recovery',
                 expect_writes=False,
                 zero_writes_is_brick=False,
                 stop_on_fault=False,
                 time_slice=phase2_time_slice,
-                wall_timeout=60,
+                wall_timeout=60 * _recovery_coverage_preflight_budget_scale(),
                 reset_already_observed=True,
                 effective_criteria=eff_criteria,
                 fault_injected=True,
@@ -19679,6 +19772,17 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
                 raise RuntimeError('incomplete live determinism preflight: {}'.format(
                     status.get('error') or status['reason']))
             diagnostic['live'] = _state_search_finish_live_trace(diagnostic, observation)
+            if _recovery_coverage_active():
+                # The coverage parity check compares outcomes as well.
+                live_vtor = as_int(bus.ReadDoubleWord(0xE000ED08))
+                live_pc = as_int(cpu_ref.GetRegisterUnsafe(15))
+                diagnostic['live_boot_outcome'] = evaluate_boot_outcome(
+                    live_vtor,
+                    live_pc,
+                    fault_injected=True,
+                    effective_criteria=eff_criteria,
+                    p2_status=status,
+                )[0]
             return {}
 
     if is_p2_timed:
@@ -23293,7 +23397,7 @@ def _state_search_timestamp(operations, clock):
     for op in operations:
         elapsed = clock.Microseconds(op['kind'] == 'erase', op['operation_index'] + 1)
         if elapsed >= 0:
-            op['virtual_us_since_reset'] = float(elapsed)
+            op['virtual_us_since_reset'] = round(float(elapsed), 6)
     target = _state_search_trace_target()
     if backend['kind'] == 'slow' and hasattr(target, 'ProgramTraceToString'):
         # The legacy integer trace contains post-program storage, including
@@ -23753,8 +23857,75 @@ def _state_search_apply_distinct_first_cuts(selected, first_cut_analysis):
     )
 
 
+def _compare_recovery_boot_parity(
+    computed, other, computed_row, other_outcome, computed_start, other_start,
+    base, fill, trace_bases=None, other_side='live', strict=True
+):
+    # strict: virtual time at each operation and the boot outcome have to
+    # match as well. The recovery coverage parity check asks for that; the
+    # plain determinism preflight compares operations and data only.
+    if not strict:
+        return compare_recovery_traces(
+            computed, other, computed_start, other_start, base, fill,
+            trace_bases=trace_bases, other_side=other_side,
+        )
+    comparison = compare_recovery_traces(
+        computed,
+        other,
+        computed_start,
+        other_start,
+        base,
+        fill,
+        trace_bases=trace_bases,
+        other_side=other_side,
+        compare_virtual_time=True,
+    )
+    outcomes = {
+        'computed': computed_row.get('boot_outcome'),
+        other_side: other_outcome,
+    }
+    comparison['boot_outcomes'] = outcomes
+    comparison['outcomes_identical'] = (
+        outcomes['computed'] == outcomes[other_side]
+    )
+    comparison['parity_identical'] = bool(
+        comparison.get('classification') == 'identical traces'
+        and comparison['outcomes_identical']
+    )
+    if (
+        comparison.get('classification') == 'identical traces'
+        and not comparison['outcomes_identical']
+    ):
+        comparison['classification'] = 'identical traces, different outcomes'
+    return comparison
+
+
+def _state_search_preflight_failure(
+    name, comparison, coverage_parity_required, coverage_cfg
+):
+    if comparison.get('classification') == 'identical traces':
+        return None
+    if coverage_parity_required and name in (
+        'recording_on_vs_off', 'computed_vs_live'
+    ):
+        mechanism = str(
+            coverage_cfg.get('selected_mechanism')
+            or coverage_cfg.get('mechanism')
+            or 'oneshot_address_hooks'
+        )
+        reason = (
+            'recovery coverage parity failed for mechanism {}: {}'
+            .format(mechanism, name)
+        )
+        error_kind = 'recovery_coverage_parity'
+    else:
+        reason = 'state search determinism preflight ' + name
+        error_kind = 'recovery_state_determinism_preflight'
+    return RecoveryTraceMismatch(reason, comparison, error_kind)
+
+
 def _state_search_determinism_preflight(state, chain, base, fill, deadline):
-    global _in_live_cross_check
+    global _in_live_cross_check, _recovery_coverage_suppressed
     def check_deadline():
         if _time.time() >= deadline:
             raise RuntimeError('incomplete determinism preflight: max_wall_time_s reached')
@@ -23767,6 +23938,20 @@ def _state_search_determinism_preflight(state, chain, base, fill, deadline):
         return row, trace
 
     source, operations = computed_observation()
+    coverage_cfg = globals().get('recovery_coverage_config') or {}
+    coverage_enabled = bool(
+        isinstance(coverage_cfg, dict) and coverage_cfg.get('enabled')
+    )
+    recording_off = None
+    operations_off = None
+    if coverage_enabled:
+        # The control boot has no hook, callback or trace file at all.
+        previous_suppressed = globals().get('_recovery_coverage_suppressed', False)
+        _recovery_coverage_suppressed = True
+        try:
+            recording_off, operations_off = computed_observation()
+        finally:
+            _recovery_coverage_suppressed = previous_suppressed
     repeat, repeated = computed_observation()
     check_deadline()
     first = chain[0]
@@ -23786,14 +23971,124 @@ def _state_search_determinism_preflight(state, chain, base, fill, deadline):
     live_start, live, live_base = diagnostic['live']
     source_base = source['recovery_trace_base_identity']
     source_start = source['recovery_boot_start_identity']
-    return {
+    observation = {
         'first_cut': first,
-        'computed_vs_live': compare_recovery_traces(
-            operations, live, source_start, live_start, base, fill, trace_bases=(source_base, live_base)),
-        'computed_vs_repeat': compare_recovery_traces(
-            operations, repeated, source_start, repeat['recovery_boot_start_identity'], base, fill,
-            trace_bases=(source_base, repeat['recovery_trace_base_identity']), other_side='repeat'),
+        'computed_vs_live': _compare_recovery_boot_parity(
+            operations,
+            live,
+            source,
+            diagnostic.get('live_boot_outcome'),
+            source_start,
+            live_start,
+            base,
+            fill,
+            trace_bases=(source_base, live_base),
+            strict=coverage_enabled,
+        ),
+        'computed_vs_repeat': _compare_recovery_boot_parity(
+            operations,
+            repeated,
+            source,
+            repeat.get('boot_outcome'),
+            source_start,
+            repeat['recovery_boot_start_identity'],
+            base,
+            fill,
+            trace_bases=(source_base, repeat['recovery_trace_base_identity']),
+            other_side='repeat',
+            strict=coverage_enabled,
+        ),
     }
+    if coverage_enabled:
+        observation['recording_on_vs_off'] = _compare_recovery_boot_parity(
+            operations,
+            operations_off,
+            source,
+            recording_off.get('boot_outcome'),
+            source_start,
+            recording_off['recovery_boot_start_identity'],
+            base,
+            fill,
+            trace_bases=(
+                source_base,
+                recording_off['recovery_trace_base_identity'],
+            ),
+            other_side='recording_off',
+        )
+    return observation
+
+
+def _state_search_qualified_preflight(states, base, fill, deadline):
+    # Returns (observations, mechanism selection, failure). With recovery
+    # coverage on, an automatic choice moves to the next mechanism when the
+    # current one fails recording parity; a configured one fails at once.
+    cfg = globals().get('recovery_coverage_config') or {}
+    coverage = bool(isinstance(cfg, dict) and cfg.get('enabled'))
+    selection = None
+    remaining = [None]
+    names = ['computed_vs_live', 'computed_vs_repeat']
+    if coverage:
+        remaining = _recovery_coverage_candidates()
+        names.insert(0, 'recording_on_vs_off')
+        selection = {
+            'requested': _recovery_coverage_requested_mechanism(),
+            'selected': None,
+            'candidates': [],
+        }
+    observations = []
+    for sample, chain in states:
+        while True:
+            if coverage:
+                cfg['selected_mechanism'] = remaining[0]
+            observation = _state_search_determinism_preflight(
+                sample, chain, base, fill, deadline
+            )
+            if coverage:
+                observation['coverage_mechanism'] = remaining[0]
+            observations.append(observation)
+            failure = None
+            failed_name = None
+            for name in names:
+                failure = _state_search_preflight_failure(
+                    name, observation[name], coverage, cfg
+                )
+                if failure is not None:
+                    failed_name = name
+                    break
+            if failure is None:
+                break
+            if coverage:
+                selection['candidates'].append({
+                    'mechanism': remaining[0],
+                    'parity': False,
+                    'failed_comparison': failed_name,
+                    'classification': observation[failed_name].get(
+                        'classification'
+                    ),
+                })
+            if not (
+                coverage
+                and failure.kind == 'recovery_coverage_parity'
+                and len(remaining) > 1
+            ):
+                return observations, selection, failure
+            remaining.pop(0)
+        if coverage and selection['selected'] is None:
+            selection['selected'] = remaining[0]
+            selection['candidates'].append({
+                'mechanism': remaining[0],
+                'parity': True,
+            })
+            remaining = remaining[:1]
+    if coverage and selection['selected'] is None:
+        # No distinct first-cut state was available to qualify against.
+        cfg['selected_mechanism'] = remaining[0]
+        selection['selected'] = remaining[0]
+        selection['candidates'].append({
+            'mechanism': remaining[0],
+            'parity': None,
+        })
+    return observations, selection, None
 
 
 def run_recovery_state_search():
@@ -23986,26 +24281,45 @@ def run_recovery_state_search():
                              'fault_injected': False, 'boot_outcome': 'infra_error',
                              'infrastructure_error': True, 'error': str(exc), 'signals': {}}]
     samples = int(phase2_state_search.get('determinism_preflight', 0))
+    coverage_cfg = globals().get('recovery_coverage_config') or {}
+    coverage_parity_required = bool(
+        isinstance(coverage_cfg, dict) and coverage_cfg.get('enabled')
+    )
+    if coverage_parity_required:
+        samples = max(1, samples)
     if explorer.plan_only:
         samples = max(1, samples)
-    preflight = []
     preflight_started = _time.time()
-    deadline = preflight_started + explorer.budget.max_wall_time_s - explorer._prior_elapsed
-    for sample, chain in explorer.preflight_states(samples):
-        observation = _state_search_determinism_preflight(sample, chain, flash_base, erase_fill, deadline)
-        preflight.append(observation)
-        for name in ('computed_vs_live', 'computed_vs_repeat'):
-            comparison = observation[name]
-            if comparison['classification'] != 'identical traces':
-                failure = RecoveryTraceMismatch('state search determinism preflight ' + name,
-                                               comparison, 'recovery_state_determinism_preflight')
-                row = failure.result()
-                row['determinism_preflight'] = preflight
-                row['recovery_state_search_summary'] = {'complete': False, 'states_booted': 0, 'cross_checks_run': 0,
-                                                        'stopped_reason': 'determinism_preflight'}
-                return [row]
+    preflight_budget_scale = (
+        _recovery_coverage_preflight_budget_scale(_recovery_coverage_candidates())
+        if coverage_parity_required else 1.0
+    )
+    remaining_wall_s = max(
+        0.0,
+        explorer.budget.max_wall_time_s - explorer._prior_elapsed,
+    )
+    deadline = preflight_started + remaining_wall_s * preflight_budget_scale
+    preflight, coverage_selection, failure = _state_search_qualified_preflight(
+        explorer.preflight_states(samples), flash_base, erase_fill, deadline
+    )
+    if failure is not None:
+        row = failure.result()
+        row['determinism_preflight'] = preflight
+        if coverage_selection is not None:
+            row['recovery_coverage_mechanism_selection'] = coverage_selection
+        row['recovery_state_search_summary'] = {'complete': False, 'states_booted': 0, 'cross_checks_run': 0,
+                                                'stopped_reason': 'determinism_preflight'}
+        return [row]
     if preflight:
-        explorer._prior_elapsed += max(0.0, _time.time() - preflight_started)
+        # Charge the search budget for the boots, not for recorder overhead.
+        charged_scale = preflight_budget_scale
+        if coverage_selection is not None:
+            charged_scale = _recovery_coverage_preflight_budget_scale([
+                item['mechanism'] for item in coverage_selection['candidates']
+            ])
+        explorer._prior_elapsed += (
+            max(0.0, _time.time() - preflight_started) / charged_scale
+        )
     try:
         results, summary = explorer.run()
     except RecoveryTraceMismatch as exc:
@@ -24016,6 +24330,8 @@ def run_recovery_state_search():
         return [row]
     if preflight:
         summary['determinism_preflight'] = preflight
+    if coverage_selection is not None:
+        summary['recovery_coverage_mechanism_selection'] = coverage_selection
     if checkpoint_path and not explorer.plan_only:
         checkpoint = explorer.checkpoint(inputs)
         if checkpoint is not None or os.path.isfile(checkpoint_path):

@@ -92,6 +92,41 @@ def test_same_path_repeat_labels_the_second_observation():
     assert "repeat write" in comparison_message(result)
 
 
+def test_virtual_operation_time_is_part_of_trace_parity_on_request():
+    from recovery_trace_comparison import compare_recovery_traces
+
+    a, b = [write(0, 2, 7)], [write(0, 2, 12)]
+    assert compare(a, b)["classification"] == "identical traces"
+    result = compare_recovery_traces(a, b, "a", "a", 0x1000, 0xff, compare_virtual_time=True)
+    assert result["classification"] == "same operations and data, different virtual time"
+    assert result["traces_identical"] is False
+    assert result["virtual_times_identical"] is False
+    difference = result["first_differing_operation"]
+    assert difference["computed"]["virtual_us_since_reset"] == 7
+    assert difference["live"]["virtual_us_since_reset"] == 12
+
+
+def test_recording_off_side_is_named_in_comparison_message():
+    from recovery_trace_comparison import (
+        compare_recovery_traces,
+        comparison_message,
+    )
+
+    result = compare_recovery_traces(
+        [write(0, 2, 7)],
+        [write(0, 2, 12)],
+        "a",
+        "a",
+        0,
+        255,
+        other_side="recording_off",
+        compare_virtual_time=True,
+    )
+    message = comparison_message(result)
+    assert "recording_off 1 ops" in message
+    assert "recording_off write" in message
+
+
 def test_preflight_samples_distinct_selected_first_cuts_in_trace_order():
     from recovery_search import RecoveryStateExplorer
     from recovery_state import PersistentState, merge_operation_traces

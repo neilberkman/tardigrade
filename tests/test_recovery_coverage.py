@@ -503,7 +503,7 @@ def test_recovery_coverage_requires_effective_execute_mode(tmp_path: Path) -> No
     )
     tracked = load_profile(tracked_path)
     assert tracked.fault_sweep.recovery_coverage.enabled is True
-    assert tracked.fault_sweep.recovery_coverage.mechanism == "oneshot_address_hooks"
+    assert tracked.fault_sweep.recovery_coverage.mechanism == "auto"
     assert list(tracked.fault_sweep.recovery_coverage.functions) == [
         "Reset_Handler",
         "HardFault_Handler",
@@ -526,7 +526,7 @@ def test_recovery_coverage_requires_effective_execute_mode(tmp_path: Path) -> No
     profile = load_profile(profile_path)
 
     assert profile.fault_sweep.recovery_coverage.enabled is True
-    assert profile.fault_sweep.recovery_coverage.mechanism == "oneshot_address_hooks"
+    assert profile.fault_sweep.recovery_coverage.mechanism == "auto"
     assert profile.fault_sweep.phase2_fault.state_search.order == "breadth_first"
     assert profile.fault_sweep.phase2_fault.state_search.max_boots_without_new_coverage is None
     validate_runtime_fault_mode_compat(profile, "execute")

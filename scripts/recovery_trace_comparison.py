@@ -27,17 +27,31 @@ def _event(ops, index, base, erase_fill):
 
 
 def compare_recovery_traces(computed, live, computed_start, live_start, base, erase_fill,
-                            state_difference=None, cut_reached=False, trace_bases=None, other_side="live"):
-    """Compare issued operations. Timing, stack and interrupted completion are evidence."""
+                            state_difference=None, cut_reached=False, trace_bases=None, other_side="live",
+                            compare_virtual_time=False):
+    """Compare issued operations. Stack and interrupted completion are evidence.
+
+    Virtual time at each operation is evidence too unless compare_virtual_time
+    is set; the recovery coverage parity check sets it.
+    """
     shorter = min(len(computed), len(live))
     first = None
     sequence_differs = False
+    data_differs = False
+    time_differs = False
     for i in range(shorter):
         sequence_change = _extent(computed[i]) != _extent(live[i])
         sequence_differs |= sequence_change
         expected = computed[i].get("intended_value", computed[i].get("value"))
         observed = live[i].get("intended_value", live[i].get("value"))
-        if first is None and (sequence_change or expected != observed):
+        data_change = expected != observed
+        time_change = bool(compare_virtual_time) and (
+            computed[i].get("virtual_us_since_reset")
+            != live[i].get("virtual_us_since_reset")
+        )
+        data_differs |= data_change
+        time_differs |= time_change
+        if first is None and (sequence_change or data_change or time_change):
             first = i
     if first is None and len(computed) != len(live):
         first = shorter
@@ -45,8 +59,10 @@ def compare_recovery_traces(computed, live, computed_start, live_start, base, er
         classification = "different operation sequence"
     elif len(computed) != len(live):
         classification = "one boot ended early"
-    elif first is not None:
+    elif data_differs:
         classification = "same operations, different data"
+    elif time_differs:
+        classification = "same operations and data, different virtual time"
     elif computed_start is None or live_start is None:
         classification = "identical operations, starting state unavailable"
     elif computed_start != live_start:
@@ -62,6 +78,8 @@ def compare_recovery_traces(computed, live, computed_start, live_start, base, er
     result = {
         "classification": classification,
         "traces_identical": first is None,
+        "operation_data_identical": not data_differs,
+        "virtual_times_identical": (not time_differs) if compare_virtual_time else None,
         "trace_lengths": dict((side, len(ops)) for side, ops in sides),
         "starting_state_identical": (computed_start == live_start
                                      if computed_start is not None and live_start is not None else None),
@@ -99,7 +117,12 @@ def compare_recovery_traces(computed, live, computed_start, live_start, base, er
 
 def comparison_message(comparison):
     lengths = comparison["trace_lengths"]
-    other = "repeat" if "repeat" in lengths else "live"
+    if "repeat" in lengths:
+        other = "repeat"
+    elif "live" in lengths:
+        other = "live"
+    else:
+        other = next(side for side in lengths if side != "computed")
     message = "{} (computed {} ops, {} {} ops, starting state {})".format(
         comparison["classification"], lengths["computed"], other, lengths[other],
         {True: "identical", False: "different", None: "unavailable"}[comparison["starting_state_identical"]])

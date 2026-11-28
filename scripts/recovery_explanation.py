@@ -993,8 +993,13 @@ def _prepare_report_row(row, source, driver_functions):
         _resolve_trace_comparison(comparison, source, driver_functions)
         row["error"] = row["error_reason"] + ": " + comparison_message(comparison)
     for sample in row.get("determinism_preflight", ()):
-        for name in ("computed_vs_live", "computed_vs_repeat"):
-            _resolve_trace_comparison(sample[name], source, driver_functions)
+        for name in (
+            "recording_on_vs_off",
+            "computed_vs_live",
+            "computed_vs_repeat",
+        ):
+            if name in sample:
+                _resolve_trace_comparison(sample[name], source, driver_functions)
     # A saved report can retain an earlier symbol for a PC outside the ELF.
     explanation = row.get("failure_explanation")
     recovery = explanation.get("recovery") if isinstance(explanation, dict) else None

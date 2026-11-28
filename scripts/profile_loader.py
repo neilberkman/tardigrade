@@ -81,7 +81,8 @@ from boundary_campaigns import (
 )
 from recovery_coverage import (
     RecoveryCoverageError,
-    SUPPORTED_COVERAGE_MECHANISMS,
+    AUTO_COVERAGE_MECHANISM,
+    COVERAGE_MECHANISM_CHOICES,
     SUPPORTED_STATE_SEARCH_ORDERS,
     build_recovery_coverage_scope,
 )
@@ -1532,7 +1533,7 @@ class RecoveryCoverageConfig:
         functions: Optional[List[str]] = None,
         source_files: Optional[List[str]] = None,
         address_ranges: Optional[List[Tuple[int, int]]] = None,
-        mechanism: str = "oneshot_address_hooks",
+        mechanism: str = AUTO_COVERAGE_MECHANISM,
         scope: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.enabled = bool(enabled)
@@ -1540,12 +1541,12 @@ class RecoveryCoverageConfig:
         self.source_files = list(source_files or [])
         self.address_ranges = list(address_ranges or [])
         normalized_mechanism = (
-            str(mechanism or "oneshot_address_hooks").strip().lower()
+            str(mechanism or AUTO_COVERAGE_MECHANISM).strip().lower()
         )
-        if normalized_mechanism not in SUPPORTED_COVERAGE_MECHANISMS:
+        if normalized_mechanism not in COVERAGE_MECHANISM_CHOICES:
             raise ProfileError(
                 "fault_sweep.recovery_coverage.mechanism: expected one of {}, got {!r}".format(
-                    list(SUPPORTED_COVERAGE_MECHANISMS), mechanism
+                    list(COVERAGE_MECHANISM_CHOICES), mechanism
                 )
             )
         self.mechanism = normalized_mechanism
@@ -7655,7 +7656,7 @@ def _parse_recovery_coverage(
         "{}.address_ranges".format(context),
         0xFFFFFFFF,
     )
-    mechanism = str(raw.get("mechanism", "oneshot_address_hooks"))
+    mechanism = str(raw.get("mechanism", AUTO_COVERAGE_MECHANISM))
     cfg = RecoveryCoverageConfig(
         enabled=enabled,
         functions=functions,
