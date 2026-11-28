@@ -879,7 +879,8 @@ namespace Antmicro.Renode.Peripherals.SPI
             }
 
             long pageBase = (long)(commandAddress % (uint)DeviceSize) & ~(long)(PageBufferSize - 1);
-            if(pageTouchOrder.Count == 0)
+            if(pageTouchOrder.Count == 0 || (Wear.FailureEnabled
+                && Wear.RejectProgram(StorageBaseOffset + pageBase, PageBufferSize, tracker.CurrentCpuPc())))
             {
                 return;
             }
@@ -1197,7 +1198,7 @@ namespace Antmicro.Renode.Peripherals.SPI
             int actualEraseSize = (int)Math.Min((long)eraseSize, DeviceSize - alignedDevOffset);
             long globalOffset = StorageBaseOffset + alignedDevOffset;
 
-            if(Wear.Enabled) Wear.RecordErase(globalOffset, actualEraseSize, tracker.CurrentCpuPc(), SectorEraseSize);
+            bool worn = Wear.Enabled && Wear.RecordErase(globalOffset, actualEraseSize, tracker.CurrentCpuPc(), SectorEraseSize);
             if(tracker.RecordEraseAndCheckFault(globalOffset, actualEraseSize))
             {
                 EraseFaultFired = true;
@@ -1275,7 +1276,15 @@ namespace Antmicro.Renode.Peripherals.SPI
                 return;
             }
 
-            FillStorage(alignedDevOffset, actualEraseSize, EraseFill);
+            if(worn)
+            {
+                var data = Wear.ErasedBytes(globalOffset, actualEraseSize, EraseFill);
+                WriteStorageBytesRaw(alignedDevOffset, data, 0, data.Length);
+            }
+            else
+            {
+                FillStorage(alignedDevOffset, actualEraseSize, EraseFill);
+            }
         }
 
         // --- Busy / WIP Status Handling ---

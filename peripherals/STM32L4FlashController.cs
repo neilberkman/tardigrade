@@ -983,7 +983,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
 
             EnsureShadow();
-            if(Wear.Enabled) Wear.RecordErase(regionBase, regionLength, GetCurrentCpuPC(), pageSize);
+            ulong wearPc = Wear.Enabled ? GetCurrentCpuPC() : 0UL;
             if(!trackingStarted)
             {
                 if(OperationTiming != FlashTiming.Off)
@@ -991,14 +991,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     var untimedDelay = GetL4EraseDelayMicros(regionLength);
                     operation.Start(untimedDelay, () =>
                     {
-                        FillFlashAndShadow(regionBase, regionLength, eraseFill);
+                        CompleteWearErase(regionBase, regionLength, wearPc, pageSize);
                         ClearUncorrectableRange(regionBase, regionLength);
                         SetEopIfEnabled();
                         UpdateInterrupts();
                     });
                     return;
                 }
-                FillFlashAndShadow(regionBase, regionLength, eraseFill);
+                CompleteWearErase(regionBase, regionLength, wearPc, pageSize);
                 ClearUncorrectableRange(regionBase, regionLength);
                 SetEopIfEnabled();
                 return;
@@ -1009,6 +1009,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
             if(!passthroughMode && shouldFault)
             {
+                Wear.RecordErase(regionBase, regionLength, wearPc, pageSize);
                 ApplyEraseFault(regionBase, regionLength, eraseIndex);
                 return;
             }
@@ -1018,7 +1019,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 var delay = GetL4EraseDelayMicros(regionLength);
                 operation.Start(delay, () =>
                 {
-                    FillFlashAndShadow(regionBase, regionLength, eraseFill);
+                    CompleteWearErase(regionBase, regionLength, wearPc, pageSize);
                     ClearUncorrectableRange(regionBase, regionLength);
                     SetEopIfEnabled();
                     UpdateInterrupts();
@@ -1026,7 +1027,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 return;
             }
 
-            FillFlashAndShadow(regionBase, regionLength, eraseFill);
+            CompleteWearErase(regionBase, regionLength, wearPc, pageSize);
             ClearUncorrectableRange(regionBase, regionLength);
             SetEopIfEnabled();
         }
@@ -1423,6 +1424,15 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             // or a double-word left partially programmed by an interrupted write
             // (tracked in uncorrectableWords) fails with PROGERR in FLASH_SR,
             // except when programming all zeros (0x00000000_00000000).
+            if(Wear.FailureEnabled && Wear.RejectProgram(dwOffset, DoubleWordSize, GetCurrentCpuPC()))
+            {
+                WriteFlashDoubleWord(dwOffset, oldDoubleWord);
+                ClearPendingProgramState();
+                sr |= SrProgerrBit;
+                if(isFastRow) sr |= SrFasterrBit;
+                UpdateInterrupts();
+                return false;
+            }
             if((oldDoubleWord != ulong.MaxValue || uncorrectableWords.Contains(dwOffset)) && intendedValue != 0UL)
             {
                 WriteFlashDoubleWord(dwOffset, oldDoubleWord);
@@ -2078,6 +2088,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             EnsureShadow();
             Array.Copy(data, 0, flashShadow, (int)offset, data.Length);
             flash.WriteBytes(offset, data, 0, data.Length);
+        }
+
+        private void CompleteWearErase(long offset, int length, ulong pc, int unitSize = 0)
+        {
+            if(Wear.RecordErase(offset, length, pc, unitSize))
+            {
+                WriteFlashAndShadow(offset, Wear.ErasedBytes(offset, length, eraseFill));
+                if((cr & CrErrieBit) != 0) sr |= SrOperrBit;
+                UpdateInterrupts();
+                return;
+            }
+            FillFlashAndShadow(offset, length, eraseFill);
         }
 
         private void FillFlashAndShadow(long offset, int length, byte fill)

@@ -1277,28 +1277,42 @@ namespace Antmicro.Renode.Peripherals.Memory
             {
                 return;
             }
+            ulong wearPc = Wear.Enabled ? CurrentCpuPc() : 0UL;
             if(EraseLatencyMicros == 0
                 || (TrackingStarted && !eraseFaultFired && totalPageErases + 1 == faultAtPageErase))
             {
-                CompleteEraseSpan(offset, spanSize);
+                CompleteEraseSpan(offset, spanSize, wearPc);
                 return;
             }
             eraseInProgress = true;
             operationTimer.Start(EraseLatencyMicros, () =>
             {
                 eraseInProgress = false;
-                CompleteEraseSpan(offset, spanSize);
+                CompleteEraseSpan(offset, spanSize, wearPc);
             });
         }
 
-        public FlashWear Wear { get; } = new FlashWear();
+        private readonly FlashWear wear = new FlashWear();
+        public FlashWear Wear => AliasTarget != null ? AliasTarget.Wear : wear;
 
-        private void CompleteEraseSpan(long offset, int spanSize)
+        public void ApplyWear(long offset, int spanSize)
         {
-            if(Wear.Enabled && !EraseFaultFired) Wear.RecordErase(offset, spanSize, CurrentCpuPc());
+            if(AliasTarget != null)
+            {
+                AliasTarget.ApplyWear(offset, spanSize);
+                return;
+            }
+            var data = Wear.ErasedBytes(offset, spanSize, EraseFill);
+            Array.Copy(data, 0, storage, offset, spanSize);
+        }
+
+        private void CompleteEraseSpan(long offset, int spanSize, ulong wearPc)
+        {
+            bool worn = Wear.Enabled && !EraseFaultFired && Wear.RecordErase(offset, spanSize, wearPc);
             if(!TrackingStarted)
             {
                 EraseSectorRaw(offset, spanSize);
+                if(worn) ApplyWear(offset, spanSize);
                 return;
             }
 
@@ -1362,6 +1376,7 @@ namespace Antmicro.Renode.Peripherals.Memory
             }
 
             EraseSectorRaw(offset, spanSize);
+            if(worn) ApplyWear(offset, spanSize);
         }
 
         private void ApplyTornEraseToStorage(long offset, int spanSize, byte[] preErase, ulong eraseIndex)
@@ -1528,6 +1543,10 @@ namespace Antmicro.Renode.Peripherals.Memory
                 return;
             }
             if(operationTimer.Busy)
+            {
+                return;
+            }
+            if(Wear.FailureEnabled && Wear.RejectProgram(offset, data.Length, CurrentCpuPc()))
             {
                 return;
             }

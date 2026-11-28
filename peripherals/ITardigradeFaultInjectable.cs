@@ -19,6 +19,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public uint Endurance { get; private set; }
         public bool FailureEnabled => Endurance != 0;
         public string FirstFailure { get; private set; } = string.Empty;
+        public ulong ObservedErases { get; private set; }
+        public ulong EraseFailures { get; private set; }
+        public ulong ProgramFailures { get; private set; }
 
         public void Configure(uint endurance, uint seed)
         {
@@ -30,7 +33,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             BeginObservation();
         }
 
-        public void BeginObservation() => FirstFailure = string.Empty;
+        public void BeginObservation()
+        {
+            FirstFailure = string.Empty;
+            ObservedErases = EraseFailures = ProgramFailures = 0;
+        }
 
         public static ulong IssuingPc(IBusPeripheral device)
         {
@@ -57,10 +64,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     units.Add(key, unit);
                 }
                 unit.Count++;
+                ObservedErases++;
                 unit.PCs.TryGetValue(pc, out var count);
                 unit.PCs[pc] = count + 1;
                 if(FailureEnabled && unit.Count > Endurance)
                 {
+                    EraseFailures++;
                     if(unit.Count == (ulong)Endurance + 1)
                     {
                         worn.Add(unit);
@@ -78,11 +87,23 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 if(offset < unit.Offset + unit.Size && unit.Offset < offset + size)
                 {
+                    ProgramFailures++;
                     ObserveFailure("program", unit, offset, pc);
                     return true;
                 }
             }
             return false;
+        }
+
+        public byte[] ErasedBytes(long offset, int size, byte fill)
+        {
+            var data = new byte[size];
+            for(int i = 0; i < size; i++)
+            {
+                data[i] = fill;
+            }
+            ApplyStuckBits(offset, data);
+            return data;
         }
 
         public void ApplyStuckBits(long offset, byte[] data)

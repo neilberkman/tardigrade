@@ -136,7 +136,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
         }
 
-        private void SubmitTimedFlashProgram(long rel, int width, ulong value)
+        private void SubmitTimedFlashProgram(long rel, int width, ulong value, ulong pc)
         {
             if(width != 4 || (rel & 3L) != 0)
             {
@@ -146,14 +146,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 if(bufferedProgram == null)
                 {
-                    bufferedProgram = () => StartTimedFlashProgram(rel, width, value);
+                    bufferedProgram = () => StartTimedFlashProgram(rel, width, value, pc);
                 }
                 return;
             }
-            StartTimedFlashProgram(rel, width, value);
+            StartTimedFlashProgram(rel, width, value, pc);
         }
 
-        private void StartTimedFlashProgram(long rel, int width, ulong value)
+        private void StartTimedFlashProgram(long rel, int width, ulong value, ulong pc)
         {
             if(AnyFaultFired && FaultRequiresImmediateStop)
             {
@@ -235,7 +235,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             var data = FlashProgramBuffer.StoreBytes(value, width);
             operation.Start(41, () =>
             {
-                programBuffer.Program(Flash, off, data);
+                if(!Wear.FailureEnabled || !Wear.RejectProgram(rel, width, pc))
+                {
+                    programBuffer.Program(Flash, off, data);
+                }
                 if(operationTraceShadow != null && off >= 0 && off <= operationTraceShadow.Length - 4)
                 {
                     Array.Copy(data, 0, operationTraceShadow, off, 4);
@@ -471,8 +474,17 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 {
                     return;
                 }
-                SubmitTimedFlashProgram(rel, (int)width, value);
+                SubmitTimedFlashProgram(rel, (int)width, value, pc);
                 return;
+            }
+            if(Wear.FailureEnabled && rel <= FlashSize - width)
+            {
+                if(Wear.RejectProgram(rel, (int)width, pc))
+                {
+                    programBuffer.UndoStore(Flash, rel, (int)width);
+                    return;
+                }
+                programBuffer.RememberStore(rel, (int)width, value);
             }
             if(OperationTraceFastMode && WriteTraceEnabled)
             {
@@ -738,7 +750,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         wenWriteOffsets.Clear();
                         wenWritePcs.Clear();
                         wenWriteContexts.Clear();
-                        if(timing != FlashTiming.Off)
+                        if(timing != FlashTiming.Off || Wear.FailureEnabled)
                         {
                             programBuffer.Prepare(Flash, FlashSize);
                         }
@@ -753,11 +765,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         }
                         else
                         {
-                            if((directOperationTrace || timing != FlashTiming.Off) && !memoryAccessHookInstalled)
+                            if((directOperationTrace || timing != FlashTiming.Off || Wear.FailureEnabled) && !memoryAccessHookInstalled)
                             {
                                 UpdateMemoryAccessHook(true);
                             }
-                            else if(!directOperationTrace && timing == FlashTiming.Off && memoryAccessHookInstalled)
+                            else if(!directOperationTrace && timing == FlashTiming.Off && !Wear.FailureEnabled && memoryAccessHookInstalled)
                             {
                                 UpdateMemoryAccessHook(false);
                             }
@@ -1034,10 +1046,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         {
             var erasePc = CurrentCpuPc();
             long wearOffset = pageAddr - (Nvm != null ? NvmBaseAddress : FlashBaseAddress);
-            if(Wear.Enabled && wearOffset >= 0 && wearOffset <= (Nvm != null ? Nvm.Size : FlashSize) - PageSize)
-            {
-                Wear.RecordErase(wearOffset, PageSize, issuingPc);
-            }
+            bool worn = Wear.Enabled && wearOffset >= 0
+                && wearOffset <= (Nvm != null ? Nvm.Size : FlashSize) - PageSize
+                && Wear.RecordErase(wearOffset, PageSize, issuingPc);
             if(Nvm != null)
             {
                 var offset = pageAddr - NvmBaseAddress;
@@ -1096,6 +1107,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     else
                     {
                         Nvm.EraseSectorRaw(offset, PageSize);
+                        if(worn) Nvm.ApplyWear(offset, PageSize);
                     }
                 }
             }
@@ -1157,7 +1169,19 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     }
                     else
                     {
-                        EraseWithFill(Flash, offset, PageSize);
+                        if(worn)
+                        {
+                            var data = Wear.ErasedBytes(offset, PageSize, EraseFill);
+                            Flash.WriteBytes(offset, data, 0, data.Length);
+                        }
+                        else
+                        {
+                            EraseWithFill(Flash, offset, PageSize);
+                        }
+                    }
+                    if(Wear.FailureEnabled && timing == FlashTiming.Off)
+                    {
+                        programBuffer.RefreshRange(Flash, offset, PageSize);
                     }
                 }
             }
@@ -1174,16 +1198,15 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void CompleteEraseAll(ulong issuingPc)
         {
-            if(Wear.Enabled)
-            {
-                Wear.RecordErase(0, checked((int)(Nvm != null ? Nvm.Size : FlashSize)), issuingPc, PageSize);
-            }
+            bool worn = Wear.Enabled
+                && Wear.RecordErase(0, checked((int)(Nvm != null ? Nvm.Size : FlashSize)), issuingPc, PageSize);
             if(Nvm != null)
             {
                 for(long offset = 0; offset < Nvm.Size; offset += PageSize)
                 {
                     var remaining = (int)Math.Min(PageSize, Nvm.Size - offset);
                     Nvm.EraseSectorRaw(offset, remaining);
+                    if(worn) Nvm.ApplyWear(offset, remaining);
                 }
             }
             else if(Flash != null)
@@ -1204,12 +1227,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                             fillData[i] = EraseFill;
                         }
                     }
-                    Flash.WriteBytes(offset, fillData, 0, fillData.Length);
+                    var data = worn ? Wear.ErasedBytes(offset, remaining, EraseFill) : fillData;
+                    Flash.WriteBytes(offset, data, 0, data.Length);
                 }
                 if(operationTraceShadow != null)
                 {
                     operationTraceShadow = Flash.ReadBytes(0, checked((int)FlashSize));
                 }
+                if(Wear.FailureEnabled && timing == FlashTiming.Off) programBuffer.RefreshIfPrepared(Flash);
             }
         }
 

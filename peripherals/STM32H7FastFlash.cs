@@ -177,6 +177,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private class BankState
         {
+            public uint WearStatus;
             public BankState(STM32H7FastFlash parent)
             {
                 Timing = new H7BankTiming(parent, parent.TimingCalibration);
@@ -218,6 +219,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         // Bank geometry: 8 uniform 128 KB sectors per bank.
         private const int SectorsPerBank = 8;
+        private const uint WearOperationError = 1U << 22; // OPERR
         private const int SectorSize = 0x20000;  // 128 KB
         private const long Bank1BaseOffset = 0;
         private const long Bank2BaseOffset = 0x100000;  // 1 MB
@@ -257,7 +259,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 case REG_KEYR:    return 0;           // write-only
                 case REG_OPTKEYR: return 0;           // write-only
                 case REG_CR:      return bank.crValue;
-                case REG_SR:      return (bank.Timing.Busy ? 5U : 0U) | (bank.pgActive && bank.Timing.Buffered > 0 ? 2U : 0U);
+                case REG_SR:      return bank.WearStatus | (bank.Timing.Busy ? 5U : 0U) | (bank.pgActive && bank.Timing.Buffered > 0 ? 2U : 0U);
                 case REG_CCR:     return 0;           // clear control: write-only
                 default:          return 0;
             }
@@ -291,7 +293,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 case REG_SR:
                     break;  // writes clear status flags (ignored)
                 case REG_CCR:
-                    break;  // clear control (ignored)
+                    bank.WearStatus &= ~value;
+                    break;  // clear control
             }
         }
 
@@ -303,6 +306,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             UpdateTimedHook();
             bank1State.Reset();
             bank2State.Reset();
+            bank1State.WearStatus = bank2State.WearStatus = 0;
             preFaultSnapshot = null;
             dualView = null;
         }
@@ -348,7 +352,15 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 return;
             }
-            if(bank.Timing.Stage(offset % Bank2BaseOffset, width, value)
+            long localOffset = offset % Bank2BaseOffset;
+            bool reject = Wear.FailureEnabled && Wear.RejectProgram(offset, (int)width, pc);
+            if(OperationTiming == FlashTiming.Off || reject)
+            {
+                bank.Timing.FilterUntimedStore(localOffset, (int)width, value, reject);
+                if(reject) bank.WearStatus |= WearOperationError;
+                return;
+            }
+            if(bank.Timing.Stage(localOffset, width, value)
                 && !(AnyFaultFired && FaultRequiresImmediateStop)
                 && bank.Timing.Buffered == 32)
             {
@@ -358,7 +370,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void UpdateTimedHook()
         {
-            bool needHook = OperationTiming != FlashTiming.Off && machine.IsRegistered(this);
+            bool needHook = (OperationTiming != FlashTiming.Off || Wear.FailureEnabled) && machine.IsRegistered(this);
             if(needHook == timedHookInstalled) return;
             FlashDurations.SetCpuWriteHook(machine, this, needHook ? (Antmicro.Renode.Peripherals.CPU.MemoryAccessHook)OnCpuStore : null);
             timedHookInstalled = needHook;
@@ -393,7 +405,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             // PG 0->1: entering programming mode.
             if(!wasPgActive && bank.pgActive)
             {
-                if(OperationTiming != FlashTiming.Off)
+                if(OperationTiming != FlashTiming.Off || Wear.FailureEnabled)
                 {
                     var target = bank == bank1State ? Flash1 : Flash2;
                     bank.Timing.Prepare(target, target.Size);
@@ -408,6 +420,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
 
             UpdateTimedHook();
+            ulong wearPc = Wear.Enabled ? CurrentCpuPc() : 0UL;
             if(OperationTiming != FlashTiming.Off && (newCr & FW_BIT) != 0)
             {
                 bank.Timing.Program(OperationTiming, (newCr >> 4) & 3, () => {});
@@ -417,24 +430,24 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 bool mass = (newCr & BER_BIT) != 0;
                 bank.Timing.Erase(OperationTiming, (newCr >> 4) & 3, mass,
-                    () => EraseSelected(newCr, flashBankOffset));
+                    () => EraseSelected(newCr, flashBankOffset, wearPc));
                 bank.crValue &= ~STRT_BIT;
                 return;
             }
             if((newCr & STRT_BIT) != 0 && (newCr & (SER_BIT | BER_BIT)) != 0)
             {
-                EraseSelected(newCr, flashBankOffset);
+                EraseSelected(newCr, flashBankOffset, wearPc);
                 bank.crValue &= ~STRT_BIT;
             }
         }
 
-        private void EraseSelected(uint newCr, long flashBankOffset)
+        private void EraseSelected(uint newCr, long flashBankOffset, ulong wearPc)
         {
             // SER + START: sector erase.
             if((newCr & SER_BIT) != 0 && (newCr & STRT_BIT) != 0)
             {
                 int sectorNum = (int)((newCr & SNB_MASK) >> (int)SNB_SHIFT);
-                HandleErase(sectorNum, flashBankOffset);
+                HandleErase(sectorNum, flashBankOffset, wearPc);
             }
 
             // BER + START: bank erase (erase all sectors in the bank).
@@ -442,7 +455,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 for(int s = 0; s < SectorsPerBank; s++)
                 {
-                    HandleErase(s, flashBankOffset);
+                    HandleErase(s, flashBankOffset, wearPc);
                 }
             }
         }
@@ -689,7 +702,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         // Sector erase.
         // ---------------------------------------------------------------
 
-        private void HandleErase(int sectorNum, long flashBankOffset)
+        private void HandleErase(int sectorNum, long flashBankOffset, ulong wearPc)
         {
             if(AnyFaultFired)
             {
@@ -714,7 +727,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
 
             var pc = CurrentCpuPc();
-            Wear.RecordErase(offset, SectorSize, pc);
+            bool worn = Wear.RecordErase(offset, SectorSize, wearPc);
             if(tracker.RecordEraseAndCheckFault(offset, SectorSize, pc))
             {
                 EraseFaultFired = true;
@@ -778,9 +791,21 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
                 FaultFlashSnapshot = flash.ReadBytes(0, checked((int)FlashSize));
             }
+            else if(worn)
+            {
+                var data = Wear.ErasedBytes(offset, SectorSize, EraseFill);
+                flash.WriteBytes(offset, data, 0, data.Length);
+                var bank = flashBankOffset == Bank1BaseOffset ? bank1State : bank2State;
+                bank.WearStatus |= WearOperationError;
+            }
             else
             {
                 EraseWithFill(flash, offset, SectorSize);
+            }
+            if(Wear.FailureEnabled && OperationTiming == FlashTiming.Off)
+            {
+                var bank = flashBankOffset == Bank1BaseOffset ? bank1State : bank2State;
+                bank.Timing.RefreshUntimedErase(offset % Bank2BaseOffset, SectorSize);
             }
         }
 

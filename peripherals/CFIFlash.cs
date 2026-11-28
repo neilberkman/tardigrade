@@ -47,7 +47,8 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
         public FlashWear Wear { get; } = new FlashWear();
         public FlashTiming OperationTiming { get; set; }
 
-        private byte Status => timer.Busy ? (byte)0 : (byte)0x80;
+        private byte wearStatus;
+        private byte Status => timer.Busy ? (byte)0 : (byte)(0x80 | wearStatus);
 
         public FlashTimingCalibration TimingCalibration => timer.Calibration;
         private readonly FlashOperationTimer timer;
@@ -269,6 +270,7 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
         public void Reset()
         {
             timer.Reset();
+            wearStatus = 0;
             mode = FlashMode.ReadArray;
             totalWrites = 0;
             totalErases = 0;
@@ -309,15 +311,16 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
             // get misinterpreted as commands.
             if (mode == FlashMode.WordProgram)
             {
+                ulong pc = Wear.FailureEnabled ? FlashWear.IssuingPc(this) : 0UL;
                 if(OperationTiming == FlashTiming.Off
                     || (FaultAtWrite >= 0 && totalWrites == FaultAtWrite && !FaultEverFired && WriteFaultMode == 0))
                 {
-                    ProgramWord(offset, value);
+                    ProgramWord(offset, value, pc);
                 }
                 else
                 {
                     timer.Start(OperationTiming == FlashTiming.Maximum ? 630UL : 210UL,
-                        () => { ProgramWord(offset, value); });
+                        () => { ProgramWord(offset, value, pc); });
                 }
                 mode = FlashMode.ReadStatus;
                 return;
@@ -340,6 +343,7 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
                     mode = FlashMode.ReadID;
                     break;
                 case 0x50: // Clear Status Register
+                    wearStatus = 0;
                     mode = FlashMode.ReadArray;
                     break;
                 case 0x40: // Word Program Setup
@@ -359,8 +363,13 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
             }
         }
 
-        private void ProgramWord(long offset, uint value)
+        private void ProgramWord(long offset, uint value, ulong pc)
         {
+            if(Wear.FailureEnabled && Wear.RejectProgram(offset, 4, pc))
+            {
+                wearStatus |= 1 << 4;
+                return;
+            }
             // Check fault injection
             if (FaultAtWrite >= 0 && totalWrites == FaultAtWrite && !FaultEverFired)
             {
@@ -427,7 +436,8 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
         private void CompleteErase(long offset, ulong erasePc)
         {
             long sectorStart = (offset / sectorSize) * sectorSize;
-            if(Wear.Enabled) Wear.RecordErase(sectorStart, (int)Math.Min(sectorSize, size - sectorStart), erasePc);
+            int length = (int)Math.Min(sectorSize, size - sectorStart);
+            bool worn = Wear.RecordErase(sectorStart, length, erasePc);
 
             // Check erase fault injection
             if ((ulong)(totalErases + 1) == FaultAtPageErase && !FaultEverFired)
@@ -457,9 +467,17 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
                 return;
             }
 
-            // Erase sector to 0xFF
-            for (long i = sectorStart; i < sectorStart + sectorSize && i < size; i++)
-                flash[i] = 0xFF;
+            if(worn)
+            {
+                var data = Wear.ErasedBytes(sectorStart, length, 0xFF);
+                Array.Copy(data, 0, flash, sectorStart, length);
+                wearStatus |= 1 << 5;
+            }
+            else
+            {
+                for (long i = sectorStart; i < sectorStart + sectorSize && i < size; i++)
+                    flash[i] = 0xFF;
+            }
 
             if (EraseTraceEnabled)
             {

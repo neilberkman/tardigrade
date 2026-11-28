@@ -531,7 +531,12 @@ namespace Antmicro.Renode.Peripherals.I2C
 
             int pageMask = pageSize - 1;
             int pageBase = pageWriteStartAddress & ~pageMask;
-            if(Wear.Enabled) Wear.RecordErase(pageBase, (int)Math.Max(0L, Math.Min(pageSize, DeviceSize - pageBase)), tracker.CurrentCpuPc());
+            if(Wear.Enabled && Wear.RecordErase(pageBase,
+                (int)Math.Max(0L, Math.Min(pageSize, DeviceSize - pageBase)), tracker.CurrentCpuPc()))
+            {
+                // A self-timed internal write to a worn page leaves its data unchanged.
+                return;
+            }
 
             if(PageLevelWriteTracking)
             {

@@ -57,7 +57,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public FlashTimingCalibration TimingCalibration => operation.Calibration;
         private readonly FlashOperationTimer operation;
 
-        private void ProgramStore(long offset, int width, ulong value)
+        private void ProgramStore(long offset, int width, ulong value, ulong pc)
         {
             programBuffer.UndoStore(Flash, offset, width);
             if(AnyFaultFired && FaultRequiresImmediateStop)
@@ -71,10 +71,37 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             var data = FlashProgramBuffer.StoreBytes(value, width);
             operation.Start(OperationTiming == FlashTiming.Maximum ? 100UL : 16UL, () =>
             {
+                if(Wear.FailureEnabled && Wear.RejectProgram(offset, width, pc))
+                {
+                    RecordWearError();
+                    return;
+                }
                 programBuffer.Program(Flash, offset, data);
             });
         }
 
+        private void FilterWearStore(long offset, int width, ulong value, ulong pc)
+        {
+            if(Wear.RejectProgram(offset, width, pc))
+            {
+                programBuffer.UndoStore(Flash, offset, width);
+                RecordWearError();
+            }
+            else
+            {
+                programBuffer.RememberStore(offset, width, value);
+            }
+        }
+
+        private void RecordWearError()
+        {
+            if((crValue & (1U << 25)) != 0) // ERRIE
+            {
+                wearStatus |= 1U << 1; // OPERR
+            }
+        }
+
+        private uint wearStatus;
         private readonly FaultTracker tracker = new FaultTracker();
 
         public STM32F4FastFlash(IMachine machine) : base(machine)
@@ -247,7 +274,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 case 0x00: return acrValue;      // ACR
                 case 0x04: return 0;             // KEYR: write-only
                 case 0x08: return 0;             // OPTKEYR: ignored
-                case 0x0C: return operation.Busy ? (1U << 16) : 0;
+                case 0x0C: return wearStatus | (operation.Busy ? (1U << 16) : 0);
                 case 0x10: return crValue;       // CR
                 case 0x14: return 0;             // OPTCR: ignored
                 default:   return 0;
@@ -266,7 +293,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     break;
                 case 0x08: // OPTKEYR: ignored
                     break;
-                case 0x0C: // SR: writes clear flags (ignored)
+                case 0x0C: // SR: write one to clear
+                    wearStatus &= ~value;
                     break;
                 case 0x10: // CR
                     HandleCr(value);
@@ -283,6 +311,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             UpdateTimedHook();
             programBuffer.Invalidate();
             tracker.Reset();
+            wearStatus = 0;
             acrValue = 0;
             crValue = LOCK_BIT;
             locked = true;
@@ -358,7 +387,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
 
             // SER + STRT: sector erase.
-            if(FlashDurations.StartF4MassErase(OperationTiming, newCr, this, operation, HandleErase, programBuffer))
+            ulong wearPc = Wear.Enabled ? CurrentCpuPc() : 0UL;
+            if(FlashDurations.StartF4MassErase(OperationTiming, newCr, this, operation,
+                sector => HandleErase(sector, wearPc), programBuffer))
             {
                 crValue &= ~STRT_BIT;
                 return;
@@ -368,14 +399,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 int sectorNum = DecodeSectorNumber(newCr);
                 if(OperationTiming == FlashTiming.Off)
                 {
-                    HandleErase(sectorNum);
+                    HandleErase(sectorNum, wearPc);
                 }
                 else if(sectorNum >= 0 && sectorNum < Sectors.Length && Flash != null
                     && Sectors[sectorNum].Offset + Sectors[sectorNum].Size <= FlashSize)
                 {
                     if(!PassthroughMode && !AnyFaultFired && TotalPageErases + 1 == FaultAtPageErase)
                     {
-                        HandleErase(sectorNum);
+                        HandleErase(sectorNum, wearPc);
                         programBuffer.RefreshIfPrepared(Flash);
                     }
                     else
@@ -383,7 +414,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         var delay = FlashDurations.F4Sector(OperationTiming, newCr, Sectors[sectorNum].Size);
                         operation.Start(delay, () =>
                         {
-                            HandleErase(sectorNum);
+                            HandleErase(sectorNum, wearPc);
                             programBuffer.RefreshIfPrepared(Flash);
                         });
                     }
@@ -413,7 +444,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private void OnCpuStore(ulong pc, MemoryOperation op, ulong virtualAddress,
                                 ulong address, uint width, ulong value)
         {
-            if(!pgActive || op != MemoryOperation.MemoryWrite || OperationTiming == FlashTiming.Off)
+            if(!pgActive || op != MemoryOperation.MemoryWrite || (OperationTiming == FlashTiming.Off && !Wear.FailureEnabled))
             {
                 return;
             }
@@ -424,7 +455,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             if(offset >= 0 && offset <= FlashSize - width)
             {
-                ProgramStore(offset, (int)width, value);
+                if(OperationTiming != FlashTiming.Off)
+                {
+                    ProgramStore(offset, (int)width, value, pc);
+                }
+                else
+                {
+                    FilterWearStore(offset, (int)width, value, pc);
+                }
             }
         }
 
@@ -432,7 +470,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void UpdateTimedHook()
         {
-            bool enabled = timing != FlashTiming.Off && machine.IsRegistered(this);
+            bool enabled = (timing != FlashTiming.Off || Wear.FailureEnabled) && machine.IsRegistered(this);
             if(enabled == timedHookInstalled) return;
             FlashDurations.SetCpuWriteHook(machine, this, enabled ? (Antmicro.Renode.Peripherals.CPU.MemoryAccessHook)OnCpuStore : null);
             timedHookInstalled = enabled;
@@ -440,7 +478,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void HandlePgActivation()
         {
-            if(OperationTiming != FlashTiming.Off)
+            if(OperationTiming != FlashTiming.Off || Wear.FailureEnabled)
             {
                 programBuffer.Prepare(Flash, FlashSize);
                 UpdateTimedHook();
@@ -679,7 +717,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         // Sector erase.
         // ---------------------------------------------------------------
 
-        private void HandleErase(int sectorNum)
+        private void HandleErase(int sectorNum, ulong wearPc)
         {
             if(AnyFaultFired)
             {
@@ -698,7 +736,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
 
             var pc = CurrentCpuPc();
-            Wear.RecordErase(sector.Offset, sector.Size, pc);
+            bool worn = Wear.RecordErase(sector.Offset, sector.Size, wearPc);
 
             if(tracker.RecordEraseAndCheckFault(sector.Offset, sector.Size, pc))
             {
@@ -758,9 +796,19 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
                 FaultFlashSnapshot = Flash.ReadBytes(0, checked((int)FlashSize));
             }
+            else if(worn)
+            {
+                var data = Wear.ErasedBytes(sector.Offset, sector.Size, EraseFill);
+                Flash.WriteBytes(sector.Offset, data, 0, data.Length);
+                RecordWearError();
+            }
             else
             {
                 EraseWithFill(Flash, sector.Offset, sector.Size);
+            }
+            if(Wear.FailureEnabled && OperationTiming == FlashTiming.Off)
+            {
+                programBuffer.RefreshRange(Flash, sector.Offset, sector.Size);
             }
         }
 

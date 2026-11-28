@@ -547,12 +547,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             return newValue;
         }
 
-        private void HandleTrackedErase(Bank bank, long sectorOffset, int eraseSize)
+        private void HandleTrackedErase(Bank bank, long sectorOffset, int eraseSize, ulong wearPc)
         {
             EnsureShadow();
 
             var pc = CurrentCpuPc();
-            Wear.RecordErase(bank.CombinedBaseOffset + sectorOffset, eraseSize, pc, Bank.SectorSize);
+            bool worn = Wear.RecordErase(bank.CombinedBaseOffset + sectorOffset, eraseSize, wearPc, Bank.SectorSize);
             if(tracker.RecordEraseAndCheckFault(bank.CombinedBaseOffset + sectorOffset, eraseSize, pc))
             {
                 EraseFaultFired = true;
@@ -608,7 +608,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 return;
             }
 
-            EraseRange(bank.CombinedBaseOffset + sectorOffset, eraseSize);
+            if(worn)
+            {
+                long offset = bank.CombinedBaseOffset + sectorOffset;
+                var data = Wear.ErasedBytes(offset, eraseSize, EraseFill);
+                Flash.WriteBytes(offset, data, 0, data.Length, this);
+                WriteShadowBytes(offset, data);
+                bank.TriggerError(Error.Operation);
+            }
+            else
+            {
+                EraseRange(bank.CombinedBaseOffset + sectorOffset, eraseSize);
+            }
         }
 
         private void ApplyWriteFault(long alignedOffset, uint oldWord, uint newWord)
@@ -955,6 +966,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     return parent.ReadCurrentValue(this, localOffset, width);
                 }
 
+                if(parent.Wear.FailureEnabled && parent.Wear.RejectProgram(CombinedBaseOffset + localOffset, (int)width, pc))
+                {
+                    if(parent.OperationTiming != FlashTiming.Off) Timing.AbortInFlight();
+                    bankWriteBufferCounter = 0;
+                    TriggerError(Error.Operation);
+                    return parent.ReadCurrentValue(this, localOffset, width);
+                }
                 var filteredValue = parent.HandleTrackedWrite(this, localOffset, width, value, pc);
                 if(parent.OperationTiming != FlashTiming.Off && bankWriteEnabled.Value)
                 {
@@ -1120,15 +1138,16 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
             private void StartErase(long start, int size, bool mass)
             {
+                ulong wearPc = parent.Wear.Enabled ? parent.CurrentCpuPc() : 0UL;
                 if(parent.OperationTiming == FlashTiming.Off)
                 {
-                    parent.HandleTrackedErase(this, start, size);
+                    parent.HandleTrackedErase(this, start, size, wearPc);
                     EndOperation();
                     return;
                 }
                 Timing.Erase(parent.OperationTiming, Parallelism, mass, () =>
                 {
-                    parent.HandleTrackedErase(this, start, size);
+                    parent.HandleTrackedErase(this, start, size, wearPc);
                     EndOperation();
                 });
             }

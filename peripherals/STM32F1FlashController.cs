@@ -681,7 +681,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
 
             EnsureShadow();
-            if(Wear.Enabled) Wear.RecordErase(pageBase, eraseLen, GetCurrentCpuPC());
+            ulong wearPc = Wear.Enabled ? GetCurrentCpuPC() : 0UL;
             if(!trackingStarted)
             {
                 if(OperationTiming != FlashTiming.Off)
@@ -689,13 +689,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     var untimedDelay = OperationTiming == FlashTiming.Maximum ? F1EraseMaxMicros : F1EraseTypMicros;
                     operation.Start(untimedDelay, () =>
                     {
-                        FillFlashAndShadow(pageBase, eraseLen, eraseFill);
+                        CompleteWearErase(pageBase, eraseLen, wearPc);
                         sr |= SrEopBit;
                         UpdateInterrupts();
                     });
                     return;
                 }
-                FillFlashAndShadow(pageBase, eraseLen, eraseFill);
+                CompleteWearErase(pageBase, eraseLen, wearPc);
                 sr |= SrEopBit;
                 return;
             }
@@ -705,6 +705,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
             if(!passthroughMode && shouldFault)
             {
+                Wear.RecordErase(pageBase, eraseLen, wearPc);
                 ApplyEraseFault(pageBase, eraseLen, eraseIndex);
                 return;
             }
@@ -714,14 +715,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 var delay = OperationTiming == FlashTiming.Maximum ? F1EraseMaxMicros : F1EraseTypMicros;
                 operation.Start(delay, () =>
                 {
-                    FillFlashAndShadow(pageBase, eraseLen, eraseFill);
+                    CompleteWearErase(pageBase, eraseLen, wearPc);
                     sr |= SrEopBit;
                     UpdateInterrupts();
                 });
                 return;
             }
 
-            FillFlashAndShadow(pageBase, eraseLen, eraseFill);
+            CompleteWearErase(pageBase, eraseLen, wearPc);
             sr |= SrEopBit;
         }
 
@@ -738,7 +739,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
             EnsureShadow();
             var totalLen = (int)flashSize;
-            if(Wear.Enabled) Wear.RecordErase(0, totalLen, GetCurrentCpuPC(), pageSize);
+            ulong wearPc = Wear.Enabled ? GetCurrentCpuPC() : 0UL;
             if(!trackingStarted)
             {
                 if(OperationTiming != FlashTiming.Off)
@@ -746,13 +747,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     var untimedDelay = OperationTiming == FlashTiming.Maximum ? F1EraseMaxMicros : F1EraseTypMicros;
                     operation.Start(untimedDelay, () =>
                     {
-                        FillFlashAndShadow(0, totalLen, eraseFill);
+                        CompleteWearErase(0, totalLen, wearPc, pageSize);
                         sr |= SrEopBit;
                         UpdateInterrupts();
                     });
                     return;
                 }
-                FillFlashAndShadow(0, totalLen, eraseFill);
+                CompleteWearErase(0, totalLen, wearPc, pageSize);
                 sr |= SrEopBit;
                 return;
             }
@@ -762,6 +763,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
             if(!passthroughMode && shouldFault)
             {
+                Wear.RecordErase(0, totalLen, wearPc, pageSize);
                 ApplyEraseFault(0, totalLen, eraseIndex);
                 return;
             }
@@ -771,14 +773,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 var delay = OperationTiming == FlashTiming.Maximum ? F1EraseMaxMicros : F1EraseTypMicros;
                 operation.Start(delay, () =>
                 {
-                    FillFlashAndShadow(0, totalLen, eraseFill);
+                    CompleteWearErase(0, totalLen, wearPc, pageSize);
                     sr |= SrEopBit;
                     UpdateInterrupts();
                 });
                 return;
             }
 
-            FillFlashAndShadow(0, totalLen, eraseFill);
+            CompleteWearErase(0, totalLen, wearPc, pageSize);
             sr |= SrEopBit;
         }
 
@@ -914,6 +916,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             // RM0008 / PM0075 §2.3.3: attempting to program a half-word that is not
             // erased (0xFFFF) fails with PGERR in FLASH_SR rather than ANDing bits,
             // except when programming 0x0000.
+            if(Wear.FailureEnabled && Wear.RejectProgram(offset, HalfWordSize, GetCurrentCpuPC()))
+            {
+                WriteFlashHalfWord(offset, oldHalfWord);
+                sr |= SrPgerrBit;
+                UpdateInterrupts();
+                return;
+            }
             if(oldHalfWord != 0xFFFF && newHalfWord != 0x0000)
             {
                 WriteFlashHalfWord(offset, oldHalfWord);
@@ -1294,6 +1303,16 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             EnsureShadow();
             Array.Copy(data, 0, flashShadow, (int)offset, data.Length);
             flash.WriteBytes(offset, data, 0, data.Length);
+        }
+
+        private void CompleteWearErase(long offset, int length, ulong pc, int unitSize = 0)
+        {
+            if(Wear.RecordErase(offset, length, pc, unitSize))
+            {
+                WriteFlashAndShadow(offset, Wear.ErasedBytes(offset, length, eraseFill));
+                return;
+            }
+            FillFlashAndShadow(offset, length, eraseFill);
         }
 
         private void FillFlashAndShadow(long offset, int length, byte fill)

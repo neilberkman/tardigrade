@@ -108,6 +108,22 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
         }
 
+        public void RememberStore(long offset, int width, ulong value)
+        {
+            for(int i = 0; i < width; i++)
+            {
+                bytes[offset + i] = (byte)(value >> (8 * i));
+            }
+        }
+
+        public void RefreshRange(IMemory memory, long offset, int length)
+        {
+            if(bytes != null)
+            {
+                Array.Copy(memory.ReadBytes(offset, length), 0, bytes, offset, length);
+            }
+        }
+
         public void UndoStore(IMemory memory, long offset, int width)
         {
             memory.WriteBytes(offset, bytes, checked((int)offset), width);
@@ -175,6 +191,23 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             memory = backing;
             committed.Prepare(memory, size);
             Buffered = 0;
+        }
+
+        public void RefreshUntimedErase(long offset, int length)
+        {
+            committed.RefreshRange(memory, offset, length);
+        }
+
+        public void FilterUntimedStore(long offset, int width, ulong value, bool reject)
+        {
+            if(reject)
+            {
+                committed.UndoStore(memory, offset, width);
+            }
+            else
+            {
+                committed.RememberStore(offset, width, value);
+            }
         }
 
         public bool Stage(long offset, uint width, ulong value)
