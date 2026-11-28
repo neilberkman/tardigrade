@@ -100,6 +100,8 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Changed
 
+- Report mapping validation requires `fastjsonschema==2.21.2`. Update existing
+  environments with `python -m pip install -r requirements.txt`.
 - Remove the license-certification CI check and its per-file source inventory.
 - The weekly MCUboot HEAD bypass canary for swap-move revert on nRF52 no
   longer runs the payload-corrupting non-power types `bit_corruption`,

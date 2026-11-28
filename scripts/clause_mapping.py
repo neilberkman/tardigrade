@@ -10,7 +10,17 @@ from pathlib import Path
 import re
 import unicodedata
 
-import fastjsonschema
+try:
+    import fastjsonschema
+except ModuleNotFoundError as exc:
+    if exc.name != "fastjsonschema":
+        raise
+    raise ModuleNotFoundError(
+        "fastjsonschema is required. Update this environment with "
+        "'python -m pip install -r requirements.txt'.",
+        name=exc.name,
+    ) from None
+
 import yaml
 
 MAP_DIR = Path(__file__).with_name("clause_maps")

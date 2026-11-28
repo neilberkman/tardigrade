@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Neil Berkman
 # SPDX-License-Identifier: Apache-2.0
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -8,6 +9,20 @@ import pytest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+
+def test_missing_fastjsonschema_names_runtime_requirements():
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    run = subprocess.run(
+        [
+            sys.executable, "-c",
+            "import sys; sys.modules['fastjsonschema'] = None; import clause_mapping",
+        ],
+        cwd=scripts, capture_output=True, text=True, timeout=15,
+    )
+    assert run.returncode == 1, run.stderr
+    assert "fastjsonschema is required" in run.stderr
+    assert "python -m pip install -r requirements.txt" in run.stderr
 
 
 def test_default_mapping_and_replacement(tmp_path):
