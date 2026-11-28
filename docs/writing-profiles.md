@@ -2322,7 +2322,7 @@ tardigrade merge-state-search --output merged.json shard-[0-3].json
 The merger works offline. It checks the firmware and inherited profile
 digests, Tardigrade commit, running Renode build and shard count. It requires
 one report per index and rejects conflicting outcomes for a persistent state.
-It follows the recorded candidate edges in breadth-first order, restores
+It follows the recorded candidate edges using the configured order, restores
 equivalent chains and applies the original state budget to the union.
 `summary.runtime_sweep.recovery_state_search` contains the search counts.
 The merged main runtime sweep includes one copy of the ordinary points.
@@ -2508,7 +2508,7 @@ Under `fault_sweep.phase2_fault.state_search`:
 | Key | Default | Description |
 | --- | --- | --- |
 | `order` | `"breadth_first"` | Expansion order for state search: `"breadth_first"`, `"coverage_guided"` (requires `recovery_coverage` to be enabled), or `"best_first"`. |
-| `max_boots_without_new_coverage` | `null` | Optional positive integer (`1..1000000`; alias `plateau_boots`, mutually exclusive). Stops state search with `stopped_reason: "coverage_plateau"` when this many consecutive recovery boots reach no new probe PCs. Requires `recovery_coverage` to be enabled; works with both `breadth_first` and `coverage_guided`. |
+| `max_boots_without_new_coverage` | `null` | Optional positive integer (`1..1000000`; alias `plateau_boots`, mutually exclusive). Stops state search with `stopped_reason: "coverage_plateau"` when this many consecutive recovery boots reach no new probe PCs. Requires `recovery_coverage` to be enabled and works with all three orders. |
 
 ##### Scope resolution
 
@@ -2684,6 +2684,70 @@ When `recovery_coverage` is enabled on a `state_search` campaign:
     count). The search summary sets `complete: false`, and the report verdict is
     `INCONCLUSIVE -- state search stopped on coverage_plateau`.
 
+##### How `best_first` ordering works
+
+`best_first` ranks the next eligible cuts from the calibration trace and
+available recovery traces together. A high-priority recovery cut can run
+before a lower-priority first cut, so the search interleaves generations.
+It classifies each cut using the full bus-address span of the traced program
+or erase operation. The first matching tier below applies.
+
+1. **Metadata** includes operations overlapping the bootloader region,
+   `metadata_fault_regions` (passed to the search as `metadata_regions`),
+   `fault_sweep.heuristic.critical_regions`, or inferred slot trailers. The
+   search derives trailers from `memory.slots` and `memory.page_size`. It uses
+   the last page of a slot larger than two pages and the last quarter of a
+   smaller slot of at least four bytes. Without a declared layout, repeated
+   writes to the same address and certain jumps between pages also count as
+   metadata.
+2. **Boundary** includes operations overlapping the inferred region at the
+   start of a slot. Erases and operations at the start or end of a page run
+   take priority within this tier.
+3. **Bulk** covers the remaining operations, with priority for erases,
+   operations at the start or end of a page run, and stride samples.
+
+Before every fourth new-state boot, the starvation guard scans the remaining
+selected first cuts in calibration trace order until one needs a boot or
+none remain. Reusing a state consumes no boot slot.
+
+Without recovery coverage, the scheduler uses the region tiers and observed
+child outcomes. It gives lower priority to recovery traces after two
+consecutive newly booted children succeed and gives preference to parents
+that have produced failures. With recovery coverage, a recovery trace can
+also earn priority when its parent reached new probe PCs, had a new coverage
+signature, diverged from earlier recovery coverage, or produced children
+with new coverage. A child boot that adds no coverage and finds no failure
+lowers the priority of further cuts from that trace.
+
+Shards use the same generation-two ownership rule as the other orders.
+Each shard applies the ranking locally and records cut tiers so the offline
+merge can replay `best_first` over the combined evidence. When periodic live
+checks are enabled, shards record extra generation-two checks so the merger
+can select checks in merged discovery order. A checkpoint preserves pending
+work, coverage and ranking state, and the first-cut guard's position. With
+`plan_only: true`, the search uses calibration trace order for its first-cut
+boots and computes generation-two sizing as `breadth_first` does, including
+shard ownership when configured.
+
+Choose `breadth_first` to work through first cuts in calibration trace order
+before exploring their recovery traces. Choose `coverage_guided` to keep
+that first-cut pass and favor recovery paths that reach new code. Choose
+`best_first` when you want a limited boot budget to reach promising storage
+regions and deeper cuts early, with coverage as an additional signal when
+available.
+
+Add this fragment to an execute-capable profile to enable `best_first`.
+
+```yaml
+fault_sweep:
+  evaluation_mode: execute
+  phase2_fault:
+    enabled: true
+    state_search:
+      enabled: true
+      order: best_first
+```
+
 ##### Merging across multi-cycle boots, resumed searches, and shards
 
 - **Multi-cycle boots (`boot_cycles > 1`)**: For a point with follow-up boot
@@ -2707,8 +2771,8 @@ When `recovery_coverage` is enabled on a `state_search` campaign:
   verifies that all shards agree on `order` and
   `max_boots_without_new_coverage`, seeds `initial_coverage` from the control
   row's `executed_pcs`, replays the search over the union of recorded edges in
-  the configured `order` (`breadth_first` or `coverage_guided`), and recomputes
-  global `recovery_coverage` in the merged visit order. In
+  the configured order, and recomputes global `recovery_coverage` in the
+  merged visit order. In
   `summarize_recovery_coverage`, state-search result rows are ordered by
   `state_search_summary.coverage_by_boot` (`boot_index`) before computing
   `first_reached_by` and `coverage_by_boot`, so first-hit attribution always

@@ -1725,6 +1725,47 @@ def test_best_first_starvation_guard_evaluates_generation_one_in_trace_order():
     assert chains.index((0,)) < chains.index((1,))
 
 
+def test_documented_best_first_order_uses_region_overlap_and_default_guard(tmp_path):
+    from profile_loader import load_profile
+
+    guide = (ROOT / "docs/writing-profiles.md").read_text(encoding="utf-8")
+    fragments = [block.split("```", 1)[0] for block in guide.split("```yaml\n")[1:]]
+    examples = [block for block in fragments if "order: best_first" in block]
+    assert examples, "Expected a YAML profile fragment enabling best_first"
+    base = ROOT / "examples/phase2_mram_parity/profile_state_search.yaml"
+    (tmp_path / base.name).write_bytes(base.read_bytes())
+    overlay = tmp_path / "overlay.yaml"
+    overlay.write_text(f"base_profile: {base.name}\n{examples[0]}", encoding="utf-8")
+    config = load_profile(overlay, strict=True).fault_sweep.phase2_fault.state_search
+
+    baseline, calibration, boot_state = _make_best_first_tiered_fixture()
+    calibration = [dict(calibration[0], width=4), *calibration[1:]]
+    rows, _ = RecoveryStateExplorer(
+        baseline,
+        calibration,
+        first_cuts=range(10),
+        max_cuts=config.max_cuts,
+        max_new_states=8,
+        max_wall_time_s=30,
+        clock=lambda: 0.0,
+        boot_state=boot_state,
+        order=config.order,
+        slot_ranges=[(0, 0x4000)],
+        metadata_regions=[(0x3800, 0x3900)],
+        critical_regions=[(0x2001, 0x2002)],
+    ).run()
+    chains = [
+        tuple(
+            cut["operation_index"]
+            for cut in row["recovery_state_search"]["chain"]["cuts"]
+        )
+        for row in rows
+    ]
+    assert chains[0] == (0,)  # The cut spans the critical region from outside it.
+    assert chains[1] == (0, 2)
+    assert chains[3::4] == [(1,), (2,)]
+
+
 def test_best_first_determinism_across_repeated_runs():
     baseline, calibration, boot_state = _make_best_first_tiered_fixture(
         with_coverage=True
