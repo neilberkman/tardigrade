@@ -1032,6 +1032,7 @@ class SuccessCriteria:
         "expected_image",
         "allowed_images",
         "image_hash_slot",
+        "image_hash_extent",
         "otadata_expect",
         "otadata_expect_scope",
         "bootloader_integrity",
@@ -1066,7 +1067,9 @@ class SuccessCriteria:
         allow_fault_after_success: bool = False,
         vector_table_offset_source: Optional[str] = None,
         approved_image_running: Optional[ApprovedImageRunning] = None,
+        image_hash_extent: Union[int, str] = "auto",
     ) -> None:
+        self.image_hash_extent = parse_image_hash_extent(image_hash_extent)
         self.vtor_in_slot = vtor_in_slot
         self.vector_table_offset = max(0, int(vector_table_offset))
         # "image_header" until resolve_image_header_vector_offset() replaces
@@ -3414,6 +3417,85 @@ def last_erase_sector_reserve(
     return None
 
 
+IMAGE_HASH_EXTENT_MODES = ("auto", "slot", "image")
+
+
+def parse_image_hash_extent(
+    raw: Any,
+    field_name: str = "success_criteria.image_hash_extent",
+) -> Union[int, str]:
+    """Return 'auto', 'slot', 'image' or a positive byte count."""
+    if raw is None:
+        return "auto"
+    if isinstance(raw, bool):
+        raise ProfileError(
+            "{}: expected auto, slot, image or a byte count, got bool".format(field_name)
+        )
+    if isinstance(raw, str):
+        token = raw.strip().lower()
+        if token in IMAGE_HASH_EXTENT_MODES:
+            return token
+        try:
+            raw = int(token, 0)
+        except ValueError:
+            raise ProfileError(
+                "{}: expected auto, slot, image or a byte count, got {!r}".format(
+                    field_name, raw
+                )
+            ) from None
+    if not isinstance(raw, int):
+        raise ProfileError(
+            "{}: expected auto, slot, image or a byte count, got {}".format(
+                field_name, type(raw).__name__
+            )
+        )
+    if raw <= 0:
+        raise ProfileError("{}: byte count must be > 0, got {}".format(field_name, raw))
+    return int(raw)
+
+
+def resolve_raw_hash_extent(
+    slot_size: int,
+    *,
+    slot_base: int = 0,
+    erase_regions: Any = None,
+    declared_sector_size: Optional[int] = None,
+    mode: Union[int, str] = "auto",
+    image_length: Optional[int] = None,
+    content_length: Optional[int] = None,
+) -> Tuple[int, str]:
+    """Resolve `(extent_bytes, source)` for a slot holding a headerless image.
+
+    `image_length` is the longest configured headerless image file and
+    `content_length` the longest one after trailing erased bytes are dropped.
+
+    - byte count: that many bytes (`profile`).
+    - `slot`: the whole slot (`slot`).
+    - `image`: `image_length` (`image_size`).
+    - `auto`: the slot minus its last erase sector when the geometry is known
+      and no image has content in that sector (`last_erase_sector`); otherwise
+      `image_length` (`image_size`); the whole slot when no image is known.
+    """
+    slot_size = int(slot_size)
+    mode = parse_image_hash_extent(mode)
+    if isinstance(mode, int):
+        return mode, "profile"
+    if mode == "slot":
+        return slot_size, "slot"
+    if mode == "auto":
+        reserve = last_erase_sector_reserve(
+            slot_base,
+            slot_size,
+            erase_regions=erase_regions,
+            declared_sector_size=declared_sector_size,
+        )
+        if reserve is not None and int(content_length or 0) <= slot_size - reserve:
+            return slot_size - reserve, "last_erase_sector"
+    if image_length is not None and int(image_length) > 0:
+        return int(image_length), "image_size"
+    return slot_size, "slot"
+
+
 def resolve_slot_hash_extent(
     blob: bytes,
     slot_size: int,
@@ -3421,22 +3503,53 @@ def resolve_slot_hash_extent(
     slot_base: int = 0,
     erase_regions: Any = None,
     declared_sector_size: Optional[int] = None,
+    raw_extent: Optional[Tuple[int, str]] = None,
 ) -> Tuple[int, str]:
-    """Resolve `(extent_bytes, path_name)` for slot/image hashing."""
+    """Resolve `(extent_bytes, source)` for hashing `blob` as slot content.
+
+    A valid MCUboot header and TLV block decide the extent. Otherwise
+    `raw_extent`, the pair resolved once for the profile by
+    `ProfileConfig.image_hash_extents`, is used as given. Without it the
+    extent is the slot minus its last erase sector when geometry is passed,
+    else the whole slot.
+    """
     slot_size = int(slot_size)
     mcu_extent = mcuboot_validated_image_extent(blob, slot_size=slot_size)
     if mcu_extent is not None:
         return mcu_extent, "mcuboot_header"
-    reserve = last_erase_sector_reserve(
-        slot_base,
+    if raw_extent is not None and 0 < int(raw_extent[0]) <= slot_size:
+        return int(raw_extent[0]), str(raw_extent[1])
+    return resolve_raw_hash_extent(
         slot_size,
+        slot_base=slot_base,
         erase_regions=erase_regions,
         declared_sector_size=declared_sector_size,
     )
-    if reserve is not None:
-        return slot_size - reserve, "last_erase_sector"
-    data_size = slot_size - 4096 if slot_size > 4096 else slot_size
-    return data_size, "fallback_4096"
+
+
+def format_image_hash_extents(extents: Dict[str, Tuple[int, str]]) -> str:
+    """Encode `{slot: (extent, source)}` as `slot=bytes:source,...`."""
+    return ",".join(
+        "{}={}:{}".format(name, int(extents[name][0]), extents[name][1])
+        for name in sorted(extents)
+    )
+
+
+def _strip_erased_prefix_before_mcuboot_header(raw_bytes: bytes, slot_size: int) -> bytes:
+    if (
+        len(raw_bytes) >= 32
+        and struct.unpack_from("<I", raw_bytes, 0)[0] != MCUBOOT_IMAGE_MAGIC
+        and raw_bytes[0] == 0xFF
+    ):
+        stripped = raw_bytes.lstrip(b"\xff")
+        if (
+            len(stripped) >= 32
+            and struct.unpack_from("<I", stripped, 0)[0] == MCUBOOT_IMAGE_MAGIC
+            and mcuboot_validated_image_extent(stripped, slot_size=slot_size)
+            is not None
+        ):
+            return stripped
+    return raw_bytes
 
 
 VALID_SCENARIOS = {"runtime"}
@@ -4030,31 +4143,9 @@ class ProfileConfig:
                 pass
         return [], None
 
-    def _resolve_slot_hash_extent(
-        self,
-        repo_root: Path,
-        raw_bytes: bytes,
-        slot_name: Optional[str] = None,
-    ) -> Tuple[Optional[int], str]:
-        target_name = slot_name
-        if not target_name and self.success_criteria is not None:
-            candidate_slot = str(self.success_criteria.image_hash_slot or "").strip()
-            if candidate_slot and candidate_slot in self.memory.slots:
-                target_name = candidate_slot
-        target_slot = (
-            self.memory.slots.get(target_name or "exec")
-            or self.memory.slots.get("exec")
-        )
-        slot_size = int(target_slot.size) if target_slot is not None else 0
-        slot_base = int(target_slot.base) if target_slot is not None else 0
-
-        mcu_extent = mcuboot_validated_image_extent(raw_bytes, slot_size=slot_size)
-        if mcu_extent is not None:
-            return mcu_extent, "mcuboot_header"
-
-        if target_slot is None or slot_size <= 0:
-            return None, "fallback_4096"
-
+    def _slot_erase_geometry(
+        self, repo_root: Path
+    ) -> Tuple[List[Any], Optional[int]]:
         erase_regions: List[Any] = list(self.memory.erase_regions)
         if not erase_regions and self.persistent_state_layout is not None:
             erase_regions = list(self.persistent_state_layout.erase_regions)
@@ -4065,30 +4156,159 @@ class ProfileConfig:
             plat_regions, plat_page_size = self._platform_erase_geometry(repo_root)
             erase_regions = plat_regions
             declared_sector_size = plat_page_size
+        return erase_regions, declared_sector_size
 
+    def _image_hash_target_slots(
+        self, criteria: Optional["SuccessCriteria"]
+    ) -> List[str]:
+        """Slots whose digest is compared against the configured images."""
+        targets: List[str] = []
+        hash_slot = str(getattr(criteria, "image_hash_slot", None) or "").strip()
+        if hash_slot not in self.memory.slots:
+            hash_slot = "exec"
+        if getattr(criteria, "image_hash", False) and hash_slot in self.memory.slots:
+            targets.append(hash_slot)
+        approved = getattr(criteria, "approved_image_running", None)
+        if approved is not None and approved.slot in self.memory.slots:
+            if approved.slot not in targets:
+                targets.append(approved.slot)
+        return targets
+
+    def image_hash_extents(
+        self,
+        repo_root: Path,
+        images: Optional[Dict[str, str]] = None,
+        criteria: Optional["SuccessCriteria"] = None,
+    ) -> Dict[str, Tuple[int, str]]:
+        """Return `{slot: (extent, source)}` for slots holding a headerless image.
+
+        Every evaluator (the in-emulator sweep, the offline state evaluator and
+        the exported reproducer) hashes a slot without a valid MCUboot header
+        over exactly this extent. Raises ProfileError when a configured
+        headerless image does not fit the slot its digest is compared in, or
+        has content beyond a byte count stated in the profile.
+        """
+        criteria = criteria if criteria is not None else self.success_criteria
+        images = images if images is not None else self.images
+        mode = getattr(criteria, "image_hash_extent", "auto")
+        pad = bytes([self.image_pad_byte(repo_root)])
+        erase_regions, declared_sector_size = self._slot_erase_geometry(repo_root)
+        blobs: Dict[str, bytes] = {}
+        for name, rel in sorted((images or {}).items()):
+            if not rel:
+                continue
+            path = Path(self.resolve_path(repo_root, rel))
+            if path.is_file():
+                blobs[name] = path.read_bytes()
+        targets = self._image_hash_target_slots(criteria)
+        extents: Dict[str, Tuple[int, str]] = {}
+        for slot_name, slot in self.memory.slots.items():
+            slot_size = int(slot.size)
+            if slot_size <= 0:
+                continue
+            strict = slot_name in targets
+            lengths: Dict[str, Tuple[int, int]] = {}
+            for name, blob in blobs.items():
+                blob = _strip_erased_prefix_before_mcuboot_header(blob, slot_size)
+                if mcuboot_validated_image_extent(blob, slot_size=slot_size) is not None:
+                    continue
+                if len(blob) > slot_size:
+                    if strict:
+                        raise ProfileError(
+                            "images.{}: {} bytes (0x{:X}) do not fit slot {!r} of {} bytes "
+                            "(0x{:X}); its image hash would leave out the end of the "
+                            "image".format(
+                                name, len(blob), len(blob), slot_name, slot_size, slot_size
+                            )
+                        )
+                    continue
+                lengths[name] = (len(blob), len(blob.rstrip(pad)))
+            if isinstance(mode, int) and mode > slot_size:
+                if strict:
+                    raise ProfileError(
+                        "success_criteria.image_hash_extent: {} bytes (0x{:X}) exceed slot "
+                        "{!r} of {} bytes (0x{:X})".format(
+                            mode, mode, slot_name, slot_size, slot_size
+                        )
+                    )
+                continue
+            extent, source = resolve_raw_hash_extent(
+                slot_size,
+                slot_base=int(slot.base),
+                erase_regions=erase_regions,
+                declared_sector_size=declared_sector_size,
+                mode=mode,
+                image_length=max((v[0] for v in lengths.values()), default=None),
+                content_length=max((v[1] for v in lengths.values()), default=None),
+            )
+            if strict:
+                for name, (_file_len, content_len) in lengths.items():
+                    if content_len > extent:
+                        raise ProfileError(
+                            "images.{}: content runs to byte {} (0x{:X}) but the image hash "
+                            "of slot {!r} covers {} bytes (0x{:X}, {}); raise "
+                            "success_criteria.image_hash_extent or set it to 'image' or "
+                            "'slot'".format(
+                                name, content_len, content_len, slot_name,
+                                extent, extent, source,
+                            )
+                        )
+            extents[slot_name] = (int(extent), source)
+        return extents
+
+    def _resolve_slot_hash_extent(
+        self,
+        repo_root: Path,
+        raw_bytes: bytes,
+        slot_name: Optional[str] = None,
+        raw_extents: Optional[Dict[str, Tuple[int, str]]] = None,
+        criteria: Optional["SuccessCriteria"] = None,
+    ) -> Tuple[Optional[int], str]:
+        criteria = criteria if criteria is not None else self.success_criteria
+        target_name = slot_name
+        if not target_name and criteria is not None:
+            candidate_slot = str(criteria.image_hash_slot or "").strip()
+            if candidate_slot and candidate_slot in self.memory.slots:
+                target_name = candidate_slot
+        if (target_name or "exec") not in self.memory.slots:
+            target_name = "exec"
+        target_slot = self.memory.slots.get(target_name or "exec")
+        slot_size = int(target_slot.size) if target_slot is not None else 0
+        slot_base = int(target_slot.base) if target_slot is not None else 0
+
+        mcu_extent = mcuboot_validated_image_extent(raw_bytes, slot_size=slot_size)
+        if mcu_extent is not None:
+            return mcu_extent, "mcuboot_header"
+
+        if target_slot is None or slot_size <= 0:
+            return None, "image_size"
+
+        if raw_extents is None:
+            raw_extents = self.image_hash_extents(repo_root, criteria=criteria)
         return resolve_slot_hash_extent(
             raw_bytes,
             slot_size,
             slot_base=slot_base,
-            erase_regions=erase_regions,
-            declared_sector_size=declared_sector_size,
+            raw_extent=raw_extents.get(target_name or "exec"),
         )
 
     def _compute_image_digests(
         self,
         repo_root: Path,
         images: Dict[str, str],
+        criteria: Optional["SuccessCriteria"] = None,
     ) -> Dict[str, str]:
         import hashlib
 
         pad_byte = self.image_pad_byte(repo_root)
+        raw_extents = self.image_hash_extents(repo_root, images, criteria)
         digests: Dict[str, str] = {}
         for img_name, img_path in images.items():
             resolved = self.resolve_path(repo_root, img_path)
             with open(resolved, "rb") as fh:
                 raw = fh.read()
             data_size, _extent_path = self._resolve_slot_hash_extent(
-                repo_root, raw
+                repo_root, raw, raw_extents=raw_extents, criteria=criteria
             )
             if data_size is not None:
                 if len(raw) >= data_size:
@@ -4104,7 +4324,11 @@ class ProfileConfig:
         criteria: "SuccessCriteria",
         images: Dict[str, str],
     ) -> Dict[str, Any]:
-        digests = self._compute_image_digests(repo_root, images) if criteria.image_hash else {}
+        digests = (
+            self._compute_image_digests(repo_root, images, criteria)
+            if criteria.image_hash
+            else {}
+        )
         expected_exec_sha256 = ""
         expected_name = criteria.expected_image or "staging"
         if expected_name in digests:
@@ -4141,6 +4365,16 @@ class ProfileConfig:
             "allowed_images": list(criteria.allowed_images),
             "allowed_image_hashes": allowed_image_hashes,
             "image_hash_slot": criteria.image_hash_slot or "",
+            "image_hash_extents": (
+                {
+                    name: {"extent": int(extent), "source": source}
+                    for name, (extent, source) in self.image_hash_extents(
+                        repo_root, images, criteria
+                    ).items()
+                }
+                if criteria.image_hash or approved_running is not None
+                else {}
+            ),
             "image_exec_sha256": digests.get("exec", ""),
             "image_staging_sha256": digests.get("staging", ""),
             "expected_exec_sha256": expected_exec_sha256,
@@ -4165,25 +4399,19 @@ class ProfileConfig:
         specs: List[Dict[str, Any]] = []
         digests: Dict[str, str] = {}
         known_images: Dict[str, str] = {}
+        raw_extents = self.image_hash_extents(repo_root, images, criteria)
 
         def _relocated_slot_bytes_and_digest(image_rel: str, image_key: str) -> Tuple[bytes, int, str, str]:
             resolved_path = self.resolve_path(repo_root, image_rel)
-            raw_bytes = Path(resolved_path).read_bytes()
-            if (
-                len(raw_bytes) >= 32
-                and struct.unpack_from("<I", raw_bytes, 0)[0] != MCUBOOT_IMAGE_MAGIC
-                and raw_bytes[0] == 0xFF
-            ):
-                stripped = raw_bytes.lstrip(b"\xff")
-                if (
-                    len(stripped) >= 32
-                    and struct.unpack_from("<I", stripped, 0)[0] == MCUBOOT_IMAGE_MAGIC
-                    and mcuboot_validated_image_extent(stripped, slot_size=slot.size)
-                    is not None
-                ):
-                    raw_bytes = stripped
+            raw_bytes = _strip_erased_prefix_before_mcuboot_header(
+                Path(resolved_path).read_bytes(), slot.size
+            )
             d_extent, d_source = self._resolve_slot_hash_extent(
-                repo_root, raw_bytes, slot_name=approved.slot
+                repo_root,
+                raw_bytes,
+                slot_name=approved.slot,
+                raw_extents=raw_extents,
+                criteria=criteria,
             )
             if d_extent is None or d_extent <= 0:
                 raise ProfileError(
@@ -4802,14 +5030,20 @@ class ProfileConfig:
             ).decode("ascii")
             vars_list.append("POSTMORTEM_LAYOUT_B64:{}".format(encoded_layout))
 
-        # Image hash mode: pre-compute SHA-256 of each image binary.
-        # Hash only the data portion (slot_size - page_size), excluding the
-        # last page where bootloaders store trailer metadata.
+        # Image hash mode: pre-compute SHA-256 of each image binary over the
+        # extent chosen by image_hash_extents (see docs/writing-profiles.md),
+        # and hand the same extents to the runtime.
+        if sc.image_hash or approved_running is not None:
+            encoded_extents = format_image_hash_extents(
+                self.image_hash_extents(repo_root, self.images, sc)
+            )
+            if encoded_extents:
+                vars_list.append("IMAGE_HASH_EXTENTS:{}".format(encoded_extents))
         if sc.image_hash:
             vars_list.append("SUCCESS_IMAGE_HASH:true")
             if sc.image_hash_slot:
                 vars_list.append("SUCCESS_IMAGE_HASH_SLOT:{}".format(sc.image_hash_slot))
-            image_digests = self._compute_image_digests(repo_root, self.images)
+            image_digests = self._compute_image_digests(repo_root, self.images, sc)
             for img_name, digest in image_digests.items():
                 vars_list.append("IMAGE_{}_SHA256:{}".format(img_name.upper(), digest))
             # expected_image: which image should be in exec after a successful operation.
@@ -5688,6 +5922,7 @@ def _parse_success_criteria(raw: Optional[Dict[str, Any]]) -> SuccessCriteria:
         expected_image=raw.get("expected_image"),
         allowed_images=allowed_images,
         image_hash_slot=raw.get("image_hash_slot"),
+        image_hash_extent=parse_image_hash_extent(raw.get("image_hash_extent")),
         otadata_expect=_parse_otadata_expect(raw.get("otadata_expect")),
         otadata_expect_scope=otadata_expect_scope,
         bootloader_integrity=_parse_bool(
@@ -9974,7 +10209,7 @@ _STRICT_SUCCESS_CRITERIA_KEYS = frozenset(
     {
         "vtor_in_slot", "vector_table_offset", "pc_in_slot", "marker_address",
         "marker_value", "image_hash", "expected_image", "allowed_images",
-        "image_hash_slot",
+        "image_hash_slot", "image_hash_extent",
         "otadata_expect", "otadata_expect_scope", "bootloader_integrity",
         "config_checks", "boot_register_values", "max_reset_vector_offset",
         "memory_checks", "terminal_after_reset", "allow_fault_after_success",
@@ -11668,6 +11903,7 @@ def main() -> int:
         "expected_image": profile.success_criteria.expected_image,
         "allowed_images": profile.success_criteria.allowed_images,
         "image_hash_slot": profile.success_criteria.image_hash_slot,
+        "image_hash_extent": profile.success_criteria.image_hash_extent,
         "terminal_after_reset": profile.success_criteria.terminal_after_reset,
         "allow_fault_after_success": profile.success_criteria.allow_fault_after_success,
         "approved_image_running": (
