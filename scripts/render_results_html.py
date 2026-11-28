@@ -879,20 +879,31 @@ def render_fault_evidence_panel(payload: Dict[str, Any]) -> str:
         if isinstance(r, dict) and not r.get("is_control")
     ]
     if results and any(
-        isinstance(r.get("mram_fault_evidence"), dict) or isinstance(r.get("fault_snapshot"), dict)
+        isinstance(r.get("mram_fault_evidence"), dict)
+        or isinstance(r.get("fault_snapshot"), dict)
+        or isinstance(r.get("marginal_operations"), dict)
         for r in results
     ):
         for r in results:
             ev = r.get("mram_fault_evidence") if isinstance(r.get("mram_fault_evidence"), dict) else {}
             snap = r.get("fault_snapshot") if isinstance(r.get("fault_snapshot"), dict) else {}
-            if not ev and not snap:
+            marginal = r.get("marginal_operations") if isinstance(r.get("marginal_operations"), dict) else {}
+            marginal_ops = marginal.get("operations") or []
+            marginal_op = marginal_ops[0] if marginal_ops and isinstance(marginal_ops[0], dict) else {}
+            if not ev and not snap and not marginal_op:
                 continue
-            raw_op = str(r.get("operation_kind") or ev.get("operation_kind") or "").strip().lower()
+            raw_op = str(
+                r.get("operation_kind")
+                or ev.get("operation_kind")
+                or marginal_op.get("operation_kind")
+                or ""
+            ).strip().lower()
             ft = str(r.get("fault_type") or ("e" if raw_op == "erase" else "w"))
             ft_base = ft.split(":", 1)[0].strip().lower()
             op_kind = (
                 r.get("operation_kind")
                 or ev.get("operation_kind")
+                or marginal_op.get("operation_kind")
                 or (
                     "erase"
                     if ft_base in ("e", "a", "interrupted_erase", "multi_sector_atomicity")
@@ -902,27 +913,35 @@ def render_fault_evidence_panel(payload: Dict[str, Any]) -> str:
             addr = (
                 ev.get("erase_address")
                 or ev.get("program_address")
+                or marginal_op.get("address")
                 or r.get("fault_address")
                 or "—"
             )
             width = (
                 ev.get("erase_size")
                 if ev.get("erase_size") is not None
-                else ev.get("program_width")
+                else ev.get("program_width", marginal_op.get("width"))
             )
             pre_hex = (
                 ev.get("pre_erase_bytes")
                 if ev.get("pre_erase_bytes") is not None
-                else ev.get("pre_program_bytes")
+                else ev.get(
+                    "pre_program_bytes", marginal_op.get("pre_operation_bytes")
+                )
             )
             post_hex = (
                 ev.get("post_fault_bytes")
                 if ev.get("post_fault_bytes") is not None
-                else ev.get("post_erase_bytes")
+                else ev.get("post_erase_bytes", marginal_op.get("decayed_bytes"))
             )
             uncorr = (
                 ", ".join(str(u) for u in (ev.get("uncorrectable_words") or snap.get("uncorrectable_words") or []))
                 or str(ev.get("uncorrectable_word_address") or "")
+                or ", ".join(
+                    str(word.get("address"))
+                    for word in (marginal_op.get("ecc_words") or [])
+                    if word.get("classification") == "uncorrectable"
+                )
                 or ("yes" if ev.get("word_marked_uncorrectable") else "—")
             )
             sha = str(snap.get("sha256") or "—")

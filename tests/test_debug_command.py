@@ -634,6 +634,17 @@ def test_run_debug_handshake_prints_gdb_command_and_annotates_result(tmp_path, c
         stop_at="recovery-reset",
         repo_root=ROOT,
     )
+    marginal_evidence = {
+        "enabled": True,
+        "operations": [
+            {
+                "operation_selector": "w[2]",
+                "decayed_at": {"trigger": "next_reset", "boot": 1},
+            }
+        ],
+    }
+    assert target.row is not None
+    target.row["marginal_operations"] = marginal_evidence
     fake_renode = tmp_path / "fake-renode-test"
     fake_renode.write_text(
         f"#!{sys.executable}\n"
@@ -695,8 +706,10 @@ def test_run_debug_handshake_prints_gdb_command_and_annotates_result(tmp_path, c
     assert f"state_identity={state_id}" in captured.err
     assert "verdict: boot_outcome=no_boot boot_slot=None fault_class=unrecoverable" in captured.err
     assert result["boot_outcome"] == "no_boot"
+    assert result["marginal_operations"] == marginal_evidence
     assert result["gdb_command"] == expected_cmd
     assert out_json.is_file()
+    assert json.loads(out_json.read_text(encoding="utf-8"))["marginal_operations"] == marginal_evidence
 
 
 def test_run_debug_surfaces_ready_file_error_cleanly(tmp_path):

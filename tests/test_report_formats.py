@@ -161,6 +161,54 @@ def test_junit_initial_timeout_and_followup_timeout():
     assert [case[0].tag for case in xml.findall(".//testcase")] == ["skipped", "failure"]
 
 
+def test_marginal_operation_evidence_is_identical_in_all_report_formats(tmp_path):
+    evidence = {
+        "enabled": True,
+        "window_us": 75.0,
+        "operations": [
+            {
+                "operation_kind": "program",
+                "operation_index": 3,
+                "address": "0x08000100",
+                "width": 8,
+                "pre_operation_bytes": "ffffffffffffffff",
+                "completed_bytes": "0000000000000000",
+                "decayed_bytes": "0000000000000080",
+                "decay_trigger": {"kind": "next_reset"},
+                "decayed_at": {"trigger": "next_reset", "boot": 1},
+                "ecc_words": [
+                    {
+                        "address": "0x08000100",
+                        "changed_bits": 1,
+                        "classification": "correctable",
+                    }
+                ],
+            }
+        ],
+        "boot_observations": [{"cycle": 1, "boot_outcome": "hard_fault"}],
+    }
+    row = result(
+        outcome="hard_fault",
+        operation_kind="program",
+        marginal_operations=evidence,
+    )
+    report = run([row])
+
+    suite = ET.fromstring(junit_report([report]))
+    encoded = suite.find(".//testcase").get("marginal_operations")
+    assert json.loads(encoded) == evidence
+
+    sarif = sarif_report([report], ROOT)
+    sarif_point = sarif["runs"][0]["results"][0]["properties"]["points"][0]
+    assert sarif_point["marginal_operations"] == evidence
+
+    html_path = tmp_path / "marginal.html"
+    write_html([(Path("marginal.json"), report.data)], html_path)
+    html = html_path.read_text(encoding="utf-8")
+    assert "0x08000100" in html
+    assert "0000000000000080" in html
+
+
 def test_example_exports_preserve_json_and_group_recovery_states(tmp_path):
     data = json.loads(EXAMPLE.read_text())
     before = copy.deepcopy(data)

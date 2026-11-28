@@ -3840,6 +3840,7 @@ def export_reproducer(
             },
             "recovery_config": recovery_cfg,
             "failure_explanation": (target.row or {}).get("failure_explanation"),
+            "marginal_operations": (target.row or {}).get("marginal_operations"),
         }
         state_json_path = state_dir / "persistent_state.json"
         state_json_path.write_text(

@@ -56,6 +56,11 @@ def junit_report(runs):
                 case.set("operation_kind", op_kind)
             if isinstance(row.get("mram_fault_evidence"), dict):
                 case.set("fault_evidence", json.dumps(row["mram_fault_evidence"], sort_keys=True))
+            if isinstance(row.get("marginal_operations"), dict):
+                case.set(
+                    "marginal_operations",
+                    json.dumps(row["marginal_operations"], sort_keys=True),
+                )
             if isinstance(row.get("fault_snapshot"), dict):
                 case.set("fault_snapshot", json.dumps(row["fault_snapshot"], sort_keys=True))
             elapsed = point_time(point.row)

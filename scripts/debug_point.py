@@ -2345,6 +2345,9 @@ def run_debug(
             if isinstance(result, list):
                 result = result[0]
             annotate_result_checks([result], target.profile, repo_root=repo_root)
+            marginal_evidence = (target.row or {}).get("marginal_operations")
+            if isinstance(marginal_evidence, dict):
+                result["marginal_operations"] = marginal_evidence
             result["gdb_command"] = gdb_cmd_str
             if output is not None:
                 out_path = Path(output).expanduser().resolve()

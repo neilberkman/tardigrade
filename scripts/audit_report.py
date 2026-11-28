@@ -347,6 +347,9 @@ def categorize_failure(
         erase_trace = mram_evidence.get("erase_trace")
         if isinstance(erase_trace, list):
             payload["mram_fault_evidence"]["erase_trace_events"] = len(erase_trace)
+    marginal_evidence = result.get("marginal_operations")
+    if isinstance(marginal_evidence, dict):
+        payload["marginal_operations"] = marginal_evidence
     snapshot = result.get("fault_snapshot")
     if isinstance(snapshot, dict):
         payload["fault_snapshot"] = snapshot
@@ -1018,7 +1021,12 @@ def summarize_runtime_sweep(
     for result in injected_with_infrastructure:
         evidence = result.get("mram_fault_evidence")
         snapshot = result.get("fault_snapshot")
-        if not isinstance(evidence, dict) and not isinstance(snapshot, dict):
+        marginal = result.get("marginal_operations")
+        if (
+            not isinstance(evidence, dict)
+            and not isinstance(snapshot, dict)
+            and not isinstance(marginal, dict)
+        ):
             continue
         effective_outcome, _ = _effective_boot_result(result)
         ev_op_kind = (
@@ -1089,6 +1097,19 @@ def summarize_runtime_sweep(
                 item["closest_declared_image"] = closest.get("name")
                 item["differing_bytes"] = closest.get("differing_bytes")
                 item["differing_ranges"] = closest.get("differing_ranges")
+        if isinstance(marginal, dict):
+            item["marginal_operations"] = marginal
+            operations = marginal.get("operations") or []
+            first_operation = operations[0] if operations else {}
+            if isinstance(first_operation, dict):
+                item["program_width"] = first_operation.get("width")
+                item["pre_program_bytes"] = first_operation.get(
+                    "pre_operation_bytes"
+                )
+                item["post_fault_bytes"] = first_operation.get("decayed_bytes")
+                item["decay_trigger"] = first_operation.get("decay_trigger")
+                item["decayed_at"] = first_operation.get("decayed_at")
+                item["ecc_words"] = first_operation.get("ecc_words")
         fault_evidence.append(item)
     if fault_evidence:
         summary["fault_evidence"] = fault_evidence

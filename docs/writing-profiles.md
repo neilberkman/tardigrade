@@ -1554,6 +1554,92 @@ The partial-bit selection mixes `torn_word_seed`, the program or erase index, th
 The string form applies one outcome to all cuts. The list form uses the same SplitMix64 per-point draw and positive integer weights as `mram_torn_word`. A listed outcome is recorded as `torn_word` on every non-control result and copied into `failures[]` and `fault_evidence[]`; phase-two compound results record `p1_torn_word` and `p2_torn_word`. `TORN_WORD_CHOICES`, `TORN_WORD`, and `TORN_WORD_SEED` are the corresponding Robot variables.
 
 `torn_word` and `mram_torn_word` are mutually exclusive. Use `mram_torn_word` for MRAM and its existing ECC-specific outcomes. The loader rejects `torn_word` on an MRAM platform and on a readable platform description without a supported flash peripheral. Runtime setup also refuses an explicitly selected outcome if the resolved peripheral does not expose `TornWordMode`; trace replay deliberately uses the Python path because the native replay engine implements only the historical `fixed` result. Omitting `torn_word` emits no new Robot variables and preserves existing plans and results.
+
+### Completed marginal operations and delayed decay
+
+`marginal_operations` is an opt-in execute-mode model for a program or erase
+that completed while the supply was inside a low-voltage window before a cut.
+The firmware reads the completed value and can verify it in the same boot. The
+selected cells change only when the configured later trigger is reached.
+
+```yaml
+fault_sweep:
+  evaluation_mode: execute
+  fault_types: [power_loss]
+  points: [w[41]]
+  boot_cycles: 2
+  marginal_operations:
+    window_us: 75
+    bit_fraction: 0.125
+    decay: next_reset       # or {boots: 2} or {retention_us: 5000000}
+    seed: 1234
+    direction: auto         # NOR: program -> erased, erase -> pre-erase data
+```
+
+The ordinary point selector names the completed operation nearest the cut.
+`w[N]` selects program operation `N`; `e[N]` selects erase operation `N` and
+requires erase points to be enabled as usual. The model places completion
+halfway through the configured interval before the cut and records the named
+selector, distance before the cut, and whether it is inside the window. That
+placement is a modelling choice, not a measured device timing. The runtime
+also records the selected operation, configured window, pre-operation and
+completed bytes, selected bit positions, trigger, actual decay event, ECC word
+classification, immediate verification result, and every later boot
+observation under `marginal_operations`. JSON keeps the complete block. JUnit
+adds it to the point, SARIF adds it to the affected-point properties, HTML
+renders it in the fault-evidence table, `tardigrade debug` returns the same
+point record, and an exported reproducer copies it into
+`state/persistent_state.json`.
+
+`bit_fraction` is in `(0, 1]`. At least one eligible bit changes when the
+selected operation has an eligible transition. The seed, operation kind,
+operation index, address, and configured fraction determine the selected bits;
+point order and sharding do not. For the `boots` trigger, `boot_cycles` must
+reach the requested boot. Retention time advances Renode's emulated clock, not
+host wall time.
+
+The loader refuses state evaluation, distinct-state/recovery-state search,
+writeback durability, compound or non-power-loss fault types, and combinations
+with interrupted-operation outcomes. Trace replay is bypassed in favor of the
+live execute path, because a replay snapshot has no same-boot verification or
+emulated-clock interval. A selected operation that is overwritten later in
+the same boot is also refused; select the final operation for that storage
+span. MRAM requires an explicit direction taken from that part's documentation,
+and one-time-programmable memory is not supported.
+
+On STM32L4, one changed bit in a 64-bit double word uses the existing
+correctable marker and `FLASH_ECCR.ECCC`/ECC interrupt path. Two or more use
+the existing uncorrectable marker and `FLASH_ECCR.ECCD`/NMI path. Other
+backends return the deterministically decayed bytes normally.
+
+#### Manufacturer statements and modelling choices
+
+The following facts come from manufacturer documents:
+
+- Nordic documents that nRF52840 erased bits are `1`, programming can only
+  move them to `0`, and an incomplete partial erase leaves page bits undefined.
+  See the [nRF52840 NVMC product specification](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/nvmc.html).
+- ST lists voltage instability during programming as a contributor to flash
+  failure. It also documents that resetting a disturbed flash write can
+  produce ECC errors, with multi-bit errors easier to reproduce than a
+  consistent single-bit error. See
+  [AN5342, ECC testing in flash memory](https://www.st.com/content/st_com/en/technical-documents/an5342--how-to-use-error-correction-code-ecc-management-for-internal-memories-protection-on-stm32-mcus-stmicroelectronics_asset/chunk-003-topic-an5342-test-ecc-flash.html).
+- ST cautions that hardware ECC is intended for wear errors and does not
+  reliably identify interrupted program or erase operations. See
+  [AN4894, high-cycle flash data](https://www.st.com/content/st_com/en/technical-documents/an4894-how-to-use-eeprom-emulation-on-stm32-mcus-stmicroelectronics_asset/chunk-003-topic-an4894-high-cycle-data-area-of-flash-memory.html).
+- Nordic specifies retention and endurance limits, but not a per-bit decay
+  distribution for operation near a supply cut. See the
+  [nRF52840 absolute maximum ratings](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/abs_max_ratings.html).
+
+Everything else in this feature is explicitly a modelling choice: the window
+selects the named operation instead of simulating an analog voltage waveform;
+the value reads correctly until the trigger; the configured fraction is
+rounded up; eligible bits are sampled deterministically; NOR program decay
+moves toward erased data while marginal erase restores pre-erase data; reset,
+boot-count, and retention triggers are discrete; and changed-bit count selects
+the STM32L4 ECC path. These choices are fault-campaign controls, not claimed
+device failure probabilities or retention predictions.
+
 ### Trace-replay live cross-checks
 
 ```yaml

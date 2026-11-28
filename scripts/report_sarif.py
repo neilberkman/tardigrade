@@ -61,6 +61,8 @@ def sarif_run(run, root):
                 )
             if isinstance(row.get("mram_fault_evidence"), dict):
                 record["mram_fault_evidence"] = row["mram_fault_evidence"]
+            if isinstance(row.get("marginal_operations"), dict):
+                record["marginal_operations"] = row["marginal_operations"]
             if isinstance(row.get("fault_snapshot"), dict):
                 record["fault_snapshot"] = row["fault_snapshot"]
             explanation = row.get("failure_explanation")
