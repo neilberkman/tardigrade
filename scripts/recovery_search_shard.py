@@ -6,8 +6,6 @@
 This module also runs inside Renode's IronPython.
 """
 
-import copy
-
 from recovery_search import (
     RecoverySearchError,
     RecoveryStateExplorer,
@@ -53,7 +51,7 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
         # The budget preview belongs to this report. Resume starts at the
         # durable cursor and records these edges once as it actually reaches them.
         if preview and self._preview_evidence is None:
-            self._preview_evidence = copy.deepcopy(self._evidence)
+            self._preview_evidence = {"roots": [], "expansions": {}}
         evidence = self._preview_evidence if preview else self._evidence
         if parent is None:
             if visit:
@@ -168,11 +166,26 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
         self._second_seen = set(shard["second_seen"])
         self._foreign = set(shard["foreign"])
 
+    def _reported_expansion(self, index):
+        empty = {"edges": [], "excluded_by_address": 0, "excluded_by_fault_type": 0}
+        actual = self._evidence["expansions"].get(str(index), empty)
+        projected = (self._preview_evidence or {}).get("expansions", {}).get(str(index))
+        if projected is None:
+            return actual
+        reported = {
+            "edges": actual["edges"] + projected["edges"],
+            "excluded_by_address": actual["excluded_by_address"] + projected["excluded_by_address"],
+            "excluded_by_fault_type": actual["excluded_by_fault_type"] + projected["excluded_by_fault_type"],
+        }
+        if "peer_edges" in actual or "peer_edges" in projected:
+            reported["peer_edges"] = actual.get("peer_edges", []) + projected.get("peer_edges", [])
+        return reported
+
     def run(self, on_progress=None, preflight_exhausted=False):
+        self._preview_evidence = None
         results, summary = super(ShardedRecoveryStateExplorer, self).run(
             on_progress, preflight_exhausted
         )
-        evidence = self._preview_evidence or self._evidence
         results = [dict(row) for row in results]
         for index, row in enumerate(results):
             if row.get("corpus_replay_step"):
@@ -180,9 +193,7 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
             if row["recovery_state_search"]["generation"] == self.max_cuts:
                 row["shard_depth_excluded"] = self._eligible_count(self._traces[index])
             else:
-                row["shard_expansion"] = evidence["expansions"].get(str(index), {
-                    "edges": [], "excluded_by_address": 0, "excluded_by_fault_type": 0,
-                })
+                row["shard_expansion"] = self._reported_expansion(index)
         gen1_rows = [
             row
             for row in results
@@ -198,6 +209,7 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
             "shard_index": self.shard_index, "shard_count": self.shard_count,
             "max_cuts": self.max_cuts, "max_new_states": self.budget.max_new_states,
             "cross_check_every": 0 if self.cross_check is None else self.cross_check_every,
-            "roots": evidence["roots"], "cross_checks": evidence["cross_checks"],
+            "roots": self._evidence["roots"] + (self._preview_evidence or {}).get("roots", []),
+            "cross_checks": self._evidence["cross_checks"],
         }
         return results, summary

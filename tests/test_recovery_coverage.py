@@ -875,3 +875,30 @@ def test_search_report_attributes_first_hit_in_visit_order():
     first = report["functions"][0]["first_reached_by"]
     assert (first["boot_index"], first["state_identity"]) == (1, "earlier")
     assert rows[0]["recovery_state_search"]["state_identity"] == "later"
+
+
+def test_search_report_preserves_partial_frontier_projection():
+    projection = {
+        "complete": False,
+        "stopped_reason": "time_limit",
+        "expansion_steps": 17,
+        "candidates_examined": 23,
+    }
+    scope = {
+        "enabled": True,
+        "mechanism": "oneshot_address_hooks",
+        "probe_pcs": [],
+        "basic_blocks": [],
+        "functions": [],
+        "lines": [],
+    }
+    report = summarize_recovery_coverage(
+        [],
+        scope,
+        state_search_summary={
+            "stopped_reason": "coverage_plateau",
+            "frontier_projection": projection,
+        },
+    )
+
+    assert report["state_search"]["frontier_projection"] == projection

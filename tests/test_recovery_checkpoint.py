@@ -112,9 +112,7 @@ def test_split_matches_single_including_bounded_counts(first_limit, first_second
     assert first_summary["complete"] is False
     data = saved(first)
     if first_summary["stopped_reason"] == "max_new_states":
-        assert len(set(v[2] for v in data["pending_visits"] + data["computed_frontier"]) - set(boots)) == (
-            first_summary["states_excluded_by_max_new_states"]
-        )
+        assert not data["computed_frontier"]
         assert data["pending_visits"]
 
     second = model(limit=additional, boots=boots, checks=checks)

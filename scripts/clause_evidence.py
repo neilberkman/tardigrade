@@ -90,6 +90,8 @@ def _coverage(sweep):
                 "states_excluded_by_wall_time", "states_excluded_by_coverage_plateau",
             ) if _count(search.get(field)) is not None
         }
+        if "frontier_projection" in search:
+            coverage["state_search"]["frontier_projection"] = search["frontier_projection"]
     return coverage
 
 

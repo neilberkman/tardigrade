@@ -41,6 +41,12 @@ def ordered_shards(reports):
         index, count = shard.get("shard_index"), shard.get("shard_count")
         if type(count) is not int or count < 2 or type(index) is not int or not 0 <= index < count:
             raise ValueError(f"invalid shard_index {index} for shard_count {count}")
+        search = ((report.get("summary") or {}).get("runtime_sweep") or {}).get("recovery_state_search") or {}
+        if (search.get("frontier_projection") or {}).get("complete") is False:
+            raise ValueError(
+                f"shard {index} has an incomplete frontier projection. "
+                "Resume with more budget or rerun the shard before merging."
+            )
         for field in INPUTS:
             value = shard.get(field)
             if field != "shard_count" and (not isinstance(value, str) or not value.strip()):

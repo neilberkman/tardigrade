@@ -321,6 +321,23 @@ def test_boot_limit_projects_the_frontier_without_disturbing_the_order():
     assert resumed_summary == complete
 
 
+def test_write_site_projection_does_not_persist_preview_snapshots(monkeypatch):
+    monkeypatch.setattr(
+        recovery_search, "_FRONTIER_PROJECTION_MAX_STEPS", 2, raising=False
+    )
+    explorer, _booted = _explorer("write_site", max_new_states=1)
+    _rows, summary = explorer.run()
+
+    assert summary["frontier_projection"] == {
+        "complete": False,
+        "stopped_reason": "step_limit",
+        "expansion_steps": 2,
+        "candidates_examined": 3,
+    }
+    checkpoint = explorer.checkpoint({})
+    assert checkpoint["computed_frontier"] == []
+
+
 @pytest.mark.parametrize("split_at", [2, 3, 11, 12, 13, 37])
 def test_write_site_checkpoint_resume_matches_an_uninterrupted_search(split_at):
     total = 90

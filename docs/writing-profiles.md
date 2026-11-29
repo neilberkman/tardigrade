@@ -2507,6 +2507,26 @@ counts operations matching both the recovery fault types and address ranges.
 A full run reports these counts for every first-cut state it actually booted,
 even when a limit stops the search partway through that trace.
 
+After a `max_new_states` or `coverage_plateau` stop, the report counts the
+pending candidates and previews up to 4,096 more expansion steps. It stops
+previewing after two seconds or at the search wall deadline, whichever comes
+first, checked between steps. A step can visit a candidate, filter out an
+operation, or discard a depth-limited trace. The preview keeps candidate
+identities for deduplication and releases their snapshots as it goes. The
+search cursor, canonical boot results and counters saved for resume come
+from the search itself.
+
+If the preview stops with trace frames remaining, `frontier_projection`
+reports `complete: false`, `stopped_reason` (`step_limit` or `time_limit`),
+`expansion_steps`, and `candidates_examined` (including the pending visits).
+The corresponding `states_excluded_by_*` counter counts distinct unseen
+identities in that inspected portion. `unique_states_seen`, computed and
+reused state counters, recovery operation counters and derived point counts
+are lower bounds for the known frontier in this case. Projected
+`equivalent_chains` and `equivalent_first_cuts` cover the inspected portion.
+The full trace counts, boot counts and executed coverage retain their usual
+meaning. A wall-time stop counts the pending visits without expanding frames.
+
 A completed plan has `stopped_reason: plan_complete`. Its `generation_two_plan`
 totals and its trace rows include the following counts.
 
@@ -2561,6 +2581,10 @@ digests, Tardigrade commit, running Renode build and shard count. It requires
 one report per index and rejects conflicting outcomes for a persistent state.
 It follows the recorded candidate edges using the configured order, restores
 equivalent chains and applies the original state budget to the union.
+It rejects a shard with `frontier_projection.complete: false` because some
+candidate edges are missing. Continue or rerun that shard until its report
+has sufficient frontier evidence. Resumed shards still require matching
+cumulative budgets.
 `summary.runtime_sweep.recovery_state_search` contains the search counts.
 The merged main runtime sweep includes one copy of the ordinary points.
 The output records which shards hit a bound in
@@ -2956,13 +2980,11 @@ When `recovery_coverage` is enabled on a `state_search` campaign:
     the search stops with `stopped_reason: "coverage_plateau"` (already-seen
     candidates at the head of `_pending` can still attach as `equivalent_chains`
     before the next unseen state triggers the stop).
-  - When stopped on `"coverage_plateau"`, remaining frames in `_frames` are
-    preview-expanded without advancing the checkpoint cursor so known frontier
-    states attach to `equivalent_chains` and unseen frontier states are counted
-    in `states_excluded_by_coverage_plateau` (with
-    `unexpanded_states_at_coverage_plateau` recording the remaining frame
-    count). The search summary sets `complete: false`, and the report verdict is
-    `INCONCLUSIVE -- state search stopped on coverage_plateau`.
+  - The bounded frontier preview counts distinct unseen identities it inspects
+    in `states_excluded_by_coverage_plateau`. The counter
+    `unexpanded_states_at_coverage_plateau` records the remaining frame count
+    when the search stopped. The search summary sets `complete: false`, and the
+    report verdict is `INCONCLUSIVE -- state search stopped on coverage_plateau`.
 
 ##### How `best_first` ordering works
 
@@ -3292,7 +3314,8 @@ Top-level `recovery_coverage` fields:
 - `state_search` (present when `recovery_state_search` ran): echoes `order`,
   `max_boots_without_new_coverage`, `stopped_reason`, `states_booted`,
   `coverage_units_reached`, `boots_reaching_new_coverage`, and
-  `states_excluded_by_coverage_plateau`.
+  `states_excluded_by_coverage_plateau`. Includes `frontier_projection` when
+  the frontier preview was partial.
 
 Annotated excerpt from a real run of
 `examples/phase2_mram_parity/profile_state_search_coverage.yaml`, recorded

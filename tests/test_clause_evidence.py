@@ -173,9 +173,24 @@ def test_limited_search_reports_its_stopping_reason_and_excluded_states():
     report = audit()
     sweep = report["summary"]["runtime_sweep"]
     sweep["campaign_complete"] = sweep["campaign_integrity"]["complete"] = False
-    sweep["recovery_state_search"] = {"complete": False, "stopped_reason": "max_new_states",
-                                      "states_booted": 2, "states_excluded_by_max_new_states": 3}
+    projection = {
+        "complete": False,
+        "stopped_reason": "step_limit",
+        "expansion_steps": 4096,
+        "candidates_examined": 4156,
+    }
+    sweep["recovery_state_search"] = {
+        "complete": False,
+        "stopped_reason": "max_new_states",
+        "states_booted": 2,
+        "states_excluded_by_max_new_states": 3,
+        "frontier_projection": projection,
+    }
     campaign = clause_evidence(report)["clauses"][0]["campaigns"][0]
     assert campaign["gaps"] == ["Recovery state search stopped at max_new_states."]
-    assert campaign["campaign_coverage"]["state_search"] == {"states_booted": 2, "states_excluded_by_max_new_states": 3}
+    assert campaign["campaign_coverage"]["state_search"] == {
+        "states_booted": 2,
+        "states_excluded_by_max_new_states": 3,
+        "frontier_projection": projection,
+    }
     assert campaign["points_evaluated"] == 0

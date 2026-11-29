@@ -1733,6 +1733,10 @@ def summarize_recovery_coverage(results, scope, state_search_summary=None):
                 "states_excluded_by_coverage_plateau", 0
             ),
         }
+        if "frontier_projection" in state_search_summary:
+            report["state_search"]["frontier_projection"] = state_search_summary[
+                "frontier_projection"
+            ]
     return report
 
 

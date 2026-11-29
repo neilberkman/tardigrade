@@ -138,6 +138,16 @@ def test_merge_generation_two_sample_ordinal_matches_single():
             assert merged["summary"]["runtime_sweep"]["recovery_state_search"] == summary
 
 
+def test_merge_refuses_truncated_frontier_evidence(monkeypatch):
+    import recovery_search
+    from merge_state_search import merge_reports
+
+    monkeypatch.setattr(recovery_search, "_FRONTIER_PROJECTION_MAX_STEPS", 1, raising=False)
+    reports = [model(i, limit=1) for i in range(4)]
+    with pytest.raises(ValueError, match="shard 0 has an incomplete frontier projection"):
+        merge_reports(reports)
+
+
 def test_one_runner_wall_limit_makes_union_incomplete():
     from merge_state_search import merge_reports
 

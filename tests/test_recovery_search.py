@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import sys
+import tracemalloc
 
 import pytest
 
@@ -10,6 +11,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import recovery_search  # noqa: E402
 from recovery_search import (  # noqa: E402
     RecoverySearchError,
     RecoveryStateExplorer,
@@ -1020,6 +1022,92 @@ def test_explorer_calls_periodic_cross_check_and_honors_boot_limit():
     assert summary["cross_checks_run"] == summary["cross_checks_passed"] == 0
     assert summary["states_excluded_by_max_new_states"] == 1
     assert summary["stopped_reason"] == "max_new_states"
+
+
+def _projection_explorer(values, **options):
+    trace = merge_operation_traces([
+        {"write_index": i, "offset": 0, "width": 4, "value": value}
+        for i, value in enumerate(values, 1)
+    ], [])
+    return RecoveryStateExplorer(
+        PersistentState.from_bytes(b"\xff" * 4096), trace, range(len(trace)), 2,
+        options.pop("max_new_states", 1), options.pop("max_wall_time_s", 30),
+        options.pop("clock", lambda: 0),
+        lambda *_: ({"boot_outcome": "success", "recovery_coverage": {"executed_pcs": []}}, ()),
+        backend_kind="mram", torn_word_mode="programmed", **options
+    )
+
+
+def test_wide_frontier_projection_stays_below_memory_bound():
+    explorer = _projection_explorer(range(1, 12001))
+    tracemalloc.start()
+    try:
+        explorer.run()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 16 * 1024 * 1024, "exploration and projection peak: {} bytes".format(peak)
+
+
+@pytest.mark.parametrize("stop,field,options", [
+    ("max_new_states", "states_excluded_by_max_new_states", {}),
+    ("coverage_plateau", "states_excluded_by_coverage_plateau", {
+        "order": "coverage_guided", "max_new_states": 10,
+        "max_boots_without_new_coverage": 1,
+    }),
+])
+def test_truncated_frontier_reports_only_examined_candidates(monkeypatch, stop, field, options):
+    monkeypatch.setattr(recovery_search, "_FRONTIER_PROJECTION_MAX_STEPS", 2, raising=False)
+    explorer = _projection_explorer([1, 2, 1, 2, 3], **options)
+    rows, summary = explorer.run()
+
+    assert summary["frontier_projection"] == {
+        "complete": False, "stopped_reason": "step_limit", "expansion_steps": 2,
+        "candidates_examined": 3,
+    }
+    assert summary["stopped_reason"] == stop
+    assert not summary["complete"]
+    assert summary[field] == 1
+    assert summary["unique_states_seen"] == 2
+    assert summary["states_computed"] == 4
+    assert summary["states_reused"] == summary["program_first_states_reused"] == 2
+    assert summary["states_booted"] == 1
+    equivalent = rows[0]["recovery_state_search"]["equivalent_chains"]
+    assert [chain["cuts"][0]["operation_index"] for chain in equivalent] == [2]
+    assert summary["first_cut_traces"][0]["equivalent_first_cuts"] == [equivalent[0]["cuts"][0]]
+    assert rows[0]["recovery_state_search_summary"] == summary
+
+    checkpoint = explorer.checkpoint({})
+    assert [visit[:2] for visit in checkpoint["pending_visits"]] == [[None, 1]]
+    assert [frame[:2] for frame in checkpoint["trace_queue"]] == [[None, 2]]
+    assert not checkpoint["computed_frontier"]
+    assert "frontier_projection" not in checkpoint["counters"]
+    assert checkpoint["counters"]["states_computed"] == 2
+    assert checkpoint["counters"]["states_reused"] == 0
+    assert not checkpoint["results"][0]["recovery_state_search"].get("equivalent_chains")
+
+
+@pytest.mark.parametrize("wall_budget", [1, 30])
+def test_frontier_projection_observes_its_time_and_search_deadline(monkeypatch, wall_budget):
+    monkeypatch.setattr(recovery_search, "_FRONTIER_PROJECTION_MAX_SECONDS", 2, raising=False)
+    now = [0]
+    explorer = _projection_explorer(range(1, 10), clock=lambda: now[0], max_wall_time_s=wall_budget)
+    expand = explorer._expand
+
+    def timed_expand(frames, selected, counts, preview=False):
+        result = expand(frames, selected, counts, preview)
+        now[0] += int(preview)
+        return result
+
+    monkeypatch.setattr(explorer, "_expand", timed_expand)
+    _, summary = explorer.run()
+    steps = min(wall_budget, 2)
+    assert summary["frontier_projection"] == {
+        "complete": False, "stopped_reason": "time_limit", "expansion_steps": steps,
+        "candidates_examined": steps + 1,
+    }
+    assert summary["elapsed_s"] == 0
+    assert explorer.checkpoint({})["elapsed_s"] == 0
 
 
 def test_explorer_cross_checks_only_unique_states_that_will_be_booted():

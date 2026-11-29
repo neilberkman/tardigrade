@@ -30,6 +30,8 @@ SUPPORTED_SEARCH_ORDERS = ("breadth_first", "coverage_guided", "best_first", "wr
 # Orders that may boot a deeper state before a shallower one.
 GENERATION_INTERLEAVING_ORDERS = ("best_first", "write_site")
 REGION_TIERS = ("metadata", "boundary", "bulk")
+_FRONTIER_PROJECTION_MAX_STEPS = 4096
+_FRONTIER_PROJECTION_MAX_SECONDS = 2.0
 
 try:
     _string_types = (basestring,)
@@ -2355,9 +2357,7 @@ class RecoveryStateExplorer(object):
                     erase_fill=self.erase_fill, corruption_seed=self.corruption_seed,
                     total_erases=erases, page_size=self.page_size, program_unit=self.program_unit,
                 )
-            if preview:
-                self._computed_frontier[key] = candidate
-            else:
+            if not preview:
                 self._computed_frontier.pop(key, None)
             return parent, index, candidate
 
@@ -2427,9 +2427,7 @@ class RecoveryStateExplorer(object):
                         page_size=self.page_size,
                         program_unit=self.program_unit,
                     )
-            if preview:
-                self._computed_frontier[key] = candidate
-            else:
+            if not preview:
                 self._computed_frontier.pop(key, None)
             return parent, index, candidate
 
@@ -2503,9 +2501,7 @@ class RecoveryStateExplorer(object):
         self._last_expanded_index = index
         if not self._selected(op, False, selected, counts):
             return None
-        if preview:
-            self._computed_frontier[key] = candidate
-        else:
+        if not preview:
             self._computed_frontier.pop(key, None)
         return parent, index, candidate
 
@@ -2746,9 +2742,7 @@ class RecoveryStateExplorer(object):
                 walker = self._get_prefix_walker(parent, base_state)
                 prefix, erases = walker.state_at(index)
                 candidate = self._interrupted_state(prefix, op, chain, erases)
-        if preview:
-            self._computed_frontier[key] = candidate
-        else:
+        if not preview:
             self._computed_frontier.pop(key, None)
         return candidate
 
@@ -3767,6 +3761,67 @@ class RecoveryStateExplorer(object):
                     "comparison": comparison,
                 }
 
+    def _omitted_visits(self, reason, selected, summary):
+        for visit in self._pending:
+            yield visit
+        if reason not in ("max_new_states", "coverage_plateau"):
+            return
+
+        # The report can inspect a prefix of the frontier without consuming
+        # the checkpoints' visits, trace cursors or already computed states.
+        frames = deque(self._frames)
+        deadline = min(
+            self.budget.max_wall_time_s,
+            self._elapsed + _FRONTIER_PROJECTION_MAX_SECONDS,
+        )
+        steps = 0
+        candidates = len(self._pending)
+        last_expanded = (self._last_expanded_parent, self._last_expanded_index)
+        try:
+            while (
+                frames
+                and steps < _FRONTIER_PROJECTION_MAX_STEPS
+                and self.budget.wall_time_s() < deadline
+            ):
+                steps += 1
+                visit = self._expand(frames, selected, summary, preview=True)
+                if visit is not None:
+                    candidates += 1
+                    yield visit
+        finally:
+            self._last_expanded_parent, self._last_expanded_index = last_expanded
+        if frames:
+            summary["frontier_projection"] = {
+                "complete": False,
+                "stopped_reason": (
+                    "step_limit" if steps >= _FRONTIER_PROJECTION_MAX_STEPS else "time_limit"
+                ),
+                "expansion_steps": steps,
+                "candidates_examined": candidates,
+            }
+
+    def _project_omitted_frontier(self, reason, selected, summary):
+        omitted = set()
+        results = self.results
+        by_id = None
+        for parent, index, state in self._omitted_visits(reason, selected, summary):
+            if by_id is None:
+                results = [
+                    dict(r, recovery_state_search=copy.deepcopy(r["recovery_state_search"]))
+                    for r in results
+                ]
+                by_id = dict((r["recovery_state_search"]["state_identity"], r) for r in results)
+            identity = state.identity_hex()
+            if identity in omitted or identity in self._seen:
+                operations, prefix = self._source(parent)
+                chain = prefix + (format_cut(operations[index], self.flash_base),)
+                self._count_reuse(summary, chain)
+                if identity in by_id:
+                    add_equivalent_chain(by_id[identity], chain)
+            else:
+                omitted.add(identity)
+        return results, len(omitted)
+
     def run(self, on_progress=None, preflight_exhausted=False):
         self.budget.started_at = self.budget.clock() - self._prior_elapsed
         if not preflight_exhausted:
@@ -3843,51 +3898,23 @@ class RecoveryStateExplorer(object):
             - int(self._corpus_prior_states_booted)
             - (int(summary["corpus"].get("replay_boots", 0)) if self._reuse_corpus_states else 0),
         )
-        omitted = list(self._pending)
-        if reason in ("max_new_states", "coverage_plateau"):
-            # Count the known frontier for this report without advancing the
-            # durable visit cursor. A later wall stop must see exactly the same
-            # counters and unexpanded parents as an uninterrupted search.
-            frames = deque(self._frames)
-            while frames and not self.budget.wall_expired():
-                visit = self._expand(frames, selected, summary, preview=True)
-                if visit:
-                    omitted.append(visit)
-        known = set(self._seen)
-        results = self.results
-        if omitted:
-            # Project the omitted frontier onto this report only. A subsequent
-            # run accounts for each deferred visit when it reaches that visit.
-            results = [
-                dict(r, recovery_state_search=copy.deepcopy(r["recovery_state_search"]))
-                for r in results
-            ]
-            by_id = dict((r["recovery_state_search"]["state_identity"], r) for r in results)
-            for parent, index, state in omitted:
-                identity = state.identity_hex()
-                if identity in known:
-                    operations, prefix = self._source(parent)
-                    chain = prefix + (format_cut(operations[index], self.flash_base),)
-                    self._count_reuse(summary, chain)
-                    if identity in by_id:
-                        add_equivalent_chain(by_id[identity], chain)
-                known.add(identity)
+        results, omitted_count = self._project_omitted_frontier(reason, selected, summary)
         summary["first_cut_traces"] = rows if self.plan_only else self._first_cut_traces(results)
         summary["complete"] = reason in ("complete", "plan_complete")
         if reason == "max_wall_time_s":
-            summary["states_excluded_by_wall_time"] = len(known) - len(self._seen)
+            summary["states_excluded_by_wall_time"] = omitted_count
             summary["unexpanded_states_at_wall_time"] = len(self._frames)
         elif reason == "max_new_states":
-            summary["states_excluded_by_max_new_states"] = len(known) - len(self._seen)
+            summary["states_excluded_by_max_new_states"] = omitted_count
         elif reason == "coverage_plateau":
-            summary["states_excluded_by_coverage_plateau"] = len(known) - len(self._seen)
+            summary["states_excluded_by_coverage_plateau"] = omitted_count
             summary["unexpanded_states_at_coverage_plateau"] = len(self._frames)
         if self.order == "best_first":
             summary.update(
                 self._compute_tier_and_generation_counts(results, selected)
             )
         summary["stopped_reason"] = reason
-        summary["unique_states_seen"] = len(known)
+        summary["unique_states_seen"] = len(self._seen) + omitted_count
         if self.plan_only:
             summary["generation_two_plan"] = plan
             summary["unique_states_seen"] = plan["recovery_boots_through_generation_two"]
