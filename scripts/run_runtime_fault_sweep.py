@@ -219,13 +219,24 @@ def _bus_load_elf(path):
     _e_phentsize = struct.unpack_from('<H', _elf, 42)[0]
     _e_phnum = struct.unpack_from('<H', _elf, 44)[0]
 
-    def _write_segment(_addr, _seg):
-        _seg = bytearray(_seg)
-        while len(_seg) % 4:
-            _seg.append(0)
-        for _j in range(0, len(_seg), 4):
-            _val = struct.unpack_from('<I', _seg, _j)[0]
-            _bus.WriteDoubleWord(int(_addr) + _j, _val)
+    def _segment_words(_seg):
+        # One unpack for the whole segment. Renode's embedded Python converts
+        # a bytearray to a string on every struct.unpack_from call, so a
+        # per-word unpack costs time proportional to the segment size squared.
+        _seg = bytes(_seg)
+        _tail = len(_seg) % 4
+        if _tail:
+            _seg = _seg + b'\x00' * (4 - _tail)
+        return struct.unpack('<{}I'.format(len(_seg) // 4), _seg)
+
+    def _write_segment(_addr, _words):
+        # Same bus accesses as before: one 32-bit write per word, in address
+        # order, with a final short word zero-padded to four bytes.
+        _cursor = int(_addr)
+        _write_word = _bus.WriteDoubleWord
+        for _val in _words:
+            _write_word(_cursor, _val)
+            _cursor += 4
 
     for _i in range(_e_phnum):
         _off = _e_phoff + _i * _e_phentsize
@@ -238,10 +249,10 @@ def _bus_load_elf(path):
         _p_filesz = struct.unpack_from('<I', _elf, _off + 16)[0]
         if _p_filesz == 0:
             continue
-        _seg = _elf[_p_file_off:_p_file_off + _p_filesz]
-        _write_segment(_p_vaddr, _seg)
+        _words = _segment_words(_elf[_p_file_off:_p_file_off + _p_filesz])
+        _write_segment(_p_vaddr, _words)
         if _p_paddr != _p_vaddr:
-            _write_segment(_p_paddr, _seg)
+            _write_segment(_p_paddr, _words)
     observed_image_loads.add(('bootloader', str(path), None))
 
 
