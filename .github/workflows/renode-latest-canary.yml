@@ -61,7 +61,7 @@ jobs:
             -c requirements-renode-constraints.txt \
             -r "${RUNNER_TEMP}/renode/tests/requirements.txt"
           echo "${RUNNER_TEMP}/renode" >> "${GITHUB_PATH}"
-          "${RUNNER_TEMP}/renode/renode-test" --help >/dev/null
+          python3 scripts/renode_test.py "${RUNNER_TEMP}/renode/renode-test" --help >/dev/null
 
       - name: Install Python dependencies
         run: python3 -m pip install -r requirements.txt
@@ -78,12 +78,12 @@ jobs:
           rm -rf "${report_dir}"
           mkdir -p "${report_dir}"
           mkdir -p "${artifact_dir}"
-          # Renode 1.17.0's portable renode-test appends its own -r $(pwd) after the caller's arguments,
-          # so the run starts in the report directory, where the report is then written on every release.
+          # The 1.17.1 Linux portable launcher drops caller arguments. The
+          # adapter calls its bundled Robot driver with the requested suite.
           set +e
           (
             cd "${report_dir}" &&
-            renode-test \
+            python3 "${GITHUB_WORKSPACE}/scripts/renode_test.py" renode-test \
               -r "${report_dir}" \
               --save-logs always \
               --keep-renode-output \
@@ -155,7 +155,7 @@ jobs:
         run: |
           set -euxo pipefail
           mkdir -p results/renode_latest_canary
-          renode-test --test-timeout 900s --kill-stale-renode-instances --save-logs always --keep-renode-output tests/nvm_peripheral.robot
+          python3 scripts/renode_test.py renode-test --test-timeout 900s --kill-stale-renode-instances --save-logs always --keep-renode-output tests/nvm_peripheral.robot
           python3 scripts/audit_bootloader.py \
             --profile profiles/mcuboot_swap_current.yaml \
             --quick \

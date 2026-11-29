@@ -448,9 +448,9 @@ class TestActionSourceBoundaries(unittest.TestCase):
 
     def test_action_uses_isolated_verified_portable_runtime(self):
         source = (ROOT / "action.yml").read_text(encoding="utf-8")
-        self.assertIn("renode-1.16.1.linux-portable-dotnet.tar.gz", source)
+        self.assertIn("renode-1.17.1.linux-portable.tar.gz", source)
         self.assertIn(
-            "00e113cdbd0f5354cf2f64bbe3f5a070d8958409542fca66e45ac97d982938c0",
+            "ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c",
             source,
         )
         self.assertIn('python3 -m venv "${venv_dir}"', source)
@@ -485,10 +485,11 @@ class TestActionSourceBoundaries(unittest.TestCase):
         source = (
             ROOT / ".github" / "workflows" / "renode-latest-canary.yml"
         ).read_text(encoding="utf-8")
-        # Renode 1.17.0's portable renode-test appends its own -r $(pwd) after the caller's arguments, so the step
-        # runs from the report directory and names the suite by its absolute path.
+        # Running from the report directory also supports older launchers
+        # that override the requested results location with the working directory.
         self.assertIn('cd "${report_dir}" &&', source)
-        self.assertIn("renode-test \\\n              -r \"${report_dir}\"", source)
+        self.assertIn('scripts/renode_test.py" renode-test', source)
+        self.assertIn('-r "${report_dir}"', source)
         self.assertIn('"${GITHUB_WORKSPACE}/tests/nativeaot_runfor_bug.robot"', source)
         self.assertIn('"${report_dir}/robot_output.xml"', source)
         self.assertIn('"${report_dir}/output.xml"', source)
@@ -500,11 +501,11 @@ class TestActionSourceBoundaries(unittest.TestCase):
         workflows = ROOT / ".github" / "workflows"
         for path in workflows.glob("*.yml"):
             source = path.read_text(encoding="utf-8")
-            if "renode-1.16.1.linux-dotnet.tar.gz" not in source:
+            if "renode-1.17.1.linux.tar.gz" not in source:
                 continue
             with self.subTest(workflow=path.name):
                 self.assertIn(
-                    "62629caa331ed4bd4eb7abe13ee2e4834fbcaa70de492db3965fafa4edc5694f",
+                    "d47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe",
                     source,
                 )
                 self.assertIn("action_helpers.py download-renode", source)
@@ -513,9 +514,9 @@ class TestActionSourceBoundaries(unittest.TestCase):
         shared_setup = (
             ROOT / ".github" / "actions" / "setup-oss-validation" / "action.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn("renode-1.16.1.linux-dotnet.tar.gz", shared_setup)
+        self.assertIn("renode-1.17.1.linux.tar.gz", shared_setup)
         self.assertIn(
-            "62629caa331ed4bd4eb7abe13ee2e4834fbcaa70de492db3965fafa4edc5694f",
+            "d47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe",
             shared_setup,
         )
         self.assertIn("action_helpers.py download-renode", shared_setup)

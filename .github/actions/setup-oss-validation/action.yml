@@ -11,7 +11,7 @@ inputs:
     required: false
     default: "false"
   install-renode:
-    description: Install the pinned Renode portable archive and its Python dependencies
+    description: Install the pinned Renode Linux archive and its Python dependencies
     required: false
     default: "true"
   python-requirements:
@@ -31,13 +31,13 @@ inputs:
     required: false
     default: 1252a8cafe9237de27a765376697230368eec21db44dc3f1edeb8d838dabd530
   renode-url:
-    description: Pinned Renode portable archive URL
+    description: Pinned Renode Linux archive URL
     required: false
-    default: https://github.com/renode/renode/releases/download/v1.16.1/renode-1.16.1.linux-dotnet.tar.gz
+    default: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux.tar.gz
   renode-sha256:
-    description: SHA-256 for the pinned Renode portable archive
+    description: SHA-256 for the pinned Renode Linux archive
     required: false
-    default: 62629caa331ed4bd4eb7abe13ee2e4834fbcaa70de492db3965fafa4edc5694f
+    default: d47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe
 
 runs:
   using: composite
@@ -81,7 +81,13 @@ runs:
         echo "$HOME/tools/gcc-arm-none-eabi-8-2018-q4-major/bin" >> "${GITHUB_PATH}"
         "$HOME/tools/gcc-arm-none-eabi-8-2018-q4-major/bin/arm-none-eabi-gcc" --version
 
-    - name: Install Renode portable
+    - name: Install .NET for Renode
+      if: inputs.install-renode == 'true'
+      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+      with:
+        dotnet-version: '10.0.x'
+
+    - name: Install Renode
       if: inputs.install-renode == 'true'
       shell: bash
       env:
@@ -89,7 +95,7 @@ runs:
         RENODE_SHA256: ${{ inputs.renode-sha256 }}
       run: |
         set -euxo pipefail
-        tarball="${RUNNER_TEMP}/renode-portable.tar.gz"
+        tarball="${RUNNER_TEMP}/renode.tar.gz"
         python3 scripts/action_helpers.py download-renode \
           --url "${RENODE_URL}" --sha256 "${RENODE_SHA256}" --output "${tarball}"
         mkdir -p "${RUNNER_TEMP}/renode"

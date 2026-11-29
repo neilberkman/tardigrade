@@ -25,6 +25,7 @@ from fault_classification import (
 )
 from layout_validation import LayoutValidationError, validate_load_plan
 from point_counts import build_point_counts, render_point_counts_text
+from renode_test import renode_test_command
 
 
 PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -782,7 +783,7 @@ def run_fault_batch(
     process_timeout = max(120.0, 120.0 + len(ordered_points) * wall_timeout_s)
     try:
         proc = subprocess.run(
-            cmd,
+            renode_test_command(cmd),
             cwd=str(repo_root),
             capture_output=True,
             text=True,

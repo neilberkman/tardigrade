@@ -85,7 +85,7 @@ if [[ "$mode" == "docker" ]]; then
     echo "ERROR: Docker was not found" >&2
     exit 2
   fi
-  image="${TARDIGRADE_DEMO_IMAGE:-tardigrade-demo:1.16.1}"
+  image="${TARDIGRADE_DEMO_IMAGE:-tardigrade-demo:1.17.1}"
   container_prefix="${TARDIGRADE_DEMO_CONTAINER_PREFIX:-tardigrade-demo}"
   container="${container_prefix}-$$-${RANDOM}"
   invoking_uid="$(id -u)"

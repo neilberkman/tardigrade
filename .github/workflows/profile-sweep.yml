@@ -29,8 +29,8 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
-      RENODE_URL: https://github.com/renode/renode/releases/download/v1.16.1/renode-1.16.1.linux-dotnet.tar.gz
-      RENODE_SHA256: 62629caa331ed4bd4eb7abe13ee2e4834fbcaa70de492db3965fafa4edc5694f
+      RENODE_URL: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux.tar.gz
+      RENODE_SHA256: d47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe
       PYTHONUNBUFFERED: "1"
 
     steps:
@@ -38,10 +38,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Renode portable
+      - name: Install .NET for Renode
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install Renode
         run: |
           set -euxo pipefail
-          tarball="${RUNNER_TEMP}/renode-portable.tar.gz"
+          tarball="${RUNNER_TEMP}/renode.tar.gz"
           python3 scripts/action_helpers.py download-renode \
             --url "${RENODE_URL}" --sha256 "${RENODE_SHA256}" --output "${tarball}"
           mkdir -p "${RUNNER_TEMP}/renode"

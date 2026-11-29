@@ -18,12 +18,12 @@ inputs:
   renode-url:
     description: Renode portable tarball URL
     required: false
-    default: https://github.com/renode/renode/releases/download/v1.16.1/renode-1.16.1.linux-portable-dotnet.tar.gz
+    default: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz
   renode-sha256:
     description: SHA-256 of the Renode portable tarball
     required: false
-    # Published by renode/renode release metadata for v1.16.1.
-    default: 00e113cdbd0f5354cf2f64bbe3f5a070d8958409542fca66e45ac97d982938c0
+    # SHA-256 of the official Renode 1.17.1 portable archive.
+    default: ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c
   asset-root:
     description: Directory, relative to the caller workspace, used to resolve profile assets
     required: false

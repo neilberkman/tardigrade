@@ -16,8 +16,8 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     env:
-      RENODE_URL: https://github.com/renode/renode/releases/download/v1.17.0/renode-1.17.0.linux-portable.tar.gz
-      RENODE_SHA256: 4ba7c68b59e2447f188ef4b4b112fcccd2802582c460beedceb63b84e5605a5f
+      RENODE_URL: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz
+      RENODE_SHA256: ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -75,7 +75,6 @@ jobs:
       TOOLCHAIN_VERSION: 13.2.1-1.1
       TOOLCHAIN_URL: https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v13.2.1-1.1/xpack-arm-none-eabi-gcc-13.2.1-1.1-linux-x64.tar.gz
       TOOLCHAIN_SHA256: 1252a8cafe9237de27a765376697230368eec21db44dc3f1edeb8d838dabd530
-      RENODE_REVISION: d66b0c2aa3d420408eccecfd1d3bab0fd702a6db
 
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -103,36 +102,38 @@ jobs:
           make -C examples/runtime_self_update
           python3 examples/nxboot_style/gen_nxboot_images.py --output-dir examples/nxboot_style
 
+      - name: Set up pinned Renode and Robot dependencies
+        uses: ./.github/actions/setup-oss-validation
+        with:
+          python-requirements: ''
+
       - name: Install audit dependencies
-        # The Renode action uses its own virtual environment for Robot.
         run: |
           python3 -m venv "$RUNNER_TEMP/repro-bundle-venv"
           audit_python="$RUNNER_TEMP/repro-bundle-venv/bin/python"
+          "$audit_python" -m pip install \
+            -c requirements-renode-constraints.txt \
+            -r "$RUNNER_TEMP/renode/tests/requirements.txt"
           "$audit_python" -m pip install -r requirements.txt
           echo "REPRO_BUNDLE_PYTHON=$audit_python" >> "$GITHUB_ENV"
 
       - name: Run Robot suites in pinned Renode
         timeout-minutes: 40
-        uses: antmicro/renode-test-action@0705567acf04d7b998d7deac1e05d9067d70d901
         env:
           RENODE_TEST: renode-test
-        with:
-          renode-revision: ${{ env.RENODE_REVISION }}
-          renode-arguments: >-
-            --test-timeout 900s
-            --kill-stale-renode-instances
-            --save-logs always
-            --keep-renode-output
-          tests-to-run: |
-            tests/nvm_peripheral.robot
-            tests/generic_nvm_controller.robot
-            tests/flash_timing.robot
-            tests/cmsdk_apb_watchdog.robot
-            tests/write_trace_widths.robot
-            tests/stm32f1_l4_flash.robot
-            tests/external_nvm_peripherals.robot
+        run: |
+          python3 scripts/renode_test.py "$RENODE_TEST" \
+            --test-timeout 900s --kill-stale-renode-instances \
+            --save-logs always --keep-renode-output \
+            --results-dir results/ci_artifacts \
+            tests/nvm_peripheral.robot \
+            tests/generic_nvm_controller.robot \
+            tests/flash_timing.robot \
+            tests/cmsdk_apb_watchdog.robot \
+            tests/write_trace_widths.robot \
+            tests/stm32f1_l4_flash.robot \
+            tests/external_nvm_peripherals.robot \
             tests/export_repro_bundle.robot
-          artifacts-path: results/ci_artifacts
 
       - name: Upload Renode artifacts
         if: always()
@@ -149,8 +150,8 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5]
     env:
-      RENODE_URL: https://github.com/renode/renode/releases/download/v1.16.1/renode-1.16.1.linux-dotnet.tar.gz
-      RENODE_SHA256: 62629caa331ed4bd4eb7abe13ee2e4834fbcaa70de492db3965fafa4edc5694f
+      RENODE_URL: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux.tar.gz
+      RENODE_SHA256: d47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe
       PYTHONUNBUFFERED: "1"
 
     steps:
@@ -158,10 +159,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Renode portable
+      - name: Install .NET for Renode
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install Renode
         run: |
           set -euxo pipefail
-          tarball="${RUNNER_TEMP}/renode-portable.tar.gz"
+          tarball="${RUNNER_TEMP}/renode.tar.gz"
           python3 scripts/action_helpers.py download-renode \
             --url "${RENODE_URL}" --sha256 "${RENODE_SHA256}" --output "${tarball}"
           mkdir -p "${RUNNER_TEMP}/renode"
@@ -237,8 +243,8 @@ jobs:
       TOOLCHAIN_URL: https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v13.2.1-1.1/xpack-arm-none-eabi-gcc-13.2.1-1.1-linux-x64.tar.gz
       TOOLCHAIN_SHA256: 1252a8cafe9237de27a765376697230368eec21db44dc3f1edeb8d838dabd530
       # Cortex-M SYSRESETREQ support is required by this reset-gated fixture.
-      RENODE_URL: https://github.com/renode/renode/releases/download/v1.17.0/renode-1.17.0.linux-portable.tar.gz
-      RENODE_SHA256: 4ba7c68b59e2447f188ef4b4b112fcccd2802582c460beedceb63b84e5605a5f
+      RENODE_URL: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz
+      RENODE_SHA256: ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c
       PYTHONUNBUFFERED: "1"
 
     steps:
@@ -259,7 +265,7 @@ jobs:
       - name: Install pinned Renode and Python dependencies
         run: |
           set -euxo pipefail
-          tarball="${RUNNER_TEMP}/renode-portable.tar.gz"
+          tarball="${RUNNER_TEMP}/renode.tar.gz"
           python3 scripts/action_helpers.py download-renode \
             --url "${RENODE_URL}" --sha256 "${RENODE_SHA256}" --output "${tarball}"
           mkdir -p "${RUNNER_TEMP}/renode"
@@ -270,8 +276,8 @@ jobs:
           python3 -m pip install --user -r requirements.txt
           echo "${RUNNER_TEMP}/renode" >> "${GITHUB_PATH}"
 
-      - name: Load STM32H7 platforms and check RNG and DMA on Renode 1.17.0
-        run: renode-test tests/stm32h7_platforms.robot
+      - name: Load STM32H7 platforms and check RNG and DMA on Renode 1.17.1
+        run: python3 scripts/renode_test.py renode-test tests/stm32h7_platforms.robot
 
       - name: Build runtime self-update fixture
         run: make -C examples/runtime_self_update clean all

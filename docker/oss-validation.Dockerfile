@@ -5,8 +5,8 @@ ARG TARGETARCH
 ARG TOOLCHAIN_VERSION=13.2.1-1.1
 ARG TOOLCHAIN_URL=https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v13.2.1-1.1/xpack-arm-none-eabi-gcc-13.2.1-1.1-linux-x64.tar.gz
 ARG TOOLCHAIN_SHA256=1252a8cafe9237de27a765376697230368eec21db44dc3f1edeb8d838dabd530
-ARG RENODE_URL=https://github.com/renode/renode/releases/download/v1.16.1/renode-1.16.1.linux-portable-dotnet.tar.gz
-ARG RENODE_SHA256=00e113cdbd0f5354cf2f64bbe3f5a070d8958409542fca66e45ac97d982938c0
+ARG RENODE_URL=https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz
+ARG RENODE_SHA256=ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c
 
 RUN test "${TARGETARCH}" = "amd64" || \
     { echo "ERROR: OSS validation supports only linux/amd64 (TARGETARCH=${TARGETARCH})" >&2; exit 1; }
@@ -37,7 +37,10 @@ RUN curl --fail --location --proto '=https' --tlsv1.2 "${RENODE_URL}" -o /tmp/re
     echo "${RENODE_SHA256}  /tmp/renode.tar.gz" | sha256sum -c - && \
     mkdir -p /opt/renode && \
     tar -xzf /tmp/renode.tar.gz -C /opt/renode --strip-components=1 && \
-    rm /tmp/renode.tar.gz
+    rm /tmp/renode.tar.gz && \
+    mv /opt/renode/renode-test /opt/renode/renode-test.release
+
+COPY --chmod=755 scripts/renode_test.py /opt/renode/renode-test
 
 COPY requirements.txt requirements-renode-constraints.txt requirements-oss-build.txt /opt/tardigrade-requirements/
 

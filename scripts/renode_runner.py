@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from boot_outcomes import SUPPORTED_BOOT_OUTCOMES, is_canonical_boot_outcome
 from fault_types import TRACE_REPLAY_WIRE_CODES
 from profile_loader import HeuristicConfig, ProfileConfig, load_profile
+from renode_test import renode_test_command
 
 
 DOCKER_RENODE_PREFIX = "docker://"
@@ -84,7 +85,7 @@ def prepare_renode_command(
 ) -> List[str]:
     """Expand docker://IMAGE renode-test specs into a concrete docker run command."""
     if not renode_test.startswith(DOCKER_RENODE_PREFIX):
-        return base_cmd
+        return renode_test_command(base_cmd)
 
     image = renode_test[len(DOCKER_RENODE_PREFIX):].strip()
     platform = os.environ.get("OTA_RENODE_DOCKER_PLATFORM", "linux/amd64")

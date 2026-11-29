@@ -2,8 +2,8 @@ FROM ubuntu:22.04@sha256:0e0a0fc6d18feda9db1590da249ac93e8d5abfea8f4c3c0c849ce51
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG TARGETARCH
-ARG RENODE_URL=https://github.com/renode/renode/releases/download/v1.16.1/renode-1.16.1.linux-portable-dotnet.tar.gz
-ARG RENODE_SHA256=00e113cdbd0f5354cf2f64bbe3f5a070d8958409542fca66e45ac97d982938c0
+ARG RENODE_URL=https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz
+ARG RENODE_SHA256=ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c
 
 RUN test "${TARGETARCH}" = "amd64" || \
     { echo "ERROR: the demo image requires linux/amd64 (TARGETARCH=${TARGETARCH})" >&2; exit 1; }
