@@ -1,0 +1,60 @@
+schema_version: 1
+id: mcuboot-pr1597
+
+project:
+  name: MCUboot
+  repository: https://github.com/mcu-tools/mcuboot
+  component: boot/bootutil (swap_move)
+  target_board: nucleo_f429zi
+
+bug:
+  title: "swap_move: g_last_idx sector index off-by-one on non-uniform multi-sector image layouts"
+  summary: >
+    PR #1597 (commit 2acc3b6a, parent bfdf934e) changed g_last_idx calculation
+    in swap_move.c for non-uniform multi-sector images.
+  references:
+    - kind: pr
+      id: "PR #1597"
+      url: https://github.com/mcu-tools/mcuboot/pull/1597
+    - kind: commit
+      id: "2acc3b6a"
+      url: https://github.com/mcu-tools/mcuboot/commit/2acc3b6a1c5d4dff19b2e72faecdad2248b1388d
+
+commits:
+  broken: bfdf934e3a9f6e39496f2434817df776ef35247d
+  fixed: 2acc3b6a1c5d4dff19b2e72faecdad2248b1388d
+  environment:
+    - name: zephyr
+      repository: https://github.com/zephyrproject-rtos/zephyr
+      commit: 36940db938a8f4a1e919496793ed439850a221c2
+
+build:
+  reproducible: false
+  script: scripts/bootstrap_mcuboot_matrix_assets.sh
+  command: "MCUBOOT_BOOTSTRAP_SCOPE=pr1597 bash scripts/bootstrap_mcuboot_matrix_assets.sh"
+  broken_assets: []
+  fixed_assets: []
+  unreproducible_reason: >
+    Cannot be reproduced on the pinned Zephyr/STM32F429 target build (documented
+    in docs/mcuboot-differentials.md): the 1-sector 0x3D4C test image never
+    enters the broken g_last_idx > 0 branch, and transplanting 2023 swap_move.c
+    (bfdf934e / 2acc3b6a) onto the pinned MCUboot Zephyr tree passes integer 0
+    as a NULL const struct flash_area * to the current 3-argument
+    boot_read_swap_size(const struct flash_area *fap, uint32_t *swap_size)
+    signature, faulting immediately on any recovery boot in both commits.
+
+profiles: {}
+
+oracle:
+  expected_failure_class: unrecoverable
+  expected_boot_outcomes:
+    - hard_fault
+    - no_boot
+  expected_issue_reasons:
+    - boot_outcome
+  match_on:
+    - cut_index
+  description: >
+    Target build cannot be reproduced without a historical 2023 Zephyr tree
+    matching the 2-argument boot_read_swap_size(int, uint32_t *) ABI and a
+    multi-sector non-uniform STM32F429 image layout.

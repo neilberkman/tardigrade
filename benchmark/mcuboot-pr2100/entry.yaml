@@ -1,0 +1,93 @@
+schema_version: 1
+id: mcuboot-pr2100
+
+project:
+  name: MCUboot
+  repository: https://github.com/mcu-tools/mcuboot
+  component: boot/bootutil (swap_move)
+  target_board: nrf52840dk/nrf52840
+
+bug:
+  title: "swap_move: premature BOOT_STATUS_SOURCE_PRIMARY before swap_size is persisted aborts upgrade on power loss"
+  summary: >
+    Before PR #2100 (commit 2ac79767), swap_status_source() returned
+    BOOT_STATUS_SOURCE_PRIMARY as soon as swap_info and magic were written to
+    the primary slot trailer (writes 3..5 at 0x000F7FF4..0x000F7FFC), before
+    swap_size was written at write 6. A power cut at writes 3..5 causes the
+    recovery boot to read swap_size=0xFFFFFFFF from the primary trailer, abort
+    the resumed upgrade, and boot the old v1.0.0 image (wrong_image). PR #2100
+    (commit 4f393563) requires swap_size to be valid before selecting the
+    primary trailer as the status source.
+  references:
+    - kind: pr
+      id: "PR #2100"
+      url: https://github.com/mcu-tools/mcuboot/pull/2100
+    - kind: commit
+      id: "4f393563"
+      url: https://github.com/mcu-tools/mcuboot/commit/4f3935638e3e4535246ff1372796f7a22880c4d9
+
+commits:
+  broken: 2ac797677ef04aa416a07294ad8ced87e90e8e9f
+  fixed: 4f3935638e3e4535246ff1372796f7a22880c4d9
+  environment:
+    - name: zephyr
+      repository: https://github.com/zephyrproject-rtos/zephyr
+      commit: 36940db938a8f4a1e919496793ed439850a221c2
+
+build:
+  reproducible: true
+  script: scripts/bootstrap_mcuboot_matrix_assets.sh
+  command: "MCUBOOT_BOOTSTRAP_SCOPE=pr2100 bash scripts/bootstrap_mcuboot_matrix_assets.sh"
+  broken_assets:
+    - results/oss_validation/assets/oss_mcuboot_pr2100_broken.elf
+    - results/oss_validation/assets/zephyr_slot0_padded.bin
+    - results/oss_validation/assets/zephyr_slot1_padded.bin
+  fixed_assets:
+    - results/oss_validation/assets/oss_mcuboot_pr2100_fixed.elf
+    - results/oss_validation/assets/zephyr_slot0_padded.bin
+    - results/oss_validation/assets/zephyr_slot1_padded.bin
+
+profiles:
+  default:
+    broken: benchmark/mcuboot-pr2100/default_broken.yaml
+    fixed: benchmark/mcuboot-pr2100/default_fixed.yaml
+    description: >
+      Unassisted single-cut power_loss sweep across the full calibration trace.
+  recovery_state_search:
+    broken: benchmark/mcuboot-pr2100/state_search_broken.yaml
+    fixed: benchmark/mcuboot-pr2100/state_search_fixed.yaml
+    description: >
+      Unwindowed recovery-state search (first_cuts.mode=all, max_cuts=2) across
+      all calibrated write and erase operations under the uniform search limit.
+  coverage_guided:
+    broken: benchmark/mcuboot-pr2100/coverage_guided_broken.yaml
+    fixed: benchmark/mcuboot-pr2100/coverage_guided_fixed.yaml
+    description: >
+      Unwindowed coverage-guided recovery-state search
+      (state_search.order=coverage_guided, first_cuts.mode=all, max_cuts=2)
+      with recovery coverage (mechanism auto) across bootloader functions under the uniform
+      search limit.
+  best_first:
+    broken: benchmark/mcuboot-pr2100/best_first_broken.yaml
+    fixed: benchmark/mcuboot-pr2100/best_first_fixed.yaml
+    description: >
+      Unwindowed best-first recovery-state search
+      (state_search.order=best_first, first_cuts.mode=all, max_cuts=2) without
+      recovery coverage or per-entry region hints under the uniform search
+      limit.
+
+oracle:
+  expected_failure_class: wrong_image
+  expected_boot_outcomes:
+    - wrong_image
+  expected_issue_reasons:
+    - boot_outcome
+  match_on:
+    - cut_chain
+    - cut_index
+    - cut_address
+  description: >
+    At write[3]@0x000F7FF4 (and writes 4..5), the broken build aborts the
+    resumed swap and boots v1.0.0 (boot_outcome=wrong_image,
+    failure_class=wrong_image), while the fixed build resumes the upgrade from
+    the secondary trailer and boots v2.0.0 (boot_outcome=success, 0 issues).

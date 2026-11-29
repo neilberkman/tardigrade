@@ -1,0 +1,94 @@
+schema_version: 1
+id: mcuboot-pr2214
+
+project:
+  name: MCUboot
+  repository: https://github.com/mcu-tools/mcuboot
+  component: boot/bootutil (swap_offset)
+  target_board: nucleo_f429zi
+
+bug:
+  title: "swap_offset: off-by-one sector count in find_last_idx rejects valid upgrade and leaves stale v1.0.0 running"
+  summary: >
+    Before PR #2214 (commit 429e2fea), find_last_idx() in swap_offset returned
+    the number of image sectors instead of the 0-based index of the last image
+    sector. When the staged v2.1.0 image in the secondary slot at offset 0x4000
+    fits exactly before the primary trailer sector (swap size 0x8000 across two
+    16 KiB sectors 0 and 1, with trailer in 64 KiB sector 2), find_last_idx()
+    returns 2 instead of 1, swap_run() rejects the upgrade with "Not enough free
+    space to run swap upgrade", writes only copy_done to the untouched primary
+    slot, and boots v1.0.0 (wrong_image). PR #2214 (commit 90fd59d2) subtracts 1
+    from the sector count in find_last_idx() and completes the swap to v2.1.0.
+  references:
+    - kind: pr
+      id: "PR #2214"
+      url: https://github.com/mcu-tools/mcuboot/pull/2214
+    - kind: commit
+      id: "90fd59d2"
+      url: https://github.com/mcu-tools/mcuboot/commit/90fd59d2f9e45c24d0833dd391dcdc932b3b1908
+
+commits:
+  broken: 429e2fea24518f178cd4d33928cb66fcb0205803
+  fixed: 90fd59d2f9e45c24d0833dd391dcdc932b3b1908
+  environment:
+    - name: zephyr
+      repository: https://github.com/zephyrproject-rtos/zephyr
+      commit: 36940db938a8f4a1e919496793ed439850a221c2
+
+build:
+  reproducible: true
+  script: scripts/bootstrap_mcuboot_matrix_assets.sh
+  command: "MCUBOOT_BOOTSTRAP_SCOPE=pr2214_geom bash scripts/bootstrap_mcuboot_matrix_assets.sh"
+  broken_assets:
+    - results/oss_validation/assets/oss_mcuboot_pr2214_offset_geom_broken.elf
+    - results/oss_validation/assets/zephyr_head_scratch_stm32f4_pr2206_slot0.bin
+    - results/oss_validation/assets/zephyr_slot1_offset_geom_full_offsetslot.bin
+  fixed_assets:
+    - results/oss_validation/assets/oss_mcuboot_pr2214_offset_geom_fixed.elf
+    - results/oss_validation/assets/zephyr_head_scratch_stm32f4_pr2206_slot0.bin
+    - results/oss_validation/assets/zephyr_slot1_offset_geom_full_offsetslot.bin
+
+profiles:
+  default:
+    broken: benchmark/mcuboot-pr2214/default_broken.yaml
+    fixed: benchmark/mcuboot-pr2214/default_fixed.yaml
+    description: >
+      Unassisted single-cut default runtime sweep across the full calibration
+      trace on STM32F429 mirrored-bank non-uniform sectors.
+  recovery_state_search:
+    broken: benchmark/mcuboot-pr2214/state_search_broken.yaml
+    fixed: benchmark/mcuboot-pr2214/state_search_fixed.yaml
+    description: >
+      Unwindowed recovery-state search (first_cuts.mode=all, max_cuts=2) across
+      all calibrated write and erase operations under the uniform search limit.
+  coverage_guided:
+    broken: benchmark/mcuboot-pr2214/coverage_guided_broken.yaml
+    fixed: benchmark/mcuboot-pr2214/coverage_guided_fixed.yaml
+    description: >
+      Unwindowed coverage-guided recovery-state search
+      (state_search.order=coverage_guided, first_cuts.mode=all, max_cuts=2)
+      with recovery coverage (mechanism auto) across bootloader functions under the uniform
+      search limit.
+  best_first:
+    broken: benchmark/mcuboot-pr2214/best_first_broken.yaml
+    fixed: benchmark/mcuboot-pr2214/best_first_fixed.yaml
+    description: >
+      Unwindowed best-first recovery-state search
+      (state_search.order=best_first, first_cuts.mode=all, max_cuts=2) without
+      recovery coverage or per-entry region hints under the uniform search
+      limit.
+
+oracle:
+  expected_failure_class: wrong_image
+  expected_boot_outcomes:
+    - wrong_image
+  expected_issue_reasons:
+    - boot_outcome
+  match_on:
+    - cut_index
+    - control
+  description: >
+    The broken build refuses the upgrade and boots v1.0.0
+    (boot_outcome=wrong_image, failure_class=wrong_image) on both the control
+    boot and write[0], whereas the fixed build performs the swap and boots
+    v2.1.0 (boot_outcome=success, 0 issues).

@@ -1,0 +1,113 @@
+schema_version: 1
+id: nuttx-nxboot
+
+project:
+  name: Apache NuttX
+  repository: https://github.com/apache/nuttx-apps
+  component: boot/nxboot
+  target_board: nucleo-h743zi
+
+bug:
+  title: "nxboot: buffered FTL writes without O_DIRECT and header-only primary recovery validation boot half-written primary image"
+  summary: >
+    In Apache NuttX nxboot before apache/nuttx-apps#3428 (commit 297f9982,
+    paired with apache/nuttx#18552 commit 17747ded), nucleo-h743zi:nxboot-loader
+    enabled CONFIG_FTL_WRITEBUFFER=y while drivers/mtd/ftl.c ignored O_DIRECT,
+    buffering a 128 KiB erase block in RAM during flash partition copies, and
+    nxboot_perform_update() only validated the primary image header rather than
+    the full primary image payload after an interrupted update erased the update
+    slot. A power loss after the first 128 KiB sector of primary is flushed (at
+    write 65536 / erase 3 at 0x08060000) leaves the update slot erased, the
+    second sector of the recovery slot unpersisted in the RAM FTL buffer, and
+    the primary slot half-written with a valid header at 0x08040000, causing the
+    recovery boot to jump into the truncated primary image and crash with
+    hard_fault.
+  references:
+    - kind: pr
+      id: "apache/nuttx-apps#3428"
+      url: https://github.com/apache/nuttx-apps/pull/3428
+    - kind: pr
+      id: "apache/nuttx#18552"
+      url: https://github.com/apache/nuttx/pull/18552
+    - kind: commit
+      id: "297f9982"
+      url: https://github.com/apache/nuttx-apps/commit/297f998262f844ee37ec653b68e665efb61b4a94
+
+commits:
+  broken: 45d4c7098bb3a7a6d9b5642efc47df5998c048d5
+  fixed: 297f998262f844ee37ec653b68e665efb61b4a94
+  environment:
+    - name: nuttx_broken
+      repository: https://github.com/apache/nuttx
+      commit: 1630b483d2d1f5b8916aa12ce75ea225e1d2f032
+    - name: nuttx_fixed
+      repository: https://github.com/apache/nuttx
+      commit: 17747ded0aaba11af1dd07422c15354200e65e3e
+
+build:
+  reproducible: true
+  script: targets/nuttx_nxboot/build_public_target.py
+  command: >
+    python3 targets/nuttx_nxboot/build_public_target.py
+    --nuttx-dir /path/to/nuttx --apps-dir /path/to/nuttx-apps
+    --output-dir results/nuttx_nxboot_benchmark
+  broken_assets:
+    - results/nuttx_nxboot_benchmark/nxboot_broken.elf
+    - results/nuttx_nxboot_benchmark/nxboot_primary_v1.bin
+    - results/nuttx_nxboot_benchmark/nxboot_update_v2.bin
+  fixed_assets:
+    - results/nuttx_nxboot_benchmark/nxboot_fixed.elf
+    - results/nuttx_nxboot_benchmark/nxboot_primary_v1.bin
+    - results/nuttx_nxboot_benchmark/nxboot_update_v2.bin
+
+profiles:
+  default:
+    broken: benchmark/nuttx-nxboot/default_broken.yaml
+    fixed: benchmark/nuttx-nxboot/default_fixed.yaml
+    description: >
+      Unassisted single-cut swap_progress and interrupted_erase sweep across the
+      full calibration trace on STM32H743ZI dual-bank flash.
+  recovery_state_search:
+    broken: benchmark/nuttx-nxboot/state_search_broken.yaml
+    fixed: benchmark/nuttx-nxboot/state_search_fixed.yaml
+    description: >
+      Unwindowed recovery-state search (first_cuts.mode=all, max_cuts=2) across
+      all calibrated write and erase operations under the uniform search limit.
+  coverage_guided:
+    broken: benchmark/nuttx-nxboot/coverage_guided_broken.yaml
+    fixed: benchmark/nuttx-nxboot/coverage_guided_fixed.yaml
+    description: >
+      Unwindowed coverage-guided recovery-state search
+      (state_search.order=coverage_guided, first_cuts.mode=all, max_cuts=2)
+      with recovery coverage (mechanism auto) across nxboot and FTL functions under the
+      uniform search limit.
+  best_first:
+    broken: benchmark/nuttx-nxboot/best_first_broken.yaml
+    fixed: benchmark/nuttx-nxboot/best_first_fixed.yaml
+    description: >
+      Unwindowed best-first recovery-state search
+      (state_search.order=best_first, first_cuts.mode=all, max_cuts=2) without
+      recovery coverage or per-entry region hints under the uniform search
+      limit.
+
+oracle:
+  expected_failure_class: unrecoverable
+  expected_boot_outcomes:
+    - no_boot
+    - hard_fault
+    - wrong_image
+  expected_issue_reasons:
+    - boot_outcome
+  match_on:
+    - cut_address
+    - cut_index
+    - cut_chain
+  description: >
+    At write[65536]@0x08060000 (and erase[3]@0x08060000), a power cut during
+    perform_update() leaves the update slot erased, the second sector of the
+    recovery slot unpersisted in the RAM FTL write buffer, and the primary slot
+    half-written with a valid header at 0x08040000. The broken build validates
+    only the primary image header and jumps into the truncated primary image
+    (boot_outcome=hard_fault, failure_class=unrecoverable), while the fixed
+    build persists each partition without buffered data loss and validates the
+    full primary image before booting (boot_outcome=success, 0 issues).

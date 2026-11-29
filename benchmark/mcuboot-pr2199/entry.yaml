@@ -1,0 +1,96 @@
+schema_version: 1
+id: mcuboot-pr2199
+
+project:
+  name: MCUboot
+  repository: https://github.com/mcu-tools/mcuboot
+  component: boot/bootutil (swap_move)
+  target_board: nrf52840dk/nrf52840
+
+bug:
+  title: "swap_move: swap_revert omits primary trailer erase, leaving permanent revert trailer state across resets"
+  summary: >
+    Before PR #2199 (commit 25e2761c), swap_revert() in swap_move failed to
+    erase the primary slot trailer after completing a test-image revert. When an
+    interrupted test swap recovers into v2.0.0 without confirmation (image_ok
+    remains unset) and reverts to v1.0.0 on the following boot cycle, the
+    primary trailer is left with magic=GOOD, swap_type=REVERT, copy_done=SET,
+    and image_ok=UNSET instead of erased (unset), causing boot_swap_type_multi
+    to re-enterBOOT_SWAP_TYPE_REVERT on subsequent resets. PR #2199 (commit
+    33094fc5) erases the primary trailer at the end of swap_revert().
+  references:
+    - kind: pr
+      id: "PR #2199"
+      url: https://github.com/mcu-tools/mcuboot/pull/2199
+    - kind: commit
+      id: "33094fc5"
+      url: https://github.com/mcu-tools/mcuboot/commit/33094fc5a50096c8cbb3d2f443c4162a0ff08ea8
+
+commits:
+  broken: 25e2761c669035c991dff115f03e34f1505bd97a
+  fixed: 33094fc5a50096c8cbb3d2f443c4162a0ff08ea8
+  environment:
+    - name: zephyr
+      repository: https://github.com/zephyrproject-rtos/zephyr
+      commit: 36940db938a8f4a1e919496793ed439850a221c2
+
+build:
+  reproducible: true
+  script: scripts/bootstrap_mcuboot_matrix_assets.sh
+  command: "MCUBOOT_BOOTSTRAP_SCOPE=swaptable bash scripts/bootstrap_mcuboot_matrix_assets.sh"
+  broken_assets:
+    - results/oss_validation/assets/oss_mcuboot_pr2199_move_broken.elf
+    - results/oss_validation/assets/zephyr_slot0_padded.bin
+    - results/oss_validation/assets/erased_slot_0x76000.bin
+  fixed_assets:
+    - results/oss_validation/assets/oss_mcuboot_pr2199_move_fixed.elf
+    - results/oss_validation/assets/zephyr_slot0_padded.bin
+    - results/oss_validation/assets/erased_slot_0x76000.bin
+
+profiles:
+  default:
+    broken: benchmark/mcuboot-pr2199/default_broken.yaml
+    fixed: benchmark/mcuboot-pr2199/default_fixed.yaml
+    description: >
+      Unassisted single-cut power_loss and interrupted_erase sweep across the
+      full calibration trace, evaluated against the post-revert trailer
+      invariant.
+  recovery_state_search:
+    broken: benchmark/mcuboot-pr2199/state_search_broken.yaml
+    fixed: benchmark/mcuboot-pr2199/state_search_fixed.yaml
+    description: >
+      Unwindowed recovery-state search (first_cuts.mode=all, max_cuts=2) across
+      all calibrated write and erase operations under the uniform search limit.
+  coverage_guided:
+    broken: benchmark/mcuboot-pr2199/coverage_guided_broken.yaml
+    fixed: benchmark/mcuboot-pr2199/coverage_guided_fixed.yaml
+    description: >
+      Unwindowed coverage-guided recovery-state search
+      (state_search.order=coverage_guided, first_cuts.mode=all, max_cuts=2)
+      with recovery coverage (mechanism auto) across bootloader functions under the uniform
+      search limit.
+  best_first:
+    broken: benchmark/mcuboot-pr2199/best_first_broken.yaml
+    fixed: benchmark/mcuboot-pr2199/best_first_fixed.yaml
+    description: >
+      Unwindowed best-first recovery-state search
+      (state_search.order=best_first, first_cuts.mode=all, max_cuts=2) without
+      recovery coverage or per-entry region hints under the uniform search
+      limit.
+
+oracle:
+  expected_failure_class: semantic_assertion
+  expected_boot_outcomes:
+    - success
+  expected_issue_reasons:
+    - semantic_assertion
+  match_on:
+    - cut_chain
+    - cut_index
+    - cut_address
+  description: >
+    At erase[0]@0x000F7000, both builds complete the 2-cycle test-swap recovery
+    and revert to v1.0.0 (boot_outcome=success), but the broken build fails the
+    post-revert semantic assertion (exec.magic_state=good and
+    exec.copy_done.state=set instead of unset), while the fixed build erases the
+    primary trailer and passes with 0 issues.

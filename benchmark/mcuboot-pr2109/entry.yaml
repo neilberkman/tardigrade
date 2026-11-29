@@ -1,0 +1,94 @@
+schema_version: 1
+id: mcuboot-pr2109
+
+project:
+  name: MCUboot
+  repository: https://github.com/mcu-tools/mcuboot
+  component: boot/bootutil (swap_scratch)
+  target_board: nrf52840dk/nrf52840
+
+bug:
+  title: "swap_scratch: unconditional primary status read after power cut during scratch status commit causes fatal abort"
+  summary: >
+    Before PR #2109 (commit 172694ea), boot_read_status() in swap_scratch
+    unconditionally read the primary trailer even when boot_status_source()
+    selected BOOT_STATUS_SOURCE_SCRATCH. After a power cut while committing
+    swap status or erasing during scratch swap (such as write 11667 at
+    0x00080FE8, write 23334 at 0x00080FE0, or erase 51 at 0x000F5000), the
+    recovery boot returns a fatal error from boot_read_status_bytes() and calls
+    console_fatal(), crashing with hard_fault. PR #2109 (commit c50b332b) reads
+    only from the status source selected by boot_status_source().
+  references:
+    - kind: pr
+      id: "PR #2109"
+      url: https://github.com/mcu-tools/mcuboot/pull/2109
+    - kind: commit
+      id: "c50b332b"
+      url: https://github.com/mcu-tools/mcuboot/commit/c50b332ba794bd35c1915fdf5342fb5ce10e7ab6
+
+commits:
+  broken: 172694eac08dd041576d0f56bafa6a594d02ba87
+  fixed: c50b332ba794bd35c1915fdf5342fb5ce10e7ab6
+  environment:
+    - name: zephyr
+      repository: https://github.com/zephyrproject-rtos/zephyr
+      commit: 36940db938a8f4a1e919496793ed439850a221c2
+
+build:
+  reproducible: true
+  script: scripts/bootstrap_mcuboot_matrix_assets.sh
+  command: "MCUBOOT_BOOTSTRAP_SCOPE=pr2109 bash scripts/bootstrap_mcuboot_matrix_assets.sh"
+  broken_assets:
+    - results/oss_validation/assets/oss_mcuboot_pr2109_scratch_broken.elf
+    - results/oss_validation/assets/zephyr_slot0_padded.bin
+    - results/oss_validation/assets/zephyr_slot1_large.bin
+  fixed_assets:
+    - results/oss_validation/assets/oss_mcuboot_pr2109_scratch_fixed.elf
+    - results/oss_validation/assets/zephyr_slot0_padded.bin
+    - results/oss_validation/assets/zephyr_slot1_large.bin
+
+profiles:
+  default:
+    broken: profiles/mcuboot_pr2109_scratch_broken.yaml
+    fixed: profiles/mcuboot_pr2109_scratch_fixed.yaml
+    description: >
+      Unassisted single-cut power_loss and interrupted_erase sweep across the
+      full calibration trace.
+  recovery_state_search:
+    broken: benchmark/mcuboot-pr2109/state_search_broken.yaml
+    fixed: benchmark/mcuboot-pr2109/state_search_fixed.yaml
+    description: >
+      Unwindowed recovery-state search (first_cuts.mode=all, max_cuts=2) across
+      all calibrated write and erase operations under the uniform search limit.
+  coverage_guided:
+    broken: benchmark/mcuboot-pr2109/coverage_guided_broken.yaml
+    fixed: benchmark/mcuboot-pr2109/coverage_guided_fixed.yaml
+    description: >
+      Unwindowed coverage-guided recovery-state search
+      (state_search.order=coverage_guided, first_cuts.mode=all, max_cuts=2)
+      with recovery coverage (mechanism auto) across bootloader functions under the uniform
+      search limit.
+  best_first:
+    broken: benchmark/mcuboot-pr2109/best_first_broken.yaml
+    fixed: benchmark/mcuboot-pr2109/best_first_fixed.yaml
+    description: >
+      Unwindowed best-first recovery-state search
+      (state_search.order=best_first, first_cuts.mode=all, max_cuts=2) without
+      recovery coverage or per-entry region hints under the uniform search
+      limit.
+
+oracle:
+  expected_failure_class: unrecoverable
+  expected_boot_outcomes:
+    - hard_fault
+  expected_issue_reasons:
+    - boot_outcome
+  match_on:
+    - cut_chain
+    - cut_index
+    - cut_address
+  description: >
+    At write[11667]@0x00080FE8 (and write[23334]@0x00080FE0, erase[51]@0x000F5000),
+    the broken build aborts in console_fatal() with boot_outcome=hard_fault
+    (failure_class=unrecoverable), while the fixed build resumes the scratch
+    swap and boots v2.0.0 (boot_outcome=success, 0 issues).

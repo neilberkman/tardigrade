@@ -1,0 +1,62 @@
+schema_version: 1
+id: mcuboot-pr2205
+
+project:
+  name: MCUboot
+  repository: https://github.com/mcu-tools/mcuboot
+  component: boot/bootutil (swap_move)
+  target_board: nucleo_f429zi
+
+bug:
+  title: "swap_move: find_last_idx off-by-one reads one past populated sector_buffers[]"
+  summary: >
+    PR #2205 (commit bbd0ee1e, parent c21c3909) fixed an off-by-one in
+    find_last_idx() in swap_move.c where the returned index could read one entry
+    past the populated sector_buffers[] array.
+  references:
+    - kind: pr
+      id: "PR #2205"
+      url: https://github.com/mcu-tools/mcuboot/pull/2205
+    - kind: commit
+      id: "bbd0ee1e"
+      url: https://github.com/mcu-tools/mcuboot/commit/bbd0ee1ecce3d7e7be6baf606027710052dd4e13
+
+commits:
+  broken: c21c3909eafff152a5527fb794ba7be7695d202e
+  fixed: bbd0ee1ecce3d7e7be6baf606027710052dd4e13
+  environment:
+    - name: zephyr
+      repository: https://github.com/zephyrproject-rtos/zephyr
+      commit: 36940db938a8f4a1e919496793ed439850a221c2
+
+build:
+  reproducible: false
+  script: scripts/bootstrap_mcuboot_matrix_assets.sh
+  command: "MCUBOOT_BOOTSTRAP_SCOPE=pr2205 bash scripts/bootstrap_mcuboot_matrix_assets.sh"
+  broken_assets: []
+  fixed_assets: []
+  unreproducible_reason: >
+    Cannot be reproduced as a target firmware failure (documented in
+    docs/mcuboot-differentials.md): upstream reproduced the out-of-bounds read
+    only under the Linux simulator with stack/heap poison, whereas on ARM target
+    firmware boot_data lives in .bss, so unpopulated sector_buffers[] entries
+    are deterministically zero-initialized and reading one past the populated
+    range yields sector size 0 (at most one extra swap loop iteration over
+    erased flash with 0 failures across all five tested STM32F429 geometry and
+    payload layouts).
+
+profiles: {}
+
+oracle:
+  expected_failure_class: wrong_image
+  expected_boot_outcomes:
+    - wrong_image
+    - hard_fault
+  expected_issue_reasons:
+    - boot_outcome
+  match_on:
+    - cut_index
+  description: >
+    Target ELF builds on STM32F429 have .bss-zeroed boot_data.sector_buffers, so
+    both broken and fixed builds succeed with 0 issue points across all fault
+    points.

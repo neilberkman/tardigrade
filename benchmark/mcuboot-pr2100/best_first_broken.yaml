@@ -1,0 +1,65 @@
+schema_version: 1
+name: benchmark_mcuboot_pr2100_best_first_broken
+description: >
+  Unwindowed best-first recovery-state search for MCUboot PR #2100 at broken commit
+  2ac79767 across all calibrated write and erase operations.
+
+platform: platforms/cortex_m4_flash_fast.repl
+flash_backend: faultFlash
+
+bootloader:
+  elf: results/oss_validation/assets/oss_mcuboot_pr2100_broken.elf
+  entry: 0x00000000
+  algorithm: swap-move
+
+memory:
+  sram: { start: 0x20000000, end: 0x20040000 }
+  write_granularity: 4
+  slots:
+    exec: { base: 0x0000C000, size: 0x76000 }
+    staging: { base: 0x00082000, size: 0x76000 }
+
+images:
+  exec: results/oss_validation/assets/zephyr_slot1_padded.bin
+  staging: results/oss_validation/assets/zephyr_slot0_padded.bin
+
+pre_boot_state:
+  - { address: 0x00081FF0, u32: 0xF395C277 }
+  - { address: 0x00081FF4, u32: 0x7FEFD260 }
+  - { address: 0x00081FF8, u32: 0x0F505235 }
+  - { address: 0x00081FFC, u32: 0x8079B62C }
+  - { address: 0x00081FE0, u32: 0x00000001 }
+
+success_criteria:
+  marker_address: 0x0000C014
+  marker_value: 0x00000001
+
+fault_sweep:
+  mode: runtime
+  evaluation_mode: execute
+  max_writes: auto
+  max_writes_cap: 200000
+  run_duration: "20.0"
+  phase1_time_slice: "0.10"
+  max_step_limit: 20000000
+  fault_types: []
+  include_erase_fault_points: true
+  phase2_fault:
+    enabled: true
+    first_fault_types: [power_loss, interrupted_erase]
+    fault_types: [power_loss, interrupted_erase]
+    state_search:
+      enabled: true
+      order: best_first
+      first_cuts:
+        mode: all
+      max_cuts: 2
+      max_new_states: 64
+      max_wall_time_s: 1800
+      shard_count: 4
+      cross_check_every: 0
+  sweep_hash_bypass_symbols: ["bootutil_img_validate"]
+
+expect:
+  control_outcome: success
+  should_find_issues: true

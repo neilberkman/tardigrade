@@ -1,0 +1,65 @@
+schema_version: 1
+name: benchmark_mcuboot_pr2214_state_search_broken
+description: >
+  Unwindowed recovery-state search for MCUboot PR #2214 at broken commit
+  429e2fea on STM32F429 mirrored-bank non-uniform sectors across all calibrated
+  write and erase operations.
+
+platform: platforms/stm32f4.repl
+flash_backend: faultFlash
+
+bootloader:
+  elf: results/oss_validation/assets/oss_mcuboot_pr2214_offset_geom_broken.elf
+  entry: 0x08000000
+  algorithm: swap-offset
+
+memory:
+  sram: { start: 0x20000000, end: 0x20040000 }
+  write_granularity: 4
+  slots:
+    exec: { base: 0x08008000, size: 0x18000 }
+    staging: { base: 0x08108000, size: 0x38000 }
+
+images:
+  exec: results/oss_validation/assets/zephyr_head_scratch_stm32f4_pr2206_slot0.bin
+  staging: results/oss_validation/assets/zephyr_slot1_offset_geom_full_offsetslot.bin
+
+update_trigger:
+  type: mcuboot_trailer_magic
+  slot: staging
+  max_align: 32
+
+success_criteria:
+  vtor_in_slot: exec
+  marker_address: 0x08008014
+  marker_value: 0x00000102
+
+fault_sweep:
+  mode: runtime
+  evaluation_mode: execute
+  max_writes: auto
+  max_writes_cap: 200000
+  run_duration: "20.0"
+  max_step_limit: 200000000
+  fault_types: []
+  include_erase_fault_points: true
+  phase2_fault:
+    enabled: true
+    first_fault_types: [power_loss, interrupted_erase]
+    fault_types: [power_loss, interrupted_erase]
+    state_search:
+      enabled: true
+      order: breadth_first
+      first_cuts:
+        mode: all
+      max_cuts: 2
+      max_new_states: 64
+      max_wall_time_s: 1800
+      shard_count: 4
+      cross_check_every: 0
+  sweep_hash_bypass_symbols: ["bootutil_img_validate"]
+
+expect:
+  control_outcome: wrong_image
+  allow_control_only_issues: true
+  should_find_issues: true

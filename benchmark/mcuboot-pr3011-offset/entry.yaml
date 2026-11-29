@@ -1,0 +1,95 @@
+schema_version: 1
+id: mcuboot-pr3011-offset
+
+project:
+  name: MCUboot
+  repository: https://github.com/mcu-tools/mcuboot
+  component: boot/bootutil (swap_offset)
+  target_board: nrf52840dk/nrf52840
+
+bug:
+  title: "swap_offset: interrupted secondary trailer sector erase causes assertion failure on recovery"
+  summary: >
+    In swap_offset, when a first power cut interrupts the upgrade after primary
+    status setup (write 484) and a second power cut interrupts the recovery
+    boot's secondary trailer sector erase (erase 3 at 0x000F7000), the next boot
+    reads a blank secondary trailer while the primary trailer still holds
+    swap_size=0xFFFFFFFF. boot_read_image_size() hits assert(rc == 0) under
+    CONFIG_ASSERT=y and halts before application handoff.
+  references:
+    - kind: issue
+      id: "Issue #3010"
+      url: https://github.com/mcu-tools/mcuboot/issues/3010
+    - kind: pr
+      id: "PR #3011"
+      url: https://github.com/mcu-tools/mcuboot/pull/3011
+    - kind: commit
+      id: "e7114f7b"
+      url: https://github.com/mcu-tools/mcuboot/commit/e7114f7b6251830b3d39a1d6fae53b3cc9fa74b3
+
+commits:
+  broken: 725d63c9d5bc1bb572d802e7a768daf504186daf
+  fixed: e7114f7b6251830b3d39a1d6fae53b3cc9fa74b3
+  environment:
+    - name: zephyr
+      repository: https://github.com/zephyrproject-rtos/zephyr
+      commit: 36940db938a8f4a1e919496793ed439850a221c2
+
+build:
+  reproducible: true
+  script: scripts/build_mcuboot_head_matrix.sh
+  command: "bash scripts/build_mcuboot_head_matrix.sh"
+  broken_assets:
+    - results/oss_validation/assets/oss_mcuboot_pr3011_offset_broken.elf
+    - results/oss_validation/assets/zephyr_pr3011_offset_6k_slot0.bin
+    - results/oss_validation/assets/zephyr_pr3011_offset_6k_slot1.bin
+  fixed_assets:
+    - results/oss_validation/assets/oss_mcuboot_pr3011_offset_fixed.elf
+    - results/oss_validation/assets/zephyr_pr3011_offset_6k_slot0.bin
+    - results/oss_validation/assets/zephyr_pr3011_offset_6k_slot1.bin
+
+profiles:
+  default:
+    broken: benchmark/mcuboot-pr3011-offset/default_broken.yaml
+    fixed: benchmark/mcuboot-pr3011-offset/default_fixed.yaml
+    description: >
+      Unassisted single-cut power_loss and interrupted_erase sweep across the
+      full calibration trace.
+  recovery_state_search:
+    broken: benchmark/mcuboot-pr3011-offset/state_search_broken.yaml
+    fixed: benchmark/mcuboot-pr3011-offset/state_search_fixed.yaml
+    description: >
+      Unwindowed recovery-state search (first_cuts.mode=all, max_cuts=2) across
+      all calibrated write and erase operations under the uniform search limit.
+  coverage_guided:
+    broken: benchmark/mcuboot-pr3011-offset/coverage_guided_broken.yaml
+    fixed: benchmark/mcuboot-pr3011-offset/coverage_guided_fixed.yaml
+    description: >
+      Unwindowed coverage-guided recovery-state search
+      (state_search.order=coverage_guided, first_cuts.mode=all, max_cuts=2)
+      with recovery coverage (mechanism auto) across bootloader functions under the uniform
+      search limit.
+  best_first:
+    broken: benchmark/mcuboot-pr3011-offset/best_first_broken.yaml
+    fixed: benchmark/mcuboot-pr3011-offset/best_first_fixed.yaml
+    description: >
+      Unwindowed best-first recovery-state search
+      (state_search.order=best_first, first_cuts.mode=all, max_cuts=2) without
+      recovery coverage or per-entry region hints under the uniform search
+      limit.
+
+oracle:
+  expected_failure_class: unrecoverable
+  expected_boot_outcomes:
+    - hard_fault
+    - no_boot
+  expected_issue_reasons:
+    - boot_outcome
+  match_on:
+    - cut_chain
+    - cut_index
+  description: >
+    The broken build halts in boot_read_image_size() (boot_outcome=no_boot,
+    failure_class=unrecoverable) after write[484]@0x0000D000 ->
+    erase[3]@0x000F7000, whereas the fixed build restores swap_size and boots
+    v2.0.0 (boot_outcome=success, 0 issues).

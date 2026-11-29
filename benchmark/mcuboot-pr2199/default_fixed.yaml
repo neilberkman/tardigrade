@@ -1,0 +1,68 @@
+schema_version: 1
+name: benchmark_mcuboot_pr2199_default_fixed
+description: >
+  MCUboot swap-using-move after PR #2199 fix (commit 33094fc5) in the stuck
+  revert scenario, evaluated against the post-boot primary trailer invariant
+  (exec.magic_state=unset and exec.copy_done.state=unset).
+
+platform: platforms/cortex_m4_flash_fast.repl
+flash_backend: faultFlash
+
+bootloader:
+  elf: results/oss_validation/assets/oss_mcuboot_pr2199_move_fixed.elf
+  entry: 0x00000000
+  algorithm: swap-move
+
+memory:
+  sram: { start: 0x20000000, end: 0x20040000 }
+  write_granularity: 4
+  slots:
+    exec: { base: 0x0000C000, size: 0x76000 }
+    staging: { base: 0x00082000, size: 0x76000 }
+
+images:
+  exec: results/oss_validation/assets/zephyr_slot0_padded.bin
+  staging: results/oss_validation/assets/erased_slot_0x76000.bin
+
+pre_boot_state:
+  - { address: 0x00081FF0, u32: 0xF395C277 }
+  - { address: 0x00081FF4, u32: 0x7FEFD260 }
+  - { address: 0x00081FF8, u32: 0x0F505235 }
+  - { address: 0x00081FFC, u32: 0x8079B62C }
+  - { address: 0x00081FE0, u32: 0x00000001 }
+
+success_criteria:
+  vtor_in_slot: exec
+
+state_probe:
+  script: targets/mcuboot/probe.py
+  format: json
+  contract_version: 1
+  required_paths:
+    - semantic_state.target
+    - semantic_state.slots.exec.magic_state
+    - semantic_state.slots.exec.copy_done.state
+    - semantic_state.slots.exec.image_ok.state
+    - semantic_state.slots.staging.magic_state
+
+semantic_assertions:
+  faulted:
+    semantic_state.target: mcuboot
+    semantic_state.slots.exec.magic_state: unset
+    semantic_state.slots.exec.copy_done.state: unset
+    semantic_state.slots.exec.image_ok.state: unset
+    semantic_state.slots.staging.magic_state: unset
+
+fault_sweep:
+  mode: runtime
+  evaluation_mode: execute
+  boot_cycles: 3
+  max_writes: auto
+  max_writes_cap: 200000
+  run_duration: "2.0"
+  max_step_limit: 20000000
+  fault_types: [power_loss, interrupted_erase]
+
+expect:
+  control_outcome: success
+  should_find_issues: false

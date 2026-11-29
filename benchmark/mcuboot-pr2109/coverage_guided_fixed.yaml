@@ -1,0 +1,66 @@
+schema_version: 1
+name: benchmark_mcuboot_pr2109_coverage_guided_fixed
+description: >
+  Unwindowed coverage-guided recovery-state search for MCUboot PR #2109 at fixed commit
+  c50b332b across all calibrated write and erase operations.
+
+platform: platforms/cortex_m4_flash_fast.repl
+flash_backend: faultFlash
+
+bootloader:
+  elf: results/oss_validation/assets/oss_mcuboot_pr2109_scratch_fixed.elf
+  entry: 0x00000000
+  algorithm: swap-scratch
+
+memory:
+  sram: { start: 0x20000000, end: 0x20040000 }
+  write_granularity: 4
+  slots:
+    exec: { base: 0x0000C000, size: 0x6E000 }
+    staging: { base: 0x0007A000, size: 0x6E000 }
+
+images:
+  exec: results/oss_validation/assets/zephyr_slot0_padded.bin
+  staging: results/oss_validation/assets/zephyr_slot1_large.bin
+
+update_trigger:
+  type: mcuboot_trailer_magic
+  slot: staging
+
+success_criteria:
+  vtor_in_slot: exec
+  image_hash: true
+  expected_image: staging
+
+fault_sweep:
+  mode: runtime
+  evaluation_mode: execute
+  max_writes: auto
+  max_writes_cap: 200000
+  run_duration: "2.0"
+  max_step_limit: 20000000
+  fault_types: []
+  include_erase_fault_points: true
+  phase2_fault:
+    enabled: true
+    first_fault_types: [power_loss, interrupted_erase]
+    fault_types: [power_loss, interrupted_erase]
+    state_search:
+      enabled: true
+      order: coverage_guided
+      first_cuts:
+        mode: all
+      max_cuts: 2
+      max_new_states: 64
+      max_wall_time_s: 1800
+      shard_count: 4
+      determinism_preflight: 1
+      cross_check_every: 0
+  recovery_coverage:
+    enabled: true
+    mechanism: auto
+    functions: ["boot_*", "swap_*", "bootutil_*"]
+
+expect:
+  control_outcome: success
+  should_find_issues: false

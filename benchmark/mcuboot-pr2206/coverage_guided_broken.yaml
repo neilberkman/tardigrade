@@ -1,0 +1,82 @@
+schema_version: 1
+name: benchmark_mcuboot_pr2206_coverage_guided_broken
+description: >
+  Unwindowed coverage-guided recovery-state search for MCUboot PR #2206 at broken commit
+  66d41e73 on STM32F429 mirrored-bank non-uniform flash geometry across all
+  calibrated write and erase operations.
+
+platform: platforms/stm32f4.repl
+flash_backend: faultFlash
+
+bootloader:
+  elf: results/oss_validation/assets/oss_mcuboot_pr2206_scratch_geom_broken.elf
+  entry: 0x08000000
+  algorithm: swap-scratch
+
+memory:
+  sram: { start: 0x20000000, end: 0x20040000 }
+  write_granularity: 4
+  erase_regions:
+    - { base: 0x08000000, size: 0x10000, sector_size: 0x4000 }
+    - { base: 0x08010000, size: 0x10000, sector_size: 0x10000 }
+    - { base: 0x08020000, size: 0xE0000, sector_size: 0x20000 }
+    - { base: 0x08100000, size: 0x10000, sector_size: 0x4000 }
+    - { base: 0x08110000, size: 0x10000, sector_size: 0x10000 }
+    - { base: 0x08120000, size: 0xE0000, sector_size: 0x20000 }
+  postmortem_partitions:
+    - { name: scratch, base: 0x08120000, size: 0x20000 }
+  slots:
+    exec: { base: 0x08008000, size: 0x18000 }
+    staging: { base: 0x08108000, size: 0x18000 }
+
+images:
+  exec: results/oss_validation/assets/zephyr_slot1_scratch_geom_pr2206.bin
+  staging: results/oss_validation/assets/zephyr_head_scratch_stm32f4_pr2206_slot0.bin
+
+pre_boot_state:
+  - { address: 0x0801FFF0, u32: 0xE12D0020 }
+  - { address: 0x0801FFF4, u32: 0x0B41295D }
+  - { address: 0x0801FFF8, u32: 0x9C67778D }
+  - { address: 0x0801FFFC, u32: 0x8A1F0F11 }
+  - { address: 0x0801FFA0, u32: 0xFFFFFF01 }
+
+success_criteria:
+  vtor_in_slot: exec
+  marker_address: 0x08008014
+  marker_value: 0x00000001
+  image_hash: true
+  image_hash_slot: exec
+  expected_image: staging
+
+fault_sweep:
+  mode: runtime
+  evaluation_mode: execute
+  max_writes: auto
+  max_writes_cap: 200000
+  run_duration: "20.0"
+  max_step_limit: 200000000
+  fault_types: []
+  include_erase_fault_points: true
+  phase2_fault:
+    enabled: true
+    first_fault_types: [power_loss, interrupted_erase]
+    fault_types: [power_loss, interrupted_erase]
+    state_search:
+      enabled: true
+      order: coverage_guided
+      first_cuts:
+        mode: all
+      max_cuts: 2
+      max_new_states: 64
+      max_wall_time_s: 1800
+      shard_count: 4
+      determinism_preflight: 1
+      cross_check_every: 0
+  recovery_coverage:
+    enabled: true
+    mechanism: auto
+    functions: ["boot_*", "swap_*", "bootutil_*"]
+
+expect:
+  control_outcome: success
+  should_find_issues: true

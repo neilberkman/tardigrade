@@ -1,0 +1,95 @@
+schema_version: 1
+id: mcuboot-pr2206
+
+project:
+  name: MCUboot
+  repository: https://github.com/mcu-tools/mcuboot
+  component: boot/bootutil (swap_scratch)
+  target_board: nucleo_f429zi
+
+bug:
+  title: "swap_scratch: multi-sector scratch divider omits primary trailer erase when erasing multiple primary sectors"
+  summary: >
+    Before PR #2206 (commit 66d41e73), swap_scratch on non-uniform STM32F429
+    flash layouts with a 64 KiB primary trailer sector (sector 2 at 0x08010000)
+    and a 128 KiB scratch sector (sector 6 at 0x08040000) omitted erasing the
+    primary trailer sector when copying scratch back to primary across a
+    multi-sector divider. After a power cut at the final image_ok write at
+    0x0801FFC0 (write 16291 on broken vs write 16296 on fixed), the recovery
+    boot reads stale trailer state and boots v1.0.0 (wrong_image). PR #2206
+    (commit d00b11dc / d1a3b953) erases the primary trailer sector and preserves
+    permanent upgrade completion.
+  references:
+    - kind: pr
+      id: "PR #2206"
+      url: https://github.com/mcu-tools/mcuboot/pull/2206
+    - kind: commit
+      id: "d00b11dc"
+      url: https://github.com/mcu-tools/mcuboot/commit/d00b11dc234caee267eb12376e2279ed57c35d5d
+
+commits:
+  broken: 66d41e73a2676beca20e26a957dbc07a9b907879
+  fixed: d00b11dc234caee267eb12376e2279ed57c35d5d
+  environment:
+    - name: zephyr
+      repository: https://github.com/zephyrproject-rtos/zephyr
+      commit: 36940db938a8f4a1e919496793ed439850a221c2
+
+build:
+  reproducible: true
+  script: scripts/bootstrap_mcuboot_matrix_assets.sh
+  command: "MCUBOOT_BOOTSTRAP_SCOPE=pr2206_geom bash scripts/bootstrap_mcuboot_matrix_assets.sh"
+  broken_assets:
+    - results/oss_validation/assets/oss_mcuboot_pr2206_scratch_geom_broken.elf
+    - results/oss_validation/assets/zephyr_head_scratch_stm32f4_pr2206_slot0.bin
+    - results/oss_validation/assets/zephyr_slot1_scratch_geom_pr2206.bin
+  fixed_assets:
+    - results/oss_validation/assets/oss_mcuboot_pr2206_scratch_geom_fixed.elf
+    - results/oss_validation/assets/zephyr_head_scratch_stm32f4_pr2206_slot0.bin
+    - results/oss_validation/assets/zephyr_slot1_scratch_geom_pr2206.bin
+
+profiles:
+  default:
+    broken: profiles/mcuboot_pr2206_scratch_geom_broken.yaml
+    fixed: profiles/mcuboot_pr2206_scratch_geom_fixed.yaml
+    description: >
+      Unassisted single-cut power_loss and swap_progress sweep across the full
+      calibration trace on STM32F429 non-uniform flash.
+  recovery_state_search:
+    broken: benchmark/mcuboot-pr2206/state_search_broken.yaml
+    fixed: benchmark/mcuboot-pr2206/state_search_fixed.yaml
+    description: >
+      Unwindowed recovery-state search (first_cuts.mode=all, max_cuts=2) across
+      all calibrated write and erase operations under the uniform search limit.
+  coverage_guided:
+    broken: benchmark/mcuboot-pr2206/coverage_guided_broken.yaml
+    fixed: benchmark/mcuboot-pr2206/coverage_guided_fixed.yaml
+    description: >
+      Unwindowed coverage-guided recovery-state search
+      (state_search.order=coverage_guided, first_cuts.mode=all, max_cuts=2)
+      with recovery coverage (mechanism auto) across bootloader functions under the uniform
+      search limit.
+  best_first:
+    broken: benchmark/mcuboot-pr2206/best_first_broken.yaml
+    fixed: benchmark/mcuboot-pr2206/best_first_fixed.yaml
+    description: >
+      Unwindowed best-first recovery-state search
+      (state_search.order=best_first, first_cuts.mode=all, max_cuts=2) without
+      recovery coverage or per-entry region hints under the uniform search
+      limit.
+
+oracle:
+  expected_failure_class: wrong_image
+  expected_boot_outcomes:
+    - wrong_image
+  expected_issue_reasons:
+    - boot_outcome
+  match_on:
+    - cut_address
+    - cut_chain
+  description: >
+    At the final image_ok write at 0x0801FFC0 (write[16291]@0x0801FFC0 on broken
+    and write[16296]@0x0801FFC0 on fixed), the broken build reverts to v1.0.0
+    (boot_outcome=wrong_image, failure_class=wrong_image), while the fixed build
+    completes the permanent swap and boots v2.0.0 (boot_outcome=success, 0
+    issues).
