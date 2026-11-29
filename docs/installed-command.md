@@ -162,9 +162,10 @@ slot is reached:
   neither ends the window. `first-fault` watches for fault-handler entry for
   the whole run budget (`fault_sweep.run_duration`, at least 1 s of emulated
   time). After `recovery-reset`, `continue` returns at a breakpoint, at a fault
-  (CPU exception 3-7, lockup or uncorrectable MRAM read), when the CPU parks in
-  a self-branch or stops making progress, or when the run budget (at least 2 s
-  of emulated time) is spent. The post-detach result records such a stop as
+  (the conditions `first-fault` stops on, sampled every 20 ms, so the stop is
+  inside the fault handler rather than at its first instruction), when the CPU
+  parks in a self-branch or stops making progress, or when the run budget (at
+  least 2 s of emulated time) is spent. The post-detach result records such a stop as
   `gdb_terminal_reason: pc_captured`, the reason the sweep gives for the same
   boot, with what was seen in `gdb_terminal_detail`.
 
