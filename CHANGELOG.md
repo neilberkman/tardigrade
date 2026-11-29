@@ -209,6 +209,15 @@ The format follows [common-changelog](https://common-changelog.org/).
   record, and exits 1 unless they match. `export-repro` refuses a row with a
   recorded failure that a single recovery boot cannot show again.
   `check_repro_bundle.py reproduce` selects rows that boot and fail a check.
+- `tardigrade debug` on a profile whose `pc_in_slot` success slot is entered
+  at reset. `--stop-at first-fault` ended its search as soon as the PC was in
+  that slot, which is the first instruction, and reported "no fault occurred"
+  for states whose report row records a fault. After `--stop-at
+  recovery-reset`, GDB's `continue` was interrupted at every 20 ms harness
+  poll before it could reach a breakpoint. The search now runs for the whole
+  boot window, and `continue` runs to a breakpoint, a fault or the end of the
+  window. Targets that reach the success slot through a boot stage are
+  unchanged.
 - Phase-two fault points on supported `mram` and `fast` backends now run the
   configured follow-up boot cycles and hook, expose per-cycle semantic state
   and multi-boot analysis, and draw a weighted torn-word mode independently

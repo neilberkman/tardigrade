@@ -144,6 +144,65 @@ Choose where execution pauses before GDB attaches with `--stop-at`:
   boot), and stop at the first CPU exception, lockup, uncorrectable MRAM read,
   or terminal fault loop.
 
+### Where the boot window ends
+
+`first-fault` searches from the recovery reset to the end of the boot window,
+and after `recovery-reset` a GDB `continue` runs until a breakpoint or the end
+of the boot window. Where the window ends depends on how the profile's success
+slot is reached:
+
+- **Through a boot stage** (the reset PC is outside every slot, as with
+  MCUboot): the window ends when the boot stage hands off, that is when VTOR
+  moves into a slot or the PC enters the `pc_in_slot` slot. A fault after the
+  hand-off is outside the `first-fault` search; use `recovery-reset` and a
+  breakpoint for it.
+- **Entered at reset** (the reset PC is already inside the `pc_in_slot` slot
+  and the image runs from its first instruction): the PC being in that slot,
+  and the image pointing VTOR at itself, say nothing about boot progress, so
+  neither ends the window. `first-fault` watches for fault-handler entry for
+  the whole run budget (`fault_sweep.run_duration`, at least 1 s of emulated
+  time). After `recovery-reset`, `continue` returns at a breakpoint, at a fault
+  (CPU exception 3-7, lockup or uncorrectable MRAM read), when the CPU parks in
+  a self-branch or stops making progress, or when the run budget (at least 2 s
+  of emulated time) is spent. The post-detach result records such a stop as
+  `gdb_terminal_reason: pc_captured`, the reason the sweep gives for the same
+  boot, with what was seen in `gdb_terminal_detail`.
+
+A profile that sets only `vtor_in_slot` and is entered at reset gets the longer
+`first-fault` search, and its `continue` still ends when the image writes VTOR.
+
+When the window has ended, the harness interrupts each further `continue` within
+one 20 ms poll. GDB reports that stop as `SIGINT` or `SIGTRAP`.
+
+For a fault on a Cortex-M3 or later, read the fault at the stop:
+
+```sh
+tardigrade debug --report results/audit.json --point 4 --stop-at first-fault \
+  --ex "info registers pc sp lr xpsr" \
+  --ex "backtrace" \
+  --ex "x/2wx 0xE000ED28" \
+  --ex "x/8wx \$sp"
+```
+
+```text
+[debug] stop_at=first-fault port=3333 pc=0x10000046 sp=0x20001FD0 state_identity=af87cada...
+HardFault_Handler () at firmware.c:85
+pc             0x10000046          0x10000046 <HardFault_Handler>
+sp             0x20001fd0          0x20001fd0
+lr             0xfffffff9          4294967289
+xpsr           0x61000003          1627389955
+#0  HardFault_Handler () at firmware.c:85
+#1  <signal handler called>
+0xe000ed28:     0x00010000      0x40000000
+0x20001fd0:     0x10000100      0x00000000      0x20000000      0x10001011
+0x20001fe0:     0x00000000      0x10000101      0x10001010      0x61000000
+```
+
+`0xE000ED28` and `0xE000ED2C` are CFSR and HFSR (here `UNDEFINSTR`, escalated:
+`FORCED`). GDB does not unwind past `<signal handler called>` on Renode's
+Cortex-M target description, so read the stacked frame at `$sp`: `r0`-`r3`,
+`r12`, `lr`, the faulting `pc` (`0x10001010`) and `xpsr`.
+
 ### Worked session
 
 Run an audit on the MRAM recovery state-search example and open failing state
