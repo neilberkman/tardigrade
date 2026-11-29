@@ -304,6 +304,14 @@ jobs:
             --renode-test "${RUNNER_TEMP}/renode/renode-test" \
             --output-dir results/mram_tracker_plain_name
 
+      - name: Debug an image that is entered at reset and faults in recovery
+        run: |
+          set -euxo pipefail
+          make -C tests/fixtures/debug_reset_entry clean all
+          python3 tests/run_debug_reset_entry.py \
+            --renode-test "${RUNNER_TEMP}/renode/renode-test" \
+            --output-dir results/debug_reset_entry
+
       - name: Upload runtime self-update evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -312,4 +320,5 @@ jobs:
           path: |
             results/runtime_self_update
             results/mram_tracker_plain_name
+            results/debug_reset_entry
             results/audit_runs
