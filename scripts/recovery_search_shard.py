@@ -8,7 +8,12 @@ This module also runs inside Renode's IronPython.
 
 import copy
 
-from recovery_search import RecoveryStateExplorer, format_cut, _recovery_exclusion
+from recovery_search import (
+    RecoverySearchError,
+    RecoveryStateExplorer,
+    format_cut,
+    _recovery_exclusion,
+)
 
 
 def state_owner(identity_hex, count):
@@ -24,6 +29,10 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
         self.shard_count = kwargs.pop("shard_count")
         self.shard_index = kwargs.pop("shard_index")
         super(ShardedRecoveryStateExplorer, self).__init__(*args, **kwargs)
+        if self.order == "write_site":
+            raise RecoverySearchError(
+                "state_search order 'write_site' does not support shard_count above 1"
+            )
         self._evidence = {"roots": [], "expansions": {}, "cross_checks": []}
         self._preview_evidence = None
         self._second_seen = set()

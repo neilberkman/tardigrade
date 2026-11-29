@@ -8,6 +8,7 @@ from __future__ import division
 import binascii
 import copy
 import hashlib
+import heapq
 from bisect import bisect_left
 from collections import defaultdict, deque
 
@@ -25,7 +26,9 @@ class RecoverySearchError(ValueError):
     pass
 
 
-SUPPORTED_SEARCH_ORDERS = ("breadth_first", "coverage_guided", "best_first")
+SUPPORTED_SEARCH_ORDERS = ("breadth_first", "coverage_guided", "best_first", "write_site")
+# Orders that may boot a deeper state before a shallower one.
+GENERATION_INTERLEAVING_ORDERS = ("best_first", "write_site")
 REGION_TIERS = ("metadata", "boundary", "bulk")
 
 try:
@@ -388,7 +391,47 @@ def format_cut(operation, flash_base, fault_type="power_loss"):
         cut["call_context"] = str(operation["call_context"])
     if operation.get("corpus_key"):
         cut["corpus_key"] = copy.deepcopy(operation["corpus_key"])
+    if operation.get("write_site"):
+        cut["write_site"] = [
+            None if name is None else str(name) for name in operation["write_site"]
+        ]
     return cut
+
+
+def _call_context_return_address(call_context):
+    """Return the link-register field of a 'pc@lr@sp@...' call context."""
+    if isinstance(call_context, dict):
+        raw = call_context.get("lr")
+    else:
+        parts = str(call_context or "").split("@")
+        raw = parts[1] if len(parts) > 1 else None
+    try:
+        value = int(str(raw), 0) & 0xFFFFFFFF
+    except (TypeError, ValueError):
+        return ""
+    return "0x{:08X}".format(value) if value else ""
+
+
+def write_site_key(item):
+    """Identify the write site of a traced operation or of a formatted cut.
+
+    A resolved site is the writing function and its caller. Without symbols
+    the site is the operation's program counter and link register. Without a
+    recorded program counter every operation of one kind shares one site.
+    """
+    kind = str(item.get("kind") or item.get("operation") or "write")
+    site = item.get("write_site")
+    if isinstance(site, (list, tuple)) and len(site) == 2 and site[0]:
+        return (kind, "function", str(site[0]), str(site[1] or ""))
+    pc = item.get("pc")
+    if pc:
+        return (
+            kind,
+            "address",
+            str(pc),
+            _call_context_return_address(item.get("call_context")),
+        )
+    return (kind, "unknown", "", "")
 
 
 def attribute_ranges_to_operations(
@@ -1292,6 +1335,7 @@ class RecoveryStateExplorer(object):
         self._bf_gen1_state_to_index = None
         self._last_expanded_parent = None
         self._last_expanded_index = None
+        self._site_reset()
         self.corpus_entries = tuple(corpus_entries or ())
         self.corpus_replay_max_entries = max(0, int(corpus_replay_max_entries or 0))
         self.corpus_replay_max_wall_time_s = (
@@ -1353,6 +1397,14 @@ class RecoveryStateExplorer(object):
                 "records": [],
             },
         }
+        if self.order == "write_site":
+            self.summary["write_site"] = {
+                "cuts_taken": 0,
+                "cuts_by_resolution": {"function": 0, "address": 0, "unknown": 0},
+                "site_paths_cut": 0,
+                "booted_as_first_cut": 0,
+                "trace_reboots": 0,
+            }
 
     @staticmethod
     def _corpus_point_ids(entry):
@@ -1938,6 +1990,10 @@ class RecoveryStateExplorer(object):
                             edge_map[k] for k in sorted(edge_map)
                         )
                     else:
+                        if self.order == "write_site" and not self._traces[parent_id]:
+                            self._site_retrace(
+                                prior, parent_id, state, chain, generation
+                            )
                         eligible = self._eligible_count(self._traces[parent_id])
                         self.summary["recovery_operations_excluded_by_max_cuts"] = max(
                             0,
@@ -1999,7 +2055,7 @@ class RecoveryStateExplorer(object):
                 else:
                     pnode["bf_stall"] = int(pnode.get("bf_stall", 0)) + 1
             return
-        if self.order == "best_first" and generation < int(
+        if self.order in GENERATION_INTERLEAVING_ORDERS and generation < int(
             prior["recovery_state_search"]["generation"]
         ):
             self._promote_to_shallower_chain(
@@ -2215,6 +2271,8 @@ class RecoveryStateExplorer(object):
     def _expand(self, frames, selected, counts, preview=False):
         self._last_expanded_parent = None
         self._last_expanded_index = None
+        if self.order == "write_site" and not self.plan_only:
+            return self._expand_write_site(frames, selected, counts, preview)
         if self.order != "best_first" or self.plan_only:
             parent, index, prefix, erases = frames.popleft()
             self._last_expanded_parent = parent
@@ -2394,6 +2452,339 @@ class RecoveryStateExplorer(object):
             self._computed_frontier[key] = candidate
         else:
             self._computed_frontier.pop(key, None)
+        return parent, index, candidate
+
+    # Write-site order -------------------------------------------------------
+    #
+    # A cut's site path is the write site of every cut in its chain. The
+    # search always takes the candidate whose site path has led to the fewest
+    # recovery boots, so the first cut at each new site, after each distinct
+    # sequence of earlier sites, precedes a further cut at a site already cut.
+    # A candidate whose state was already booted costs no boot and does not
+    # count. Ties go to the shallower chain, then to the earlier occurrence of
+    # the site within its own trace, then to the earlier parent and operation.
+
+    def _site_reset(self):
+        self._site_taken = {}
+        self._site_path_counts = {}
+        self._site_queues = {}
+        self._site_remaining = {}
+        self._site_base = {}
+        self._site_buckets = {}
+        self._site_heap = []
+        self._site_frame_count = -1
+        self._site_first_cut_states = None
+
+    def _site_serialize(self):
+        def rank(item):
+            return -1 if item[0] is None else int(item[0])
+
+        return {
+            "taken": [
+                [parent, sorted(int(index) for index in indices)]
+                for parent, indices in sorted(self._site_taken.items(), key=rank)
+            ],
+            "path_counts": [
+                [[list(site) for site in path], int(count)]
+                for path, count in sorted(self._site_path_counts.items())
+            ],
+        }
+
+    def _site_deserialize(self, raw):
+        if not isinstance(raw, dict):
+            raise RecoverySearchError(
+                "state search checkpoint has no write_site order state"
+            )
+        for parent, indices in raw.get("taken") or ():
+            key = None if parent is None else int(parent)
+            self._site_taken[key] = set(int(index) for index in indices)
+        for path, count in raw.get("path_counts") or ():
+            key = tuple(tuple(str(part) for part in site) for site in path)
+            self._site_path_counts[key] = int(count)
+
+    def _site_retrace(self, prior, parent_id, state, chain, generation):
+        """Boot a state again to record the recovery trace it has to offer.
+
+        A boot at the last generation may be run without operation tracing.
+        When a shorter chain later reaches the same state, its recovery cuts
+        are in scope and the trace is recorded by one more boot. That boot
+        adds no state, so it does not count against max_new_states.
+        """
+        booted = self.boot_state(state, chain, generation)
+        self._traces[parent_id] = self._normalize_trace(booted[1])
+        if len(booted) == 3:
+            self._trace_bases[parent_id] = booted[2]
+        self.summary["write_site"]["trace_reboots"] += 1
+        prior["recovery_state_search"]["trace_reboot"] = {
+            "boot_outcome": booted[0].get("boot_outcome"),
+            "matches_first_boot": booted[0].get("boot_outcome")
+            == prior.get("boot_outcome"),
+        }
+
+    def _site_parent_path(self, parent):
+        if parent is None:
+            return ()
+        cuts = self.results[parent]["recovery_state_search"]["chain"]["cuts"]
+        return tuple(write_site_key(cut) for cut in cuts)
+
+    def _site_offer(self, path):
+        bucket = self._site_buckets.get(path)
+        if bucket:
+            ordinal, rank, index = bucket[0]
+            heapq.heappush(
+                self._site_heap,
+                (
+                    self._site_path_counts.get(path, 0),
+                    len(path),
+                    ordinal,
+                    rank,
+                    index,
+                    path,
+                ),
+            )
+
+    def _site_register(self, parent, base_state, selected, counts):
+        """Index a trace's remaining cut candidates by site; False if none."""
+        operations, chain = self._source(parent)
+        if len(chain) >= self.max_cuts:
+            counts["recovery_operations_excluded_by_max_cuts"] += self._eligible_count(
+                operations
+            )
+            return False
+        taken = self._site_taken.setdefault(parent, set())
+        prefix = self._site_parent_path(parent)
+        rank = -1 if parent is None else int(parent)
+        queues = {}
+        occurrences = {}
+        remaining = 0
+        for index, op in enumerate(operations):
+            if parent is None:
+                eligible = (op["kind"], op["operation_index"]) in selected
+            else:
+                eligible = (
+                    _recovery_exclusion(
+                        op,
+                        self.recovery_operation_kinds,
+                        self.flash_base,
+                        self.address_ranges,
+                    )
+                    is None
+                )
+            if not eligible:
+                if index not in taken:
+                    # Counted once here; an excluded operation is never a cut.
+                    self._selected(op, parent is None, selected, counts)
+                    taken.add(index)
+                continue
+            site = write_site_key(op)
+            ordinal = occurrences.get(site, 0)
+            occurrences[site] = ordinal + 1
+            if index in taken:
+                continue
+            queues.setdefault(site, deque()).append((ordinal, index))
+            remaining += 1
+        self._site_queues[parent] = queues
+        self._site_remaining[parent] = remaining
+        self._site_base[parent] = base_state
+        for site, queue in queues.items():
+            path = prefix + (site,)
+            ordinal, index = queue.popleft()
+            heapq.heappush(
+                self._site_buckets.setdefault(path, []), (ordinal, rank, index)
+            )
+            self._site_offer(path)
+        return remaining > 0
+
+    def _site_take(self):
+        """Pop the candidate with the least-booted site path.
+
+        The caller settles the path's count and then offers the path again.
+        """
+        heap = self._site_heap
+        while heap:
+            count, _depth, ordinal, rank, index, path = heapq.heappop(heap)
+            bucket = self._site_buckets.get(path)
+            if (
+                not bucket
+                or bucket[0] != (ordinal, rank, index)
+                or self._site_path_counts.get(path, 0) != count
+            ):
+                # Superseded by a later offer for the same site path.
+                continue
+            heapq.heappop(bucket)
+            parent = None if rank < 0 else rank
+            taken = self._site_taken[parent]
+            queue = self._site_queues[parent].get(path[-1])
+            while queue:
+                next_ordinal, next_index = queue.popleft()
+                if next_index not in taken:
+                    heapq.heappush(bucket, (next_ordinal, rank, next_index))
+                    break
+            if index in taken:
+                # A first cut already booted out of turn; see _site_first_cut.
+                if bucket:
+                    self._site_offer(path)
+                else:
+                    del self._site_buckets[path]
+                continue
+            return parent, index, path, ordinal
+        return None
+
+    # Above this many first cuts the search does not compute them all up front.
+    _SITE_FIRST_CUT_MAP_LIMIT = 65536
+
+    def _site_first_cut(self, identity, selected):
+        """Return a selected first cut, not yet taken, that leaves this state.
+
+        A last-generation boot records no operation trace. When the state a
+        last-generation cut leaves is also the state of a pending first cut,
+        booting it as that first cut records its trace in the same boot.
+        """
+        mapping = self._site_first_cut_states
+        if mapping is None:
+            mapping = {}
+            if len(selected) <= self._SITE_FIRST_CUT_MAP_LIMIT:
+                walker = (
+                    None
+                    if self.initial_state is None
+                    else _PrefixWalker(
+                        self.initial_state, self.calibration_operations, self.erase_fill
+                    )
+                )
+                for index, op in enumerate(self.calibration_operations):
+                    if (op["kind"], op["operation_index"]) not in selected:
+                        continue
+                    if "target" in op:
+                        state = op["target"]
+                    elif walker is None:
+                        continue
+                    else:
+                        prefix, erases = walker.state_at(index)
+                        state = self._interrupted_state(prefix, op, (), erases)
+                    mapping.setdefault(state.identity_hex(), index)
+            self._site_first_cut_states = mapping
+        index = mapping.get(identity)
+        if (
+            index is None
+            or None not in self._site_base
+            or index in self._site_taken.get(None, ())
+        ):
+            return None
+        return index
+
+    @staticmethod
+    def _site_drop_frame(frames, parent):
+        for position, frame in enumerate(frames):
+            if frame[0] == parent:
+                del frames[position]
+                return
+
+    def _site_candidate(self, parent, index, base_state, preview):
+        operations, chain = self._source(parent)
+        op = operations[index]
+        key = (parent, index)
+        candidate = self._computed_frontier.get(key)
+        if candidate is None:
+            if "target" in op:
+                candidate = op["target"]
+            else:
+                walker = self._get_prefix_walker(parent, base_state)
+                prefix, erases = walker.state_at(index)
+                candidate = self._interrupted_state(prefix, op, chain, erases)
+        if preview:
+            self._computed_frontier[key] = candidate
+        else:
+            self._computed_frontier.pop(key, None)
+        return candidate
+
+    def _preview_write_site(self, frames, selected, counts):
+        # The frontier projection only counts what is left, in trace order,
+        # and leaves the order's own bookkeeping untouched.
+        parent, cursor, base_state, position = frames.popleft()
+        operations, chain = self._source(parent)
+        if parent not in self._site_queues and len(chain) >= self.max_cuts:
+            counts["recovery_operations_excluded_by_max_cuts"] += self._eligible_count(
+                operations
+            )
+            return None
+        taken = self._site_taken.get(parent, ())
+        index = int(position)
+        while index < len(operations) and index in taken:
+            index += 1
+        if index >= len(operations):
+            return None
+        following = index + 1
+        while following < len(operations) and following in taken:
+            following += 1
+        if following < len(operations):
+            frames.appendleft((parent, cursor, base_state, following))
+        self._last_expanded_parent = parent
+        self._last_expanded_index = index
+        if not self._selected(operations[index], parent is None, selected, counts):
+            return None
+        return parent, index, self._site_candidate(parent, index, base_state, True)
+
+    def _expand_write_site(self, frames, selected, counts, preview=False):
+        if preview:
+            return self._preview_write_site(frames, selected, counts)
+        if len(frames) != self._site_frame_count:
+            exhausted = []
+            for position, frame in enumerate(frames):
+                parent = frame[0]
+                if parent in self._site_queues:
+                    continue
+                if not self._site_register(parent, frame[2], selected, counts):
+                    exhausted.append(position)
+            for position in reversed(exhausted):
+                del frames[position]
+            self._site_frame_count = len(frames)
+        taken = self._site_take()
+        if taken is None:
+            return None
+        parent, index, path, ordinal = taken
+        candidate = self._site_candidate(parent, index, self._site_base[parent], False)
+        report = self.summary["write_site"]
+        operations, chain = self._source(parent)
+        if (
+            parent is not None
+            and len(chain) + 1 >= self.max_cuts
+            and self._needs_boot(parent, candidate)
+        ):
+            first = self._site_first_cut(candidate.identity_hex(), selected)
+            if first is not None:
+                # Leave the deeper cut in place; it becomes an equivalent
+                # chain of the first cut that is booted in its stead. The
+                # boot still counts for the site path that was ranked.
+                heapq.heappush(
+                    self._site_buckets.setdefault(path, []),
+                    (ordinal, int(parent), index),
+                )
+                parent, index = None, first
+                operations, chain = self._source(None)
+                candidate = self._site_candidate(
+                    None, index, self._site_base[None], False
+                )
+                report["booted_as_first_cut"] += 1
+        self._site_taken[parent].add(index)
+        self._site_remaining[parent] -= 1
+        if self._site_remaining[parent] <= 0:
+            self._site_drop_frame(frames, parent)
+            self._site_frame_count = len(frames)
+            self._site_base.pop(parent, None)
+            self._bf_walkers.pop(parent, None)
+            if parent is not None and parent in self._parent_cov:
+                psig = self._parent_cov[parent]["entry"].get("coverage_signature", ())
+                if psig:
+                    self._expanded_signatures.add(psig)
+        self._last_expanded_parent = parent
+        self._last_expanded_index = index
+        self._selected(operations[index], parent is None, selected, counts)
+        report["cuts_taken"] += 1
+        report["cuts_by_resolution"][path[-1][1]] += 1
+        if self._needs_boot(parent, candidate):
+            self._site_path_counts[path] = self._site_path_counts.get(path, 0) + 1
+            report["site_paths_cut"] = len(self._site_path_counts)
+        self._site_offer(path)
         return parent, index, candidate
 
     def _best_first_frame_priority_key(self, frame, selected):
@@ -3101,6 +3492,8 @@ class RecoveryStateExplorer(object):
                     (str(k), str(v)) for k, v in sorted(self._state_tier.items())
                 ),
             }
+        if self.order == "write_site":
+            data["write_site_state"] = self._site_serialize()
         return data
 
     def restore(self, checkpoint, inputs):
@@ -3149,6 +3542,9 @@ class RecoveryStateExplorer(object):
         self._bf_schedule_cache = {}
         self._bf_walkers = {}
         self._bf_gen1_state_to_index = None
+        self._site_reset()
+        if self.order == "write_site":
+            self._site_deserialize(checkpoint.get("write_site_state"))
         if "coverage_state" in checkpoint:
             self._deserialize_coverage_state(checkpoint["coverage_state"])
         if "best_first_state" in checkpoint and isinstance(
@@ -3184,7 +3580,7 @@ class RecoveryStateExplorer(object):
                 continue
             meta = result["recovery_state_search"]
             if meta["generation"] != 1:
-                if self.order == "best_first":
+                if self.order in GENERATION_INTERLEAVING_ORDERS:
                     continue
                 break
             total, candidates = self._trace_counts(index)

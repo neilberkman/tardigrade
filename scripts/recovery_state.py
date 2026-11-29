@@ -485,6 +485,15 @@ def _normalize_operation(raw, kind=None, sequence=None):
         normalized["virtual_us_since_reset"] = operation["virtual_us_since_reset"]
     if operation.get("call_context") not in (None, ""):
         normalized["call_context"] = str(operation["call_context"])
+    if isinstance(operation.get("write_site"), (list, tuple)) and len(
+        operation["write_site"]
+    ) == 2:
+        # Ordering metadata for state_search order write_site; state
+        # transitions never inspect it.
+        normalized["write_site"] = [
+            None if name in (None, "") else str(name)
+            for name in operation["write_site"]
+        ]
     if isinstance(operation.get("corpus_key"), dict):
         # The key is metadata only; persistent-state transitions never inspect
         # it. Keep it on normalized traces so replay can resolve every boot.
