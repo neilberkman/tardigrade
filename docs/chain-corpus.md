@@ -54,7 +54,7 @@ Replay reports one resolution for each cut:
 
 A removed program operation is reported as: `The write this cut landed on no longer happens`. A removed erase uses the corresponding erase wording. Neither case is silently discarded.
 
-`plan_only: true` resolves first cuts against the calibration trace without running corpus recovery boots. A multi-cut entry whose later key needs a recovery trace is marked `plan_requires_recovery_trace`; a single-cut entry can be fully resolved. `plan_only` remains incompatible with checkpoint resume, as it is without a corpus.
+`plan_only: true` reads the corpus without writing it or any shard delta. It resolves first cuts against the calibration trace and skips corpus recovery boots. A multi-cut entry with a resolved first cut is marked `plan_requires_recovery_trace`. A single-cut entry can be fully resolved, and a missing first cut is reported as `not_found`. Checkpoint resume requires a live search.
 
 ## Outcomes and policy
 
@@ -62,13 +62,14 @@ The corpus keeps an outcome signature rather than raw memory bytes. A signature 
 
 | Classification | Meaning |
 | --- | --- |
+| `first_replay` | The entry recorded its first pass or failure. |
 | `fails_the_same_way` | The entry failed and its signature did not change. |
 | `fails_differently` | The entry failed with a different signature. |
 | `now_passes` | An entry whose prior outcome failed now passes. It remains as a regression check. |
 | `fails_again_after_passing` | An entry that passed on an earlier run fails again. |
 | `still_passes` | A passing regression check still passes. |
 
-Set `error_on_regression` to make `fails_again_after_passing` fail the audit. Set `error_on_different_failure` to do the same for `fails_differently`. The report summary exposes counts suitable for `known failing N, fixed M, regressed K, new J, not found U` output.
+Set `error_on_regression` to make `fails_again_after_passing` fail the audit. Set `error_on_different_failure` to do the same for `fails_differently`. The summary counts `now_passes` as `fixed` and reports initial outcomes separately in `classifications.first_replay`.
 
 New entries include one representative for each distinct failure signature and resulting persistent state, boots that first reached recovery coverage, and the first and last cut in each adjacent band with the same outcome. Entries are deduplicated by contribution. `max_entries` bounds ordinary retention, but the last representative of a failure signature is protected from eviction.
 
@@ -84,11 +85,13 @@ corpus:
     - "e[2], w[9]"
 ```
 
-The numeric IDs are used only for that initial import. Later builds resolve the stored keys.
+The numeric IDs are used only for the initial import. The corpus keeps the seed ID with the resolved entry, so the seed can stay in the profile while later builds resolve the stored keys. Retirement also retains the seed ID.
 
 ## Shards and merge
 
-Every shard reads the same base corpus. A shard does not overwrite it; it writes `<corpus>.shard-N.delta.yaml`. After all shards complete, merge their deltas:
+Every shard reads the same base corpus and writes `<corpus>.shard-N.delta.yaml`. Shard 0 performs live corpus replay, reports its classifications, and enforces the corpus failure policies. Other shards identify shard 0 in `summary.chain_corpus.replay_shard`. Each shard explores its assigned states with an independent search budget and frontier.
+
+`merge-state-search` carries the replay classifications from shard 0 into the merged JSON once. It refuses shard reports with different corpus bases or policies and exits with status 1 after writing a report when a corpus policy fails. Merge the corpus deltas separately to apply replay and discovery updates to the base file:
 
 ```sh
 tardigrade corpus merge \
@@ -97,7 +100,11 @@ tardigrade corpus merge \
   --output results/recovery-chains.yaml
 ```
 
-The merge applies the same selection, deduplication, retention, and ordering as an unsharded run. Run it alongside `merge-state-search` when both the corpus and state-search report are sharded.
+The delta merge applies the same selection, deduplication, retention, and ordering as an unsharded run.
+
+## Resuming a partial run
+
+Continue with `--resume-state-search` and the same corpus configuration. A checkpoint records the corpus content at the start of the search and recognizes the YAML written by its own partial run. The saved replay results and subsequent discoveries are applied to the original corpus together, so a replay counts once across the run. Resume refuses any corpus content other than the checkpoint's recorded input or output for that write.
 
 ## Reproducing an entry
 
