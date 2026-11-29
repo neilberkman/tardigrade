@@ -192,6 +192,17 @@ The format follows [common-changelog](https://common-changelog.org/).
   for each cut. MRAM points also carry uncorrectable-word metadata across both
   reset boundaries and attribute uncorrectable reads to the recovery or final
   boot that made them.
+- A `MappedMRAMTracker` registered under a sysbus name without "mram" in it
+  (for example `tracker`) is now handled as an MRAM backend by the runtime
+  sweep, as the profile loader already did. Such a platform used to run on the
+  fast-flash path: trace replay and computed recovery states left an
+  interrupted program word untouched whatever `mram_torn_word` selected while
+  the live tracker applied the mode, and the tracker's `FaultEverFired` latch
+  was never cleared, so after the first live cut in a Renode batch later live
+  cuts were not injected and replayed recovery boots stopped after their first
+  slice with `fault_fired`. Every trace-replay live cross-check on such a
+  platform failed. Results on these platforms can change at cuts where the
+  recovery boot reads the interrupted word.
 - `tests/nativeaot_runfor_bug.robot` now asserts the loop PC instead of any
   nonzero PC. Renode 1.17.1 raises a BusFault on the NVMemory fetch and locks
   up at `0xeffffffe`, which the old check counted as executing. The fetch path
