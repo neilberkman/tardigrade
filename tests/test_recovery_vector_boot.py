@@ -170,7 +170,7 @@ def test_erased_reset_and_hardfault_vector_halts_as_lockup():
     assert obs["vector"] == "0xFFFFFFFF"
 
 
-def test_erased_reset_with_valid_hardfault_only_guards_renode_16_erased_usagefault():
+def test_erased_reset_with_valid_hardfault_does_not_guard_erased_usagefault():
     entry = 0x10000000
     mem = {
         entry: 0x20002000,
@@ -181,49 +181,24 @@ def test_erased_reset_with_valid_hardfault_only_guards_renode_16_erased_usagefau
     }
     bus = SimpleNamespace(ReadDoubleWord=lambda address: mem[address])
 
-    # Renode 1.16.1-like NVIC (no SetLockupState): UsageFault vector 0xFFFFFFFF
-    # would loop forever, so prime_bootloader_entry guards it.
-    cpu16 = _CPU()
-    ns16 = {
+    cpu = _CPU()
+    namespace = {
         "as_int": int,
         "bootloader_entry": entry,
         "bus": bus,
         "fmt_u32": lambda value: "0x{:08X}".format(value),
         "log": lambda message: None,
         "monitor": SimpleNamespace(
-            Machine={"sysbus.cpu": cpu16, "sysbus.nvic": SimpleNamespace()},
+            Machine={"sysbus.cpu": cpu},
             Parse=lambda command: None,
         ),
         "RegisterValue": _RegisterValue,
         "_recovery_zero_vector_guard": False,
         "_recovery_erased_vector_lockup": None,
     }
-    _load_runtime_function("prime_bootloader_entry", ns16)()
-    assert cpu16.IsHalted is True
-    assert ns16["_recovery_erased_vector_lockup"]["erased_vector_lockup"] is True
-
-    # Renode 1.17.0-like NVIC (has SetLockupState): valid HardFault vector can run.
-    cpu17 = _CPU()
-    ns17 = {
-        "as_int": int,
-        "bootloader_entry": entry,
-        "bus": bus,
-        "fmt_u32": lambda value: "0x{:08X}".format(value),
-        "log": lambda message: None,
-        "monitor": SimpleNamespace(
-            Machine={
-                "sysbus.cpu": cpu17,
-                "sysbus.nvic": SimpleNamespace(SetLockupState=lambda v: None),
-            },
-            Parse=lambda command: None,
-        ),
-        "RegisterValue": _RegisterValue,
-        "_recovery_zero_vector_guard": False,
-        "_recovery_erased_vector_lockup": None,
-    }
-    _load_runtime_function("prime_bootloader_entry", ns17)()
-    assert cpu17.IsHalted is False
-    assert ns17["_recovery_erased_vector_lockup"] is None
+    _load_runtime_function("prime_bootloader_entry", namespace)()
+    assert cpu.IsHalted is False
+    assert namespace["_recovery_erased_vector_lockup"] is None
 
 
 def test_runtime_erased_vector_and_real_lockup_classify_identically():

@@ -458,11 +458,9 @@ timer17:
 sdmmc: SD.STM32HSDMMC @ sysbus 0x52007000
     IRQ -> nvic@49
 
-// Renode 1.17 renamed the RNG and added an input count to the DMAMUX.
-// Select the native constructors before Renode resolves the peripheral types.
 sysbus:
     preinit add:
-        include `python "from Antmicro.Renode.Peripherals import Miscellaneous; print '@../peripherals/STM32H7LegacyConstructors.cs' if hasattr(Miscellaneous, 'STM32F4_RNG') else '@../peripherals/STM32H7Constructors.cs'"`
+        include @../peripherals/STM32H7Constructors.cs
     init:
         Tag <0x58027000, 0x580273FF> "RAMECC3"
         Tag <0x58025800, 0x58025BFF> "DMAMUX2"

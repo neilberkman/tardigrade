@@ -162,27 +162,25 @@ def run_renode_script(renode: str, script: Path, cwd: Path, timeout_s: float) ->
 
 
 def check_file_set_compiles(file_set: dict, renode: str, timeout_s: float) -> list[dict]:
-    """One result per platform of the set.
-
-    Renode stops a script at its first failing command, so a platform that
-    fails also fails the ones after it in the same set.
-    """
-    with tempfile.TemporaryDirectory(prefix="bundle-check-") as raw:
-        stage_dir = Path(raw) / "bundle"
-        script, markers = stage_bundle_files(file_set, stage_dir)
-        code, output = run_renode_script(renode, script, stage_dir, timeout_s)
-        loaded = {name: marker.is_file() for name, marker in markers.items()}
-    return [
-        {
+    """Load every platform in the set in its own fresh Renode process."""
+    results = []
+    for platform in file_set["platforms"]:
+        with tempfile.TemporaryDirectory(prefix="bundle-check-") as raw:
+            stage_dir = Path(raw) / "bundle"
+            single_platform_set = dict(file_set, platforms=[platform])
+            script, markers = stage_bundle_files(single_platform_set, stage_dir)
+            code, output = run_renode_script(renode, script, stage_dir, timeout_s)
+            name = platform["name"]
+            loaded = markers[name].is_file()
+        results.append({
             "platform": name,
             "variant": file_set["variant"],
             "peripherals": [path.name for path in file_set["peripheral_files"]],
-            "ok": ok,
+            "ok": loaded,
             "timed_out": code is None,
             "output": output,
-        }
-        for name, ok in loaded.items()
-    ]
+        })
+    return results
 
 
 def resolve_tool(given: str | None, env_name: str, default_name: str) -> str:
@@ -230,7 +228,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
         print("\n".join(result["output"].splitlines()[-40:]))
     print(
         "\n{} of {} platform loads passed: {} platforms, {} distinct bundled file "
-        "lists, one Renode process per list".format(
+        "lists, one fresh Renode process per platform".format(
             len(results) - len(failed), len(results),
             len({r["platform"] for r in results}), len(file_sets),
         )

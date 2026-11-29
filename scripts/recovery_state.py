@@ -3,8 +3,7 @@
 
 """Persistent-state computation for recovery-trace fault selection.
 
-The runtime imports this module inside Renode, so keep it compatible with the
-Python implementation bundled with Renode 1.16.1.  In particular, avoid
+The runtime imports this module inside Renode's IronPython 2.7. In particular, avoid
 dataclasses, type annotations, and implementation-specific bytearray tricks.
 """
 

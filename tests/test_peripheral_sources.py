@@ -265,14 +265,8 @@ def test_the_reproducer_script_includes_each_bundled_file_once_in_order():
     lines = export_repro.peripheral_include_lines(repls, cs_files)
     included = [line.rsplit("/", 1)[1] for line in lines]
     names = [path.name for path in cs_files]
-    # The description picks one constructors file at load time and includes
-    # it itself: both are in the bundle, neither is in the script.
-    for chosen_by_platform in ("STM32H7Constructors.cs", "STM32H7LegacyConstructors.cs"):
-        assert chosen_by_platform in names
-        assert chosen_by_platform not in included
-    assert included == [n for n in names if n not in (
-        "STM32H7Constructors.cs", "STM32H7LegacyConstructors.cs"
-    )]
+    assert "STM32H7Constructors.cs" in names
+    assert included == [n for n in names if n != "STM32H7Constructors.cs"]
     assert SOURCES.include_order_problems(included) == []
     assert "FlashTiming.cs" in included
 

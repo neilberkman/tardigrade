@@ -1786,7 +1786,7 @@ fault_sweep:
 
 `phase2_time_slice` controls the emulation time per slice during Phase 2 recovery boot. Defaults to the calibration slice. Larger values mean fewer IPC round-trips but coarser progress detection. `phase2_wall_timeout_s` bounds the wall-clock time for each regular execute/replay recovery boot and defaults to 30 seconds. It is checked after a `RunFor` slice returns, so firmware state produced by that slice is evaluated first even when the phase budget passed while Renode was running. The outer Renode/Robot timeout remains the hard cap for the run. Specialized Phase 2 fault-injection paths may use their own larger budget.
 
-`runfor_watchdog_timeout_s` is an independent wall-clock guard for an individual `RunFor` call that does not return. It defaults to 300 seconds, ten times the ordinary Phase 2 wall limit. Loaded-host measurements included returning slices of 35.5 seconds and 70–86 seconds, so the default leaves more than three times the measured maximum while still bounding a genuine Renode hang. Set it above the longest plausible slice for the profile and host; changing a phase wall limit does not change this guard. Before every `RunFor`, the runner also rejects an instruction fetch from the dynamically compiled `NVMemory` storage peripheral because Renode 1.16.1 hangs on that path. Unmapped addresses, architectural lockup addresses, and other non-memory peripherals remain firmware observations for the existing outcome evaluator. An `NVMemory` instruction fetch, a `RunFor` exception, or a watchdog expiration produces a per-point `infra_error` with the PC and diagnostic instead of leaving the batch to its outer timeout.
+`runfor_watchdog_timeout_s` is an independent wall-clock guard for an individual `RunFor` call that does not return. It defaults to 300 seconds, ten times the ordinary Phase 2 wall limit. Loaded-host measurements included returning slices of 35.5 seconds and 70–86 seconds, so the default leaves more than three times the measured maximum while still bounding a genuine Renode hang. Set it above the longest plausible slice for the profile and host; changing a phase wall limit does not change this guard. Before every `RunFor`, the runner also rejects an instruction fetch from the dynamically compiled `NVMemory` storage peripheral because Renode 1.17.1 raises a fetch fault and locks up before running the instruction. Unmapped addresses, architectural lockup addresses, and other non-memory peripherals remain firmware observations for the existing outcome evaluator. An `NVMemory` instruction fetch, a `RunFor` exception, or a watchdog expiration produces a per-point `infra_error` with the PC and diagnostic instead of leaving the batch to its outer timeout.
 
 `progress_stall_timeout_s` is the amount of emulated time with no change in the tracked progress signals before the boot is considered stalled. A terminal `no_boot_stall(...)` or `no_progress_stall(...)` observation is treated as `no_boot` when no valid execution is observed. Exhausting the configured emulation, instruction, or wall-clock limit produces a `timeout` outcome and marks the observation incomplete. A captured PC or VTOR proves progress but does not, by itself, prove that the boot completed. Content mismatches observed at a limit remain supporting evidence and are not promoted to findings until a terminal boot result is captured.
 
@@ -2838,12 +2838,10 @@ basic blocks, and optional DWARF source lines at profile load time:
   `lines` is `[]`, `line_summary` is `null`, and `line_info_notice` explains
   that coverage is reported per function only.
 
-##### Collection mechanisms on Renode 1.17.0 and 1.16.1
+##### Recovery coverage collection mechanisms
 
-All three `mechanism` values run on both Renode 1.17.0 (.NET 8) and Renode
-1.16.1 (Mono / IronPython 2.7); `scripts/recovery_coverage.py` is kept
-compatible with both Python 3 on the host and IronPython 2.7 inside Renode
-1.16.1. Costs below are the five-boot measurements from the MRAM fixture
+Renode 1.17.1 is the supported release. The table records historical
+five-boot measurements from Renode 1.17.0 and 1.16.1 on the MRAM fixture
 described under [Limits and run-time cost](#limits-and-run-time-cost).
 
 | Mechanism | How it records | Cost per boot | Known limits |

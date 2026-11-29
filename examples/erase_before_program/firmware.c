@@ -34,7 +34,7 @@ const void *vector_table[] = {
     HardFault_Handler, /* HardFault */
     Default_Handler,   /* MemManage */
     Default_Handler,   /* BusFault */
-    HardFault_Handler, /* UsageFault (Renode 1.16.1 compat) */
+    Default_Handler,   /* UsageFault (reserved on ARMv6-M) */
     Default_Handler,
 };
 

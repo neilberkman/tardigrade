@@ -88,6 +88,27 @@ def test_a_platform_passes_only_when_its_script_ran_to_the_marker(tmp_path):
     assert "CS0246" in failed["output"]
 
 
+def test_platforms_that_share_a_file_set_each_get_a_fresh_process(tmp_path, monkeypatch):
+    file_set = next(
+        fs for fs in checker.bundle_file_sets(ROOT, [ROOT / "platforms/stm32f4.repl"])
+        if fs["variant"] == "platform"
+    )
+    first = file_set["platforms"][0]
+    file_set["platforms"] = [first, dict(first, name="same-files.repl")]
+    calls = []
+    real_run = checker.run_renode_script
+
+    def counted_run(*args, **kwargs):
+        calls.append(args[1])
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(checker, "run_renode_script", counted_run)
+    results = checker.check_file_set_compiles(file_set, _fake_renode(tmp_path), 30)
+
+    assert [result["ok"] for result in results] == [True, True]
+    assert len(calls) == 2
+
+
 def test_compile_command_exits_nonzero_when_a_set_does_not_load(tmp_path, capsys):
     ok = checker.main(["compile", "--renode", _fake_renode(tmp_path), "--platform", "stm32f4.repl"])
     assert ok == 0

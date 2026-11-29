@@ -5,10 +5,8 @@
 
 The fixture image runs from its first instruction in the success slot and
 faults during recovery, well after reset. The fault is an undefined
-instruction with UsageFault disabled: Renode 1.17.0 escalates it to HardFault
-(exception 3, HFSR FORCED), Renode 1.16.1 enters the UsageFault vector
-(exception 6, HFSR clear). Both vectors lead to ``Fault_Handler`` and both
-results are accepted. The checks are:
+instruction with UsageFault disabled. Renode 1.17.1 escalates it to HardFault
+(exception 3, HFSR FORCED) and enters ``Fault_Handler``. The checks are:
 
 ``report``
     The sweep records ``hard_fault`` for cuts 1-4 and ``success`` for cuts 0
@@ -52,11 +50,6 @@ FAULTING_CUTS = (1, 2, 3, 4)
 RECOVERING_CUTS = (0, 5)
 CFSR_UNDEFINSTR = 0x00010000
 HFSR_FORCED = 0x40000000
-# CFSR and HFSR by the exception the CPU is in: escalated or taken directly.
-FAULT_STATUS_BY_EXCEPTION = {
-    3: [CFSR_UNDEFINSTR, HFSR_FORCED],
-    6: [CFSR_UNDEFINSTR, 0],
-}
 STOP = "Program received signal"
 CHECKS = (
     "report",
@@ -186,14 +179,14 @@ def check_fault_registers(name: str, text: str) -> List[str]:
     errors = []
     xpsr = re.search(r"^xpsr\s+0x([0-9a-f]+)", text, re.MULTILINE)
     exception = int(xpsr.group(1), 16) & 0x1FF if xpsr else None
-    if exception not in FAULT_STATUS_BY_EXCEPTION:
+    if exception != 3:
         errors.append(
-            "{}: xPSR shows exception {}, expected 3 (HardFault) or 6 (UsageFault)".format(
+            "{}: xPSR shows exception {}, expected 3 (HardFault)".format(
                 name, exception
             )
         )
         return errors
-    expected = FAULT_STATUS_BY_EXCEPTION[exception]
+    expected = [CFSR_UNDEFINSTR, HFSR_FORCED]
     fault_status = examined_words(text, 0xE000ED28)
     if fault_status != expected:
         errors.append(
@@ -229,7 +222,7 @@ def check_first_fault(args, report_path: Path, out_dir: Path) -> List[str]:
         return ["{}: debug exited {}: {}".format(name, code, stderr.strip()[-400:])]
     errors = []
     reason = session_field(result, "first_fault_reason")
-    if reason not in ("cpu_exception(3)", "cpu_exception(6)"):
+    if reason != "cpu_exception(3)":
         errors.append("{}: first_fault_reason is {!r}".format(name, reason))
     if "pc=0x{:08X}".format(args.fault_handler) not in stderr:
         errors.append(

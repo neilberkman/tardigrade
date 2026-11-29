@@ -8458,49 +8458,30 @@ def prime_bootloader_entry():
         erased_vector_lockup = None
         if (int(initial_pc) & 0xFFFFFFF0) == 0xFFFFFFF0:
             hardfault_vec = None
-            usagefault_vec = None
             try:
                 hardfault_vec = (
                     as_int(bus.ReadDoubleWord(int(bootloader_entry) + 12)) & 0xFFFFFFFF
                 )
             except Exception:
                 hardfault_vec = None
-            try:
-                usagefault_vec = (
-                    as_int(bus.ReadDoubleWord(int(bootloader_entry) + 24)) & 0xFFFFFFFF
-                )
-            except Exception:
-                usagefault_vec = None
-            nvic_obj = None
-            try:
-                nvic_obj = monitor.Machine['sysbus.nvic']
-            except Exception:
-                nvic_obj = None
-            has_nvic_lockup = bool(
-                nvic_obj is not None and hasattr(nvic_obj, 'SetLockupState')
-            )
             hf_erased = (
                 hardfault_vec is not None
                 and (hardfault_vec & 0xFFFFFFF0) == 0xFFFFFFF0
             )
-            uf_erased = (
-                usagefault_vec is not None
-                and (usagefault_vec & 0xFFFFFFF0) == 0xFFFFFFF0
-            )
-            if hf_erased or (not has_nvic_lockup and uf_erased):
+            if hf_erased:
                 erased_vector_lockup = {
                     'detected': True,
                     'erased_vector_lockup': True,
                     'architectural_lockup': False,
-                    'exception': 3 if hf_erased else 6,
-                    'vector': fmt_u32(hardfault_vec if hf_erased else usagefault_vec),
+                    'exception': 3,
+                    'vector': fmt_u32(hardfault_vec),
                     'reset_vector': fmt_u32(initial_pc),
                     'hardfault_vector': (
                         fmt_u32(hardfault_vec) if hardfault_vec is not None else None
                     ),
                     'vtor': fmt_u32(int(bootloader_entry)),
                     'pc': fmt_u32(initial_pc),
-                    'ipsr': 3 if hf_erased else 6,
+                    'ipsr': 3,
                     'instructions': 0,
                     'source': 'prime_bootloader_entry',
                 }
@@ -12434,7 +12415,7 @@ def _ensure_interrupt_begin_hook(cpu_ref):
 
 
 def _runfor_fetch_preflight(cpu_ref):
-    """Reject instruction fetches from NVMemory, which hang Renode 1.16.1."""
+    """Reject instruction fetches from NVMemory, which causes a fetch fault and lockup."""
     pc = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
     try:
         peripheral = bus.WhatPeripheralIsAt(pc)
@@ -13100,7 +13081,6 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     hf_vec = 0
                 current_ipsr_irq = _read_cpu_ipsr(cpu_ref)
                 now_insns_irq = _current_instructions_now()
-                has_nvic_lockup = hasattr(nvic_ref, 'SetLockupState')
                 hf_erased = (hf_vec & 0xFFFFFFF0) == 0xFFFFFFF0
                 same_insn_repeat = (
                     lockup_state['last_erased_insns'] is not None
@@ -13113,7 +13093,6 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     or current_ipsr_irq in (2, 3)
                     or hf_erased
                     or same_insn_repeat
-                    or not has_nvic_lockup
                 )
                 if should_lockup:
                     lockup_state['detected'] = True

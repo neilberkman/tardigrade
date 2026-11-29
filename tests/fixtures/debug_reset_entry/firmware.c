@@ -9,9 +9,8 @@
 // routine. Recovery never looks at the commit word, so a power loss part-way
 // through the install leaves erased words in the routine and the recovery
 // boot executes them. That is a UsageFault (UNDEFINSTR), which the image
-// leaves disabled: Renode 1.17.0 escalates it to HardFault (exception 3, HFSR
-// FORCED) and Renode 1.16.1 enters the UsageFault vector (exception 6). Both
-// vectors lead to Fault_Handler.
+// leaves disabled, so Renode escalates it to HardFault (exception 3, HFSR
+// FORCED) and enters Fault_Handler.
 //
 // Before the call, recovery spends SETTLE_PASSES passes checksumming the
 // image, so the fault arrives long after the first instruction.
@@ -57,7 +56,7 @@ static const uintptr_t vector_table[16] = {
     (uintptr_t)Fault_Handler,     /* HardFault */
     (uintptr_t)Fault_Handler,     /* MemManage */
     (uintptr_t)Fault_Handler,     /* BusFault */
-    (uintptr_t)Fault_Handler,     /* UsageFault */
+    (uintptr_t)Default_Handler,   /* UsageFault (disabled) */
     0, 0, 0, 0,
     (uintptr_t)Default_Handler,   /* SVCall */
     0, 0,

@@ -116,7 +116,7 @@ The rustBoot license text follows:
 The repository does not vendor these archives. CI and the public validation
 container download only checksum-verified releases from public projects:
 
-- Renode 1.16.1 portable .NET archive from
+- Renode 1.17.1 portable .NET archive from
   https://github.com/renode/renode, licensed under MIT. The archive includes
   its complete `licenses/` directory for bundled components.
 - xPack GNU Arm Embedded GCC 13.2.1-1.1 from

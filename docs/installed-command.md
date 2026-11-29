@@ -14,8 +14,8 @@ tardigrade doctor
 
 `doctor` prints the Python executable, the installed Renode version and the Docker
 server version. Set `RENODE_TEST` to the executable inside a Renode portable
-distribution if it is outside your PATH. The supported versions are 1.17.0 and
-1.16.1. Exit status 0 means either a supported local runner or a Docker daemon
+distribution if it is outside your PATH. The supported version is 1.17.1.
+Exit status 0 means either a supported local runner or a Docker daemon
 answered. A local audit or clean control requires the Renode runner.
 
 ## Generate a starter profile
@@ -242,9 +242,9 @@ HardFault). GDB does not unwind past `<signal handler called>` on Renode's
 Cortex-M target description, so read the stacked frame at `$sp`: `r0`-`r3`,
 `r12`, `lr`, the faulting `pc` (`0x10001010`) and `xpsr`.
 
-This session is `tests/fixtures/debug_reset_entry` on Renode 1.17.0. Renode
-1.16.1 does not escalate a disabled UsageFault: the same state stops in the
-UsageFault vector with `xpsr` exception 6 and HFSR `0x00000000`.
+The transcript was captured with `tests/fixtures/debug_reset_entry` on
+Renode 1.17.0. The integration test checks the same exception and registers
+on Renode 1.17.1.
 
 ### Worked session
 
@@ -340,6 +340,9 @@ tardigrade export-repro results/pr3011_move_broken.json "3,0" --output repro-pr3
 cd repro-pr3011
 ./run.sh
 ```
+
+The exporter requires Renode 1.17.1. Run a fresh audit before exporting a
+finding recorded with an earlier release.
 
 Each bundle contains:
 
@@ -477,8 +480,8 @@ derives:
 `export-repro` bundles that set and writes `reproduce.resc` in that order. A
 profile's `extra_peripherals` come after it; one that is a tracked source, or
 an outside source that uses a tracked type, adds the tracked files it needs. A
-`.cs` file the platform description includes itself (the STM32H7 constructor
-shims, chosen by Renode version when the description loads) is bundled and
+`.cs` file the platform description includes itself (such as the STM32H7
+constructors) is bundled and
 left out of `reproduce.resc`.
 
 The exporter refuses to write a bundle, with the reason, when

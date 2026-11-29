@@ -3,8 +3,7 @@
 
 """Recovery-code coverage scope resolution, attribution, sharding, and merging.
 
-Kept compatible with both Python 3 on the host and IronPython 2.7 inside
-Renode 1.16.1 so pure helpers can be shared across host and emulator.
+Pure helpers are shared by Python 3 on the host and IronPython 2.7 in Renode.
 """
 
 from __future__ import division

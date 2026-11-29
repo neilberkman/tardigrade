@@ -68,7 +68,7 @@ static void program_vector_table(void)
     vectors[3] = ((uintptr_t)Default_Handler) | 1u;
     *(volatile uint32_t *)NVMC_CONFIG = 0u;
 
-    /* Tracked write 3: restore UsageFault vector (Renode 1.16.1 compat). */
+    /* Tracked write 3: finish restoring the exception vectors. */
     *(volatile uint32_t *)NVMC_CONFIG = 1u;
     vectors[6] = ((uintptr_t)Default_Handler) | 1u;
     *(volatile uint32_t *)NVMC_CONFIG = 0u;

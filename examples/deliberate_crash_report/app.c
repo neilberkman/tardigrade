@@ -62,9 +62,7 @@ void Default_Handler(void)
 __attribute__((naked, noreturn))
 void HardFault_Spin(void)
 {
-    /* Installed at vector_table[3] (HardFault) — and aliased at [6] only so
-     * Renode 1.16.1's non-ARMv6-M UsageFault routing reaches the same entry.
-     * ARMv6-M has no CFSR/HFSR registers, so this handler simply spins on its
+    /* ARMv6-M has no CFSR/HFSR registers, so this HardFault handler spins on its
      * own entry instruction: (pc & ~1) == (hardfault_vector & ~1). */
     __asm volatile(
         ".syntax unified\n"
@@ -109,7 +107,7 @@ const void *vector_table[] = {
     HardFault_Spin,  /* HardFault */
     Default_Handler, /* MemManage (reserved on ARMv6-M) */
     Default_Handler, /* BusFault (reserved on ARMv6-M) */
-    HardFault_Spin,  /* UsageFault (reserved on ARMv6-M; Renode 1.16.1 compat) */
+    Default_Handler, /* UsageFault (reserved on ARMv6-M) */
 #else
     Fault_Handler,   /* HardFault */
     Fault_Handler,   /* MemManage */

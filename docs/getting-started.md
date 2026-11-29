@@ -21,13 +21,13 @@ On Linux x86-64 or macOS arm64 with Docker Desktop:
 ```
 
 The command builds a checksum-pinned Linux x86-64 image. Docker Desktop runs
-that image under emulation on Apple silicon. The image contains Renode 1.16.1
+that image under emulation on Apple silicon. The image contains Renode 1.17.1
 and hash-locked Python packages; it does not build firmware or download source
 trees.
 
 ### Local Renode
 
-If `renode-test` is on `PATH`:
+Install Renode 1.17.1 and put its `renode-test` on `PATH`:
 
 ```bash
 ./demo --local

@@ -27,8 +27,8 @@ Relative ELF, image, platform, setup, and hook paths are resolved from the
 caller's workspace. Set `asset-root` to a workspace subdirectory when those
 assets do not live at the repository root. A custom `renode-url` must be paired
 with its exact `renode-sha256`; downloads are rejected before extraction when
-the digest does not match. The default digest comes from Renode's public
-v1.16.1 release metadata. The Action also enables strict profile validation,
+the digest does not match. The default pins the official Renode 1.17.1 Linux
+portable archive. The Action also enables strict profile validation,
 so unknown keys and profiles without observable success criteria are rejected.
 The bundled runtime supports Linux x86-64 runners. It uses Renode's verified
 portable .NET archive and installs Python packages in a temporary virtual

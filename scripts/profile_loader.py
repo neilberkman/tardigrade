@@ -12125,9 +12125,8 @@ def _load_profile(
             "Invalid scenario '{}'. Valid: {}".format(scenario, sorted(VALID_SCENARIOS))
         )
 
-    # Guard: Renode 1.16 cannot execute from the dynamically compiled
-    # NVMemory peripheral. Instruction fetch aborts before the first
-    # instruction and that release can leave RunFor blocked. Hybrid platforms
+    # Renode 1.17.1 faults before executing the first instruction fetched
+    # from the dynamically compiled NVMemory peripheral. Hybrid platforms
     # (MappedMemory for code, NVMemory only for persistent data) are fine.
     platform_name = Path(platform).name.lower()
     if (
