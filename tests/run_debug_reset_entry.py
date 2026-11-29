@@ -4,20 +4,24 @@
 """Debug the reset-entry fixture in Renode and check what the debugger sees.
 
 The fixture image runs from its first instruction in the success slot and
-takes a HardFault during recovery, well after reset. The checks are:
+faults during recovery, well after reset. The fault is an undefined
+instruction with UsageFault disabled: Renode 1.17.0 escalates it to HardFault
+(exception 3, HFSR FORCED), Renode 1.16.1 enters the UsageFault vector
+(exception 6, HFSR clear). Both vectors lead to ``Fault_Handler`` and both
+results are accepted. The checks are:
 
 ``report``
     The sweep records ``hard_fault`` for cuts 1-4 and ``success`` for cuts 0
     and 5 and the control.
 ``first-fault``
-    ``--stop-at first-fault`` on cut 4 stops at the HardFault handler with the
+    ``--stop-at first-fault`` on cut 4 stops at the fault handler with the
     fault registers readable.
 ``continue-breakpoint``
     After ``--stop-at recovery-reset`` on cut 4, one ``continue`` reaches a
-    breakpoint on the HardFault handler.
+    breakpoint on the fault handler.
 ``continue-fault``
     After ``--stop-at recovery-reset`` on cut 4 with no breakpoint, one
-    ``continue`` returns with the CPU in the HardFault handler.
+    ``continue`` returns with the CPU in the fault handler.
 ``continue-window``
     After ``--stop-at recovery-reset`` on cut 5, which recovers, one
     ``continue`` returns once the image has finished booting.
@@ -48,6 +52,11 @@ FAULTING_CUTS = (1, 2, 3, 4)
 RECOVERING_CUTS = (0, 5)
 CFSR_UNDEFINSTR = 0x00010000
 HFSR_FORCED = 0x40000000
+# CFSR and HFSR by the exception the CPU is in: escalated or taken directly.
+FAULT_STATUS_BY_EXCEPTION = {
+    3: [CFSR_UNDEFINSTR, HFSR_FORCED],
+    6: [CFSR_UNDEFINSTR, 0],
+}
 STOP = "Program received signal"
 CHECKS = (
     "report",
@@ -175,21 +184,28 @@ def session_field(result: Optional[Dict[str, Any]], name: str) -> Any:
 
 def check_fault_registers(name: str, text: str) -> List[str]:
     errors = []
-    fault_status = examined_words(text, 0xE000ED28)
-    if fault_status != [CFSR_UNDEFINSTR, HFSR_FORCED]:
+    xpsr = re.search(r"^xpsr\s+0x([0-9a-f]+)", text, re.MULTILINE)
+    exception = int(xpsr.group(1), 16) & 0x1FF if xpsr else None
+    if exception not in FAULT_STATUS_BY_EXCEPTION:
         errors.append(
-            "{}: CFSR/HFSR read {}, expected [0x{:08x}, 0x{:08x}]".format(
-                name,
-                ["0x{:08x}".format(word) for word in fault_status],
-                CFSR_UNDEFINSTR,
-                HFSR_FORCED,
+            "{}: xPSR shows exception {}, expected 3 (HardFault) or 6 (UsageFault)".format(
+                name, exception
             )
         )
-    xpsr = re.search(r"^xpsr\s+0x([0-9a-f]+)", text, re.MULTILINE)
-    if not xpsr or int(xpsr.group(1), 16) & 0x1FF != 3:
-        errors.append("{}: xPSR does not show exception 3 (HardFault)".format(name))
-    if "HardFault_Handler" not in text:
-        errors.append("{}: HardFault_Handler is not in the registers or backtrace".format(name))
+        return errors
+    expected = FAULT_STATUS_BY_EXCEPTION[exception]
+    fault_status = examined_words(text, 0xE000ED28)
+    if fault_status != expected:
+        errors.append(
+            "{}: CFSR/HFSR read {} in exception {}, expected {}".format(
+                name,
+                ["0x{:08x}".format(word) for word in fault_status],
+                exception,
+                ["0x{:08x}".format(word) for word in expected],
+            )
+        )
+    if "Fault_Handler" not in text:
+        errors.append("{}: Fault_Handler is not in the registers or backtrace".format(name))
     return errors
 
 
@@ -213,13 +229,13 @@ def check_first_fault(args, report_path: Path, out_dir: Path) -> List[str]:
         return ["{}: debug exited {}: {}".format(name, code, stderr.strip()[-400:])]
     errors = []
     reason = session_field(result, "first_fault_reason")
-    if reason != "cpu_exception(3)":
+    if reason not in ("cpu_exception(3)", "cpu_exception(6)"):
         errors.append("{}: first_fault_reason is {!r}".format(name, reason))
-    if "pc=0x{:08X}".format(args.hardfault_handler) not in stderr:
+    if "pc=0x{:08X}".format(args.fault_handler) not in stderr:
         errors.append(
             "{}: the stop line does not give the handler PC 0x{:08X}: {}".format(
                 name,
-                args.hardfault_handler,
+                args.fault_handler,
                 [line for line in stderr.splitlines() if "stop_at=" in line],
             )
         )
@@ -249,7 +265,7 @@ def check_continue_breakpoint(args, report_path: Path, out_dir: Path) -> List[st
         ["--report", str(report_path), "--point", "4"],
         "recovery-reset",
         [
-            "break HardFault_Handler",
+            "break Fault_Handler",
             "echo @@continue\\n",
             "continue",
             "echo @@stopped\\n",
@@ -271,8 +287,8 @@ def check_continue_breakpoint(args, report_path: Path, out_dir: Path) -> List[st
                 name, " | ".join(line for line in ran.splitlines() if line.strip())[:300]
             )
         )
-    if "Breakpoint 1, HardFault_Handler" not in ran:
-        errors.append("{}: continue did not stop at the HardFault_Handler breakpoint".format(name))
+    if "Breakpoint 1, Fault_Handler" not in ran:
+        errors.append("{}: continue did not stop at the Fault_Handler breakpoint".format(name))
     errors.extend(check_fault_registers(name, section(stdout, "@@stopped", "@@end")))
     return errors
 
@@ -420,15 +436,15 @@ def check_boot_stage(args, out_dir: Path) -> List[str]:
     return errors
 
 
-def hardfault_handler_address(nm: str) -> int:
+def fault_handler_address(nm: str) -> int:
     listing = subprocess.run(
         [nm, str(FIXTURE / "firmware.elf")], capture_output=True, text=True, check=True
     ).stdout
     for line in listing.splitlines():
         parts = line.split()
-        if len(parts) == 3 and parts[2] == "HardFault_Handler":
+        if len(parts) == 3 and parts[2] == "Fault_Handler":
             return int(parts[0], 16) & ~1
-    raise SystemExit("HardFault_Handler is not in firmware.elf")
+    raise SystemExit("Fault_Handler is not in firmware.elf")
 
 
 def main() -> int:
@@ -454,7 +470,7 @@ def main() -> int:
                 FIXTURE / "firmware.elf", FIXTURE.relative_to(ROOT)
             )
         )
-    args.hardfault_handler = hardfault_handler_address(args.nm)
+    args.fault_handler = fault_handler_address(args.nm)
     out_dir = Path(args.output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     selected = args.check or list(CHECKS)

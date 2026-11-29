@@ -8,7 +8,10 @@
 // committed. Every boot that finds the journal pending calls the installed
 // routine. Recovery never looks at the commit word, so a power loss part-way
 // through the install leaves erased words in the routine and the recovery
-// boot executes them: UsageFault (UNDEFINSTR) escalated to HardFault.
+// boot executes them. That is a UsageFault (UNDEFINSTR), which the image
+// leaves disabled: Renode 1.17.0 escalates it to HardFault (exception 3, HFSR
+// FORCED) and Renode 1.16.1 enters the UsageFault vector (exception 6). Both
+// vectors lead to Fault_Handler.
 //
 // Before the call, recovery spends SETTLE_PASSES passes checksumming the
 // image, so the fault arrives long after the first instruction.
@@ -43,7 +46,7 @@
 #endif
 
 void Reset_Handler(void);
-void HardFault_Handler(void);
+void Fault_Handler(void);
 void Default_Handler(void);
 
 __attribute__((used, section(".vectors")))
@@ -51,10 +54,10 @@ static const uintptr_t vector_table[16] = {
     0x20002000u,
     (uintptr_t)Reset_Handler,
     (uintptr_t)Default_Handler,   /* NMI */
-    (uintptr_t)HardFault_Handler,
-    (uintptr_t)Default_Handler,   /* MemManage */
-    (uintptr_t)Default_Handler,   /* BusFault */
-    (uintptr_t)Default_Handler,   /* UsageFault */
+    (uintptr_t)Fault_Handler,     /* HardFault */
+    (uintptr_t)Fault_Handler,     /* MemManage */
+    (uintptr_t)Fault_Handler,     /* BusFault */
+    (uintptr_t)Fault_Handler,     /* UsageFault */
     0, 0, 0, 0,
     (uintptr_t)Default_Handler,   /* SVCall */
     0, 0,
@@ -80,7 +83,7 @@ void Default_Handler(void)
     }
 }
 
-void HardFault_Handler(void)
+void Fault_Handler(void)
 {
     FAULT_CFSR = SCB_CFSR;
     FAULT_HFSR = SCB_HFSR;

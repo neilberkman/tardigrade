@@ -1,6 +1,6 @@
 schema_version: 1
 name: debug_reset_entry
-description: Image entered at reset whose recovery executes a half-installed routine and takes a HardFault.
+description: Image entered at reset whose recovery executes a half-installed routine and faults.
 platform: tests/fixtures/debug_reset_entry/platform.repl
 bootloader:
   elf: tests/fixtures/debug_reset_entry/firmware.elf

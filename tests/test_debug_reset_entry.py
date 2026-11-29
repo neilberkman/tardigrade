@@ -29,7 +29,7 @@ BOOT_STAGE_RESET_PC = 0x00001D10
 EXEC_BASE = 0x10000000
 EXEC_RESET_PC = 0x1000010C
 EXEC_BUSY_PC = 0x100000D6
-HARDFAULT_HANDLER = 0x10000046
+FAULT_HANDLER = 0x10000046
 SLICE_S = 0.002
 SEARCH_FUNCTIONS = (
     "_debug_run_to_first_fault",
@@ -115,7 +115,7 @@ class _ScriptedBoot:
                 if address == 0xE000ED28:
                     return 0x00010000 if boot.ipsr else 0
                 if address == EXEC_BASE + 12:
-                    return HARDFAULT_HANDLER | 1
+                    return FAULT_HANDLER | 1
                 return 0
 
             def ReadWord(self, address):
@@ -201,7 +201,7 @@ def _reset_entry_timeline(fault_slice, *, vtor_from_slice=None):
         if index == 0:
             return EXEC_RESET_PC, 0, 0
         if fault_slice is not None and index >= fault_slice:
-            return HARDFAULT_HANDLER, 3, vtor
+            return FAULT_HANDLER, 3, vtor
         return EXEC_BUSY_PC + 2 * (index % 4), 0, vtor
 
     return timeline
@@ -215,7 +215,7 @@ def _boot_stage_timeline(handoff_slice, fault_slice, *, by_vtor):
             return BOOT_STAGE_RESET_PC + 2 * (index % 8), 0, 0
         vtor = EXEC_BASE if by_vtor else 0
         if index >= fault_slice:
-            return HARDFAULT_HANDLER, 3, vtor
+            return FAULT_HANDLER, 3, vtor
         return EXEC_BUSY_PC, 0, vtor
 
     return timeline
@@ -228,7 +228,7 @@ def test_fault_after_reset_entry_into_success_slot_is_reported():
 
     # Search pass, then a replay that stops in the slice holding the fault.
     assert boot.slices_run == [40, 40]
-    assert boot.pc == HARDFAULT_HANDLER
+    assert boot.pc == FAULT_HANDLER
     assert boot.cpu.IsHalted is True
     assert boot.block_hook is None
     assert boot.cpu.MaximumBlockSize == 64
