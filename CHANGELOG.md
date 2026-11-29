@@ -8,6 +8,12 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Recovery-state search order `write_site`, which ranks first and later cuts
+  by the function that issued the interrupted operation and its caller and
+  takes the least-booted sequence of sites first. Sites are resolved from the
+  ELF symbol table and the stack captured with each traced operation, without
+  DWARF or frame pointers, and fall back to the program counter and link
+  register when no name is available.
 - Failure explanations for boots that succeed and then fail an invariant,
   state relation, semantic assertion or metadata-delta check. With no passing
   sibling, the point is compared with the nearest cut whose findings or

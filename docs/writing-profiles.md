@@ -2410,6 +2410,8 @@ remain the dominant cost.
 New states are visited breadth-first by default (`state_search.order: breadth_first`): ascending first-cut index, then trace
 order for each boot. When recovery code coverage is enabled, `state_search.order: coverage_guided` can instead prioritize parent states whose recovery boots reached new or productive basic-block paths, and `state_search.max_boots_without_new_coverage` can stop the search after a configured number of consecutive recovery boots without new coverage (see [Recovery coverage](#recovery-coverage)). A newly booted state below the configured depth contributes
 its own recovery trace, so `max_cuts: 3` computes a third cut by the same rule.
+`state_search.order: write_site` ranks cuts by the function that issued the interrupted write and its caller (see
+[How `write_site` ordering works](#how-write_site-ordering-works)).
 Terminal-generation boots skip unused trace capture. Larger values are accepted
 up to eight, but the number of reachable states and recovery boots is the
 practical limit. `max_new_states` bounds unique recovery boots and
@@ -2705,8 +2707,8 @@ Under `fault_sweep.phase2_fault.state_search`:
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `order` | `"breadth_first"` | Expansion order for state search: `"breadth_first"`, `"coverage_guided"` (requires `recovery_coverage` to be enabled), or `"best_first"`. |
-| `max_boots_without_new_coverage` | `null` | Optional positive integer (`1..1000000`; alias `plateau_boots`, mutually exclusive). Stops state search with `stopped_reason: "coverage_plateau"` when this many consecutive recovery boots reach no new probe PCs. Requires `recovery_coverage` to be enabled and works with all three orders. |
+| `order` | `"breadth_first"` | Expansion order for state search: `"breadth_first"`, `"coverage_guided"` (requires `recovery_coverage` to be enabled), `"best_first"`, or `"write_site"` (not available with `shard_count` above 1). |
+| `max_boots_without_new_coverage` | `null` | Optional positive integer (`1..1000000`; alias `plateau_boots`, mutually exclusive). Stops state search with `stopped_reason: "coverage_plateau"` when this many consecutive recovery boots reach no new probe PCs. Requires `recovery_coverage` to be enabled and works with every order. |
 
 ##### Scope resolution
 
@@ -2969,7 +2971,10 @@ before exploring their recovery traces. Choose `coverage_guided` to keep
 that first-cut pass and favor recovery paths that reach new code. Choose
 `best_first` when you want a limited boot budget to reach promising storage
 regions and deeper cuts early, with coverage as an additional signal when
-available.
+available. Choose `write_site` when the writes land in one region, as on a
+log-structured store: it spreads a limited boot budget over the functions
+that issue the writes and records no coverage (see
+[How `write_site` ordering works](#how-write_site-ordering-works)).
 
 Add this fragment to an execute-capable profile to enable `best_first`.
 
@@ -2982,6 +2987,157 @@ fault_sweep:
       enabled: true
       order: best_first
 ```
+
+##### How `write_site` ordering works
+
+`write_site` ranks cuts by the code that issued the interrupted operation.
+On a log-structured or key-value store the writes land in one region, so
+region tiers do not tell cuts apart, and where the recovery boots also run
+the same code, coverage does not either. What a cut does to the store
+depends on whether it landed in a record append, a sector header, a commit
+or a reclaim.
+
+**Site.** The site of a traced program or erase is the function that asked
+for it and that function's caller, together with the operation kind. Frames
+of the flash driver layer (the same frames the report's call chains mark as
+driver frames, extended by the profile's `driver_functions`) are skipped
+first, so writes that all leave through one driver routine still separate by
+the store function above it. For example, on Zephyr's settings-on-FCB target
+the four word writes of a compaction step resolve to
+`fcb_flash_write` called from `fcb_append`, from `fcb_append_finish` and from
+`fcb_sector_hdr_init`, and to `settings_line_entry_copy` called from
+`settings_fcb_save`.
+
+**Where the names come from.** The flash model already records, with each
+traced operation, the program counter, link register, stack pointer and up to
+256 bytes of stack. A host helper (`scripts/write_sites.py`) unwinds that
+record against `bootloader.elf` using the ELF symbol table, `.ARM.exidx` or
+`.debug_frame` when present, and Thumb prologue analysis otherwise. It needs
+neither DWARF nor frame pointers. Nothing extra is captured at trace time and
+the calibration trace is used as recorded.
+
+**Fallbacks.** These are applied per operation, and the search never stops
+for a missing name:
+
+| Available for the operation | Site used | `cuts_by_resolution` |
+| --- | --- | --- |
+| Function names from the symbol table | writing function and caller; the caller is empty when unwinding stopped at the writing function, and the outermost driver frame stands in when every unwound frame is a driver frame | `function` |
+| No symbol for the program counter, a stripped or unreadable ELF, or a helper that failed to start | the operation's program counter and link register | `address` |
+| No recorded program counter | one shared site per operation kind, which leaves cuts in trace order | `unknown` |
+
+The link register is the caller's return address only while the driver's
+innermost routine is a leaf, so address sites can split or merge callers
+that names would not. The search summary reports which case applied.
+
+Unwinding ends where the 256 recorded stack bytes end. A driver stack deeper
+than that leaves the caller empty, or leaves only driver frames: on the
+Zephyr NVS target behind the SPI NOR model every program is committed from
+`gpio_nrfx_port_set_bits_raw` called by `spi_nrfx_transceive`, and with those
+listed in `driver_functions` unwinding still ends at `nvs_flash_al_wrt`, so
+all programs share one site and the order has nothing to separate them by.
+
+**Ranking.** A cut's *site path* is the site of every cut in its chain: one
+site for a first cut, two for a second cut, and so on. The search always
+takes the candidate whose site path has led to the fewest recovery boots so
+far. The first cut at each new site therefore runs before a second cut at a
+site already cut; for later cuts, the first cut at each new site after each
+distinct sequence of earlier sites runs before any such sequence is
+repeated. Ties go to the shorter chain, then to the earlier occurrence of
+the site within its own trace, then to the earlier parent state and
+operation. A candidate whose persistent state was already booted costs no
+boot and does not count against its site path.
+
+With three sites in the calibration trace and three in each recovery trace,
+the first three boots are one first cut per site, the next boots are one
+second cut per (first site, second site) pair, and only then does a site or
+pair get a second boot. Generations interleave: a second cut at a new pair
+runs before a first cut at a site that was already cut.
+
+**What stays the same.** A search that runs to completion evaluates the same
+persistent states as `breadth_first` and reports the same operation and
+state counts. Address ranges, fault-type filters, `max_cuts`,
+`max_new_states`, `max_wall_time_s`, `max_boots_without_new_coverage`, live
+cross-checks, the chain corpus and checkpoint resume apply as for the other
+orders. `plan_only: true` sizes the search in calibration trace order. No
+recovery coverage is required, and coverage does not influence the ranking.
+
+**Last-generation states.** A state reached by a chain of `max_cuts` cuts
+is booted without operation tracing, and under this order such a chain can
+come up before a shorter chain to the same state. Two rules keep the result
+equal to `breadth_first`:
+
+- When the state is also the state of a selected first cut that has not been
+  taken, the search boots it as that first cut, which records its recovery
+  trace in the same boot. This is the usual case on a store whose recovery
+  redoes the interrupted writes. The deeper chain is reported as an
+  equivalent chain, and the boot counts for the site path that was ranked.
+  The summary counts these as `booted_as_first_cut`. The first-cut states
+  are computed once for this, for up to 65536 selected first cuts.
+- Otherwise, when a shorter chain later reaches a state that was first
+  booted at the last generation, the search boots that state once more to
+  record the trace its further cuts come from. The summary counts these as
+  `trace_reboots`; the result keeps the first boot's verdict with a
+  `trace_reboot` note saying whether the second boot's outcome matched. Such
+  a boot adds no state: it is not counted in `states_booted` or against
+  `max_new_states`, only against `max_wall_time_s`.
+
+**Refused.** `order: write_site` with `shard_count` above 1 is rejected when
+the profile is loaded, because shards rank their own traces and the offline
+merge has no replay for this order. Resuming a checkpoint that was written
+under another order is rejected by the existing checkpoint input check.
+
+**Report.** Each cut in a result's chain carries `write_site` (function and
+caller) when names were resolved. The search summary adds:
+
+```json
+"write_site": {
+  "resolver": "symbol_table",
+  "cuts_taken": 18,
+  "cuts_by_resolution": { "function": 18, "address": 0, "unknown": 0 },
+  "site_paths_cut": 9,
+  "booted_as_first_cut": 1,
+  "trace_reboots": 0
+}
+```
+
+`resolver` is `symbol_table` when the helper named at least one operation,
+`unavailable` (with a `reason`) when it could not start or answer, and
+`not_started` when no traced operation had a program counter.
+`cuts_taken` counts candidates ranked, including those that reused a state;
+`site_paths_cut` counts distinct site paths that led to a boot.
+
+```yaml
+fault_sweep:
+  evaluation_mode: execute
+  phase2_fault:
+    enabled: true
+    state_search:
+      enabled: true
+      order: write_site
+      first_cuts: { mode: all }
+```
+
+Because first cuts no longer have to finish before second cuts start,
+`first_cuts: { mode: all }` is practical under a boot or wall-time limit.
+
+**Example.** `profiles/zephyr_settings_fcb_internal_two_cut_write_site.yaml`
+and `profiles/zephyr_settings_fcb_internal_two_cut_breadth_first.yaml` run
+the same two-cut search over all 56 programs of the Zephyr settings-on-FCB
+compaction workload, limited to 100 recovery boots. Run to completion the
+search has 984 states in three outcome classes. One of those states is a
+class of its own: a cut in `fcb_sector_hdr_init` during the update followed
+by a cut in the same function during recovery loses acknowledged records
+without resurrecting a deleted key. `write_site` boots that state 54th;
+`breadth_first` boots it 702nd, so it does not reach it within the limit.
+In the same search run to completion, `best_first` boots it 954th and
+`coverage_guided`, recording coverage over the whole text section, 73rd.
+
+The order helps when outcome classes change with the site. It does not help
+when the boundary lies inside one site: in the MCUboot swap-move search of
+`profiles/mcuboot_pr3011_move_broken_state_search.yaml` the first of the four
+magic words written by `boot_write_magic` from `fixup_revert` recovers and
+the other three do not, and every order reaches the failing class within
+one boot of the others.
 
 ##### Merging across multi-cycle boots, resumed searches, and shards
 
