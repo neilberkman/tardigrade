@@ -1,0 +1,50 @@
+schema_version: 1
+name: mram_tracker_plain_name
+description: Default torn-word mode on a MappedMRAMTracker whose sysbus name has no "mram" in it.
+platform: tests/fixtures/mram_tracker_plain_name/platform.repl
+bootloader:
+  elf: tests/fixtures/mram_tracker_plain_name/boot.elf
+  entry: 0
+bootloader_region: {base: 0, size: 0x1000}
+memory:
+  sram: {start: 0x20000000, end: 0x20002000}
+  volatile_regions:
+    - {base: 0x20000000, size: 0x2000}
+  write_granularity: 4
+  erase_fill: 0x00
+  trace_address_map:
+    - {offset_start: 0, offset_end: 0x1000, address_addend: 0x10100000}
+  slots:
+    exec: {base: 0x10100000, size: 0x100}
+    staging: {base: 0x10100100, size: 0x100}
+images:
+  exec: tests/fixtures/mram_tracker_plain_name/old.bin
+  staging: tests/fixtures/mram_tracker_plain_name/update.bin
+flash_backend: tracker
+pre_boot_state:
+  - {address: 0x10100200, u32: 1}
+success_criteria:
+  pc_in_slot: exec
+  image_hash: true
+  image_hash_slot: exec
+  allowed_images: [exec, staging]
+  terminal_after_reset: true
+  memory_checks:
+    - {address: 0x20000040, op: nonzero}
+fault_sweep:
+  mode: runtime
+  evaluation_mode: execute
+  fault_types: [power_loss]
+  trace_replay_cross_check_every: 16
+  max_writes: auto
+  max_writes_cap: 128
+  sweep_strategy: exhaustive
+  run_duration: "0.1"
+  calibration_time_slice: "0.002"
+  phase1_time_slice: "0.002"
+  phase2_time_slice: "0.002"
+  calibration_stop:
+    success_criteria: true
+expect:
+  should_find_issues: true
+skip_self_test: true
