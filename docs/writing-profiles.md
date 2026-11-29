@@ -2414,8 +2414,15 @@ its own recovery trace, so `max_cuts: 3` computes a third cut by the same rule.
 [How `write_site` ordering works](#how-write_site-ordering-works)).
 Terminal-generation boots skip unused trace capture. Larger values are accepted
 up to eight, but the number of reachable states and recovery boots is the
-practical limit. `max_new_states` bounds unique recovery boots and
-`max_wall_time_s` bounds the batch. The summary reports candidates omitted by
+practical limit. `max_new_states` bounds unique recovery boots.
+Before starting a recovery boot or a live cross-check, the search compares
+the remaining `max_wall_time_s` budget with the longest measured operation
+of that kind. It stops with `stopped_reason: max_wall_time_s` if the next
+operation cannot fit, even if some time remains. It checks the boot again
+after a live cross-check. The first observation of each kind can start with
+any positive remaining time. An observation that takes longer than estimated
+may finish past the wall limit. The summary reports the longest observations
+under `longest_work_s` and candidates omitted by
 the boot, time, coverage-plateau, depth, and address limits. Deferred searches also report
 `recovery_boots_reaching_deferred_gate` and
 `recovery_boots_before_deferred_gate`.
@@ -2436,11 +2443,46 @@ python3 scripts/audit_bootloader.py \
 Each invocation adds its configured `max_new_states` and `max_wall_time_s`
 to the saved limits. Unspent budget carries forward. For example, a search
 given three boots followed by a resume given two boots can evaluate five
-unique states. A live check and its recovery boot finish together before the
-next time check. Elapsed search time excludes the interval between runs.
+unique states. Elapsed search time excludes the interval between runs, and
+resumed searches reuse the timing observations stored in the checkpoint.
+
+The audit runner uses an inactivity watchdog for the search batch. Startup
+uses the configured runner timeout floor. For each recovery operation the
+watchdog also allows the configured phase time and three times the longest
+observed duration of that operation kind. Each new operation renews the
+allowance, including during coverage qualification and final report export.
+A resumed search announces the load of its checkpoint first. That allowance
+is the startup floor plus one second for every 2 MB of the checkpoint file,
+about a third of the slowest rate measured inside Renode, so a 1 GB checkpoint
+has the floor plus 500 seconds to load and a hang during the load is still
+cut off.
+The search saves an initial checkpoint and `results/first.partial.json`
+before qualification. It saves again after the first completed visit that
+has a boot result, and from then on between visits once the previous save is
+at least 30 seconds old. Every save is timed, including the time to
+assemble the checkpoint. The next save waits at least 19 times the duration
+of the last one, and until all saves so far plus one more of that duration
+fit in 5% of the wall time since the first save. A checkpoint that takes
+longer than about 1.6 seconds to write is therefore written less often as
+the results grow, and a save that cost more than the one before it delays
+the next. A budget stop writes the final checkpoint before the report is
+exported, and a finished search writes none. The summary reports the number
+of saves, their total and longest duration, the wall time they are measured
+against, and the current interval under `checkpoint_saves`.
+
+The partial report holds the scalar search counters and
+`runtime_sweep_results_source`, which names the checkpoint file, its
+`results` key, and the number of rows. The rows are stored once, in the
+checkpoint. The runner removes the partial report after a normal return. If
+the watchdog kills the suite, both files describe the last save and the
+checkpoint resumes from that frontier. Visits completed in the last interval
+before the killed visit started can be missing from them and are repeated
+after a resume. A failure during startup, before the initial snapshot
+exists, can leave neither file.
 
 The checkpoint contains canonical boot results, their recovery traces, the
-sampling position, and the ordered visits and trace prefixes still pending.
+timing observations, the duration of the previous save, sampling position,
+and the ordered visits and trace prefixes still pending.
 A resume validates the firmware images, resolved profile (including inherited
 settings), Tardigrade revision, Renode version, runtime options, and the
 calibration trace and starting state. Only the two budgets may change in the
