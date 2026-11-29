@@ -187,12 +187,12 @@ tardigrade debug --report results/audit.json --point 4 --stop-at first-fault \
 
 ```text
 [debug] stop_at=first-fault port=3333 pc=0x10000046 sp=0x20001FD0 state_identity=af87cada...
-HardFault_Handler () at firmware.c:85
-pc             0x10000046          0x10000046 <HardFault_Handler>
+Fault_Handler () at firmware.c:88
+pc             0x10000046          0x10000046 <Fault_Handler>
 sp             0x20001fd0          0x20001fd0
 lr             0xfffffff9          4294967289
 xpsr           0x61000003          1627389955
-#0  HardFault_Handler () at firmware.c:85
+#0  Fault_Handler () at firmware.c:88
 #1  <signal handler called>
 0xe000ed28:     0x00010000      0x40000000
 0x20001fd0:     0x10000100      0x00000000      0x20000000      0x10001011
@@ -200,9 +200,14 @@ xpsr           0x61000003          1627389955
 ```
 
 `0xE000ED28` and `0xE000ED2C` are CFSR and HFSR (here `UNDEFINSTR`, escalated:
-`FORCED`). GDB does not unwind past `<signal handler called>` on Renode's
+`FORCED`), and the low nine bits of `xpsr` are the exception number (3,
+HardFault). GDB does not unwind past `<signal handler called>` on Renode's
 Cortex-M target description, so read the stacked frame at `$sp`: `r0`-`r3`,
 `r12`, `lr`, the faulting `pc` (`0x10001010`) and `xpsr`.
+
+This session is `tests/fixtures/debug_reset_entry` on Renode 1.17.0. Renode
+1.16.1 does not escalate a disabled UsageFault: the same state stops in the
+UsageFault vector with `xpsr` exception 6 and HFSR `0x00000000`.
 
 ### Worked session
 
