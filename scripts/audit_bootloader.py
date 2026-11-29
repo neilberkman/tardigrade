@@ -69,6 +69,7 @@ from audit_report import (
 )
 from recovery_checkpoint import json_digest, validate_checkpoint
 from chain_corpus import (
+    corpus_summary,
     load_corpus,
     make_delta,
     replay_order,
@@ -2160,6 +2161,10 @@ def _finish_chain_corpus(context, profile, rows):
     config = context["config"]
     expected = getattr(profile.expect, "control_outcome", "success") or "success"
     search = profile.fault_sweep.phase2_fault.state_search
+    if search.plan_only:
+        summary = corpus_summary(context["base"]["entries"])
+        summary["not_found"] = budget["entries_not_found"]
+        return {**budget, "file": context["path"].name, "plan_only": True, "summary": summary}, None
     if search.shard_count > 1:
         delta = make_delta(context["base"], rows, records, expected)
         path = context["path"].with_name(

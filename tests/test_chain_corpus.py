@@ -115,6 +115,72 @@ def test_point_id_seed_import_is_one_step_and_deterministic(tmp_path):
     assert "/" not in path.read_text()
 
 
+@pytest.mark.parametrize("outcome", ["success", "wrong_image"])
+def test_first_seed_outcome_is_neither_fixed_nor_regressed(tmp_path, outcome):
+    base = load_corpus(tmp_path / "absent.yaml", seeds=["w[0] -> w[1]"])
+    seed_id = base["entries"][0]["id"]
+    keys = key_chain(indices=(0, 1))
+    result = row(keys, entry=seed_id, outcome=outcome)
+    records = [{"entry_id": seed_id, "status": "replayed", "resolved_keys": keys}]
+
+    _, summary = update_corpus(base, [result], records)
+
+    assert summary["classifications"] == {"first_replay": 1}
+    assert summary["fixed"] == summary["regressed"] == 0
+
+
+def test_configured_seed_is_not_reimported_after_resolving_or_moving(tmp_path):
+    path = tmp_path / "corpus.yaml"
+    seeds = ["w[0] -> w[1]"]
+    keys = key_chain(indices=(0, 1))
+    legacy = dict(empty_corpus(), entries=[corpus_entry(keys, purposes=["seed"])])
+    write_corpus_atomic(path, legacy)
+    base = load_corpus(path, seeds)
+
+    assert [entry["id"] for entry in base["entries"]] == [entry_id(keys)]
+    moved = [dict(key, index_hint=key["index_hint"] + 3) for key in keys]
+    result = row(moved, entry=entry_id(keys), outcome="success")
+    records = [{"entry_id": entry_id(keys), "status": "replayed", "resolved_keys": moved}]
+    updated, _ = update_corpus(base, [result], records)
+    write_corpus_atomic(path, updated)
+
+    assert load_corpus(path, seeds) == updated
+
+
+def test_plan_resolves_only_the_first_cut_and_preserves_corpus_file(tmp_path):
+    from audit_bootloader import _finish_chain_corpus
+    from recovery_search import RecoveryStateExplorer
+    from recovery_state import PersistentState
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    search = profile.fault_sweep.phase2_fault.state_search
+    search.plan_only = True
+    path = tmp_path / "corpus.yaml"
+    path.write_text("# keep this comment\nschema_version: 1\nentries: []\n")
+    original = path.read_bytes()
+    base = load_corpus(path, ["w[0] -> w[1]"])
+    key = key_chain()[0]
+    explorer = RecoveryStateExplorer(
+        initial_state=PersistentState.from_bytes(b"\x00"),
+        calibration_operations=[dict(operation(0), write_index=1, value=1, width=1, corpus_key=key)],
+        first_cuts=[0], max_cuts=2, max_new_states=4, max_wall_time_s=60,
+        clock=lambda: 0,
+        boot_state=lambda *_: pytest.fail("plan replay attempted a boot"),
+        plan_only=True, corpus_entries=base["entries"], corpus_replay_max_entries=4,
+    )
+    explorer._replay_corpus()
+    rows = [dict(row([key], outcome="success"), recovery_state_search_summary=explorer.summary)]
+
+    report, error = _finish_chain_corpus(
+        {"path": path, "base": base, "config": search.corpus}, profile, rows
+    )
+
+    assert [record["status"] for record in report["records"]] == ["plan_requires_recovery_trace"]
+    assert report["entries_not_found"] == report["replay_boots"] == 0
+    assert path.read_bytes() == original
+    assert error is None
+
+
 def test_corpus_validation_rejects_unknown_fields_and_silent_id_changes(tmp_path):
     keys = key_chain()
     payload = empty_corpus()

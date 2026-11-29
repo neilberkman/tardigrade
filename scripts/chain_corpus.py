@@ -57,11 +57,8 @@ def parse_point_chain(value: Any) -> List[Dict[str, Any]]:
 
 def seed_entry(value: Any) -> Dict[str, Any]:
     points = parse_point_chain(value)
-    token = "seed-" + __import__("hashlib").sha256(
-        canonical(points).encode("ascii")
-    ).hexdigest()[:24]
     return {
-        "id": token,
+        "id": "seed-" + digest(points)[:24],
         "point_ids": [
             ("w" if point["kind"] == "write" else "e") + "[{}]".format(point["index"])
             for point in points
@@ -70,6 +67,18 @@ def seed_entry(value: Any) -> Dict[str, Any]:
         "not_found_runs": 0,
         "ever_passed": False,
     }
+
+
+def _entry_seed_ids(entry: Mapping[str, Any]) -> set[str]:
+    if entry.get("point_ids"):
+        return {entry["id"]}
+    if "seed_ids" in entry:
+        return set(entry["seed_ids"])
+    if "seed" in entry.get("purposes", ()):
+        # Older files kept the seed purpose and the resolved index hints.
+        points = [{"kind": key["kind"], "index": key["index_hint"]} for key in entry["keys"]]
+        return {"seed-" + digest(points)[:24]}
+    return set()
 
 
 def _validate_key(key: Any, context: str) -> Dict[str, Any]:
@@ -110,7 +119,7 @@ def _normalize_entry(raw: Any, context: str) -> Dict[str, Any]:
         "id", "keys", "point_ids", "signature", "state_identity", "purposes",
         "last_outcome", "last_classification", "last_resolution", "not_found_runs",
         "ever_passed", "pass_streak", "failure_streak", "retired_reason",
-        "coverage_signature",
+        "coverage_signature", "seed_ids",
     }
     unknown = sorted(set(raw) - allowed)
     if unknown:
@@ -132,19 +141,22 @@ def _normalize_entry(raw: Any, context: str) -> Dict[str, Any]:
             raise ChainCorpusError(context + ".id does not match its keys")
         entry["id"] = expected_id
     else:
-        parsed = parse_point_chain(points)
-        entry.update(seed_entry([
-            ("w" if point["kind"] == "write" else "e") + "[{}]".format(point["index"])
-            for point in parsed
-        ]))
-        entry["point_ids"] = [
-            ("w" if point["kind"] == "write" else "e") + "[{}]".format(point["index"])
-            for point in parsed
-        ]
+        seed = seed_entry(points)
+        entry["id"] = seed["id"]
+        entry["point_ids"] = seed["point_ids"]
+        entry.setdefault("purposes", seed["purposes"])
     purposes = entry.get("purposes") or []
     if not isinstance(purposes, list) or not all(isinstance(item, str) for item in purposes):
         raise ChainCorpusError(context + ".purposes must be a list of strings")
     entry["purposes"] = sorted(set(purposes))
+    if "seed_ids" in entry:
+        aliases = entry["seed_ids"]
+        if not keys or not isinstance(aliases, list) or any(
+            not isinstance(alias, str) or not re.fullmatch(r"seed-[a-f0-9]{24}", alias)
+            for alias in aliases
+        ):
+            raise ChainCorpusError(context + ".seed_ids must list seed IDs on a keyed entry")
+        entry["seed_ids"] = sorted(set(aliases))
     for field, default in (("not_found_runs", 0), ("pass_streak", 0), ("failure_streak", 0)):
         value = entry.get(field, default)
         if type(value) is not int or value < 0:
@@ -191,9 +203,14 @@ def load_corpus(path: Path | str, seeds: Sequence[Any] = ()) -> Dict[str, Any]:
     else:
         corpus = empty_corpus()
     by_id = {entry["id"]: entry for entry in corpus["entries"]}
+    imported = {
+        seed_id for section in ("entries", "retired") for entry in corpus[section]
+        for seed_id in _entry_seed_ids(entry)
+    }
     for value in seeds:
         entry = seed_entry(value)
-        by_id.setdefault(entry["id"], entry)
+        if entry["id"] not in imported:
+            by_id.setdefault(entry["id"], entry)
     corpus["entries"] = sorted(by_id.values(), key=lambda item: item["id"])
     return corpus
 
@@ -312,8 +329,10 @@ def replay_classification(previous: Mapping[str, Any], current_outcome: str,
     prior_outcome = previous.get("last_outcome")
     prior_signature = previous.get("signature")
     ever_passed = bool(previous.get("ever_passed"))
+    if prior_outcome not in ("pass", "fail") and not ever_passed:
+        return "first_replay"
     if current_outcome == "pass":
-        return "still_passes" if prior_outcome == "pass" else "now_passes"
+        return "now_passes" if prior_outcome == "fail" else "still_passes"
     if ever_passed or prior_outcome == "pass":
         return "fails_again_after_passing"
     if prior_signature and canonical(prior_signature) != canonical(current_signature):
@@ -425,7 +444,10 @@ def discovery_candidates(rows: Sequence[Mapping[str, Any]], expected_outcome: st
 
 
 def _merge_candidate(existing: MutableMapping[str, Any], candidate: Mapping[str, Any]) -> None:
+    seeds = _entry_seed_ids(existing) | _entry_seed_ids(candidate)
     existing["purposes"] = sorted(set(existing.get("purposes") or ()) | set(candidate.get("purposes") or ()))
+    if seeds and existing.get("keys"):
+        existing["seed_ids"] = sorted(seeds)
     if candidate.get("coverage_signature") and not existing.get("coverage_signature"):
         existing["coverage_signature"] = candidate["coverage_signature"]
 
@@ -528,11 +550,16 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         resolved_keys = record.get("resolved_keys")
         if resolved_keys:
             new_id = entry_id(resolved_keys)
+            seeds = _entry_seed_ids(entry)
             entry["keys"] = copy.deepcopy(resolved_keys)
             entry.pop("point_ids", None)
             entry["id"] = new_id
+            if seeds:
+                entry["seed_ids"] = sorted(seeds)
             if new_id != entry_id_value:
                 del active[entry_id_value]
+                if new_id in active:
+                    _merge_candidate(entry, active[new_id])
                 active[new_id] = entry
                 entry_id_value = new_id
         classifications[classification] = classifications.get(classification, 0) + 1
@@ -580,16 +607,20 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         "entries": sorted(keep, key=lambda item: item["id"]),
         "retired": sorted(retired, key=lambda item: item["id"]),
     }
-    summary = {
-        "known_failing": sum(1 for entry in result["entries"] if entry.get("last_outcome") == "fail"),
+    return result, corpus_summary(result["entries"], classifications, details)
+
+
+def corpus_summary(entries, classifications=None, details=()):
+    classifications = classifications or {}
+    return {
+        "known_failing": sum(1 for entry in entries if entry.get("last_outcome") == "fail"),
         "fixed": classifications.get("now_passes", 0),
         "regressed": classifications.get("fails_again_after_passing", 0),
-        "new": sum(1 for entry in result["entries"] if entry.get("last_classification") == "new"),
+        "new": sum(1 for entry in entries if entry.get("last_classification") == "new"),
         "not_found": classifications.get("not_found", 0) + classifications.get("retired_not_found", 0),
         "classifications": dict(sorted(classifications.items())),
-        "entries": details,
+        "entries": list(details),
     }
-    return result, summary
 
 
 def make_delta(base: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],

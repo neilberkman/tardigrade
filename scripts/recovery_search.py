@@ -1601,7 +1601,7 @@ class RecoveryStateExplorer(object):
                 if self.plan_only:
                     if cut_index + 1 < expected_cuts:
                         record["status"] = "plan_requires_recovery_trace"
-                    continue
+                    break
                 walker = _PrefixWalker(trace_base, operations, self.erase_fill)
                 prefix, erases = walker.state_at(position)
                 candidate = apply_interrupted_operation(
