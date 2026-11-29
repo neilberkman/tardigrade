@@ -640,6 +640,10 @@ class StateVerdictCache(object):
         return len(self._entries)
 
 
+class SearchWallTimeReached(Exception):
+    """The next operation does not fit within the search's wall budget."""
+
+
 class SearchBudget(object):
     def __init__(self, max_new_states, max_wall_time_s, clock):
         self.max_new_states = int(max_new_states)
@@ -647,6 +651,7 @@ class SearchBudget(object):
         self.clock = clock
         self.started_at = float(clock())
         self.booted = 0
+        self.longest_s = {"boot": 0.0, "cross_check": 0.0}
 
     def wall_time_s(self):
         return max(0.0, float(self.clock()) - self.started_at)
@@ -654,11 +659,26 @@ class SearchBudget(object):
     def wall_expired(self):
         return self.wall_time_s() >= self.max_wall_time_s
 
+    def work_fits(self, kind, remaining_s=None):
+        if remaining_s is None:
+            remaining_s = self.max_wall_time_s - self.wall_time_s()
+        return remaining_s > 0 and self.longest_s[kind] <= remaining_s
+
+    def require_time(self, kind, remaining_s=None):
+        if not self.work_fits(kind, remaining_s):
+            raise SearchWallTimeReached()
+
+    def measure(self, kind, work, *args):
+        started = self.clock()
+        result = work(*args)
+        self.longest_s[kind] = max(self.longest_s[kind], self.clock() - started)
+        return result
+
     def boot_limit_reached(self):
         return self.booted >= self.max_new_states
 
     def can_boot(self):
-        return not self.wall_expired() and not self.boot_limit_reached()
+        return self.work_fits("boot") and not self.boot_limit_reached()
 
     def record_boot(self):
         if not self.can_boot():
@@ -1482,7 +1502,7 @@ class RecoveryStateExplorer(object):
         """Boot one replay step without consulting computed verdict caches."""
         generation = len(chain)
         self.budget.booted += 1
-        booted = self.boot_state(state, chain, generation)
+        booted = self.budget.measure("boot", self.boot_state, state, chain, generation)
         if len(booted) == 2:
             result, operations = booted
             trace_base_state = state
@@ -1596,6 +1616,14 @@ class RecoveryStateExplorer(object):
                     program_unit=self.program_unit,
                 )
                 chain = chain + (format_cut(operation, self.flash_base),)
+                if self.corpus_replay_max_wall_time_s is not None:
+                    elapsed_s = self.budget.clock() - started
+                    if not self.budget.work_fits("boot", self.corpus_replay_max_wall_time_s - elapsed_s):
+                        record["status"] = "budget_exhausted"
+                        self.summary["corpus"]["entries_deferred"] += (
+                            len(self.corpus_entries) - entry_ordinal
+                        )
+                        break
                 final_result, operations, trace_base = self._corpus_boot(
                     candidate, chain, operation
                 )
@@ -1608,6 +1636,8 @@ class RecoveryStateExplorer(object):
                 }
                 self.summary["corpus"]["entries_replayed"] += 1
             records.append(record)
+            if record["status"] == "budget_exhausted":
+                break
         replay_boots = self.budget.booted - replay_boots_before
         self.summary["corpus"]["replay_boots"] = replay_boots
         replay_elapsed = max(0.0, self.budget.clock() - started)
@@ -1642,9 +1672,12 @@ class RecoveryStateExplorer(object):
             or selected % self.cross_check_every != 0
         ):
             return None
+        self.budget.require_time("cross_check")
         self.summary["cross_checks_run"] += 1
         try:
-            outcome = self.cross_check(state, chain, generation, operation)
+            outcome = self.budget.measure(
+                "cross_check", self.cross_check, state, chain, generation, operation
+            )
         except RecoveryTraceMismatch:
             raise
         except Exception as exc:
@@ -1813,14 +1846,23 @@ class RecoveryStateExplorer(object):
         operation=None,
         cross_check_ordinal=None,
     ):
-        # Admission covers the check and its recovery boot as one visit.
-        # A live check may itself carry the clock past the deadline.
-        self.budget.booted += 1
+        self.budget.require_time("boot")
+        checks_run = self.summary["cross_checks_run"]
+        checks_passed = self.summary["cross_checks_passed"]
         checked = self._maybe_cross_check(
             state, chain, generation, operation, selection_ordinal=cross_check_ordinal,
         )
+        try:
+            self.budget.require_time("boot")
+        except SearchWallTimeReached:
+            # The visit is still pending. Keep the timing observation, and
+            # count the proof when its associated boot can be committed.
+            self.summary["cross_checks_run"] = checks_run
+            self.summary["cross_checks_passed"] = checks_passed
+            raise
         started = self.budget.clock() if self.plan_only else None
-        booted = self.boot_state(state, chain, generation)
+        booted = self.budget.measure("boot", self.boot_state, state, chain, generation)
+        self.budget.booted += 1
         if self.plan_only:
             self._boot_times.append(max(0.0, self.budget.clock() - started))
         if len(booted) == 2:
@@ -1909,6 +1951,11 @@ class RecoveryStateExplorer(object):
         identity = state.identity_hex()
         prior_meta = prior["recovery_state_search"]
         prior_gen = int(prior_meta["generation"])
+        checked = None
+        if ordinal is not None:
+            checked = self._maybe_cross_check(
+                state, chain, generation, operation, ordinal
+            )
         old_chain_dict = prior_meta["chain"]
         old_cuts = tuple(old_chain_dict["cuts"])
         old_cross_check = prior_meta.pop("cross_check", None)
@@ -1931,12 +1978,7 @@ class RecoveryStateExplorer(object):
             else:
                 self.summary["single_cut_program_states_booted"] += 1
 
-        checked = None
-        if ordinal is not None:
-            checked = self._maybe_cross_check(
-                state, chain, generation, operation, ordinal
-            )
-        elif generation == 2 and old_cross_check is not None:
+        if ordinal is None and generation == 2 and old_cross_check is not None:
             checked = old_cross_check
         if checked is not None and checked is not False:
             prior_meta["cross_check"] = checked
@@ -2013,11 +2055,13 @@ class RecoveryStateExplorer(object):
         generation = len(chain)
         ordinal = None
         if generation > 2:
-            self._deeper_cross_check_candidates += 1
-            ordinal = self._deeper_cross_check_candidates
+            ordinal = self._deeper_cross_check_candidates + 1
         identity = state.identity_hex()
         prior = self._seen.get(identity)
         if prior is None:
+            child_entry = self._boot(state, chain, generation, operation, ordinal)
+            if ordinal is not None:
+                self._deeper_cross_check_candidates = ordinal
             self._booted_states[identity] = {
                 "state": state,
                 "parent": parent,
@@ -2025,7 +2069,6 @@ class RecoveryStateExplorer(object):
             }
             if self.order == "best_first":
                 self._state_tier[identity] = self._cut_region_tier(parent, index)
-            child_entry = self._boot(state, chain, generation, operation, ordinal)
             if parent is not None and parent in self._parent_cov:
                 pnode = self._parent_cov[parent]
                 pnode["children_booted"] += 1
@@ -2061,11 +2104,14 @@ class RecoveryStateExplorer(object):
             self._promote_to_shallower_chain(
                 prior, parent, index, state, chain, generation, operation, ordinal
             )
+            if ordinal is not None:
+                self._deeper_cross_check_candidates = ordinal
             return
-        self._count_reuse(self.summary, chain)
         checked = None
         if ordinal is not None:
             checked = self._maybe_cross_check(state, chain, generation, operation, ordinal)
+            self._deeper_cross_check_candidates = ordinal
+        self._count_reuse(self.summary, chain)
         add_equivalent_chain(prior, chain, checked)
 
     @staticmethod
@@ -3461,7 +3507,7 @@ class RecoveryStateExplorer(object):
             raise RecoverySearchError("checkpoint must be a dict")
         self._deserialize_coverage_state(checkpoint)
 
-    def checkpoint(self, inputs):
+    def checkpoint(self, inputs, elapsed_s=None):
         if self.plan_only or (not self._pending and not self._frames):
             return None
         snapshots = SnapshotWriter()
@@ -3475,8 +3521,11 @@ class RecoveryStateExplorer(object):
             "computed_frontier": [[parent, index, snapshots.reference(state)]
                                   for (parent, index), state in self._computed_frontier.items()],
             "trace_queue": frames, "snapshots": snapshots.states, "chunks": snapshots.chunks,
+            "corpus_replayed": self._corpus_replayed,
             "cross_check_position": self._deeper_cross_check_candidates,
-            "counters": self.summary, "elapsed_s": self._elapsed,
+            "counters": self.summary,
+            "elapsed_s": self._elapsed if elapsed_s is None else elapsed_s,
+            "longest_work_s": dict(self.budget.longest_s),
             "limits": {"max_new_states": self.budget.max_new_states,
                        "max_wall_time_s": self.budget.max_wall_time_s},
         }
@@ -3509,11 +3558,9 @@ class RecoveryStateExplorer(object):
         self._traces = checkpoint["recovery_traces"]
         self.summary = checkpoint["counters"]
         checkpoint_corpus = self.summary.get("corpus") or {}
-        if checkpoint_corpus.get("entries_available"):
-            # Corpus replay precedes all checkpointable exploration. Its live
-            # results and recovery traces are already in the checkpoint, so a
-            # resume must continue the saved frontier instead of booting those
-            # entries a second time.
+        if checkpoint.get("corpus_replayed", checkpoint_corpus.get("entries_available")):
+            # A snapshot taken before replay has no committed corpus results.
+            # Once replay finishes, resume continues at the saved frontier.
             self._corpus_replayed = True
             self._corpus_prior_states_booted = 0
         self._state_result_index = {}
@@ -3536,6 +3583,7 @@ class RecoveryStateExplorer(object):
         self.budget.max_new_states += checkpoint["limits"]["max_new_states"]
         self.budget.max_wall_time_s += checkpoint["limits"]["max_wall_time_s"]
         self.budget.booted = len(self.results)
+        self.budget.longest_s.update(checkpoint.get("longest_work_s", {}))
         self._prior_elapsed = checkpoint["elapsed_s"]
         self._resumed = True
         self._bf_tiers_cache = {}
@@ -3705,17 +3753,20 @@ class RecoveryStateExplorer(object):
                     "comparison": comparison,
                 }
 
-    def run(self):
+    def run(self, on_progress=None, preflight_exhausted=False):
         self.budget.started_at = self.budget.clock() - self._prior_elapsed
-        self._replay_corpus()
+        if not preflight_exhausted:
+            self._replay_corpus()
         selected = set(self.first_cuts)
         reason = "complete"
         while self._pending or self._frames:
-            if self.budget.wall_expired():
+            if preflight_exhausted or self.budget.wall_expired():
                 reason = "max_wall_time_s"
                 break
             if self.plan_only and not self._pending and self._frames[0][0] is not None:
                 break
+            if on_progress is not None:
+                on_progress(self.budget.wall_time_s())
             if self._pending:
                 parent, index, state = self._pending[0]
                 if self.budget.boot_limit_reached() and self._needs_boot(parent, state):
@@ -3724,18 +3775,21 @@ class RecoveryStateExplorer(object):
                 if self._coverage_plateau_reached() and self._needs_boot(parent, state):
                     reason = "coverage_plateau"
                     break
-                self._pending.popleft()
                 will_boot = self._needs_boot(parent, state)
+                previous_boots = self.summary["states_booted"]
+                try:
+                    self._visit(parent, index, state)
+                except SearchWallTimeReached:
+                    reason = "max_wall_time_s"
+                    break
+                self._pending.popleft()
                 if (
                     self.order == "best_first"
                     and self._bf_starvation_active
                     and will_boot
                 ):
-                    self._bf_last_starvation_boot = int(
-                        self.summary["states_booted"]
-                    )
+                    self._bf_last_starvation_boot = int(previous_boots)
                     self._bf_starvation_active = False
-                self._visit(parent, index, state)
                 if will_boot:
                     self._current_cov_parent = None
             else:
@@ -3824,6 +3878,7 @@ class RecoveryStateExplorer(object):
             summary["generation_two_plan"] = plan
             summary["unique_states_seen"] = plan["recovery_boots_through_generation_two"]
         summary["elapsed_s"] = round(self._elapsed, 3)
+        summary["longest_work_s"] = dict(self.budget.longest_s)
         if results:
             results = list(results)
             results[0] = dict(results[0], recovery_state_search_summary=dict(summary))

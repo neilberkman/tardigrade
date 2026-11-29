@@ -139,6 +139,8 @@ ${CHAIN_CORPUS_B64}            ${EMPTY}
 ${CHAIN_CORPUS_SYMBOL_COMMAND_B64}    ${EMPTY}
 ${STATE_SEARCH_CHECKPOINT}     ${EMPTY}
 ${STATE_SEARCH_RESUME}         ${EMPTY}
+${STATE_SEARCH_PARTIAL_REPORT}    ${EMPTY}
+${STATE_SEARCH_GUARD_TIMEOUT_S}    0
 ${RECOVERY_COVERAGE_B64}       ${EMPTY}
 ${SUCCESS_CRITERIA_OVERRIDES}    ${EMPTY}
 ${SUCCESS_CRITERIA_OVERRIDES_FILE}    ${EMPTY}
@@ -257,6 +259,8 @@ Run Runtime Fault Point
     Execute Command    $calibration_trace_required=${CALIBRATION_TRACE_REQUIRED}
     Execute Command    $state_search_checkpoint="${STATE_SEARCH_CHECKPOINT}"
     Execute Command    $state_search_resume="${STATE_SEARCH_RESUME}"
+    Execute Command    $state_search_partial_report="${STATE_SEARCH_PARTIAL_REPORT}"
+    Execute Command    $state_search_guard_timeout_s="${STATE_SEARCH_GUARD_TIMEOUT_S}"
     Execute Command    $phase2_state_search_b64="${PHASE2_STATE_SEARCH_B64}"
     Execute Command    $chain_corpus_b64="${CHAIN_CORPUS_B64}"
     Execute Command    $chain_corpus_symbol_command_b64="${CHAIN_CORPUS_SYMBOL_COMMAND_B64}"

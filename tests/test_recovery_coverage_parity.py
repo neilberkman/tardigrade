@@ -16,6 +16,8 @@ RUNTIME = ROOT / "scripts" / "run_runtime_fault_sweep.py"
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
+from recovery_search import SearchBudget
+
 
 def _runtime_functions(
     *names: str, namespace: dict | None = None, require: bool = True
@@ -102,6 +104,8 @@ def test_determinism_preflight_compares_recording_on_off_and_live_recording() ->
         0x1000,
         0xFF,
         10.0,
+        SearchBudget(10, 10.0, lambda: 1.0),
+        lambda *_: None,
     )
 
     # Recorded boot, control boot with recording absent, repeat, live.
@@ -231,7 +235,7 @@ def _qualification_namespace(mechanism: str, failing: dict) -> dict:
 
     booted: list[str] = []
 
-    def preflight(_sample, _chain, _base, _fill, _deadline):
+    def preflight(_sample, _chain, _base, _fill, _deadline, _budget, _begin_work):
         current = namespace["recovery_coverage_config"]["selected_mechanism"]
         booted.append(current)
         observation = {
@@ -272,7 +276,7 @@ def _qualification_namespace(mechanism: str, failing: dict) -> dict:
 def test_default_mechanism_is_the_first_one_that_keeps_recording_parity() -> None:
     namespace = _qualification_namespace("auto", {})
     _observations, selection, failure = namespace["_state_search_qualified_preflight"](
-        [("state", ("cut",))], 0x1000, 0xFF, 10.0
+        [("state", ("cut",))], 0x1000, 0xFF, 10.0, None, None
     )
     assert failure is None
     assert namespace["booted"] == ["block_begin_hook"]
@@ -282,7 +286,7 @@ def test_default_mechanism_is_the_first_one_that_keeps_recording_parity() -> Non
         "auto", {"block_begin_hook": "recording_on_vs_off"}
     )
     observations, selection, failure = namespace["_state_search_qualified_preflight"](
-        [("state", ("cut",))], 0x1000, 0xFF, 10.0
+        [("state", ("cut",))], 0x1000, 0xFF, 10.0, None, None
     )
 
     assert failure is None
@@ -307,7 +311,7 @@ def test_configured_mechanism_that_fails_parity_is_an_error_not_a_fallback() -> 
         "oneshot_address_hooks", {"oneshot_address_hooks": "recording_on_vs_off"}
     )
     _observations, selection, failure = namespace["_state_search_qualified_preflight"](
-        [("state", ("cut",))], 0x1000, 0xFF, 10.0
+        [("state", ("cut",))], 0x1000, 0xFF, 10.0, None, None
     )
 
     assert namespace["booted"] == ["oneshot_address_hooks"]
@@ -328,7 +332,7 @@ def test_default_reports_an_error_when_no_mechanism_keeps_parity() -> None:
         },
     )
     _observations, selection, failure = namespace["_state_search_qualified_preflight"](
-        [("state", ("cut",))], 0x1000, 0xFF, 10.0
+        [("state", ("cut",))], 0x1000, 0xFF, 10.0, None, None
     )
 
     assert len(namespace["booted"]) == 3
@@ -342,7 +346,7 @@ def test_a_repeat_boot_mismatch_is_not_blamed_on_the_recorder() -> None:
         "auto", {"block_begin_hook": "computed_vs_repeat"}
     )
     _observations, _selection, failure = namespace["_state_search_qualified_preflight"](
-        [("state", ("cut",))], 0x1000, 0xFF, 10.0
+        [("state", ("cut",))], 0x1000, 0xFF, 10.0, None, None
     )
 
     assert namespace["booted"] == ["block_begin_hook"]

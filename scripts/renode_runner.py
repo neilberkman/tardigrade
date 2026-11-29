@@ -6,7 +6,6 @@ invoking renode-test, running fault-point batches, and calibration logic.
 
 from __future__ import annotations
 
-import base64
 import dataclasses
 import datetime as dt
 import json
@@ -315,7 +314,9 @@ def parse_renode_robot_timeout_minutes(env: Dict[str, str]) -> Optional[int]:
     return int(math.ceil(value))
 
 
-def profile_robot_timeout_minutes(profile: ProfileConfig) -> Optional[int]:
+def profile_robot_timeout_minutes(
+    profile: ProfileConfig, *, include_state_search: bool = True,
+) -> Optional[int]:
     """Derive a Robot timeout floor from the profile's execute budget."""
     fault_sweep = getattr(profile, "fault_sweep", None)
     if fault_sweep is None:
@@ -330,13 +331,12 @@ def profile_robot_timeout_minutes(profile: ProfileConfig) -> Optional[int]:
     if duration_s <= 0:
         return None
     robot_timeout_s = max(120.0, max(4.0, duration_s) * 30.0)
-    phase2 = getattr(fault_sweep, "phase2_fault", None)
-    state_search = getattr(phase2, "state_search", None)
-    if state_search is not None and bool(getattr(state_search, "enabled", False)):
-        # A single planner point expands to a dynamic number of recovery
-        # boots. Keep the harness guard beyond the search's own wall bound.
-        search_wall_s = float(getattr(state_search, "max_wall_time_s", 0.0) or 0.0)
-        robot_timeout_s = max(robot_timeout_s, search_wall_s + 120.0)
+    if include_state_search:
+        # Preserve the calibration and control timeout for search profiles.
+        phase2 = getattr(fault_sweep, "phase2_fault", None)
+        state_search = getattr(phase2, "state_search", None)
+        if getattr(state_search, "enabled", False):
+            robot_timeout_s = max(robot_timeout_s, state_search.max_wall_time_s + 120.0)
     return int(math.ceil(robot_timeout_s / 60.0))
 
 
@@ -457,6 +457,7 @@ def run_renode_subprocess(
     cwd: str,
     env: Dict[str, str],
     timeout_s: Optional[float],
+    progress_file: Optional[Path] = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run renode-test with a process-group wall timeout.
 
@@ -474,13 +475,16 @@ def run_renode_subprocess(
         start_new_session=True,
     )
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
+        if progress_file is None:
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+        else:
+            stdout, stderr = _communicate_with_search_guard(proc, progress_file, timeout_s)
+    except subprocess.TimeoutExpired as exc:
         _kill_process_group(proc)
         stdout, stderr = proc.communicate()
         raise subprocess.TimeoutExpired(
             cmd=cmd,
-            timeout=timeout_s,
+            timeout=exc.timeout,
             output=stdout,
             stderr=stderr,
         )
@@ -490,6 +494,32 @@ def run_renode_subprocess(
         stdout=stdout or "",
         stderr=stderr or "",
     )
+
+
+def _communicate_with_search_guard(
+    proc: subprocess.Popen[str], progress_file: Path, startup_s: float,
+) -> Tuple[str, str]:
+    """Bound time without progress even while the Robot keyword is blocked."""
+    allowance_s = startup_s
+    deadline = time.monotonic() + allowance_s
+    last_sequence = 0
+    while True:
+        try:
+            update = json.loads(progress_file.read_text(encoding="utf-8"))
+            sequence = int(update["sequence"])
+            next_allowance_s = float(update["timeout_s"])
+        except (OSError, ValueError, TypeError, KeyError):
+            sequence, next_allowance_s = 0, 0.0
+        if sequence > last_sequence and math.isfinite(next_allowance_s) and next_allowance_s > 0:
+            last_sequence = sequence
+            allowance_s = next_allowance_s
+            deadline = time.monotonic() + allowance_s
+        remaining_s = deadline - time.monotonic()
+        try:
+            return proc.communicate(timeout=max(0.0, min(1.0, remaining_s)))
+        except subprocess.TimeoutExpired:
+            if remaining_s <= 0:
+                raise subprocess.TimeoutExpired(proc.args, allowance_s)
 
 
 class RenodeRunnerError(RuntimeError):
@@ -1341,12 +1371,14 @@ def run_batch(
     batch_dir.mkdir(parents=True, exist_ok=True)
 
     result_file = batch_dir / "result.json"
+    state_search_batch = fault_types_list == ["rs"]
+    search_progress = batch_dir / "state_search_progress.json"
     # The batch dir is reused across batches and the harness only (re)writes
     # the read-fault sidecar on a successful run. Remove any stale sidecar up
     # front so a failed run cannot leave the previous batch's accounting to be
     # picked up and double-counted against this batch's results.
     stale_sidecar = Path(str(result_file) + ".read_fault_summary.json")
-    for stale_path in (result_file, stale_sidecar):
+    for stale_path in (result_file, stale_sidecar, search_progress):
         try:
             stale_path.unlink()
         except FileNotFoundError:
@@ -1395,16 +1427,11 @@ def run_batch(
     # shorter Robot/renode-test budget than the same profile's healthy single
     # point.  Keep the outer suite timeout at least as long as the profile's
     # configured execute budget (the same floor used by run_single_point()).
-    profile_timeout_m = profile_robot_timeout_minutes(profile)
+    profile_timeout_m = profile_robot_timeout_minutes(
+        profile, include_state_search=not state_search_batch
+    )
     phase_count = len(fault_points) * (2 + int(getattr(getattr(profile, "fault_sweep", None), "boot_cycles", 1) or 1))
     profile_timeout_m = max(profile_timeout_m or 0, timed_suite_minutes(robot_vars, phase_count)) or None
-    if fault_types_list == ["rs"]:
-        for variable in robot_vars:
-            if variable.startswith("PHASE2_STATE_SEARCH_B64:"):
-                config = json.loads(base64.b64decode(variable.split(":", 1)[1]))
-                if "resume_wall_time_s" in config:
-                    profile_timeout_m = max(profile_timeout_m or 0,
-                                            math.ceil((config["resume_wall_time_s"] + 120) / 60))
     if profile_timeout_m is not None:
         robot_test_timeout_s = max(
             robot_test_timeout_s,
@@ -1432,6 +1459,23 @@ def run_batch(
             int(math.ceil(float(process_guard_s) / 60.0)),
         )
 
+    test_timeout = "{} minutes".format(robot_test_timeout_m)
+    checkpoint = partial = None
+    if state_search_batch:
+        # The worker renews this separate guard around operations. Robot's
+        # blocking remote keyword cannot change its own timeout mid-search.
+        search_guard_s = robot_test_timeout_m * 60.0
+        test_timeout = "NONE"
+        robot_vars = merge_robot_vars(
+            [var for var in robot_vars if not var.startswith("TEST_TIMEOUT:")],
+            ["STATE_SEARCH_GUARD_TIMEOUT_S:{}".format(search_guard_s)],
+        )
+        variables = dict(var.split(":", 1) for var in robot_vars)
+        if variables.get("STATE_SEARCH_CHECKPOINT"):
+            checkpoint = Path(variables["STATE_SEARCH_CHECKPOINT"])
+        if variables.get("STATE_SEARCH_PARTIAL_REPORT"):
+            partial = Path(variables["STATE_SEARCH_PARTIAL_REPORT"])
+        had_checkpoint = checkpoint is not None and checkpoint.exists()
     cmd = [
         renode_test,
         "--renode-config", str(renode_config),
@@ -1448,7 +1492,7 @@ def run_batch(
         "--variable", "ERASE_TRACE_FILE_BIN:{}".format(erase_trace_file_bin or ""),
         "--variable", "FAULT_TYPES:{}".format(fault_types_mode),
         "--variable", "FAULT_TYPE_CSV:{}".format(ft_csv),
-        "--variable", "TEST_TIMEOUT:{} minutes".format(robot_test_timeout_m),
+        "--variable", "TEST_TIMEOUT:{}".format(test_timeout),
     ]
     if renode_remote_server_dir:
         cmd.extend(["--robot-framework-remote-server-full-directory", renode_remote_server_dir])
@@ -1489,6 +1533,10 @@ def run_batch(
     else:
         timeout_s = None
     process_timeout_s = _renode_process_timeout(timeout_s)
+    guard_options = {}
+    if state_search_batch:
+        process_timeout_s = search_guard_s
+        guard_options["progress_file"] = search_progress
 
     try:
         try:
@@ -1497,6 +1545,7 @@ def run_batch(
                 cwd=str(repo_root),
                 env=env,
                 timeout_s=process_timeout_s,
+                **guard_options,
             )
         except subprocess.TimeoutExpired as exc:
             out = exc.stdout or ""
@@ -1505,7 +1554,7 @@ def run_batch(
                 "renode-test batch timed out after {}s "
                 "({} requested runtime plan entries)\nSTDOUT:\n{}\nSTDERR:\n{}\n"
                 "Adjust with OTA_RENODE_POINT_TIMEOUT_S (seconds; <=0 disables timeout).".format(
-                    process_timeout_s, len(fault_points), out, err
+                    exc.timeout, len(fault_points), out, err
                 )
             )
 
@@ -1533,6 +1582,20 @@ def run_batch(
                 payload = None
             if payload and isinstance(results_list[0], dict):
                 results_list[0].setdefault("read_fault_summary", payload)
+        if state_search_batch and results_list and isinstance(results_list[0], dict):
+            summary = results_list[0].get("recovery_state_search_summary")
+            if summary and summary.get("stopped_reason") in (
+                "complete", "max_wall_time_s", "max_new_states", "coverage_plateau",
+            ):
+                if partial is not None:
+                    partial.unlink(missing_ok=True)
+                if summary.get("complete") and checkpoint is not None and checkpoint.exists():
+                    if had_checkpoint:
+                        temporary = checkpoint.with_name(checkpoint.name + ".final.tmp")
+                        temporary.write_text('{"version":1,"final":true}', encoding="utf-8")
+                        temporary.replace(checkpoint)
+                    else:
+                        checkpoint.unlink()
         return results_list
     finally:
         if not keep_run_artifacts and rf_results.exists():

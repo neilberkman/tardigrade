@@ -67,7 +67,7 @@ from audit_report import (
     report_skip_reasons,
     summarize_runtime_sweep,
 )
-from recovery_checkpoint import json_digest, remaining_wall_time, validate_checkpoint
+from recovery_checkpoint import json_digest, validate_checkpoint
 from chain_corpus import (
     load_corpus,
     make_delta,
@@ -1613,15 +1613,21 @@ def _state_search_checkpoint_vars(
     report = Path(args.output).resolve()
     stem = report.stem if component is None else "{}.component-{}".format(report.stem, component)
     output = report.with_name(stem + ".checkpoint.json")
-    reserved_paths = [args.profile] + [getattr(args, fmt, None) for fmt in FORMATS]
+    partial_report = report.with_name(stem + ".partial.json")
+    reserved_paths = [args.profile, report] + [getattr(args, fmt, None) for fmt in FORMATS]
     if any(output == Path(path).resolve() for path in reserved_paths if path):
         raise ValueError("state search checkpoint must be distinct from the profile and report outputs")
+    reserved_paths.append(args.resume_state_search)
+    if any(partial_report == Path(path).resolve() for path in reserved_paths if path):
+        raise ValueError("state search partial report must be distinct from the profile, resume source and report outputs")
     output.parent.mkdir(parents=True, exist_ok=True)
-    additions = ["STATE_SEARCH_CHECKPOINT:" + str(output)]
+    additions = [
+        "STATE_SEARCH_CHECKPOINT:" + str(output),
+        "STATE_SEARCH_PARTIAL_REPORT:" + str(partial_report),
+    ]
     if previous is not None:
         source = args.resume_state_search.resolve(strict=True)
         validate_checkpoint(previous, config["checkpoint_inputs"], host_only=True)
-        config["resume_wall_time_s"] = config["max_wall_time_s"] + remaining_wall_time(previous)
         additions.append("STATE_SEARCH_RESUME:" + str(source))
     additions.append(prefix + base64.b64encode(json.dumps(config).encode()).decode())
     return merge_robot_vars(robot_vars, additions)

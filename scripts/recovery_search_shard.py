@@ -92,13 +92,14 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
         return visit
 
     def _boot(self, state, chain, generation, operation=None, cross_check_ordinal=None):
-        if generation == 1:
-            self._second_seen.add(state.identity_hex())
-        elif generation == 2:
+        if generation == 2:
             cross_check_ordinal = len(self._second_seen)
-        return super(ShardedRecoveryStateExplorer, self)._boot(
+        result = super(ShardedRecoveryStateExplorer, self)._boot(
             state, chain, generation, operation, cross_check_ordinal
         )
+        if generation == 1:
+            self._second_seen.add(state.identity_hex())
+        return result
 
     def _needs_boot(self, parent, state):
         if parent is None:
@@ -115,8 +116,8 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
             operations, prefix = self._source(parent)
             operation = operations[index]
             chain = prefix + (format_cut(operation, self.flash_base),)
-            self._count_reuse(self.summary, chain)
             check = self._maybe_cross_check(state, chain, len(chain), operation)
+            self._count_reuse(self.summary, chain)
             if check is not None:
                 self._evidence["cross_checks"].append([chain_key(chain), check])
             return
@@ -146,8 +147,8 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
             state, chain, generation, operation, selection_ordinal
         )
 
-    def checkpoint(self, inputs):
-        data = super(ShardedRecoveryStateExplorer, self).checkpoint(inputs)
+    def checkpoint(self, inputs, elapsed_s=None):
+        data = super(ShardedRecoveryStateExplorer, self).checkpoint(inputs, elapsed_s)
         if data is not None:
             data["shard"] = {
                 "shard_index": self.shard_index, "shard_count": self.shard_count,
@@ -163,8 +164,10 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
         self._second_seen = set(shard["second_seen"])
         self._foreign = set(shard["foreign"])
 
-    def run(self):
-        results, summary = super(ShardedRecoveryStateExplorer, self).run()
+    def run(self, on_progress=None, preflight_exhausted=False):
+        results, summary = super(ShardedRecoveryStateExplorer, self).run(
+            on_progress, preflight_exhausted
+        )
         evidence = self._preview_evidence or self._evidence
         results = [dict(row) for row in results]
         for index, row in enumerate(results):

@@ -55,9 +55,16 @@ from recovery_state import (
     apply_interrupted_operation,
     merge_operation_traces,
 )
-from recovery_checkpoint import json_digest, restore_snapshots
+from recovery_checkpoint import (
+    CheckpointCadence,
+    json_digest,
+    partial_report,
+    restore_snapshots,
+    resume_allowance_s,
+)
 from recovery_search import (
     RecoveryStateExplorer,
+    SearchWallTimeReached,
     first_persistent_difference,
     recovery_trace_size,
     select_first_cut_operations,
@@ -24040,15 +24047,13 @@ def _state_search_preflight_failure(
     return RecoveryTraceMismatch(reason, comparison, error_kind)
 
 
-def _state_search_determinism_preflight(state, chain, base, fill, deadline):
+def _state_search_determinism_preflight(state, chain, base, fill, deadline, budget, begin_work):
     global _in_live_cross_check, _recovery_coverage_suppressed
-    def check_deadline():
-        if _time.time() >= deadline:
-            raise RuntimeError('incomplete determinism preflight: max_wall_time_s reached')
 
     def computed_observation():
-        check_deadline()
-        row, trace, _ = _state_search_boot_state(state, chain, 1)
+        budget.require_time('boot', deadline - budget.clock())
+        begin_work('boot')
+        row, trace, _ = budget.measure('boot', _state_search_boot_state, state, chain, 1)
         if row.get('infrastructure_error') or row.get('boot_outcome') in ('timeout', 'infra_error'):
             raise RuntimeError('incomplete computed-source determinism preflight')
         return row, trace
@@ -24069,21 +24074,26 @@ def _state_search_determinism_preflight(state, chain, base, fill, deadline):
         finally:
             _recovery_coverage_suppressed = previous_suppressed
     repeat, repeated = computed_observation()
-    check_deadline()
+    budget.require_time('cross_check', deadline - budget.clock())
     first = chain[0]
     diagnostic = {'preflight': True}
     previous = _in_live_cross_check
     _in_live_cross_check = True
     try:
-        run_phase2_fault(first['operation_index'], 0, 'e' if first['operation'] == 'erase' else 'w',
-                         cross_check_expected=state, diagnostic=diagnostic)
+        begin_work('cross_check', 2)
+        budget.measure(
+            'cross_check',
+            lambda: run_phase2_fault(
+                first['operation_index'], 0, 'e' if first['operation'] == 'erase' else 'w',
+                cross_check_expected=state, diagnostic=diagnostic
+            ),
+        )
     finally:
         _in_live_cross_check = previous
         if 'active_trace' in diagnostic:
             _state_search_end_live_trace(diagnostic)
     if 'live' not in diagnostic:
         raise RuntimeError('determinism preflight live boot did not reach the selected first cut')
-    check_deadline()
     live_start, live, live_base = diagnostic['live']
     source_base = source['recovery_trace_base_identity']
     source_start = source['recovery_boot_start_identity']
@@ -24134,7 +24144,7 @@ def _state_search_determinism_preflight(state, chain, base, fill, deadline):
     return observation
 
 
-def _state_search_qualified_preflight(states, base, fill, deadline):
+def _state_search_qualified_preflight(states, base, fill, deadline, budget, begin_work):
     # Returns (observations, mechanism selection, failure). With recovery
     # coverage on, an automatic choice moves to the next mechanism when the
     # current one fails recording parity; a configured one fails at once.
@@ -24157,7 +24167,7 @@ def _state_search_qualified_preflight(states, base, fill, deadline):
             if coverage:
                 cfg['selected_mechanism'] = remaining[0]
             observation = _state_search_determinism_preflight(
-                sample, chain, base, fill, deadline
+                sample, chain, base, fill, deadline, budget, begin_work
             )
             if coverage:
                 observation['coverage_mechanism'] = remaining[0]
@@ -24205,6 +24215,21 @@ def _state_search_qualified_preflight(states, base, fill, deadline):
             'parity': None,
         })
     return observations, selection, None
+
+
+def _write_state_search_json(path, payload):
+    from System.IO import File
+    temporary = path + '.tmp.' + str(os.getpid())
+    try:
+        with open(temporary, 'w') as stream:
+            json.dump(payload, stream, default=_json_safe, separators=(',', ':'))
+        if os.path.isfile(path):
+            File.Replace(temporary, path, None)
+        else:
+            File.Move(temporary, path)
+    finally:
+        if os.path.isfile(temporary):
+            os.unlink(temporary)
 
 
 def run_recovery_state_search():
@@ -24327,6 +24352,49 @@ def run_recovery_state_search():
         else None
     )
 
+    from System.Diagnostics import Stopwatch
+    timer = Stopwatch.StartNew()
+    guard_floor_s = float(get_optional_var('state_search_guard_timeout_s', '0') or 0)
+    progress_path = os.path.join(os.path.dirname(result_file), 'state_search_progress.json')
+    progress_sequence = [0]
+    cadence = CheckpointCadence()
+
+    def clock():
+        return timer.Elapsed.TotalSeconds
+
+    def work_allowance(kind, phases=1):
+        observed_s = explorer.budget.longest_s
+        if kind == 'checkpoint':
+            return max(guard_floor_s, 3 * cadence.write_s)
+        if kind == 'resume':
+            # Parsing and restoring run before any boot can report progress.
+            return resume_allowance_s(os.path.getsize(resume_path), guard_floor_s)
+        allowance_s = max(guard_floor_s, 3 * observed_s.get(kind, max(observed_s.values())))
+        if kind in observed_s:
+            phase_wall_s = phase2_wall_timeout_s * _recovery_coverage_preflight_budget_scale()
+            allowance_s = max(allowance_s, phases * phase_wall_s)
+        return allowance_s
+
+    def begin_work(kind, phases=1):
+        if guard_floor_s <= 0:
+            return
+        progress_sequence[0] += 1
+        _write_state_search_json(progress_path, {
+            'sequence': progress_sequence[0],
+            'timeout_s': work_allowance(kind, phases),
+            'operation': kind,
+        })
+
+    def boot_state(state, chain, generation):
+        begin_work('boot')
+        return _state_search_boot_state(state, chain, generation)
+
+    def cross_check(state, chain, generation, operation):
+        begin_work('cross_check', generation + 1)
+        return _state_search_live_cross_check(
+            state, chain, generation, operation, explorer.cross_check_source
+        )
+
     explorer = explorer_class(
         initial_state,
         calibration_operations,
@@ -24334,8 +24402,8 @@ def run_recovery_state_search():
         max_cuts=int(phase2_state_search.get('max_cuts', 2)),
         max_new_states=int(phase2_state_search.get('max_new_states', 1000)),
         max_wall_time_s=float(phase2_state_search.get('max_wall_time_s', 900)),
-        clock=_time.time,
-        boot_state=_state_search_boot_state,
+        clock=clock,
+        boot_state=boot_state,
         flash_base=flash_base,
         address_ranges=phase2_state_search.get('address_ranges') or (),
         backend_kind=effective_backend_kind,
@@ -24349,8 +24417,7 @@ def run_recovery_state_search():
             phase2_state_search.get('fault_types') or ('power_loss',)
         ),
         cross_check_every=int(phase2_state_search.get('cross_check_every', 100)),
-        cross_check=lambda state, chain, generation, op: _state_search_live_cross_check(
-            state, chain, generation, op, explorer.cross_check_source),
+        cross_check=cross_check,
         plan_only=phase2_state_search.get('plan_only', False),
         order=str(
             phase2_state_search.get('order', 'breadth_first')
@@ -24378,7 +24445,35 @@ def run_recovery_state_search():
         **shard_options
     )
     checkpoint_path = get_optional_var('state_search_checkpoint', '').strip()
+    partial_path = get_optional_var('state_search_partial_report', '').strip()
     resume_path = get_optional_var('state_search_resume', '').strip()
+
+    def write_snapshot(checkpoint, elapsed_s, started, recurring=True):
+        # Carry the cost of the previous write so that a resumed search
+        # starts with a fitting watchdog allowance and save interval.
+        checkpoint['checkpoint_write_s'] = cadence.write_s
+        _write_state_search_json(checkpoint_path, checkpoint)
+        booted = len(explorer.results)
+        if partial_path:
+            # The rows stay in the checkpoint, which is replaced atomically.
+            # The row count ties this file to the checkpoint it describes.
+            name = os.path.relpath(checkpoint_path, os.path.dirname(partial_path) or '.')
+            _write_state_search_json(partial_path, partial_report(
+                explorer.summary, name, booted, elapsed_s, explorer.budget.longest_s
+            ))
+        cadence.saved(started, clock(), booted if recurring else None)
+
+    def save_progress(elapsed_s):
+        if not checkpoint_path or explorer.plan_only:
+            return
+        now = clock()
+        if not cadence.due(now, len(explorer.results)):
+            return
+        begin_work('checkpoint')
+        checkpoint = explorer.checkpoint(inputs, elapsed_s)
+        if checkpoint is not None:
+            write_snapshot(checkpoint, elapsed_s, now)
+
     if checkpoint_path and not explorer.plan_only:
         from System.Reflection import Assembly, AssemblyInformationalVersionAttribute
         inputs = dict(phase2_state_search['checkpoint_inputs'])
@@ -24390,15 +24485,19 @@ def run_recovery_state_search():
         inputs['initial_state_identity'] = initial_state.identity_hex()
         inputs['calibration_trace_sha256'] = json_digest(calibration_operations)
         if resume_path:
+            begin_work('resume')
             with open(resume_path) as stream:
                 try:
-                    explorer.restore(json.load(stream), inputs)
+                    restored = json.load(stream)
+                    explorer.restore(restored, inputs)
+                    cadence.write_s = float(restored.get('checkpoint_write_s', 0.0))
                 except ValueError as exc:
                     # Carry the named mismatch through the batch protocol even
                     # when renode-test suppresses the monitor's output.
                     return [{'fault_at': 0, 'fault_requested': 0, 'fault_type': 'rs',
                              'fault_injected': False, 'boot_outcome': 'infra_error',
                              'infrastructure_error': True, 'error': str(exc), 'signals': {}}]
+        save_progress(explorer._prior_elapsed)
     samples = int(phase2_state_search.get('determinism_preflight', 0))
     coverage_cfg = globals().get('recovery_coverage_config') or {}
     coverage_parity_required = bool(
@@ -24408,7 +24507,7 @@ def run_recovery_state_search():
         samples = max(1, samples)
     if explorer.plan_only:
         samples = max(1, samples)
-    preflight_started = _time.time()
+    preflight_started = clock()
     preflight_budget_scale = (
         _recovery_coverage_preflight_budget_scale(_recovery_coverage_candidates())
         if coverage_parity_required else 1.0
@@ -24418,9 +24517,15 @@ def run_recovery_state_search():
         explorer.budget.max_wall_time_s - explorer._prior_elapsed,
     )
     deadline = preflight_started + remaining_wall_s * preflight_budget_scale
-    preflight, coverage_selection, failure = _state_search_qualified_preflight(
-        explorer.preflight_states(samples), flash_base, erase_fill, deadline
-    )
+    preflight_exhausted = False
+    try:
+        preflight, coverage_selection, failure = _state_search_qualified_preflight(
+            explorer.preflight_states(samples), flash_base, erase_fill, deadline,
+            explorer.budget, begin_work
+        )
+    except SearchWallTimeReached:
+        preflight, coverage_selection, failure = [], None, None
+        preflight_exhausted = True
     if failure is not None:
         row = failure.result()
         row['determinism_preflight'] = preflight
@@ -24429,7 +24534,7 @@ def run_recovery_state_search():
         row['recovery_state_search_summary'] = {'complete': False, 'states_booted': 0, 'cross_checks_run': 0,
                                                 'stopped_reason': 'determinism_preflight'}
         return [row]
-    if preflight:
+    if preflight or preflight_exhausted:
         # Charge the search budget for the boots, not for recorder overhead.
         charged_scale = preflight_budget_scale
         if coverage_selection is not None:
@@ -24437,10 +24542,10 @@ def run_recovery_state_search():
                 item['mechanism'] for item in coverage_selection['candidates']
             ])
         explorer._prior_elapsed += (
-            max(0.0, _time.time() - preflight_started) / charged_scale
+            max(0.0, clock() - preflight_started) / charged_scale
         )
     try:
-        results, summary = explorer.run()
+        results, summary = explorer.run(save_progress, preflight_exhausted)
     except RecoveryTraceMismatch as exc:
         row = exc.result()
         row['recovery_state_search_summary'] = dict(explorer.summary, complete=False, stopped_reason=exc.kind)
@@ -24452,13 +24557,20 @@ def run_recovery_state_search():
     if coverage_selection is not None:
         summary['recovery_coverage_mechanism_selection'] = coverage_selection
     checkpoint = None
+    assemble_s = 0.0
     if checkpoint_path and not explorer.plan_only:
+        begin_work('checkpoint')
+        assemble_started = clock()
         checkpoint = explorer.checkpoint(inputs)
         if checkpoint is not None:
             checkpoint['results'] = [dict(row) for row in checkpoint['results']]
+        assemble_s = clock() - assemble_started
+    begin_work('report')
     explorer.compare_boot_snapshots()
     if checkpoint_path and not explorer.plan_only:
         if checkpoint is not None:
+            begin_work('checkpoint')
+            write_started = clock() - assemble_s
             # Debug can reproduce the host's comparison without the temporary
             # calibration files, using the offsets from the original boot.
             checkpoint['calibration_operations'] = calibration_operations
@@ -24476,23 +24588,13 @@ def run_recovery_state_search():
                 if evidence:
                     comparison_evidence[search['state_identity']] = evidence
             checkpoint['report_comparison_evidence'] = comparison_evidence
-        if checkpoint is not None or os.path.isfile(checkpoint_path):
-            # Reusing the report path replaces an old continuation atomically.
-            from System.IO import File
-            temporary = checkpoint_path + '.tmp.' + str(os.getpid())
-            try:
-                with open(temporary, 'w') as stream:
-                    json.dump(checkpoint or {'version': 1, 'final': True}, stream,
-                              default=_json_safe, separators=(',', ':'))
-                if os.path.isfile(checkpoint_path):
-                    File.Replace(temporary, checkpoint_path, None)
-                else:
-                    File.Move(temporary, checkpoint_path)
-            finally:
-                if os.path.isfile(temporary):
-                    os.unlink(temporary)
-        if checkpoint is not None:
+            write_snapshot(checkpoint, explorer._elapsed, write_started, recurring=False)
             summary['checkpoint'] = os.path.basename(checkpoint_path)
+            begin_work('report')
+        elif guard_floor_s <= 0 and os.path.isfile(checkpoint_path):
+            # Reusing the report path replaces an old continuation atomically.
+            _write_state_search_json(checkpoint_path, {'version': 1, 'final': True})
+        summary['checkpoint_saves'] = cadence.report()
     if not results and summary['stopped_reason'] == 'max_wall_time_s':
         # Preserve a zero-boot stop through the dynamic batch protocol.
         results.append({'fault_at': 0, 'fault_requested': 0, 'fault_type': 'rs',
