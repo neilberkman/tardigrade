@@ -2840,7 +2840,8 @@ the default was `oneshot_address_hooks`.
 
 A state search with coverage enabled qualifies the mechanism on at least one
 distinct first-cut state before it admits any search state, even when
-`state_search.determinism_preflight` is zero. For that state it boots:
+`state_search.determinism_preflight` and `state_search.cross_check_every` are
+both zero. For that state it boots:
 
 1. the computed state with recording on;
 2. the computed state with no recorder installed at all;

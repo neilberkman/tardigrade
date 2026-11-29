@@ -23711,7 +23711,7 @@ def _state_search_resolve_recovery_trace(state, capture_recovery_trace, tracking
     return operations, trace_base, gate_reached
 
 
-def _state_search_boot_state(state, chain, generation):
+def _state_search_boot_state(state, chain, generation, observe_trace=False):
     global _recovery_marker_precondition
     _recovery_marker_precondition = None
     started = _time.time()
@@ -23774,8 +23774,9 @@ def _state_search_boot_state(state, chain, generation):
     operation_trace_mode = 'disabled_terminal_generation'
     if capture_recovery_trace:
         operation_trace_mode = _state_search_enable_operation_trace(target)
-        if (phase2_state_search.get('cross_check_every', 100)
-                or phase2_state_search.get('determinism_preflight') or phase2_state_search.get('plan_only')):
+        if (observe_trace or phase2_state_search.get('cross_check_every', 100)
+                or phase2_state_search.get('determinism_preflight')
+                or phase2_state_search.get('plan_only')):
             start_identity, trace_clock = _state_search_begin_observation()
     cpu_ref = monitor.Machine['sysbus.cpu']
     cpu_ref.IsHalted = False
@@ -24082,7 +24083,11 @@ def _state_search_determinism_preflight(state, chain, base, fill, deadline, budg
     def computed_observation():
         budget.require_time('boot', deadline - budget.clock())
         begin_work('boot')
-        row, trace, _ = budget.measure('boot', _state_search_boot_state, state, chain, 1)
+        # Parity needs both identities and operation times even for the
+        # control boot with coverage recording suppressed.
+        row, trace, _ = budget.measure(
+            'boot', _state_search_boot_state, state, chain, 1, True
+        )
         if row.get('infrastructure_error') or row.get('boot_outcome') in ('timeout', 'infra_error'):
             raise RuntimeError('incomplete computed-source determinism preflight')
         return row, trace

@@ -56,7 +56,7 @@ def test_determinism_preflight_compares_recording_on_off_and_live_recording() ->
     trace = [_operation()]
     runtime_namespace: dict = {}
 
-    def boot_state(_state, _chain, _generation):
+    def boot_state(_state, _chain, _generation, observe_trace=False):
         calls.append(bool(runtime_namespace["_recovery_coverage_suppressed"]))
         return (
             {
@@ -116,6 +116,99 @@ def test_determinism_preflight_compares_recording_on_off_and_live_recording() ->
         "computed": "success",
         "live": "success",
     }
+
+
+def test_coverage_preflight_observes_traces_with_cross_checks_disabled() -> None:
+    from recovery_state import PersistentState
+    from recovery_trace_comparison import compare_recovery_traces
+
+    state = PersistentState.from_bytes(b"\xff" * 4, base_address=0x1000)
+    trace_base = PersistentState.from_bytes(b"\x00" * 4, base_address=0x1000)
+    start_identity = state.identity_hex()
+    base_identity = trace_base.identity_hex()
+    clock = SimpleNamespace(End=lambda: None, Microseconds=lambda *_: 10.0)
+    target = SimpleNamespace(EraseTraceEnabled=False)
+
+    def recovery_trace(*_args):
+        operation = dict(_operation(), operation_index=0)
+        del operation["virtual_us_since_reset"]
+        return [operation], trace_base, None
+
+    def run_live(*_args, diagnostic, **_kwargs):
+        diagnostic["live"] = (start_identity, [_operation()], base_identity)
+        diagnostic["live_boot_outcome"] = "success"
+
+    def noop(*_args, **_kwargs):
+        pass
+
+    namespace = _runtime_functions(
+        "_state_search_boot_state",
+        "_state_search_should_capture_trace",
+        "_state_search_timestamp",
+        "_compare_recovery_boot_parity",
+        "_state_search_determinism_preflight",
+        namespace={
+            "_time": SimpleNamespace(time=lambda: 1.0),
+            "_in_live_cross_check": False,
+            "_hash_bypass_active": False,
+            "_last_recovery_setup_detail": None,
+            "phase2_state_search": {"max_cuts": 2, "cross_check_every": 0},
+            "recovery_coverage_config": {"enabled": True},
+            "backend": {"kind": "mram"},
+            "_state_search_trace_target": lambda: target,
+            "_state_search_enable_operation_trace": lambda _: "exact_mram_program_trace",
+            "_state_search_begin_observation": lambda: (start_identity, clock),
+            "_state_search_resolve_recovery_trace": recovery_trace,
+            "_state_search_mark_addresses": lambda _: [],
+            "recovery_tracking_start_address": None,
+            "_recovery_tracking_start": lambda: 0,
+            "reset_nvmc_for_recovery": noop,
+            "restore_flash_and_boot": noop,
+            "_clear_mram_uncorrectable_words": noop,
+            "_restore_mram_uncorrectable_offsets": noop,
+            "_clear_mram_uncorrectable_read_log": noop,
+            "_attach_uncorrectable_read_signals": noop,
+            "torn_word_explicit": False,
+            "mram_torn_word": "half",
+            "to_clr_bytes": bytes,
+            "monitor": SimpleNamespace(Machine={"sysbus.cpu": SimpleNamespace(
+                GetRegisterUnsafe=lambda _: 0,
+            )}),
+            "bus": SimpleNamespace(ReadDoubleWord=lambda _: 0),
+            "as_int": int,
+            "arm_vtor_watchpoint": noop,
+            "disarm_vtor_watchpoint": noop,
+            "get_effective_criteria": noop,
+            "run_until_done": lambda *_args, **_kwargs: {},
+            "phase2_wall_timeout_s": 3.0,
+            "phase2_time_slice": "0.1",
+            "get_total_writes": lambda: 1,
+            "evaluate_boot_outcome": lambda *_args, **_kwargs: ("success", "exec", {}),
+            "merge_stop_status_signals": noop,
+            "collect_semantic_state": noop,
+            "_build_fault_result": lambda *_args, boot_outcome, extra_fields, **_kwargs: {
+                "boot_outcome": boot_outcome, **extra_fields,
+            },
+            "annotate_boot_span_result": lambda result: result,
+            "annotate_update_sequence_result": lambda result: result,
+            "_finalize_recovery_marker_precondition_result": lambda result: result,
+            "run_phase2_fault": run_live,
+            "compare_recovery_traces": compare_recovery_traces,
+        },
+    )
+
+    chain = [{"operation": "write", "operation_index": 0, "address": "0x1000"}]
+    observation = namespace["_state_search_determinism_preflight"](
+        state, chain, 0x1000, 0xFF, 10.0,
+    )
+
+    for name, other in (("computed_vs_live", "live"),
+                        ("computed_vs_repeat", "repeat"),
+                        ("recording_on_vs_off", "recording_off")):
+        comparison = observation[name]
+        assert comparison["parity_identical"] is True
+        assert comparison["starting_state"] == {"computed": start_identity, other: start_identity}
+        assert comparison["tracking_base"] == {"computed": base_identity, other: base_identity}
 
 
 class _HookCpu:
