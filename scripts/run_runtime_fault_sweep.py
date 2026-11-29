@@ -24090,6 +24090,12 @@ def _state_search_determinism_preflight(state, chain, base, fill, deadline, budg
         )
         if row.get('infrastructure_error') or row.get('boot_outcome') in ('timeout', 'infra_error'):
             raise RuntimeError('incomplete computed-source determinism preflight')
+        for key in ('recovery_boot_start_identity', 'recovery_trace_base_identity'):
+            if key not in row:
+                raise RuntimeError(
+                    'incomplete computed-source determinism preflight: '
+                    'boot recorded no {}'.format(key)
+                )
         return row, trace
 
     source, operations = computed_observation()

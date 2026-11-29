@@ -118,7 +118,8 @@ def test_determinism_preflight_compares_recording_on_off_and_live_recording() ->
     }
 
 
-def test_coverage_preflight_observes_traces_with_cross_checks_disabled() -> None:
+def _unobserved_search_runtime(state_search: dict, observations: list) -> tuple:
+    """Real computed-source boot and preflight over a stubbed machine."""
     from recovery_state import PersistentState
     from recovery_trace_comparison import compare_recovery_traces
 
@@ -129,7 +130,12 @@ def test_coverage_preflight_observes_traces_with_cross_checks_disabled() -> None
     clock = SimpleNamespace(End=lambda: None, Microseconds=lambda *_: 10.0)
     target = SimpleNamespace(EraseTraceEnabled=False)
 
+    def begin_observation():
+        observations.append("computed")
+        return start_identity, clock
+
     def recovery_trace(*_args):
+        # The exported trace carries no time; only the trace clock adds it.
         operation = dict(_operation(), operation_index=0)
         del operation["virtual_us_since_reset"]
         return [operation], trace_base, None
@@ -152,12 +158,12 @@ def test_coverage_preflight_observes_traces_with_cross_checks_disabled() -> None
             "_in_live_cross_check": False,
             "_hash_bypass_active": False,
             "_last_recovery_setup_detail": None,
-            "phase2_state_search": {"max_cuts": 2, "cross_check_every": 0},
+            "phase2_state_search": state_search,
             "recovery_coverage_config": {"enabled": True},
             "backend": {"kind": "mram"},
             "_state_search_trace_target": lambda: target,
             "_state_search_enable_operation_trace": lambda _: "exact_mram_program_trace",
-            "_state_search_begin_observation": lambda: (start_identity, clock),
+            "_state_search_begin_observation": begin_observation,
             "_state_search_resolve_recovery_trace": recovery_trace,
             "_state_search_mark_addresses": lambda _: [],
             "recovery_tracking_start_address": None,
@@ -196,19 +202,76 @@ def test_coverage_preflight_observes_traces_with_cross_checks_disabled() -> None
             "compare_recovery_traces": compare_recovery_traces,
         },
     )
-
     chain = [{"operation": "write", "operation_index": 0, "address": "0x1000"}]
-    observation = namespace["_state_search_determinism_preflight"](
-        state, chain, 0x1000, 0xFF, 10.0,
+    return namespace, state, chain, start_identity, base_identity
+
+
+def test_coverage_preflight_observes_traces_with_cross_checks_disabled() -> None:
+    observations: list = []
+    namespace, state, chain, start_identity, base_identity = _unobserved_search_runtime(
+        {"max_cuts": 2, "cross_check_every": 0}, observations
     )
 
+    observation = namespace["_state_search_determinism_preflight"](
+        state, chain, 0x1000, 0xFF, 10.0,
+        SearchBudget(10, 10.0, lambda: 1.0),
+        lambda *_: None,
+    )
+
+    # Recorded boot, control boot and repeat each record their own start.
+    assert observations == ["computed"] * 3
     for name, other in (("computed_vs_live", "live"),
                         ("computed_vs_repeat", "repeat"),
                         ("recording_on_vs_off", "recording_off")):
         comparison = observation[name]
         assert comparison["parity_identical"] is True
+        assert comparison["virtual_times_identical"] is True
         assert comparison["starting_state"] == {"computed": start_identity, other: start_identity}
         assert comparison["tracking_base"] == {"computed": base_identity, other: base_identity}
+
+    # A search boot still skips the state hash and the trace clock.
+    row, operations, _ = namespace["_state_search_boot_state"](state, chain, 1)
+    assert observations == ["computed"] * 3
+    assert "recovery_boot_start_identity" not in row
+    assert "recovery_trace_base_identity" not in row
+    assert "virtual_us_since_reset" not in operations[0]
+
+
+def test_preflight_names_a_computed_boot_that_was_not_observed() -> None:
+    import pytest
+
+    for missing_key in (
+        "recovery_boot_start_identity",
+        "recovery_trace_base_identity",
+    ):
+        row = {
+            "boot_outcome": "success",
+            "recovery_boot_start_identity": "start",
+            "recovery_trace_base_identity": "base",
+        }
+        del row[missing_key]
+        namespace = _runtime_functions(
+            "_compare_recovery_boot_parity",
+            "_state_search_determinism_preflight",
+            namespace={
+                "_time": SimpleNamespace(time=lambda: 1.0),
+                "_in_live_cross_check": False,
+                "_recovery_coverage_suppressed": False,
+                "recovery_coverage_config": {"enabled": True},
+                "_state_search_boot_state": lambda *_args, **_kwargs: (row, [], None),
+                "run_phase2_fault": lambda *_args, diagnostic, **_kwargs: diagnostic.update(
+                    live=("start", [], "base"),
+                ),
+            },
+        )
+
+        with pytest.raises(RuntimeError, match="recorded no " + missing_key):
+            namespace["_state_search_determinism_preflight"](
+                object(), [{"operation": "write", "operation_index": 0}],
+                0x1000, 0xFF, 10.0,
+                SearchBudget(10, 10.0, lambda: 1.0),
+                lambda *_: None,
+            )
 
 
 class _HookCpu:
