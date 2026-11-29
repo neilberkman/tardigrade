@@ -1,0 +1,37 @@
+schema_version: 1
+name: debug_reset_entry
+description: Image entered at reset whose recovery executes a half-installed routine and takes a HardFault.
+platform: tests/fixtures/debug_reset_entry/platform.repl
+bootloader:
+  elf: tests/fixtures/debug_reset_entry/firmware.elf
+  entry: 0x10000000
+memory:
+  sram: {start: 0x20000000, end: 0x20002000}
+  write_granularity: 4
+  page_size: 0x1000
+  slots:
+    exec: {base: 0x10000000, size: 0x1000}
+    staging: {base: 0x10001000, size: 0x1000}
+images:
+  exec: tests/fixtures/debug_reset_entry/firmware.bin
+  staging: tests/fixtures/debug_reset_entry/journal.bin
+flash_backend: faultFlash
+success_criteria:
+  pc_in_slot: exec
+  memory_checks:
+    - {address: 0x20000040, expected_value: 0xB007C0DE, op: eq}
+fault_sweep:
+  mode: runtime
+  evaluation_mode: execute
+  fault_types: [power_loss]
+  max_writes: auto
+  max_writes_cap: 16
+  sweep_strategy: exhaustive
+  run_duration: "3.0"
+  calibration_time_slice: "2.0"
+  phase1_time_slice: "2.0"
+  phase2_time_slice: "2.0"
+  progress_stall_timeout_s: 3.0
+expect:
+  should_find_issues: true
+skip_self_test: true
