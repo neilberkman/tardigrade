@@ -1,0 +1,422 @@
+"""A reproducer bundle checks the row's recorded failures, not only the boot outcome.
+
+The bundles here are exported from a report row and run through their own
+``run.sh``.  Renode is replaced by a stand-in that executes the bundle's
+``reproduce_recovery.py`` against a memory image, so the exported files are the
+ones under test.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import stat
+import subprocess
+import sys
+import zlib
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+from export_repro import ExportReproError, export_reproducer  # noqa: E402
+from profile_loader import load_profile  # noqa: E402
+from recovery_state import PersistentState  # noqa: E402
+from result_checks import annotate_result_checks  # noqa: E402
+
+BASE_PROFILE = ROOT / "examples/phase2_mram_parity/profile_deferred_state_search_16_uncorrectable.yaml"
+NVM_BASE = 0x10100000
+EPOCH_A = 0x0200
+EPOCH_B = 0x0204
+
+# Like the tracked probes, it takes the slot layout from the monitor variables
+# the sweep defines.
+PROBE_SOURCE = '''\
+def collect_state(bus, monitor, context):
+    base = int(str(monitor.GetVariable("slot_exec_base")), 0)
+    def word(offset):
+        raw = bus.ReadDoubleWord(base + offset)
+        return int(getattr(raw, "RawValue", raw)) & 0xFFFFFFFF
+    return {
+        "a": {"epoch": word(0x%X)},
+        "b": {"epoch": word(0x%X)},
+    }
+''' % (EPOCH_A, EPOCH_B)
+
+# Stands in for Renode: runs the bundle's reproduce_recovery.py on a byte map.
+# The "firmware" boots the exec slot and writes the success marker.  With
+# RECOVERY_REPAIRS_EPOCH set it also makes the two epochs equal, which is the
+# recovery a fixed bootloader would perform.
+FAKE_RENODE = '''\
+import ast, json, os, sys
+if "--version" in sys.argv:
+    print("Renode v1.17.0")
+    sys.exit(0)
+bundle = os.path.dirname(os.path.abspath(sys.argv[-1]))
+os.environ["REPRO_BUNDLE_DIR"] = bundle
+meta = json.load(open(os.path.join(bundle, "state", "persistent_state.json")))
+config = meta["recovery_config"]
+criteria = config["success_criteria"]
+exec_base = int(config["slots"]["exec"]["base"], 0)
+memory = {}
+
+class Bus(object):
+    def WriteBytes(self, data, address):
+        for offset, value in enumerate(bytearray(data)):
+            memory[int(address) + offset] = value
+    def ReadBytes(self, address, count):
+        return bytearray(memory.get(int(address) + i, 0) for i in range(int(count)))
+    def ReadDoubleWord(self, address):
+        return int.from_bytes(self.ReadBytes(address, 4), "little")
+    def WriteDoubleWord(self, address, value):
+        self.WriteBytes(int(value).to_bytes(4, "little"), address)
+    def ReadWord(self, address):
+        return int.from_bytes(self.ReadBytes(address, 2), "little")
+    def WriteWord(self, address, value):
+        self.WriteBytes(int(value).to_bytes(2, "little"), address)
+
+class Cpu(object):
+    IsHalted = False
+    PC = 0
+    ExecutedInstructions = 1000
+    def SetRegisterUnsafe(self, register, value):
+        pass
+    def GetRegisterUnsafe(self, register):
+        return exec_base + 0x101
+
+class Machine(object):
+    SystemBus = Bus()
+    def __getitem__(self, name):
+        if name == "sysbus.cpu":
+            return Cpu()
+        raise KeyError(name)
+
+class Monitor(object):
+    Machine = Machine()
+    variables = {}
+    def GetVariable(self, name):
+        return self.variables[name]
+    def Parse(self, command):
+        if command.startswith("$"):
+            name, value = command[1:].split("=", 1)
+            self.variables[name] = value
+        if "RunFor" not in command:
+            return
+        bus = self.Machine.SystemBus
+        bus.WriteDoubleWord(0xE000ED08, exec_base)
+        bus.WriteDoubleWord(int(criteria["marker_address"], 0), int(criteria["marker_value"], 0))
+        if os.environ.get("RECOVERY_REPAIRS_EPOCH"):
+            bus.WriteDoubleWord(%d, bus.ReadDoubleWord(%d))
+        if os.environ.get("RECOVERY_BUMPS_EPOCH"):
+            bus.WriteDoubleWord(%d, 7)
+
+script = os.path.join(bundle, "reproduce_recovery.py")
+tree = ast.parse(open(script).read())
+tree.body = [
+    node for node in tree.body
+    if not (isinstance(node, ast.ImportFrom) and node.module.split(".")[0] in ("Antmicro", "System"))
+]
+namespace = {
+    "__name__": "reproduce_recovery",
+    "RegisterValue": type("RegisterValue", (), {"Create": staticmethod(lambda value, width: value)}),
+    "Array": type("Array", (), {"CreateInstance": staticmethod(lambda kind, count: bytearray(count))}),
+    "Byte": int,
+    "Convert": type("Convert", (), {}),
+    "NetFile": type("NetFile", (), {"ReadAllBytes": staticmethod(lambda path: bytearray(open(path, "rb").read()))}),
+    "monitor": Monitor(),
+}
+exec(compile(tree, script, "exec"), namespace)
+''' % (NVM_BASE + EPOCH_B, NVM_BASE + EPOCH_A, NVM_BASE + EPOCH_A)
+
+
+def _write_profile(tmp_path: Path, extra: str = "") -> Path:
+    (tmp_path / "epoch_probe.py").write_text(PROBE_SOURCE, encoding="utf-8")
+    profile = tmp_path / "epoch_profile.yaml"
+    profile.write_text(
+        f"base_profile: {BASE_PROFILE}\n"
+        "name: bundle_checks_epoch_relation\n"
+        "state_probe:\n"
+        "  script: epoch_probe.py\n"
+        "invariants:\n"
+        "  - state_relations\n"
+        "invariant_config:\n"
+        "  state_relations:\n"
+        "    - name: same_epoch\n"
+        "      compare:\n"
+        "        left: {source: post, path: a.epoch}\n"
+        "        op: eq\n"
+        "        right: {source: post, path: b.epoch}\n"
+        + extra,
+        encoding="utf-8",
+    )
+    return profile
+
+
+def _write_report(tmp_path: Path, profile_path: Path, *, row_overrides: dict | None = None,
+                  annotate: bool = True) -> tuple[Path, str]:
+    """A report whose one faulted row boots the exec slot with unequal epochs."""
+    nvm = bytearray(0x4000)
+    nvm[EPOCH_A:EPOCH_A + 4] = (2).to_bytes(4, "little")
+    nvm[EPOCH_B:EPOCH_B + 4] = (1).to_bytes(4, "little")
+    state_id = PersistentState.from_bytes(nvm, name="nvm", base_address=NVM_BASE).identity_hex().lower()
+    control = {
+        "is_control": True, "fault_at": -1, "fault_type": "control", "fault_injected": False,
+        "boot_outcome": "success", "boot_slot": "exec", "fault_class": "recoverable",
+        "semantic_state": {"a": {"epoch": 1}, "b": {"epoch": 1}},
+        "signals": {},
+    }
+    row = {
+        "fault_at": 2, "fault_requested": 2, "fault_type": "rs", "fault_injected": True,
+        "fault_address": "0x10100200", "boot_outcome": "success", "boot_slot": "exec",
+        "fault_class": "recoverable", "actual_writes": 1,
+        "semantic_state": {"a": {"epoch": 2}, "b": {"epoch": 1}},
+        "signals": {},
+        "_pre_recovery_state": {
+            "base_address": "0x%08X" % NVM_BASE,
+            "size": len(nvm),
+            "zlib_b64": base64.b64encode(zlib.compress(bytes(nvm), level=1)).decode("ascii"),
+            "uncorrectable_words": [],
+        },
+        "recovery_state_search": {
+            "generation": 1, "state_identity": state_id, "reused": False, "cut_count": 1,
+            "cuts": [{
+                "cut": 1, "operation": "write", "operation_index": 2, "fault_type": "power_loss",
+                "address": "0x10100200", "offset": EPOCH_A, "size": 16,
+            }],
+            "chain": {"cut_count": 1, "text": "write[2]@0x10100200"},
+        },
+    }
+    if annotate:
+        # The recorded failures are the ones the sweep's own evaluation gives.
+        annotate_result_checks([control, row], load_profile(profile_path), repo_root=ROOT)
+    row.update(row_overrides or {})
+    report = {
+        "profile": "bundle_checks_epoch_relation",
+        "profile_path": str(profile_path),
+        "verdict": "FAIL",
+        "renode_version": "Renode v1.17.0.40905",
+        "control_result": control,
+        "runtime_sweep_results": [row],
+    }
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    return path, state_id
+
+
+def _fake_renode(tmp_path: Path) -> Path:
+    path = tmp_path / "fake-renode"
+    path.write_text(f"#!{sys.executable}\n" + FAKE_RENODE, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+def _run_bundle(bundle: Path, renode: Path, **env: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["./run.sh", "--renode", str(renode)],
+        cwd=str(bundle), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, timeout=120,
+        env={**os.environ, "REPRO_PYTHON": sys.executable, **env},
+    )
+
+
+@pytest.fixture
+def relation_bundle(tmp_path):
+    profile = _write_profile(tmp_path)
+    report, state_id = _write_report(tmp_path, profile)
+    row = json.loads(report.read_text(encoding="utf-8"))["runtime_sweep_results"][0]
+    assert row["boot_outcome"] == "success"
+    assert [item["details"]["relation"] for item in row["invariant_violations"]] == ["same_epoch"]
+    bundle = tmp_path / "bundle"
+    export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
+    return bundle, _fake_renode(tmp_path)
+
+
+def test_bundle_reproduces_a_row_that_boots_and_fails_a_state_relation(relation_bundle):
+    bundle, renode = relation_bundle
+    run = _run_bundle(bundle, renode)
+    result = json.loads((bundle / "result.json").read_text(encoding="utf-8"))
+    assert result["observed_outcome"] == "success"
+    assert run.returncode == 0, run.stdout
+    assert "Recorded failures observed again (1):" in run.stdout
+    assert "state relation same_epoch" in run.stdout
+    assert "Recorded failures not observed (0):" in run.stdout
+    assert result["matches_report"] is True
+    assert [item["relation"] for item in result["recurred_failures"]] == ["same_epoch"]
+
+
+def test_bundle_fails_once_the_recorded_state_relation_no_longer_fails(relation_bundle):
+    bundle, renode = relation_bundle
+    # The recovery now leaves equal epochs: the boot outcome is unchanged and
+    # the recorded state relation failure is gone.
+    run = _run_bundle(bundle, renode, RECOVERY_REPAIRS_EPOCH="1")
+    result = json.loads((bundle / "result.json").read_text(encoding="utf-8"))
+    assert result["observed_outcome"] == "success"
+    assert run.returncode != 0, (
+        "the bundle reported the finding as reproduced although the recorded "
+        "state relation failure did not occur:\n" + run.stdout
+    )
+    assert "Recorded failures not observed (1):" in run.stdout
+    assert "state relation same_epoch" in run.stdout
+    assert "ERROR: not reproduced" in run.stdout
+    assert result["matches_report"] is False
+    assert [item["relation"] for item in result["missing_failures"]] == ["same_epoch"]
+
+
+def test_bundle_fails_when_the_relation_fails_on_other_values(relation_bundle):
+    bundle, renode = relation_bundle
+    # The epochs are still unequal, but not the 2 and 1 the row recorded.
+    run = _run_bundle(bundle, renode, RECOVERY_BUMPS_EPOCH="1")
+    assert run.returncode != 0, run.stdout
+    assert "Recorded failures observed on other values (1):" in run.stdout
+    assert 'recorded {"left": 2, "right": 1}, observed {"left": 7, "right": 1}' in run.stdout
+    result = json.loads((bundle / "result.json").read_text(encoding="utf-8"))
+    assert result["matches_report"] is False
+    assert [item["observed_now"] for item in result["changed_failures"]] == [{"left": 7, "right": 1}]
+
+
+def test_bundle_fails_on_a_failure_the_row_did_not_record(tmp_path):
+    profile = _write_profile(tmp_path)
+    # The row itself has equal epochs and no failure.
+    report, state_id = _write_report(
+        tmp_path, profile,
+        row_overrides={"semantic_state": {"a": {"epoch": 2}, "b": {"epoch": 2}}},
+        annotate=False,
+    )
+    bundle = tmp_path / "bundle"
+    export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
+    meta = json.loads((bundle / "state/persistent_state.json").read_text(encoding="utf-8"))
+    assert meta["expected_failures"] == []
+    assert meta["result_checks"]["invariants"] == ["state_relations"]
+    # The exported state still has unequal epochs, so the bundle observes the failure.
+    run = _run_bundle(bundle, _fake_renode(tmp_path))
+    assert run.returncode != 0, run.stdout
+    assert "Observed failures not in the report row (1):" in run.stdout
+
+
+def test_bundle_evaluates_a_relation_on_the_state_at_the_fault(tmp_path):
+    # The profile evaluates invariants on the state the fault left, before recovery.
+    profile = _write_profile(tmp_path, extra="  semantic_state_stage: fault_snapshot\n")
+    report, state_id = _write_report(tmp_path, profile, row_overrides={
+        "fault_semantic_state": {"a": {"epoch": 2}, "b": {"epoch": 1}},
+        "semantic_state": {"a": {"epoch": 2}, "b": {"epoch": 2}},
+    }, annotate=False)
+    data = json.loads(report.read_text(encoding="utf-8"))
+    annotate_result_checks(
+        [data["control_result"], data["runtime_sweep_results"][0]], load_profile(profile), repo_root=ROOT,
+    )
+    row = data["runtime_sweep_results"][0]
+    assert [item.get("semantic_state_stage") for item in row["invariant_violations"]] == ["fault_snapshot"]
+    report.write_text(json.dumps(data), encoding="utf-8")
+    bundle = tmp_path / "bundle"
+    export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
+    # The recovery repairs the epochs; the failure is in the state before it ran.
+    run = _run_bundle(bundle, _fake_renode(tmp_path), RECOVERY_REPAIRS_EPOCH="1")
+    assert run.returncode == 0, run.stdout
+    result = json.loads((bundle / "result.json").read_text(encoding="utf-8"))
+    assert result["fault_semantic_state"] == {"a": {"epoch": 2}, "b": {"epoch": 1}}
+    assert result["semantic_state"] == {"a": {"epoch": 2}, "b": {"epoch": 2}}
+    assert [item["relation"] for item in result["recurred_failures"]] == ["same_epoch"]
+
+
+def test_bundle_carries_the_probe_and_the_modules_the_checker_imports(relation_bundle):
+    bundle, _renode = relation_bundle
+    meta = json.loads((bundle / "state/persistent_state.json").read_text(encoding="utf-8"))
+    checks = meta["result_checks"]
+    assert (bundle / "checks" / checks["state_probe"]).read_text(encoding="utf-8") == PROBE_SOURCE
+    for name in ("repro_bundle_checks.py", "result_checks.py", "invariants.py", "fault_inject.py"):
+        assert (bundle / "checks/scripts" / name).is_file()
+    assert not (bundle / "checks/scripts/profile_loader.py").exists()
+    assert not list((bundle / "checks").rglob("__pycache__"))
+    # The checker runs with nothing but the bundle on its path.
+    (bundle / "result.json").write_text(json.dumps({
+        "observed_outcome": "success", "boot_slot": "exec",
+        "semantic_state": {"a": {"epoch": 2}, "b": {"epoch": 1}}, "signals": {},
+    }), encoding="utf-8")
+    run = subprocess.run(
+        [sys.executable, "-I", str(bundle / "checks/scripts/repro_bundle_checks.py")],
+        cwd="/", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60,
+        env={"PATH": os.environ.get("PATH", "")},
+    )
+    assert run.returncode == 0, run.stdout
+    readme = (bundle / "README.md").read_text(encoding="utf-8")
+    assert "## Checked Failures" in readme
+    assert "state relation same_epoch" in readme
+
+
+def test_export_refuses_a_recorded_failure_the_bundle_cannot_observe(tmp_path):
+    profile = _write_profile(tmp_path)
+    # The relation failed on the state the third boot cycle left; a bundle boots once.
+    cycles = [{"cycle": index, "boot_outcome": "success", "boot_slot": "exec",
+               "semantic_state": {"a": {"epoch": 2}, "b": {"epoch": 2 if index < 2 else 1}}}
+              for index in range(3)]
+    report, state_id = _write_report(tmp_path, profile, row_overrides={"boot_cycles": cycles})
+    with pytest.raises(ExportReproError, match="cannot observe 1 recorded failure") as refusal:
+        export_reproducer(report=report, state=state_id[:12], output=tmp_path / "bundle", repo_root=ROOT)
+    assert "state relation same_epoch" in str(refusal.value)
+    assert "3 boot cycles" in str(refusal.value)
+    assert not (tmp_path / "bundle").exists()
+
+
+def test_a_row_whose_boot_cycles_all_left_the_same_state_is_checked(tmp_path):
+    profile = _write_profile(tmp_path)
+    cycles = [{"cycle": index, "boot_outcome": "success", "boot_slot": "exec",
+               "semantic_state": {"a": {"epoch": 2}, "b": {"epoch": 1}}} for index in range(3)]
+    report, state_id = _write_report(tmp_path, profile, row_overrides={"boot_cycles": cycles})
+    bundle = tmp_path / "bundle"
+    export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
+    meta = json.loads((bundle / "state/persistent_state.json").read_text(encoding="utf-8"))
+    assert meta["result_checks"]["invariants"] == ["state_relations"]
+    assert [item["relation"] for item in meta["expected_failures"]] == ["same_epoch"]
+    assert _run_bundle(bundle, _fake_renode(tmp_path)).returncode == 0
+
+
+def test_a_check_the_bundle_cannot_evaluate_is_left_out_and_named(tmp_path):
+    profile = _write_profile(tmp_path)
+    cycles = [{"cycle": index, "boot_outcome": "success", "boot_slot": "exec",
+               "semantic_state": {"a": {"epoch": 2}, "b": {"epoch": 1 + index}}} for index in range(2)]
+    report, state_id = _write_report(
+        tmp_path, profile, annotate=False,
+        row_overrides={"boot_cycles": cycles, "boot_outcome": "no_boot", "boot_slot": None},
+    )
+    bundle = tmp_path / "bundle"
+    export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
+    checks = json.loads((bundle / "state/persistent_state.json").read_text(encoding="utf-8"))["result_checks"]
+    assert checks["invariants"] == []
+    assert [item["check"] for item in checks["skipped_checks"]] == ["invariant state_relations"]
+    assert "2 boot cycles" in checks["skipped_checks"][0]["reason"]
+    assert "Not evaluated: invariant state_relations" in (bundle / "README.md").read_text(encoding="utf-8")
+
+
+def test_failed_memory_checks_are_compared_with_the_row(tmp_path):
+    import repro_bundle_checks as bundle_checks
+
+    recorded = bundle_checks.memory_check_failures({"signals": {"failed_memory_checks": [
+        {"index": 3, "address": "0x2003F00C", "op": "eq", "expected": 1, "actual": 0,
+         "summary": "memory_check[3] @ 0x2003F00C: actual 0x00000000 (0) does not satisfy eq 1"},
+    ]}})
+    same_check_other_value = bundle_checks.memory_check_failures({"failed_memory_checks": [
+        {"index": 3, "address": "0x2003F00C", "op": "eq", "expected": 1, "actual": 7, "ok": False},
+    ]})
+    other_check = bundle_checks.memory_check_failures({"success_checks": {"memory_checks": [
+        {"index": 3, "address": "0x2003F00C", "op": "eq", "expected": 1, "actual": 1, "ok": True},
+        {"index": 4, "address": "0x2003F010", "op": "eq", "expected": 1, "actual": 0, "ok": False},
+    ]}})
+    assert bundle_checks.compare_failures(recorded, recorded)["recurred"] == recorded
+    other_value = bundle_checks.compare_failures(recorded, same_check_other_value)
+    assert (other_value["recurred"], other_value["missing"], other_value["unrecorded"]) == ([], [], [])
+    assert [(item["observed"], item["observed_now"]) for item in other_value["changed"]] == [(0, 7)]
+    differs = bundle_checks.compare_failures(recorded, other_check)
+    assert [item["index"] for item in differs["missing"]] == [3]
+    assert [item["index"] for item in differs["unrecorded"]] == [4]
+    # A row that names no check is met by any failed memory check.
+    unspecific = bundle_checks.memory_check_failures({"failed_memory_checks": [
+        {"index": None, "summary": "memory_checks: one or more checks did not hold"},
+    ]})
+    met = bundle_checks.compare_failures(unspecific, other_check)
+    assert (len(met["recurred"]), met["missing"], met["unrecorded"]) == (1, [], [])
+    assert bundle_checks.compare_failures(unspecific, [])["missing"] == unspecific
