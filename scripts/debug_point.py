@@ -53,6 +53,7 @@ from recovery_checkpoint import restore_snapshots, select_snapshot  # noqa: E402
 from recovery_explanation import explain_profile_recovery_failures  # noqa: E402
 from recovery_state import PersistentState  # noqa: E402
 from renode_runner import (  # noqa: E402
+    DEFAULT_ROBOT_SUITE,
     ensure_tool,
     merge_robot_vars,
     prepare_renode_command,
@@ -79,7 +80,6 @@ from trigger_discovery import (  # noqa: E402
 
 
 DEFAULT_RENODE_TEST = os.environ.get("RENODE_TEST", "renode-test")
-DEFAULT_ROBOT_SUITE = "tests/ota_fault_point.robot"
 STOP_AT_ALIASES = {
     "recovery-reset": "recovery-reset",
     "recovery_reset": "recovery-reset",
@@ -2378,7 +2378,7 @@ def run_debug(
     gdb_binary = select_gdb_binary(gdb)
     runner = ensure_tool(renode_test)
     repo_root = Path(repo_root).resolve()
-    robot_suite = str((repo_root / DEFAULT_ROBOT_SUITE).resolve())
+    robot_suite = DEFAULT_ROBOT_SUITE
 
     gdb_cmd_str = format_gdb_command(gdb_binary, target.elf_path, resolved_port)
 

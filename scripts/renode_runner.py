@@ -27,6 +27,9 @@ from profile_loader import HeuristicConfig, ProfileConfig, load_profile
 
 
 DOCKER_RENODE_PREFIX = "docker://"
+_TOOL_ROOT = Path(__file__).resolve().parent.parent
+BUNDLED_ROBOT_SUITE = "tests/ota_fault_point.robot"
+DEFAULT_ROBOT_SUITE = str(_TOOL_ROOT / BUNDLED_ROBOT_SUITE)
 CALIBRATION_INCOMPLETE_PREFIXES = (
     "runfor_infrastructure_error",
     "wall_timeout(",
@@ -40,6 +43,14 @@ CALIBRATION_INCOMPLETE_PREFIXES = (
 def _progress(message: str) -> None:
     stamp = dt.datetime.now().strftime("%H:%M:%S")
     print("[audit {}] {}".format(stamp, message), file=sys.stderr, flush=True)
+
+
+def _relative_tool_diagnostic(message: str) -> str:
+    """Keep bundled suite and runtime paths relative in persisted errors."""
+    return str(message).replace(str(_TOOL_ROOT / "tests") + "/../", "").replace(
+        str(_TOOL_ROOT) + "/", "",
+    )
+
 
 def ensure_tool(path: str) -> str:
     if path.startswith(DOCKER_RENODE_PREFIX):
@@ -106,6 +117,9 @@ def prepare_renode_command(
         return str(resolved_target / p.name)
 
     add_mount(str(cwd))
+    if DEFAULT_ROBOT_SUITE in base_cmd:
+        # The bundled suite also loads scripts and peripherals from its checkout.
+        add_mount(str(_TOOL_ROOT))
     forwarded_env: List[Tuple[str, str]] = []
     for key in ("DOTNET_BUNDLE_EXTRACT_BASE_DIR", "TMPDIR", "TMP", "TEMP"):
         value = env.get(key)
@@ -1026,8 +1040,8 @@ def run_single_point(
                 timeout_s=process_timeout_s,
             )
         except subprocess.TimeoutExpired as exc:
-            out = exc.stdout or ""
-            err = exc.stderr or ""
+            out = _relative_tool_diagnostic(exc.stdout or "")
+            err = _relative_tool_diagnostic(exc.stderr or "")
             raise RenodeTimeoutError(
                 "renode-test timed out for {} fault_at={} after {}s\nSTDOUT:\n{}\nSTDERR:\n{}\n"
                 "Adjust with OTA_RENODE_POINT_TIMEOUT_S (seconds; <=0 disables timeout).".format(
@@ -1038,7 +1052,8 @@ def run_single_point(
         if proc.returncode != 0:
             raise RuntimeError(
                 "renode-test failed for {} fault_at={}\nSTDOUT:\n{}\nSTDERR:\n{}".format(
-                    label, fault_at, proc.stdout, proc.stderr,
+                    label, fault_at, _relative_tool_diagnostic(proc.stdout),
+                    _relative_tool_diagnostic(proc.stderr),
                 )
             )
 
@@ -1548,8 +1563,8 @@ def run_batch(
                 **guard_options,
             )
         except subprocess.TimeoutExpired as exc:
-            out = exc.stdout or ""
-            err = exc.stderr or ""
+            out = _relative_tool_diagnostic(exc.stdout or "")
+            err = _relative_tool_diagnostic(exc.stderr or "")
             raise RenodeTimeoutError(
                 "renode-test batch timed out after {}s "
                 "({} requested runtime plan entries)\nSTDOUT:\n{}\nSTDERR:\n{}\n"
@@ -1561,7 +1576,8 @@ def run_batch(
         if proc.returncode != 0:
             raise RuntimeError(
                 "renode-test batch failed\nSTDOUT:\n{}\nSTDERR:\n{}".format(
-                    proc.stdout, proc.stderr,
+                    _relative_tool_diagnostic(proc.stdout),
+                    _relative_tool_diagnostic(proc.stderr),
                 )
             )
 
@@ -1776,7 +1792,7 @@ def _run_batch_with_fallback(
             return _synthetic_failed_batch_results(
                 fault_points=fault_points,
                 fault_types_list=fault_types_list,
-                error=error_text,
+                error=_relative_tool_diagnostic(error_text),
                 timeout=verified_timeout,
                 error_kind=error_kind,
             )

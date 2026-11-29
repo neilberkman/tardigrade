@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from pathlib import Path
+import base64
+import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -28,6 +31,20 @@ from chain_keys import cut_keys, entry_id  # noqa: E402
 from chain_keys import TraceKeys  # noqa: E402
 from chain_corpus_symbols import OperationNames  # noqa: E402
 from profile_loader import ChainCorpusConfig, ProfileError, load_profile  # noqa: E402
+
+
+def test_corpus_uses_tool_helper_with_external_asset_root(tmp_path):
+    from audit_bootloader import _chain_corpus_context
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    variables = []
+    _chain_corpus_context(SimpleNamespace(corpus=tmp_path / "corpus.yaml"),
+                          profile, tmp_path, variables)
+    encoded = dict(item.split(":", 1) for item in variables)
+    command = json.loads(base64.b64decode(encoded["CHAIN_CORPUS_SYMBOL_COMMAND_B64"]))
+
+    assert Path(command[1]) == ROOT / "scripts/chain_corpus_symbols.py"
+    assert Path(command[2]) == Path(profile.resolve_path(tmp_path, profile.bootloader_elf))
 
 
 def operation(index, offset=0, pc="0x1000"):

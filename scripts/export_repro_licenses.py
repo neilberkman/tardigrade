@@ -51,9 +51,9 @@ GPL_LICENSE_TITLE_RE = re.compile(
 )
 
 
-def load_license_policy(repo_root: Path) -> dict[str, str]:
+def load_license_policy() -> dict[str, str]:
     decisions = dict(DEFAULT_LICENSE_DECISIONS)
-    policy_path = repo_root / "scripts" / "export_repro_license_policy.json"
+    policy_path = Path(__file__).resolve().with_name("export_repro_license_policy.json")
     if policy_path.is_file():
         try:
             data = json.loads(policy_path.read_text(encoding="utf-8"))

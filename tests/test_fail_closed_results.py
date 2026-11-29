@@ -912,6 +912,24 @@ def test_batch_cardinality_mismatch_becomes_protocol_error_result() -> None:
     assert "cardinality mismatch" in results[0]["error"]
 
 
+def test_failed_batch_record_uses_relative_bundled_tool_paths(tmp_path):
+    suite = ROOT / "tests/ota_fault_point.robot"
+    resolver = ROOT / "scripts/chain_corpus_symbols.py"
+    error = RuntimeError(f"{suite}: failed to run {resolver}")
+
+    with mock.patch("renode_runner.run_batch", side_effect=error):
+        results = _run_batch_with_fallback(
+            repo_root=tmp_path, renode_test="renode-test", robot_suite=str(suite),
+            profile=SimpleNamespace(name="open_source_fixture"), fault_points=[13],
+            robot_vars=[], work_dir=tmp_path, renode_remote_server_dir="",
+        )
+
+    assert results[0]["infrastructure_error"] is True
+    assert results[0]["error"] == (
+        "tests/ota_fault_point.robot: failed to run scripts/chain_corpus_symbols.py"
+    )
+
+
 def test_batch_fault_type_mismatch_becomes_protocol_error_result() -> None:
     returned = [{
         "fault_at": 17,
@@ -1249,6 +1267,25 @@ def test_single_point_cannot_reuse_stale_result_file() -> None:
                     work_dir=work_dir,
                     renode_remote_server_dir="",
                 )
+
+
+def test_single_point_failure_uses_relative_bundled_tool_paths(tmp_path):
+    suite = ROOT / "tests/ota_fault_point.robot"
+    script = ROOT / "tests/../scripts/run_runtime_fault_sweep.resc"
+    process = SimpleNamespace(returncode=1, stdout=f"Suite source: {suite}", stderr=f"Failed: {script}")
+
+    with mock.patch("renode_runner.run_renode_subprocess", return_value=process):
+        with pytest.raises(RuntimeError) as error:
+            run_single_point(
+                repo_root=tmp_path, renode_test="renode-test", robot_suite=str(suite),
+                profile=SimpleNamespace(name="open_source_fixture", fault_sweep=None),
+                fault_at=-1, robot_vars=[], work_dir=tmp_path,
+                renode_remote_server_dir="", calibration=True,
+            )
+
+    assert str(ROOT) not in str(error.value)
+    assert "Suite source: tests/ota_fault_point.robot" in str(error.value)
+    assert "Failed: scripts/run_runtime_fault_sweep.resc" in str(error.value)
 
 
 def test_single_point_rejects_mismatched_result_identity() -> None:

@@ -86,6 +86,8 @@ from state_fuzz import (
 )
 from fuzz_corpus import convert_corpus
 from renode_runner import (
+    BUNDLED_ROBOT_SUITE,
+    DEFAULT_ROBOT_SUITE,
     calibrate_flash_timing,
     CalibrationResult,
     _progress,
@@ -137,7 +139,6 @@ from verdicts import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RENODE_TEST = os.environ.get("RENODE_TEST", "renode-test")
-DEFAULT_ROBOT_SUITE = "tests/ota_fault_point.robot"
 
 
 def _resolve_hash_bypass_addresses(
@@ -1163,7 +1164,7 @@ def parse_args() -> argparse.Namespace:
         "--renode-remote-server-dir", default="",
         help="Optional directory containing the renode remote-server binary.",
     )
-    parser.add_argument("--robot-suite", default=DEFAULT_ROBOT_SUITE)
+    parser.add_argument("--robot-suite", help="Robot suite path. Defaults to the bundled OTA suite.")
     parser.add_argument(
         "--robot-var", action="append", default=[], metavar="KEY:VALUE",
         help="Extra Robot variable (repeatable).",
@@ -1379,6 +1380,8 @@ def _compute_calibration_cache_key(
     robot_suite: str = "",
     robot_vars: Optional[List[str]] = None,
     renode_remote_server_dir: str = "",
+    *,
+    legacy: bool = False,
 ) -> str:
     """Compute a cache key for calibration based on profile inputs."""
     resolved_images = _resolved_image_files(profile, repo_root)
@@ -1424,11 +1427,10 @@ def _compute_calibration_cache_key(
                 platform_files["repo:{}".format(candidate.relative_to(repo_root))] = str(
                     candidate.resolve()
                 )
-    robot_suite_path = Path(robot_suite)
-    if robot_suite and not robot_suite_path.is_absolute():
-        robot_suite_path = repo_root / robot_suite_path
-    if robot_suite and robot_suite_path.is_file():
-        platform_files["robot_suite"] = str(robot_suite_path.resolve())
+    if robot_suite:
+        robot_suite_path = repo_root / robot_suite
+        if not legacy or robot_suite_path.is_file():
+            platform_files["robot_suite"] = str(robot_suite_path)
     for peripheral_path in sorted((REPO_ROOT / "peripherals").glob("*.cs")):
         platform_files["builtin:{}".format(peripheral_path.name)] = str(
             peripheral_path.resolve()
@@ -1441,6 +1443,7 @@ def _compute_calibration_cache_key(
     renode_identity = _renode_cache_identity(
         renode_test,
         renode_remote_server_dir=renode_remote_server_dir,
+        checkout_root=None if legacy else repo_root,
     )
     return compute_cache_key(
         bootloader_elf=profile.resolve_path(repo_root, profile.bootloader_elf),
@@ -1458,7 +1461,9 @@ def _compute_calibration_cache_key(
         image_load_addresses=profile.effective_image_load_addresses(),
         tool_versions={"renode": renode_identity},
         runtime_config={
-            "robot_suite": robot_suite,
+            # Preserve the bundled suite's old identifier. The digest above
+            # distinguishes suites without including their filenames.
+            "robot_suite": robot_suite if legacy or not robot_suite else BUNDLED_ROBOT_SUITE,
             "fault_sweep": profile.fault_sweep,
             # Keep the activation boundary explicit in the cache material even
             # when callers omit the generated Robot variable list.
@@ -1500,7 +1505,7 @@ def _compute_calibration_cache_key(
                 for item in getattr(profile, "boundary_campaigns", [])
             ],
             "effective_calibration_robot_vars": _cache_robot_var_material(
-                robot_vars or []
+                robot_vars or [], checkout_root=None if legacy else repo_root,
             ),
         },
     )
@@ -1596,7 +1601,9 @@ def _state_search_checkpoint_vars(
         if previous is not None:
             raise ValueError("plan_only cannot resume a state search checkpoint")
         return robot_vars
-    settings = _cache_robot_var_material([v for v in robot_vars if not v.startswith(prefix)])
+    settings = _cache_robot_var_material(
+        [v for v in robot_vars if not v.startswith(prefix)], checkout_root=repo_root,
+    )
     for item in settings:
         if "file_sha256" in item:
             item.pop("value", None)
@@ -1607,7 +1614,7 @@ def _state_search_checkpoint_vars(
                    if key not in ("max_new_states", "max_wall_time_s",
                                   "write_site_symbol_command")},
         "hash_bypass": not args.no_hash_bypass,
-        "suite": _sha256_path(repo_root / args.robot_suite),
+        "suite": _sha256_path(repo_root / (args.robot_suite or DEFAULT_ROBOT_SUITE)),
     })
     config["checkpoint_inputs"] = inputs
     report = Path(args.output).resolve()
@@ -1633,7 +1640,31 @@ def _state_search_checkpoint_vars(
     return merge_robot_vars(robot_vars, additions)
 
 
-def _cache_robot_var_material(robot_vars: List[str]) -> List[Dict[str, str]]:
+def _checkout_relative_value(value: str, checkout_root: Path) -> str:
+    if os.path.isabs(value):
+        path = Path(value)
+        for root, prefix in ((checkout_root, "assets"), (REPO_ROOT, "tool")):
+            if path.is_relative_to(root):
+                return "<{}>/{}".format(prefix, path.relative_to(root).as_posix())
+    return value
+
+
+def _cache_manifest_material(value: Any, checkout_root: Path) -> Any:
+    if isinstance(value, str):
+        relative = _checkout_relative_value(value, checkout_root)
+        if relative != value and Path(value).is_file():
+            return {"path": relative, "sha256": _sha256_path(Path(value))}
+        return relative
+    if isinstance(value, list):
+        return [_cache_manifest_material(item, checkout_root) for item in value]
+    if isinstance(value, dict):
+        return {key: _cache_manifest_material(item, checkout_root) for key, item in value.items()}
+    return value
+
+
+def _cache_robot_var_material(
+    robot_vars: List[str], *, checkout_root: Optional[Path] = None,
+) -> List[Dict[str, str]]:
     """Normalize effective Robot variables, hashing every file-valued input."""
     generated_file_keys = {
         "PRE_BOOT_STATE_BIN",
@@ -1651,6 +1682,9 @@ def _cache_robot_var_material(robot_vars: List[str]) -> List[Dict[str, str]]:
             entry["raw"] = str(raw)
             material.append(entry)
             continue
+        if checkout_root is not None and key == "CHAIN_CORPUS_SYMBOL_COMMAND_B64":
+            # The command only resolves write sites during the recovery search.
+            continue
         try:
             candidate = Path(value)
             if value and candidate.is_file():
@@ -1663,6 +1697,20 @@ def _cache_robot_var_material(robot_vars: List[str]) -> List[Dict[str, str]]:
             # The raw value remains in the key and runtime will report an
             # unreadable input if it is intended to be a file.
             pass
+        if checkout_root is not None:
+            entry["value"] = _checkout_relative_value(entry["value"], checkout_root)
+            if key == "EXTRA_PERIPHERALS":
+                entry["value"] = json_digest(_cache_manifest_material(value.split(","), checkout_root))
+            if key == "UPDATE_SEQUENCE_FILE" and "file_sha256" in entry:
+                # Keep the manifest and its file references stable across checkouts.
+                manifest = json.loads(candidate.read_bytes())
+                entry["file_sha256"] = json_digest(_cache_manifest_material(manifest, checkout_root))
+            if key == "PHASE2_STATE_SEARCH_B64" and value:
+                search = json.loads(base64.b64decode(value))
+                if "write_site_symbol_command" in search:
+                    # The command is used by the search after calibration.
+                    del search["write_site_symbol_command"]
+                    entry["value"] = json_digest(search)
         material.append(entry)
     return material
 
@@ -1671,6 +1719,7 @@ def _renode_cache_identity(
     renode_test: str,
     *,
     renode_remote_server_dir: str = "",
+    checkout_root: Optional[Path] = None,
 ) -> str:
     """Return a fail-closed identity for the Renode implementation in use."""
     spec = str(renode_test or "unspecified")
@@ -1701,7 +1750,9 @@ def _renode_cache_identity(
             )
         return "docker:{}@{}".format(image, image_id)
 
-    identity: Dict[str, Any] = {"command": spec}
+    identity: Dict[str, Any] = {
+        "command": spec if checkout_root is None else _checkout_relative_value(spec, checkout_root),
+    }
     runner = Path(spec)
     if runner.is_file():
         resolved_runner = runner.resolve()
@@ -1747,6 +1798,32 @@ def _renode_cache_identity(
         except (OSError, subprocess.SubprocessError):
             pass
     return json.dumps(identity, sort_keys=True, separators=(",", ":"))
+
+
+def _load_calibration_cache(args, profile, repo_root, renode_test, robot_vars, work_dir):
+    suite = args.robot_suite or DEFAULT_ROBOT_SUITE
+    variables = _without_hash_bypass(robot_vars)
+    key = _compute_calibration_cache_key(
+        profile, repo_root, renode_test, suite, variables, args.renode_remote_server_dir,
+    )
+    legacy_suite = args.robot_suite or BUNDLED_ROBOT_SUITE
+    legacy_key = None
+    # Old CLI keys also included generated absolute Robot variables. Accept
+    # that fingerprint when the exact legacy inputs are still available.
+    if Path(args.reuse_calibration).is_file() and (repo_root / legacy_suite).is_file():
+        legacy_key = _compute_calibration_cache_key(
+            profile, repo_root, renode_test, legacy_suite, variables,
+            args.renode_remote_server_dir, legacy=True,
+        )
+    calibration = load_calibration(
+        args.reuse_calibration, key, work_dir,
+        expected_sha256=args.reuse_calibration_sha256 or None,
+        allow_unsigned=args.trust_unsigned_calibration_cache,
+        legacy_cache_key=legacy_key,
+    )
+    if calibration is not None:
+        print("Loaded calibration from cache: {}".format(args.reuse_calibration), file=sys.stderr)
+    return key, calibration
 
 
 def _cleanup_generated_robot_files(robot_vars: List[str]) -> None:
@@ -1898,8 +1975,6 @@ def _build_fuzz_audit_command(
         args.evaluation_mode,
         "--renode-test",
         args.renode_test,
-        "--robot-suite",
-        args.robot_suite,
         "--fault-step",
         str(args.fault_step),
         "--workers",
@@ -1911,6 +1986,8 @@ def _build_fuzz_audit_command(
         "--no-assert-verdict",
         "--no-assert-control-boots",
     ]
+    if args.robot_suite:
+        cmd.extend(["--robot-suite", args.robot_suite])
     if args.quick:
         cmd.append("--quick")
     if args.keep_run_artifacts:
@@ -2051,7 +2128,7 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars):
     ).decode("ascii")
     command = [
         sys.executable,
-        str((repo_root / "scripts" / "chain_corpus_symbols.py").resolve()),
+        str(Path(__file__).resolve().with_name("chain_corpus_symbols.py")),
         str(Path(profile.resolve_path(repo_root, profile.bootloader_elf)).resolve()),
     ]
     encoded_command = base64.b64encode(
@@ -2179,7 +2256,7 @@ def _main_single() -> int:
             )
         elif args.authorization_review_traces:
             raise RuntimeError("authorization-review traces were provided but profile has no authorization_review block")
-        robot_suite = args.robot_suite
+        robot_suite = args.robot_suite or DEFAULT_ROBOT_SUITE
 
         if profile.success_criteria.image_hash:
             print("Discovery mode: image hash validation enabled.", file=sys.stderr)
@@ -2624,26 +2701,9 @@ def _main_single() -> int:
                 _cal_cache_path = args.reuse_calibration
                 _cal_cache_key = ""
                 if _cal_cache_path:
-                    _cal_cache_key = _compute_calibration_cache_key(
-                        profile,
-                        repo_root,
-                        renode_test=renode_test,
-                        robot_suite=robot_suite,
-                        robot_vars=_without_hash_bypass(robot_vars),
-                        renode_remote_server_dir=args.renode_remote_server_dir,
+                    _cal_cache_key, cal = _load_calibration_cache(
+                        args, profile, repo_root, renode_test, robot_vars, work_dir,
                     )
-                    cal = load_calibration(
-                        _cal_cache_path,
-                        _cal_cache_key,
-                        work_dir,
-                        expected_sha256=args.reuse_calibration_sha256 or None,
-                        allow_unsigned=args.trust_unsigned_calibration_cache,
-                    )
-                    if cal is not None:
-                        print(
-                            "Loaded calibration from cache: {}".format(_cal_cache_path),
-                            file=sys.stderr,
-                        )
 
                 if cal is None:
                     print("Calibrating write count for '{}'...".format(profile.name), file=sys.stderr)
@@ -2738,26 +2798,9 @@ def _main_single() -> int:
                 _cal_cache_path = args.reuse_calibration
                 _cal_cache_key = ""
                 if _cal_cache_path:
-                    _cal_cache_key = _compute_calibration_cache_key(
-                        profile,
-                        repo_root,
-                        renode_test=renode_test,
-                        robot_suite=robot_suite,
-                        robot_vars=_without_hash_bypass(robot_vars),
-                        renode_remote_server_dir=args.renode_remote_server_dir,
+                    _cal_cache_key, cal = _load_calibration_cache(
+                        args, profile, repo_root, renode_test, robot_vars, work_dir,
                     )
-                    cal = load_calibration(
-                        _cal_cache_path,
-                        _cal_cache_key,
-                        work_dir,
-                        expected_sha256=args.reuse_calibration_sha256 or None,
-                        allow_unsigned=args.trust_unsigned_calibration_cache,
-                    )
-                    if cal is not None:
-                        print(
-                            "Loaded calibration from cache: {}".format(_cal_cache_path),
-                            file=sys.stderr,
-                        )
 
                 if cal is None:
                     print(

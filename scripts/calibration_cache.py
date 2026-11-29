@@ -697,8 +697,9 @@ def load_calibration(
     *,
     expected_sha256: Optional[str] = None,
     allow_unsigned: bool = False,
+    legacy_cache_key: Optional[str] = None,
 ) -> Optional[CalibrationResult]:
-    """Load a cached calibration result if the cache key matches.
+    """Load a cached calibration result if the current or legacy key matches.
 
     Trace files are restored to *work_dir*. Returns None when the file is
     missing, or for an explicitly trusted unsigned cache with a key mismatch.
@@ -742,7 +743,7 @@ def load_calibration(
             "refusing to restore incomplete calibration with RunFor infrastructure error"
         )
 
-    if payload["cache_key"] != cache_key:
+    if payload["cache_key"] not in (cache_key, legacy_cache_key):
         if expected_sha256 is not None:
             raise ValueError("pinned calibration cache key does not match this run")
         return None

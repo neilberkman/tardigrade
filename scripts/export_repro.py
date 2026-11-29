@@ -541,7 +541,7 @@ def classify_target_license(
     raw_profile: dict[str, Any] | None,
     repo_root: Path,
 ) -> LicenseDecision:
-    policy_decisions = load_license_policy(repo_root)
+    policy_decisions = load_license_policy()
     provenance = resolve_upstream_provenance(target, report_data, raw_profile, repo_root)
 
     declared_licenses: list[str] = []
@@ -1108,7 +1108,7 @@ def _reconstruct_state_via_renode(
     repo_root: Path,
 ) -> ReconstructedState:
     runner = ensure_tool(renode_test)
-    robot_suite = str((repo_root / DEFAULT_ROBOT_SUITE).resolve())
+    robot_suite = DEFAULT_ROBOT_SUITE
 
     with tempfile.TemporaryDirectory(prefix="tardigrade_export_") as tmp_dir_raw:
         work_dir = Path(tmp_dir_raw).resolve()

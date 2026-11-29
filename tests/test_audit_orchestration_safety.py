@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import sys
 import textwrap
 from pathlib import Path
@@ -13,7 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from audit_bootloader import (  # noqa: E402
+    DEFAULT_ROBOT_SUITE,
     _aggregate_auxiliary_verdict,
+    _build_fuzz_audit_command,
     _compute_calibration_cache_key,
     _initial_state_child_command,
     _is_pass_verdict,
@@ -22,6 +25,7 @@ from audit_bootloader import (  # noqa: E402
     _renode_cache_identity,
     _run_initial_state_matrix,
     _validate_profile_asset_containment,
+    parse_args,
 )
 from fault_inject import FaultResult  # noqa: E402
 from fault_classification import result_issue_reasons  # noqa: E402
@@ -439,6 +443,62 @@ def test_calibration_key_includes_success_criteria() -> None:
     profile.success_criteria.marker_value = 0xA5A5A5A5
     after = _compute_calibration_cache_key(profile, ROOT)
     assert before != after
+
+
+def test_calibration_key_uses_suite_contents_and_survives_checkout_move(tmp_path, monkeypatch):
+    relative_suite = Path("tests/ota_fault_point.robot")
+    profile_path = Path("examples/phase2_mram_parity/profile_state_search.yaml")
+    checkouts = [tmp_path / name for name in ("first-checkout", "second-checkout")]
+    for checkout in checkouts:
+        for directory in ("scripts", "tests"):
+            (checkout / directory).mkdir(parents=True)
+        shutil.copyfile(ROOT / relative_suite, checkout / relative_suite)
+        shutil.copyfile(ROOT / "scripts/run_runtime_fault_sweep.py",
+                        checkout / "scripts/run_runtime_fault_sweep.py")
+        shutil.copytree(ROOT / profile_path.parent, checkout / profile_path.parent)
+        shutil.copytree(ROOT / "platforms", checkout / "platforms")
+
+    def key(checkout, suite, with_runtime_vars=False, **kwargs):
+        monkeypatch.setattr("audit_bootloader.REPO_ROOT", checkout)
+        profile = load_profile(checkout / profile_path)
+        return _compute_calibration_cache_key(
+            profile, checkout, robot_suite=str(suite),
+            robot_vars=profile.robot_vars(checkout) if with_runtime_vars else None,
+            **kwargs,
+        )
+
+    first, second = checkouts
+    first_suite = first / relative_suite
+    second_suite = second / relative_suite
+    # The old bundled identifier, with the same bytes and no path-valued
+    # overrides, still produces the same digest.
+    assert key(first, first_suite) == key(first, relative_suite)
+    assert key(first, first_suite) == key(first, relative_suite, legacy=True)
+    assert key(first, first_suite, True) == key(second, second_suite, True)
+    moved_suite = tmp_path / "renamed.robot"
+    shutil.copyfile(second_suite, moved_suite)
+    assert key(second, moved_suite, True) == key(second, second_suite, True)
+    moved_suite.write_bytes(moved_suite.read_bytes() + b"\n# changed\n")
+    assert key(second, moved_suite, True) != key(second, second_suite, True)
+
+
+def test_fuzz_child_does_not_persist_an_implicit_suite_path(tmp_path, monkeypatch):
+    argv = ["audit_bootloader.py", "--profile", "source.yaml", "--output", "parent.json"]
+    monkeypatch.setattr(sys, "argv", argv)
+    args = parse_args()
+    child = _build_fuzz_audit_command(
+        Path("audit_bootloader.py"), tmp_path / "generated.yaml", tmp_path / "result.json", args,
+    )
+    assert "--robot-suite" not in child
+    assert DEFAULT_ROBOT_SUITE not in child
+
+    explicit = str(tmp_path / "custom.robot")
+    monkeypatch.setattr(sys, "argv", [*argv, "--robot-suite", explicit])
+    child = _build_fuzz_audit_command(
+        Path("audit_bootloader.py"), tmp_path / "generated.yaml", tmp_path / "result.json",
+        parse_args(),
+    )
+    assert child[child.index("--robot-suite") + 1] == explicit
 
 
 def test_calibration_key_includes_effective_robot_overrides() -> None:

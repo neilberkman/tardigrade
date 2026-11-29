@@ -4,6 +4,7 @@
 import base64
 import json
 from pathlib import Path
+import shutil
 import sys
 from types import SimpleNamespace
 
@@ -212,6 +213,35 @@ def test_resume_refuses_changed_search_settings_supplied_to_runner(tmp_path):
     variables = [override if v.startswith(prefix) else v for v in variables]
     with pytest.raises(ValueError, match="runtime_options_sha256"):
         _state_search_checkpoint_vars(profile, ROOT, args, variables, checkpoint)
+
+
+def test_checkpoint_inputs_ignore_corpus_resolver_checkout(tmp_path, monkeypatch):
+    from audit_bootloader import _chain_corpus_context, _state_search_checkpoint_vars
+    from profile_loader import load_profile
+
+    prefix = "PHASE2_STATE_SEARCH_B64:"
+
+    def inputs(label):
+        assets = tmp_path / label / "assets"
+        example = Path("examples/phase2_mram_parity")
+        shutil.copytree(ROOT / example, assets / example)
+        monkeypatch.setattr("audit_bootloader.__file__", str(
+            tmp_path / label / "tool/scripts/audit_bootloader.py"
+        ))
+        profile_path = assets / example / "profile_state_search.yaml"
+        profile = load_profile(profile_path)
+        args = SimpleNamespace(
+            profile=profile_path, corpus=assets / "corpus.yaml", output=assets / "audit.json",
+            robot_suite=str(ROOT / "tests/ota_fault_point.robot"),
+            no_hash_bypass=False, resume_state_search=None,
+        )
+        variables = profile.robot_vars(assets)
+        _chain_corpus_context(args, profile, assets, variables)
+        resolved = _state_search_checkpoint_vars(profile, assets, args, variables)
+        payload = next(v[len(prefix):] for v in resolved if v.startswith(prefix))
+        return json.loads(base64.b64decode(payload))["checkpoint_inputs"]
+
+    assert inputs("first") == inputs("second")
 
 
 def test_final_checkpoint_refused():
