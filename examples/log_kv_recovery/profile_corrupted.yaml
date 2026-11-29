@@ -1,0 +1,4 @@
+base_profile: profile.yaml
+name: log_kv_recovery_corrupted
+fault_sweep:
+  mram_torn_word: corrupted

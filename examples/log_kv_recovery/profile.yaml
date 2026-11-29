@@ -1,0 +1,92 @@
+schema_version: 1
+name: log_kv_recovery_untouched
+description: >
+  Log-structured key-value store on MRAM with two seeded recovery defects.
+  An update of key 2 is interrupted at every program and again during each
+  recovery. Every boot succeeds; the findings are semantic checks and state
+  relations on the recovered contents.
+platform: platforms/cortex_m0_mram_tracked.repl
+flash_backend: mramTracker
+bootloader:
+  elf: examples/log_kv_recovery/firmware.elf
+  entry: 0x10000000
+  driver_functions: [mram_write]
+memory:
+  sram: {start: 0x20000000, end: 0x20002000}
+  volatile_regions:
+    - {name: ram, base: 0x20000000, size: 0x2000}
+  write_granularity: 8
+  trace_address_map:
+    - {offset_start: 0x0, offset_end: 0x4000, address_addend: 0x10100000}
+  slots:
+    exec: {base: 0x10100000, size: 0x2000}
+    staging: {base: 0x10102000, size: 0x2000}
+images:
+  exec: examples/log_kv_recovery/slot.bin
+pre_boot_state:
+  # Request one update of key 2 on the first boot.
+  - {address: 0x20000400, u32: 1}
+  # Superblock: clean, directory in cell 7, sequence 9.
+  - {address: 0x10102000, u32: 0xC1EA0001}
+  - {address: 0x10102008, u32: 7}
+  - {address: 0x10102010, u32: 9}
+  # Cells 0..2: records for keys 1, 2 and 3 (kv, then tag = ~kv).
+  - {address: 0x10102040, u32: 0x01111111}
+  - {address: 0x10102048, u32: 0xFEEEEEEE}
+  - {address: 0x10102050, u32: 0x02222222}
+  - {address: 0x10102058, u32: 0xFDDDDDDD}
+  - {address: 0x10102060, u32: 0x03333333}
+  - {address: 0x10102068, u32: 0xFCCCCCCC}
+  # Cell 7: directory, key 1 -> cell 0, key 2 -> cell 1, key 3 -> cell 2.
+  - {address: 0x101020B0, u32: 0x82018100}
+  - {address: 0x101020B8, u32: 0x00008302}
+success_criteria:
+  vtor_in_slot: exec
+  marker_address: 0x20000100
+  marker_value: 0x4B565244
+state_probe:
+  script: examples/log_kv_recovery/probe.py
+semantic_assertions:
+  always:
+    semantic_state.live_records: 3
+invariants: [state_relations]
+invariant_config:
+  state_relations:
+    - name: untouched_record_preserved
+      compare:
+        left: {source: post, path: records.key3}
+        op: eq
+        right: {value: 0x333333}
+    - name: updated_record_old_or_new
+      compare:
+        left: {source: post, path: updated_record_ok}
+        op: eq
+        right: {value: true}
+    - name: sequence_never_regresses
+      compare:
+        left: {source: post, path: sequence}
+        op: ge
+        right: {value: 9}
+fault_sweep:
+  mode: runtime
+  evaluation_mode: execute
+  fault_types: [power_loss]
+  max_writes: auto
+  max_writes_cap: 32
+  sweep_strategy: exhaustive
+  run_duration: "0.1"
+  progress_stall_timeout_s: 0.1
+  mram_torn_word: untouched
+  phase2_fault:
+    enabled: true
+    fault_types: [power_loss]
+    state_search:
+      enabled: true
+      first_cuts: {mode: all}
+      max_cuts: 2
+      max_new_states: 256
+      max_wall_time_s: 900
+      cross_check_every: 8
+expect:
+  should_find_issues: true
+skip_self_test: true
