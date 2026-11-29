@@ -458,6 +458,12 @@ def resolve_backend():
         kind = 'otp'
     elif (
         'mram' in backend_name.lower()
+        # MappedMRAMTracker is an MRAM model whatever sysbus name the platform
+        # gives it.  It latches a power cut in FaultEverFired and applies
+        # MramTornWordMode to the interrupted program unit.  Only the MRAM
+        # reset path clears that latch and only the MRAM replay path applies
+        # that mode.
+        or 'MappedMRAMTracker' in str(type(backend_obj))
         or (
             hasattr(backend_obj, 'EnforceWordWriteSemantics')
             and hasattr(backend_obj, 'WordSize')
