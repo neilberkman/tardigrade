@@ -25721,11 +25721,51 @@ def _debug_check_first_fault_now(
     return None
 
 
+# Slot the debugged boot was reset into, or None when it starts in a boot stage.
+_debug_boot_entry = {'slot': None}
+
+
+def _debug_slot_containing(pc_value):
+    pc_addr = as_int(pc_value) & ~1
+    for sn, (s_lo, s_hi) in slot_ranges.items():
+        if s_lo <= pc_addr < s_hi:
+            return sn
+    return None
+
+
+def _debug_note_boot_entry(cpu_ref):
+    """Record the slot holding the reset PC of the boot about to run.
+
+    An image entered at reset has its PC, and usually its VTOR, in its own
+    slot from the first instruction, so neither says that a boot stage handed
+    off to it.
+    """
+    _debug_boot_entry['slot'] = _debug_slot_containing(
+        cpu_ref.GetRegisterUnsafe(15)
+    )
+    return _debug_boot_entry['slot']
+
+
+def _debug_handoff_observed(entry_slot):
+    """True once a boot stage has handed off to a slot other than entry_slot."""
+    if sticky_vtor['captured'] and (
+        entry_slot is None or sticky_vtor.get('slot') != entry_slot
+    ):
+        return True
+    return bool(
+        success_pc_slot in slot_ranges
+        and success_pc_slot != entry_slot
+        and sticky_pc['captured']
+        and sticky_pc.get('slot') == success_pc_slot
+    )
+
+
 def _debug_run_to_first_fault(
     prepare_boot_fn, single_boot_code=None, single_boot_meta_box=None
 ):
     prepare_boot_fn()
     cpu_ref = monitor.Machine['sysbus.cpu']
+    entry_slot = _debug_note_boot_entry(cpu_ref)
     cpu_ref.IsHalted = False
     fault_handler_addrs = _debug_collect_fault_handler_addresses()
     fsr_fn = globals().get('_cpu_supports_fault_status_registers')
@@ -25779,11 +25819,7 @@ def _debug_run_to_first_fault(
                 fired_slice = s_idx
                 fired_reason = reason
                 break
-            if sticky_vtor['captured'] or (
-                success_pc_slot in slot_ranges
-                and sticky_pc['captured']
-                and sticky_pc.get('slot') == success_pc_slot
-            ):
+            if _debug_handoff_observed(entry_slot):
                 break
     finally:
         disarm_vtor_watchpoint()
@@ -26156,6 +26192,12 @@ def run_debug_session(fault_at, fault_type='w'):
     initial_sp = as_int(cpu_ref.GetRegisterUnsafe(13))
     initial_lr = as_int(cpu_ref.GetRegisterUnsafe(14))
     initial_vtor = as_int(bus.ReadDoubleWord(0xE000ED08))
+    if debug_stop_at == 'recovery-reset' and recovery_boot_active:
+        boot_entry_slot = _debug_note_boot_entry(cpu_ref)
+    elif debug_stop_at == 'first-fault':
+        boot_entry_slot = _debug_boot_entry['slot']
+    else:
+        boot_entry_slot = None
 
     export_state_file = (
         str(expected_payload.get('export_state_file') or '').strip()
@@ -26236,6 +26278,7 @@ def run_debug_session(fault_at, fault_type='w'):
     m_ref = monitor.Machine
     gdb_ever_connected = False
     gdb_terminal_reason = None
+    gdb_terminal_detail = None
     timed_out = False
 
     if export_no_gdb:
@@ -26276,9 +26319,25 @@ def run_debug_session(fault_at, fault_type='w'):
         last_running_insns = None
         terminal_loop_hits = 0
         pc_handoff_slot = success_pc_slot if success_pc_slot in slot_ranges else None
+        # When the success slot is entered at reset, the PC is in it from the
+        # first instruction and the image usually points VTOR at itself, so
+        # neither ends the boot window. The window then ends at a fault, a
+        # parked or stalled CPU, or the run budget, and is reported with the
+        # sweep's own reason for such a boot, pc_captured.
+        entry_is_success_slot = (
+            pc_handoff_slot is not None and pc_handoff_slot == boot_entry_slot
+        )
+        if entry_is_success_slot:
+            pc_handoff_slot = None
         poll_image_checks = recovery_boot_active and has_image_scoped_checks(success_checks_config)
         if poll_image_checks:
             check_budget_s = DEFAULT_BOOT_OBSERVATION_SLICES * max(0.001, float(phase2_time_slice))
+        entry_fault_addrs = ()
+        entry_has_fsr = False
+        if entry_is_success_slot:
+            entry_fault_addrs = _debug_collect_fault_handler_addresses()
+            _fsr_fn = globals().get('_cpu_supports_fault_status_registers')
+            entry_has_fsr = bool(_fsr_fn(cpu_ref)) if callable(_fsr_fn) else False
 
         try:
             while _time.time() < deadline:
@@ -26301,6 +26360,8 @@ def run_debug_session(fault_at, fault_type='w'):
                         is_continuing = not bool(getattr(m_ref, 'IsPaused', True))
 
                 if is_continuing:
+                    reason_before_poll = gdb_terminal_reason
+                    gdb_terminal_reason = None
                     now_virtual_s = _debug_read_machine_virtual_s(m_ref)
                     now_wall_s = _time.time()
                     pc_now = as_int(cpu_ref.GetRegisterUnsafe(15))
@@ -26325,6 +26386,11 @@ def run_debug_session(fault_at, fault_type='w'):
                         last_progress_virtual_s = now_virtual_s
                         last_progress_wall_s = now_wall_s
 
+                    entry_fault_now = None
+                    if entry_is_success_slot and not poll_image_checks:
+                        entry_fault_now = _debug_check_first_fault_now(
+                            cpu_ref, entry_fault_addrs, entry_has_fsr
+                        )
                     if poll_image_checks and (sticky_vtor['captured'] or sticky_pc['captured']):
                         outcome, _slot, _signals = evaluate_boot_outcome(
                             vtor_now, pc_now,
@@ -26340,7 +26406,14 @@ def run_debug_session(fault_at, fault_type='w'):
                                 'post_reset_checks_unmet' if outcome == 'memory_checks_unmet' else 'budget'
                             )
                             _debug_pause_for_gdb(m_ref, cpu_ref)
-                    elif sticky_vtor['captured']:
+                    elif entry_fault_now is not None:
+                        gdb_terminal_reason = 'pc_captured'
+                        gdb_terminal_detail = entry_fault_now
+                        _debug_pause_for_gdb(m_ref, cpu_ref)
+                    elif sticky_vtor['captured'] and not (
+                        entry_is_success_slot
+                        and sticky_vtor.get('slot') == boot_entry_slot
+                    ):
                         vtor_captured_polls += 1
                         if vtor_captured_virtual_s is None:
                             vtor_captured_virtual_s = now_virtual_s
@@ -26401,6 +26474,15 @@ def run_debug_session(fault_at, fault_type='w'):
                         ):
                             gdb_terminal_reason = 'budget'
                             _debug_pause_for_gdb(m_ref, cpu_ref)
+                    if gdb_terminal_reason is None:
+                        gdb_terminal_reason = reason_before_poll
+                    elif (
+                        entry_is_success_slot
+                        and not poll_image_checks
+                        and gdb_terminal_reason not in ('pc_captured', 'vtor_captured')
+                    ):
+                        gdb_terminal_detail = gdb_terminal_reason
+                        gdb_terminal_reason = 'pc_captured'
                 _time.sleep(0.02)
             else:
                 timed_out = True
@@ -26543,6 +26625,8 @@ def run_debug_session(fault_at, fault_type='w'):
             'state_identity': actual_state_id,
             'gdb_connected': bool(gdb_ever_connected),
             'gdb_terminal_reason': gdb_terminal_reason,
+            'gdb_terminal_detail': gdb_terminal_detail,
+            'boot_entry_slot': boot_entry_slot,
             'first_fault_reason': first_fault_reason,
         },
     }
