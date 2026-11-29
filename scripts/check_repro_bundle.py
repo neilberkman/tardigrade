@@ -36,6 +36,7 @@ from export_repro import (  # noqa: E402
     peripheral_include_lines,
     resolve_platform_and_peripherals,
 )
+from repro_bundle_checks import describe_failure, recorded_failures  # noqa: E402
 
 COMPILED_MARKER = "peripherals_compiled.ok"
 
@@ -287,7 +288,9 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
         rows = [
             row for row in report.get("runtime_sweep_results") or ()
             if row.get("fault_injected")
-            and row.get("boot_outcome") not in (None, "success", "infra_error")
+            and row.get("boot_outcome") not in (None, "infra_error")
+            # A row that boots and then fails a check is a failing point too.
+            and (row.get("boot_outcome") != "success" or recorded_failures(row))
         ]
         if args.point:
             rows = [row for row in rows if failing_point_selector(row) == args.point]
@@ -316,8 +319,10 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
         )
         result_path = bundle_dir / "result.json"
         observed = None
+        result: dict = {}
         if result_path.is_file():
-            observed = json.loads(result_path.read_text(encoding="utf-8")).get("observed_outcome")
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            observed = result.get("observed_outcome")
         print("profile: {}".format(report.get("profile")))
         print("point: {}".format(selector))
         print("bundled peripherals: {}".format(
@@ -326,11 +331,23 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
         print("recorded outcome: {}".format(recorded))
         print("bundle outcome: {}".format(observed))
         print("run.sh exit: {}".format(run.returncode))
-        if run.returncode != 0 or observed != recorded:
+        for label, key in (
+            ("recorded failures observed again", "recurred_failures"),
+            ("recorded failures observed on other values", "changed_failures"),
+            ("recorded failures not observed", "missing_failures"),
+            ("observed failures not in the report row", "unrecorded_failures"),
+        ):
+            items = result.get(key) or ()
+            print("{}: {}".format(label, len(items)))
+            for item in items:
+                print("  - " + describe_failure(item))
+        if run.returncode != 0 or observed != recorded or result.get("matches_report") is False:
             print("\n".join(run.stdout.splitlines()[-60:]))
-            print("FAIL: the bundle did not reproduce the recorded outcome")
+            print("FAIL: the bundle did not reproduce the recorded outcome and failures")
             return 1
-        print("ok: the bundle reproduced the recorded outcome")
+        print("ok: the bundle reproduced the recorded outcome and {} recorded failure(s)".format(
+            len(result.get("recurred_failures") or ())
+        ))
         return 0
     finally:
         if not args.work_dir:
