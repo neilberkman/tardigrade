@@ -11,6 +11,7 @@ from itertools import chain
 from flash_wear import run_wear_evidence
 from report_points import reproduction
 from source_locations import SourceLocations
+from trigger_discovery import selected_trigger_record
 
 SARIF_SCHEMA = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json"
 
@@ -101,6 +102,9 @@ def sarif_run(run, root):
         run_props["first_cut_states"] = first_cuts
     if isinstance(sweep, dict) and sweep.get("fault_evidence"):
         run_props["fault_evidence"] = sweep["fault_evidence"]
+    update_trigger = selected_trigger_record(run.data.get("trigger_discovery"))
+    if update_trigger is not None:
+        run_props["update_trigger"] = update_trigger
     if run_props:
         report["properties"] = run_props
     return report

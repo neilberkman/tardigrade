@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import dataclasses
 from dataclasses import dataclass, field
 import json
 import os
@@ -69,6 +70,11 @@ from trace_utils import (  # noqa: E402
     annotate_fault_windows,
     build_clean_operation_trace,
     flash_base_for_profile,
+)
+from trigger_discovery import (  # noqa: E402
+    apply_recorded_trigger,
+    selected_trigger_record,
+    should_auto_discover_trigger,
 )
 
 
@@ -1757,7 +1763,133 @@ def _resolve_target_from_checkpoint(
 _UNREAD_REPORT = object()
 
 
+def _recorded_update_trigger(
+    report_data: Any, profile_name: str
+) -> tuple[bool, dict[str, Any] | None]:
+    """Return (input says which trigger the sweep used, that trigger's record)."""
+    if not isinstance(report_data, dict):
+        return False, None
+    if report_data.get("version") == "2.1.0" and isinstance(report_data.get("runs"), list):
+        runs = [run for run in report_data["runs"] if isinstance(run, dict)]
+        named = [
+            run
+            for run in runs
+            if str((run.get("automationDetails") or {}).get("id") or "").strip("/") == profile_name
+        ]
+        if not named and len(runs) == 1:
+            named = runs
+        for run in named:
+            record = (run.get("properties") or {}).get("update_trigger")
+            if isinstance(record, dict) and record.get("selected_strategy"):
+                return True, record
+        return False, None
+    if "trigger_discovery" in report_data:
+        return True, selected_trigger_record(report_data["trigger_discovery"])
+    if "runtime_sweep_results" in report_data or (
+        "engine" in report_data and "summary" in report_data
+    ):
+        # An audit report without the block: the audit ran no discovery.
+        return True, None
+    return False, None
+
+
+def _audit_report_beside_checkpoint(checkpoint_path: Path, profile_name: str) -> Any:
+    """Return the audit report written next to ``<stem>.checkpoint.json``, if it is this profile's."""
+    name = checkpoint_path.name
+    if not name.endswith(".checkpoint.json"):
+        return None
+    stem = name[: -len(".checkpoint.json")]
+    for candidate in (stem, re.sub(r"\.component-\d+$", "", stem)):
+        report_path = checkpoint_path.with_name(candidate + ".json")
+        if not report_path.is_file():
+            continue
+        try:
+            data = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("profile") == profile_name:
+            return data
+    return None
+
+
+def _apply_sweep_update_trigger(
+    target: DebugTarget,
+    report_data: Any,
+    repo_root: Path,
+    report_path: Path | None = None,
+) -> DebugTarget:
+    """Give the replay the update trigger that the sweep's discovery selected.
+
+    A profile with ``update_trigger: auto`` names no trigger of its own.  The
+    audit discovers one before calibration and sweeps with it, so a replay of
+    the unmodified profile boots a different initial state.
+    """
+    if not should_auto_discover_trigger(target.profile, "execute"):
+        return target
+    known, record = _recorded_update_trigger(report_data, target.profile.name)
+    if not known and report_path is not None and _is_state_search_checkpoint(report_data):
+        # A checkpoint does not name the trigger; the audit report beside it does.
+        known, record = _recorded_update_trigger(
+            _audit_report_beside_checkpoint(report_path, target.profile.name),
+            target.profile.name,
+        )
+        if not known and not target.cuts:
+            # Nothing boots before the stored snapshot is restored.
+            return target
+    if not known:
+        raise DebugError(
+            f"profile {target.profile.name!r} has update_trigger: auto and this input does not "
+            "record which trigger the sweep selected; pass the audit JSON report with --report "
+            "(a --reproduction block may be combined with it), or a profile with an explicit "
+            "update_trigger"
+        )
+    if record is None:
+        return target
+    try:
+        triggered = apply_recorded_trigger(target.profile, repo_root, record)
+    except ValueError as exc:
+        raise DebugError(
+            f"cannot replay profile {target.profile.name!r} with the update trigger "
+            f"{record.get('selected_strategy')!r} that the sweep selected: {exc}"
+        ) from exc
+    return dataclasses.replace(target, profile=triggered)
+
+
 def resolve_debug_target(
+    *,
+    report: Path | None = None,
+    point: str | None = None,
+    state: str | None = None,
+    reproduction: str | Path | None = None,
+    profile: Path | None = None,
+    elf: Path | None = None,
+    stop_at: str = "recovery-reset",
+    repo_root: Path = REPO_ROOT,
+    _report_data: Any = _UNREAD_REPORT,
+) -> DebugTarget:
+    """Resolve the point to replay, with the initial state its sweep used."""
+    if report is not None and _report_data is _UNREAD_REPORT:
+        _report_data = _load_input_file(report)
+    target = _resolve_debug_target(
+        report=report,
+        point=point,
+        state=state,
+        reproduction=reproduction,
+        profile=profile,
+        elf=elf,
+        stop_at=stop_at,
+        repo_root=repo_root,
+        _report_data=_report_data,
+    )
+    return _apply_sweep_update_trigger(
+        target,
+        None if _report_data is _UNREAD_REPORT else _report_data,
+        Path(repo_root).resolve(),
+        report_path=report,
+    )
+
+
+def _resolve_debug_target(
     *,
     report: Path | None = None,
     point: str | None = None,
