@@ -58,6 +58,13 @@ from profile_loader import (  # noqa: E402
 from recovery_checkpoint import restore_snapshots, select_snapshot  # noqa: E402
 from recovery_search import first_persistent_difference  # noqa: E402
 from recovery_state import PersistentState  # noqa: E402
+from repro_bundle_checks import describe_failure  # noqa: E402
+from repro_bundle_export import (  # noqa: E402
+    CHECKER_REL,
+    BundleChecks,
+    BundleChecksError,
+    prepare_bundle_checks,
+)
 from renode_runner import (  # noqa: E402
     DOCKER_RENODE_PREFIX,
     ensure_tool,
@@ -2540,6 +2547,59 @@ def _slot_has_uncorrectable_words(backend_dev, nvm_base, start, end):
     return False
 
 
+def _collect_probe_state(meta, cwd, bus, stage, boot_outcome, boot_slot, signals):
+    # The profile's state probe, called as the sweep calls it: on the restored
+    # state before the boot ('fault_snapshot') and after the boot ('post_boot').
+    probe_rel = str((meta.get('result_checks') or {}).get('state_probe') or '')
+    if not probe_rel:
+        return None
+    probe_path = os.path.join(cwd, 'checks', probe_rel)
+    rcfg = meta['recovery_config']
+    geometry = {}
+    # Probes read the layout from the monitor variables the sweep defines.
+    variables = [
+        ('bootloader_entry', int(str(rcfg.get('bootloader_entry', '0')), 0)),
+        ('sram_start', int(str(rcfg.get('sram_start', '0')), 0)),
+        ('sram_end', int(str(rcfg.get('sram_end', '0')), 0)),
+    ]
+    for s_name, s_info in (rcfg.get('slots') or {}).items():
+        geometry[str(s_name)] = {
+            'base': int(str(s_info['base']), 0),
+            'size': int(str(s_info['size']), 0),
+        }
+        variables.append(('slot_{}_base'.format(s_name), geometry[str(s_name)]['base']))
+        variables.append(('slot_{}_size'.format(s_name), geometry[str(s_name)]['size']))
+    for v_name, v_value in variables:
+        monitor.Parse('${}=0x{:08X}'.format(v_name, v_value))
+    context = {
+        'cycle': 0,
+        'boot_outcome': boot_outcome,
+        'boot_slot': boot_slot,
+        'fault_injected': True,
+        'stage': stage,
+        'phase': 'recovery',
+        'boot_phase': 'recovery',
+        'reset_kind': 'power_on',
+        'slot_geometry': geometry,
+    }
+    if signals is not None:
+        context['signals'] = signals
+    with open(probe_path, 'r') as pf:
+        code = compile(pf.read(), probe_path, 'exec')
+    probe_ns = {'__builtins__': __builtins__, '__file__': probe_path}
+    exec(code, probe_ns)
+    collect_fn = probe_ns.get('collect_state')
+    if not callable(collect_fn):
+        raise RuntimeError('state_probe must define callable collect_state(bus, monitor, context)')
+    try:
+        state = collect_fn(bus=bus, monitor=monitor, context=context)
+    except TypeError:
+        state = collect_fn(bus, monitor, context)
+    if state is not None and not isinstance(state, dict):
+        raise RuntimeError('state_probe collect_state must return dict or None')
+    return state
+
+
 def run_standalone_reproducer():
     cwd = os.environ.get('REPRO_BUNDLE_DIR') or os.getcwd()
     meta_path = os.path.join(cwd, 'state', 'persistent_state.json')
@@ -2712,6 +2772,15 @@ def run_standalone_reproducer():
             mram_target.MarkWordUncorrectable(int(off))
         if hasattr(mram_target, 'ClearUncorrectableReadLog'):
             mram_target.ClearUncorrectableReadLog()
+
+    probe_error = None
+    fault_semantic_state = None
+    try:
+        fault_semantic_state = _collect_probe_state(
+            meta, cwd, bus, 'fault_snapshot', 'power_loss_boundary', None, None
+        )
+    except Exception as probe_exc:
+        probe_error = 'fault_snapshot: {}: {}'.format(type(probe_exc).__name__, probe_exc)
 
     # Apply register pre-writes and hash bypass patches
     for pw in rcfg.get('boot_register_pre_writes') or ():
@@ -3140,6 +3209,27 @@ def run_standalone_reproducer():
         'unmet_memory_checks': unmet_mem_checks,
         'memory_checks_failure_reason': '; '.join(unmet_mem_checks) if unmet_mem_checks else None,
     }
+    # What the bundle's checker reads: the signals a sweep row also carries
+    # and the state the profile's probe reports after this boot.
+    check_signals = {}
+    if check_results.get('requested'):
+        check_signals['success_checks'] = check_results
+    if matched_image is not None:
+        check_signals['matched_image'] = matched_image
+        check_signals['matched_allowed_image'] = matched_image
+    result_payload['signals'] = check_signals
+    try:
+        probe_state = _collect_probe_state(
+            meta, cwd, bus, 'post_boot', observed_outcome, boot_slot, check_signals
+        )
+        if probe_state is not None:
+            result_payload['semantic_state'] = probe_state
+    except Exception as probe_exc:
+        probe_error = 'post_boot: {}: {}'.format(type(probe_exc).__name__, probe_exc)
+    if fault_semantic_state is not None:
+        result_payload['fault_semantic_state'] = fault_semantic_state
+    if probe_error is not None:
+        result_payload['state_probe_error'] = probe_error
     if previous_image_evidence is not None:
         result_payload['previous_image_evidence'] = previous_image_evidence
     if failure_reason is not None:
@@ -3191,6 +3281,7 @@ def _render_run_sh(
     has_fetch_script: bool,
     redistributable: bool,
     elf_rel_path: str,
+    needs_checker: bool = False,
 ) -> str:
     ver_key = "1.16.1" if renode_version.startswith("1.16.1") else "1.17.0"
     lines = [
@@ -3322,6 +3413,24 @@ def _render_run_sh(
         "    exit 1",
         "fi",
         "",
+    ])
+    if needs_checker:
+        # The checker compares the outcome and the row's recorded failures.
+        lines.extend([
+            f'CHECKER={shlex.quote(CHECKER_REL)}',
+            'if [[ "${MODE}" == "native" ]]; then',
+            '    PYTHON_BIN="${REPRO_PYTHON:-$(command -v python3 || true)}"',
+            '    if [[ -z "${PYTHON_BIN}" ]]; then',
+            '        echo "ERROR: python3 is needed to evaluate the checks of the report row. Set REPRO_PYTHON or run with Docker." >&2',
+            "        exit 1",
+            "    fi",
+            '    PYTHONDONTWRITEBYTECODE=1 "${PYTHON_BIN}" "${SCRIPT_DIR}/${CHECKER}" "${SCRIPT_DIR}"',
+            "else",
+            '    docker run --rm --name "${CONTAINER_PREFIX}-check-$$-${RANDOM}" --entrypoint python3 -e PYTHONDONTWRITEBYTECODE=1 -v "${SCRIPT_DIR}:/repro" -w /repro "${DOCKER_IMAGE}" "/repro/${CHECKER}" /repro',
+            "fi",
+        ])
+        return "\n".join(lines) + "\n"
+    lines.extend([
         'OBS="$(sed -n \'s/.*"observed_outcome"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p\' "${SCRIPT_DIR}/result.json" | head -n 1)"',
         'EXP="$(sed -n \'s/.*"expected_outcome"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p\' "${SCRIPT_DIR}/result.json" | head -n 1)"',
         'REP="$(sed -n \'s/.*"report_outcome"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p\' "${SCRIPT_DIR}/result.json" | head -n 1)"',
@@ -3364,6 +3473,7 @@ def _render_readme_md(
     fully_specified: bool | None = None,
     specified_regions: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
     unspecified_regions: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    bundle_checks: BundleChecks | None = None,
 ) -> str:
     row = target.row or {}
     explanation = row.get("failure_explanation") if isinstance(row.get("failure_explanation"), dict) else None
@@ -3419,6 +3529,9 @@ def _render_readme_md(
         f"Expected outcome: {expected_control_outcome}",
         "```",
         "",
+    ])
+    lines.extend(_readme_check_lines(bundle_checks))
+    lines.extend([
         "## Cut Chain",
         "",
         f"Cut sequence: `{cut_chain_text}`",
@@ -3559,6 +3672,13 @@ def _render_readme_md(
         f"- `Dockerfile`: Container definition pinning Renode `{renode_version}`",
         "- `reproduce.resc`: Renode script that compiles the peripherals, loads the platform, ELF, and reconstructed persistent state, and boots recovery",
         "- `reproduce_recovery.py`: Self-contained Renode recovery boot and outcome check script",
+    ])
+    if bundle_checks is not None and bundle_checks.needs_checker:
+        lines.append(
+            "- `checks/`: The checker `run.sh` runs after the boot, the check modules it imports, "
+            "and the profile's invariant providers and state probe"
+        )
+    lines.extend([
         "- `platforms/`: " + ", ".join(f"`{p.name}`" for p in repl_files),
         "- `peripherals/`: " + ", ".join(f"`{p.name}`" for p in peripheral_files),
         "- `state/persistent_state.bin` & `state/persistent_state.json`: Reconstructed persistent memory image and uncorrectable/torn word marks",
@@ -3570,6 +3690,42 @@ def _render_readme_md(
     else:
         lines.append("- `firmware/`: Bundled bootloader ELF and slot images")
     return "\n".join(lines) + "\n"
+
+
+def _readme_check_lines(bundle_checks: BundleChecks | None) -> list[str]:
+    """The README section that says what run.sh compares with the report row."""
+    if bundle_checks is None or not bundle_checks.needs_checker:
+        return []
+    config = bundle_checks.config or {}
+    lines = [
+        "## Checked Failures",
+        "",
+        "After the boot, `run.sh` runs `" + CHECKER_REL + "` (Python 3; inside the container in Docker mode). "
+        "It evaluates the profile's checks on this boot and exits 0 only when the boot outcome matches "
+        "and the failures below, and no others, are observed.",
+        "",
+    ]
+    if bundle_checks.expected_failures:
+        lines.append("Failures the report row recorded:")
+        lines.append("")
+        lines.extend(f"- {describe_failure(item)}" for item in bundle_checks.expected_failures)
+    else:
+        lines.append("The report row recorded no check failure; any failure the bundle observes is reported.")
+    lines.append("")
+    evaluated = [f"invariant `{name}`" for name in config.get("invariants") or ()]
+    if config.get("check_semantic_assertions"):
+        evaluated.append("semantic assertions")
+    if config.get("check_semantic_observations"):
+        evaluated.append("state probe contract")
+    evaluated.append("memory checks")
+    lines.extend(["Evaluated: " + ", ".join(evaluated) + ".", ""])
+    for item in config.get("skipped_checks") or ():
+        lines.append(f"- Not evaluated: {item.get('check')} ({item.get('reason')})")
+    for item in bundle_checks.unchecked_failures:
+        lines.append(f"- Recorded but not checked: {item}")
+    if config.get("skipped_checks") or bundle_checks.unchecked_failures:
+        lines.append("")
+    return lines
 
 
 def _slugify(text: str) -> str:
@@ -3606,6 +3762,44 @@ def export_reproducer(
         repo_root=repo_root,
     )
 
+    report_data = target._report_data
+
+    try:
+        bundle_checks = prepare_bundle_checks(
+            row=target.row,
+            profile=target.profile,
+            report_data=report_data,
+            point_name=target.point_name,
+            repo_root=repo_root,
+        )
+    except BundleChecksError as exc:
+        raise ExportReproError(str(exc)) from exc
+    try:
+        return _export_resolved_reproducer(
+            target=target,
+            bundle_checks=bundle_checks,
+            output=output,
+            archive=archive,
+            renode_test=renode_test,
+            renode_version=renode_version,
+            timeout=timeout,
+            repo_root=repo_root,
+        )
+    finally:
+        bundle_checks.cleanup()
+
+
+def _export_resolved_reproducer(
+    *,
+    target: DebugTarget,
+    bundle_checks: BundleChecks,
+    output: Path | None,
+    archive: bool,
+    renode_test: str,
+    renode_version: str | None,
+    timeout: int,
+    repo_root: Path,
+) -> Path:
     report_data = target._report_data
 
     raw_profile: dict[str, Any] = {}
@@ -3678,6 +3872,7 @@ def export_reproducer(
 
         for cs_file in peripheral_files:
             shutil.copy2(cs_file, peripherals_dir / cs_file.name)
+        bundle_checks.install(bundle_dir)
 
         if license_decision.redistributable:
             shutil.copy2(target.elf_path, firmware_dir / target.elf_path.name)
@@ -3815,6 +4010,9 @@ def export_reproducer(
             "recovery_config": recovery_cfg,
             "failure_explanation": (target.row or {}).get("failure_explanation"),
             "marginal_operations": (target.row or {}).get("marginal_operations"),
+            "expected_failures": bundle_checks.expected_failures,
+            "unchecked_failures": bundle_checks.unchecked_failures,
+            "result_checks": bundle_checks.config,
         }
         state_json_path = state_dir / "persistent_state.json"
         state_json_path.write_text(
@@ -3847,6 +4045,7 @@ def export_reproducer(
                 has_fetch_script=bool(license_decision.fetch_and_build_script),
                 redistributable=license_decision.redistributable,
                 elf_rel_path=f"firmware/{target.elf_path.name}",
+                needs_checker=bundle_checks.needs_checker,
             ),
             encoding="utf-8",
         )
@@ -3866,6 +4065,7 @@ def export_reproducer(
             fully_specified=final_fully_specified,
             specified_regions=final_specified_regions,
             unspecified_regions=final_unspecified_regions,
+            bundle_checks=bundle_checks,
         )
         (bundle_dir / "README.md").write_text(readme_text, encoding="utf-8")
 
