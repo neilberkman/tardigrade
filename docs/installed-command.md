@@ -133,6 +133,43 @@ Profiles with `fault_sweep.evaluation_mode: state` (including non-hybrid
 with an explicit diagnostic because `state` mode simulates word copies without
 CPU execution.
 
+### Profiles with `update_trigger: auto`
+
+A profile with `update_trigger: auto` names no trigger. The audit discovers one
+before calibration (see [Automatic trigger discovery](writing-profiles.md#automatic-trigger-discovery))
+and sweeps with the trailer writes, image placement and slot layout of the
+strategy it selected. `tardigrade debug` and `tardigrade export-repro` replay a
+point from the same initial state:
+
+- An audit JSON report names the selected strategy in `trigger_discovery`. The
+  replay derives that strategy again from the profile and its ELF, without
+  running Renode, and boots with it.
+- A SARIF report names it in the run's `properties.update_trigger`.
+- An audit JSON report without `trigger_discovery` swept the profile as
+  written, and the replay does the same.
+
+The replay is refused, before Renode starts, in these cases:
+
+- The input does not say which trigger the sweep used: a bare `--reproduction`
+  block, a raw runtime result, or a SARIF report written before
+  `properties.update_trigger` existed. Pass the audit JSON report with
+  `--report` (a `--reproduction` block may be combined with it), or a profile
+  with an explicit `update_trigger`.
+- A state-search checkpoint names cuts that have to be replayed from the first
+  boot, and the audit report written beside it (`<name>.json` next to
+  `<name>.checkpoint.json`) is missing or belongs to another profile. A
+  checkpoint does not name the trigger itself; the replay reads it from that
+  report. A checkpoint state that is restored from its stored snapshot needs
+  no trigger and is replayed without the report.
+- The recorded strategy is not one that the profile and ELF now produce, or it
+  now derives a different trigger, image load address or slot rewrite than the
+  report records. The staging image, the ELF or the profile changed since the
+  sweep.
+
+Without the selected trigger the bootloader finds no pending update, performs
+no write, and the replay ends with `cut 1 (w[N]) was not injected during
+replay`.
+
 Choose where execution pauses before GDB attaches with `--stop-at`:
 
 - `recovery-reset` (default): replay every cut in the point or chain, restore
