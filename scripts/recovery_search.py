@@ -1210,6 +1210,8 @@ class RecoveryStateExplorer(object):
     never cause another recovery boot.
     """
 
+    _reuse_corpus_states = True
+
     _normalize_trace = staticmethod(normalize_trace)
 
     def __init__(
@@ -1515,14 +1517,16 @@ class RecoveryStateExplorer(object):
         attach_search_metadata(result, chain, state, generation)
         result["corpus_replay_step"] = True
         parent = len(self.results)
+        normalized = self._normalize_trace(operations)
+        self.results.append(result)
+        self._traces.append(normalized)
+        if not self._reuse_corpus_states:
+            return result, normalized, trace_base_state
         identity = state.identity_hex()
         self._seen[identity] = result
         self._state_result_index[identity] = parent
         self._trace_bases[parent] = trace_base_state
         self._booted_states[identity] = {"state": state, "parent": None, "chain": chain}
-        self.results.append(result)
-        normalized = self._normalize_trace(operations)
-        self._traces.append(normalized)
         if normalized:
             self._frames.append((parent, 0, trace_base_state, 0))
         self.summary["states_booted"] += 1
@@ -1644,8 +1648,12 @@ class RecoveryStateExplorer(object):
         self.summary["corpus"]["replay_elapsed_s"] = round(replay_elapsed, 3)
         # Exploration has an independent count budget. Replayed boots remain
         # in total accounting but do not reduce the configured exploration cap.
-        self.budget.max_new_states += replay_boots
-        self.budget.max_wall_time_s += replay_elapsed
+        if self._reuse_corpus_states:
+            self.budget.max_new_states += replay_boots
+            self.budget.max_wall_time_s += replay_elapsed
+        else:
+            self.budget.booted = replay_boots_before
+            self.budget.started_at += replay_elapsed
 
     def _mode_for_cut(self, operation, generation, chain):
         if self.torn_word_for_cut is None:
@@ -3567,6 +3575,8 @@ class RecoveryStateExplorer(object):
         for idx, result in enumerate(self.results):
             metadata = result["recovery_state_search"]
             metadata["resume_origin"] = "before_resume"
+            if not self._reuse_corpus_states and result.get("corpus_replay_step"):
+                continue
             self._seen[metadata["state_identity"]] = result
             self._state_result_index[metadata["state_identity"]] = idx
         self._pending = deque((parent, index, snapshots[key])
@@ -3582,7 +3592,7 @@ class RecoveryStateExplorer(object):
         self._deeper_cross_check_candidates = checkpoint["cross_check_position"]
         self.budget.max_new_states += checkpoint["limits"]["max_new_states"]
         self.budget.max_wall_time_s += checkpoint["limits"]["max_wall_time_s"]
-        self.budget.booted = len(self.results)
+        self.budget.booted = self.summary["states_booted"]
         self.budget.longest_s.update(checkpoint.get("longest_work_s", {}))
         self._prior_elapsed = checkpoint["elapsed_s"]
         self._resumed = True
@@ -3827,7 +3837,7 @@ class RecoveryStateExplorer(object):
             0,
             int(summary["states_booted"])
             - int(self._corpus_prior_states_booted)
-            - int(summary["corpus"].get("replay_boots", 0)),
+            - (int(summary["corpus"].get("replay_boots", 0)) if self._reuse_corpus_states else 0),
         )
         omitted = list(self._pending)
         if reason in ("max_new_states", "coverage_plateau"):

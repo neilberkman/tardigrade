@@ -1,9 +1,11 @@
 # Copyright (c) 2026 Neil Berkman
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,7 +26,7 @@ def operations(values):
 
 
 def model(index=None, limit=100, expire_after=None, sample=1, *, count=4,
-          explorer_only=False, plan_only=False, order="breadth_first"):
+          explorer_only=False, plan_only=False, order="breadth_first", corpus_entries=()):
     boots = []
     def boot(state, chain, generation):
         value = state.materialize()["nvm"][0]
@@ -51,6 +53,15 @@ def model(index=None, limit=100, expire_after=None, sample=1, *, count=4,
         cross_check=lambda *_: {"matched": True},
         order=order,
     )
+    if corpus_entries:
+        from chain_keys import cut_keys
+
+        cal = options["calibration_operations"]
+        keys = cut_keys(cal, [("write_image",)] * len(cal), 0, ())
+        options.update(
+            calibration_operations=[dict(op, corpus_key=key) for op, key in zip(cal, keys)],
+            corpus_entries=corpus_entries, corpus_replay_max_entries=4,
+        )
     if index is None:
         explorer = RecoveryStateExplorer(**options)
     else:
@@ -189,6 +200,46 @@ def test_cli_merges_saved_reports(tmp_path):
     output = tmp_path / "merged.json"
     assert main(["merge-state-search", "--output", str(output), *paths]) == 0
     assert json.loads(output.read_text())["runtime_sweep_results"] == model()[0]
+
+
+def test_shard_replay_fails_policy_locally_and_once_after_merge(tmp_path):
+    from audit_bootloader import _chain_corpus_context, _finish_chain_corpus
+    from chain_corpus import empty_corpus, write_corpus_atomic
+    from chain_keys import cut_keys, entry_id
+
+    keys = cut_keys(operations([(0, 1)])[:1], [("write_image",)], 0, ())
+    entry = {"id": entry_id(keys), "keys": keys, "last_outcome": "pass", "ever_passed": True}
+    path = tmp_path / "corpus.yaml"
+    write_corpus_atomic(path, dict(empty_corpus(), entries=[entry]))
+    paths = []
+    for index in range(2):
+        profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+        search = profile.fault_sweep.phase2_fault.state_search
+        search.shard_count = 2
+        search.shard_index = index
+        variables = []
+        context = _chain_corpus_context(SimpleNamespace(corpus=path), profile, ROOT, variables)
+        encoded = dict(item.split(":", 1) for item in variables)["CHAIN_CORPUS_B64"]
+        entries = json.loads(base64.b64decode(encoded))["entries"]
+        report = model(index, count=2, corpus_entries=entries)
+        for row in report["runtime_sweep_results"]:
+            if row.get("corpus_replay"):
+                row["boot_outcome"] = "no_boot"
+        corpus, error = _finish_chain_corpus(context, profile, report["runtime_sweep_results"])
+        assert corpus["summary"]["regressed"] == (1 if index == 0 else 0)
+        assert error == ("fails again after passing" if index == 0 else None)
+        report["summary"]["chain_corpus"] = corpus
+        shard = tmp_path / f"shard-{index}.json"
+        shard.write_text(json.dumps(report))
+        paths.append(str(shard))
+
+    output = tmp_path / "merged.json"
+    assert main(["merge-state-search", "--output", str(output), *paths]) == 1
+    merged = json.loads(output.read_text())
+    assert merged["verdict"].startswith("FAIL -- chain corpus fails again after passing")
+    assert merged["summary"]["chain_corpus"]["summary"]["classifications"] == {
+        "fails_again_after_passing": 1,
+    }
 
 
 def test_input_digest_uses_inherited_profile_and_image_contents(tmp_path):

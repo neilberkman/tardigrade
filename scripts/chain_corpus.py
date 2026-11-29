@@ -623,6 +623,16 @@ def corpus_summary(entries, classifications=None, details=()):
     }
 
 
+def corpus_policy_failure(summary, policy):
+    classifications = summary["classifications"]
+    errors = []
+    if policy.get("error_on_regression") and classifications.get("fails_again_after_passing"):
+        errors.append("fails again after passing")
+    if policy.get("error_on_different_failure") and classifications.get("fails_differently"):
+        errors.append("fails differently")
+    return ", ".join(errors) or None
+
+
 def make_delta(base: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                replay_records: Sequence[Mapping[str, Any]], expected_outcome: str = "success") -> Dict[str, Any]:
     return {

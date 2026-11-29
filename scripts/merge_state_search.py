@@ -17,6 +17,7 @@ from audit_report import (
     compute_region_breakdown, compute_verdict, ownership_plan_for_report,
     qualify_ownership_verdict, summarize_runtime_sweep,
 )
+from chain_corpus import corpus_policy_failure
 from fault_classification import (
     _effective_boot_result, result_is_infrastructure_error, result_is_skipped,
     result_is_timeout, result_issue_reasons,
@@ -128,9 +129,7 @@ class RecordedSearch(RecoveryStateExplorer):
                 if "recovery_state_search" in r and not r.get("corpus_replay_step")
             ]
             corpus_summary = summary.get("corpus") or {}
-            exploration_boots = int(summary["states_booted"]) - int(
-                corpus_summary.get("replay_boots", 0)
-            )
+            exploration_boots = int(corpus_summary.get("exploration_boots", summary["states_booted"]))
             if len(rows) != exploration_boots:
                 raise ValueError(f"shard {index} is missing boot records")
             roots_by_cut = {chain_key(r["recovery_state_search"]["chain"]["cuts"]):
@@ -314,6 +313,27 @@ class RecordedSearch(RecoveryStateExplorer):
         return check
 
 
+def merge_corpus_reports(reports, exploration_boots):
+    parts = [report["summary"].get("chain_corpus") for report in reports]
+    if all(part is None for part in parts):
+        return None, None
+    if any(part is None for part in parts):
+        raise ValueError("shards disagree on whether a chain corpus was used")
+    first = parts[0]
+    for index, part in enumerate(parts):
+        if part.get("replay_shard") != 0 or part.get("replayed_here") is not (index == 0):
+            raise ValueError(f"shard {index} has no valid chain corpus replay assignment")
+        for field in ("base_sha256", "policy"):
+            if part[field] != first[field]:
+                raise ValueError(f"shard {index} has a different chain corpus {field}")
+    merged = {key: copy.deepcopy(value) for key, value in first.items() if key != "delta"}
+    merged["exploration_boots"] = exploration_boots
+    error = corpus_policy_failure(merged["summary"], merged["policy"])
+    if error:
+        merged["policy_failure"] = error
+    return merged, error
+
+
 def merge_reports(reports):
     reports, inputs = ordered_shards(reports)
     first = reports[0]
@@ -382,6 +402,9 @@ def merge_reports(reports):
     if summary["stopped_reason"] != "complete":
         sweep["campaign_complete"] = sweep["campaign_integrity"]["complete"] = False
         verdict = f"INCONCLUSIVE -- state search stopped on {summary['stopped_reason']}"
+    corpus, corpus_error = merge_corpus_reports(reports, summary["states_booted"])
+    if corpus_error:
+        verdict = "FAIL -- chain corpus " + corpus_error
     report = {k: first[k] for k in ("profile", "schema_version", "expect", "git", "calibrated_writes",
                                      "calibrated_erases", "fault_points_tested", "fault_points_tested_scope",
                                      "calibration", "target_source", "security_policy", "contracts") if k in first}
@@ -392,6 +415,8 @@ def merge_reports(reports):
         "verdict": qualify_ownership_verdict(verdict, ownership),
         "state_search_merge": {**inputs, "stopped_shards": search.stops},
     })
+    if corpus is not None:
+        report["summary"]["chain_corpus"] = corpus
     if isinstance(sweep.get("recovery_coverage"), dict):
         report["recovery_coverage"] = sweep["recovery_coverage"]
     attach_security_aggregate(report)
@@ -419,3 +444,4 @@ def merge_files(paths, output):
             temporary.replace(output)
         finally:
             temporary.unlink(missing_ok=True)
+    return result

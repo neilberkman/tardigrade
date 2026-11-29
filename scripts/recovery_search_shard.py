@@ -25,6 +25,10 @@ def chain_key(cuts):
 
 
 class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
+    # Every shard must explore from the same initial state even though only
+    # one shard performs corpus replay.
+    _reuse_corpus_states = False
+
     def __init__(self, *args, **kwargs):
         self.shard_count = kwargs.pop("shard_count")
         self.shard_index = kwargs.pop("shard_index")

@@ -69,6 +69,7 @@ from audit_report import (
 )
 from recovery_checkpoint import json_digest, validate_checkpoint
 from chain_corpus import (
+    corpus_policy_failure,
     corpus_summary,
     load_corpus,
     make_delta,
@@ -2120,7 +2121,7 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars):
             "name": str(name), "start": int(slot.base), "end": int(slot.base + slot.size),
         })
     envelope = {
-        "entries": replay_order(corpus["entries"]),
+        "entries": replay_order(corpus["entries"]) if search.plan_only or search.shard_index == 0 else [],
         "config": configured.to_runtime_dict(),
         "named_ranges": named_ranges,
     }
@@ -2161,37 +2162,43 @@ def _finish_chain_corpus(context, profile, rows):
     config = context["config"]
     expected = getattr(profile.expect, "control_outcome", "success") or "success"
     search = profile.fault_sweep.phase2_fault.state_search
+    base = context["base"]
+    policy = {
+        "error_on_regression": config.error_on_regression,
+        "error_on_different_failure": config.error_on_different_failure,
+    }
     if search.plan_only:
-        summary = corpus_summary(context["base"]["entries"])
+        summary = corpus_summary(base["entries"])
         summary["not_found"] = budget["entries_not_found"]
         return {**budget, "file": context["path"].name, "plan_only": True, "summary": summary}, None
     if search.shard_count > 1:
-        delta = make_delta(context["base"], rows, records, expected)
+        delta = make_delta(base, rows, records, expected)
         path = context["path"].with_name(
             context["path"].name + ".shard-{}.delta.yaml".format(search.shard_index)
         )
         write_delta_atomic(path, delta)
+        replay_rows = [row for row in rows if row.get("corpus_replay")]
+        _, summary = update_corpus(
+            base, replay_rows, records, expected_outcome=expected,
+            retain_not_found_runs=config.retain_not_found_runs, max_entries=config.max_entries,
+        )
         report = {
             **budget,
+            "entries_available": len(base["entries"]),
             "delta": path.name,
-            "summary": {
-                "known_failing": sum(
-                    1 for entry in context["base"]["entries"]
-                    if entry.get("last_outcome") == "fail"
-                ),
-                "fixed": 0, "regressed": 0, "new": 0,
-                "not_found": int(budget.get("entries_not_found", 0)),
-            },
+            "replay_shard": 0,
+            "replayed_here": search.shard_index == 0,
+            "base_sha256": json_digest(base),
+            "policy": policy,
+            "summary": summary,
         }
-        return report, None
-
-    updated, summary = update_corpus(
-        context["base"], rows, records,
-        expected_outcome=expected,
-        retain_not_found_runs=config.retain_not_found_runs,
-        max_entries=config.max_entries,
-    )
-    write_corpus_atomic(context["path"], updated)
+    else:
+        updated, summary = update_corpus(
+            base, rows, records, expected_outcome=expected,
+            retain_not_found_runs=config.retain_not_found_runs, max_entries=config.max_entries,
+        )
+        write_corpus_atomic(context["path"], updated)
+        report = {**budget, "file": context["path"].name, "summary": summary}
     details_by_id = {item["entry_id"]: item for item in summary["entries"]}
     for row in rows:
         replay = row.get("corpus_replay")
@@ -2200,14 +2207,7 @@ def _finish_chain_corpus(context, profile, rows):
         detail = details_by_id.get(str(replay.get("entry_id") or ""))
         if detail:
             replay.update(copy.deepcopy(detail))
-    errors = []
-    classifications = summary.get("classifications") or {}
-    if config.error_on_regression and classifications.get("fails_again_after_passing"):
-        errors.append("fails again after passing")
-    if config.error_on_different_failure and classifications.get("fails_differently"):
-        errors.append("fails differently")
-    report = {**budget, "file": context["path"].name, "summary": summary}
-    return report, ", ".join(errors) if errors else None
+    return report, corpus_policy_failure(summary, policy)
 
 
 def _main_single() -> int:

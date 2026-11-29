@@ -289,8 +289,8 @@ def main(argv=None):
         if args.command == "merge-state-search":
             sys.path.insert(0, str(RUNTIME / "scripts"))
             from merge_state_search import merge_files
-            merge_files(args.shards, args.output)
-            return 0
+            merged = merge_files(args.shards, args.output)
+            return int(bool(merged["summary"].get("chain_corpus", {}).get("policy_failure")))
         if args.command == "corpus":
             sys.path.insert(0, str(RUNTIME / "scripts"))
             from chain_corpus import load_delta, merge_deltas, write_corpus_atomic
