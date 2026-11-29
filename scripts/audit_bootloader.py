@@ -71,6 +71,7 @@ from recovery_checkpoint import json_digest, validate_checkpoint
 from chain_corpus import (
     corpus_policy_failure,
     corpus_summary,
+    corpus_text,
     load_corpus,
     make_delta,
     replay_order,
@@ -1528,7 +1529,10 @@ def _checkpoint_header(path: Optional[Path]) -> Optional[Dict[str, Any]]:
         saved = json.load(stream)
     if saved.get("final"):
         raise ValueError("state search checkpoint is final")
-    return {key: saved[key] for key in ("version", "inputs", "limits", "elapsed_s")}
+    header = {key: saved[key] for key in ("version", "inputs", "limits", "elapsed_s")}
+    if "chain_corpus_write" in saved:
+        header["chain_corpus_write"] = saved["chain_corpus_write"]
+    return header
 
 
 def _state_search_artifacts(profile: ProfileConfig, repo_root: Path) -> Dict[str, str]:
@@ -1595,6 +1599,7 @@ def _state_search_checkpoint_vars(
     profile: ProfileConfig, repo_root: Path, args: argparse.Namespace,
     robot_vars: List[str], previous: Optional[Dict[str, Any]] = None,
     component: Optional[int] = None,
+    chain_corpus_context: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     prefix = "PHASE2_STATE_SEARCH_B64:"
     payload = next(v[len(prefix):] for v in robot_vars if v.startswith(prefix))
@@ -1618,6 +1623,8 @@ def _state_search_checkpoint_vars(
         "hash_bypass": not args.no_hash_bypass,
         "suite": _sha256_path(repo_root / (args.robot_suite or DEFAULT_ROBOT_SUITE)),
     })
+    if chain_corpus_context is not None:
+        inputs["chain_corpus_sha256"] = chain_corpus_context["input_sha256"]
     config["checkpoint_inputs"] = inputs
     report = Path(args.output).resolve()
     stem = report.stem if component is None else "{}.component-{}".format(report.stem, component)
@@ -1638,6 +1645,8 @@ def _state_search_checkpoint_vars(
         source = args.resume_state_search.resolve(strict=True)
         validate_checkpoint(previous, config["checkpoint_inputs"], host_only=True)
         additions.append("STATE_SEARCH_RESUME:" + str(source))
+    if chain_corpus_context is not None:
+        chain_corpus_context["checkpoint_path"] = output
     additions.append(prefix + base64.b64encode(json.dumps(config).encode()).decode())
     return merge_robot_vars(robot_vars, additions)
 
@@ -2097,11 +2106,21 @@ def run_fuzz_crash_campaign(
 
 
 
-def _chain_corpus_context(args, profile, repo_root, robot_vars):
+def _chain_corpus_file_sha256(path):
+    try:
+        return _sha256_path(path)
+    except FileNotFoundError:
+        return None
+
+
+def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
     search = profile.fault_sweep.phase2_fault.state_search
     configured = search.corpus
     raw_path = args.corpus if args.corpus is not None else configured.path
+    previous_inputs = previous["inputs"] if previous is not None else {}
     if raw_path is None:
+        if "chain_corpus_sha256" in previous_inputs:
+            raise ValueError("state search checkpoint mismatch: chain corpus path is missing")
         return None
     if not search.enabled:
         raise ValueError("--corpus requires an enabled phase2_fault.state_search")
@@ -2110,7 +2129,21 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars):
         if args.corpus is not None
         else Path(profile.resolve_path(repo_root, str(raw_path))).resolve()
     )
-    corpus = load_corpus(path, seeds=configured.seed_chains)
+    file_sha256 = _chain_corpus_file_sha256(path)
+    input_sha256 = previous_inputs.get("chain_corpus_sha256", file_sha256)
+    checkpoint_write = previous.get("chain_corpus_write") if previous is not None else None
+    accepted = ((checkpoint_write["before_sha256"], checkpoint_write["after_sha256"])
+                if checkpoint_write is not None else (input_sha256,))
+    if file_sha256 not in accepted:
+        raise ValueError("state search checkpoint mismatch: chain corpus contents changed ({})".format(path))
+    if checkpoint_write is None:
+        corpus = load_corpus(path, seeds=configured.seed_chains)
+        if _chain_corpus_file_sha256(path) != file_sha256:
+            raise ValueError("chain corpus changed while being read ({})".format(path))
+    else:
+        # Replay rows in the saved search describe this original corpus. Apply
+        # them once to that base even when the previous leg already wrote YAML.
+        corpus = checkpoint_write["base"]
     named_ranges = []
     for region in getattr(profile, "metadata_fault_regions", ()) or ():
         named_ranges.append({
@@ -2140,25 +2173,62 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars):
         "CHAIN_CORPUS_B64:" + encoded,
         "CHAIN_CORPUS_SYMBOL_COMMAND_B64:" + encoded_command,
     ])
-    return {"path": path, "base": corpus, "config": configured}
+    return {
+        "path": path, "base": corpus, "config": configured,
+        "file_sha256": file_sha256, "input_sha256": input_sha256,
+    }
+
+
+def _write_chain_corpus(context, corpus, saved_checkpoint):
+    path = context["path"]
+    before = context["file_sha256"]
+    if _chain_corpus_file_sha256(path) != before:
+        raise ValueError("chain corpus contents changed during the state search ({})".format(path))
+    checkpoint_path = context.get("checkpoint_path")
+    if checkpoint_path is not None and saved_checkpoint == checkpoint_path.name:
+        after = hashlib.sha256(corpus_text(corpus).encode("utf-8")).hexdigest()
+        if after == before:
+            return
+        with checkpoint_path.open(encoding="utf-8") as stream:
+            checkpoint = json.load(stream)
+        checkpoint["chain_corpus_write"] = {
+            "base": context["base"], "before_sha256": before, "after_sha256": after,
+        }
+        # Publish the checkpoint before the corpus. A resume can recognize the
+        # file on either side of the atomic corpus replacement.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=checkpoint_path.parent,
+                                         prefix="." + checkpoint_path.name + ".", delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                json.dump(checkpoint, stream, separators=(",", ":"))
+                stream.flush()
+                os.fsync(stream.fileno())
+                stream.close()
+                temporary.replace(checkpoint_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        if _chain_corpus_file_sha256(path) != before:
+            raise ValueError("chain corpus contents changed during the state search ({})".format(path))
+    write_corpus_atomic(path, corpus)
 
 
 def _search_corpus_records(rows):
     for row in rows:
         summary = row.get("recovery_state_search_summary")
         if isinstance(summary, dict) and isinstance(summary.get("corpus"), dict):
-            return summary["corpus"].get("records") or [], summary["corpus"]
-    return [], {
+            return summary["corpus"], summary.get("checkpoint")
+    return {
         "entries_available": 0, "entries_replayed": 0, "entries_not_found": 0,
         "entries_deferred": 0, "replay_boots": 0, "exploration_boots": 0,
         "replay_elapsed_s": 0.0,
-    }
+    }, None
 
 
 def _finish_chain_corpus(context, profile, rows):
     if context is None:
         return None, None
-    records, budget = _search_corpus_records(rows)
+    budget, saved_checkpoint = _search_corpus_records(rows)
+    records = budget.get("records") or []
     config = context["config"]
     expected = getattr(profile.expect, "control_outcome", "success") or "success"
     search = profile.fault_sweep.phase2_fault.state_search
@@ -2197,7 +2267,8 @@ def _finish_chain_corpus(context, profile, rows):
             base, rows, records, expected_outcome=expected,
             retain_not_found_runs=config.retain_not_found_runs, max_entries=config.max_entries,
         )
-        write_corpus_atomic(context["path"], updated)
+        if "records" in budget:
+            _write_chain_corpus(context, updated, saved_checkpoint)
         report = {**budget, "file": context["path"].name, "summary": summary}
     details_by_id = {item["entry_id"]: item for item in summary["entries"]}
     for row in rows:
@@ -2312,7 +2383,7 @@ def _main_single() -> int:
         chain_corpus_context = (
             None
             if profile.is_multi_component
-            else _chain_corpus_context(args, profile, repo_root, robot_vars)
+            else _chain_corpus_context(args, profile, repo_root, robot_vars, previous)
         )
         # Follow-up children intentionally reuse the candidate initial-state
         # profile while overriding only the fixed transport value.  Echo the
@@ -2957,7 +3028,10 @@ def _main_single() -> int:
                 profile, repo_root, extra_robot_vars, effective_no_hash_bypass, previous,
             )
         if search_config.enabled:
-            robot_vars = _state_search_checkpoint_vars(profile, repo_root, args, robot_vars, previous)
+            robot_vars = _state_search_checkpoint_vars(
+                profile, repo_root, args, robot_vars, previous,
+                chain_corpus_context=chain_corpus_context,
+            )
         use_calibration_traces = search_config.enabled or not args.no_trace_replay
         sweep_results = run_runtime_sweep(
             repo_root=repo_root,

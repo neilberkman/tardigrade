@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import base64
+import hashlib
 import json
 import sys
 from types import SimpleNamespace
@@ -179,6 +180,47 @@ def test_plan_resolves_only_the_first_cut_and_preserves_corpus_file(tmp_path):
     assert report["entries_not_found"] == report["replay_boots"] == 0
     assert path.read_bytes() == original
     assert error is None
+
+
+def test_partial_search_can_resume_from_the_corpus_it_wrote(tmp_path):
+    from audit_bootloader import _chain_corpus_context, _checkpoint_header, _finish_chain_corpus
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    search = profile.fault_sweep.phase2_fault.state_search
+    search.corpus.seed_chains = ["w[0]"]
+    path = tmp_path / "corpus.yaml"
+    args = SimpleNamespace(corpus=path)
+    variables = []
+    context = _chain_corpus_context(args, profile, ROOT, variables)
+    checkpoint = tmp_path / "first.checkpoint.json"
+    context["checkpoint_path"] = checkpoint
+    checkpoint.write_text(json.dumps({
+        "version": 1, "inputs": {"chain_corpus_sha256": None},
+        "limits": {}, "elapsed_s": 1,
+    }))
+    keys = key_chain()
+    seed_id = context["base"]["entries"][0]["id"]
+    result = row(keys, entry=seed_id, outcome="success")
+    result["recovery_state_search_summary"] = {
+        "checkpoint": checkpoint.name,
+        "corpus": {"records": [{"entry_id": seed_id, "status": "replayed", "resolved_keys": keys}]},
+    }
+
+    _finish_chain_corpus(context, profile, [result])
+
+    saved = _checkpoint_header(checkpoint)
+    assert saved.get("chain_corpus_write", {}).get("after_sha256") == hashlib.sha256(path.read_bytes()).hexdigest()
+    resumed_vars = []
+    resumed = _chain_corpus_context(args, profile, ROOT, resumed_vars, saved)
+    assert resumed_vars == variables
+    result["recovery_state_search_summary"].pop("checkpoint")
+    _finish_chain_corpus(resumed, profile, [result])
+    assert [(entry["last_outcome"], entry["pass_streak"]) for entry in load_corpus(path)["entries"]] == [
+        ("pass", 1),
+    ]
+    path.write_text(path.read_text() + "# external change\n")
+    with pytest.raises(ValueError, match="checkpoint mismatch: chain corpus contents changed"):
+        _chain_corpus_context(args, profile, ROOT, [], saved)
 
 
 def test_corpus_validation_rejects_unknown_fields_and_silent_id_changes(tmp_path):

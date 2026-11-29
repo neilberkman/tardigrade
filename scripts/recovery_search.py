@@ -1366,6 +1366,7 @@ class RecoveryStateExplorer(object):
             else float(corpus_replay_max_wall_time_s)
         )
         self._corpus_replayed = False
+        self._chain_corpus_write = None
         self._corpus_prior_states_booted = 0
         self.results = []
         self.summary = {
@@ -3551,6 +3552,8 @@ class RecoveryStateExplorer(object):
             }
         if self.order == "write_site":
             data["write_site_state"] = self._site_serialize()
+        if self._chain_corpus_write is not None:
+            data["chain_corpus_write"] = self._chain_corpus_write
         return data
 
     def restore(self, checkpoint, inputs):
@@ -3562,6 +3565,7 @@ class RecoveryStateExplorer(object):
                 raise RecoverySearchError("state search checkpoint mismatch: " + field)
         validate_checkpoint(checkpoint, inputs)
         snapshots = restore_snapshots(checkpoint)
+        self._chain_corpus_write = checkpoint.get("chain_corpus_write")
         self.results = checkpoint["results"]
         self._traces = checkpoint["recovery_traces"]
         self.summary = checkpoint["counters"]
