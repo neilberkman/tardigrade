@@ -110,6 +110,44 @@ def test_generation_two_partition_covers_each_candidate_once():
     assert model(2) == reports[2]
 
 
+def test_shard_report_context_omits_disposable_coverage_elf_paths():
+    from audit_bootloader import _state_search_report_coverage_scope
+    from merge_state_search import ordered_shards
+
+    original_scope = {
+        "enabled": True,
+        "elf_path": "/tmp/shard-0/repo/firmware.elf",
+        "probe_pcs": [4, 8],
+    }
+    profile = SimpleNamespace(
+        fault_sweep=SimpleNamespace(
+            recovery_coverage=SimpleNamespace(
+                enabled=True,
+                scope=original_scope,
+            )
+        )
+    )
+    assert _state_search_report_coverage_scope(profile) == {
+        "enabled": True,
+        "probe_pcs": [4, 8],
+    }
+    assert "elf_path" in original_scope
+
+    reports = [model(index) for index in range(4)]
+    for index, report in enumerate(reports):
+        report["state_search_shard"]["report_context"][
+            "recovery_coverage_scope"
+        ] = {
+            "enabled": False,
+            "elf_path": f"/tmp/shard-{index}/repo/firmware.elf",
+        }
+    ordered, _ = ordered_shards(reports)
+    for report in ordered:
+        assert report["state_search_shard"]["report_context"][
+            "recovery_coverage_scope"
+        ] == {"enabled": False}
+
+
 @pytest.mark.parametrize("limit", [100, 5, 1])
 def test_merge_matches_single_breadth_first_search_including_limits(limit):
     from merge_state_search import merge_reports

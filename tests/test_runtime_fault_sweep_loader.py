@@ -592,6 +592,32 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
         self.assertTrue(should_capture(1))
         self.assertTrue(should_capture(2))
         self.assertFalse(should_capture(3))
+        namespace["phase2_state_search"]["order"] = "coverage_guided"
+        self.assertFalse(should_capture(3))
+
+    def test_best_first_state_search_traces_terminal_generation(self) -> None:
+        # best_first can boot a state at the depth limit before a first cut
+        # reaches the same state; expanding it needs the first boot's trace.
+        tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))
+        function = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "_state_search_should_capture_trace"
+        )
+        namespace: dict[str, object] = {
+            "phase2_state_search": {"max_cuts": 2, "order": "best_first"}
+        }
+        exec(
+            compile(
+                ast.Module(body=[function], type_ignores=[]), str(PY_PATH), "exec"
+            ),
+            namespace,
+        )
+        should_capture = namespace["_state_search_should_capture_trace"]
+        self.assertTrue(should_capture(1))
+        self.assertTrue(should_capture(2))
+        self.assertTrue(should_capture(3))
 
     def test_state_search_forces_operation_accurate_fast_trace(self) -> None:
         tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))

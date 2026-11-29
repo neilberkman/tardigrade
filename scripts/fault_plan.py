@@ -1120,7 +1120,21 @@ def build_fault_plan(
                 )
             if quick and not quick_use_heuristic:
                 erase_fps = quick_subset(erase_fps)
-            if "interrupted_erase" in fault_types or include_erase_fault_points:
+            include_standalone_erases = (
+                "interrupted_erase" in fault_types
+                or (
+                    include_erase_fault_points
+                    and not (
+                        p2_config.enabled
+                        and (
+                            p2_config.pairs
+                            or p2_config.chains
+                            or state_search_enabled
+                        )
+                    )
+                )
+            )
+            if include_standalone_erases:
                 combined.extend((ep, 'e') for ep in erase_fps)
                 erase_count = len(erase_fps)
             if include_multi_sector_atomicity:

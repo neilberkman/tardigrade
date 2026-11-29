@@ -23262,7 +23262,15 @@ def _state_search_preflight():
     operation_trace_path = (
         program_trace_file_path if uses_program_trace else trace_file_path
     )
-    if not operation_trace_path or not os.path.exists(operation_trace_path):
+    erase_only_first_cuts = (
+        not uses_program_trace
+        and 'interrupted_erase' in tuple(first_fault_types)
+        and bool(erase_trace_file_path and os.path.exists(erase_trace_file_path))
+    )
+    if (
+        not erase_only_first_cuts
+        and (not operation_trace_path or not os.path.exists(operation_trace_path))
+    ):
         raise RuntimeError(
             'recovery state search requires the calibration {} trace CSV'.format(
                 'MRAM program' if uses_program_trace else 'write'
@@ -23364,12 +23372,24 @@ def _state_search_load_calibration_operations():
         ])
         return operations, len(program_events), len(erase_map)
 
-    raw_writes = load_trace_data(trace_file_path)
-    if not raw_writes:
+    first_fault_types = (
+        phase2_state_search.get('first_cuts', {}).get('fault_types')
+        or ('power_loss',)
+    )
+    erase_only_first_cuts = (
+        'interrupted_erase' in tuple(first_fault_types)
+        and bool(erase_trace_file_path and os.path.exists(erase_trace_file_path))
+    )
+    raw_writes = (
+        load_trace_data(trace_file_path)
+        if (trace_file_path and os.path.exists(trace_file_path))
+        else []
+    )
+    if not raw_writes and not erase_only_first_cuts:
         raise RuntimeError('recovery state search calibration write trace is empty')
     if any(len(event) < 4 for event in raw_writes):
         raise RuntimeError('recovery state search calibration trace has an ambiguous write width')
-    writes = _validated_writeback_trace(raw_writes)
+    writes = _validated_writeback_trace(raw_writes) if raw_writes else []
     write_pcs = load_trace_pc_map(trace_file_path)
     write_ctxs = load_trace_call_context_map(trace_file_path)
     write_map = {}
@@ -23623,6 +23643,11 @@ def _state_search_enable_operation_trace(target):
 
 
 def _state_search_should_capture_trace(generation):
+    # best_first interleaves generations, so a state can be booted at the
+    # depth limit before a shorter chain reaches it.  The search then expands
+    # that state from the trace of its first boot, so the trace must exist.
+    if phase2_state_search.get('order') == 'best_first':
+        return True
     return int(generation) < int(phase2_state_search.get('max_cuts', 2))
 
 

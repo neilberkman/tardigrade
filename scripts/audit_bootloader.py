@@ -1576,6 +1576,24 @@ def _state_search_inputs(profile: ProfileConfig, repo_root: Path) -> Dict[str, A
     }
 
 
+def _state_search_report_coverage_scope(profile: ProfileConfig) -> Optional[Dict[str, Any]]:
+    """Return coverage metadata that is stable across isolated shard roots."""
+    coverage = getattr(profile.fault_sweep, "recovery_coverage", None)
+    if (
+        coverage is None
+        or not coverage.enabled
+        or not isinstance(coverage.scope, dict)
+    ):
+        return None
+    scope = copy.deepcopy(coverage.scope)
+    # The resolved ELF path points into the shard's disposable repository.
+    # Coverage summarization only needs the discovered functions, blocks, and
+    # intervals, so retaining this path makes otherwise identical shards
+    # impossible to merge and leaves a dead path in the reporting context.
+    scope.pop("elf_path", None)
+    return scope
+
+
 def _state_search_shard_inputs(profile, repo_root, robot_overrides=(), no_hash_bypass=False,
                                previous=None):
     raw = load_profile_raw(profile.profile_path)
@@ -3598,12 +3616,13 @@ def _main_single() -> int:
                         "calibration_point_coverage": calibration_point_coverage,
                         "total_writes": max_writes,
                         **(
-                            {
-                                "recovery_coverage_scope": profile.fault_sweep.recovery_coverage.scope,
-                            }
-                            if getattr(profile.fault_sweep, "recovery_coverage", None) is not None
-                            and profile.fault_sweep.recovery_coverage.enabled
-                            and isinstance(profile.fault_sweep.recovery_coverage.scope, dict)
+                            {"recovery_coverage_scope": coverage_scope}
+                            if (
+                                coverage_scope := _state_search_report_coverage_scope(
+                                    profile
+                                )
+                            )
+                            is not None
                             else {}
                         ),
                         **(

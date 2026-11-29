@@ -31,6 +31,15 @@ from report_security_status import attach_security_aggregate
 INPUTS = ("firmware_sha256", "profile_sha256", "tardigrade_revision", "renode_version", "shard_count")
 
 
+def portable_report_context(context):
+    """Remove shard-local paths that do not affect offline replay."""
+    context = copy.deepcopy(context)
+    scope = context.get("recovery_coverage_scope")
+    if isinstance(scope, dict):
+        scope.pop("elf_path", None)
+    return context
+
+
 def ordered_shards(reports):
     by_index = {}
     inputs = {}
@@ -54,6 +63,10 @@ def ordered_shards(reports):
             inputs[field] = value
         if index in by_index:
             raise ValueError(f"duplicate shard {index}")
+        if isinstance(shard.get("report_context"), dict):
+            shard["report_context"] = portable_report_context(
+                shard["report_context"]
+            )
         if by_index:
             reference = next(iter(by_index.values()))["state_search_shard"]
             for field in ("max_cuts", "max_new_states", "cross_check_every", "report_context"):
