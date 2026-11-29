@@ -8,10 +8,16 @@ from __future__ import annotations
 import argparse
 import re
 import struct
+import sys
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from generated_profile_paths import format_profile_asset_path
+
+
 DEFAULT_TEMPLATE_PATH = (
     REPO_ROOT / "profiles" / "tf_m_bl2_an521_native.template.yaml.in"
 )
@@ -243,6 +249,7 @@ def _find_bl2_elf(build_dir: Path) -> Path:
 def render_runtime_profile(
     build_dir: Path,
     *,
+    output_profile: Path | None = None,
     headers_dir: Path | None = None,
     template_path: Path = DEFAULT_TEMPLATE_PATH,
     run_duration_s: str = "3.0",
@@ -318,29 +325,23 @@ def render_runtime_profile(
     else:
         tracking_start = int(tracking_start_address)
 
-    def _rel_or_abs(path: Path) -> str:
-        resolved = path.resolve()
-        try:
-            return resolved.relative_to(REPO_ROOT).as_posix()
-        except ValueError:
-            pass
-        try:
-            return resolved.relative_to(build_dir).as_posix()
-        except ValueError:
-            return resolved.as_posix()
+    profile_path = output_profile or build_dir / "tf_m_bl2_an521_native.yaml"
+
+    def asset_path(path: Path) -> str:
+        return format_profile_asset_path(path, repo_root=REPO_ROOT, output_profile=profile_path)
 
     substitutions = {
-        "${TFM_BL2_ELF}": _rel_or_abs(bl2_elf),
+        "${TFM_BL2_ELF}": asset_path(bl2_elf),
         "${TFM_BL2_ENTRY}": f"0x{bl2_entry:08X}",
         "${TFM_SECURE_PRIMARY_BASE}": f"0x{layout['secure_primary_base']:08X}",
         "${TFM_SECURE_SECONDARY_BASE}": f"0x{layout['secure_secondary_base']:08X}",
         "${TFM_NS_PRIMARY_BASE}": f"0x{layout['ns_primary_base']:08X}",
         "${TFM_NS_SECONDARY_BASE}": f"0x{layout['ns_secondary_base']:08X}",
         "${TFM_SLOT_SIZE}": f"0x{slot_size:08X}",
-        "${TFM_SECURE_PRIMARY_IMAGE}": _rel_or_abs(s_primary_img),
-        "${TFM_SECURE_SECONDARY_IMAGE}": _rel_or_abs(s_secondary_img),
-        "${TFM_NS_PRIMARY_IMAGE}": _rel_or_abs(ns_primary_img),
-        "${TFM_NS_SECONDARY_IMAGE}": _rel_or_abs(ns_secondary_img),
+        "${TFM_SECURE_PRIMARY_IMAGE}": asset_path(s_primary_img),
+        "${TFM_SECURE_SECONDARY_IMAGE}": asset_path(s_secondary_img),
+        "${TFM_NS_PRIMARY_IMAGE}": asset_path(ns_primary_img),
+        "${TFM_NS_SECONDARY_IMAGE}": asset_path(ns_secondary_img),
         "${TFM_RUN_DURATION_S}": str(run_duration_s),
         "${TFM_VTOR_SETTLE_ITERS}": str(int(vtor_settle_iters)),
         "${TFM_TRACKING_START_ADDRESS}": (
@@ -582,6 +583,7 @@ def main(argv: list[str] | None = None) -> int:
     output_path = args.output or (args.build_dir / "tf_m_bl2_an521_native.yaml")
     rendered = render_runtime_profile(
         args.build_dir,
+        output_profile=output_path,
         headers_dir=args.headers_dir,
         template_path=args.template,
         run_duration_s=args.run_duration,

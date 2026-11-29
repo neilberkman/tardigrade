@@ -4,10 +4,16 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from generated_profile_paths import format_profile_asset_path
+
+
 SLOT_EXEC_BASE = 0x08040000
 SLOT_STAGING_BASE = 0x080C0000
 SLOT_TERTIARY_BASE = 0x08140000
@@ -117,6 +123,7 @@ CAMPAIGNS = {
 def render_runtime_profile(
     build_dir: Path,
     *,
+    output_profile: Path | None = None,
     header_size: int = 0x400,
     fault_max_writes: str = "auto",
     boot_cycles: int | None = None,
@@ -257,18 +264,12 @@ def render_runtime_profile(
             )
         )
 
-    def _rel_or_abs(path: Path) -> str:
-        resolved = path.resolve()
-        try:
-            return resolved.relative_to(REPO_ROOT).as_posix()
-        except ValueError:
-            pass
-        if "instruction_skip" not in selected_fault_types:
-            try:
-                return resolved.relative_to(build_dir).as_posix()
-            except ValueError:
-                pass
-        return resolved.as_posix()
+    profile_path = output_profile or build_dir / "nuttx-runtime-profile.yaml"
+    if "instruction_skip" in selected_fault_types:
+        profile_path = None
+
+    def asset_path(path: Path) -> str:
+        return format_profile_asset_path(path, repo_root=REPO_ROOT, output_profile=profile_path)
 
     return """schema_version: 1
 name: {name}
@@ -361,9 +362,9 @@ expect:
         ),
         writeback_block=writeback_block,
         name=name,
-        loader_elf=_rel_or_abs(loader_elf),
-        primary_img=_rel_or_abs(primary_img),
-        update_img=_rel_or_abs(update_img),
+        loader_elf=asset_path(loader_elf),
+        primary_img=asset_path(primary_img),
+        update_img=asset_path(update_img),
         bootloader_entry=BOOTLOADER_ENTRY,
         sram_start=SRAM_START,
         sram_end=SRAM_END,
@@ -462,6 +463,7 @@ def main() -> int:
 
     rendered = render_runtime_profile(
         args.build_dir,
+        output_profile=args.output_profile,
         header_size=args.header_size,
         fault_max_writes=args.fault_max_writes,
         boot_cycles=args.boot_cycles,

@@ -5,11 +5,17 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from generated_profile_paths import format_profile_asset_path
+
+
 PROFILES_DIR = (REPO_ROOT / "profiles").resolve()
 
 BOOT_BASE = 0x0002F000
@@ -21,23 +27,10 @@ SRAM_START = 0x20000000
 SRAM_END = 0x20040000
 
 
-def _rel_or_abs(path: Path, build_dir: Path | None = None) -> str:
-    resolved = path.resolve()
-    try:
-        return resolved.relative_to(REPO_ROOT).as_posix()
-    except ValueError:
-        pass
-    if build_dir is not None:
-        try:
-            return resolved.relative_to(build_dir.resolve()).as_posix()
-        except ValueError:
-            pass
-    return resolved.as_posix()
-
-
 def render_runtime_profile(
     build_dir: Path,
     *,
+    output_profile: Path | None = None,
     name: str = "rustboot_nrf52840_update",
     run_duration_s: str = "20.0",
     max_writes_cap: int = 200000,
@@ -71,8 +64,10 @@ def render_runtime_profile(
             f"{update_img} ({update_img.stat().st_size} bytes) exceeds UPDATE slot size 0x{UPDATE_SIZE:X}"
         )
 
-    probe_script = REPO_ROOT / "targets" / "rustboot" / "probe.py"
-    invariant_provider = REPO_ROOT / "targets" / "rustboot" / "invariants.py"
+    profile_path = output_profile or build_dir / "rustboot_nrf52840_update.yaml"
+
+    def asset_path(path: Path) -> str:
+        return format_profile_asset_path(path, repo_root=REPO_ROOT, output_profile=profile_path)
 
     state_search_block = ""
     if state_search:
@@ -107,7 +102,7 @@ description: >
 platform: platforms/cortex_m4_flash_fast.repl
 flash_backend: faultFlash
 bootloader:
-  elf: {_rel_or_abs(loader_elf, build_dir)}
+  elf: {asset_path(loader_elf)}
   entry: 0x{BOOTLOADER_ENTRY:08X}
 memory:
   sram: {{ start: 0x{SRAM_START:08X}, end: 0x{SRAM_END:08X} }}
@@ -116,8 +111,8 @@ memory:
     exec: {{ base: 0x{BOOT_BASE:08X}, size: 0x{BOOT_SIZE:05X} }}
     staging: {{ base: 0x{UPDATE_BASE:08X}, size: 0x{UPDATE_SIZE:05X} }}
 images:
-  exec: {_rel_or_abs(boot_img, build_dir)}
-  staging: {_rel_or_abs(update_img, build_dir)}
+  exec: {asset_path(boot_img)}
+  staging: {asset_path(update_img)}
 pre_boot_state:
   - {{ address: 0x0007FFF8, u32: 0x70FFFFFF }}
   - {{ address: 0x0007FFFC, u32: 0x544F4F42 }}
@@ -127,7 +122,7 @@ success_criteria:
   image_hash_slot: exec
   expected_image: staging
 state_probe:
-  script: {_rel_or_abs(probe_script)}
+  script: targets/rustboot/probe.py
   required_paths:
     - semantic_state.target
     - semantic_state.boot.magic_valid
@@ -142,7 +137,7 @@ semantic_assertions:
     semantic_state.flags.boot_flags_monotonic: true
     semantic_state.flags.update_flags_monotonic: true
 invariant_providers:
-  - {_rel_or_abs(invariant_provider)}
+  - targets/rustboot/invariants.py
 invariants:
   - rustboot_boot_not_empty
   - rustboot_swap_flags_consistent
@@ -242,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
     output_path = args.output or (args.build_dir / f"{profile_name}.yaml")
     rendered = render_runtime_profile(
         args.build_dir,
+        output_profile=output_path,
         name=profile_name,
         boot_cycles=args.boot_cycles,
         state_search=args.state_search,
