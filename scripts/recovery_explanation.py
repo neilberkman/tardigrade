@@ -812,14 +812,21 @@ def _resolve_probe_ranges(row, other, comparison, source, elf, root, state_probe
     return normalized
 
 
-def _match_probe_range(start, end, probe_ranges):
+def _match_probe_ranges(start, end, probe_ranges):
+    """Every range that contains the span, smallest first.
+
+    Two ranges can describe the same bytes at different moments, and the two
+    states of a comparison can be at different moments, so no single
+    containing range is the right name. A span that no range contains keeps
+    the one range covering most of it.
+    """
     span_size = max(1, end - start)
     containing = [
         item for item in probe_ranges
         if item["start"] <= start and end <= item["end"]
     ]
     if containing:
-        return min(containing, key=lambda item: (item["end"] - item["start"], item["start"]))
+        return sorted(containing, key=lambda item: (item["end"] - item["start"], item["start"]))
     best = None
     best_key = None
     for item in probe_ranges:
@@ -832,7 +839,7 @@ def _match_probe_range(start, end, probe_ranges):
         if best_key is None or key > best_key:
             best_key = key
             best = item
-    return best
+    return [best] if best is not None else []
 
 
 def _annotate_comparison_probe_fields(comparison, probe_ranges):
@@ -846,11 +853,14 @@ def _annotate_comparison_probe_fields(comparison, probe_ranges):
         except Exception:
             continue
         size = max(1, len(span.get("failing_hex") or "") // 2)
-        matched = _match_probe_range(start, start + size, probe_ranges)
-        if matched is not None:
-            span["field"] = matched["name"]
-            if matched.get("slot") and "slot" not in span:
-                span["slot"] = matched["slot"]
+        matched = _match_probe_ranges(start, start + size, probe_ranges)
+        if matched:
+            span["field"] = matched[0]["name"]
+            names = list(dict.fromkeys(item["name"] for item in matched))
+            if len(names) > 1:
+                span["fields"] = names
+            if matched[0].get("slot") and "slot" not in span:
+                span["slot"] = matched[0]["slot"]
 
 
 def _format_cut_source(location, fallback_cut=None):
@@ -894,13 +904,13 @@ def _format_range_label(span):
             addr_label = f"0x{start:08X} (1 byte)"
     except Exception:
         addr_label = f"{addr_str} ({size} bytes)"
-    field = span.get("field")
+    field = " / ".join(span.get("fields") or ()) or span.get("field")
     if field:
         return f"{field} {addr_label}"
     return addr_label
 
 
-def _message(endpoint, comparison, cuts=()):
+def _message(endpoint, comparison, cuts=(), reference_passed=True):
     spans = comparison.get("ranges") or []
     last_cut = cuts[-1] if cuts else None
     first_op = (spans[0].get("operation") if spans and isinstance(spans[0].get("operation"), dict) else None)
