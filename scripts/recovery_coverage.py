@@ -52,6 +52,7 @@ SUPPORTED_STATE_SEARCH_ORDERS = (
     "breadth_first",
     "coverage_guided",
     "best_first",
+    "write_site",
 )
 
 _CLONE_SUFFIX_RE = re.compile(

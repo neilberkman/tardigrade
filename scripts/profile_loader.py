@@ -1481,7 +1481,12 @@ class RecoveryStateSearchConfig:
         if normalized_order not in SUPPORTED_STATE_SEARCH_ORDERS:
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.order: "
-                "expected breadth_first, coverage_guided, or best_first"
+                "expected breadth_first, coverage_guided, best_first, or write_site"
+            )
+        if normalized_order == "write_site" and self.shard_count > 1:
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.order 'write_site' "
+                "does not support shard_count above 1"
             )
         self.order = normalized_order
         if max_boots_without_new_coverage is not None:
@@ -5163,6 +5168,18 @@ class ProfileConfig:
                     state_search_runtime["metadata_regions"] = [
                         {"start": int(region.start), "end": int(region.end)}
                         for region in self.metadata_fault_regions
+                    ]
+                if (
+                    fs.phase2_fault.state_search.order == "write_site"
+                    and self.bootloader_elf
+                ):
+                    # Host command that names the function and caller of each
+                    # traced operation; see scripts/write_sites.py.
+                    state_search_runtime["write_site_symbol_command"] = [
+                        sys.executable,
+                        str(Path(__file__).resolve().with_name("write_sites.py")),
+                        self.resolve_path(repo_root, self.bootloader_elf),
+                        json.dumps(list(self.driver_functions or ())),
                     ]
                 state_search_payload = base64.b64encode(
                     json.dumps(

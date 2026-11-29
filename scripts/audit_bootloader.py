@@ -1604,7 +1604,8 @@ def _state_search_checkpoint_vars(
     inputs["runtime_options_sha256"] = json_digest({
         "vars": settings,
         "search": {key: value for key, value in config.items()
-                   if key not in ("max_new_states", "max_wall_time_s")},
+                   if key not in ("max_new_states", "max_wall_time_s",
+                                  "write_site_symbol_command")},
         "hash_bypass": not args.no_hash_bypass,
         "suite": _sha256_path(repo_root / args.robot_suite),
     })

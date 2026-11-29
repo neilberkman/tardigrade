@@ -23044,6 +23044,113 @@ def _chain_corpus_enrich_operations(operations, flash_base):
     return enriched
 
 
+_write_site_process = None
+_write_site_cache = {}
+_write_site_status = {'resolver': 'not_started'}
+
+
+def _write_site_order_active():
+    return bool(
+        isinstance(phase2_state_search, dict)
+        and str(phase2_state_search.get('order') or '') == 'write_site'
+    )
+
+
+def _write_site_resolve(requests):
+    """Resolve [pc, call_context] pairs to [function, caller] on the host."""
+    global _write_site_process
+    if _write_site_process is None:
+        command = phase2_state_search.get('write_site_symbol_command')
+        if not isinstance(command, list) or len(command) < 3:
+            raise RuntimeError('no symbol resolver command was provided')
+        from System.Diagnostics import Process, ProcessStartInfo
+        info = ProcessStartInfo()
+        info.FileName = str(command[0])
+        info.Arguments = ' '.join(
+            _chain_corpus_quote_argument(item) for item in command[1:]
+        )
+        info.UseShellExecute = False
+        info.RedirectStandardInput = True
+        info.RedirectStandardOutput = True
+        info.RedirectStandardError = True
+        info.CreateNoWindow = True
+        process = Process()
+        process.StartInfo = info
+        if not process.Start():
+            raise RuntimeError('the symbol resolver did not start')
+        ready_line = str(process.StandardOutput.ReadLine() or '')
+        try:
+            ready = json.loads(ready_line)
+        except Exception:
+            error = str(process.StandardError.ReadToEnd() or '').strip()
+            raise RuntimeError(error or ready_line or 'the symbol resolver gave no response')
+        if ready.get('ready') is not True:
+            raise RuntimeError(str(ready.get('error') or 'the symbol resolver refused the ELF'))
+        _write_site_process = process
+    process = _write_site_process
+    process.StandardInput.WriteLine(json.dumps(requests, separators=(',', ':')))
+    process.StandardInput.Flush()
+    response = json.loads(str(process.StandardOutput.ReadLine() or ''))
+    if response.get('error'):
+        raise RuntimeError(str(response['error']))
+    sites = response.get('sites')
+    if not isinstance(sites, list) or len(sites) != len(requests):
+        raise RuntimeError('the symbol resolver returned the wrong operation count')
+    return sites
+
+
+def _write_site_enrich_operations(operations):
+    """Attach [function, caller] to each traced operation for order write_site.
+
+    An operation the resolver cannot name keeps only its PC and call context;
+    the search then ranks it by its (PC, link register) pair. A resolver that
+    cannot start leaves every operation in that state for the whole search.
+    """
+    if not _write_site_order_active():
+        return operations
+    if _write_site_status['resolver'] == 'unavailable':
+        return operations
+    known = {}
+    pending = []
+    for operation in operations:
+        pc = operation.get('pc')
+        if not pc:
+            continue
+        key = (str(pc), str(operation.get('call_context') or ''))
+        if key in known:
+            continue
+        if key in _write_site_cache:
+            known[key] = _write_site_cache[key]
+        else:
+            known[key] = None
+            pending.append(key)
+    if pending:
+        try:
+            sites = _write_site_resolve([[pc, context or None] for pc, context in pending])
+        except Exception as exc:
+            _write_site_status['resolver'] = 'unavailable'
+            _write_site_status['reason'] = str(exc)
+            return operations
+        _write_site_status['resolver'] = 'symbol_table'
+        if len(_write_site_cache) + len(pending) > 200000:
+            # Contexts embed stack bytes, so long traces rarely repeat them.
+            _write_site_cache.clear()
+        for key, site in zip(pending, sites):
+            known[key] = site
+            _write_site_cache[key] = site
+    enriched = []
+    for operation in operations:
+        pc = operation.get('pc')
+        site = known.get(
+            (str(pc), str(operation.get('call_context') or ''))
+        ) if pc else None
+        if isinstance(site, list) and len(site) == 2 and site[0]:
+            operation = dict(operation)
+            operation['write_site'] = site
+        enriched.append(operation)
+    return enriched
+
+
 def _state_search_trace_target():
     data = backend.get('data')
     if backend.get('kind') == 'slow':
@@ -23688,6 +23795,9 @@ def _state_search_boot_state(state, chain, generation):
         recovery_operations = _corpus_enrich(
             recovery_operations, state.region('nvm').base_address
         )
+    _site_enrich = globals().get('_write_site_enrich_operations')
+    if callable(_site_enrich):
+        recovery_operations = _site_enrich(recovery_operations)
     _state_breakdown['trace_export_s'] = round(
         max(0.0, _time.time() - trace_export_started), 6
     )
@@ -24118,6 +24228,9 @@ def run_recovery_state_search():
         calibration_operations = _corpus_enrich(
             calibration_operations, flash_base
         )
+    _site_enrich = globals().get('_write_site_enrich_operations')
+    if callable(_site_enrich):
+        calibration_operations = _site_enrich(calibration_operations)
     initial_state = _load_tracking_base_state(
         required=True, feature='recovery state search'
     ) if (
@@ -24410,6 +24523,9 @@ def run_recovery_state_search():
             summary['first_cut_{}'.format(field)] = int(
                 first_cut_analysis.get(field, 0)
             )
+    if isinstance(summary.get('write_site'), dict):
+        summary['write_site'] = dict(summary['write_site'])
+        summary['write_site'].update(_write_site_status)
     summary['first_cut_programs_out_of_range'] = int(excluded.get('write', 0))
     summary['first_cut_erases_out_of_range'] = int(excluded.get('erase', 0))
     summary['first_cuts_out_of_range'] = sum(excluded.values())
