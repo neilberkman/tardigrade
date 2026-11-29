@@ -3590,13 +3590,16 @@ def _render_readme_md(
             ])
         comparison = explanation.get("state_comparison")
         if isinstance(comparison, dict):
+            reference = explanation.get("comparison_reference")
+            peer = "compared cut" if isinstance(reference, dict) and reference.get("kind") == "differing_cut" else "passing"
             lines.append(f"- **State Comparison Status**: `{comparison.get('status', 'n/a')}`")
             for span in comparison.get("ranges") or ():
                 if isinstance(span, dict):
-                    field_note = f" ({span['field']})" if span.get("field") else ""
+                    field = " / ".join(span.get("fields") or ()) or span.get("field")
+                    field_note = f" ({field})" if field else ""
                     lines.append(
                         f"  - Address `{span.get('address')}`{field_note}: "
-                        f"failing `{span.get('failing_hex')}` vs passing `{span.get('passing_hex')}`"
+                        f"failing `{span.get('failing_hex')}` vs {peer} `{span.get('passing_hex')}`"
                     )
             for u_addr in comparison.get("uncorrectable_only_in_failing") or ():
                 lines.append(f"  - Uncorrectable ECC mark only in failing state: `{u_addr}`")

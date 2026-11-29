@@ -4,6 +4,8 @@
 """Explain recovery observations after classification, using recorded evidence."""
 
 import base64
+from bisect import bisect_left
+from collections import OrderedDict, defaultdict
 import importlib.util
 import os
 from pathlib import Path
@@ -11,14 +13,14 @@ import zlib
 
 from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION
 from fault_classification import (
-    _effective_boot_result, _effective_boot_signals, result_has_issues, result_is_timeout,
+    _effective_boot_result, _effective_boot_signals, result_issue_reasons, result_is_timeout,
     result_recovered_after_failure,
 )
 from recovery_search import (
     attribute_ranges_to_operations, compare_persistent_states, passing_siblings,
 )
 from recovery_state import PersistentState, merge_operation_traces
-from report_points import point_cuts, point_status
+from report_points import point_cuts, point_findings, point_status
 from recovery_trace_comparison import comparison_message
 from source_locations import SourceLocations
 from trace_utils import (
@@ -276,7 +278,7 @@ def _attach_call_chain(target, pc, call_context, source, driver_functions=()):
     target["source"] = caller
 
 
-def _resolve_cuts(row, source, calibration_ops=(), flash_base=0, driver_functions=()):
+def _resolve_cuts(row, source, calibration_ops=(), flash_base=0, driver_functions=(), annotate=True):
     cuts_out = []
     search = row.get("recovery_state_search") or {}
     chain = (search.get("chain") or {}).get("cuts")
@@ -306,7 +308,7 @@ def _resolve_cuts(row, source, calibration_ops=(), flash_base=0, driver_function
                 if not call_ctx and row.get("fault_call_context"):
                     call_ctx = row["fault_call_context"]
             _attach_call_chain(entry, pc, call_ctx, source, driver_functions=driver_functions)
-            if isinstance(raw_cut, dict):
+            if annotate and isinstance(raw_cut, dict):
                 raw_cut.pop("call_context", None)
                 if "call_chain" in entry:
                     raw_cut["call_chain"] = entry["call_chain"]
@@ -382,7 +384,7 @@ def _resolve_cuts(row, source, calibration_ops=(), flash_base=0, driver_function
                     if not call_ctx and (cal_op.get("call_context") or cal_op.get("call_chain")):
                         call_ctx = cal_op.get("call_context") or cal_op.get("call_chain")
             _attach_call_chain(entry, pc, call_ctx, source, driver_functions=driver_functions)
-            if isinstance(cut_rec, dict):
+            if annotate and isinstance(cut_rec, dict):
                 cut_rec.pop("fault_call_context", None)
                 if "call_chain" in entry:
                     cut_rec["call_chain"] = entry["call_chain"]
@@ -921,10 +923,11 @@ def _message(endpoint, comparison, cuts=(), reference_passed=True):
     cut_clause = _format_cut_source(cut_source, fallback_cut=last_cut or first_op)
 
     ecc_Notes = []
+    peer = "passing" if reference_passed else "compared"
     if comparison.get("uncorrectable_only_in_failing"):
         ecc_Notes.append(f"uncorrectable ECC at {comparison['uncorrectable_only_in_failing'][0]} only in failing state")
     if comparison.get("uncorrectable_only_in_passing"):
-        ecc_Notes.append(f"uncorrectable ECC at {comparison['uncorrectable_only_in_passing'][0]} only in passing state")
+        ecc_Notes.append(f"uncorrectable ECC at {comparison['uncorrectable_only_in_passing'][0]} only in {peer} state")
     ecc_suffix = f" ({'; '.join(ecc_Notes)})" if ecc_Notes else ""
 
     if spans:
@@ -933,20 +936,26 @@ def _message(endpoint, comparison, cuts=(), reference_passed=True):
         suffix = "…" if size > 16 else ""
         old_hex = span["failing_hex"][:32] + suffix
         new_hex = span["passing_hex"][:32] + suffix
-        state_clause = f"leaves {_format_range_label(span)} holding {old_hex} instead of {new_hex}{ecc_suffix}"
+        versus = f"instead of {new_hex}" if reference_passed else f"where the compared cut holds {new_hex}"
+        state_clause = f"leaves {_format_range_label(span)} holding {old_hex} {versus}{ecc_suffix}"
     elif comparison.get("uncorrectable_only_in_failing"):
         addr = comparison["uncorrectable_only_in_failing"][0]
         state_clause = f"leaves {addr} holding uncorrectable ECC instead of clean data"
     elif comparison.get("persistent_values"):
         first = comparison["persistent_values"][0]
+        versus = (
+            f"instead of {first['passing_hex']}" if reference_passed
+            else f"where the compared cut holds {first['passing_hex']}"
+        )
         state_clause = (
             f"leaves persistent value {first['name']} holding "
-            f"{first['failing_hex']} instead of {first['passing_hex']}{ecc_suffix}"
+            f"{first['failing_hex']} {versus}{ecc_suffix}"
         )
     elif comparison["status"] == "no_passing_sibling":
         state_clause = f"leaves persistent state with no passing sibling observed{ecc_suffix}"
     elif comparison["status"] in ("compared_persistent_state", "compared_identity_slot", "identical_snapshot_bytes"):
-        state_clause = f"leaves persistent bytes matching the passing sibling{ecc_suffix}"
+        matched = "passing sibling" if reference_passed else "compared cut"
+        state_clause = f"leaves persistent bytes matching the {matched}{ecc_suffix}"
     else:
         state_clause = f"leaves persistent state with comparable snapshot bytes unavailable{ecc_suffix}"
 
@@ -1020,13 +1029,148 @@ def _prepare_report_row(row, source, driver_functions):
             recovery.pop("last_function", None)
 
 
-def _needs_failure_explanation(row, expected):
+# Findings raised by the profile's checks on the state a boot left behind.
+_CHECK_REASONS = frozenset(("invariant", "semantic_assertion", "metadata_delta"))
+
+
+def _boot_failure(row, reasons):
+    return _effective_boot_result(row)[0] in (
+        "no_boot", "hard_fault", "bus_fault", "wrong_pc",
+        "misaligned_vtor", "wrong_image", "previous_image", "memory_checks_unmet",
+    ) or "recovered_after_failure" in reasons
+
+
+def _check_failure(row, reasons):
+    """The boot itself is not a failure, but the profile's checks reject it."""
+    return not _boot_failure(row, reasons) and not _CHECK_REASONS.isdisjoint(reasons)
+
+
+def _needs_failure_explanation(row, reasons):
     return "failure_explanation" not in row and (
-        _effective_boot_result(row)[0] in (
-            "no_boot", "hard_fault", "bus_fault", "wrong_pc",
-            "misaligned_vtor", "wrong_image", "previous_image", "memory_checks_unmet",
-        ) or result_recovered_after_failure(row, expected)
+        _boot_failure(row, reasons) or _check_failure(row, reasons)
     )
+
+
+def _state_fingerprint(row, encoded_states):
+    """Identify the persistent state at the cut without decoding it."""
+    identity = (row.get("recovery_state_search") or {}).get("state_identity")
+    if identity:
+        return "search", identity
+    encoded = encoded_states.get(id(row))
+    if isinstance(encoded, dict) and encoded.get("zlib_b64"):
+        # The encoding is deterministic, so equal states encode equally.
+        return "state", (
+            str(encoded.get("base_address")), encoded["zlib_b64"],
+            tuple(str(item) for item in encoded.get("uncorrectable_words") or ()),
+            tuple(sorted((encoded.get("persistent_values") or {}).items())),
+        )
+    snapshot = row.get("fault_snapshot") or {}
+    if snapshot.get("sha256"):
+        return ("snapshot", snapshot.get("size")), snapshot["sha256"]
+    return None
+
+
+def _row_differences(findings, fingerprint, other_findings, other_fingerprint):
+    differences = []
+    if findings != other_findings:
+        differences.append("finding")
+    if (fingerprint and other_fingerprint and fingerprint[0] == other_fingerprint[0]
+            and fingerprint[1] != other_fingerprint[1]):
+        differences.append("persistent_state")
+    return differences
+
+
+class _DifferingCuts(object):
+    """Find the nearest cut whose findings or persistent state differ.
+
+    Candidates have the same number of cuts with the same fault types, in the
+    same campaign domain. Cuts that share every earlier cut come first, by
+    distance of the last cut index. Otherwise the distance is compared cut by
+    cut from the first. Ties go to the lower index.
+    """
+
+    def __init__(self, records, expected, encoded_states):
+        self._expected = expected
+        self._encoded_states = encoded_states
+        self._groups = defaultdict(list)
+        self._siblings = defaultdict(list)
+        for row, paths, _ in records:
+            if result_is_timeout(row) or row.get("semantic_observation_failures"):
+                continue
+            member = (tuple(i for i, _ in paths[0]),) + self._signature(row) + (row,)
+            domain = self._domain(row, paths[0])
+            self._groups[domain].append(member)
+            self._siblings[domain, member[0][:-1]].append(member)
+        for members in self._siblings.values():
+            members.sort(key=lambda member: member[0])
+        self._varied = dict(
+            (domain, len(set(member[1:3] for member in members)) > 1)
+            for domain, members in self._groups.items()
+        )
+
+    @staticmethod
+    def _domain(row, path):
+        return bool(row.get("recovery_state_search")), tuple(kind for _, kind in path)
+
+    def _signature(self, row):
+        findings = frozenset(point_findings(row, self._expected, "runtime_sweep_results"))
+        return findings, _state_fingerprint(row, self._encoded_states)
+
+    def nearest(self, row, path):
+        indices = tuple(i for i, _ in path)
+        domain = self._domain(row, path)
+        findings, fingerprint = self._signature(row)
+
+        def differences(member):
+            if member[3] is row:
+                return []
+            return _row_differences(findings, fingerprint, member[1], member[2])
+
+        siblings = self._siblings.get((domain, indices[:-1])) or []
+        position = bisect_left(siblings, indices, key=lambda member: member[0])
+        found = []
+        for step, at in ((-1, position - 1), (1, position)):
+            while 0 <= at < len(siblings):
+                changed = differences(siblings[at])
+                if changed:
+                    found.append((siblings[at], changed))
+                    break
+                at += step
+        if not found and len(indices) > 1 and self._varied.get(domain):
+            found = [
+                (member, changed) for member in self._groups[domain]
+                for changed in (differences(member),) if changed
+            ]
+        if not found:
+            return None, None
+        member, changed = min(
+            found,
+            key=lambda item: (tuple(abs(a - b) for a, b in zip(indices, item[0][0])), item[0][0]),
+        )
+        return member[3], changed
+
+
+def _describe_cuts(cuts):
+    label = " → ".join(f"{cut['operation']} {cut['operation_index']}" for cut in cuts)
+    location = cuts[-1].get("source") if cuts else None
+    if location and location.get("resolution") == "dwarf":
+        label += f" in {location['function']} at {location['file']}:{location['line']}"
+    elif location and location.get("function"):
+        label += f" in {location['function']}"
+    return label
+
+
+def _comparison_note(reference):
+    if reference["kind"] == "passing_sibling":
+        return f"Compared with the nearest passing sibling, {_describe_cuts(reference['cuts'])}."
+    if reference["kind"] == "differing_cut":
+        changed = " and ".join(name.replace("_", " ") for name in reference["differences"])
+        verb = "differ" if len(reference["differences"]) > 1 else "differs"
+        return (
+            "No passing sibling was observed, so the comparison is with the nearest cut "
+            f"whose {changed} {verb}, {_describe_cuts(reference['cuts'])}."
+        )
+    return "No passing sibling and no cut with a different finding or persistent state was observed."
 
 
 def explain_recovery_failures(
@@ -1051,14 +1195,15 @@ def explain_recovery_failures(
     source = SourceLocations(elf, root)
     if selected is not None:
         _prepare_report_row(selected, source, driver_functions)
+        reasons = result_issue_reasons(selected, expected)
         if (selected.get("is_control") or point_status(selected)[0]
-                or not result_has_issues(selected, expected)
-                or not _needs_failure_explanation(selected, expected)):
+                or not reasons or not _needs_failure_explanation(selected, reasons)):
             return
 
     records = []
     comparisons = {}
-    pre_states = {}
+    encoded_states = {}
+    check_failures = set()
     for row in rows:
         if selected is None:
             _prepare_report_row(row, source, driver_functions)
@@ -1067,18 +1212,19 @@ def explain_recovery_failures(
                 comparisons[id(row)] = candidate
             raw_pre = row.pop("_pre_recovery_state", None)
             if raw_pre:
-                decoded_pre = _decode_pre_recovery_state(raw_pre)
-                if decoded_pre is not None:
-                    pre_states[id(row)] = decoded_pre
+                encoded_states[id(row)] = raw_pre
         if row.get("is_control") or point_status(row)[0]:
             continue
         paths = list(_cut_paths(row))
         if not paths:
             continue
         status = "other"
-        if result_has_issues(row, expected):
-            if (selected is None or row is selected) and _needs_failure_explanation(row, expected):
+        reasons = result_issue_reasons(row, expected)
+        if reasons:
+            if (selected is None or row is selected) and _needs_failure_explanation(row, reasons):
                 status = "failure"
+                if _check_failure(row, reasons):
+                    check_failures.add(id(row))
         elif not result_is_timeout(row) and not row.get("semantic_observation_failures"):
             status = "pass"
         records.append((row, paths, status))
@@ -1125,10 +1271,66 @@ def explain_recovery_failures(
                 calibration_ops = []
         return calibration_ops
 
+    recent_states = OrderedDict()
+
+    def state_at_cut(row):
+        """The persistent state the recovery boot started from, if recorded.
+
+        Every row of a large campaign records its state. Decoding one costs
+        a hash of the whole persistent region, so states are decoded when a
+        comparison needs them and only the most recent stay in memory.
+        """
+        if selected is not None:
+            get_snapshot = snapshot_for_row or (lambda item: item.get("_pre_recovery_state"))
+            return _decode_pre_recovery_state(get_snapshot(row))
+        key = id(row)
+        if key in recent_states:
+            recent_states.move_to_end(key)
+            return recent_states[key]
+        state = _decode_pre_recovery_state(encoded_states.get(key))
+        recent_states[key] = state
+        if len(recent_states) > 64:
+            recent_states.popitem(last=False)
+        return state
+
+    differing_cuts = None
     for row, other, index in passing_siblings(records):
         sibling = None
+        reference = None
+        near = other
         comparison = {"status": "no_passing_sibling"}
         cal_ops = get_calibration_ops()
+        checks_failed = id(row) in check_failures
+        # A later cut of a state search indexes its parent's recovery trace,
+        # which only the search has. For the comparisons made here, the
+        # first-boot trace cannot name the writer of those bytes.
+        attribute = not checks_failed or not row.get("recovery_state_search") or len(next(_cut_paths(row))) == 1
+        if checks_failed and other is None:
+            # Every nearby cut has some finding. A cut that differs still
+            # shows which bytes separate this result from another one.
+            if differing_cuts is None:
+                differing_cuts = _DifferingCuts(records, expected, encoded_states)
+            near, differences = differing_cuts.nearest(row, next(_cut_paths(row)))
+            reference = {"kind": "none", "reason": "no_passing_sibling_or_differing_cut"}
+            if near is not None:
+                reference = {
+                    "kind": "differing_cut",
+                    "reason": "no_passing_sibling",
+                    "differences": differences,
+                    "findings": [
+                        finding.message
+                        for finding in point_findings(near, expected, "runtime_sweep_results")
+                    ],
+                }
+        elif checks_failed:
+            reference = {"kind": "passing_sibling", "reason": "nearest_passing_sibling"}
+        if reference is not None and near is not None:
+            reference["cuts"] = _resolve_cuts(
+                near, source, cal_ops, flash_base, driver_functions, annotate=False,
+            )
+            identity = (near.get("recovery_state_search") or {}).get("state_identity")
+            if identity:
+                reference["state_identity"] = identity
         if other is not None:
             row_path = next(_cut_paths(row))
             kind = row_path[-1][1]
@@ -1146,15 +1348,19 @@ def explain_recovery_failures(
             if candidate and candidate["sibling"] == sibling.get("state_identity"):
                 comparison = candidate["comparison"]
             else:
-                left, right = pre_states.get(id(row)), pre_states.get(id(other))
-                if selected is not None:
-                    get_snapshot = snapshot_for_row or (lambda item: item.get("_pre_recovery_state"))
-                    left = _decode_pre_recovery_state(get_snapshot(row))
-                    right = _decode_pre_recovery_state(get_snapshot(other))
+                left, right = state_at_cut(row), state_at_cut(other)
                 if left is not None and right is not None:
                     comparison = compare_persistent_states(left, right)
                 else:
                     comparison = compare_snapshots(row.get("fault_snapshot"), other.get("fault_snapshot"))
+        elif near is not None:
+            left, right = state_at_cut(row), state_at_cut(near)
+            if left is not None and right is not None:
+                comparison = compare_persistent_states(left, right)
+            else:
+                comparison = compare_snapshots(row.get("fault_snapshot"), near.get("fault_snapshot"))
+            other = near
+        if other is not None and attribute:
             _attribute_comparison_ranges(
                 row,
                 other,
@@ -1188,10 +1394,23 @@ def explain_recovery_failures(
             _annotate_comparison_probe_fields(comparison, probe_ranges)
         _annotate_row_operation_traces(row, source, driver_functions=driver_functions)
         endpoint = _endpoint(row, expected, source)
-        row["failure_explanation"] = {
-            "message": _message(endpoint, comparison, cuts),
+        explanation = {
+            "message": _message(
+                endpoint, comparison, cuts,
+                reference_passed=reference is None or reference["kind"] != "differing_cut",
+            ),
             "cuts": cuts,
             "passing_sibling": sibling,
             "state_comparison": comparison,
             "recovery": endpoint,
         }
+        if reference is not None:
+            failed = [
+                {"rule": finding.rule, "subject": finding.subject, "message": finding.message}
+                for finding in point_findings(row, expected, "runtime_sweep_results")
+            ]
+            checks = "; ".join(item["message"].rstrip(".") for item in failed)
+            explanation["message"] += f". Checks failed after this boot: {checks}. {_comparison_note(reference)}"
+            explanation["failed_checks"] = failed
+            explanation["comparison_reference"] = reference
+        row["failure_explanation"] = explanation
