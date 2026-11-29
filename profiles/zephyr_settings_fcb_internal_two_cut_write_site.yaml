@@ -1,0 +1,22 @@
+base_profile: zephyr_settings_fcb_internal_state_search.yaml
+name: zephyr_settings_fcb_internal_two_cut_write_site
+description: >
+  Two-cut recovery-state search over every program of the pinned Zephyr
+  settings-on-FCB compaction workload (commit 36940db938a8 / v3.7.0, known open
+  upstream issue #121749), ordered by write site and limited to 100 recovery
+  boots. Within that limit the search reaches the double cut inside
+  fcb_sector_hdr_init() that loses acknowledged records without resurrecting a
+  deleted key; zephyr_settings_fcb_internal_two_cut_breadth_first.yaml runs
+  the same search breadth-first and does not.
+
+fault_sweep:
+  phase2_fault:
+    state_search:
+      order: write_site
+      first_cuts:
+        mode: all
+        ranges: []
+      address_ranges: []
+      max_new_states: 100
+      max_wall_time_s: 1800
+      cross_check_every: 10
