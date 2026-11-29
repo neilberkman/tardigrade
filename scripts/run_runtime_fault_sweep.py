@@ -21725,6 +21725,24 @@ def to_clr_bytes(raw):
     import System
     if raw is None:
         return None
+    # A per-element copy of a 1 MB flash image takes 0.4-1.1 s in Renode's
+    # embedded Python, so byte buffers are copied in one CLR call. bytes and
+    # bytearray hold byte values only, and a string takes this path only when
+    # every character is a byte value, so the result equals the per-element
+    # copy below. Anything else, or any failure, uses the per-element copy.
+    try:
+        arr = None
+        if isinstance(raw, (bytes, bytearray)):
+            arr = System.Collections.Generic.List[System.Byte](raw).ToArray()
+        elif isinstance(raw, string_types):
+            encoding = System.Text.Encoding.GetEncoding('iso-8859-1')
+            arr = encoding.GetBytes(raw)
+            if encoding.GetString(arr) != raw:
+                arr = None
+        if arr is not None and len(arr) == len(raw):
+            return arr
+    except Exception:
+        pass
     arr = System.Array.CreateInstance(System.Byte, len(raw))
     for idx, value in enumerate(raw):
         # IronPython exposes ``bytes`` as a string and iteration therefore
