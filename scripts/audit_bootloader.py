@@ -3063,28 +3063,14 @@ def _main_single() -> int:
             keep_run_artifacts=args.keep_run_artifacts,
             expected_outcome=getattr(profile.expect, "control_outcome", "success") or "success",
         )
-        from recovery_explanation import explain_recovery_failures
-        explain_recovery_failures(
-            sweep_results, getattr(profile.expect, "control_outcome", "success") or "success",
+        from recovery_explanation import explain_profile_recovery_failures
+        explain_profile_recovery_failures(
+            sweep_results, profile,
             Path(profile.resolve_path(repo_root, profile.bootloader_elf)) if profile.bootloader_elf else None,
             repo_root,
             trace_file=trace_file,
             erase_trace_file=erase_trace_file,
             program_trace_file=program_trace_file,
-            flash_base=flash_base,
-            page_size=getattr(profile.memory, "page_size", 4096),
-            write_granularity=getattr(profile.memory, "write_granularity", 4),
-            trace_address_map=getattr(profile.memory, "trace_address_map", None),
-            driver_functions=getattr(profile, "driver_functions", ()),
-            state_probe=(
-                profile.resolve_path(repo_root, profile.state_probe.script)
-                if getattr(profile, "state_probe", None) and getattr(profile.state_probe, "script", None)
-                else None
-            ),
-            slots={
-                name: {"base": int(slot.base), "size": int(slot.size)}
-                for name, slot in (getattr(profile.memory, "slots", None) or {}).items()
-            },
         )
         chain_corpus_report, chain_corpus_error = _finish_chain_corpus(
             chain_corpus_context, profile, sweep_results

@@ -24338,8 +24338,31 @@ def run_recovery_state_search():
         summary['determinism_preflight'] = preflight
     if coverage_selection is not None:
         summary['recovery_coverage_mechanism_selection'] = coverage_selection
+    checkpoint = None
     if checkpoint_path and not explorer.plan_only:
         checkpoint = explorer.checkpoint(inputs)
+        if checkpoint is not None:
+            checkpoint['results'] = [dict(row) for row in checkpoint['results']]
+    explorer.compare_boot_snapshots()
+    if checkpoint_path and not explorer.plan_only:
+        if checkpoint is not None:
+            # Debug can reproduce the host's comparison without the temporary
+            # calibration files, using the offsets from the original boot.
+            checkpoint['calibration_operations'] = calibration_operations
+            # The report may project equivalent cuts from the pending
+            # frontier. Keep those paths out of the resumable search cursor.
+            comparison_evidence = {}
+            for saved, reported in zip(checkpoint['results'], results):
+                search = reported['recovery_state_search']
+                equivalent = search.get('equivalent_chains', [])
+                evidence = {}
+                if equivalent != saved['recovery_state_search'].get('equivalent_chains', []):
+                    evidence['equivalent_chains'] = equivalent
+                if '_sibling_snapshot_comparison' in reported:
+                    evidence['sibling_snapshot_comparison'] = reported['_sibling_snapshot_comparison']
+                if evidence:
+                    comparison_evidence[search['state_identity']] = evidence
+            checkpoint['report_comparison_evidence'] = comparison_evidence
         if checkpoint is not None or os.path.isfile(checkpoint_path):
             # Reusing the report path replaces an old continuation atomically.
             from System.IO import File
@@ -24357,7 +24380,6 @@ def run_recovery_state_search():
                     os.unlink(temporary)
         if checkpoint is not None:
             summary['checkpoint'] = os.path.basename(checkpoint_path)
-    explorer.compare_boot_snapshots()
     if not results and summary['stopped_reason'] == 'max_wall_time_s':
         # Preserve a zero-boot stop through the dynamic batch protocol.
         results.append({'fault_at': 0, 'fault_requested': 0, 'fault_type': 'rs',

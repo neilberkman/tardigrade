@@ -49,7 +49,7 @@ from profile_loader import (  # noqa: E402
     load_profile,
 )
 from recovery_checkpoint import restore_snapshots, select_snapshot  # noqa: E402
-from recovery_explanation import explain_recovery_failures  # noqa: E402
+from recovery_explanation import explain_profile_recovery_failures  # noqa: E402
 from recovery_state import PersistentState  # noqa: E402
 from renode_runner import (  # noqa: E402
     ensure_tool,
@@ -64,6 +64,11 @@ from sweep import (  # noqa: E402
     _cleanup_generated_robot_vars,
     build_control_robot_vars,
     build_fault_robot_vars,
+)
+from trace_utils import (  # noqa: E402
+    annotate_fault_windows,
+    build_clean_operation_trace,
+    flash_base_for_profile,
 )
 
 
@@ -1478,11 +1483,20 @@ def _resolve_target_from_checkpoint(
     if not isinstance(recovery_traces, list):
         recovery_traces = []
 
+    comparison_evidence = checkpoint_data.get("report_comparison_evidence")
+    if not isinstance(comparison_evidence, dict):
+        comparison_evidence = {}
     booted_rows: list[dict[str, Any]] = []
     for raw_row in raw_results:
         if not isinstance(raw_row, dict):
             continue
         row_copy = dict(raw_row)
+        search = row_copy.get("recovery_state_search") or {}
+        evidence = comparison_evidence.get(search.get("state_identity"), {})
+        if "equivalent_chains" in evidence:
+            row_copy["recovery_state_search"] = dict(search, equivalent_chains=evidence["equivalent_chains"])
+        if "sibling_snapshot_comparison" in evidence:
+            row_copy["_sibling_snapshot_comparison"] = evidence["sibling_snapshot_comparison"]
         if not row_copy.get("is_control") and "fault_injected" not in row_copy and not row_copy.get("skip_reason"):
             row_copy["fault_injected"] = True
         booted_rows.append(row_copy)
@@ -1650,22 +1664,38 @@ def _resolve_target_from_checkpoint(
             return None
 
         try:
-            annotate_result_checks(booted_rows, loaded_profile, repo_root=repo_root)
-            expected_slot = loaded_profile.success_criteria.vtor_in_slot or loaded_profile.success_criteria.pc_in_slot
-            explain_recovery_failures(
+            clean_ops = None
+            write_spans = None
+            recorded_ops = checkpoint_data.get("calibration_operations")
+            if recorded_ops:
+                writes = []
+                erases = []
+                for operation in recorded_ops:
+                    entry = dict(operation, flash_offset=operation["offset"])
+                    if operation["kind"] == "write":
+                        writes.append(entry)
+                    else:
+                        erases.append(entry)
+                clean_ops = build_clean_operation_trace(
+                    writes, erases, flash_base_for_profile(loaded_profile, repo_root),
+                    loaded_profile.memory.trace_address_map,
+                )
+                annotate_fault_windows(booted_rows, clean_ops)
+                write_spans = [
+                    (int(op["address"], 0), op.get("width", loaded_profile.memory.write_granularity))
+                    for op in clean_ops if op["kind"] == "write"
+                ]
+            annotate_result_checks(
+                booted_rows, loaded_profile, repo_root=repo_root, write_spans=write_spans,
+            )
+            explain_profile_recovery_failures(
                 booted_rows,
-                expected_slot,
+                loaded_profile,
                 elf_path,
                 repo_root,
-                flash_base=loaded_profile.slots.exec_base,
-                write_granularity=loaded_profile.memory.write_granularity,
-                state_probe=loaded_profile.state_probe,
-                slots={
-                    "exec": (loaded_profile.slots.exec_base, loaded_profile.slots.exec_size),
-                    "staging": (loaded_profile.slots.staging_base, loaded_profile.slots.staging_size),
-                },
                 selected=row,
                 snapshot_for_row=snapshot_for_row,
+                calibration_operations=clean_ops,
             )
         except DebugError:
             raise
@@ -2369,6 +2399,11 @@ def run_debug(
             marginal_evidence = (target.row or {}).get("marginal_operations")
             if isinstance(marginal_evidence, dict):
                 result["marginal_operations"] = marginal_evidence
+            explanation = (target.row or {}).get("failure_explanation")
+            if isinstance(explanation, dict):
+                result["failure_explanation"] = explanation
+                if explanation.get("message"):
+                    sys.stderr.write(f"[debug] {explanation['message']}\n")
             result["gdb_command"] = gdb_cmd_str
             if output is not None:
                 out_path = Path(output).expanduser().resolve()

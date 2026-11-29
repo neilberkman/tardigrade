@@ -997,6 +997,80 @@ def test_resolve_from_state_search_checkpoint_and_verify_rebuilt_state(tmp_path)
         )
 
 
+@pytest.mark.parametrize("reference_kind", ["passing_sibling", "differing_cut"])
+def test_checkpoint_debug_matches_audit_failure_explanation(tmp_path, reference_kind):
+    from copy import deepcopy
+
+    from debug_point import _encode_persistent_state_for_debug
+    from profile_loader import load_profile
+    from recovery_checkpoint import SnapshotWriter
+    from recovery_explanation import explain_recovery_failures
+    from recovery_state import PersistentState
+    from result_checks import annotate_result_checks
+
+    profile_path = ROOT / "profiles/mcuboot_pr3011_move_broken_state_search.yaml"
+    profile = load_profile(profile_path, repo_root=ROOT)
+    elf = Path(profile.resolve_path(ROOT, profile.bootloader_elf))
+    snapshots = SnapshotWriter()
+    rows = []
+    states = []
+    for index, data in enumerate((b"\x01\x02", b"\x03\x02")):
+        state = PersistentState.from_bytes(data, name="nvm", base_address=0x0000C100)
+        states.append(state)
+        identity = snapshots.reference(state)
+        cut_index = index * 2
+        cut = {
+            "cut": 1, "operation": "write", "operation_index": cut_index,
+            "fault_type": "power_loss", "address": "0x0000C100",
+        }
+        row = {
+            "fault_at": cut_index, "fault_requested": cut_index, "fault_type": "rs",
+            "fault_injected": True, "boot_outcome": "success", "boot_slot": "exec",
+            "recovery_state_search": {
+                "state_identity": identity, "generation": 1, "cuts": [cut],
+                "chain": {"cuts": [cut]},
+            },
+        }
+        if index == 0 or reference_kind == "differing_cut":
+            row["invariant_violations"] = [
+                {"name": "test_invariant", "category": "test", "message": "Invariant failed"}
+            ]
+        rows.append(row)
+
+    checkpoint = tmp_path / "search.checkpoint.json"
+    calibration = tmp_path / "calibration.csv"
+    calibration.write_text("write_index,flash_offset,value,width\n1,0xc100,0x3,4\n", encoding="utf-8")
+    equivalent = [{"cuts": [dict(rows[1]["recovery_state_search"]["cuts"][0], operation_index=1)]}]
+    checkpoint.write_text(json.dumps({
+        "version": 1, "inputs": {"profile_path": str(profile_path)}, "results": rows,
+        "snapshots": snapshots.states, "chunks": snapshots.chunks,
+        "calibration_operations": [
+            {"kind": "write", "write_index": 1, "offset": 0xC100, "value": 3, "width": 4},
+        ],
+        "report_comparison_evidence": {
+            states[1].identity_hex(): {"equivalent_chains": equivalent},
+        },
+    }), encoding="utf-8")
+    target = resolve_debug_target(
+        report=checkpoint, profile=profile_path, state=states[0].identity_hex(), repo_root=ROOT,
+    )
+
+    audit_rows = deepcopy(rows)
+    audit_rows[1]["recovery_state_search"]["equivalent_chains"] = equivalent
+    for row, state in zip(audit_rows, states):
+        row["_pre_recovery_state"] = _encode_persistent_state_for_debug(state)
+    annotate_result_checks(audit_rows, profile, repo_root=ROOT)
+    explain_recovery_failures(
+        audit_rows, profile.expect.control_outcome, elf, ROOT, trace_file=str(calibration),
+    )
+    expected = audit_rows[0]["failure_explanation"]
+    assert expected["comparison_reference"]["kind"] == reference_kind
+    if reference_kind == "passing_sibling":
+        assert expected["passing_sibling"]["operation_index"] == 1
+    assert expected["state_comparison"]["ranges"][0]["operation"]["operation_index"] == 0
+    assert target.row["failure_explanation"] == expected
+
+
 def test_debug_state_verification_matches_failure_explanation_and_checkpoint_snapshots(tmp_path):
     import binascii
     import hashlib

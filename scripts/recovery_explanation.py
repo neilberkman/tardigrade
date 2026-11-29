@@ -24,8 +24,8 @@ from report_points import point_cuts, point_findings, point_status
 from recovery_trace_comparison import comparison_message
 from source_locations import SourceLocations
 from trace_utils import (
-    build_clean_operation_trace, load_clean_erase_trace, load_clean_write_trace,
-    load_exact_program_trace,
+    build_clean_operation_trace, flash_base_for_profile, load_clean_erase_trace,
+    load_clean_write_trace, load_exact_program_trace,
 )
 
 
@@ -1173,6 +1173,29 @@ def _comparison_note(reference):
     return "No passing sibling and no cut with a different finding or persistent state was observed."
 
 
+def explain_profile_recovery_failures(rows, profile, elf, root, **evidence):
+    """Use the same profile interpretation for audit and checkpoint debug."""
+    memory = profile.memory
+    probe = profile.state_probe
+    explain_recovery_failures(
+        rows,
+        profile.expect.control_outcome or "success",
+        elf,
+        root,
+        flash_base=flash_base_for_profile(profile),
+        page_size=memory.page_size,
+        write_granularity=memory.write_granularity,
+        trace_address_map=memory.trace_address_map,
+        driver_functions=profile.driver_functions,
+        state_probe=profile.resolve_path(root, probe.script) if probe and probe.script else None,
+        slots={
+            name: {"base": int(slot.base), "size": int(slot.size)}
+            for name, slot in memory.slots.items()
+        },
+        **evidence,
+    )
+
+
 def explain_recovery_failures(
     rows,
     expected,
@@ -1191,6 +1214,7 @@ def explain_recovery_failures(
     trailer_align=8,
     selected=None,
     snapshot_for_row=None,
+    calibration_operations=None,
 ):
     source = SourceLocations(elf, root)
     if selected is not None:
@@ -1229,7 +1253,7 @@ def explain_recovery_failures(
             status = "pass"
         records.append((row, paths, status))
 
-    calibration_ops = None
+    calibration_ops = calibration_operations
 
     def get_calibration_ops():
         nonlocal calibration_ops
