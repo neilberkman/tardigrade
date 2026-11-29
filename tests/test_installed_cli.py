@@ -239,12 +239,21 @@ def test_debug_and_export_forward_explicit_target_root(cli, tmp_path, monkeypatc
 
 def test_doctor_checks_server_and_version(cli, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(shutil, "which", lambda cmd: str(tmp_path / cmd))
-    monkeypatch.setattr(cli, "probe", lambda cmd: "Renode v1.17.0.123" if cmd[-1] == "--version" else "")
+    monkeypatch.setattr(cli, "probe", lambda cmd: "Renode v1.17.1.123" if cmd[-1] == "--version" else "")
     assert cli.main(["doctor"]) == 0
-    assert "Renode 1.17.0" in capsys.readouterr().out
+    assert "Renode 1.17.1" in capsys.readouterr().out
     monkeypatch.setattr(cli, "probe", lambda cmd: "")
     assert cli.main(["doctor"]) == 1
     assert "Renode unavailable" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("version", ["1.16.1", "1.17.0"])
+def test_doctor_reports_previous_renode_versions_as_unsupported(cli, tmp_path, monkeypatch, capsys, version):
+    monkeypatch.setattr(shutil, "which", lambda cmd: str(tmp_path / cmd) if cmd == "renode-test" else None)
+    monkeypatch.setattr(cli, "probe", lambda cmd: f"Renode v{version}")
+
+    assert cli.main(["doctor"]) == 1
+    assert f"Renode unsupported {version}. Install Renode 1.17.1" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("board,base,size", [("nrf52", 0xC000, 0x76000), ("stm32f4", 0x8020000, 0x60000)])

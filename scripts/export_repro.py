@@ -73,16 +73,9 @@ from renode_runner import (  # noqa: E402
 )
 
 
-RENODE_RELEASE_ARCHIVES: dict[str, dict[str, str]] = {
-    "1.17.0": {
-        "url": "https://github.com/renode/renode/releases/download/v1.17.0/renode-1.17.0.linux-portable.tar.gz",
-        "sha256": "4ba7c68b59e2447f188ef4b4b112fcccd2802582c460beedceb63b84e5605a5f",
-    },
-    "1.16.1": {
-        "url": "https://github.com/renode/renode/releases/download/v1.16.1/renode-1.16.1.linux-portable-dotnet.tar.gz",
-        "sha256": "00e113cdbd0f5354cf2f64bbe3f5a070d8958409542fca66e45ac97d982938c0",
-    },
-}
+REPRO_RENODE_VERSION = "1.17.1"
+REPRO_RENODE_URL = "https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz"
+REPRO_RENODE_SHA256 = "ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c"
 
 PROHIBITED_LICENSE_TOKEN_RE = re.compile(
     r"\b(?:A|L)?GPL(?:-[0-9.]+(?:-(?:only|or-later)|\+)?)?\b"
@@ -851,7 +844,15 @@ def detect_renode_version(
         if norm:
             return norm
 
-    return "1.17.0"
+    return REPRO_RENODE_VERSION
+
+
+def _require_repro_renode_version(version: str) -> None:
+    if version != REPRO_RENODE_VERSION:
+        raise ExportReproError(
+            f"Cannot export a reproducible bundle for Renode {version}. "
+            f"Run the audit with Renode {REPRO_RENODE_VERSION} and export that result."
+        )
 
 
 def _normalize_renode_version_str(raw: str) -> str:
@@ -2378,7 +2379,7 @@ def _render_reproduce_resc(
 
 
 def _render_reproduce_recovery_py() -> str:
-    """Return IronPython 2.7 / Renode 1.16.1 & 1.17.0 compatible recovery boot & outcome script."""
+    """Return the recovery boot and outcome script for Renode's IronPython 2.7."""
     shared_checks = (SCRIPT_DIR / "success_checks.py").read_text(encoding="utf-8")
     return shared_checks + '''
 
@@ -3246,15 +3247,13 @@ run_standalone_reproducer()
 '''
 
 
-def _render_dockerfile(renode_version: str) -> str:
-    ver_key = "1.16.1" if renode_version.startswith("1.16.1") else "1.17.0"
-    archive = RENODE_RELEASE_ARCHIVES[ver_key]
+def _render_dockerfile() -> str:
     return (
         "FROM ubuntu:24.04\n\n"
         "ARG DEBIAN_FRONTEND=noninteractive\n"
-        f"ARG RENODE_VERSION={ver_key}\n"
-        f"ARG RENODE_URL={archive['url']}\n"
-        f"ARG RENODE_SHA256={archive['sha256']}\n\n"
+        f"ARG RENODE_VERSION={REPRO_RENODE_VERSION}\n"
+        f"ARG RENODE_URL={REPRO_RENODE_URL}\n"
+        f"ARG RENODE_SHA256={REPRO_RENODE_SHA256}\n\n"
         "RUN apt-get update && apt-get install -y --no-install-recommends \\\n"
         "    ca-certificates \\\n"
         "    curl \\\n"
@@ -3283,7 +3282,6 @@ def _render_run_sh(
     elf_rel_path: str,
     needs_checker: bool = False,
 ) -> str:
-    ver_key = "1.16.1" if renode_version.startswith("1.16.1") else "1.17.0"
     lines = [
         "#!/usr/bin/env bash",
         "# Standalone reproducer runner (Docker-based by default, native Renode optional).",
@@ -3293,7 +3291,7 @@ def _render_run_sh(
         'cd "${SCRIPT_DIR}"',
         'export REPRO_BUNDLE_DIR="${SCRIPT_DIR}"',
         "",
-        f'RECORDED_RENODE_VERSION={shlex.quote(ver_key)}',
+        f'RECORDED_RENODE_VERSION={shlex.quote(renode_version)}',
         'MODE="auto"',
         'RENODE_BIN="${RENODE:-}"',
         'DOCKER_IMAGE="${REPRO_DOCKER_IMAGE:-rpx-repro-renode:${RECORDED_RENODE_VERSION}}"',
@@ -3804,6 +3802,12 @@ def _export_resolved_reproducer(
     repo_root: Path,
 ) -> Path:
     report_data = target._report_data
+    _require_repro_renode_version(detect_renode_version(
+        explicit_version=renode_version,
+        report_data=report_data,
+        reconstructed_version=None,
+        renode_test=None,
+    ))
 
     raw_profile: dict[str, Any] = {}
     if target.profile_path.is_file():
@@ -3831,6 +3835,7 @@ def _export_resolved_reproducer(
         reconstructed_version=reconstructed.renode_version,
         renode_test=renode_test,
     )
+    _require_repro_renode_version(recorded_renode_version)
 
     expected_control_outcome = str(
         ((report_data or {}).get("expect") or {}).get("control_outcome")
@@ -4037,7 +4042,7 @@ def _export_resolved_reproducer(
             encoding="utf-8",
         )
         (bundle_dir / "Dockerfile").write_text(
-            _render_dockerfile(recorded_renode_version),
+            _render_dockerfile(),
             encoding="utf-8",
         )
 

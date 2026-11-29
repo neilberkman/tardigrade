@@ -13,7 +13,7 @@ import sys
 PACKAGE = Path(__file__).resolve().parent
 # Checkout scripts and Renode includes use the same relative layout as the wheel.
 RUNTIME = PACKAGE / "runtime" if (PACKAGE / "runtime").is_dir() else PACKAGE.parent
-SUPPORTED = {"1.16.1", "1.17.0"}
+SUPPORTED_RENODE_VERSION = "1.17.1"
 
 
 def probe(command):
@@ -30,12 +30,12 @@ def doctor(args):
     binary = Path(runner).resolve().with_name("renode") if runner else None
     version = probe([str(binary), "--version"]) if binary else ""
     match = re.search(r"\bRenode(?:,? version)?\s+v?(\d+\.\d+\.\d+)\b", version, re.I)
-    supported = bool(match and match[1] in SUPPORTED)
+    supported = bool(match and match[1] == SUPPORTED_RENODE_VERSION)
     if supported:
         print(f"Renode {match[1]} ({runner})")
     else:
         reason = f"unsupported {match[1]}" if match else "unavailable"
-        print(f"Renode {reason}. Install Renode 1.17.0 or 1.16.1 and set RENODE_TEST to its renode-test.")
+        print(f"Renode {reason}. Install Renode {SUPPORTED_RENODE_VERSION} and set RENODE_TEST to its renode-test.")
     client = shutil.which("docker")
     docker = probe([client, "version", "--format", "{{.Server.Version}}"]) if client else ""
     if docker:

@@ -55,7 +55,7 @@ def collect_state(bus, monitor, context):
 FAKE_RENODE = '''\
 import ast, json, os, sys
 if "--version" in sys.argv:
-    print("Renode v1.17.0")
+    print("Renode v1.17.1")
     sys.exit(0)
 bundle = os.path.dirname(os.path.abspath(sys.argv[-1]))
 os.environ["REPRO_BUNDLE_DIR"] = bundle
@@ -199,7 +199,7 @@ def _write_report(tmp_path: Path, profile_path: Path, *, row_overrides: dict | N
         "profile": "bundle_checks_epoch_relation",
         "profile_path": str(profile_path),
         "verdict": "FAIL",
-        "renode_version": "Renode v1.17.0.40905",
+        "renode_version": "Renode v1.17.1.40905",
         "control_result": control,
         "runtime_sweep_results": [row],
     }

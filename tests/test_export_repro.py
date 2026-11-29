@@ -47,7 +47,7 @@ ERASE_BEFORE_PROGRAM_PROFILE = ROOT / "examples/erase_before_program/profile.yam
 def _make_pr3011_report_with_explanation(
     tmp_path: Path,
     *,
-    renode_version: str = "1.17.0",
+    renode_version: str = "1.17.1",
 ) -> Path:
     report = {
         "profile": "mcuboot_pr3011_move_broken",
@@ -195,7 +195,7 @@ def _make_mram_report_with_snapshot(tmp_path: Path) -> tuple[Path, str, bytes]:
         "profile": "phase2_mram_deferred_state_search_16_uncorrectable",
         "profile_path": str(MRAM_STATE_SEARCH_PROFILE),
         "verdict": "FAIL",
-        "renode_version": "Renode v1.17.0.40905",
+        "renode_version": "Renode v1.17.1.40905",
         "control_result": {
             "is_control": True,
             "fault_at": -1,
@@ -480,7 +480,7 @@ def test_export_directory_and_archive_layout_for_mram_state_search(tmp_path):
     state_meta = json.loads((out_dir / "state/persistent_state.json").read_text(encoding="utf-8"))
     assert state_meta["report_outcome"] == "no_boot"
     assert state_meta["expected_outcome"] == "success"
-    assert state_meta["renode_version"] == "1.17.0"
+    assert state_meta["renode_version"] == "1.17.1"
     ps = state_meta["persistent_state"]
     assert ps["backend_kind"] == "mram"
     assert ps["state_identity"] == state_id
@@ -492,7 +492,7 @@ def test_export_directory_and_archive_layout_for_mram_state_search(tmp_path):
     assert "write[2]@0x10100110 -> write[0]@0x10100100" in readme_text
     assert "`no_boot`" in readme_text
     assert "`success`" in readme_text
-    assert "`1.17.0`" in readme_text
+    assert "`1.17.1`" in readme_text
     assert state_id in readme_text
     assert "yielded no_boot; clean control reached success" in readme_text
 
@@ -518,8 +518,21 @@ def test_export_directory_and_archive_layout_for_mram_state_search(tmp_path):
     assert "mram_repro/peripherals/MappedMRAMTracker.cs" in members
 
 
+def test_export_refuses_older_renode_report_before_reconstruction(tmp_path, monkeypatch):
+    report = _make_pr3011_report_with_explanation(tmp_path, renode_version="1.16.1")
+
+    def reconstruct(*args, **kwargs):
+        pytest.fail("reconstruction started for an unsupported Renode report")
+
+    monkeypatch.setattr(export_repro, "reconstruct_persistent_state", reconstruct)
+    output = tmp_path / "repro"
+    with pytest.raises(ExportReproError, match=r"Renode 1\.16\.1.*Renode 1\.17\.1"):
+        export_reproducer(report=report, point="3,0", output=output, repo_root=ROOT)
+    assert not output.exists()
+
+
 def test_export_reconstructs_state_via_renode_and_verifies_explanation(tmp_path):
-    report_path = _make_pr3011_report_with_explanation(tmp_path, renode_version="1.16.1")
+    report_path = _make_pr3011_report_with_explanation(tmp_path, renode_version="1.17.1")
     fake_runner = tmp_path / "fake-renode-test"
     fake_runner.write_text(
         f"#!{sys.executable}\n"
@@ -573,7 +586,7 @@ def test_export_reconstructs_state_via_renode_and_verifies_explanation(tmp_path)
     state_meta = json.loads((out_dir / "state/persistent_state.json").read_text(encoding="utf-8"))
     assert state_meta["report_outcome"] == "wrong_image"
     assert state_meta["expected_outcome"] == "success"
-    assert state_meta["renode_version"] == "1.16.1"
+    assert state_meta["renode_version"] == "1.17.1"
     assert state_meta["upstream_commit"] == "238fb14f6fffa1ab8e8cf0fb1e9be69ff3ee5513"
     assert (out_dir / "platforms/cortex_m4_flash_fast.repl").is_file()
     assert [p.name for p in sorted((out_dir / "peripherals").iterdir())] == [
@@ -589,7 +602,7 @@ def test_export_reconstructs_state_via_renode_and_verifies_explanation(tmp_path)
     assert (out_dir / "state/persistent_state.bin").read_bytes()[0x33FE8:0x33FF0] == b"SWAPSTAT"
     readme = (out_dir / "README.md").read_text(encoding="utf-8")
     assert "238fb14f6fffa1ab8e8cf0fb1e9be69ff3ee5513" in readme
-    assert "1.16.1" in readme
+    assert "1.17.1" in readme
     assert "power_loss[3] -> power_loss[0]" in readme
 
 
@@ -1052,7 +1065,7 @@ def test_export_zephyr_spi_nor_nvs_broken_and_cli_main(tmp_path, capsys):
         "profile": "zephyr_spi_nor_nvs_broken",
         "profile_path": str(ZEPHYR_NVS_PROFILE),
         "verdict": "FAIL",
-        "renode_version": "Renode v1.17.0",
+        "renode_version": "Renode v1.17.1",
         "control_result": {
             "is_control": True,
             "fault_at": -1,
@@ -1147,7 +1160,7 @@ def test_export_state_matches_emulator_in_all_specified_bytes_and_rejects_diff(t
         "profile": "phase2_mram_deferred_state_search_16_uncorrectable",
         "profile_path": str(MRAM_STATE_SEARCH_PROFILE),
         "verdict": "FAIL",
-        "renode_version": "Renode v1.17.0",
+        "renode_version": "Renode v1.17.1",
         "runtime_sweep_results": [
             {
                 "fault_at": 2,
@@ -1259,7 +1272,7 @@ def test_export_state_matches_emulator_in_all_specified_bytes_and_rejects_diff(t
         "profile": "mcuboot_pr3011_move_broken",
         "profile_path": str(PR3011_PROFILE),
         "verdict": "FAIL",
-        "renode_version": "Renode v1.17.0",
+        "renode_version": "Renode v1.17.1",
         "runtime_sweep_results": [
             {
                 "fault_at": 2,
@@ -1408,7 +1421,7 @@ def test_export_state_matches_emulator_in_all_specified_bytes_and_rejects_diff(t
         "profile": "zephyr_spi_nor_nvs_broken",
         "profile_path": str(ZEPHYR_NVS_PROFILE),
         "verdict": "FAIL",
-        "renode_version": "Renode v1.17.0",
+        "renode_version": "Renode v1.17.1",
         "runtime_sweep_results": nvs_rows,
     }
     nvs_full_path = tmp_path / "nvs_full_report.json"
