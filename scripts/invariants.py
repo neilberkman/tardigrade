@@ -1785,7 +1785,39 @@ def check_state_relations(
     optional ``when`` condition is resolved first; a false condition skips the
     relation.  Missing paths and incompatible values raise evaluation errors,
     which ``run_invariants`` records as fail-closed violations.
+
+    Every violated relation is reported: the first is raised and carries the
+    rest in ``additional_violations``, which ``run_invariants`` collects.
+    Relations are evaluated in order up to the first evaluation error.  An
+    error before any violation is raised as before; after a violation, the
+    violations found so far are reported, as the first one always was.
     """
+    violations: List[InvariantViolation] = []
+    while True:
+        try:
+            _first_state_relation_violation(
+                result, pre_state, invariant_config,
+                frozenset(violation.details["relation"] for violation in violations),
+            )
+        except InvariantViolation as violation:
+            violations.append(violation)
+            continue
+        except (ValueError, TypeError):
+            if not violations:
+                raise
+        break
+    if violations:
+        violations[0].additional_violations = violations[1:]
+        raise violations[0]
+
+
+def _first_state_relation_violation(
+    result: FaultResult,
+    pre_state: Optional[Dict[str, Any]],
+    invariant_config: Optional[Dict[str, Any]],
+    reported: frozenset,
+) -> None:
+    """Raise the first violated relation whose name is not in ``reported``."""
     config = invariant_config or {}
     relations = config.get("state_relations")
     if relations is None:
@@ -1813,6 +1845,8 @@ def check_state_relations(
         if name in relation_names:
             raise ValueError("{}.name is duplicated".format(label))
         relation_names.add(name)
+        if name in reported:
+            continue
         has_compare = "compare" in relation
         has_tuples = "allowed_tuples" in relation
         if has_compare == has_tuples:
@@ -2224,6 +2258,7 @@ def run_invariants(
             check_fn(result, **context)
         except InvariantViolation as v:
             violations.append(v)
+            violations.extend(getattr(v, "additional_violations", ()))
         except (ValueError, TypeError) as exc:
             # A configured invariant that cannot evaluate is not evidence
             # that the invariant held.  Preserve the error as a violation so
