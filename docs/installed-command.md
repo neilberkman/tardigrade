@@ -259,8 +259,105 @@ Each bundle contains:
 - `run.sh` and `Dockerfile` so `./run.sh` (or `./run.sh --native`) runs the
   recovery and prints `Observed outcome: <outcome>` and
   `Expected outcome: <outcome>`.
+- `checks/`, when the profile has invariants, semantic assertions, a state
+  probe or memory checks: the checker `run.sh` runs after the boot, the check
+  modules it imports, and the profile's invariant providers and state probe.
+  See [What a bundle checks](#what-a-bundle-checks).
 - `README.md` with the report's failure explanation, cut chain, upstream commit,
   and exact Renode version.
+
+### What a bundle checks
+
+`run.sh` exits 0 only when the recovery boot gives the report row's boot
+outcome and the same check failures the row recorded. A row can boot
+successfully and still be a finding, because an invariant, a state relation, a
+semantic assertion or a memory check failed after the boot; a bundle that
+compared only the boot outcome would call such a finding reproduced after the
+failure had gone.
+
+At export, the row's recorded failures go into `state/persistent_state.json`
+as `expected_failures`:
+
+| Kind | Taken from the row's | Two failures are the same when they share |
+| --- | --- | --- |
+| invariant | `invariant_violations` | invariant name, finding code, and the `relation`, `group`, `field`, `path`, `slot` or `check` its details name |
+| state relation | `invariant_violations` of `state_relations` | relation name |
+| semantic assertion | `semantic_assertion_failures` | scope, path, expected value |
+| semantic observation | `semantic_observation_failures` | scope, contract, path |
+| memory check | `failed_memory_checks` | index, address, operator, expected value, mask, symbol, image |
+
+The values a failed check read are recorded with it and compared as well: the
+operands or tuple of a state relation, the actual value of a semantic
+assertion, the word a memory check read. A check that fails again on other
+values is listed separately and the run does not count as reproduced. What
+other invariants put in their details is printed and not compared.
+
+At run time:
+
+1. `reproduce_recovery.py` restores the state and calls the profile's state
+   probe (`collect_state`, stage `fault_snapshot`), boots the recovery,
+   evaluates the success criteria and memory checks, and calls the probe again
+   (stage `post_boot`). `result.json` holds both states and the failed memory
+   checks. Before each call it defines the monitor variables the sweep defines
+   and probes read the layout from: `slot_<name>_base` and `slot_<name>_size`
+   for every slot, `sram_start`, `sram_end` and `bootloader_entry`. The probe
+   context has `stage`, `boot_outcome`, `boot_slot`, `fault_injected`,
+   `slot_geometry`, `cycle` 0 and, after the boot, `signals` with the
+   success-check observations.
+2. `checks/scripts/repro_bundle_checks.py` (Python 3; `REPRO_PYTHON` or
+   `python3` on the host, the container's `python3` in Docker mode) evaluates
+   the profile's invariants, semantic assertions and state-probe contract on
+   that result with the functions the sweep uses (`scripts/result_checks.py`,
+   `scripts/invariants.py` and the profile's `invariant_providers`), and
+   compares the failures with `expected_failures`.
+
+It prints
+
+```text
+Observed outcome: success
+Expected outcome: success
+Report outcome: success
+Recorded failures observed again (1):
+  - state relation revert_state_cleared: State relation 'revert_state_cleared' rejected resolved operands.
+Recorded failures observed on other values (0):
+Recorded failures not observed (0):
+Observed failures not in the report row (0):
+Reproduced: the report outcome and 1 recorded failure(s) recurred.
+```
+
+and exits 1 with `ERROR: not reproduced: ...` when the outcome differs, a
+recorded failure was not observed or recurred on other values, a failure was
+observed that the row does not record, or the state probe raised.
+`result.json` then has `matches_report: false` and the four lists as
+`recurred_failures`, `changed_failures`, `missing_failures` and
+`unrecorded_failures`.
+
+A bundle boots the recovery once from the state the fault left. It does not
+run the interrupted update, so it has no write log, no multi-boot analysis and
+no sweep signals other than the success-check observations. The exporter
+therefore runs the bundled checker on the row's own recorded observation,
+reduced to what a bundle observes, before it writes the bundle:
+
+- A check that gives the row's recorded result from that data is evaluated by
+  the bundle (`result_checks.invariants`, `check_semantic_assertions`,
+  `check_semantic_observations` in `persistent_state.json`).
+- A check that gives a different result, and for which the row records no
+  failure, is left out and listed with the reason under
+  `result_checks.skipped_checks`, in the README and in the `run.sh` output.
+- If the row records a failure that this evaluation does not give, the export
+  is refused with `cannot export point ...: a bundle cannot observe N recorded
+  failure(s) again`, naming each failure. Nothing is written.
+
+A row with more than one boot cycle had its checks evaluated on the last
+cycle's state. The bundle evaluates them when every cycle left that same state;
+otherwise the state-dependent checks fall under the two rules above.
+
+`metadata_delta_violations` compare a field before and after the interrupted
+update. A bundle does not check them; it lists them as recorded failures it
+does not check.
+
+A bundle for a profile with none of these checks has no `checks/` directory
+and `run.sh` compares the boot outcome only, with no Python needed.
 
 ### Peripheral sources in a bundle
 
@@ -306,7 +403,8 @@ tracked profiles, and the installed package's runtime data.
 python3 scripts/check_repro_bundle.py compile --renode /path/to/renode
 
 # Audit a profile, export its first failing point, run the bundle's run.sh and
-# compare the outcome with the one the audit recorded.
+# compare the outcome and the check failures with the ones the audit recorded.
+# A point that boots and fails a check counts as failing.
 python3 scripts/check_repro_bundle.py reproduce \
   --profile profiles/mcuboot_pr3011_move_broken.yaml \
   --renode /path/to/renode --renode-test /path/to/renode-test

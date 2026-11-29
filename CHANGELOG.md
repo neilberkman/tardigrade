@@ -186,6 +186,16 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Reproducer bundles now check the report row's invariant, state-relation,
+  semantic-check and memory-check failures as well as its boot outcome.
+  `run.sh` used to exit 0 whenever the boot outcome matched, so a finding that
+  boots successfully and then fails a check counted as reproduced after the
+  failure had gone. A bundle now carries the profile's state probe, invariant
+  providers and the sweep's check modules under `checks/`, lists the recorded
+  failures it observed again, the ones it did not, and any the row does not
+  record, and exits 1 unless they match. `export-repro` refuses a row with a
+  recorded failure that a single recovery boot cannot show again.
+  `check_repro_bundle.py reproduce` selects rows that boot and fail a check.
 - Phase-two fault points on supported `mram` and `fast` backends now run the
   configured follow-up boot cycles and hook, expose per-cycle semantic state
   and multi-boot analysis, and draw a weighted torn-word mode independently
