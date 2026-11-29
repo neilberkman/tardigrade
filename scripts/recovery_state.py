@@ -211,23 +211,24 @@ class RegionState(object):
         if not normalized:
             return self
 
-        new_chunks = list(self.chunks)
-        changed = set()
+        changed = {}
         for offset, raw in normalized:
             cursor = 0
             while cursor < len(raw):
                 absolute = offset + cursor
                 chunk_index = absolute // self.chunk_size
                 in_chunk = absolute % self.chunk_size
-                count = min(len(raw) - cursor, len(new_chunks[chunk_index]) - in_chunk)
-                chunk = bytearray(new_chunks[chunk_index])
+                chunk = changed.get(chunk_index)
+                if chunk is None:
+                    chunk = changed[chunk_index] = bytearray(self.chunks[chunk_index])
+                count = min(len(raw) - cursor, len(chunk) - in_chunk)
                 chunk[in_chunk : in_chunk + count] = raw[cursor : cursor + count]
-                new_chunks[chunk_index] = bytes(chunk)
-                changed.add(chunk_index)
                 cursor += count
 
+        new_chunks = list(self.chunks)
         new_levels = [list(level) for level in self.levels]
-        for chunk_index in changed:
+        for chunk_index, chunk in changed.items():
+            new_chunks[chunk_index] = bytes(chunk)
             new_levels[0][chunk_index] = self._leaf_hash(
                 chunk_index, new_chunks[chunk_index]
             )

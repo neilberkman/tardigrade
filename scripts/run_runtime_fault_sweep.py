@@ -55,6 +55,9 @@ from recovery_state import (
     apply_interrupted_operation,
     merge_operation_traces,
 )
+from compact_trace import CompactTrace
+from compact_trace import configure_spill as configure_trace_spill
+from compact_trace import discard_spill as discard_trace_spill
 from recovery_checkpoint import (
     CheckpointCadence,
     json_digest,
@@ -132,6 +135,9 @@ except NameError:
 def _json_safe(value):
     if value is None or isinstance(value, (bool, float) + string_types):
         return value
+    if isinstance(value, CompactTrace):
+        # Expand one retained trace at a time while a checkpoint is written.
+        return list(value)
     if isinstance(value, integer_types):
         return int(value)
     if isinstance(value, dict):
@@ -24489,6 +24495,11 @@ def run_recovery_state_search():
         ),
         **shard_options
     )
+    # Recovery traces of later boots go to files and are reloaded on demand,
+    # so the search's memory does not grow with the number of boots. The
+    # explorer's own calibration trace was built above and stays in memory.
+    import tempfile as _tempfile
+    configure_trace_spill(_tempfile.mkdtemp(prefix='state-search-traces-'))
     checkpoint_path = get_optional_var('state_search_checkpoint', '').strip()
     partial_path = get_optional_var('state_search_partial_report', '').strip()
     resume_path = get_optional_var('state_search_resume', '').strip()
@@ -24515,7 +24526,7 @@ def run_recovery_state_search():
         if not cadence.due(now, len(explorer.results)):
             return
         begin_work('checkpoint')
-        checkpoint = explorer.checkpoint(inputs, elapsed_s)
+        checkpoint = explorer.checkpoint(inputs, elapsed_s, compact_traces=True)
         if checkpoint is not None:
             write_snapshot(checkpoint, elapsed_s, now)
 
@@ -24536,6 +24547,9 @@ def run_recovery_state_search():
                     restored = json.load(stream)
                     explorer.restore(restored, inputs)
                     cadence.write_s = float(restored.get('checkpoint_write_s', 0.0))
+                    # The explorer keeps its own compact traces; release the
+                    # loaded document instead of holding it for the search.
+                    restored = None
                 except ValueError as exc:
                     # Carry the named mismatch through the batch protocol even
                     # when renode-test suppresses the monitor's output.
@@ -24543,6 +24557,9 @@ def run_recovery_state_search():
                              'fault_injected': False, 'boot_outcome': 'infra_error',
                              'infrastructure_error': True, 'error': str(exc), 'signals': {}}]
         save_progress(explorer._prior_elapsed)
+    # The explorer normalizes its own copy. Keep this one, needed only by the
+    # final checkpoint, in column form for the rest of the search.
+    calibration_operations = CompactTrace(calibration_operations)
     samples = int(phase2_state_search.get('determinism_preflight', 0))
     coverage_cfg = globals().get('recovery_coverage_config') or {}
     coverage_parity_required = bool(
@@ -24606,7 +24623,7 @@ def run_recovery_state_search():
     if checkpoint_path and not explorer.plan_only:
         begin_work('checkpoint')
         assemble_started = clock()
-        checkpoint = explorer.checkpoint(inputs)
+        checkpoint = explorer.checkpoint(inputs, compact_traces=True)
         if checkpoint is not None:
             checkpoint['results'] = [dict(row) for row in checkpoint['results']]
         assemble_s = clock() - assemble_started
@@ -24755,7 +24772,10 @@ def _dispatch_fault_point(fp, ft, default_run_fn):
         return run_execute_fault(fp, fault_type='control')
     if ft == 'rs':
         try:
-            return run_recovery_state_search()
+            try:
+                return run_recovery_state_search()
+            finally:
+                discard_trace_spill()
         except Exception:
             import traceback as _traceback
             log('recovery state search failed:\n{}'.format(_traceback.format_exc()))

@@ -359,8 +359,10 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
             plan["deeper_counts"] = "not_estimated"
         return plan
 
-    def checkpoint(self, inputs, elapsed_s=None):
-        data = super(ShardedRecoveryStateExplorer, self).checkpoint(inputs, elapsed_s)
+    def checkpoint(self, inputs, elapsed_s=None, compact_traces=False):
+        data = super(ShardedRecoveryStateExplorer, self).checkpoint(
+            inputs, elapsed_s, compact_traces=compact_traces
+        )
         if data is not None:
             data["shard"] = {
                 "shard_index": self.shard_index, "shard_count": self.shard_count,

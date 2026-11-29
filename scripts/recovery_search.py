@@ -9,6 +9,7 @@ import binascii
 import copy
 import hashlib
 import heapq
+from array import array
 from bisect import bisect_left
 from collections import defaultdict, deque
 
@@ -20,6 +21,7 @@ from recovery_state import (
     apply_completed_operation,
     apply_interrupted_operation,
 )
+from compact_trace import CompactTrace, compact_trace, normalize_compact_trace
 
 
 class RecoverySearchError(ValueError):
@@ -355,9 +357,16 @@ def _recovery_exclusion(operation, kinds, flash_base, ranges):
     return None
 
 
+_FILTER_FIELDS = frozenset(("kind", "offset", "width", "erase_size"))
+
+
+def _operation_fields(operations, fields):
+    return operations.iter_fields(fields) if isinstance(operations, CompactTrace) else operations
+
+
 def _count_recovery_candidates(operations, kinds, flash_base, ranges):
     return sum(
-        1 for operation in operations
+        1 for operation in _operation_fields(operations, _FILTER_FIELDS)
         if _recovery_exclusion(operation, kinds, flash_base, ranges) is None
     )
 
@@ -904,7 +913,9 @@ def classify_trace_operation_tiers(
       - ``sub_tier = 0``: bulk page entry/exit anchors and stride samples
       - ``sub_tier = 1``: interior bulk data cuts
     """
-    ops = tuple(operations or ())
+    ops = tuple(_operation_fields(
+        operations or (), _FILTER_FIELDS.union(("tier_key", "region_tier"))
+    ))
     n = len(ops)
     if n == 0:
         return ()
@@ -1106,6 +1117,25 @@ def _completed_op_bytes(operation, erase_fill):
     return bytes(bytearray((fill_byte,) * size))
 
 
+_PREFIX_FIELDS = _FILTER_FIELDS.union(("region", "completed_value"))
+
+
+class _OperationTiers(object):
+    """Store tier classifications with one small index per operation."""
+
+    def __init__(self, tiers):
+        self._values = tuple(dict.fromkeys(tiers))
+        lookup = dict((tier, index) for index, tier in enumerate(self._values))
+        typecode = "B" if len(self._values) <= 256 else "I"
+        self._indexes = array(typecode, (lookup[tier] for tier in tiers))
+
+    def __len__(self):
+        return len(self._indexes)
+
+    def __getitem__(self, index):
+        return self._values[self._indexes[index]]
+
+
 class _PrefixWalker(object):
     """Fast random-access completed-prefix evaluator over an operation trace."""
 
@@ -1131,8 +1161,11 @@ class _PrefixWalker(object):
         writes = []
         clear_ranges = []
         has_marks = bool(state.uncorrectable_words)
-        for idx in range(start_idx, end_idx):
-            op = ops[idx]
+        if isinstance(ops, CompactTrace):
+            operations = ops.iter_fields(_PREFIX_FIELDS, start_idx, end_idx)
+        else:
+            operations = (ops[idx] for idx in range(start_idx, end_idx))
+        for op in operations:
             if op["kind"] == "erase":
                 erases += 1
             region_name = str(op.get("region", "nvm"))
@@ -1213,8 +1246,12 @@ class RecoveryStateExplorer(object):
     """
 
     _reuse_corpus_states = True
+    _PREFIX_WALKERS_RETAINED = 8
+    _PREFIX_WALKER_STRIDE = 512
 
-    _normalize_trace = staticmethod(normalize_trace)
+    # Retained traces are column-stored; each read returns an equal operation
+    # dictionary. See docs/writing-profiles.md "State search memory".
+    _normalize_trace = staticmethod(normalize_compact_trace)
 
     def __init__(
         self,
@@ -1351,7 +1388,10 @@ class RecoveryStateExplorer(object):
         )
         self._bf_tiers_cache = {}
         self._bf_schedule_cache = {}
+        # Number of filtered-out operations at the head of each schedule.
+        self._bf_excluded_counts = {}
         self._bf_walkers = {}
+        self._bf_walker_order = deque()
         self._bf_gen1_expanded = set()
         self._bf_gen1_trace_cursor = 0
         self._bf_starvation_active = False
@@ -2057,7 +2097,9 @@ class RecoveryStateExplorer(object):
                         trace_base = self._trace_bases.get(parent_id, state)
                         self._frames.append((parent_id, 0, trace_base, 0))
                         self._bf_schedule_cache.pop(parent_id, None)
+                        self._bf_excluded_counts.pop(parent_id, None)
                         self._bf_tiers_cache.pop(parent_id, None)
+                        self._drop_prefix_walker(parent_id)
 
     def _visit(self, parent, index, state):
         operations, prefix = self._source(parent)
@@ -2168,8 +2210,9 @@ class RecoveryStateExplorer(object):
             trailer_regions=self.trailer_regions,
             boundary_regions=self.boundary_regions,
         )
-        self._bf_tiers_cache[parent] = classified
-        return classified
+        tiers = _OperationTiers(classified)
+        self._bf_tiers_cache[parent] = tiers
+        return tiers
 
     def _cut_region_tier(self, parent, index):
         tiers = self._bf_trace_tiers(parent)
@@ -2180,7 +2223,8 @@ class RecoveryStateExplorer(object):
     def _cut_tier_key(self, parent, index):
         tiers = self._bf_trace_tiers(parent)
         if 0 <= index < len(tiers):
-            return (tiers[index][0], tiers[index][1])
+            rank, sub_tier, _ = tiers[index]
+            return (rank, sub_tier)
         return (2, 1)
 
     def _bf_schedule(self, parent, selected):
@@ -2192,19 +2236,21 @@ class RecoveryStateExplorer(object):
         if parent is None:
             eligible = [
                 idx
-                for idx, op in enumerate(operations)
+                for idx, op in enumerate(_operation_fields(operations, {"kind", "operation_index"}))
                 if (op["kind"], op["operation_index"]) in selected
             ]
-            ordered = tuple(
+            ordered = array(
+                "i",
                 sorted(
                     eligible,
                     key=lambda idx: (tiers[idx][0], tiers[idx][1], idx),
-                )
+                ),
             )
         else:
             excluded = []
             eligible = []
-            for idx, op in enumerate(operations):
+            erase_indices = set()
+            for idx, op in enumerate(_operation_fields(operations, _FILTER_FIELDS)):
                 if (
                     _recovery_exclusion(
                         op,
@@ -2217,13 +2263,17 @@ class RecoveryStateExplorer(object):
                     excluded.append(idx)
                 else:
                     eligible.append(idx)
-            ordered = tuple(excluded) + tuple(
+                    if op["kind"] == "erase":
+                        erase_indices.add(idx)
+            self._bf_excluded_counts[parent] = len(excluded)
+            ordered = array("i", excluded)
+            ordered.extend(
                 sorted(
                     eligible,
                     key=lambda idx: (
                         tiers[idx][0],
                         tiers[idx][1],
-                        0 if operations[idx].get("kind") == "erase" else 1,
+                        0 if idx in erase_indices else 1,
                         idx,
                     ),
                 )
@@ -2235,9 +2285,20 @@ class RecoveryStateExplorer(object):
         walker = self._bf_walkers.get(parent)
         if walker is None:
             operations, _ = self._source(parent)
-            walker = _PrefixWalker(base_state, operations, self.erase_fill)
+            walker = _PrefixWalker(
+                base_state, operations, self.erase_fill, stride=self._PREFIX_WALKER_STRIDE
+            )
             self._bf_walkers[parent] = walker
+            if len(self._bf_walkers) > self._PREFIX_WALKERS_RETAINED:
+                del self._bf_walkers[self._bf_walker_order.popleft()]
+        else:
+            self._bf_walker_order.remove(parent)
+        self._bf_walker_order.append(parent)
         return walker
+
+    def _drop_prefix_walker(self, parent):
+        if self._bf_walkers.pop(parent, None) is not None:
+            self._bf_walker_order.remove(parent)
 
     def _ensure_bf_gen1_state_map(self, selected):
         if self._bf_gen1_state_to_index is not None:
@@ -2820,7 +2881,7 @@ class RecoveryStateExplorer(object):
             self._site_drop_frame(frames, parent)
             self._site_frame_count = len(frames)
             self._site_base.pop(parent, None)
-            self._bf_walkers.pop(parent, None)
+            self._drop_prefix_walker(parent)
             if parent is not None and parent in self._parent_cov:
                 psig = self._parent_cov[parent]["entry"].get("coverage_signature", ())
                 if psig:
@@ -2855,16 +2916,9 @@ class RecoveryStateExplorer(object):
             if cursor >= len(schedule):
                 return (-2, int(parent))
             trace_index = schedule[cursor]
-            op = operations[trace_index]
-            if (
-                _recovery_exclusion(
-                    op,
-                    self.recovery_operation_kinds,
-                    self.flash_base,
-                    self.address_ranges,
-                )
-                is not None
-            ):
+            # The schedule lists every filtered-out operation first, so the
+            # cursor position answers the filter without reading the trace.
+            if cursor < self._bf_excluded_counts[parent]:
                 return (-1, int(parent), int(trace_index))
 
         cut_tier_rank, cut_sub_tier = self._cut_tier_key(parent, trace_index)
@@ -3118,17 +3172,7 @@ class RecoveryStateExplorer(object):
                 p_gen_key = "0"
                 p_tier = "metadata"
             else:
-                rem = [
-                    idx
-                    for idx in schedule[cursor:]
-                    if _recovery_exclusion(
-                        operations[idx],
-                        self.recovery_operation_kinds,
-                        self.flash_base,
-                        self.address_ranges,
-                    )
-                    is None
-                ]
+                rem = schedule[max(cursor, self._bf_excluded_counts[parent]):]
                 p_meta = self.results[parent].get("recovery_state_search") or {}
                 p_gen = int(p_meta.get("generation", 1))
                 t_gen = p_gen + 1
@@ -3510,7 +3554,13 @@ class RecoveryStateExplorer(object):
             raise RecoverySearchError("checkpoint must be a dict")
         self._deserialize_coverage_state(checkpoint)
 
-    def checkpoint(self, inputs, elapsed_s=None):
+    def checkpoint(self, inputs, elapsed_s=None, compact_traces=False):
+        """Return the resumable search state.
+
+        Traces are plain operation lists unless ``compact_traces`` is set, in
+        which case they stay ``CompactTrace`` objects for a writer that
+        expands one trace at a time.
+        """
         if self.plan_only or (not self._pending and not self._frames):
             return None
         snapshots = SnapshotWriter()
@@ -3520,7 +3570,11 @@ class RecoveryStateExplorer(object):
                   for parent, index, prefix, erases in self._frames]
         data = {
             "version": 1, "inputs": inputs, "results": self.results,
-            "recovery_traces": self._traces, "pending_visits": visits,
+            "recovery_traces": (
+                list(self._traces) if compact_traces
+                else [list(trace) for trace in self._traces]
+            ),
+            "pending_visits": visits,
             "computed_frontier": [[parent, index, snapshots.reference(state)]
                                   for (parent, index), state in self._computed_frontier.items()],
             "trace_queue": frames, "snapshots": snapshots.states, "chunks": snapshots.chunks,
@@ -3561,7 +3615,7 @@ class RecoveryStateExplorer(object):
         snapshots = restore_snapshots(checkpoint)
         self._chain_corpus_write = checkpoint.get("chain_corpus_write")
         self.results = checkpoint["results"]
-        self._traces = checkpoint["recovery_traces"]
+        self._traces = [compact_trace(trace) for trace in checkpoint["recovery_traces"]]
         self.summary = checkpoint["counters"]
         checkpoint_corpus = self.summary.get("corpus") or {}
         if checkpoint.get("corpus_replayed", checkpoint_corpus.get("entries_available")):
@@ -3596,7 +3650,9 @@ class RecoveryStateExplorer(object):
         self._resumed = True
         self._bf_tiers_cache = {}
         self._bf_schedule_cache = {}
+        self._bf_excluded_counts = {}
         self._bf_walkers = {}
+        self._bf_walker_order = deque()
         self._bf_gen1_state_to_index = None
         self._site_reset()
         if self.order == "write_site":
