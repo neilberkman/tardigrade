@@ -8,6 +8,19 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Failure explanations for boots that succeed and then fail an invariant,
+  state relation, semantic assertion or metadata-delta check. With no passing
+  sibling, the point is compared with the nearest cut whose findings or
+  persistent state differ, and `comparison_reference` records which comparison
+  was used. A differing span now lists every profile range that contains it in
+  `fields`. `examples/log_kv_recovery` reproduces a two-cut search in which
+  every finding boots normally. See `docs/failure-explanations.md`.
+- The `state_relations` invariant reports every violated relation of a result,
+  not only the first. A report written earlier records the first only, so a
+  reproducer bundle exported from such a row and checked now lists the other
+  relations under "observed failures not in the report row".
+- Failure explanation decodes a row's recorded pre-recovery state only when a
+  comparison needs it, so host memory no longer grows with the number of rows.
 - Recovery-state search now treats a recovery boot that completes before its
   deferred tracking address as an evaluated result with no candidate
   operations. Results and search summaries distinguish deferred gates reached

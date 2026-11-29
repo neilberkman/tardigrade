@@ -1915,6 +1915,8 @@ state_probe:
 
 The probe script must define `collect_state(bus, context) -> dict` or `probe(monitor) -> dict` (and optionally `describe_ranges(context) -> list[dict]` for failure explanations). At every probe stage (`"fault_snapshot"`, `"boot_cycle"`, `"post_boot"`, `"update_phase_post_boot"`, and offline `describe_ranges`), `context["boot_role"]` (along with `context["boot_phase"]`, `context["boot_generation"]`, `context["boot_source"]`, `context["is_computed_source"]`, `context["is_live_injection"]`, `context["preceding_cut"]`, `context["preceding_cuts"]`, and `context["reset_kind"]`, plus the matching probe module globals) describes the active boot's role. The returned state is available to assertions and invariants as `nvm_state`.
 
+`describe_ranges` entries name persistent address ranges with `name`, `start`, and `size` or `end`. Ranges may overlap; a differing span is reported with every range that contains it. See [Failure explanations](failure-explanations.md).
+
 ### Semantic assertions
 
 Path-based expectations over the probe output:
@@ -2044,6 +2046,11 @@ one tuple, and no duplicate tuples. Every operand must contain exactly one of
 values must not include a source. Missing paths and incompatible observed types
 are evaluation errors. Relations run for clean controls and faulted results;
 `when` skips a relation when its condition is false.
+
+Every violated relation is reported, one `invariant_violations` entry each, in
+declaration order. Relations are evaluated up to the first evaluation error: an
+error before any violation is reported as the evaluation error, and an error
+after one leaves the violations found so far.
 
 In a `multi_component` report, each combined result includes every component's
 observed semantic state and the aggregate relation finding includes component
