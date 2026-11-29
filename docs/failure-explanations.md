@@ -18,6 +18,15 @@ The second row is a boot that reaches the expected image and then fails the
 profile's checks, for example a record the interrupted operation never touched
 is missing after recovery.
 
+`tardigrade debug` prints the selected point's explanation when available and
+includes it as `failure_explanation` in the JSON written by `--output`. When
+debugging a state-search checkpoint, it uses the profile's
+`expect.control_outcome` to classify the selected result and its siblings,
+just as the audit does. New checkpoints retain the calibration operations and
+the comparison evidence exposed to the audit, including equivalent cuts
+found at the search limit. Older checkpoints can still be opened with the
+evidence they recorded.
+
 ## Fields
 
 | Field | Content |
@@ -108,6 +117,14 @@ are used as before.
 A later cut of a state search indexes the trace of its parent's recovery boot.
 The host does not have that trace, so for those points the differing ranges
 carry no `operation`. The cuts themselves are still resolved.
+
+For MRAM, relative calibration offsets are resolved against the selected
+backend's backing address. A mapped tracker declares it as `FlashBaseAddress`
+in the platform description. Direct MRAM memory can supply it through a
+single numeric `sysbus` registration. An explicit
+`memory.trace_address_map` takes precedence, including when the platform
+exposes an alias. If the platform does not identify an MRAM base, trace
+addressing uses the existing profile memory layout.
 
 ## Range names
 
