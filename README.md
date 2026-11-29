@@ -22,7 +22,7 @@ cd tardigrade
 
 ## Test your own firmware
 
-You need Python 3.10 or later and Renode 1.16.1 or 1.17.0. From the clone:
+You need Python 3.10 or later and Renode 1.17.1. From the clone:
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
