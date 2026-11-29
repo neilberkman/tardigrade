@@ -1,0 +1,476 @@
+# Copyright (c) 2026 Neil Berkman
+# SPDX-License-Identifier: Apache-2.0
+
+"""Compare a reproducer bundle's recovery boot with the report row it was exported from.
+
+A bundle carries this file under ``checks/scripts/`` together with the check
+modules it imports.  ``run.sh`` runs it after Renode has written
+``result.json``.  It evaluates the profile's invariants (state relations are
+one of them), semantic assertions and state-probe contract on the bundle's own
+observation with the functions the sweep uses, lists the failed memory checks
+the reproducer recorded, and compares all of them and the boot outcome with
+the failures the report row recorded.
+
+The exporter runs the same file with ``--dry-run`` to find out which of the
+profile's checks give the row's recorded result from the data a bundle
+observes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional
+
+# The check modules sit next to this file, in a checkout and in a bundle.
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+CHECKS_DIR_NAME = "checks"
+
+# Fields of a violation's details that say which rule failed, not what was read.
+_IDENTITY_DETAIL_FIELDS = ("relation", "group", "field", "path", "slot", "check")
+_MEMORY_CHECK_IDENTITY_FIELDS = ("index", "address", "op", "expected", "mask", "symbol", "image")
+# Signals of a sweep row that a bundle's recovery boot also records.
+BUNDLE_SIGNAL_FIELDS = ("success_checks", "matched_image", "matched_allowed_image")
+
+KIND_INVARIANT = "invariant"
+KIND_STATE_RELATION = "state_relation"
+KIND_SEMANTIC_ASSERTION = "semantic_assertion"
+KIND_SEMANTIC_OBSERVATION = "semantic_observation"
+KIND_MEMORY_CHECK = "memory_check"
+
+_KIND_LABELS = {
+    KIND_INVARIANT: "invariant",
+    KIND_STATE_RELATION: "state relation",
+    KIND_SEMANTIC_ASSERTION: "semantic assertion",
+    KIND_SEMANTIC_OBSERVATION: "semantic observation",
+    KIND_MEMORY_CHECK: "memory check",
+}
+
+
+def failure_key(failure: Dict[str, Any]) -> str:
+    """The identity two failures share when the same check failed."""
+    return json.dumps(
+        {name: value for name, value in failure.items() if name not in ("description", "observed")},
+        sort_keys=True,
+    )
+
+
+def evidence_key(failure: Dict[str, Any]) -> str:
+    """Identity plus the values the failed check read."""
+    return json.dumps(
+        {name: value for name, value in failure.items() if name != "description"},
+        sort_keys=True,
+    )
+
+
+def invariant_failures(violations: Any) -> List[Dict[str, Any]]:
+    failures: List[Dict[str, Any]] = []
+    for item in violations or ():
+        if not isinstance(item, dict):
+            continue
+        details = item.get("details") if isinstance(item.get("details"), dict) else {}
+        name = str(item.get("name") or "")
+        failure: Dict[str, Any] = {
+            "kind": KIND_STATE_RELATION if name == "state_relations" else KIND_INVARIANT,
+            "name": name,
+        }
+        finding = item.get("finding") or details.get("finding_code")
+        if finding:
+            failure["finding"] = str(finding)
+        for field in _IDENTITY_DETAIL_FIELDS:
+            value = details.get(field)
+            if isinstance(value, (str, int)) and not isinstance(value, bool):
+                failure[field] = value
+        issues = details.get("issues")
+        if isinstance(issues, list):
+            codes = sorted(
+                str(issue.get("finding_code"))
+                for issue in issues
+                if isinstance(issue, dict) and issue.get("finding_code")
+            )
+            if codes:
+                failure["issue_findings"] = codes
+        # A state relation's operands are defined by the profile; what other
+        # invariants put in their details is not compared.
+        for field in ("observed_operands", "observed_tuple"):
+            if name == "state_relations" and field in details:
+                failure["observed"] = details[field]
+        failure["description"] = str(item.get("description") or "")
+        failures.append(failure)
+    return failures
+
+
+def semantic_failures(row: Dict[str, Any]) -> List[Dict[str, Any]]:
+    failures: List[Dict[str, Any]] = []
+    for field, kind in (
+        ("semantic_assertion_failures", KIND_SEMANTIC_ASSERTION),
+        ("semantic_observation_failures", KIND_SEMANTIC_OBSERVATION),
+    ):
+        for item in row.get(field) or ():
+            if not isinstance(item, dict):
+                continue
+            failure: Dict[str, Any] = {"kind": kind}
+            for name in ("scope", "contract", "path", "expected"):
+                if item.get(name) is not None:
+                    failure[name] = item[name]
+            if "actual" in item:
+                failure["observed"] = item["actual"]
+            failure["description"] = "{} expected {!r}, got {!r}".format(
+                item.get("path"), item.get("expected"), item.get("actual")
+            )
+            failures.append(failure)
+    return failures
+
+
+def memory_check_failures(row: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Failed memory checks of a sweep row or of a bundle's result."""
+    signals = row.get("signals") if isinstance(row.get("signals"), dict) else {}
+    checks = row.get("failed_memory_checks")
+    if checks is None:
+        checks = signals.get("failed_memory_checks")
+    if checks is None:
+        observations = row.get("success_checks") or signals.get("success_checks")
+        observed = observations.get("memory_checks") if isinstance(observations, dict) else None
+        checks = [
+            check for check in observed or ()
+            if isinstance(check, dict) and not check.get("ok")
+        ]
+    failures: List[Dict[str, Any]] = []
+    for check in checks or ():
+        if not isinstance(check, dict):
+            continue
+        failure: Dict[str, Any] = {"kind": KIND_MEMORY_CHECK}
+        for name in _MEMORY_CHECK_IDENTITY_FIELDS:
+            if check.get(name) is not None:
+                failure[name] = check[name]
+        if check.get("error"):
+            failure["read_error"] = True
+        elif check.get("actual") is not None:
+            failure["observed"] = check["actual"]
+        failure["description"] = str(
+            check.get("summary")
+            or "actual {}".format(check.get("actual_hex", check.get("actual")))
+        )
+        failures.append(failure)
+    return failures
+
+
+def _is_unspecific_memory_failure(failure: Dict[str, Any]) -> bool:
+    return failure.get("kind") == KIND_MEMORY_CHECK and "index" not in failure and "address" not in failure
+
+
+def recorded_failures(row: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Every failure of one row that a bundle is asked to observe again."""
+    return (
+        invariant_failures(row.get("invariant_violations"))
+        + semantic_failures(row)
+        + memory_check_failures(row)
+    )
+
+
+def describe_failure(failure: Dict[str, Any]) -> str:
+    kind = _KIND_LABELS.get(str(failure.get("kind")), str(failure.get("kind")))
+    if failure.get("kind") == KIND_MEMORY_CHECK:
+        subject = "[{}] @ {}".format(failure.get("index"), failure.get("address"))
+        if failure.get("image"):
+            subject += " (image {})".format(failure["image"])
+    elif failure.get("kind") == KIND_STATE_RELATION:
+        subject = str(failure.get("relation") or failure.get("check") or failure.get("name"))
+    elif failure.get("kind") == KIND_INVARIANT:
+        subject = str(failure.get("name"))
+        if failure.get("check"):
+            subject += " ({})".format(failure["check"])
+        if failure.get("finding"):
+            subject += " [{}]".format(failure["finding"])
+    else:
+        subject = "{} {}".format(failure.get("scope"), failure.get("path"))
+    text = "{} {}".format(kind, subject)
+    if failure.get("description"):
+        text += ": " + str(failure["description"])
+    return text
+
+
+def _profile_view(config: Dict[str, Any], root: Path, invariants: List[str]) -> SimpleNamespace:
+    """The profile fields the sweep's check functions read, from a bundle's config."""
+    required_paths = config.get("state_probe_required_paths")
+    return SimpleNamespace(
+        invariants=list(invariants),
+        invariant_providers=list(config.get("invariant_providers") or ()),
+        invariant_config=config.get("invariant_config") or {},
+        ownership_plan=config.get("ownership_plan"),
+        memory=SimpleNamespace(
+            write_granularity=int(config.get("write_granularity") or 1),
+            slots={
+                name: SimpleNamespace(base=int(slot["base"]), size=int(slot["size"]))
+                for name, slot in (config.get("slots") or {}).items()
+            },
+        ),
+        success_criteria=SimpleNamespace(
+            boot_register_values=config.get("boot_register_values"),
+        ),
+        semantic_assertions=config.get("semantic_assertions") or {},
+        state_probe=(
+            SimpleNamespace(required_paths=list(required_paths))
+            if required_paths is not None else None
+        ),
+        resolve_path=lambda base, value: str(Path(base) / value),
+    )
+
+
+def bundle_observation(source: Dict[str, Any], inputs: Dict[str, Any]) -> Dict[str, Any]:
+    """What a bundle observes, taken from a bundle result or from a sweep row.
+
+    ``inputs`` are the row's identity and pre-fault state; they are not
+    observed again.  Everything else comes from ``source``.
+    """
+    source_signals = source.get("signals") if isinstance(source.get("signals"), dict) else {}
+    signals = {
+        name: source_signals[name]
+        for name in BUNDLE_SIGNAL_FIELDS
+        if source_signals.get(name) is not None
+    }
+    observation: Dict[str, Any] = {
+        "fault_at": inputs.get("fault_at", 0),
+        "fault_type": inputs.get("fault_type"),
+        "is_control": False,
+        "fault_injected": True,
+        "boot_outcome": source.get("observed_outcome", source.get("boot_outcome")),
+        "boot_slot": source.get("boot_slot"),
+        "signals": signals,
+    }
+    if inputs.get("operation_kind"):
+        observation["operation_kind"] = inputs["operation_kind"]
+    if isinstance(inputs.get("pre_state"), dict):
+        observation["pre_state"] = inputs["pre_state"]
+    for stage in ("semantic_state", "fault_semantic_state"):
+        if isinstance(source.get(stage), dict):
+            observation[stage] = source[stage]
+    return observation
+
+
+def evaluate_checks(
+    observation: Dict[str, Any],
+    config: Dict[str, Any],
+    root: Path,
+    *,
+    each_invariant: bool = False,
+) -> Dict[str, Any]:
+    """Run the configured checks on one observation.
+
+    With ``each_invariant`` every configured invariant is evaluated on its own
+    and reported under its name, whether or not the bundle will evaluate it.
+    """
+    from result_checks import (
+        _evaluate_invariants,
+        _evaluate_semantic_assertions,
+        _evaluate_state_probe_contract,
+    )
+
+    def run_invariants(names: List[str]) -> List[Dict[str, Any]]:
+        if not names:
+            return []
+        return _evaluate_invariants(
+            dict(observation),
+            _profile_view(config, root, names),
+            pre_state=observation.get("pre_state"),
+            repo_root=root,
+        )
+
+    profile = _profile_view(config, root, [])
+    assertion_failures, missing = _evaluate_semantic_assertions(observation, profile)
+    evaluated: Dict[str, Any] = {
+        "semantic_assertion_failures": assertion_failures,
+        "semantic_observation_failures": (
+            _evaluate_state_probe_contract(observation, profile) + missing
+        ),
+    }
+    if each_invariant:
+        evaluated["invariants"] = {
+            name: run_invariants([name]) for name in config.get("configured_invariants") or ()
+        }
+    else:
+        evaluated["invariant_violations"] = run_invariants(list(config.get("invariants") or ()))
+    return evaluated
+
+
+def observed_failures(result: Dict[str, Any], config: Dict[str, Any], root: Path) -> List[Dict[str, Any]]:
+    """Failures of a bundle run: evaluated checks plus the reproducer's memory checks."""
+    observation = bundle_observation(result, config.get("row_inputs") or {})
+    evaluated = evaluate_checks(observation, config, root)
+    result["invariant_violations"] = evaluated["invariant_violations"]
+    failures = invariant_failures(evaluated["invariant_violations"])
+    for field, enabled in (
+        ("semantic_assertion_failures", config.get("check_semantic_assertions")),
+        ("semantic_observation_failures", config.get("check_semantic_observations")),
+    ):
+        if enabled:
+            result[field] = evaluated[field]
+            failures += semantic_failures({field: evaluated[field]})
+    return failures + memory_check_failures(result)
+
+
+def compare_failures(
+    expected: List[Dict[str, Any]],
+    observed: List[Dict[str, Any]],
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Split failures into recurred, changed, missing and unrecorded.
+
+    ``changed`` holds recorded failures whose check failed again on other
+    values than the row recorded, each with the values seen as ``observed_now``.
+    """
+    pool: Dict[str, List[Dict[str, Any]]] = {}
+    for item in observed:
+        pool.setdefault(failure_key(item), []).append(item)
+    recurred: List[Dict[str, Any]] = []
+    changed: List[Dict[str, Any]] = []
+    missing: List[Dict[str, Any]] = []
+    unmatched: List[Dict[str, Any]] = []
+    # Pair equal values first so a changed value is reported only when no
+    # observed failure of that check has the recorded value.
+    for item in expected:
+        candidates = pool.get(failure_key(item)) or []
+        same = [other for other in candidates if evidence_key(other) == evidence_key(item)]
+        if same:
+            candidates.remove(same[0])
+            recurred.append(item)
+        else:
+            unmatched.append(item)
+    for item in unmatched:
+        candidates = pool.get(failure_key(item)) or []
+        if not candidates:
+            missing.append(item)
+            continue
+        other = candidates.pop(0)
+        if "observed" in item and "observed" in other:
+            changed.append(dict(item, observed_now=other["observed"], description_now=other.get("description")))
+        else:
+            recurred.append(item)
+    unrecorded = [item for items in pool.values() for item in items]
+    # A row that says only "one or more memory checks failed" is met by any
+    # failed memory check, and accounts for all of them.
+    unspecific = [item for item in missing if _is_unspecific_memory_failure(item)]
+    if unspecific and any(item.get("kind") == KIND_MEMORY_CHECK for item in unrecorded):
+        missing = [item for item in missing if not _is_unspecific_memory_failure(item)]
+        unrecorded = [item for item in unrecorded if item.get("kind") != KIND_MEMORY_CHECK]
+        recurred += unspecific
+    return {"recurred": recurred, "changed": changed, "missing": missing, "unrecorded": unrecorded}
+
+
+def verify_bundle(bundle: Path, out=sys.stdout) -> int:
+    meta = json.loads((bundle / "state" / "persistent_state.json").read_text(encoding="utf-8"))
+    result_path = bundle / "result.json"
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    config = meta.get("result_checks") or {}
+    expected = list(meta.get("expected_failures") or ())
+    problems: List[str] = []
+
+    observed_outcome = str(result.get("observed_outcome"))
+    report_outcome = str(meta.get("report_outcome") or observed_outcome)
+    if observed_outcome != report_outcome:
+        problems.append(
+            "observed outcome ({}) does not match report outcome ({})".format(
+                observed_outcome, report_outcome
+            )
+        )
+    if result.get("state_probe_error"):
+        problems.append("the state probe failed: {}".format(result["state_probe_error"]))
+
+    observed = observed_failures(result, config, bundle / CHECKS_DIR_NAME)
+    comparison = compare_failures(expected, observed)
+    if comparison["changed"]:
+        problems.append(
+            "{} recorded failure(s) recurred on other values".format(len(comparison["changed"]))
+        )
+    if comparison["missing"]:
+        problems.append(
+            "{} recorded failure(s) were not observed".format(len(comparison["missing"]))
+        )
+    if comparison["unrecorded"]:
+        problems.append(
+            "{} observed failure(s) are not in the report row".format(len(comparison["unrecorded"]))
+        )
+
+    reproduced = not problems
+    result["expected_failures"] = expected
+    result["recurred_failures"] = comparison["recurred"]
+    result["changed_failures"] = comparison["changed"]
+    result["missing_failures"] = comparison["missing"]
+    result["unrecorded_failures"] = comparison["unrecorded"]
+    result["unchecked_failures"] = list(meta.get("unchecked_failures") or ())
+    result["matches_report"] = reproduced
+    result_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    def emit(line: str) -> None:
+        out.write(line + "\n")
+
+    emit("Observed outcome: {}".format(observed_outcome))
+    emit("Expected outcome: {}".format(meta.get("expected_outcome") or "success"))
+    emit("Report outcome: {}".format(report_outcome))
+    for heading, items in (
+        ("Recorded failures observed again", comparison["recurred"]),
+        ("Recorded failures observed on other values", comparison["changed"]),
+        ("Recorded failures not observed", comparison["missing"]),
+        ("Observed failures not in the report row", comparison["unrecorded"]),
+    ):
+        emit("{} ({}):".format(heading, len(items)))
+        for item in items:
+            emit("  - " + describe_failure(item))
+            if "observed_now" in item:
+                emit("    recorded {}, observed {}".format(
+                    json.dumps(item.get("observed"), sort_keys=True),
+                    json.dumps(item["observed_now"], sort_keys=True),
+                ))
+    unchecked = result["unchecked_failures"]
+    if unchecked:
+        emit("Recorded failures this bundle does not check ({}):".format(len(unchecked)))
+        for item in unchecked:
+            emit("  - " + str(item))
+    skipped = list(config.get("skipped_checks") or ())
+    if skipped:
+        emit("Profile checks this bundle does not evaluate ({}):".format(len(skipped)))
+        for item in skipped:
+            emit("  - {}: {}".format(item.get("check"), item.get("reason")))
+    if reproduced:
+        emit("Reproduced: the report outcome and {} recorded failure(s) recurred.".format(
+            len(comparison["recurred"])
+        ))
+        return 0
+    out.flush()
+    sys.stderr.write("ERROR: not reproduced: {}\n".format("; ".join(problems)))
+    return 1
+
+
+def dry_run(bundle: Path, request_path: Path, out=sys.stdout) -> int:
+    """Evaluate every configured check on a recorded observation and print the results."""
+    request = json.loads(request_path.read_text(encoding="utf-8"))
+    evaluated = evaluate_checks(
+        request["observation"], request["config"], bundle / CHECKS_DIR_NAME,
+        each_invariant=True,
+    )
+    out.write(json.dumps(evaluated, sort_keys=True) + "\n")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "bundle", nargs="?", default=str(Path(__file__).resolve().parent.parent.parent),
+        help="bundle directory (default: the bundle this file is in)",
+    )
+    parser.add_argument("--dry-run", metavar="REQUEST_JSON", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    bundle = Path(args.bundle).resolve()
+    if args.dry_run:
+        return dry_run(bundle, Path(args.dry_run))
+    return verify_bundle(bundle)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

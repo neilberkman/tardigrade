@@ -7,12 +7,15 @@ post-sweep result validation logic.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from fault_classification import _effective_boot_result
 from fault_inject import FaultResult, decode_multi_fault_sequence
 from invariants import resolve_invariants, run_invariants
-from profile_loader import ProfileConfig
+
+if TYPE_CHECKING:
+    # Annotations only: a reproducer bundle carries this module without the loader.
+    from profile_loader import ProfileConfig
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
