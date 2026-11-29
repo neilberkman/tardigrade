@@ -8,6 +8,8 @@ from pathlib import Path
 import sys
 import xml.etree.ElementTree as ET
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -48,6 +50,65 @@ def test_nearest_passing_sibling_and_observed_byte_ranges(tmp_path):
         {"address": "0x00001002", "failing_hex": "0304", "passing_hex": "0900"},
         {"address": "0x00001007", "failing_hex": "00", "passing_hex": "ee"}]
     assert explanation["state_comparison"]["uncorrectable_only_in_failing"] == ["0x1008"]
+
+
+@pytest.mark.parametrize("backend", ["tracker", "mram"])
+def test_mram_writer_attribution_without_trace_address_map(tmp_path, backend):
+    from profile_loader import load_profile
+    from recovery_explanation import explain_recovery_failures
+    from trace_utils import flash_base_for_profile
+
+    platform = tmp_path / "mrampart.repl"
+    platform.write_text(
+        "other: Miscellaneous.MappedMRAMTracker @ sysbus 0x40000000\n"
+        "    FlashBaseAddress: 0x10200000\n"
+        "tracker: Miscellaneous.MappedMRAMTracker @ sysbus 0x40000100\n"
+        "    FlashBaseAddress: 0x10100000\n"
+        "mram: Memory.NVMemory @ sysbus 0x10100000\n"
+        "    Size: 0x10000\n",
+        encoding="utf-8",
+    )
+    parent = ROOT / "examples/log_kv_recovery/profile.yaml"
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(f"""
+base_profile: {parent}
+platform: {platform.name}
+flash_backend: sysbus.{backend}
+memory:
+  trace_address_map: []
+  slots:
+    exec: {{base: 0x10101000, size: 0x1000}}
+""", encoding="utf-8")
+    profile = load_profile(profile_path, repo_root=ROOT)
+    trace = tmp_path / "trace.csv"
+    trace.write_text("write_index,flash_offset,value,width\n1,0x1010,0xff,8\n", encoding="utf-8")
+    address = 0x10101010
+    failed = row(0, "no_boot", fault_snapshot=snapshot([(address, "ff")]))
+    passed = row(1, fault_snapshot=snapshot([]))
+    for item in (failed, passed):
+        item["fault_snapshot"]["identity_slot_base"] = "0x10101010"
+
+    explain_recovery_failures(
+        [failed, passed], profile.expect.control_outcome, None, ROOT,
+        trace_file=str(trace), flash_base=flash_base_for_profile(profile),
+    )
+    assert failed["failure_explanation"]["state_comparison"]["ranges"][0]["operation"] == {
+        "operation": "write", "operation_index": 0, "address": "0x10101010", "size": 8,
+    }
+
+    profile.memory.trace_address_map = [
+        {"offset_start": 0, "offset_end": 0x10000, "address_addend": 0x10100000},
+    ]
+    del failed["failure_explanation"]
+    assert flash_base_for_profile(profile) == 0
+    explain_recovery_failures(
+        [failed, passed], profile.expect.control_outcome, None, ROOT,
+        trace_file=str(trace), flash_base=flash_base_for_profile(profile),
+        trace_address_map=profile.memory.trace_address_map,
+    )
+    assert failed["failure_explanation"]["state_comparison"]["ranges"][0]["operation"] == {
+        "operation": "write", "operation_index": 0, "address": "0x10101010", "size": 8,
+    }
 
 
 def test_incomplete_snapshot_does_not_imply_equal_bytes(tmp_path):

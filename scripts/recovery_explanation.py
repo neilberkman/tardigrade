@@ -1182,7 +1182,7 @@ def explain_profile_recovery_failures(rows, profile, elf, root, **evidence):
         profile.expect.control_outcome or "success",
         elf,
         root,
-        flash_base=flash_base_for_profile(profile),
+        flash_base=flash_base_for_profile(profile, root),
         page_size=memory.page_size,
         write_granularity=memory.write_granularity,
         trace_address_map=memory.trace_address_map,

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import csv
 import os
+from pathlib import Path
+import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,17 +29,56 @@ MAX_EXACT_PROGRAM_WIDTH = 1 << 20
 SUPPORTED_WRITE_TRACE_WIDTHS = (1, 2, 4, 8, 16)
 
 
-def flash_base_for_profile(profile: Any) -> int:
+def _mram_trace_base(profile: Any, repo_root: Optional[Path]) -> Optional[int]:
+    platform = getattr(profile, "platform", None)
+    backend = str(getattr(profile, "flash_backend", None) or "").removeprefix("sysbus.")
+    if not platform or not backend:
+        return None
+
+    from peripheral_sources import strip_repl_comments
+    from profile_loader import _is_mram_backend, _read_repl_with_includes, _resolve_profile_input_path
+
+    profile_path = getattr(profile, "profile_path", None)
+    path = _resolve_profile_input_path(platform, repo_root=repo_root, profile_path=profile_path)
+    repl = strip_repl_comments(_read_repl_with_includes(path))
+    definitions = re.findall(
+        rf"^{re.escape(backend)}:[ \t]*(?:[\w.]+\.)?"
+        r"(MappedMRAMTracker|MRAMMemory|NVMemory)\b([^\n]*)((?:\n[ \t]+[^\n]*)*)",
+        repl,
+        re.MULTILINE,
+    )
+    if len(definitions) != 1:
+        return None
+    kind, registration, properties = definitions[0]
+    address = r"(0[xX][0-9a-fA-F]+|[0-9]+)"
+    if kind == "MappedMRAMTracker":
+        # The tracker's own registration is a control aperture.
+        bases = re.findall(rf"^[ \t]+FlashBaseAddress:[ \t]*{address}[ \t]*$", properties, re.MULTILINE)
+    else:
+        if kind == "NVMemory" and not _is_mram_backend(
+            platform, backend, getattr(profile, "extra_peripherals", None),
+            profile_path=profile_path, repo_root=repo_root,
+        ):
+            return None
+        bases = re.findall(rf"^[ \t]*@[ \t]*sysbus[ \t]+{address}[ \t]*$", registration)
+    return int(bases[0], 0) if len(bases) == 1 else None
+
+
+def flash_base_for_profile(profile: Any, repo_root: Optional[Path] = None) -> int:
     """Return the address corresponding to backend trace offset zero.
 
     Runtime flash traces are relative to the backing peripheral, not to the
-    first application slot.  The bootloader entry is the canonical backing
-    base for ordinary profiles.  Profiles with an explicit address map trace
-    shared backing offsets directly, so their unmapped fallback base is zero.
+    first application slot. Use a declared MRAM backend base when available;
+    otherwise retain the profile's legacy layout-based inference. Profiles
+    with an explicit address map retain a zero base for unmapped offsets.
     """
     memory = profile.memory
     if getattr(memory, "trace_address_map", None):
         return 0
+
+    mram_base = _mram_trace_base(profile, repo_root)
+    if mram_base is not None:
+        return mram_base
 
     candidates = [int(profile.bootloader_entry)]
     candidates.extend(int(slot.base) for slot in memory.slots.values())

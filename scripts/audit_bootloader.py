@@ -3020,7 +3020,7 @@ def _main_single() -> int:
                     "findings": [],
                 }
 
-        flash_base = flash_base_for_profile(profile)
+        flash_base = flash_base_for_profile(profile, repo_root)
         runtime_write_spans = load_normalized_write_spans(
             trace_file,
             flash_base,
