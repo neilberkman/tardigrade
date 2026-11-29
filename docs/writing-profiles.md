@@ -2407,6 +2407,24 @@ flash walk of 24,000 four-byte cuts, including identity calculation, measured
 27,779 computed states/second. Recovery boots, rather than identity hashing,
 remain the dominant cost.
 
+**Memory and disk space.** The search retains recovery traces for candidate
+computation and checkpoint resumption. It stores operations in typed columns
+with block-compressed stack contexts. During an audit, the columns of recovery
+traces with 8,192 or more operations go into temporary files. At most four of
+those traces have their columns loaded at once. The files are removed when the
+search returns. The search caches prefix states for up to eight traces and
+recomputes prefixes on cache misses.
+
+Budget memory for each concurrent Renode process. Allow a few GiB per process
+for the simulator, live trace capture, and boot work, plus space for the
+results, frontier, and scheduling indexes. The traces' operation data no
+longer has to fit into the same per-process memory budget. Checkpoint writes
+encode bounded batches into the existing JSON format. A checkpoint can reach
+several GiB on flash-copy workloads, so allow temporary storage for the trace
+files and for two checkpoint versions during replacement. A resume currently
+reads the whole checkpoint into memory before restoring the search, which can
+take substantially more RAM than the original search.
+
 New states are visited breadth-first by default (`state_search.order: breadth_first`): ascending first-cut index, then trace
 order for each boot. When recovery code coverage is enabled, `state_search.order: coverage_guided` can instead prioritize parent states whose recovery boots reached new or productive basic-block paths, and `state_search.max_boots_without_new_coverage` can stop the search after a configured number of consecutive recovery boots without new coverage (see [Recovery coverage](#recovery-coverage)). A newly booted state below the configured depth contributes
 its own recovery trace, so `max_cuts: 3` computes a third cut by the same rule.
