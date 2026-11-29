@@ -1050,6 +1050,115 @@ def _clone_for_strategy(
     return candidate, None
 
 
+def _trigger_dict(profile: ProfileConfig) -> Optional[Dict[str, Any]]:
+    trigger = profile.update_trigger
+    if trigger is None:
+        return None
+    return {"type": trigger.type, "slot": trigger.slot, **trigger.fields}
+
+
+def _load_address_dict(profile: ProfileConfig) -> Dict[str, str]:
+    return {
+        slot_name: "0x{:08X}".format(int(addr))
+        for slot_name, addr in profile.effective_image_load_addresses().items()
+    }
+
+
+def selected_trigger_record(summary: Any) -> Optional[Dict[str, Any]]:
+    """Return what a replay needs from a ``TriggerDiscoveryResult.to_summary()``.
+
+    The record names the strategy that discovery selected and repeats the
+    trigger, image load addresses and slot rewrite of that attempt, so a
+    replay can check that it derived the same initial state.  ``None`` means
+    the summary does not name a selected strategy.
+    """
+    if not isinstance(summary, dict):
+        return None
+    name = summary.get("selected_strategy")
+    if not isinstance(name, str) or not name:
+        return None
+    record: Dict[str, Any] = {"selected_strategy": name}
+    attempts = summary.get("attempts")
+    for attempt in attempts if isinstance(attempts, list) else []:
+        if (
+            isinstance(attempt, dict)
+            and attempt.get("selected")
+            and attempt.get("name") == name
+        ):
+            record["update_trigger"] = attempt.get("update_trigger")
+            record["image_load_addresses"] = attempt.get("image_load_addresses")
+    override = summary.get("geometry_override")
+    record["changed_slots"] = (
+        override.get("changed_slots") if isinstance(override, dict) else None
+    )
+    return record
+
+
+def apply_recorded_trigger(
+    profile: ProfileConfig,
+    repo_root: Path,
+    record: Dict[str, Any],
+) -> ProfileConfig:
+    """Rebuild the profile that discovery selected, without running Renode.
+
+    ``record`` comes from ``selected_trigger_record``.  The slot rewrite and
+    the strategy are derived again from the profile and its ELF exactly as
+    ``discover_update_trigger`` derives them, and the result is compared with
+    the record.  Raises ``ValueError`` when the strategy no longer exists for
+    this profile or derives a different trigger, load address or slot layout
+    than the one recorded.
+    """
+    name = str(record.get("selected_strategy") or "")
+    flash_map_check = validate_compiled_flash_map(profile, repo_root)
+    swap_algorithm = _detect_mcuboot_swap_algorithm(profile, repo_root)
+    base = profile
+    changed_slots = None
+    if flash_map_check.get("status") == "mismatch":
+        base, override, error = _clone_with_compiled_flash_map(profile, flash_map_check)
+        if base is None:
+            raise ValueError(
+                "cannot rewrite slots to the compiled flash map: {}".format(
+                    error or flash_map_check.get("reason")
+                )
+            )
+        changed_slots = (override or {}).get("changed_slots")
+    if "changed_slots" in record and (record["changed_slots"] or None) != (changed_slots or None):
+        raise ValueError(
+            "recorded slot rewrite {!r} differs from the rewrite derived now {!r}".format(
+                record["changed_slots"], changed_slots
+            )
+        )
+
+    if _detect_bootloader_family(base) == "mcuboot":
+        strategies = _build_mcuboot_strategies(base, repo_root, swap_algorithm=swap_algorithm)
+    else:
+        strategies = _build_strategies(base, repo_root)
+    strategy = next((item for item in strategies if item.name == name), None)
+    if strategy is None:
+        raise ValueError(
+            "recorded update trigger strategy {!r} is not one of {}".format(
+                name, ", ".join(item.name for item in strategies) or "(none)"
+            )
+        )
+    candidate, error = _clone_for_strategy(base, repo_root, strategy)
+    if candidate is None:
+        raise ValueError(
+            "recorded update trigger strategy {!r} cannot be applied: {}".format(name, error)
+        )
+    derived = {
+        "update_trigger": _trigger_dict(candidate),
+        "image_load_addresses": _load_address_dict(candidate),
+    }
+    for key, value in derived.items():
+        if key in record and record[key] != value:
+            raise ValueError(
+                "recorded {} {!r} differs from the value derived now {!r}".format(
+                    key, record[key], value
+                )
+            )
+    return candidate
+
+
 def _calibration_from_raw_data(profile: ProfileConfig, data: Dict[str, Any]) -> CalibrationResult:
     total_writes = _strict_nonnegative_counter(data, "total_writes")
     cap = int(profile.fault_sweep.max_writes_cap)
