@@ -41,12 +41,6 @@ def ordered_shards(reports):
         index, count = shard.get("shard_index"), shard.get("shard_count")
         if type(count) is not int or count < 2 or type(index) is not int or not 0 <= index < count:
             raise ValueError(f"invalid shard_index {index} for shard_count {count}")
-        search = ((report.get("summary") or {}).get("runtime_sweep") or {}).get("recovery_state_search") or {}
-        if (search.get("frontier_projection") or {}).get("complete") is False:
-            raise ValueError(
-                f"shard {index} has an incomplete frontier projection. "
-                "Resume with more budget or rerun the shard before merging."
-            )
         for field in INPUTS:
             value = shard.get(field)
             if field != "shard_count" and (not isinstance(value, str) or not value.strip()):
@@ -117,12 +111,16 @@ class RecordedSearch(RecoveryStateExplorer):
         self.checks = {}
         self.checks_by_state_cut = {}
         self.stops = {}
+        self.incomplete_frontier = {}
         roots = {}
         for report in reports:
             part = report["state_search_shard"]
             index = part["shard_index"]
             summary = report["summary"]["runtime_sweep"]["recovery_state_search"]
             reason = summary["stopped_reason"]
+            projection = summary.get("frontier_projection") or {}
+            if projection.get("complete") is False:
+                self.incomplete_frontier[index] = projection
             if reason != "complete":
                 if reason not in ("max_new_states", "max_wall_time_s", "coverage_plateau"):
                     raise ValueError(f"shard {index} has unknown stopped_reason {reason}")
@@ -260,6 +258,8 @@ class RecordedSearch(RecoveryStateExplorer):
         return self.trace_counts.get(identity, (0, 0))
 
     def _expand(self, frames, selected, counts, preview=False):
+        if preview:
+            self._merged_projection_steps += 1
         if self.order == "best_first":
             return super()._expand(frames, selected, counts, preview)
         parent, index, _, _ = frames.popleft()
@@ -273,6 +273,30 @@ class RecordedSearch(RecoveryStateExplorer):
                 self._expanded_signatures.add(psig)
         self._selected(op, parent is None, selected, counts)
         return parent, index, op["target"]
+
+    def _omitted_visits(self, reason, selected, summary):
+        self._merged_projection_steps = 0
+        candidates = 0
+        for visit in super()._omitted_visits(reason, selected, summary):
+            candidates += 1
+            yield visit
+        if self.incomplete_frontier and "frontier_projection" not in summary:
+            # The replay exhausted its recorded edges, but one or more shards
+            # stopped recording preview edges first.  Durable discovery edges
+            # are sufficient for every boot; preview-derived counters cover
+            # only the recorded prefix and therefore remain lower bounds.
+            stopped_reason = (
+                "time_limit"
+                if any(p.get("stopped_reason") == "time_limit"
+                       for p in self.incomplete_frontier.values())
+                else "step_limit"
+            )
+            summary["frontier_projection"] = {
+                "complete": False,
+                "stopped_reason": stopped_reason,
+                "expansion_steps": self._merged_projection_steps,
+                "candidates_examined": candidates,
+            }
 
     def _boot(self, state, chain, generation, operation=None, cross_check_ordinal=None):
         if state not in self.rows:

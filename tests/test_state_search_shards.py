@@ -138,14 +138,69 @@ def test_merge_generation_two_sample_ordinal_matches_single():
             assert merged["summary"]["runtime_sweep"]["recovery_state_search"] == summary
 
 
-def test_merge_refuses_truncated_frontier_evidence(monkeypatch):
+def test_merge_preserves_partial_frontier_contract(monkeypatch):
     import recovery_search
     from merge_state_search import merge_reports
 
     monkeypatch.setattr(recovery_search, "_FRONTIER_PROJECTION_MAX_STEPS", 1, raising=False)
-    reports = [model(i, limit=1) for i in range(4)]
-    with pytest.raises(ValueError, match="shard 0 has an incomplete frontier projection"):
-        merge_reports(reports)
+    reports = [model(i, limit=3) for i in range(4)]
+    merged = merge_reports(reports)
+    summary = merged["summary"]["runtime_sweep"]["recovery_state_search"]
+    booted = [
+        (
+            row["recovery_state_search"]["generation"],
+            row["recovery_state_search"]["state_identity"],
+            row["boot_outcome"],
+        )
+        for row in merged["runtime_sweep_results"]
+        if "recovery_state_search" in row
+    ]
+
+    # These are the booted rows produced by the same sharded search on the
+    # unbounded merger.  Only preview-derived accounting becomes a lower bound.
+    assert booted == [
+        (
+            1,
+            "b9445fb8eedfa0df8384c07955cd8c41a8500aa9a267e198ff06b3063b062cae",
+            "success",
+        ),
+        (
+            1,
+            "9a995cab65ca628de52a65144d12a6a55de5d5798c4326e0b4b0802e770d93d5",
+            "success",
+        ),
+        (
+            2,
+            "24d1762ede4da51b8898ce9cbebf53d0872138f5a9830dfab05dcc4527b0443d",
+            "success",
+        ),
+    ]
+    assert {
+        key: summary[key]
+        for key in (
+            "states_computed",
+            "states_booted",
+            "states_reused",
+            "recovery_operations_seen",
+            "recovery_operations_considered",
+            "states_excluded_by_max_new_states",
+            "unique_states_seen",
+        )
+    } == {
+        "states_computed": 5,
+        "states_booted": 3,
+        "states_reused": 0,
+        "recovery_operations_seen": 5,
+        "recovery_operations_considered": 3,
+        "states_excluded_by_max_new_states": 2,
+        "unique_states_seen": 5,
+    }
+    assert summary["frontier_projection"] == {
+        "complete": False,
+        "stopped_reason": "step_limit",
+        "expansion_steps": 1,
+        "candidates_examined": 2,
+    }
 
 
 def test_one_runner_wall_limit_makes_union_incomplete():

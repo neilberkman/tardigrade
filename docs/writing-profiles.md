@@ -2581,10 +2581,13 @@ digests, Tardigrade commit, running Renode build and shard count. It requires
 one report per index and rejects conflicting outcomes for a persistent state.
 It follows the recorded candidate edges using the configured order, restores
 equivalent chains and applies the original state budget to the union.
-It rejects a shard with `frontier_projection.complete: false` because some
-candidate edges are missing. Continue or rerun that shard until its report
-has sufficient frontier evidence. Resumed shards still require matching
-cumulative budgets.
+Durable shard evidence includes every candidate edge that led to a boot, so a
+shard with `frontier_projection.complete: false` can still be merged. The
+merger reconstructs booted rows and applies the global budget from those
+edges. Its merged `frontier_projection` is also incomplete, and its projected
+state, operation, reuse and equivalence counters are lower bounds over the
+recorded prefix. Candidate snapshots are not retained. Resumed shards still
+require matching cumulative budgets.
 `summary.runtime_sweep.recovery_state_search` contains the search counts.
 The merged main runtime sweep includes one copy of the ordinary points.
 The output records which shards hit a bound in
