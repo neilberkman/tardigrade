@@ -176,6 +176,7 @@ def test_dispatch_export_repro_forwards_positional_and_flag_arguments(cli, tmp_p
         "3,0",
         "--profile", str(profile),
         "--output", str(output),
+        "--include-firmware",
         "--renode-test", "my-renode",
         "--timeout", "90",
     ]) == 0
@@ -188,6 +189,7 @@ def test_dispatch_export_repro_forwards_positional_and_flag_arguments(cli, tmp_p
             "--point", "3,0",
             "--profile", str(profile.resolve()),
             "--output", str(output.resolve()),
+            "--include-firmware",
         ],
         "tardigrade export-repro",
     )]

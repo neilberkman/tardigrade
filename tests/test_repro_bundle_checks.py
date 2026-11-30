@@ -232,7 +232,13 @@ def relation_bundle(tmp_path):
     assert row["boot_outcome"] == "success"
     assert [item["details"]["relation"] for item in row["invariant_violations"]] == ["same_epoch"]
     bundle = tmp_path / "bundle"
-    export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
+    export_reproducer(
+        report=report,
+        state=state_id[:12],
+        output=bundle,
+        include_firmware=True,
+        repo_root=ROOT,
+    )
     return bundle, _fake_renode(tmp_path)
 
 
@@ -288,7 +294,13 @@ def test_bundle_fails_on_a_failure_the_row_did_not_record(tmp_path):
         annotate=False,
     )
     bundle = tmp_path / "bundle"
-    export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
+    export_reproducer(
+        report=report,
+        state=state_id[:12],
+        output=bundle,
+        include_firmware=True,
+        repo_root=ROOT,
+    )
     meta = json.loads((bundle / "state/persistent_state.json").read_text(encoding="utf-8"))
     assert meta["expected_failures"] == []
     assert meta["result_checks"]["invariants"] == ["state_relations"]
@@ -313,7 +325,13 @@ def test_bundle_evaluates_a_relation_on_the_state_at_the_fault(tmp_path):
     assert [item.get("semantic_state_stage") for item in row["invariant_violations"]] == ["fault_snapshot"]
     report.write_text(json.dumps(data), encoding="utf-8")
     bundle = tmp_path / "bundle"
-    export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
+    export_reproducer(
+        report=report,
+        state=state_id[:12],
+        output=bundle,
+        include_firmware=True,
+        repo_root=ROOT,
+    )
     # The recovery repairs the epochs; the failure is in the state before it ran.
     run = _run_bundle(bundle, _fake_renode(tmp_path), RECOVERY_REPAIRS_EPOCH="1")
     assert run.returncode == 0, run.stdout
@@ -368,7 +386,13 @@ def test_a_row_whose_boot_cycles_all_left_the_same_state_is_checked(tmp_path):
                "semantic_state": {"a": {"epoch": 2}, "b": {"epoch": 1}}} for index in range(3)]
     report, state_id = _write_report(tmp_path, profile, row_overrides={"boot_cycles": cycles})
     bundle = tmp_path / "bundle"
-    export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
+    export_reproducer(
+        report=report,
+        state=state_id[:12],
+        output=bundle,
+        include_firmware=True,
+        repo_root=ROOT,
+    )
     meta = json.loads((bundle / "state/persistent_state.json").read_text(encoding="utf-8"))
     assert meta["result_checks"]["invariants"] == ["state_relations"]
     assert [item["relation"] for item in meta["expected_failures"]] == ["same_epoch"]

@@ -128,6 +128,7 @@ class LicenseDecision:
     redistributable: bool
     license_spdx: str
     reason: str
+    firmware_inclusion_allowed: bool = False
     fetch_and_build_script: str | None = None
     target_source: dict[str, Any] | None = None
 
@@ -257,7 +258,7 @@ def resolve_export_target(
 def _is_license_allowed(spdx_expr: str, policy_decisions: dict[str, str]) -> bool:
     expr = str(spdx_expr or "").strip()
     if not expr:
-        return True
+        return False
     if expr in policy_decisions:
         return policy_decisions[expr] == "allow"
     if PROHIBITED_LICENSE_TOKEN_RE.search(expr):
@@ -537,26 +538,19 @@ def classify_target_license(
     policy_decisions = load_license_policy()
     provenance = resolve_upstream_provenance(target, report_data, raw_profile, repo_root)
 
-    declared_licenses: list[str] = []
+    target_source = getattr(target.profile, "target_source", None)
+    profile_license = getattr(target_source, "license", None)
+    declared_licenses = [profile_license] if profile_license else []
     for obj in (report_data, raw_profile):
         if not isinstance(obj, dict):
             continue
-        for key in ("license", "license_spdx"):
-            val = obj.get(key)
-            if isinstance(val, str) and val.strip():
-                declared_licenses.append(val.strip())
         ts = obj.get("target_source")
         if isinstance(ts, dict):
-            for key in ("license", "license_spdx"):
-                val = ts.get(key)
-                if isinstance(val, str) and val.strip():
-                    declared_licenses.append(val.strip())
-        bl = obj.get("bootloader")
-        if isinstance(bl, dict):
-            for key in ("license", "license_spdx"):
-                val = bl.get(key)
-                if isinstance(val, str) and val.strip():
-                    declared_licenses.append(val.strip())
+            val = ts.get("license")
+            if isinstance(val, str) and val.strip():
+                declared_licenses.append(val.strip())
+
+    declared_license = declared_licenses[0] if declared_licenses else None
 
     target_name_low = str(provenance.get("name") or target.profile.name).strip().lower()
     profile_name_low = target.profile.name.strip().lower()
@@ -573,18 +567,14 @@ def classify_target_license(
             known_entry = entry
             break
 
-    if known_entry is not None and not declared_licenses:
-        declared_licenses.append(known_entry["license_spdx"])
-
-    # Also scan ELF/image files and any adjacent LICENSE/COPYING file for GPL/prohibited markers
+    # Scan all images that can contribute bytes to the persistent snapshot.
     file_markers: list[str] = []
-    files_to_check = [target.elf_path]
-    for img_path_str in target.profile.images.values():
-        try:
-            resolved_img = Path(target.profile.resolve_path(repo_root, img_path_str))
-            files_to_check.append(resolved_img)
-        except Exception:
-            pass
+    image_sets = [target.profile.images, *(phase.start_images for phase in target.profile.update_sequence or ())]
+    files_to_check = dict.fromkeys([
+        target.elf_path,
+        *(Path(target.profile.resolve_path(repo_root, path)).resolve()
+          for images in image_sets for path in images.values()),
+    ])
     for check_path in files_to_check:
         marker = _detect_file_gpl_or_prohibited(check_path)
         if marker:
@@ -596,12 +586,30 @@ def classify_target_license(
                 if adj_marker:
                     file_markers.append(f"{adj_lic.name} ({adj_marker})")
 
-    license_spdx = declared_licenses[0] if declared_licenses else "Apache-2.0"
-    is_allowed = all(_is_license_allowed(lic, policy_decisions) for lic in declared_licenses)
+    license_spdx = declared_license or "NOASSERTION"
+    declared_denial = next(
+        (lic for lic in declared_licenses if not _is_license_allowed(lic, policy_decisions)),
+        None,
+    )
+    known_denial = known_entry["license_spdx"] if known_entry is not None else None
+
+    undeclared = (
+        "Target license was not declared. Set target_source.license in the profile "
+        "to the SPDX expression for the target firmware."
+    )
+    reasons = [undeclared] if license_spdx == "NOASSERTION" else []
     if file_markers:
-        is_allowed = False
-        if license_spdx == "Apache-2.0":
-            license_spdx = file_markers[0]
+        reasons.append(f"Prohibited license marker found in {file_markers[0]}.")
+    if declared_denial:
+        reasons.append(
+            f"Export policy does not permit binary redistribution under the declared license "
+            f"{declared_denial}."
+        )
+    elif known_denial:
+        reasons.append(
+            f"Export policy recognizes this target as {known_denial} and does not permit "
+            "binary redistribution."
+        )
 
     exec_img_name = (
         Path(target.profile.images["exec"]).name if "exec" in target.profile.images else None
@@ -610,9 +618,10 @@ def classify_target_license(
         Path(target.profile.images["staging"]).name if "staging" in target.profile.images else None
     )
 
-    if not is_allowed:
+    fetch_script = None
+    if declared_denial or known_denial or file_markers:
         if known_entry and known_entry.get("recipe") == "wolfboot":
-            script_text = _render_wolfboot_fetch_and_build_script(
+            fetch_script = _render_wolfboot_fetch_and_build_script(
                 elf_rel_name=target.elf_path.name,
                 exec_img_rel_name=exec_img_name,
                 staging_img_rel_name=staging_img_name,
@@ -622,46 +631,13 @@ def classify_target_license(
                 submodule_commit=known_entry["submodule_commit"],
                 shipped_config=known_entry["shipped_config"],
             )
-            return LicenseDecision(
-                redistributable=False,
-                license_spdx=license_spdx,
-                reason=f"license {license_spdx} forbids binary redistribution; generated fetch_and_build.sh from pinned sources",
-                fetch_and_build_script=script_text,
-                target_source=provenance,
-            )
 
-        repo_url = provenance.get("repository") or (known_entry or {}).get("repository") or ""
-        commit_sha = provenance.get("commit") or (known_entry or {}).get("commit") or ""
-        raw_ts = (
-            (raw_profile or {}).get("target_source")
-            if isinstance((raw_profile or {}).get("target_source"), dict)
-            else {}
-        )
-        build_cmd = raw_ts.get("build_command") if isinstance(raw_ts, dict) else None
-        if repo_url and commit_sha and commit_sha != "unknown" and (not known_entry or known_entry.get("recipe") != "none"):
-            script_text = _render_generic_pinned_fetch_and_build_script(
-                target_name=provenance.get("name", target.profile.name),
-                repository=repo_url,
-                commit=commit_sha,
-                elf_rel_name=target.elf_path.name,
-                build_command=str(build_cmd) if build_cmd else None,
-            )
-            return LicenseDecision(
-                redistributable=False,
-                license_spdx=license_spdx,
-                reason=f"license {license_spdx} forbids binary redistribution; generated fetch_and_build.sh from pinned sources",
-                fetch_and_build_script=script_text,
-                target_source=provenance,
-            )
-
-        raise ExportReproError(
-            f"cannot export target {target.profile.name!r}: third-party license {license_spdx!r} "
-            "forbids redistribution and no pinned upstream source repository/commit build script is available"
-        )
-
-    # Permissive target: check if it also has a pinned target_source / build script (e.g. zephyr_external_nvm)
-    fetch_script = None
-    if provenance.get("repository") and provenance.get("commit") and provenance["commit"] != "unknown":
+    if (
+        fetch_script is None
+        and provenance.get("repository")
+        and provenance.get("commit") not in (None, "unknown")
+        and (known_entry is None or known_entry.get("recipe") != "none")
+    ):
         fetch_script = _render_generic_pinned_fetch_and_build_script(
             target_name=provenance.get("name", target.profile.name),
             repository=provenance["repository"],
@@ -669,10 +645,20 @@ def classify_target_license(
             elf_rel_name=target.elf_path.name,
         )
 
+    redistributable = bool(
+        declared_licenses and not declared_denial and not known_denial and not file_markers
+    )
+    firmware_inclusion_allowed = not declared_denial and not known_denial and not file_markers
+    if redistributable:
+        reasons.append(f"Export policy permits binary redistribution under {license_spdx}.")
+    elif not firmware_inclusion_allowed and fetch_script is None:
+        reasons.append("Supply the original firmware files locally. No pinned source build recipe is available.")
+
     return LicenseDecision(
-        redistributable=True,
+        redistributable=redistributable,
         license_spdx=license_spdx,
-        reason=f"permissive license ({license_spdx}) permits bundling artifacts",
+        reason=" ".join(reasons),
+        firmware_inclusion_allowed=firmware_inclusion_allowed,
         fetch_and_build_script=fetch_script,
         target_source=provenance,
     )
@@ -2078,10 +2064,26 @@ def _slot_scrub_extent(
     return extent, "image_extent"
 
 
+def bundle_firmware_sources(target: DebugTarget, repo_root: Path) -> dict[str, Path]:
+    """Map firmware paths in the bundle to the original local inputs."""
+    sources = [target.elf_path.resolve()]
+    sources.extend(
+        Path(target.profile.resolve_path(repo_root, path)).resolve()
+        for path in target.profile.images.values()
+    )
+    files: dict[str, Path] = {}
+    for source in sources:
+        relative = f"firmware/{source.name}"
+        if relative in files and files[relative] != source:
+            raise ExportReproError(f"multiple firmware inputs have the bundle path {relative!r}")
+        files[relative] = source
+    return files
+
+
 def _build_recovery_config_dict(
     target: DebugTarget,
     state: ReconstructedState,
-    license_decision: LicenseDecision,
+    firmware_bundled: bool,
     repo_root: Path,
 ) -> tuple[dict[str, Any], bytes, list[dict[str, Any]]]:
     """Return (recovery_config_dict, final_state_bytes, scrubbed_code_regions)."""
@@ -2162,9 +2164,9 @@ def _build_recovery_config_dict(
 
     scrubbed_regions: list[dict[str, Any]] = []
     final_bytes = bytearray(state.nvm_bytes)
-    if not license_decision.redistributable:
-        # Scrub bootloader code region and application slot regions from persistent_state.bin
-        # so zero bytes of non-redistributable object code are stored in the bundle.
+    if not firmware_bundled:
+        # Scrub bootloader code and application images from persistent_state.bin.
+        # The runner restores these ranges from the required local firmware.
         erase_fill = int(mem.erase_fill) if mem.erase_fill is not None else 0xFF
         code_spans: list[tuple[str, int, int, str]] = []
         if prof.bootloader_region is not None:
@@ -2224,6 +2226,10 @@ def _build_recovery_config_dict(
 
     recovery_cfg: dict[str, Any] = {
         "bootloader_elf": elf_rel,
+        "bootloader_sha256": (
+            hashlib.sha256(target.elf_path.read_bytes()).hexdigest()
+            if target.elf_path.is_file() else None
+        ),
         "bootloader_entry": f"0x{int(prof.bootloader_entry):08X}",
         "sram_start": f"0x{int(mem.sram_start):08X}",
         "sram_end": f"0x{int(mem.sram_end):08X}",
@@ -3278,8 +3284,8 @@ def _render_run_sh(
     *,
     renode_version: str,
     has_fetch_script: bool,
-    redistributable: bool,
     elf_rel_path: str,
+    firmware_files: dict[str, str | None],
     needs_checker: bool = False,
 ) -> str:
     lines = [
@@ -3342,13 +3348,38 @@ def _render_run_sh(
     ]
     if has_fetch_script:
         lines.extend([
-            f'if [[ ! -f "${{SCRIPT_DIR}}/{elf_rel_path}" ]]; then',
+            f"if [[ ! -f {shlex.quote(elf_rel_path)} ]]; then",
             '    if [[ -x "${SCRIPT_DIR}/fetch_and_build.sh" ]]; then',
             '        "${SCRIPT_DIR}/fetch_and_build.sh"',
             "    fi",
             "fi",
             "",
         ])
+    for path in firmware_files:
+        lines.extend([
+            f"if [[ ! -f {shlex.quote(path)} ]]; then",
+            f"    echo {shlex.quote(f'ERROR: Missing {path}. See README.md for required firmware.')} >&2",
+            "    exit 1",
+            "fi",
+        ])
+        expected_sha = firmware_files[path]
+        if expected_sha:
+            lines.extend([
+                f"EXPECTED_SHA256={shlex.quote(expected_sha.lower())}",
+                "if command -v sha256sum >/dev/null 2>&1; then",
+                f"    ACTUAL_SHA256=\"$(sha256sum {shlex.quote(path)} | awk '{{print $1}}')\"",
+                "elif command -v shasum >/dev/null 2>&1; then",
+                f"    ACTUAL_SHA256=\"$(shasum -a 256 {shlex.quote(path)} | awk '{{print $1}}')\"",
+                "else",
+                "    echo 'ERROR: sha256sum or shasum is required to verify firmware.' >&2",
+                "    exit 1",
+                "fi",
+                "if [[ \"${ACTUAL_SHA256,,}\" != \"${EXPECTED_SHA256}\" ]]; then",
+                f"    echo {shlex.quote(f'ERROR: SHA-256 mismatch for {path}.')} >&2",
+                "    exit 1",
+                "fi",
+            ])
+    lines.append("")
     lines.extend([
         'if [[ "${MODE}" == "auto" ]]; then',
         '    if [[ -n "${RENODE_BIN}" ]]; then',
@@ -3467,6 +3498,8 @@ def _render_readme_md(
     report_outcome: str,
     repl_files: list[Path],
     peripheral_files: list[Path],
+    firmware_bundled: bool = False,
+    firmware_files: dict[str, str | None] | None = None,
     final_state_sha256: str | None = None,
     fully_specified: bool | None = None,
     specified_regions: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
@@ -3499,13 +3532,36 @@ def _render_readme_md(
         lines.append(f"- **Upstream Target**: `{upstream_name}` ({upstream_repo})")
     else:
         lines.append(f"- **Upstream Target**: `{upstream_name}`")
+    if firmware_bundled and license_decision.redistributable:
+        firmware_status = "bundled"
+    elif firmware_bundled:
+        firmware_status = "bundled at explicit request; no redistribution permission asserted"
+    else:
+        firmware_status = "firmware files omitted; supply locally"
     lines.extend([
         f"- **Upstream Commit**: `{upstream_commit}`",
         f"- **Renode Version**: `{renode_version}`",
-        f"- **Target License**: `{license_decision.license_spdx}` ({'bundled' if license_decision.redistributable else 'fetched & built from pinned sources; binaries not bundled'})",
+        f"- **Target License**: `{license_decision.license_spdx}` ({firmware_status})",
+        "",
+        license_decision.reason,
         "",
         "## Quick Start",
         "",
+    ])
+    if firmware_files:
+        if not firmware_bundled:
+            lines.extend(["Place the original firmware at these paths relative to the bundle root.", ""])
+            if license_decision.fetch_and_build_script:
+                lines.extend(["`fetch_and_build.sh` can build firmware from pinned sources.", ""])
+        for path, digest in firmware_files.items():
+            checksum = (
+                f"SHA-256 `{digest}`"
+                if digest
+                else "SHA-256 unavailable because the source file was absent at export"
+            )
+            lines.append(f"- `{path}` ({checksum})")
+        lines.append("")
+    lines.extend([
         "Run with Docker (default, requires only Docker and no Tardigrade checkout):",
         "",
         "```sh",
@@ -3684,12 +3740,10 @@ def _render_readme_md(
         "- `peripherals/`: " + ", ".join(f"`{p.name}`" for p in peripheral_files),
         "- `state/persistent_state.bin` & `state/persistent_state.json`: Reconstructed persistent memory image and uncorrectable/torn word marks",
     ])
-    if not license_decision.redistributable:
-        lines.append("- `fetch_and_build.sh`: Fetches and builds the target from pinned upstream sources before running")
-    elif license_decision.fetch_and_build_script:
-        lines.append("- `firmware/` & `fetch_and_build.sh`: Bundled firmware artifacts plus optional rebuild script from pinned upstream sources")
-    else:
+    if firmware_bundled:
         lines.append("- `firmware/`: Bundled bootloader ELF and slot images")
+    if license_decision.fetch_and_build_script:
+        lines.append("- `fetch_and_build.sh`: Builds firmware from pinned upstream sources")
     return "\n".join(lines) + "\n"
 
 
@@ -3744,6 +3798,7 @@ def export_reproducer(
     elf: Path | None = None,
     output: Path | None = None,
     archive: bool = False,
+    include_firmware: bool = False,
     renode_test: str = DEFAULT_RENODE_TEST,
     renode_version: str | None = None,
     timeout: int = 300,
@@ -3781,6 +3836,7 @@ def export_reproducer(
             bundle_checks=bundle_checks,
             output=output,
             archive=archive,
+            include_firmware=include_firmware,
             renode_test=renode_test,
             renode_version=renode_version,
             timeout=timeout,
@@ -3796,6 +3852,7 @@ def _export_resolved_reproducer(
     bundle_checks: BundleChecks,
     output: Path | None,
     archive: bool,
+    include_firmware: bool,
     renode_test: str,
     renode_version: str | None,
     timeout: int,
@@ -3817,6 +3874,8 @@ def _export_resolved_reproducer(
             raw_profile = {}
 
     license_decision = classify_target_license(target, report_data, raw_profile, repo_root)
+    firmware_bundled = include_firmware and license_decision.firmware_inclusion_allowed
+    firmware_sources = bundle_firmware_sources(target, repo_root)
     provenance = license_decision.target_source or resolve_upstream_provenance(
         target, report_data, raw_profile, repo_root
     )
@@ -3882,17 +3941,9 @@ def _export_resolved_reproducer(
             shutil.copy2(cs_file, peripherals_dir / cs_file.name)
         bundle_checks.install(bundle_dir)
 
-        if license_decision.redistributable:
-            shutil.copy2(target.elf_path, firmware_dir / target.elf_path.name)
-            for _slot_name, img_rel in target.profile.images.items():
-                img_src = Path(target.profile.resolve_path(repo_root, img_rel)).resolve()
-                if img_src.is_file():
-                    marker = _detect_file_gpl_or_prohibited(img_src)
-                    if marker:
-                        raise ExportReproError(
-                            f"cannot bundle image {img_src.name}: prohibited license ({marker})"
-                        )
-                    shutil.copy2(img_src, firmware_dir / img_src.name)
+        if firmware_bundled:
+            for path, source in firmware_sources.items():
+                shutil.copy2(source, bundle_dir / path)
 
         if license_decision.fetch_and_build_script:
             fetch_sh = bundle_dir / "fetch_and_build.sh"
@@ -3902,8 +3953,13 @@ def _export_resolved_reproducer(
         recovery_cfg, final_state_bytes, scrubbed_regions = _build_recovery_config_dict(
             target,
             reconstructed,
-            license_decision,
+            firmware_bundled,
             repo_root,
+        )
+        firmware_files = {recovery_cfg["bootloader_elf"]: recovery_cfg["bootloader_sha256"]}
+        firmware_files.update(
+            (image["file"], image["sha256"])
+            for image in recovery_cfg["images"].values()
         )
         final_state_sha256 = hashlib.sha256(final_state_bytes).hexdigest().lower()
 
@@ -3938,9 +3994,8 @@ def _export_resolved_reproducer(
                     "size": int(sreg["size"]),
                     "fill": sreg.get("fill", "0xFF"),
                     "reason": (
-                        f"scrubbed to {sreg.get('fill', '0xFF')} because target license "
-                        f"({license_decision.license_spdx}) forbids binary redistribution; "
-                        "populated at runtime from fetch_and_build.sh"
+                        f"scrubbed to {sreg.get('fill', '0xFF')} because binary redistribution "
+                        "was not authorized; populated at runtime from local firmware"
                     ),
                 }
                 for sreg in scrubbed_regions
@@ -3993,8 +4048,14 @@ def _export_resolved_reproducer(
             "license": {
                 "spdx": license_decision.license_spdx,
                 "redistributable": license_decision.redistributable,
+                "firmware_inclusion_allowed": license_decision.firmware_inclusion_allowed,
+                "firmware_bundled": firmware_bundled,
                 "reason": license_decision.reason,
             },
+            "required_firmware": [
+                {"path": path, "sha256": digest}
+                for path, digest in firmware_files.items()
+            ],
             "persistent_state": {
                 "binary_file": "state/persistent_state.bin",
                 "base_address": f"0x{reconstructed.base_address:08X}",
@@ -4051,8 +4112,8 @@ def _export_resolved_reproducer(
             _render_run_sh(
                 renode_version=recorded_renode_version,
                 has_fetch_script=bool(license_decision.fetch_and_build_script),
-                redistributable=license_decision.redistributable,
-                elf_rel_path=f"firmware/{target.elf_path.name}",
+                elf_rel_path=recovery_cfg["bootloader_elf"],
+                firmware_files=firmware_files,
                 needs_checker=bundle_checks.needs_checker,
             ),
             encoding="utf-8",
@@ -4069,6 +4130,8 @@ def _export_resolved_reproducer(
             report_outcome=report_outcome,
             repl_files=repl_files,
             peripheral_files=peripheral_files,
+            firmware_bundled=firmware_bundled,
+            firmware_files=firmware_files,
             final_state_sha256=final_state_sha256,
             fully_specified=final_fully_specified,
             specified_regions=final_specified_regions,
@@ -4081,7 +4144,7 @@ def _export_resolved_reproducer(
         if repo_license.is_file():
             shutil.copy2(repo_license, bundle_dir / "LICENSE")
         notices = repo_root / "THIRD_PARTY_NOTICES.md"
-        if license_decision.redistributable and notices.is_file():
+        if firmware_bundled and notices.is_file():
             shutil.copy2(notices, bundle_dir / "THIRD_PARTY_NOTICES.md")
 
         if is_archive:
@@ -4167,6 +4230,14 @@ def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
         default=REPO_ROOT,
         help="Repository or runtime root directory.",
     )
+    parser.add_argument(
+        "--include-firmware",
+        action="store_true",
+        help=(
+            "Bundle the ELF and slot images unless a declared license, marker scan, "
+            "or target policy prohibits it."
+        ),
+    )
     return parser
 
 
@@ -4201,6 +4272,7 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
             elf=args.elf,
             output=args.output,
             archive=args.archive,
+            include_firmware=args.include_firmware,
             renode_test=args.renode_test,
             renode_version=args.renode_version,
             timeout=args.timeout,
