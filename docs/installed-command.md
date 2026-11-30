@@ -101,6 +101,10 @@ ECC marks, starts Renode's GDB server on `--port` (default `3333`), prints the
 exact `gdb` command with the profile's ELF and port, and keeps Renode running
 until the debugger detaches or `--timeout` expires.
 
+Use `--port 0` to select an ephemeral port. With a native runner, Renode binds
+the port directly and reports the address to use. If Renode cannot start the
+server, the command reports the bind error before launching GDB.
+
 ### Supported NVM backends
 
 `tardigrade debug` supports every execute-mode NVM backend in the audit runtime:

@@ -26551,9 +26551,11 @@ def run_debug_session(fault_at, fault_type='w'):
         with open(export_state_file, 'w') as ef_json:
             ef_json.write(_json_dump_text(export_meta))
 
+    requested_gdb_port = int(debug_gdb_port)
+    bound_gdb_port = requested_gdb_port
     ready_payload = {
         'ready': True,
-        'port': int(debug_gdb_port),
+        'port': bound_gdb_port,
         'stop_at': debug_stop_at,
         'pc': fmt_u32(initial_pc),
         'sp': fmt_u32(initial_sp),
@@ -26578,21 +26580,24 @@ def run_debug_session(fault_at, fault_type='w'):
         disarm_vtor_watchpoint()
         _debug_write_ready_payload(ready_payload)
     else:
-        monitor.Parse('machine StartGdbServer {} true'.format(int(debug_gdb_port)))
         try:
-            monitor.Machine.IsGdbConnectedToServer(int(debug_gdb_port))
+            # Monitor.Parse can log a failed bind without propagating it.
+            m_ref.StartGdbServer(requested_gdb_port, True, '')
+            # Renode indexes the stub by the requested port, including zero.
+            bound_gdb_port = int(m_ref.GdbStubs[requested_gdb_port].Port)
         except Exception as exc:
             _debug_write_ready_payload({
                 'ready': False,
                 'error': 'failed to start Renode GDB server on port {}: {}'.format(
-                    int(debug_gdb_port), exc
+                    requested_gdb_port, exc
                 ),
             })
             raise
+        ready_payload['port'] = bound_gdb_port
         _debug_write_ready_payload(ready_payload)
         log(
             'debug: GDB server listening on port {} (stop_at={} pc={} sp={} state={})'.format(
-                debug_gdb_port,
+                bound_gdb_port,
                 debug_stop_at,
                 fmt_u32(initial_pc),
                 fmt_u32(initial_sp),
@@ -26635,7 +26640,7 @@ def run_debug_session(fault_at, fault_type='w'):
             while _time.time() < deadline:
                 connected = False
                 try:
-                    connected = bool(m_ref.IsGdbConnectedToServer(int(debug_gdb_port)))
+                    connected = bool(m_ref.IsGdbConnectedToServer(requested_gdb_port))
                 except Exception:
                     connected = False
                 if connected:
@@ -26782,7 +26787,7 @@ def run_debug_session(fault_at, fault_type='w'):
             except Exception:
                 pass
             try:
-                monitor.Parse('machine StopGdbServer {}'.format(int(debug_gdb_port)))
+                m_ref.StopGdbServer(requested_gdb_port)
             except Exception:
                 pass
             _debug_restore_continuous_execution(cpu_ref)
@@ -26903,7 +26908,7 @@ def run_debug_session(fault_at, fault_type='w'):
     extra_fields = {
         'debug_session': {
             'stop_at': debug_stop_at,
-            'port': int(debug_gdb_port),
+            'port': bound_gdb_port,
             'initial_pc': fmt_u32(initial_pc),
             'initial_sp': fmt_u32(initial_sp),
             'initial_lr': fmt_u32(initial_lr),

@@ -272,8 +272,7 @@ def test_format_gdb_command_and_port_validation():
     cmd = format_gdb_command("arm-none-eabi-gdb", elf, 3333)
     assert cmd == "arm-none-eabi-gdb '/tmp/test firmware/bootloader.elf' -ex \"target remote :3333\""
     assert validate_port(3333) == 3333
-    ephemeral = validate_port(0)
-    assert 1024 <= ephemeral <= 65535
+    assert validate_port(0) == 0
     with pytest.raises(DebugError, match="--port must be an integer"):
         validate_port(-1)
     with pytest.raises(DebugError, match="--port must be an integer"):
@@ -674,7 +673,14 @@ def test_build_debug_robot_vars_and_docker_port_forwarding(tmp_path):
         debug_point._cleanup_generated_robot_vars(pr3011_base)
 
 
-def test_run_debug_handshake_prints_gdb_command_and_annotates_result(tmp_path, capsys):
+@pytest.mark.parametrize("requested_port", [3456, 0], ids=["fixed-port", "ephemeral-port"])
+def test_run_debug_handshake_prints_gdb_command_and_annotates_result(
+    tmp_path, capsys, monkeypatch, requested_port,
+):
+    def unexpected_allocation():
+        pytest.fail("The native launcher must leave port allocation to Renode")
+
+    monkeypatch.setattr(debug_point, "_allocate_ephemeral_port", unexpected_allocation)
     report_path, state_id = _make_mram_state_search_report(tmp_path)
     target = resolve_debug_target(
         report=report_path,
@@ -703,10 +709,12 @@ def test_run_debug_handshake_prints_gdb_command_and_annotates_result(tmp_path, c
         "    if arg == '--variable' and i + 1 < len(args) and ':' in args[i + 1]:\n"
         "        k, v = args[i + 1].split(':', 1)\n"
         "        vars_map[k] = v\n"
+        f"assert int(vars_map['DEBUG_GDB_PORT']) == {requested_port}\n"
+        "port = int(vars_map['DEBUG_GDB_PORT']) or 3456\n"
         "ready_path = pathlib.Path(vars_map['DEBUG_READY_FILE'])\n"
         "ready_path.write_text(json.dumps({\n"
         "    'ready': True,\n"
-        "    'port': int(vars_map['DEBUG_GDB_PORT']),\n"
+        "    'port': port,\n"
         "    'stop_at': vars_map['DEBUG_STOP_AT'],\n"
         "    'pc': '0x10000044',\n"
         "    'sp': '0x20002000',\n"
@@ -728,7 +736,7 @@ def test_run_debug_handshake_prints_gdb_command_and_annotates_result(tmp_path, c
         "    'signals': {},\n"
         "    'debug_session': {\n"
         "        'stop_at': vars_map['DEBUG_STOP_AT'],\n"
-        "        'port': int(vars_map['DEBUG_GDB_PORT']),\n"
+        "        'port': port,\n"
         "        'initial_pc': '0x10000044',\n"
         "        'state_identity': vars_map.get('DEBUG_EXPECTED_STATE_ID'),\n"
         "    },\n"
@@ -741,7 +749,7 @@ def test_run_debug_handshake_prints_gdb_command_and_annotates_result(tmp_path, c
     result = run_debug(
         target,
         stop_at="recovery-reset",
-        port=3456,
+        port=requested_port,
         gdb="arm-none-eabi-gdb",
         renode_test=str(fake_renode),
         timeout=30,
@@ -754,6 +762,7 @@ def test_run_debug_handshake_prints_gdb_command_and_annotates_result(tmp_path, c
     assert f"state_identity={state_id}" in captured.err
     assert "verdict: boot_outcome=no_boot boot_slot=None fault_class=unrecoverable" in captured.err
     assert result["boot_outcome"] == "no_boot"
+    assert result["debug_session"]["port"] == 3456
     assert result["marginal_operations"] == marginal_evidence
     assert result["gdb_command"] == expected_cmd
     assert out_json.is_file()

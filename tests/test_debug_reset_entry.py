@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -323,6 +324,34 @@ def _live_tools():
     if not any(shutil.which(name) for name in ("arm-none-eabi-gdb", "gdb-multiarch")):
         return None, "neither arm-none-eabi-gdb nor gdb-multiarch is installed"
     return resolved, ""
+
+
+def test_live_debug_rejects_an_occupied_port(tmp_path):
+    renode_test, reason = _live_tools()
+    if renode_test is None:
+        pytest.skip(reason)
+    subprocess.run(["make", "-C", str(FIXTURE), "clean", "all"], check=True)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "debug_point.py"),
+                "--profile", str(FIXTURE / "profile.yaml"),
+                "--reproduction", '{"FAULT_POINTS_CSV":"4","FAULT_TYPE_CSV":"w"}',
+                "--port", str(port),
+                "--renode-test", renode_test,
+                "--timeout", "5",
+                "--output", str(tmp_path / "debug.json"),
+                "--ex", "continue",
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=90, check=False,
+        )
+    diagnostic = completed.stdout + completed.stderr
+    assert completed.returncode == 2, diagnostic
+    assert f"failed to start Renode GDB server on port {port}" in completed.stderr, diagnostic
+    assert "target remote" not in completed.stdout, diagnostic
 
 
 def test_live_debug_sessions_on_the_reset_entry_fixture(tmp_path):

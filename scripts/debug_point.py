@@ -191,8 +191,6 @@ def _allocate_ephemeral_port() -> int:
 def validate_port(port: int) -> int:
     if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
         raise DebugError(f"--port must be an integer between 0 and 65535, got {port!r}")
-    if port == 0:
-        return _allocate_ephemeral_port()
     return port
 
 
@@ -2374,13 +2372,15 @@ def run_debug(
         raise DebugError("--timeout must be a positive integer")
     timeout_s = int(timeout)
     canonical_stop = normalize_stop_at(stop_at)
-    resolved_port = validate_port(port)
+    requested_port = validate_port(port)
     gdb_binary = select_gdb_binary(gdb)
     runner = ensure_tool(renode_test)
     repo_root = Path(repo_root).resolve()
     robot_suite = DEFAULT_ROBOT_SUITE
-
-    gdb_cmd_str = format_gdb_command(gdb_binary, target.elf_path, resolved_port)
+    # Docker needs a port mapping before Renode starts. A native runner can
+    # bind port zero itself and advertise the bound port in its ready file.
+    if requested_port == 0 and runner.startswith("docker://"):
+        requested_port = _allocate_ephemeral_port()
 
     with tempfile.TemporaryDirectory(prefix="tardigrade_debug_") as tmp_dir_raw:
         work_dir = Path(tmp_dir_raw).resolve()
@@ -2396,7 +2396,7 @@ def run_debug(
         robot_vars, base_vars_for_cleanup = build_debug_robot_vars(
             target,
             stop_at=canonical_stop,
-            port=resolved_port,
+            port=requested_port,
             ready_file=ready_file,
             timeout_s=timeout_s,
             repo_root=repo_root,
@@ -2462,6 +2462,17 @@ def run_debug(
                 process.communicate()
                 raise RuntimeError(str(ready_payload["error"]))
 
+            resolved_port = ready_payload.get("port")
+            if (
+                type(resolved_port) is not int
+                or not 1 <= resolved_port <= 65535
+                or (requested_port and resolved_port != requested_port)
+            ):
+                raise RuntimeError(
+                    f"Renode reported unexpected GDB port {resolved_port!r} "
+                    f"for requested port {requested_port}"
+                )
+            gdb_cmd_str = format_gdb_command(gdb_binary, target.elf_path, resolved_port)
             print(gdb_cmd_str, flush=True)
             sys.stderr.write(
                 f"[debug] stop_at={ready_payload.get('stop_at', canonical_stop)} "
@@ -2551,14 +2562,13 @@ def run_debug(
             )
             sys.stderr.flush()
             return result
-        except KeyboardInterrupt:
-            _kill_process_group(process)
-            process.wait()
-            raise
         finally:
             if batch_proc is not None and batch_proc.poll() is None:
                 batch_proc.kill()
                 batch_proc.wait()
+            if process.poll() is None:
+                _kill_process_group(process)
+                process.wait()
             _cleanup_generated_robot_vars(base_vars_for_cleanup)
 
 
