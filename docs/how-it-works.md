@@ -1,8 +1,22 @@
 # How tardigrade works
 
 The fault-injection model, the fault types, how points are chosen, and how results are judged. For the profile fields that control all of this, see [Writing profiles](writing-profiles.md).
+For installation, target guides, and historical results, see the
+[documentation index](index.md).
 
 ## Fault injection model
+
+At an immediate-stop program or erase fault, the emulated nRF52 NVMC halts
+the issuing CPU after applying the fault. The runner then observes the cut
+and can restore the persistent state for a recovery boot. Fault modes that
+allow execution to continue keep that behavior. For timed operation
+completion and cancellation, see [Flash operation durations](flash-timing.md#cut-and-reset-semantics-during-timed-operations).
+
+The NVMC flushes pending writes made in its write-enabled window when
+firmware polls READY or leaves write-enabled mode. In the STM32F4
+controller's flash-diff path, a torn program applies to the aligned 32-bit
+word recorded in the trace. Its direct program path uses the recorded
+access width.
 
 ```mermaid
 flowchart TD

@@ -7,6 +7,7 @@ a finding and the recovering flow has none.
 
 For pip installation, environment checks and generation of a starter profile from
 firmware build artifacts, see [Install and check Tardigrade](installed-command.md).
+The [documentation index](index.md) links to the complete reference and results.
 
 ## Run the demo
 
@@ -70,7 +71,7 @@ bootloader and inspected its detailed report.
 
 - **Python 3.10+**
 - **pip** (for installing dependencies)
-- **Renode** -- the emulation framework that tardigrade runs firmware under. Download the portable release from [renode.io/downloads](https://renode.io/downloads/) or install via your package manager. You need the `renode-test` binary on PATH or a known path to it.
+- **Renode 1.17.1** is the only supported release. Put its `renode-test` launcher on `PATH` or pass its path with `--renode-test`. See [Installation and runner checks](installed-command.md) for the runner options.
 
 ## Installation
 
@@ -82,7 +83,9 @@ cd tardigrade
 pip install -r requirements.txt
 ```
 
-The dependencies are minimal: `pyyaml`, `pyelftools`, and `capstone`.
+The pinned dependencies include PyYAML, pyelftools, Capstone, and
+fastjsonschema. See [Installation and runner checks](installed-command.md)
+to install the CLI with its dependencies.
 
 If you downloaded Renode as a portable release, note the path to `renode-test` inside the extracted directory. You will pass it via `--renode-test`.
 
@@ -167,9 +170,8 @@ declared expectation:
 - **FAIL**: Unexpected result -- either issues found when none expected, or no issues found when they were expected.
 - **INCONCLUSIVE**: Required coverage, runtime, trace, or infrastructure evidence was unavailable or incomplete.
 
-The GitHub Action adds a fail-safe security gate around this assertion. Its
-default `verdict` passes only clean profiles; see the Action quick start in the
-README for its separate `security-status` and regression mode.
+The [GitHub Action](github-action.md) applies its own verdict gate and
+reports security status separately.
 
 ### Per-fault-point detail
 
@@ -252,36 +254,8 @@ See [Writing Profiles -- Choosing a platform](writing-profiles.md#choosing-a-pla
 
 ## GitHub Action
 
-Tardigrade can run in CI via a reusable GitHub Action:
-
-```yaml
-- id: tardigrade
-  uses: neilberkman/tardigrade@<reviewed-commit-sha>
-  with:
-    profile: profiles/your_profile.yaml
-    quick: false
-    workers: 2
-```
-
-The action outputs `verdict`, `brick-rate`, `point-counts-json`, and
-`report-path`. See [`action.yml`](../action.yml) and the
-[README](../README.md#quick-start) for all inputs and outputs.
-
-Profile assets are resolved against the caller workspace by default. If the
-profile's relative paths start from a subdirectory, pass that directory as
-`asset-root`. When overriding `renode-url`, also provide the archive's exact
-`renode-sha256`; the action verifies it before extraction. The Action enables
-strict profile validation, rejecting unknown keys and missing observable
-success criteria.
-
-The bundled runtime supports Linux x86-64 runners. It uses Renode's verified
-portable .NET archive and a temporary virtual environment, so its pinned
-Python packages do not alter later caller steps.
-
-Treat every profile and referenced asset as trusted executable input. Platform
-definitions, setup scripts, boot hooks, and invariant providers can execute
-Renode commands or host Python. Use reviewed, open-source revisions rather than
-untrusted pull-request files or artifacts.
+See [GitHub Action](github-action.md) for workflow configuration, asset
+resolution, and verdicts.
 
 ## Common issues
 

@@ -13,7 +13,7 @@ Run a profile in CI with the reusable Action.
 
 Outputs include `verdict` (PASS/FAIL), `security-status` (CLEAN/FINDINGS/
 INCONCLUSIVE), `assertion-status`, `issue-points`, `security-bypass-points`,
-`report-path`, and `brick-rate`. By default, `verdict` is a fail-safe security
+`point-counts-json`, `report-path`, and `brick-rate`. By default, `verdict` is a fail-safe security
 gate: it is PASS only when the profile expects no issues, no issues were found,
 the evidence is complete, and the CLI assertion passed.
 
