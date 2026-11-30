@@ -153,10 +153,9 @@ campaigns, Tardigrade records a write trace during calibration and replays the
 prefix instead of re-emulating Phase 1. The target and host determine the
 resulting runtime savings.
 
-Width-bearing rows record `write_index`, `flash_offset`, `value`, and `width`
-(`1`, `2`, `4`, or `8` bytes). This preserves the access granularity needed for
-byte-exact writeback reconstruction; traces without a width are accepted only
-when the backend separately declares their fixed archived width.
+Width-bearing rows preserve the access granularity needed for byte-exact
+reconstruction. See [Calibration trace CSV columns](writing-profiles.md#cached-calibration-trace-csv-columns)
+for accepted headers, optional PC metadata, and binary companions.
 
 ## Write-address heuristic
 

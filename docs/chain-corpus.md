@@ -2,7 +2,10 @@
 
 A chain corpus carries useful recovery-state searches across firmware builds. Each audit first replays eligible corpus entries through live recovery boots, then gives exploration its full configured budget, and finally updates the corpus atomically.
 
-The file is deterministic YAML. It has a schema version, entries ordered by stable ID, and no run timestamp, host name, or absolute path. It can be committed with a profile or restored from a CI cache.
+The file is deterministic YAML with `schema_version: 1`, active `entries`
+and `retired` records ordered by stable ID. The format omits run timestamps,
+host names, and absolute paths. It can be committed with a profile or
+restored from a CI cache.
 
 ## Nightly configuration
 
@@ -29,7 +32,8 @@ fault_sweep:
         error_on_different_failure: false
 ```
 
-`path` is resolved like the profile's other inputs. A command-line path overrides it:
+`path` follows the [profile input path rules](writing-profiles.md#profile-inheritance).
+The command-line override resolves relative to the current working directory:
 
 ```sh
 tardigrade audit --profile profiles/nightly.yaml \
@@ -37,11 +41,19 @@ tardigrade audit --profile profiles/nightly.yaml \
   --output results/nightly.json
 ```
 
-The replay count and wall-time limits apply only to replay. Exploration still receives `max_new_states` and `max_wall_time_s`. The report records `replay_boots`, `exploration_boots`, elapsed replay time, replayed entries, deferred entries, and entries that could not be found. Entries that passed most recently run first, followed by failing entries and coverage entries.
+The replay count limit defaults to 100 entries and accepts zero to disable
+live replay. The replay wall-time limit is unset by default. These limits
+apply only to replay. Exploration still receives `max_new_states` and
+`max_wall_time_s`. The report records `replay_boots`, `exploration_boots`,
+elapsed replay time, replayed entries, deferred entries, and entries that
+could not be found. Entries whose last outcome was a pass run first,
+followed by failing entries and then the remaining entries, each in ID order.
 
 The audit serializes the replay envelope to a temporary JSON file and gives Renode only that file's path. Docker runners mount the containing directory and use the same path inside the container. Corpus size is therefore not constrained by Linux's per-argument limit; no application-specific envelope byte limit remains. The configured entry-count limits are validated when the profile loads.
 
-For a rare complete search, use a profile derived from the nightly profile with `first_cuts.mode: all`, sufficiently large search limits, and the same corpus path. The complete run rechecks prior entries and contributes its discoveries to the same file without a separate import step.
+For a complete search, derive a profile with `first_cuts.mode: all`,
+sufficient exploration budgets, and the same corpus path. The replay
+limits still apply. The search contributes discoveries to the same file.
 
 ## Keys and resolution
 
@@ -78,7 +90,8 @@ New entries include one representative for each distinct failure signature and r
 
 ## Size limit
 
-`max_entries` bounds ordinary retention. These entries are protected from eviction:
+`max_entries` defaults to 1,000 and bounds ordinary retention. These
+entries are protected from eviction:
 
 - the lowest-ID entry for each distinct outcome signature;
 - every entry already in the corpus whose purposes include `seed` (imported from `seed_chains`) or `boundary` (kept as the first or last cut of an outcome band). An entry stays protected after replay re-keys it, and protection carries over when deduplication folds it into another entry.
@@ -139,7 +152,10 @@ tardigrade corpus merge \
   --output results/recovery-chains.yaml
 ```
 
-The delta merge applies the same selection, deduplication, retention, and ordering as an unsharded run.
+The delta merge applies the same selection, deduplication, retention, and
+ordering as an unsharded run. If your profile overrides the limits, pass
+the same values as `--max-entries` and `--retain-not-found-runs` to
+`corpus merge`. Their CLI defaults are 1,000 and 3.
 
 ## Resuming a partial run
 
@@ -155,7 +171,11 @@ tardigrade debug --report results/nightly.json \
 
 tardigrade export-repro --report results/nightly.json \
   --state chain-0123456789abcdef01234567 \
-  --output results/repro.yaml
+  --output results/repro
 ```
 
-Corpus replay is supported with `breadth_first`, `coverage_guided`, and `best_first` search order, recovery coverage, shards, and checkpoint resume. A corpus supplied without an enabled state search is refused. Multi-component state searches are also refused because one corpus cannot identify which component owns a cut.
+Corpus replay works with all four [search orders](writing-profiles.md#search-orders),
+recovery coverage, shards, and checkpoint resume. The audit refuses a
+corpus supplied without an enabled state search. Multi-component state
+searches are refused because one corpus cannot identify which component
+owns a cut.

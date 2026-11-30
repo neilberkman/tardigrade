@@ -538,7 +538,13 @@ When `pre_boot_state` is empty, tardigrade treats `update_trigger: auto` and a m
 
 MCUboot profiles also get a compiled flash-map and erase-sector-layout preflight first. If the ELF's built-in slot layout does not match the profile's declared slots, tardigrade stops early instead of brute-forcing triggers against the wrong geometry. Nonuniform or partially covered erase-sector geometry is retained as an advisory diagnostic and may be intentional for geometry-specific regression profiles. When a profile uses `MCUBOOT_SWAP_USING_OFFSET` and sizes `staging` one full erase sector larger than `exec`, set `bootloader.algorithm: swap-offset` so the sector-layout preflight accepts that one-sector-larger secondary slot without emitting the mismatch advisory while still flagging any other slot asymmetry. Supported `bootloader.algorithm` values are `swap-offset`, `swap-move`, `swap-scratch`, `overwrite-only`, `direct-xip`, and `ram-load`.
 
-This is coverage-gated. Trailer-only writes are not enough: a strategy only succeeds if calibration reaches slot data movement. If every strategy fails, tardigrade reports `INCONCLUSIVE -- could not trigger firmware update` rather than claiming a clean run.
+Discovery normally requires evidence of slot data movement. When bounded
+trace evidence is unavailable, it can use the exact target-content evidence
+described in [Fault injection model](how-it-works.md#fault-injection-model).
+If every strategy fails, the audit reports
+`INCONCLUSIVE -- could not trigger firmware update`. See
+[Replay of discovered triggers](installed-command.md#profiles-with-update_trigger-auto)
+for the evidence needed to reconstruct the chosen setup.
 
 Use explicit `pre_boot_state` or an explicit `update_trigger:` mapping when you need a specific seeded state (for example, a resume-from-interrupted-swap scenario). Those explicit seeds disable auto-discovery.
 
@@ -2342,6 +2348,20 @@ fault_sweep:
       cross_check_every: 100 # 0 disables periodic live chain checks
 ```
 
+The default order is `breadth_first`. The defaults for `max_new_states`,
+`max_wall_time_s`, and `cross_check_every` are the values shown above.
+The wall-time limit accepts a positive number up to 86,400 seconds.
+`max_new_states` accepts 1 through 1,000,000. See the
+[MRAM example profile](../examples/phase2_mram_parity/profile_state_search.yaml)
+for a complete configuration.
+
+See [Search orders](#search-orders), [Budgets and checkpoints](#budgets-and-checkpoints),
+[Planning and frontier counts](#planning-and-frontier-counts), [Shards](#shards),
+and [Recovery coverage](#recovery-coverage). The
+[chain corpus](chain-corpus.md) carries selected paths across firmware builds.
+
+##### Cut selection and persistent state
+
 The four first-cut modes select the normal first/middle/last quick set, all
 calibration operations, the union of the configured inclusive index ranges, or
 the distinct first-cut representative set (`distinct_states`, which is also the
@@ -2407,7 +2427,9 @@ flash walk of 24,000 four-byte cuts, including identity calculation, measured
 27,779 computed states/second. Recovery boots, rather than identity hashing,
 remain the dominant cost.
 
-**Memory and disk space.** The search retains recovery traces for candidate
+##### Memory and disk space
+
+The search retains recovery traces for candidate
 computation and checkpoint resumption. It stores operations in typed columns
 with block-compressed stack contexts. During an audit, the columns of recovery
 traces with 8,192 or more operations go into temporary files. At most four of
@@ -2425,14 +2447,25 @@ files and for two checkpoint versions during replacement. A resume currently
 reads the whole checkpoint into memory before restoring the search, which can
 take substantially more RAM than the original search.
 
-New states are visited breadth-first by default (`state_search.order: breadth_first`): ascending first-cut index, then trace
-order for each boot. When recovery code coverage is enabled, `state_search.order: coverage_guided` can instead prioritize parent states whose recovery boots reached new or productive basic-block paths, and `state_search.max_boots_without_new_coverage` can stop the search after a configured number of consecutive recovery boots without new coverage (see [Recovery coverage](#recovery-coverage)). A newly booted state below the configured depth contributes
-its own recovery trace, so `max_cuts: 3` computes a third cut by the same rule.
-`state_search.order: write_site` ranks cuts by the function that issued the interrupted write and its caller (see
-[How `write_site` ordering works](#how-write_site-ordering-works)).
+##### Search orders
+
+| `order` | Expansion |
+| --- | --- |
+| `breadth_first` | Boots first cuts in calibration trace order, then expands recovery traces by depth and trace order. |
+| `coverage_guided` | Keeps the first-cut pass and prioritizes recovery paths that reach new code. Requires [recovery coverage](#recovery-coverage). |
+| `best_first` | Ranks cuts across generations using storage regions and observed outcomes, with coverage as an additional signal when enabled. See [Best-first ranking](#how-best_first-ordering-works). |
+| `write_site` | Ranks cuts across generations by the function and caller that issued each operation. See [Write-site ranking](#how-write_site-ordering-works). |
+
+A newly booted state below the configured depth contributes its recovery
+trace, so `max_cuts: 3` computes a third cut by the same rule.
 Terminal-generation boots skip unused trace capture. Larger values are accepted
 up to eight, but the number of reachable states and recovery boots is the
-practical limit. `max_new_states` bounds unique recovery boots.
+practical limit.
+
+##### Budgets and checkpoints
+
+`max_new_states` bounds unique exploration boots. A configured recovery
+coverage plateau can also stop the search. Corpus replay has its own budget.
 Before starting a recovery boot or a live cross-check, the search compares
 the remaining `max_wall_time_s` budget with the longest measured operation
 of that kind. It stops with `stopped_reason: max_wall_time_s` if the next
@@ -2445,8 +2478,8 @@ the boot, time, coverage-plateau, depth, and address limits. Deferred searches a
 `recovery_boots_reaching_deferred_gate` and
 `recovery_boots_before_deferred_gate`.
 
-When either budget stops a search, the audit writes a JSON checkpoint beside
-its report. For example, `results/first.json` produces
+When a budget or coverage plateau stops a search with a pending frontier,
+the audit writes a JSON checkpoint beside its report. For example, `results/first.json` produces
 `results/first.checkpoint.json`. The search summary names the checkpoint and
 sets `complete` to `false`. To continue, change either or both budgets in
 the profile and pass the checkpoint on the next audit:
@@ -2491,7 +2524,8 @@ against, and the current interval under `checkpoint_saves`.
 The partial report holds the scalar search counters and
 `runtime_sweep_results_source`, which names the checkpoint file, its
 `results` key, and the number of rows. The rows are stored once, in the
-checkpoint. The runner removes the partial report after a normal return. If
+checkpoint. The runner removes the partial report after completion or a
+regular limit stop. If
 the watchdog kills the suite, both files describe the last save and the
 checkpoint resumes from that frontier. Visits completed in the last interval
 before the killed visit started can be missing from them and are repeated
@@ -2510,6 +2544,8 @@ report, each canonical result has `recovery_state_search.resume_origin` set to
 When reusing a report path, it marks any older checkpoint at that path final.
 
 A plan-only audit never writes a checkpoint. Resuming requires a normal search.
+
+##### Planning and frontier counts
 
 To size a search, set `plan_only: true` alongside `state_search.enabled: true`
 and run the profile normally. After the determinism preflight described below,
@@ -2564,6 +2600,8 @@ time. For `max_cuts` above two, `deeper_counts: not_estimated` marks the
 limit of the projection. The plan respects the configured budget for actual
 first-cut boots and the search wall time. If either prevents a complete plan,
 the runner reports the exhausted bound as an error.
+
+##### Shards
 
 To distribute one search, create a small overlay beside the original profile
 for each runner. Give all runners the same base profile and shard count. Use
@@ -2645,6 +2683,8 @@ the type and address filters. The shard also reports
 `owned_generation_two_candidates` once it has classified every candidate in
 that trace. The shard plan totals count owned candidates. A plan contains no
 deeper verdicts for a merge.
+
+##### Live checks and preflight
 
 Every `cross_check_every`th newly booted generation-two state is also
 reproduced through the established two-cut live injector. At generation three
@@ -3024,6 +3064,18 @@ When `recovery_coverage` is enabled on a `state_search` campaign:
 
 ##### How `best_first` ordering works
 
+An execute-capable profile can select this order with:
+
+```yaml
+fault_sweep:
+  evaluation_mode: execute
+  phase2_fault:
+    enabled: true
+    state_search:
+      enabled: true
+      order: best_first
+```
+
 `best_first` ranks the next eligible cuts from the calibration trace and
 available recovery traces together. A high-priority recovery cut can run
 before a lower-priority first cut, so the search interleaves generations.
@@ -3057,38 +3109,12 @@ signature, diverged from earlier recovery coverage, or produced children
 with new coverage. A child boot that adds no coverage and finds no failure
 lowers the priority of further cuts from that trace.
 
-Best-first shards use the same generation-two identity ownership rule as
-`breadth_first` and `coverage_guided`.
-Each shard applies the ranking locally and records cut tiers so the offline
-merge can replay `best_first` over the combined evidence. When periodic live
-checks are enabled, shards record extra generation-two checks so the merger
-can select checks in merged discovery order. A checkpoint preserves pending
-work, coverage and ranking state, and the first-cut guard's position. With
+Each [shard](#shards) applies the ranking locally and records cut tiers so
+the offline merge can replay `best_first` over the combined evidence. A
+checkpoint preserves pending work, coverage and ranking state, and the first-cut guard's position. With
 `plan_only: true`, the search uses calibration trace order for its first-cut
 boots and computes generation-two sizing as `breadth_first` does, including
 shard ownership when configured.
-
-Choose `breadth_first` to work through first cuts in calibration trace order
-before exploring their recovery traces. Choose `coverage_guided` to keep
-that first-cut pass and favor recovery paths that reach new code. Choose
-`best_first` when you want a limited boot budget to reach promising storage
-regions and deeper cuts early, with coverage as an additional signal when
-available. Choose `write_site` when the writes land in one region, as on a
-log-structured store: it spreads a limited boot budget over the functions
-that issue the writes and records no coverage (see
-[How `write_site` ordering works](#how-write_site-ordering-works)).
-
-Add this fragment to an execute-capable profile to enable `best_first`.
-
-```yaml
-fault_sweep:
-  evaluation_mode: execute
-  phase2_fault:
-    enabled: true
-    state_search:
-      enabled: true
-      order: best_first
-```
 
 ##### How `write_site` ordering works
 
@@ -4478,13 +4504,25 @@ python3 scripts/audit_bootloader.py \
     --reuse-calibration /tmp/cal_cache.json
 ```
 
-The cache key is derived from the ELF hash, image hashes, fault types, flash
-backend, and write granularity. Cache files also have a strict versioned schema,
-bounded counters, per-artifact digests, and agreement checks between CSV and
-binary traces. Exact MRAM program traces are cached with their own digest and
-strict event validation. Writeback barrier diagnostics are schema-validated and
-cached alongside those traces. Invalid and legacy caches are rejected. If no cache
-exists, a fresh calibration is saved to the requested path.
+The key covers the bootloader ELF and images by content, their entry and
+load addresses, the slot layout, write granularity, backend, fault types,
+pre-boot state and hash-bypass configuration. It also covers the content of
+the selected and tracked platform and setup files, runtime code, Robot suite,
+built-in and extra peripherals, and configured hook, probe, and invariant
+provider files. The resolved sweep and boot configuration and effective
+calibration Robot variables are included. The runner identity includes its
+available version and binary hashes, or the Docker image digest or locally
+resolved image ID. A mutable image tag must resolve to an image ID.
+
+Cache files use JSON schema version 6 with a 256 MiB input limit, bounded
+counters, per-artifact digests, and agreement checks between CSV and binary
+traces. Exact MRAM program traces and writeback barrier diagnostics are also
+validated. A missing unpinned cache or an explicitly trusted unsigned cache
+with a different key triggers fresh calibration and saves the new result.
+The loader refuses invalid schemas or traces, caches that record a
+`RunFor` infrastructure error, and pinned caches that are missing or fail
+either the digest or key check. A valid cache bypasses calibration. The
+audit still runs its configured control and fault points.
 
 A calibration cache can determine which fault points run, so an existing cache
 is trusted input. Loading one requires either a SHA-256 obtained through a
