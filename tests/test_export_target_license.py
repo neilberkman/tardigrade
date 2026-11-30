@@ -17,6 +17,7 @@ from profile_loader import ProfileError, load_profile  # noqa: E402
 
 
 MRAM_PROFILE = ROOT / "examples/mram_ecc_record_recovery/profile_unhandled.yaml"
+DECLARED_PROFILE = ROOT / "examples/erase_before_program/profile.yaml"
 
 
 def _export_fixture(
@@ -85,6 +86,11 @@ def test_strict_profile_accepts_target_license_without_revision(tmp_path):
     assert profile.target_source.to_dict() == {
         "license": "MIT OR (Apache-2.0 AND BSD-3-Clause)",
     }
+
+
+def test_repository_example_declares_permissive_target_license():
+    profile = load_profile(DECLARED_PROFILE, strict=True, repo_root=ROOT)
+    assert profile.target_source.to_dict() == {"license": "Apache-2.0"}
 
 
 @pytest.mark.parametrize("expression", [None, 42, "", "MIT AND ()", "MIT OR", "Wrong-1.0"])
