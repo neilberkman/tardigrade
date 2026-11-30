@@ -362,13 +362,42 @@ def merge_corpus_reports(reports, exploration_boots):
         return None, None
     if any(part is None for part in parts):
         raise ValueError("shards disagree on whether a chain corpus was used")
-    first = parts[0]
+    assignments = {part.get("replay_shard") for part in parts}
+    if len(assignments) != 1:
+        raise ValueError("shards have different chain corpus replay assignments")
+    assignment = assignments.pop()
+    if assignment == "all":
+        replay_index = 0
+    elif type(assignment) is int and 0 <= assignment < len(parts):
+        replay_index = assignment
+    else:
+        raise ValueError("invalid chain corpus replay shard {!r}".format(assignment))
+    first = parts[replay_index]
     for index, part in enumerate(parts):
-        if part.get("replay_shard") != 0 or part.get("replayed_here") is not (index == 0):
+        should_replay = assignment == "all" or index == assignment
+        if part.get("replayed_here") is not should_replay:
             raise ValueError(f"shard {index} has no valid chain corpus replay assignment")
         for field in ("base_sha256", "policy"):
             if part[field] != first[field]:
                 raise ValueError(f"shard {index} has a different chain corpus {field}")
+    if assignment == "all":
+        reference = {
+            str(entry.get("entry_id")): entry.get("classification")
+            for entry in first["summary"].get("entries", ())
+        }
+        for index, part in enumerate(parts[1:], 1):
+            current = {
+                str(entry.get("entry_id")): entry.get("classification")
+                for entry in part["summary"].get("entries", ())
+            }
+            for entry_id in sorted(set(reference) | set(current)):
+                if reference.get(entry_id) != current.get(entry_id):
+                    raise ValueError(
+                        "chain corpus replay shards disagree about entry {}: "
+                        "shard 0 classified {!r}, shard {} classified {!r}".format(
+                            entry_id, reference.get(entry_id), index, current.get(entry_id)
+                        )
+                    )
     merged = {key: copy.deepcopy(value) for key, value in first.items() if key != "delta"}
     merged["exploration_boots"] = exploration_boots
     error = corpus_policy_failure(merged["summary"], merged["policy"])

@@ -2171,8 +2171,12 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
         named_ranges.append({
             "name": str(name), "start": int(slot.base), "end": int(slot.base + slot.size),
         })
+    replays_here = (
+        configured.replay_shard == "all"
+        or search.shard_index == configured.replay_shard
+    )
     envelope = {
-        "entries": replay_order(corpus["entries"]) if search.plan_only or search.shard_index == 0 else [],
+        "entries": replay_order(corpus["entries"]) if search.plan_only or replays_here else [],
         "config": configured.to_runtime_dict(),
         "named_ranges": named_ranges,
     }
@@ -2274,8 +2278,11 @@ def _finish_chain_corpus(context, profile, rows):
             **budget,
             "entries_available": len(base["entries"]),
             "delta": path.name,
-            "replay_shard": 0,
-            "replayed_here": search.shard_index == 0,
+            "replay_shard": config.replay_shard,
+            "replayed_here": (
+                config.replay_shard == "all"
+                or search.shard_index == config.replay_shard
+            ),
             "base_sha256": json_digest(base),
             "policy": policy,
             "summary": summary,

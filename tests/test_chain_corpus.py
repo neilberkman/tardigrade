@@ -31,7 +31,9 @@ from chain_corpus import (  # noqa: E402
 from chain_keys import cut_keys, entry_id  # noqa: E402
 from chain_keys import TraceKeys  # noqa: E402
 from chain_corpus_symbols import OperationNames  # noqa: E402
-from profile_loader import ChainCorpusConfig, ProfileError, load_profile  # noqa: E402
+from profile_loader import (  # noqa: E402
+    ChainCorpusConfig, ProfileError, RecoveryStateSearchConfig, load_profile,
+)
 
 
 def test_corpus_uses_tool_helper_with_external_asset_root(tmp_path):
@@ -420,6 +422,34 @@ def test_profile_corpus_policy_validates_budgets_strict_modes_and_seeds():
         ChainCorpusConfig(seed_chains=["1,2"])
     with pytest.raises(ProfileError, match="replay_max_entries"):
         ChainCorpusConfig(replay_max_entries=-1)
+    assert ChainCorpusConfig(replay_shard="all").to_runtime_dict()["replay_shard"] == "all"
+    with pytest.raises(ProfileError, match="non-negative integer or 'all'"):
+        ChainCorpusConfig(replay_shard="1")
+    with pytest.raises(ProfileError, match=r"\[0, shard_count\).+got 2 with shard_count=2"):
+        RecoveryStateSearchConfig(
+            shard_count=2,
+            corpus=ChainCorpusConfig(replay_shard=2),
+        )
+
+
+def test_profile_loads_selected_corpus_replay_shard(tmp_path):
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(
+        "base_profile: {}\n"
+        "fault_sweep:\n"
+        "  phase2_fault:\n"
+        "    state_search:\n"
+        "      shard_count: 2\n"
+        "      shard_index: 1\n"
+        "      corpus:\n"
+        "        replay_shard: 1\n".format(
+            ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml"
+        )
+    )
+
+    corpus = load_profile(profile_path, repo_root=ROOT).fault_sweep.phase2_fault.state_search.corpus
+    assert corpus.replay_shard == 1
+    assert corpus.to_runtime_dict()["replay_shard"] == 1
 
 
 def test_cut_key_uses_named_range_and_reports_call_chain_approximation():

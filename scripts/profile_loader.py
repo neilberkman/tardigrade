@@ -1277,6 +1277,7 @@ class ChainCorpusConfig:
         "error_on_regression",
         "error_on_different_failure",
         "seed_chains",
+        "replay_shard",
     )
 
     def __init__(
@@ -1289,6 +1290,7 @@ class ChainCorpusConfig:
         error_on_regression: bool = False,
         error_on_different_failure: bool = False,
         seed_chains: Optional[List[str]] = None,
+        replay_shard: Any = 0,
     ) -> None:
         self.path = str(path).strip() if path is not None else None
         if self.path == "":
@@ -1326,6 +1328,11 @@ class ChainCorpusConfig:
         self.max_entries = max_entries
         self.error_on_regression = bool(error_on_regression)
         self.error_on_different_failure = bool(error_on_different_failure)
+        if replay_shard != "all" and (type(replay_shard) is not int or replay_shard < 0):
+            raise ProfileError(
+                "state_search.corpus.replay_shard must be a non-negative integer or 'all'"
+            )
+        self.replay_shard = replay_shard
         if seed_chains is None:
             seed_chains = []
         if not isinstance(seed_chains, list) or not all(
@@ -1357,6 +1364,7 @@ class ChainCorpusConfig:
             "max_entries": self.max_entries,
             "error_on_regression": self.error_on_regression,
             "error_on_different_failure": self.error_on_different_failure,
+            **({"replay_shard": self.replay_shard} if self.replay_shard != 0 else {}),
         }
 
 
@@ -1508,6 +1516,13 @@ class RecoveryStateSearchConfig:
         else:
             self.max_boots_without_new_coverage = None
         self.corpus = corpus or ChainCorpusConfig()
+        if self.corpus.replay_shard != "all" and self.corpus.replay_shard >= self.shard_count:
+            raise ProfileError(
+                "state_search.corpus.replay_shard must be 'all' or an integer in "
+                "[0, shard_count); got {} with shard_count={}".format(
+                    self.corpus.replay_shard, self.shard_count
+                )
+            )
 
     def to_runtime_dict(self) -> Dict[str, Any]:
         first_cuts_payload: Dict[str, Any] = {
@@ -7612,6 +7627,7 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
                 "fault_sweep.phase2_fault.state_search.corpus.error_on_different_failure",
             ),
             seed_chains=corpus_raw.get("seed_chains", []),
+            replay_shard=corpus_raw.get("replay_shard", 0),
         )
     else:
         raise ProfileError(
@@ -11128,7 +11144,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                             "path", "replay_max_entries", "replay_max_wall_time_s",
                             "retain_not_found_runs", "max_entries",
                             "error_on_regression", "error_on_different_failure",
-                            "seed_chains",
+                            "seed_chains", "replay_shard",
                         }
                     ),
                     "fault_sweep.phase2_fault.state_search.corpus",

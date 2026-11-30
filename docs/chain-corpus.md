@@ -20,6 +20,7 @@ fault_sweep:
       max_wall_time_s: 1800
       corpus:
         path: results/recovery-chains.yaml
+        replay_shard: 0
         replay_max_entries: 100
         replay_max_wall_time_s: 300
         retain_not_found_runs: 3
@@ -89,9 +90,11 @@ The numeric IDs are used only for the initial import. The corpus keeps the seed 
 
 ## Shards and merge
 
-Every shard reads the same base corpus and writes `<corpus>.shard-N.delta.yaml`. Shard 0 performs live corpus replay, reports its classifications, and enforces the corpus failure policies. Other shards identify shard 0 in `summary.chain_corpus.replay_shard`. Each shard explores its assigned states with an independent search budget and frontier.
+Every shard reads the same base corpus and writes `<corpus>.shard-N.delta.yaml`. `corpus.replay_shard` chooses the shard that performs live corpus replay, reports its classifications, and enforces the corpus failure policies. It defaults to `0`; an integer must be within `0..shard_count-1`. Shards that do not replay identify the selected index in `summary.chain_corpus.replay_shard`. Each shard explores its assigned states with an independent search budget and frontier, and a replaying shard puts both its replay evidence and exploration discoveries in its single delta.
 
-`merge-state-search` carries the replay classifications from shard 0 into the merged JSON once. It refuses shard reports with different corpus bases or policies and exits with status 1 after writing a report when a corpus policy fails. Merge the corpus deltas separately to apply replay and discovery updates to the base file:
+Set `replay_shard: all` when every independently scheduled shard must check the corpus. Each shard then enforces the failure policy on its own result. When those reports are merged, `merge-state-search` includes one copy of each entry's classification and refuses the merge if the replaying shards disagree about any entry.
+
+`merge-state-search` carries the replay classifications from the selected shard into the merged JSON once. It refuses shard reports with different replay assignments, corpus bases, or policies and exits with status 1 after writing a report when a corpus policy fails. Merge the corpus deltas separately to apply replay and discovery updates to the base file:
 
 ```sh
 tardigrade corpus merge \
@@ -104,7 +107,7 @@ The delta merge applies the same selection, deduplication, retention, and orderi
 
 ## Resuming a partial run
 
-Continue with `--resume-state-search` and the same corpus configuration. A checkpoint records the corpus content at the start of the search and recognizes the YAML written by its own partial run. The saved replay results and subsequent discoveries are applied to the original corpus together, so a replay counts once across the run. Resume refuses any corpus content other than the checkpoint's recorded input or output for that write.
+Continue with `--resume-state-search` and the same corpus configuration. A checkpoint records the corpus content at the start of the search and recognizes the YAML written by its own partial run. The saved replay results and subsequent discoveries are applied to the original corpus together, so a replay counts once across the run. This is the same for shard 0, another selected replay shard, and every shard under `replay_shard: all`. Resume refuses any corpus content other than the checkpoint's recorded input or output for that write.
 
 ## Reproducing an entry
 

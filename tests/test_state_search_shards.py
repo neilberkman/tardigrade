@@ -85,6 +85,42 @@ def model(index=None, limit=100, expire_after=None, sample=1, *, count=4,
             "expect": expect, "profile": "model", "calibrated_writes": 2, "fault_points_tested": 1}
 
 
+def corpus_shard_reports(tmp_path, replay_shard):
+    from audit_bootloader import _chain_corpus_context, _finish_chain_corpus
+    from chain_corpus import empty_corpus, load_delta, write_corpus_atomic
+    from chain_keys import cut_keys, entry_id
+
+    keys = cut_keys(operations([(0, 1)])[:1], [("write_image",)], 0, ())
+    entry = {"id": entry_id(keys), "keys": keys, "last_outcome": "pass", "ever_passed": True}
+    path = tmp_path / "corpus.yaml"
+    write_corpus_atomic(path, dict(empty_corpus(), entries=[entry]))
+    reports = []
+    errors = []
+    deltas = []
+    entries_by_shard = []
+    for index in range(2):
+        profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+        search = profile.fault_sweep.phase2_fault.state_search
+        search.shard_count = 2
+        search.shard_index = index
+        search.corpus.replay_shard = replay_shard
+        variables = []
+        context = _chain_corpus_context(SimpleNamespace(corpus=path), profile, ROOT, variables)
+        encoded = dict(item.split(":", 1) for item in variables)["CHAIN_CORPUS_B64"]
+        entries = json.loads(base64.b64decode(encoded))["entries"]
+        entries_by_shard.append(entries)
+        report = model(index, count=2, corpus_entries=entries)
+        for row in report["runtime_sweep_results"]:
+            if row.get("corpus_replay"):
+                row["boot_outcome"] = "no_boot"
+        corpus, error = _finish_chain_corpus(context, profile, report["runtime_sweep_results"])
+        report["summary"]["chain_corpus"] = corpus
+        reports.append(report)
+        errors.append(error)
+        deltas.append(load_delta(path.with_name(corpus["delta"])))
+    return reports, errors, deltas, entries_by_shard
+
+
 def test_generation_two_partition_covers_each_candidate_once():
     from recovery_search_shard import chain_key, state_owner
 
@@ -345,6 +381,49 @@ def test_shard_replay_fails_policy_locally_and_once_after_merge(tmp_path):
     }
 
 
+def test_selected_replay_shard_enforces_policy_and_keeps_one_combined_delta(tmp_path):
+    from merge_state_search import merge_reports
+
+    reports, errors, deltas, entries = corpus_shard_reports(tmp_path, 1)
+
+    assert [bool(value) for value in entries] == [False, True]
+    assert errors == [None, "fails again after passing"]
+    assert [part["summary"]["chain_corpus"]["replay_shard"] for part in reports] == [1, 1]
+    assert [part["summary"]["chain_corpus"]["replayed_here"] for part in reports] == [False, True]
+    assert deltas[0]["replay_records"] == []
+    assert all(not row.get("corpus_replay_step") for row in deltas[0]["rows"])
+    assert len(deltas[1]["replay_records"]) == 1
+    assert any(row.get("corpus_replay_step") for row in deltas[1]["rows"])
+    assert any(not row.get("corpus_replay_step") for row in deltas[1]["rows"])
+
+    merged = merge_reports(reports)
+    corpus = merged["summary"]["chain_corpus"]
+    assert merged["verdict"].startswith("FAIL -- chain corpus fails again after passing")
+    assert corpus["summary"]["classifications"] == {"fails_again_after_passing": 1}
+    assert len(corpus["summary"]["entries"]) == 1
+
+
+def test_all_replay_shards_report_once_and_disagreement_is_refused(tmp_path):
+    import copy
+
+    from merge_state_search import merge_reports
+
+    reports, errors, _, entries = corpus_shard_reports(tmp_path, "all")
+    assert [bool(value) for value in entries] == [True, True]
+    assert errors == ["fails again after passing", "fails again after passing"]
+
+    merged = merge_reports(reports)
+    corpus = merged["summary"]["chain_corpus"]
+    assert corpus["summary"]["classifications"] == {"fails_again_after_passing": 1}
+    assert len(corpus["summary"]["entries"]) == 1
+
+    disagreeing = copy.deepcopy(reports)
+    entry = disagreeing[1]["summary"]["chain_corpus"]["summary"]["entries"][0]
+    entry["classification"] = "still_passes"
+    with pytest.raises(ValueError, match="replay shards disagree about entry"):
+        merge_reports(disagreeing)
+
+
 def test_input_digest_uses_inherited_profile_and_image_contents(tmp_path):
     from audit_bootloader import _state_search_shard_inputs
 
@@ -415,6 +494,53 @@ def test_cannot_move_checkpoint_to_another_shard(index, count, field):
     first.run()
     with pytest.raises(ValueError, match=field):
         model(index, count=count, explorer_only=True).restore(first.checkpoint({}), {})
+
+
+def test_nonzero_replay_shard_checkpoint_does_not_repeat_replay(tmp_path):
+    from audit_bootloader import _chain_corpus_context, _finish_chain_corpus
+    from chain_corpus import empty_corpus, load_delta, write_corpus_atomic
+    from chain_keys import cut_keys, entry_id
+
+    keys = cut_keys(operations([(0, 1)])[:1], [("write_image",)], 0, ())
+    entry = {"id": entry_id(keys), "keys": keys, "last_outcome": "pass", "ever_passed": True}
+    path = tmp_path / "corpus.yaml"
+    write_corpus_atomic(path, dict(empty_corpus(), entries=[entry]))
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    search = profile.fault_sweep.phase2_fault.state_search
+    search.shard_count = 2
+    search.shard_index = search.corpus.replay_shard = 1
+    variables = []
+    context = _chain_corpus_context(SimpleNamespace(corpus=path), profile, ROOT, variables)
+    envelope = Path(dict(item.split(":", 1) for item in variables)["CHAIN_CORPUS_FILE"])
+    corpus_entries = json.loads(envelope.read_text())["entries"]
+    envelope.unlink()
+
+    first = model(1, limit=1, count=2, explorer_only=True, corpus_entries=corpus_entries)
+    first_rows, _ = first.run()
+    checkpoint = json.loads(json.dumps(first.checkpoint({})))
+    assert checkpoint is not None
+    first_report, _ = _finish_chain_corpus(context, profile, first_rows)
+    first_delta = load_delta(path.with_name(first_report["delta"]))
+    assert len(first_delta["replay_records"]) == 1
+    assert any(row.get("corpus_replay_step") for row in first_delta["rows"])
+    assert any(not row.get("corpus_replay_step") for row in first_delta["rows"])
+
+    expected = model(1, count=2, explorer_only=True, corpus_entries=corpus_entries)
+    expected_rows, expected_summary = expected.run()
+    resumed = model(1, limit=99, count=2, explorer_only=True, corpus_entries=corpus_entries)
+    resumed.restore(checkpoint, {})
+    actual, actual_summary = resumed.run()
+    for row in actual:
+        row["recovery_state_search"].pop("resume_origin", None)
+
+    assert actual == expected_rows
+    assert actual_summary == expected_summary
+    assert sum(bool(row.get("corpus_replay_step")) for row in actual) == 1
+    resumed_report, _ = _finish_chain_corpus(context, profile, actual)
+    resumed_delta = load_delta(path.with_name(resumed_report["delta"]))
+    assert len(resumed_delta["replay_records"]) == 1
+    assert sum(bool(row.get("corpus_replay_step")) for row in resumed_delta["rows"]) == 1
+    assert sum(not row.get("corpus_replay_step") for row in resumed_delta["rows"]) > 1
 
 
 @pytest.mark.parametrize("index", range(4))
