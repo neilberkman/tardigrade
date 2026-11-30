@@ -384,8 +384,10 @@ python3 scripts/run_powerloss_benchmark.py \
 
 ## Benchmark Results
 
-The scoring round used **Renode 1.17.0**
-(`1.17.0+20260907gitf1dd1b4af`). Ten entries validate, of which four have
+The MCUboot scoring round used **Renode 1.17.0**
+(`1.17.0+20260907gitf1dd1b4af`). The NuttX default result was rerun under
+**Renode 1.17.1** after rebuilding and replacing its four scored assets from
+the corrected clean-checkout command. Ten entries validate, of which four have
 complete source build instructions. `default` ran on all four reproducible
 entries; the three state modes ran on the three MCUboot entries. NuttX state
 search was not run because four shards exceed the scoring host's memory limit.
@@ -414,7 +416,7 @@ the broken build completed.
 The wall column is broken plus fixed wall time. Stop reasons are shown
 separately for the two builds.
 
-### Power-Loss Benchmark Results (Renode 1.17.0)
+### Power-Loss Benchmark Results (Renode 1.17.0; NuttX rerun on 1.17.1)
 
 | Entry | Expected failure | Mode | Found | First failing boot | Boots (broken / fixed) | Wall (broken + fixed) | Stopped by (broken / fixed) | First failing point |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -430,13 +432,14 @@ separately for the two builds.
 | `mcuboot-pr2214` | `wrong_image` | recovery_state_search (breadth_first) | yes | 1 | 1 / 64 | 256.37s | complete / max_new_states | `write[0]@0x0801FFA0` |
 | `mcuboot-pr2214` | `wrong_image` | coverage_guided | yes | 1 | 1 / 64 | 387.54s | complete / max_new_states | `write[0]@0x0801FFA0` |
 | `mcuboot-pr2214` | `wrong_image` | best_first | yes | 1 | 1 / 64 | 244.88s | complete / max_new_states | `write[0]@0x0801FFA0` |
-| `nuttx-nxboot` | `unrecoverable` | default | yes | 1 | 7 / 7 | 409.77s | complete / complete | `write[65536]@0x08060000` |
+| `nuttx-nxboot` | `unrecoverable` | default | yes | 1 | 7 / 7 | 375.04s | complete / complete | `write[65536]@0x08060000` |
 | `nuttx-nxboot` | `unrecoverable` | recovery_state_search (breadth_first) | not run (memory) | - | - | - | not run / not run | - |
 | `nuttx-nxboot` | `unrecoverable` | coverage_guided | not run (memory) | - | - | - | not run / not run | - |
 | `nuttx-nxboot` | `unrecoverable` | best_first | not run (memory) | - | - | - | not run / not run | - |
 
-The NuttX default score is retained. Its attempted four-shard best-first job
-was killed by the host memory cgroup and could not be merged: individual
+The NuttX default score comes from the rebuilt assets: the broken and fixed
+runs took 219.405s and 155.633s, respectively. Its attempted four-shard
+best-first job was killed by the host memory cgroup and could not be merged: individual
 Renode shards were measured at about 35 GiB and 41 GiB, so four shards exceed
 the host's 160 GiB limit. Breadth-first and coverage-guided were therefore not
 started, and best-first is reported as not run rather than as a benchmark
