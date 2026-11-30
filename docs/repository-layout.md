@@ -56,7 +56,8 @@ tardigrade/
 │   ├── nxboot/                       # Shared nxboot-style probe + invariants
 │   ├── rustboot/                     # rustBoot probe + invariants
 │   └── tf_m_bl2/                     # TF-M multi-image probe + evaluator
-├── profiles/                         # YAML audit profiles (~180 profiles)
+├── profiles/                         # YAML audit profiles
+├── benchmark/                        # Power-loss bug benchmark manifests
 ├── scenarios/                        # Multi-step scenario definitions
 ├── examples/                         # Reference firmware, models, and trace fixtures
 ├── harnesses/                        # Fuzzer harness templates
@@ -78,7 +79,8 @@ tardigrade/
 ├── docker/                           # Dockerfiles for CI
 ├── results/oss_validation/assets/    # Pre-built MCUboot ELFs + slot images
 └── docs/
-    ├── writing-profiles.md           # Profile-writing guide + result interpretation
+    ├── index.md                      # Documentation index
+    ├── writing-profiles.md           # Profile reference + result interpretation
     ├── authenticated-equivalence.md  # Authenticated-content campaign guide
     ├── preauth-bounds-oracle.md      # Synthetic pre-auth bounds guide
     ├── rustboot-target.md            # rustBoot adapter reference

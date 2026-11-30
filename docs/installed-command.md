@@ -12,11 +12,12 @@ pip install 'git+https://github.com/neilberkman/tardigrade.git@REVISION'
 tardigrade doctor
 ```
 
-`doctor` prints the Python executable, the installed Renode version and the Docker
-server version. Set `RENODE_TEST` to the executable inside a Renode portable
-distribution if it is outside your PATH. The supported version is 1.17.1.
-Exit status 0 means either a supported local runner or a Docker daemon
-answered. A local audit or clean control requires the Renode runner.
+`doctor` prints the Python executable and probes Renode and the Docker
+server. Renode 1.17.1 is the only supported release. Set `RENODE_TEST` to
+the `renode-test` path if it is outside `PATH`. Exit status 0 means that
+either the local version check passed or the Docker daemon answered. To
+audit through Docker, select a compatible image with
+`--renode-test docker://IMAGE`. See [Docker sweeps](writing-profiles.md#docker).
 
 ## Generate a starter profile
 
@@ -101,9 +102,14 @@ ECC marks, starts Renode's GDB server on `--port` (default `3333`), prints the
 exact `gdb` command with the profile's ELF and port, and keeps Renode running
 until the debugger detaches or `--timeout` expires.
 
-Use `--port 0` to select an ephemeral port. With a native runner, Renode binds
-the port directly and reports the address to use. If Renode cannot start the
-server, the command reports the bind error before launching GDB.
+### GDB port
+
+`--port` accepts integers from 0 through 65535. For a native runner,
+`--port 0` lets Renode bind an ephemeral port. For a Docker runner, the
+host selects an available port first so it can publish the same port in the
+container. The ready record and printed GDB command use the bound port. A
+bind failure ends the session before it prints the attach command or runs
+GDB. Use a different port if the requested one is in use.
 
 ### Supported NVM backends
 
@@ -215,6 +221,8 @@ A profile that sets only `vtor_in_slot` and is entered at reset gets the longer
 
 When the window has ended, the harness interrupts each further `continue` within
 one 20 ms poll. GDB reports that stop as `SIGINT` or `SIGTRAP`.
+On a fault-handler entry, the harness gives an attached GDB breakpoint a
+poll to report its stop before the harness interrupts execution.
 
 For a fault on a Cortex-M3 or later, read the fault at the stop:
 
@@ -252,9 +260,11 @@ on Renode 1.17.1.
 
 ### Worked session
 
-Run an audit on the MRAM recovery state-search example and open failing state
-`601330377439` (`write[2]@0x10100110 -> write[0]@0x10100100`) at the recovery
-reset vector:
+Run the MRAM recovery state-search audit and open the state for
+`write[2]@0x10100110 -> write[0]@0x10100100` at the recovery reset vector.
+The selector `2,0` names the two write indices. The command rebuilds the
+state recorded in the report, verifies its identity and passes each `--ex`
+command to GDB in order.
 
 ```sh
 tardigrade audit \
@@ -263,39 +273,30 @@ tardigrade audit \
 
 tardigrade debug \
   --report results/mram_state_search.json \
-  --state 601330377439 \
+  --point "2,0" \
   --stop-at recovery-reset \
-  --port 3333
+  --port 0 \
+  --ex "break tracking_gate" \
+  --ex "continue" \
+  --ex "stepi" \
+  --ex "info registers pc sp lr r0 r1" \
+  --ex "x/8wx 0x10100100" \
+  --ex "continue"
 ```
 
-`tardigrade debug` rebuilds the two-cut state, verifies its SHA-256 persistent
-state identity (`601330377439036885f5929df921e7c6de4d7f4a9e990de02ec0b58ccbf7d0fd`),
-and prints the attachment command:
+#### Recorded transcript
+
+This earlier session was recorded with the same profile and a fixed port.
+The transcript appeared in revision `6d585baf`. Its original Renode
+version was not recorded. Use the identity and port printed by your run.
 
 ```text
 arm-none-eabi-gdb examples/phase2_mram_parity/firmware_deferred.elf -ex "target remote :3333"
 [debug] stop_at=recovery-reset port=3333 pc=0x10000024 sp=0x20002000 state_identity=601330377439036885f5929df921e7c6de4d7f4a9e990de02ec0b58ccbf7d0fd
 ```
 
-Attach with `arm-none-eabi-gdb` (interactively or with `-batch` / `--ex`), break
-at `tracking_gate`, step into the recovery check, inspect registers and
-both torn MRAM words (`0x10100108` and `0x10100110`), and continue to the
-`no_boot` verdict:
-
-```sh
-arm-none-eabi-gdb -batch examples/phase2_mram_parity/firmware_deferred.elf \
-  -ex "target remote :3333" \
-  -ex "break tracking_gate" \
-  -ex "continue" \
-  -ex "stepi" \
-  -ex "info registers pc sp lr r0 r1" \
-  -ex "x/8wx 0x10100100" \
-  -ex "continue" \
-  -ex "detach" \
-  -ex "quit"
-```
-
-Example debugger output and post-detach verdict:
+The earlier session stopped at `tracking_gate`, inspected registers and the
+MRAM words, and then continued to the `no_boot` verdict.
 
 ```text
 Reset_Handler () at firmware.c:85
@@ -314,39 +315,23 @@ Reset_Handler () at firmware.c:127
 [debug] verdict: boot_outcome=no_boot boot_slot=None fault_class=unrecoverable
 ```
 
-You can also pass `-ex` commands directly to `tardigrade debug` via repeatable
-`--ex` flags (or pass a SARIF finding's reproduction block directly via
-`--reproduction`):
-
-```sh
-tardigrade debug \
-  --report results/pr3011_move_broken.json \
-  --point "power_loss[3] → power_loss[0]" \
-  --stop-at recovery-reset \
-  --ex "break main" \
-  --ex "continue" \
-  --ex "stepi" \
-  --ex "info registers pc sp lr" \
-  --ex "x/4wx 0x00024ff0" \
-  --ex "continue"
-```
-
 ## Export a finding as a standalone reproducer
 
 `tardigrade export-repro <report> <point or state id>` (or
-`python3 scripts/export_repro.py` in a checkout) exports a failing audit point or
-state-search state into a self-contained directory or `.tar.gz` archive that
-runs on a machine with only Docker (or only Renode of the recorded version) and
-no `tardigrade` installation:
+`python3 scripts/export_repro.py` in a checkout) exports an audit finding as a
+directory or archive. The exported runner uses Docker or local Renode
+without an installed copy of Tardigrade. Native runs with bundled checks
+also need Python 3:
 
 ```sh
-tardigrade export-repro results/pr3011_move_broken.json "3,0" --output repro-pr3011
-cd repro-pr3011
+tardigrade export-repro results/mram_state_search.json "2,0" --output repro-mram
+cd repro-mram
 ./run.sh
 ```
 
-The exporter requires Renode 1.17.1. Run a fresh audit before exporting a
-finding recorded with an earlier release.
+The exporter accepts Renode 1.17.1 records. Run a fresh audit before
+exporting a finding recorded with an earlier release. Use `--archive` or
+an archive output name to export an archive.
 
 Each bundle contains:
 
@@ -354,15 +339,17 @@ Each bundle contains:
   files that declare a type the platform description names, and every file
   those files use a type from. See
   [Peripheral sources in a bundle](#peripheral-sources-in-a-bundle).
-- `firmware/` containing the bootloader ELF and slot images when their license
-  permits redistribution, or `fetch_and_build.sh` that clones and builds from
-  pinned upstream sources when the target's license (such as GPL-3.0 `wolfBoot`)
-  forbids binary redistribution.
+- `firmware/` containing the bootloader ELF and slot images when export
+  policy permits redistribution. For a restricted target with a pinned
+  source and build recipe, the bundle supplies `fetch_and_build.sh`.
+  `run.sh` calls it if the ELF is missing. Export refuses a restricted
+  target when it cannot supply a pinned build. See
+  [Firmware handling](#firmware-handling).
 - `state/persistent_state.bin` and `state/persistent_state.json` containing the
   reconstructed persistent memory image and any uncorrectable ECC or torn-word
   marks. For a target whose firmware may not be redistributed, the bootloader
   region and the image-holding part of every slot are filled with the erase
-  value; see [State of a non-redistributable target](#state-of-a-non-redistributable-target).
+  value; see [Firmware handling](#firmware-handling).
 - `reproduce.resc` and `reproduce_recovery.py` to load the platform, ELF, and
   reconstructed persistent state and boot the recovery in Renode.
 - `run.sh` and `Dockerfile` so `./run.sh` (or `./run.sh --native`) runs the
@@ -521,7 +508,12 @@ python3 scripts/check_repro_bundle.py reproduce \
 
 `tests/export_repro_bundle.robot` runs both under `renode-test`.
 
-### State of a non-redistributable target
+### Firmware handling
+
+The exporter evaluates declared license metadata, recognized target
+provenance, and markers in the input files and nearby license files against
+its bundled redistribution policy. In the absence of a restriction it
+bundles the firmware by default.
 
 When the target's license forbids redistributing its binaries, the bundle
 carries no firmware files and `persistent_state.bin` carries no firmware

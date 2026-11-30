@@ -1,8 +1,8 @@
-# Benchmark of Known Power-Loss Bugs
+# Power-loss bug benchmark
 
-This document specifies the format, uniform search limits, scoring protocol, CLI
-usage, and Renode 1.17.0 results for the benchmark of known power-loss
-and interrupted-update bugs in open-source firmware bootloaders (`benchmark/`).
+This document describes the benchmark manifests, uniform search limits,
+scoring, and recorded results for known power-loss and interrupted-update
+bugs in open-source bootloaders (`benchmark/`).
 
 ## Overview
 
@@ -40,9 +40,9 @@ Each entry records:
      across the entire calibrated update trace
      (`fault_sweep.phase2_fault.state_search.enabled: true`,
      `state_search.order: coverage_guided`, `first_cuts.mode: all`, no per-entry
-     first-cut index ranges or address windows), prioritizing recovery states by
-     new basic-block / edge coverage, call-context transitions, and flash
-     region diversity.
+     first-cut index ranges or address windows), using
+     [recorded basic-block reachability](writing-profiles.md#recovery-coverage)
+     to prioritize recovery states.
    - `best_first`: best-first multi-cut recovery-state exploration across the
      entire calibrated update trace (`state_search.order: best_first`,
      `first_cuts.mode: all`, no per-entry first-cut index ranges or address
@@ -215,13 +215,10 @@ an ordinary audit for each, and merges the four reports with
 `scripts/merge_state_search.py`. The merged report is what gets scored; the
 shard reports stay beside it as `<mode>_<role>.shard-<n>.json`.
 
-- The search setting is **1800 s per shard**. Because all four shards run at
-  once, one build uses at most 30 minutes of wall time and two hours of
-  emulation; one entry in one state-search mode uses at most one hour of wall
-  time for the broken and fixed builds together. Searches that exhaust their
-  state space finish sooner. NuttX state search is not run: four concurrent
-  shards reached the scoring host's 160 GiB user cgroup, and individual
-  Renode processes held about 35 GiB and 41 GiB when the kernel selected them.
+- The search budget is **1,800 s per shard**. Calibration, control, and
+  report work add wall time, and an in-flight operation can finish past the
+  search budget. The separate per-profile audit timeout defaults to 3,600 s.
+  See [Budgets and checkpoints](writing-profiles.md#budgets-and-checkpoints).
 - `max_new_states: 64` applies to each shard and bounds both retained
   recovery snapshots and work. A search stops on `max_new_states`,
   `max_wall_time_s`, or finishes (`complete`). The cap permits up to 256
@@ -332,7 +329,7 @@ the same `benchmark/*/entry.yaml` entries over the full update should report:
 - `limit_hit` / `limit_reason`: whether a uniform search budget applied across
   all entries terminated the search before exhausting the state space.
 
-## CLI Usage
+## Commands
 
 Run manifest and profile validation without invoking Renode:
 
@@ -340,49 +337,24 @@ Run manifest and profile validation without invoking Renode:
 python3 scripts/run_powerloss_benchmark.py --validate-only
 ```
 
-Run a single benchmark entry under every search mode (each state-search build
-starts four concurrent Renode processes):
+Use Renode 1.17.1 for new measurements. Select one entry with `--entry`
+or all entries with `--all`. Omit `--modes` to run all four benchmark
+modes. Begin with a separate output directory for each run.
 
 ```bash
-python3 scripts/run_powerloss_benchmark.py \
-  --entry mcuboot-pr2100 \
-  --renode-test /path/to/renode-test \
-  --results-dir results/powerloss_benchmark/renode-1.17.0
+python3 scripts/run_powerloss_benchmark.py --entry mcuboot-pr2100 \
+  --modes default --renode-test /path/to/renode-test \
+  --results-dir results/powerloss_benchmark/renode-1.17.1
 ```
 
-Run all benchmark entries:
+Add `--output` for the aggregate JSON and `--markdown-output` for the
+rendered table. Add `--resume` to reuse completed per-build reports in
+that result directory. Use `--score-only` to score existing reports
+without Renode, and supply their measured version with `--renode-version`
+to label the new summary. State-search modes run four concurrent shards per
+build. `--workers` controls the ordinary audit workers.
 
-```bash
-python3 scripts/run_powerloss_benchmark.py \
-  --all \
-  --renode-test /path/to/renode-test \
-  --results-dir results/powerloss_benchmark/renode-1.17.0 \
-  --output results/powerloss_benchmark/renode-1.17.0/summary.json \
-  --markdown-output results/powerloss_benchmark/renode-1.17.0/RESULTS.md
-```
-
-Continue an interrupted run, reusing the per-build reports already finished
-in `--results-dir`:
-
-```bash
-python3 scripts/run_powerloss_benchmark.py \
-  --all \
-  --resume \
-  --renode-test /path/to/renode-test \
-  --results-dir results/powerloss_benchmark/renode-1.17.0
-```
-
-Re-score existing audit JSON reports without re-running Renode:
-
-```bash
-python3 scripts/run_powerloss_benchmark.py \
-  --all \
-  --score-only \
-  --results-dir results/powerloss_benchmark/renode-1.17.0 \
-  --renode-version 1.17.0
-```
-
-## Benchmark Results
+## Recorded results
 
 The MCUboot scoring round used **Renode 1.17.0**
 (`1.17.0+20260907gitf1dd1b4af`). The NuttX default result was rerun under

@@ -18,10 +18,10 @@ export GNUARMEMB_TOOLCHAIN_PATH=/path/to/arm-gnu-toolchain
 ./scripts/build_mcuboot_head_matrix.sh
 ```
 
-`scripts/bootstrap_mcuboot_matrix_assets.sh` also accepts `MCUBOOT_BOOTSTRAP_SCOPE=full|head|pr2206_geom|pr2214|pr2214_geom|swaptable|stm32f4` for targeted rebuilds. The build scripts write the generated ELFs and signed slot images under `results/oss_validation/assets/`. [`scripts/check_mcuboot_swap_tables.py`](../scripts/check_mcuboot_swap_tables.py) verifies the compiled `boot_flash_map` and `flash_map` tables across all 28 tracked MCUboot ELFs, and [`scripts/check_mcuboot_images.py`](../scripts/check_mcuboot_images.py) verifies the MCUboot headers, reset vectors, and profile slot alignment across all 35 tracked `.bin` payloads and 96 MCUboot profiles. The normal and fast STM32F4 profiles share the current-head bootloader and mirrored slot images; the fast profile changes the Renode backend for execute-mode performance. The dedicated [`mcuboot_head_scratch_stm32f4_writeback.yaml`](../profiles/mcuboot_head_scratch_stm32f4_writeback.yaml), [`mcuboot_head_scratch_nrf52_writeback.yaml`](../profiles/mcuboot_head_scratch_nrf52_writeback.yaml), [`mcuboot_head_move_nrf52_writeback.yaml`](../profiles/mcuboot_head_move_nrf52_writeback.yaml), and [`mcuboot_head_move_stm32f4_writeback.yaml`](../profiles/mcuboot_head_move_stm32f4_writeback.yaml) profiles apply the writeback durability model across swap-scratch and swap-move on STM32F4 and nRF52840.
+`scripts/bootstrap_mcuboot_matrix_assets.sh` also accepts `MCUBOOT_BOOTSTRAP_SCOPE=full|head|pr2206_geom|pr2214|pr2214_geom|swaptable|stm32f4` for targeted rebuilds. The build scripts write the generated ELFs and signed slot images under `results/oss_validation/assets/`. [`scripts/check_mcuboot_swap_tables.py`](../scripts/check_mcuboot_swap_tables.py) verifies the compiled `boot_flash_map` and `flash_map` tables for the tracked MCUboot ELFs, and [`scripts/check_mcuboot_images.py`](../scripts/check_mcuboot_images.py) verifies the MCUboot headers, reset vectors, and profile slot alignment for the tracked MCUboot image and profile inventory. The normal and fast STM32F4 profiles share the current-head bootloader and mirrored slot images; the fast profile changes the Renode backend for execute-mode performance. The dedicated [`mcuboot_head_scratch_stm32f4_writeback.yaml`](../profiles/mcuboot_head_scratch_stm32f4_writeback.yaml), [`mcuboot_head_scratch_nrf52_writeback.yaml`](../profiles/mcuboot_head_scratch_nrf52_writeback.yaml), [`mcuboot_head_move_nrf52_writeback.yaml`](../profiles/mcuboot_head_move_nrf52_writeback.yaml), and [`mcuboot_head_move_stm32f4_writeback.yaml`](../profiles/mcuboot_head_move_stm32f4_writeback.yaml) profiles apply the writeback durability model across swap-scratch and swap-move on STM32F4 and nRF52840.
 See [`docs/mcuboot-asset-provenance.md`](mcuboot-asset-provenance.md) for the MCUboot ELF flash-map and slot-image provenance audit and rebuild inventory.
 
-**NuttX nxboot** runs real upstream NuttX firmware built from source with upstream board configs from [apache/nuttx#18509](https://github.com/apache/nuttx/pull/18509). Tardigrade found a power-loss recovery vulnerability with 92 bricks out of 94 fault points that led to fixes in both the NuttX kernel in [#18552](https://github.com/apache/nuttx/pull/18552) and nxboot in [nuttx-apps#3428](https://github.com/apache/nuttx-apps/pull/3428). The target adapter in [`targets/nuttx_nxboot/`](../targets/nuttx_nxboot/) includes a build script, runtime profile generator, and state probe. All four generated canary presets `baseline`, `sector_boundary_resume`, `metadata_erase_resume`, and `sector_boundary_writeback` have 12 completed verification reports under `results/nuttx_canary_verification/`, including all four CI-mode asserting runs with 0 issues, 0 bricks, and 0 timeouts.
+**NuttX nxboot** runs real upstream NuttX firmware built from source with upstream board configs from [apache/nuttx#18509](https://github.com/apache/nuttx/pull/18509). Tardigrade found a power-loss recovery vulnerability with 92 bricks out of 94 fault points that led to fixes in both the NuttX kernel in [#18552](https://github.com/apache/nuttx/pull/18552) and nxboot in [nuttx-apps#3428](https://github.com/apache/nuttx-apps/pull/3428). The target adapter in [`targets/nuttx_nxboot/`](../targets/nuttx_nxboot/) includes a build script, runtime profile generator, and state probe. The recorded verification ran 12 audits across the `baseline`, `sector_boundary_resume`, `metadata_erase_resume`, and `sector_boundary_writeback` presets. All four CI-mode asserting runs recorded 0 issues, 0 bricks, and 0 timeouts.
 See [`docs/nuttx-canary-verification.md`](nuttx-canary-verification.md) for the 12-run verification matrix across all four NuttX nxboot canary profiles.
 
 **rustBoot** -- an independent state probe and invariant package for the public
@@ -37,6 +37,33 @@ See [`docs/tfm-bl2-an521.md`](tfm-bl2-an521.md) for the TF-M v2.3.1 BL2 AN521 bu
 - **wolfBoot** on STM32F4: a fetch-and-build script and recovery profiles. The repository does not include wolfBoot source or binaries. See [`docs/wolfboot-target.md`](wolfboot-target.md).
 - **MCUboot on STM32F103 and STM32L476**: Zephyr-built targets on the STM32F1 and STM32L4 flash models, under [`examples/stm32_mcuboot/`](../examples/stm32_mcuboot/) with `profiles/mcuboot_stm32f103_*.yaml` and `profiles/mcuboot_stm32l476_*.yaml`.
 - **Zephyr storage on external memory**: NVS on SPI NOR, storage on an I2C EEPROM, and MCUboot with its secondary slot on SPI NOR, under [`targets/zephyr_external_nvm/`](../targets/zephyr_external_nvm/) with `profiles/zephyr_*.yaml` and `profiles/mcuboot_zephyr_spi_nor_*.yaml`. The NVS pair `zephyr_spi_nor_nvs_broken.yaml` / `_fixed.yaml` is pinned on either side of Zephyr commit `c200ff1e`.
+
+## Generated runtime profiles
+
+The target-specific generators read built firmware and target metadata.
+Use `--build-dir` for the build artifacts.
+These are separate from [`tardigrade init`](installed-command.md#generate-a-starter-profile),
+which generates a starter and can copy its inputs alongside it.
+
+| Target | Generator | Output option | Recovery-state search selection |
+| --- | --- | --- | --- |
+| NuttX nxboot | [`generate_runtime_profile.py`](../targets/nuttx_nxboot/generate_runtime_profile.py) | `--output-profile` (required) | Select a state-search campaign with `--campaign`. |
+| rustBoot | [`generate_runtime_profile.py`](../targets/rustboot/generate_runtime_profile.py) | `--output` (defaults to the build directory) | Enable with `--state-search`. |
+| TF-M BL2 | [`generate_runtime_profile.py`](../targets/tf_m_bl2/generate_runtime_profile.py) | `--output` (defaults to the build directory) | Enable with `--state-search`. |
+
+The rustBoot and TF-M BL2 generators refuse output under `profiles/`.
+
+For generated asset paths, files inside the checkout use repository-relative
+paths. Files outside it normally use paths relative to the output profile's
+directory. The generator uses absolute paths when a relative path cannot
+be resolved unambiguously, such as when it would resolve to an existing
+different file under the checkout or the generator's working directory. The
+loader still uses the [standard lookup order](writing-profiles.md#profile-inheritance).
+Keep externally built assets at the corresponding relative locations when
+moving a generated profile.
+
+Checked-in [MCUboot](../profiles/) and [ESP-IDF OTA](../examples/esp_idf_ota/)
+profiles also exercise [recovery-state search](writing-profiles.md#recovery-state-search).
 
 ## Reference examples
 

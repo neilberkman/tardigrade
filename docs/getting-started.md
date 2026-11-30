@@ -175,11 +175,15 @@ reports security status separately.
 
 ### Per-fault-point detail
 
-The `runtime_sweep_results` array contains one entry per fault point with:
+The `runtime_sweep_results` array contains individual observations. A record
+includes the point's selector and may carry a stable `point_id`. Use
+`fault_type` with `fault_at` to interpret the index, which can refer to
+an erase or another operation as well as a write. Repeated search paths
+that reach the same persistent state can share a single boot result.
 
-- `fault_at` -- which NVM write was interrupted
-- `boot_outcome` -- `success`, `previous_image`, `wrong_image`, `memory_checks_unmet`, `no_boot`, `wrong_pc`, `hard_fault`, or `timeout`
-- `fault_class` -- `recoverable`, `previous_image`, `wrong_image`, `memory_checks_unmet`, `silent_corruption`, or `unrecoverable`
+See [Boot outcomes](writing-profiles.md#boot-outcomes) and
+[Failure explanations](failure-explanations.md) for how to interpret the
+observations and investigate a finding.
 
 For a visual report, render the JSON as HTML:
 
