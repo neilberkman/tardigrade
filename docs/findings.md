@@ -16,7 +16,9 @@ The FTL `O_DIRECT` bug affects all NuttX applications that write to MTD partitio
 
 ## MCUboot retroactive validation
 
-Five MCUboot historical differential pairs separate broken from fixed firmware on their current profiles:
+The table records earlier audit results for five MCUboot differential pairs.
+The revision and run details available for each pair are in the notes and
+[differential records](mcuboot-differentials.md).
 
 | PR                                                      | Bug                                                                 | Broken revision result | Fixed revision result |
 | ------------------------------------------------------- | ------------------------------------------------------------------- | ---------------------- | --------------------- |

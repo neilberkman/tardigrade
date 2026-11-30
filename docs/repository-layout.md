@@ -6,7 +6,7 @@ Where things live in the repository and which workflows run.
 
 | Workflow                              | Trigger                  | What it does                          |
 | ------------------------------------- | ------------------------ | ------------------------------------- |
-| `ci.yml`                              | push, PR                 | License gate, Robot/pytest, self-test |
+| `ci.yml`                              | push, PR                 | Robot, pytest, self-test, and demo   |
 | `profile-sweep.yml`                   | workflow_dispatch        | On-demand single-profile sweep        |
 | `action-validation.yml`               | push, PR                 | Validates the reusable GitHub Action  |
 | `oss-validation.yml`                  | path-filtered push to `main`, schedule, dispatch | OSS validation guards |
@@ -17,7 +17,8 @@ Where things live in the repository and which workflows run.
 | `nuttx-nxboot-multi-fault-canary.yml` | schedule, dispatch       | NuttX nxboot multi-fault sweep canary |
 | `renode-latest-canary.yml`            | schedule, dispatch       | Tests against latest Renode build     |
 
-See [`docs/zero-day-results.md`](zero-day-results.md) for the zero-day sweep results across all six profiles in `mcuboot-head-zero-day.yml`.
+See [MCUboot canary results](zero-day-results.md) for recorded runs of
+`mcuboot-head-zero-day.yml`. The current matrix dispatches eight profiles.
 
 ## Repository layout
 
@@ -28,7 +29,7 @@ tardigrade/
 │   ├── audit_bootloader.py           # Primary CLI entry point
 │   ├── run_scenario.py               # Multi-step scenario runner
 │   ├── profile_loader.py             # YAML profile parser + validation
-│   ├── invariants.py                 # 20 named postcondition invariants
+│   ├── invariants.py                 # Built-in postcondition invariants
 │   ├── self_test.py                  # Self-test across known defect corpus
 │   ├── run_runtime_fault_sweep.resc  # Renode fault sweep engine
 │   ├── write_trace_heuristic.py      # Write-trace classification

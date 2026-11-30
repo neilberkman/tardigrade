@@ -30,11 +30,11 @@ armed, it injects a specific fault at a configured transaction index.
 
 | Code | Name                | Behavior                                          |
 | ---- | ------------------- | ------------------------------------------------- |
-| 1    | `i2c_nack`          | Respond with NACK (0xFF / dropped write)          |
-| 2    | `i2c_timeout`       | No response at all (simulates clock stretch hang) |
-| 3    | `i2c_bit_flip`      | Corrupt response data with deterministic PRNG     |
-| 4    | `i2c_truncated`     | Return fewer bytes than requested                 |
-| 5    | `i2c_wrong_address` | Respond as if targeting a different address       |
+| 1    | `i2c_nack`          | Drop the write or return all-`0xFF` read bytes. |
+| 2    | `i2c_timeout`       | Drop the write or return an empty read response. |
+| 3    | `i2c_bit_flip`      | Apply deterministic bit flips to forwarded writes or returned reads. |
+| 4    | `i2c_truncated`     | Use half the write or read length, rounded down with a minimum of one byte. |
+| 5    | `i2c_wrong_address` | Alter the forwarded write address byte or the first byte read from the same downstream device. |
 
 ## Renode Peripheral Properties
 
@@ -44,12 +44,15 @@ The `I2CFaultProxy` peripheral exposes these monitor-configurable properties:
   inject the fault. Default `ulong.MaxValue` (never fault).
 - **`FaultType`** (int): Fault type code 0-5 (0 = passthrough).
 - **`FaultSeed`** (uint): PRNG seed for deterministic bit-flip patterns.
-- **`TargetAddress`** (byte): 7-bit I2C address to intercept. 0 = all.
+- **`TargetAddress`** (byte): Optional 7-bit write filter, using the first
+  byte of the write as the address byte. Zero disables the filter. The read
+  callback supplies only a byte count and applies no address filter.
 - **`DownstreamDevice`** (II2CPeripheral): Reference to the downstream slave.
 
 Observable counters:
 
-- **`TotalTransactions`** (ulong): Running count of all I2C transactions.
+- **`TotalTransactions`** (ulong): Count of finished transmissions with
+  qualifying writes or reads.
 - **`FaultFired`** (bool): Sticky flag, set once the fault fires.
 - **`LastFaultType`** (int): The fault code that was actually applied.
 - **`TransactionLogEnabled`** / **`TransactionLogToString()`**: Optional

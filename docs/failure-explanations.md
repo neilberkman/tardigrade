@@ -3,8 +3,9 @@
 After classification, each failing runtime point gets a `failure_explanation`
 in the JSON report. JUnit, SARIF, the HTML grid and an exported reproducer's
 README repeat its `message`. An explanation names the cut, the persistent
-bytes that separate the failing state from a comparison state, and where the
-recovery boot ended.
+bytes that separate the failing state from a comparison state when evidence is
+available, and where the recovery boot ended. See
+[Debug sessions](installed-command.md#open-a-failing-point-in-gdb) for replay.
 
 ## Which points are explained
 

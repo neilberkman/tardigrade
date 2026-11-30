@@ -35,8 +35,9 @@ point actually ran. On successful execution, it writes one JSON object to the pa
 Valid verdicts are `pass`, `fail`, and `skip`. Supply a `reason` on a skip.
 Build failures, trial process errors, missing verdicts, timeouts and mixed
 verdicts all skip the revision. An endpoint skip or mismatch stops the search.
-A regression test's expected failure should emit `{"verdict":"fail"}` and exit
-zero. A trial process error is an infrastructure failure.
+A failing trial observation should emit `{"verdict":"fail"}` and exit zero.
+Nonzero exits from the executable give no usable verdict. A successful build
+must export at least one regular file. Symlinks and special files are refused.
 
 Both `tardigrade bisect` and `python3 scripts/verdict_bisect.py` use
 `scripts/record_recovery_trial.py` when you omit `--trial`. The installed
@@ -51,8 +52,11 @@ supply its executable with `--trial`.
 
 The default is three trials, with 300 seconds per build or trial. Set
 `--repeat` and `--timeout` to change those limits. Give each search a new
-session directory outside the source checkout. Repeating the same command
-resumes completed trials. The JSON report in `report.json` records the input
+session directory and any shared cache outside the source checkout. Repeat the
+same command to reuse completed trials in that session. The session refuses
+changes to the resolved endpoints, command, profile or trial hashes, point,
+repetition or timeout settings, and cache location. The JSON report in
+`report.json` records the input
 revisions, point, build timing and cache key, individual verdicts and times,
 skip reasons, and the result. Skipped commits may leave multiple candidates.
 A unique answer exits zero. An inconclusive search or invalid input exits two.

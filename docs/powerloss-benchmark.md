@@ -337,15 +337,10 @@ Run manifest and profile validation without invoking Renode:
 python3 scripts/run_powerloss_benchmark.py --validate-only
 ```
 
-Use Renode 1.17.1 for new measurements. Select one entry with `--entry`
-or all entries with `--all`. Omit `--modes` to run all four benchmark
-modes. Begin with a separate output directory for each run.
-
-```bash
-python3 scripts/run_powerloss_benchmark.py --entry mcuboot-pr2100 \
-  --modes default --renode-test /path/to/renode-test \
-  --results-dir results/powerloss_benchmark/renode-1.17.1
-```
+Use Renode 1.17.1 for new measurements and pass its runner with
+`--renode-test`. Select one entry with `--entry` or all entries with
+`--all`. Omit `--modes` to run all four benchmark modes. Set
+`--results-dir` to a separate directory for each scoring round.
 
 Add `--output` for the aggregate JSON and `--markdown-output` for the
 rendered table. Add `--resume` to reuse completed per-build reports in
@@ -377,7 +372,7 @@ than retaining scores whose binaries cannot be regenerated from the entry.
 Every state profile has the same unrestricted first-cut configuration and
 per-build budget: four concurrent shards, 1,800 seconds and 64 new states per
 shard, and at most two cuts. Four shards use four host cores and provide up to
-two CPU-hours of search while retaining a 30-minute wall ceiling per build.
+two CPU-hours of search with a 30-minute search budget per build.
 The 30-minute value is the low end of the requested range; it leaves enough
 host capacity to run two MCUboot builds concurrently without approaching the
 100 GiB process-memory ceiling. In this round, every multi-state MCUboot build
