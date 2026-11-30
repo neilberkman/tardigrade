@@ -45,4 +45,3 @@
 ## Repository
 
 - [Repository layout and CI workflows](repository-layout.md)
-- [Engineering briefs](oss-agent-briefs/README.md)
