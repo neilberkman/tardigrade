@@ -506,6 +506,11 @@ def normalize_trace(operations):
 
 
 def merge_operation_traces(write_trace, erase_trace):
+    """Materialize the deterministic device order represented by both traces."""
+    return list(iter_merged_operation_traces(write_trace, erase_trace))
+
+
+def iter_merged_operation_traces(write_trace, erase_trace):
     """Return the deterministic device order represented by both traces.
 
     An erase records the completed-write count at the instant it begins.  It
@@ -513,31 +518,38 @@ def merge_operation_traces(write_trace, erase_trace):
     multiple erases at the same write boundary.
     """
 
-    writes = [_normalize_operation(item, kind="write") for item in write_trace]
     erases = [_normalize_operation(item, kind="erase") for item in erase_trace]
-    for previous, current in zip(writes, writes[1:]):
-        if current["write_index"] <= previous["write_index"]:
-            raise RecoveryStateError("write trace indices must be strictly increasing")
     for previous, current in zip(erases, erases[1:]):
         if current["erase_index"] <= previous["erase_index"]:
             raise RecoveryStateError("erase trace indices must be strictly increasing")
         if current["writes_at_this_point"] < previous["writes_at_this_point"]:
             raise RecoveryStateError("erase trace write positions must be monotonic")
 
-    merged = []
     erase_cursor = 0
-    for write in writes:
+    sequence = 0
+    previous_index = 0
+    for raw in write_trace:
+        write = _normalize_operation(raw, kind="write")
+        write_index = write["write_index"]
+        if write_index <= previous_index:
+            raise RecoveryStateError("write trace indices must be strictly increasing")
+        previous_index = write_index
         while (
             erase_cursor < len(erases)
-            and erases[erase_cursor]["writes_at_this_point"] < write["write_index"]
+            and erases[erase_cursor]["writes_at_this_point"] < write_index
         ):
-            merged.append(erases[erase_cursor])
+            erase = erases[erase_cursor]
+            erase["sequence"] = sequence
+            yield erase
             erase_cursor += 1
-        merged.append(write)
-    merged.extend(erases[erase_cursor:])
-    for sequence, operation in enumerate(merged):
-        operation["sequence"] = sequence
-    return merged
+            sequence += 1
+        write["sequence"] = sequence
+        yield write
+        sequence += 1
+    for erase in erases[erase_cursor:]:
+        erase["sequence"] = sequence
+        yield erase
+        sequence += 1
 
 
 def apply_completed_operation(state, operation, erase_fill=0xFF):

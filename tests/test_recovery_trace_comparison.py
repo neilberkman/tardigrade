@@ -192,13 +192,14 @@ def test_truncated_device_export_is_refused(kind):
     from types import SimpleNamespace
 
     path = Path(__file__).resolve().parents[1] / "scripts/run_runtime_fault_sweep.py"
-    node = next(node for node in ast.parse(path.read_text()).body
-                if getattr(node, "name", "") == "_state_search_capture_trace")
+    functions = {"_state_search_capture_trace", "_state_search_read_erase_map"}
+    nodes = [node for node in ast.parse(path.read_text()).body
+             if getattr(node, "name", "") in functions]
     target = SimpleNamespace(WriteTraceCount=int(kind == "write"), EraseTraceCount=int(kind == "erase"),
                              WriteTraceToString=lambda: "", EraseTraceToString=lambda: "")
     ns = dict(_state_search_trace_target=lambda: target, backend={"kind": "fast"},
               parse_erase_trace_map=lambda *a, **kw: {}, parse_write_trace_map=lambda *a, **kw: {},
               _state_search_operations_from_maps=lambda writes, erases: [])
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), ns)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
     with pytest.raises(RuntimeError, match="recovery " + kind + " trace"):
         ns["_state_search_capture_trace"]()

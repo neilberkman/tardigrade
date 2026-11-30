@@ -241,6 +241,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public string WriteTraceToString() => tracker.WriteTraceToString();
 
+        public IEnumerable<Tuple<ulong, int, ulong, int, ulong, string>> DrainWriteTraceContexts()
+            => tracker.DrainWriteTraceContexts();
+
         public void WriteTraceClear() => tracker.WriteTraceClear();
 
         public void InvalidateShadow()

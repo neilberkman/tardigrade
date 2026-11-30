@@ -151,6 +151,7 @@ def _unobserved_search_runtime(state_search: dict, observations: list) -> tuple:
         "_state_search_boot_state",
         "_state_search_should_capture_trace",
         "_state_search_timestamp",
+        "_state_search_timestamp_operation",
         "_compare_recovery_boot_parity",
         "_state_search_determinism_preflight",
         namespace={
@@ -600,7 +601,7 @@ def test_operation_virtual_time_is_canonicalized_before_parity_comparison() -> N
         "backend": {"kind": "mram"},
     }
     namespace.update(
-        _runtime_functions("_state_search_timestamp", namespace=namespace)
+        _runtime_functions("_state_search_timestamp", "_state_search_timestamp_operation", namespace=namespace)
     )
 
     namespace["_state_search_timestamp"](operations, clock)

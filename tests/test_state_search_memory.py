@@ -96,9 +96,10 @@ def _run_measured(normalize=None):
         results, summary = explorer.run()
         # The process-wide cache of decoded string blocks has a fixed size
         # and does not belong to any one trace.
-        cache = getattr(sys.modules.get("compact_trace"), "_blob_cache", None)
-        if cache is not None:
-            cache.clear()
+        compact = sys.modules.get("compact_trace")
+        if compact is not None:
+            compact._blob_cache.clear()
+            compact._blob_cache_order.clear()
         gc.collect()
         retained = tracemalloc.get_traced_memory()[0] - before
     finally:

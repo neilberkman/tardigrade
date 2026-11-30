@@ -155,9 +155,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 sb.Append('@');
                 if(stackBytes != null)
                 {
+                    const string hex = "0123456789abcdef";
                     for(var i = 0; i < stackBytes.Length; i++)
                     {
-                        sb.Append(stackBytes[i].ToString("x2"));
+                        var value = stackBytes[i];
+                        sb.Append(hex[value >> 4]).Append(hex[value & 0xF]);
                     }
                 }
                 return sb.ToString();
@@ -330,6 +332,20 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         // --- Trace access ---
 
         public int WriteTraceCount => writeTrace.Count;
+
+        public IEnumerable<Tuple<ulong, int, ulong, int, ulong, string>> DrainWriteTraceContexts()
+        {
+            foreach(var entry in writeTrace)
+            {
+                ulong pc;
+                string context;
+                writeTracePcs.TryGetValue(entry.Item1, out pc);
+                // The recovery search keeps the exported context. Release the
+                // native copy as it reads each record, before encoding the next.
+                writeTraceCallContexts.Remove(entry.Item1, out context);
+                yield return Tuple.Create(entry.Item1, entry.Item2, entry.Item3, entry.Item4, pc, context);
+            }
+        }
 
         public string WriteTraceToString()
         {

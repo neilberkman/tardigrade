@@ -74,8 +74,9 @@ def discard_spill():
     """Stop spilling and delete the spill directory and its trace files."""
     directory = _spill["directory"]
     _spill["directory"] = None
-    while _resident:
-        _resident.popleft()
+    _resident.clear()
+    _blob_cache.clear()
+    _blob_cache_order.clear()
     if directory and os.path.isdir(directory):
         shutil.rmtree(directory, ignore_errors=True)
 
@@ -618,13 +619,19 @@ def compact_trace(operations):
     return CompactTrace(operations)
 
 
+class _NormalizedTrace(CompactTrace):
+    """Compact operations already normalized in sequence order."""
+
+
 def normalize_compact_trace(operations):
     """Normalize a raw trace as ``normalize_trace`` does, into a ``CompactTrace``.
 
     Operations are normalized one at a time, so the dictionary form of the
     whole trace never exists at once.
     """
-    return CompactTrace(
+    if isinstance(operations, _NormalizedTrace):
+        return operations
+    return _NormalizedTrace(
         _normalize_operation(operation, sequence=index)
         for index, operation in enumerate(operations)
     )

@@ -1,9 +1,12 @@
 # Copyright (c) 2026 Neil Berkman
 # SPDX-License-Identifier: Apache-2.0
 
+import ast
+import io
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -144,3 +147,65 @@ def test_spilled_traces_reload_from_files_and_stay_equal(tmp_path):
         compact_trace.discard_spill()
     assert not tmp_path.exists()
     assert CompactTrace(long_strings)._decoders is not None
+
+
+def test_checkpoint_stream_preserves_the_version_one_document():
+    from compact_trace import CompactTrace
+    from recovery_checkpoint import json_digest, trace_json_digest, write_checkpoint_json
+
+    operations = _operations()[:3] * 103
+    ordinary = {"version": 1, "recovery_traces": [operations, [], operations[:2]],
+                "calibration_operations": operations, "results": [{"id": "example"}]}
+    compact = dict(ordinary, recovery_traces=[CompactTrace(operations), CompactTrace(), operations[:2]],
+                   calibration_operations=CompactTrace(operations))
+    output = io.StringIO()
+    write_checkpoint_json(output, compact)
+    assert output.getvalue() == json.dumps(ordinary, separators=(",", ":"))
+    assert trace_json_digest(compact["calibration_operations"]) == json_digest(operations)
+
+
+def test_native_capture_preserves_write_and_erase_records_and_rejects_truncation():
+    from compact_trace import normalize_compact_trace
+    from recovery_state import iter_merged_operation_traces
+
+    path = ROOT / "scripts" / "run_runtime_fault_sweep.py"
+    functions = {"_state_search_native_writes", "_state_search_compact_native_trace",
+                 "_state_search_erases_from_map", "_state_search_timestamp_operation"}
+    nodes = [node for node in ast.parse(path.read_text()).body
+             if getattr(node, "name", "") in functions]
+    namespace = dict(
+        flash_geometry=lambda: (0x1000, 4096),
+        iter_merged_operation_traces=iter_merged_operation_traces,
+        normalize_compact_trace=normalize_compact_trace,
+        _state_search_read_erase_map=lambda _: {1: {
+            "flash_offset": 0, "erase_size": 256, "writes_at_this_point": 1,
+            "pc": "0x1200", "call_context": "erase",
+        }},
+    )
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+    store = SimpleNamespace(
+        WriteTraceCount=2,
+        DrainWriteTraceContexts=lambda: iter([
+            SimpleNamespace(Item1=1, Item2=4, Item3=3, Item4=4, Item5=0, Item6=None),
+            SimpleNamespace(Item1=2, Item2=8, Item3=(1 << 64) - 1, Item4=8,
+                            Item5=0x1234, Item6="  context  "),
+        ]),
+    )
+    clock = SimpleNamespace(Microseconds=lambda erase, index: 1.5 if erase else index)
+    capture = namespace["_state_search_compact_native_trace"]
+    actual = capture(store, clock)
+    expected = normalize_trace([
+        {"kind": "write", "write_index": 1, "offset": 4, "width": 4, "value": 3,
+         "virtual_us_since_reset": 1.0},
+        {"kind": "erase", "erase_index": 1, "offset": 0, "erase_size": 256,
+         "writes_at_this_point": 1, "pc": "0x1200", "call_context": "erase",
+         "virtual_us_since_reset": 1.5},
+        {"kind": "write", "write_index": 2, "offset": 8, "width": 8,
+         "value": (1 << 64) - 1, "pc": "0x1234", "call_context": "context",
+         "virtual_us_since_reset": 2.0},
+    ])
+    _same(actual, expected)
+    assert normalize_compact_trace(actual) is actual
+    store.WriteTraceCount = 3
+    with pytest.raises(RuntimeError, match="count disagrees"):
+        capture(store, clock)

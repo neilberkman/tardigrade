@@ -53,17 +53,19 @@ from recovery_state import (
     PersistentState,
     apply_completed_operation,
     apply_interrupted_operation,
+    iter_merged_operation_traces,
     merge_operation_traces,
 )
-from compact_trace import CompactTrace
+from compact_trace import CompactTrace, compact_trace, normalize_compact_trace
 from compact_trace import configure_spill as configure_trace_spill
 from compact_trace import discard_spill as discard_trace_spill
 from recovery_checkpoint import (
     CheckpointCadence,
-    json_digest,
     partial_report,
     restore_snapshots,
     resume_allowance_s,
+    trace_json_digest,
+    write_checkpoint_json,
 )
 from recovery_search import (
     RecoveryStateExplorer,
@@ -135,9 +137,6 @@ except NameError:
 def _json_safe(value):
     if value is None or isinstance(value, (bool, float) + string_types):
         return value
-    if isinstance(value, CompactTrace):
-        # Expand one retained trace at a time while a checkpoint is written.
-        return list(value)
     if isinstance(value, integer_types):
         return int(value)
     if isinstance(value, dict):
@@ -7859,10 +7858,13 @@ def get_last_fault_call_context():
 
 
 def parse_call_context_map(text):
-    mapping = {}
     if not text:
-        return mapping
-    for line in str(text).strip().split('\n'):
+        return {}
+    return dict(_iter_call_context_records(str(text).split('\n')))
+
+
+def _iter_call_context_records(lines):
+    for line in lines:
         line = line.strip()
         if not line or ':' not in line:
             continue
@@ -7870,10 +7872,9 @@ def parse_call_context_map(text):
         try:
             idx = int(idx_text.strip(), 0)
             if idx >= 0 and ctx.strip():
-                mapping[idx] = ctx.strip()
+                yield idx, ctx.strip()
         except Exception:
             continue
-    return mapping
 
 
 def _decode_exact_program_bytes(value, width, field_name):
@@ -21100,7 +21101,7 @@ def load_trace_call_context_map(path):
         return {}
     try:
         with open(companion, 'r') as f:
-            return parse_call_context_map(f.read())
+            return dict(_iter_call_context_records(f))
     except Exception:
         return {}
 
@@ -23285,8 +23286,7 @@ def _state_search_preflight():
         )
 
 
-def _state_search_operations_from_maps(write_map, erase_map):
-    writes = []
+def _state_search_writes_from_map(write_map):
     for expected_index, write_index in enumerate(sorted(write_map), start=1):
         meta = write_map[write_index]
         if int(write_index) != expected_index or 'width' not in meta:
@@ -23303,8 +23303,10 @@ def _state_search_operations_from_maps(write_map, erase_map):
             write_item['pc'] = meta['pc']
         if meta.get('call_context'):
             write_item['call_context'] = meta['call_context']
-        writes.append(write_item)
-    erases = []
+        yield write_item
+
+
+def _state_search_erases_from_map(erase_map):
     for expected_index, erase_index in enumerate(sorted(erase_map), start=1):
         meta = erase_map[erase_index]
         erase_size = int(meta.get('erase_size', 0))
@@ -23322,8 +23324,13 @@ def _state_search_operations_from_maps(write_map, erase_map):
             erase_item['pc'] = meta['pc']
         if meta.get('call_context'):
             erase_item['call_context'] = meta['call_context']
-        erases.append(erase_item)
-    return merge_operation_traces(writes, erases)
+        yield erase_item
+
+
+def _state_search_operations_from_maps(write_map, erase_map):
+    return merge_operation_traces(
+        _state_search_writes_from_map(write_map), _state_search_erases_from_map(erase_map)
+    )
 
 
 def _state_search_load_calibration_operations():
@@ -23399,17 +23406,18 @@ def _state_search_load_calibration_operations():
     writes = _validated_writeback_trace(raw_writes) if raw_writes else []
     write_pcs = load_trace_pc_map(trace_file_path)
     write_ctxs = load_trace_call_context_map(trace_file_path)
-    write_map = {}
-    for write_index, flash_offset, value, width in writes:
-        if int(write_index) <= 0:
-            raise RuntimeError('recovery state search write indices must begin at one')
-        write_map[int(write_index)] = {
-            'flash_offset': int(flash_offset),
-            'value': int(value),
-            'width': int(width),
-            'pc': write_pcs.get(int(write_index)),
-            'call_context': write_ctxs.get(int(write_index)),
-        }
+    def write_operations():
+        for expected, (write_index, flash_offset, value, width) in enumerate(writes, 1):
+            if write_index != expected:
+                raise RuntimeError('recovery state search requires contiguous width-explicit write records')
+            yield {
+                'write_index': write_index,
+                'offset': flash_offset,
+                'value': value,
+                'width': width,
+                'pc': write_pcs.get(write_index),
+                'call_context': write_ctxs.get(write_index),
+            }
     erase_map = {}
     if erase_trace_file_path and os.path.exists(erase_trace_file_path):
         erases = load_erase_trace_data(
@@ -23428,14 +23436,15 @@ def _state_search_load_calibration_operations():
                 'call_context': erase_ctxs.get(position),
             }
     return (
-        _state_search_operations_from_maps(write_map, erase_map),
+        CompactTrace(iter_merged_operation_traces(
+            write_operations(), _state_search_erases_from_map(erase_map)
+        )),
         len(writes),
         len(erase_map),
     )
 
 
-def _state_search_capture_trace(allow_faulted=False):
-    target = _state_search_trace_target()
+def _state_search_read_erase_map(target):
     erase_text = str(target.EraseTraceToString())
     erase_ctx_text = (
         str(target.EraseCallContextToString())
@@ -23446,6 +23455,12 @@ def _state_search_capture_trace(allow_faulted=False):
     if len(erase_map) != int(target.EraseTraceCount) or any(
             index != i for i, index in enumerate(sorted(erase_map), 1)):
         raise RuntimeError('recovery erase trace is truncated or non-contiguous')
+    return erase_map
+
+
+def _state_search_capture_trace(allow_faulted=False):
+    target = _state_search_trace_target()
+    erase_map = _state_search_read_erase_map(target)
     if backend.get('kind') == 'mram':
         write_ctx_text = (
             str(target.WriteCallContextToString())
@@ -23531,6 +23546,44 @@ def _state_search_capture_trace(allow_faulted=False):
     return _state_search_operations_from_maps(write_map, erase_map)
 
 
+def _state_search_native_writes(target):
+    _, flash_size = flash_geometry()
+    count = 0
+    for count, entry in enumerate(target.DrainWriteTraceContexts(), 1):
+        index, offset, value, width = int(entry.Item1), int(entry.Item2), int(entry.Item3), int(entry.Item4)
+        if index != count:
+            raise RuntimeError('recovery state search requires contiguous width-explicit write records')
+        if offset < 0 or width not in (1, 2, 4, 8) or offset + width > flash_size:
+            raise ValueError('write trace map width spans outside flash')
+        operation = {
+            'write_index': index,
+            'offset': offset,
+            'width': width,
+            'value': value & ((1 << (64 if width == 8 else 32)) - 1),
+        }
+        if entry.Item5:
+            operation['pc'] = int(entry.Item5)
+        context = str(entry.Item6 or '').strip()
+        if context:
+            operation['call_context'] = context
+        yield operation
+    if count != int(target.WriteTraceCount):
+        raise RuntimeError('recovery write trace count disagrees with exported trace')
+
+
+def _state_search_compact_native_trace(target, clock):
+    erases = _state_search_erases_from_map(_state_search_read_erase_map(target))
+    operations = iter_merged_operation_traces(_state_search_native_writes(target), erases)
+
+    def timestamped():
+        for operation in operations:
+            if clock is not None:
+                _state_search_timestamp_operation(operation, clock)
+            yield operation
+
+    return normalize_compact_trace(timestamped())
+
+
 def _state_search_begin_observation():
     target = _state_search_trace_target()
     base, size, _, _ = _replay_storage_geometry()
@@ -23546,13 +23599,17 @@ def _state_search_begin_observation():
     return initial.identity_hex(), clock
 
 
+def _state_search_timestamp_operation(operation, clock):
+    elapsed = clock.Microseconds(operation['kind'] == 'erase', operation['operation_index'] + 1)
+    if elapsed >= 0:
+        operation['virtual_us_since_reset'] = round(float(elapsed), 6)
+
+
 def _state_search_timestamp(operations, clock):
     if clock is None:
         return
     for op in operations:
-        elapsed = clock.Microseconds(op['kind'] == 'erase', op['operation_index'] + 1)
-        if elapsed >= 0:
-            op['virtual_us_since_reset'] = round(float(elapsed), 6)
+        _state_search_timestamp_operation(op, clock)
     target = _state_search_trace_target()
     if backend['kind'] == 'slow' and hasattr(target, 'ProgramTraceToString'):
         # The legacy integer trace contains post-program storage, including
@@ -23830,14 +23887,20 @@ def _state_search_boot_state(state, chain, generation, observe_trace=False):
             _last_recovery_setup_detail
         )
     trace_export_started = _time.time()
-    (
-        recovery_operations,
-        recovery_trace_base,
-        deferred_tracking_gate_reached,
-    ) = _state_search_resolve_recovery_trace(
-        state, capture_recovery_trace, recovery_start
-    )
-    _state_search_timestamp(recovery_operations, trace_clock)
+    if (capture_recovery_trace and backend['kind'] == 'fast' and not observe_trace
+            and hasattr(target, 'DrainWriteTraceContexts') and chain_corpus is None
+            and not _write_site_order_active()):
+        recovery_operations = _state_search_compact_native_trace(target, trace_clock)
+        recovery_trace_base, deferred_tracking_gate_reached = state, None
+    else:
+        (
+            recovery_operations,
+            recovery_trace_base,
+            deferred_tracking_gate_reached,
+        ) = _state_search_resolve_recovery_trace(
+            state, capture_recovery_trace, recovery_start
+        )
+        _state_search_timestamp(recovery_operations, trace_clock)
     _corpus_enrich = globals().get('_chain_corpus_enrich_operations')
     if callable(_corpus_enrich):
         recovery_operations = _corpus_enrich(
@@ -24273,7 +24336,7 @@ def _write_state_search_json(path, payload):
     temporary = path + '.tmp.' + str(os.getpid())
     try:
         with open(temporary, 'w') as stream:
-            json.dump(payload, stream, default=_json_safe, separators=(',', ':'))
+            write_checkpoint_json(stream, payload, default=_json_safe)
         if os.path.isfile(path):
             File.Replace(temporary, path, None)
         else:
@@ -24539,7 +24602,7 @@ def run_recovery_state_search():
             versions[0].InformationalVersion if versions.Length else assembly.GetName().Version
         )
         inputs['initial_state_identity'] = initial_state.identity_hex()
-        inputs['calibration_trace_sha256'] = json_digest(calibration_operations)
+        inputs['calibration_trace_sha256'] = trace_json_digest(calibration_operations)
         if resume_path:
             begin_work('resume')
             with open(resume_path) as stream:
@@ -24559,7 +24622,7 @@ def run_recovery_state_search():
         save_progress(explorer._prior_elapsed)
     # The explorer normalizes its own copy. Keep this one, needed only by the
     # final checkpoint, in column form for the rest of the search.
-    calibration_operations = CompactTrace(calibration_operations)
+    calibration_operations = compact_trace(calibration_operations)
     samples = int(phase2_state_search.get('determinism_preflight', 0))
     coverage_cfg = globals().get('recovery_coverage_config') or {}
     coverage_parity_required = bool(

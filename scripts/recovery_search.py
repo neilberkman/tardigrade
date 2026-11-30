@@ -294,7 +294,7 @@ def select_first_cut_operations(operations, first_cuts):
             kinds.append(kind)
 
     counts = dict((kind, 0) for kind in ("write", "erase"))
-    for operation in operations:
+    for operation in _operation_fields(operations, {"kind"}):
         kind = str(operation.get("kind") or "")
         if kind in counts:
             counts[kind] += 1

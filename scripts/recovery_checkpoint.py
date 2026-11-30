@@ -5,8 +5,10 @@
 
 import base64
 import hashlib
+import itertools
 import json
 
+from compact_trace import CompactTrace
 from recovery_state import PersistentState, RegionState
 
 try:
@@ -27,6 +29,50 @@ def _encode_bytes(value):
 def json_digest(value):
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _write_trace_array(emit, encoder, trace):
+    emit("[")
+    operations = iter(trace)
+    separator = ""
+    while True:
+        batch = list(itertools.islice(operations, 256))
+        if not batch:
+            break
+        emit(separator + encoder.encode(batch)[1:-1])
+        separator = ","
+    emit("]")
+
+
+def trace_json_digest(trace):
+    """Hash the same JSON as json_digest without allocating the encoded trace."""
+    digest = hashlib.sha256()
+    encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
+    _write_trace_array(lambda chunk: digest.update(chunk.encode("utf-8")), encoder, trace)
+    return digest.hexdigest()
+
+
+def write_checkpoint_json(stream, data, default=None):
+    """Write version 1 JSON without materializing the retained traces."""
+    encoder = json.JSONEncoder(default=default, separators=(",", ":"))
+    stream.write("{")
+    separator = ""
+    for key, value in data.items():
+        stream.write(separator + encoder.encode(key) + ":")
+        if key == "recovery_traces":
+            stream.write("[")
+            for index, trace in enumerate(value):
+                if index:
+                    stream.write(",")
+                _write_trace_array(stream.write, encoder, trace)
+            stream.write("]")
+        elif isinstance(value, CompactTrace):
+            _write_trace_array(stream.write, encoder, value)
+        else:
+            for chunk in encoder.iterencode(value):
+                stream.write(chunk)
+        separator = ","
+    stream.write("}")
 
 
 def validate_checkpoint(data, inputs, host_only=False):
