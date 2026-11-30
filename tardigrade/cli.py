@@ -176,11 +176,6 @@ def main(argv=None):
     export_repro.add_argument("--elf", type=Path)
     export_repro.add_argument("--output", "-o", type=Path)
     export_repro.add_argument("--archive", action="store_true")
-    export_repro.add_argument(
-        "--include-firmware",
-        action="store_true",
-        help="Bundle the ELF and slot images unless export policy prohibits it",
-    )
     export_repro.add_argument("--renode-test", default=runner)
     export_repro.add_argument("--renode-version")
     export_repro.add_argument("--timeout", type=int, default=300)
@@ -227,8 +222,6 @@ def main(argv=None):
             export_argv.extend(["--output", str(args.output.expanduser().resolve())])
         if args.archive:
             export_argv.append("--archive")
-        if args.include_firmware:
-            export_argv.append("--include-firmware")
         if args.renode_version is not None:
             export_argv.extend(["--renode-version", str(args.renode_version)])
         for extra_pos in pos:

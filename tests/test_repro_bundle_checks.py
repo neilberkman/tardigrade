@@ -11,7 +11,6 @@ from __future__ import annotations
 import base64
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -122,15 +121,10 @@ tree.body = [
     node for node in tree.body
     if not (isinstance(node, ast.ImportFrom) and node.module.split(".")[0] in ("Antmicro", "System"))
 ]
-def array_copy(source, source_index, destination, destination_index, count):
-    destination[destination_index:destination_index + count] = source[source_index:source_index + count]
 namespace = {
     "__name__": "reproduce_recovery",
     "RegisterValue": type("RegisterValue", (), {"Create": staticmethod(lambda value, width: value)}),
-    "Array": type("Array", (), {
-        "CreateInstance": staticmethod(lambda kind, count: bytearray(count)),
-        "Copy": staticmethod(array_copy),
-    }),
+    "Array": type("Array", (), {"CreateInstance": staticmethod(lambda kind, count: bytearray(count))}),
     "Byte": int,
     "Convert": type("Convert", (), {}),
     "NetFile": type("NetFile", (), {"ReadAllBytes": staticmethod(lambda path: bytearray(open(path, "rb").read()))}),
@@ -221,14 +215,9 @@ def _fake_renode(tmp_path: Path) -> Path:
     return path
 
 
-def _run_bundle(
-    bundle: Path,
-    renode: Path,
-    *arguments: str,
-    **env: str,
-) -> subprocess.CompletedProcess:
+def _run_bundle(bundle: Path, renode: Path, **env: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["./run.sh", *arguments, "--renode", str(renode)],
+        ["./run.sh", "--renode", str(renode)],
         cwd=str(bundle), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, timeout=120,
         env={**os.environ, "REPRO_PYTHON": sys.executable, **env},
@@ -243,13 +232,7 @@ def relation_bundle(tmp_path):
     assert row["boot_outcome"] == "success"
     assert [item["details"]["relation"] for item in row["invariant_violations"]] == ["same_epoch"]
     bundle = tmp_path / "bundle"
-    export_reproducer(
-        report=report,
-        state=state_id[:12],
-        output=bundle,
-        include_firmware=True,
-        repo_root=ROOT,
-    )
+    export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
     return bundle, _fake_renode(tmp_path)
 
 
@@ -264,67 +247,6 @@ def test_bundle_reproduces_a_row_that_boots_and_fails_a_state_relation(relation_
     assert "Recorded failures not observed (0):" in run.stdout
     assert result["matches_report"] is True
     assert [item["relation"] for item in result["recurred_failures"]] == ["same_epoch"]
-
-
-def test_omitted_bundle_reports_and_accepts_supplied_firmware(tmp_path):
-    profile = _write_profile(tmp_path)
-    report, state_id = _write_report(tmp_path, profile)
-    included = tmp_path / "included"
-    omitted = tmp_path / "omitted"
-    export_reproducer(
-        report=report,
-        state=state_id[:12],
-        output=included,
-        include_firmware=True,
-        repo_root=ROOT,
-    )
-    export_reproducer(
-        report=report,
-        state=state_id[:12],
-        output=omitted,
-        repo_root=ROOT,
-    )
-    metadata = json.loads(
-        (omitted / "state/persistent_state.json").read_text(encoding="utf-8")
-    )
-    required = metadata["required_firmware"]
-    assert required
-    assert not list((omitted / "firmware").iterdir())
-
-    renode = _fake_renode(tmp_path)
-    missing = _run_bundle(omitted, renode)
-    assert missing.returncode != 0
-    assert "Required firmware files" in missing.stdout
-    assert "--firmware-dir DIR" in missing.stdout
-    for item in required:
-        assert item["path"] in missing.stdout
-        assert item["sha256"] in missing.stdout
-    assert not (omitted / "result.json").exists()
-
-    rejected = tmp_path / "rejected-firmware"
-    shutil.copytree(included / "firmware", rejected)
-    rejected_first = rejected / Path(required[0]["path"]).relative_to("firmware")
-    rejected_first.write_bytes(rejected_first.read_bytes() + b"bad")
-    mismatch = _run_bundle(
-        omitted,
-        renode,
-        "--firmware-dir",
-        str(rejected),
-    )
-    assert mismatch.returncode != 0
-    assert "SHA-256 mismatch for supplied firmware" in mismatch.stdout
-    assert not (omitted / required[0]["path"]).exists()
-
-    supplied = _run_bundle(
-        omitted,
-        renode,
-        "--firmware-dir",
-        str(included / "firmware"),
-    )
-    assert supplied.returncode == 0, supplied.stdout
-    result = json.loads((omitted / "result.json").read_text(encoding="utf-8"))
-    assert result["matches_report"] is True
-    assert all((omitted / item["path"]).is_file() for item in required)
 
 
 def test_bundle_fails_once_the_recorded_state_relation_no_longer_fails(relation_bundle):
@@ -366,13 +288,7 @@ def test_bundle_fails_on_a_failure_the_row_did_not_record(tmp_path):
         annotate=False,
     )
     bundle = tmp_path / "bundle"
-    export_reproducer(
-        report=report,
-        state=state_id[:12],
-        output=bundle,
-        include_firmware=True,
-        repo_root=ROOT,
-    )
+    export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
     meta = json.loads((bundle / "state/persistent_state.json").read_text(encoding="utf-8"))
     assert meta["expected_failures"] == []
     assert meta["result_checks"]["invariants"] == ["state_relations"]
@@ -397,13 +313,7 @@ def test_bundle_evaluates_a_relation_on_the_state_at_the_fault(tmp_path):
     assert [item.get("semantic_state_stage") for item in row["invariant_violations"]] == ["fault_snapshot"]
     report.write_text(json.dumps(data), encoding="utf-8")
     bundle = tmp_path / "bundle"
-    export_reproducer(
-        report=report,
-        state=state_id[:12],
-        output=bundle,
-        include_firmware=True,
-        repo_root=ROOT,
-    )
+    export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
     # The recovery repairs the epochs; the failure is in the state before it ran.
     run = _run_bundle(bundle, _fake_renode(tmp_path), RECOVERY_REPAIRS_EPOCH="1")
     assert run.returncode == 0, run.stdout
@@ -458,13 +368,7 @@ def test_a_row_whose_boot_cycles_all_left_the_same_state_is_checked(tmp_path):
                "semantic_state": {"a": {"epoch": 2}, "b": {"epoch": 1}}} for index in range(3)]
     report, state_id = _write_report(tmp_path, profile, row_overrides={"boot_cycles": cycles})
     bundle = tmp_path / "bundle"
-    export_reproducer(
-        report=report,
-        state=state_id[:12],
-        output=bundle,
-        include_firmware=True,
-        repo_root=ROOT,
-    )
+    export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
     meta = json.loads((bundle / "state/persistent_state.json").read_text(encoding="utf-8"))
     assert meta["result_checks"]["invariants"] == ["state_relations"]
     assert [item["relation"] for item in meta["expected_failures"]] == ["same_epoch"]

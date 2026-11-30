@@ -338,26 +338,8 @@ no `tardigrade` installation:
 ```sh
 tardigrade export-repro results/pr3011_move_broken.json "3,0" --output repro-pr3011
 cd repro-pr3011
-# Supply a directory containing the listed firmware names. The runner stages
-# them under firmware/ and verifies the recorded hashes before Renode.
-./run.sh --firmware-dir /path/to/original-images
+./run.sh
 ```
-
-Firmware is omitted by default. To include it in the bundle, request that
-explicitly:
-
-```sh
-tardigrade export-repro results/pr3011_move_broken.json "3,0" \
-  --output repro-pr3011 --include-firmware
-```
-
-When `target_source.license` is absent, the bundle records `NOASSERTION` and
-`redistributable: false`. `--include-firmware` may still include files at the
-user's explicit request when the marker scan finds no prohibited license and
-the target is not covered by a non-redistributable policy. This does not turn
-`redistributable` true. A declared permissive SPDX expression both permits the
-explicit inclusion and records `redistributable: true`. A declared prohibited
-expression or prohibited marker always prevents inclusion.
 
 The exporter requires Renode 1.17.1. Run a fresh audit before exporting a
 finding recorded with an earlier release.
@@ -368,22 +350,15 @@ Each bundle contains:
   files that declare a type the platform description names, and every file
   those files use a type from. See
   [Peripheral sources in a bundle](#peripheral-sources-in-a-bundle).
-- `firmware/`, empty by default, containing the bootloader ELF and slot images
-  only when `--include-firmware` was given and inclusion was not refused.
-  `README.md` and `state/persistent_state.json` list every required path and
-  SHA-256 digest whether or not the files are included. `run.sh` refuses a
-  missing file or a digest mismatch.
-- `fetch_and_build.sh` only when the exporter has a complete, target-specific
-  pinned build recipe. A repository and revision alone are not a build recipe.
-  A target without a recorded recipe remains exportable: pass
-  `--firmware-dir DIR`, or copy its original files to the listed paths. If a
-  recorded recipe fails or omits a required output, `run.sh` prints every
-  required path and digest.
+- `firmware/` containing the bootloader ELF and slot images when their license
+  permits redistribution, or `fetch_and_build.sh` that clones and builds from
+  pinned upstream sources when the target's license (such as GPL-3.0 `wolfBoot`)
+  forbids binary redistribution.
 - `state/persistent_state.bin` and `state/persistent_state.json` containing the
   reconstructed persistent memory image and any uncorrectable ECC or torn-word
-  marks. When firmware is omitted, the bootloader region and the image-holding
-  part of every slot are filled with the erase value; see
-  [State when firmware is omitted](#state-when-firmware-is-omitted).
+  marks. For a target whose firmware may not be redistributed, the bootloader
+  region and the image-holding part of every slot are filled with the erase
+  value; see [State of a non-redistributable target](#state-of-a-non-redistributable-target).
 - `reproduce.resc` and `reproduce_recovery.py` to load the platform, ELF, and
   reconstructed persistent state and boot the recovery in Renode.
 - `run.sh` and `Dockerfile` so `./run.sh` (or `./run.sh --native`) runs the
@@ -542,12 +517,11 @@ python3 scripts/check_repro_bundle.py reproduce \
 
 `tests/export_repro_bundle.robot` runs both under `renode-test`.
 
-### State when firmware is omitted
+### State of a non-redistributable target
 
-Unless firmware is included explicitly, neither `firmware/` nor
-`persistent_state.bin` carries firmware bytes. The same rule applies when a
-declared license or marker prevents inclusion. The exporter fills with the
-erase value:
+When the target's license forbids redistributing its binaries, the bundle
+carries no firmware files and `persistent_state.bin` carries no firmware
+bytes. The exporter fills with the erase value:
 
 - the bootloader region (or, when the profile declares none, the first
   `0x4000` bytes of the device, fewer when the lowest slot starts before
@@ -565,5 +539,5 @@ Bytes of a slot beyond that extent, such as an MCUboot trailer, stay.
 `persistent_state.json` lists each filled range under
 `persistent_state.scrubbed_code_regions` with `extent_source`: `slot` (the
 whole slot), `image_extent`, `bootloader_region` or `first_sector`. At run time
-the reproducer loads the locally supplied firmware, verifies its recorded
-SHA-256 digest, and takes the filled ranges from it.
+the reproducer loads the locally built firmware and takes the filled ranges
+from it.

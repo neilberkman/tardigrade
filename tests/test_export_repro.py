@@ -397,13 +397,7 @@ def test_cli_reads_relocated_corpus_report_once_per_command(tmp_path, monkeypatc
     common_args = ["--report", str(report_path), "--repo-root", str(repo_root)]
     assert main(["debug", *common_args, "--state", entry_id[:16]]) == 0
     output = tmp_path / "bundle"
-    assert main([
-        "export-repro",
-        *common_args,
-        "--point", entry_id,
-        "--output", str(output),
-        "--include-firmware",
-    ]) == 0
+    assert main(["export-repro", *common_args, "--point", entry_id, "--output", str(output)]) == 0
     state = json.loads((output / "state" / "persistent_state.json").read_text(encoding="utf-8"))
     assert (output / "state" / "persistent_state.bin").read_bytes() == contents
     assert state["profile"] == profile["name"]
@@ -461,7 +455,6 @@ def test_export_directory_and_archive_layout_for_mram_state_search(tmp_path):
         report=report_path,
         state=state_id[:12],
         output=out_dir,
-        include_firmware=True,
         repo_root=ROOT,
     )
     assert exported_path == out_dir.resolve()
@@ -509,7 +502,6 @@ def test_export_directory_and_archive_layout_for_mram_state_search(tmp_path):
         report=report_path,
         point=state_id[:12],
         output=archive_out,
-        include_firmware=True,
         repo_root=ROOT,
     )
     assert arc_path == archive_out.resolve()
@@ -588,7 +580,6 @@ def test_export_reconstructs_state_via_renode_and_verifies_explanation(tmp_path)
         report=report_path,
         point="3,0",
         output=out_dir,
-        include_firmware=True,
         renode_test=str(fake_runner),
         repo_root=ROOT,
     )
@@ -669,7 +660,6 @@ def test_export_recovers_state_from_checkpoint_file(tmp_path):
         report=ckpt_path,
         state=state_id[:12],
         output=out_dir,
-        include_firmware=True,
         repo_root=ROOT,
     )
     state_meta = json.loads((out_dir / "state/persistent_state.json").read_text(encoding="utf-8"))
@@ -723,8 +713,7 @@ def test_license_filtering_omits_gpl_binaries_and_generates_fetch_script(tmp_pat
     target = resolve_export_target(report=report_path, point="e[1]", repo_root=ROOT)
     decision = classify_target_license(target, wolf_report, {}, ROOT)
     assert decision.redistributable is False
-    assert decision.license_spdx == "NOASSERTION"
-    assert "GPL" in decision.reason
+    assert "GPL" in decision.license_spdx
     assert decision.fetch_and_build_script is not None
 
     out_dir = tmp_path / "wolfboot_bundle"
@@ -853,9 +842,9 @@ def test_license_scrub_stops_at_the_longest_image_and_keeps_a_slot_trailer(tmp_p
     assert state[0x7FFF0:0x80000] == b"TRAILER_METADATA"
 
 
-def test_license_filtering_omits_prohibited_license_without_pinned_upstream(tmp_path):
+def test_license_filtering_refuses_prohibited_license_without_pinned_upstream(tmp_path):
     base_profile = yaml.safe_load(ERASE_BEFORE_PROGRAM_PROFILE.read_text(encoding="utf-8"))
-    base_profile["target_source"] = {"license": "GPL-3.0-only"}
+    base_profile["license"] = "GPL-3.0-only"
     base_profile["platform"] = str((ROOT / base_profile["platform"]).resolve())
     base_profile["bootloader"]["elf"] = str((ROOT / base_profile["bootloader"]["elf"]).resolve())
     for k, rel in list((base_profile.get("images") or {}).items()):
@@ -883,22 +872,13 @@ def test_license_filtering_omits_prohibited_license_without_pinned_upstream(tmp_
     report_path = tmp_path / "unpinned_gpl_report.json"
     report_path.write_text(json.dumps(report), encoding="utf-8")
 
-    output = tmp_path / "gpl_bundle"
-    export_reproducer(
-        report=report_path,
-        point="0",
-        output=output,
-        include_firmware=True,
-        repo_root=ROOT,
-    )
-    metadata = json.loads(
-        (output / "state/persistent_state.json").read_text(encoding="utf-8")
-    )
-    assert metadata["license"]["spdx"] == "GPL-3.0-only"
-    assert metadata["license"]["redistributable"] is False
-    assert metadata["license"]["firmware_bundled"] is False
-    assert "No pinned source build recipe is available" in metadata["license"]["reason"]
-    assert list((output / "firmware").iterdir()) == []
+    with pytest.raises(ExportReproError, match="forbids redistribution and no pinned upstream source"):
+        export_reproducer(
+            report=report_path,
+            point="0",
+            output=tmp_path / "should_fail",
+            repo_root=ROOT,
+        )
 
 
 def test_refusals_for_unreconstructible_points(tmp_path):
@@ -1137,13 +1117,13 @@ def test_export_zephyr_spi_nor_nvs_broken_and_cli_main(tmp_path, capsys):
 
     out_dir = tmp_path / "nvs_bundle"
     rc = export_repro.main(
-        [str(report_path), "w[11]", str(out_dir), "--include-firmware"],
+        [str(report_path), "w[11]", str(out_dir)],
         prog="tardigrade export-repro",
     )
     assert rc == 0
     assert str(out_dir.resolve()) in capsys.readouterr().out
     assert (out_dir / "firmware/zephyr_spi_nor_nvs_broken.elf").is_file()
-    assert not (out_dir / "fetch_and_build.sh").exists()
+    assert (out_dir / "fetch_and_build.sh").is_file()
     assert (out_dir / "platforms/nrf52840_external_nvm.repl").is_file()
     assert (out_dir / "peripherals/SPINORFlash.cs").is_file()
     readme = (out_dir / "README.md").read_text(encoding="utf-8")
@@ -1256,7 +1236,6 @@ def test_export_state_matches_emulator_in_all_specified_bytes_and_rejects_diff(t
         report=mram_rep_path,
         state=emu_mram_id[:12],
         output=mram_out,
-        include_firmware=True,
         renode_test="",
         repo_root=ROOT,
     )
@@ -1369,7 +1348,6 @@ def test_export_state_matches_emulator_in_all_specified_bytes_and_rejects_diff(t
         report=pr3011_rep_path,
         point="3,0",
         output=pr3011_out,
-        include_firmware=True,
         renode_test="",
         repo_root=ROOT,
     )
@@ -1453,7 +1431,6 @@ def test_export_state_matches_emulator_in_all_specified_bytes_and_rejects_diff(t
         report=nvs_full_path,
         point="w[11]",
         output=nvs_full_out,
-        include_firmware=True,
         renode_test="",
         repo_root=ROOT,
     )

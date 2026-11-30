@@ -2,5 +2,3 @@ PyYAML==6.0.3
 pyelftools==0.32
 capstone==5.0.7
 fastjsonschema==2.21.2
-license-expression==30.4.4
-boolean.py==5.0
