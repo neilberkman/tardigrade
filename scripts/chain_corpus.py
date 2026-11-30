@@ -538,8 +538,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     for entry in active.values():
         if _SIZE_PROTECTED_PURPOSES.intersection(entry["purposes"]):
             entry[_SIZE_PROTECTED] = True
-    retired = list(updated["retired"])
-    newly_retired: List[Dict[str, Any]] = []
+    newly_retired: Dict[str, Dict[str, Any]] = {}
     rows_by_entry = {
         str((row.get("corpus_replay") or {}).get("entry_id")): row
         for row in rows if isinstance(row.get("corpus_replay"), dict)
@@ -559,8 +558,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             if entry["not_found_runs"] > retain_not_found_runs:
                 entry["retired_reason"] = "not_found_for_{}_runs".format(entry["not_found_runs"])
                 entry.pop(_SIZE_PROTECTED, None)
-                retired.append(entry)
-                newly_retired.append(entry)
+                newly_retired[entry_id_value] = entry
                 del active[entry_id_value]
                 classification = "retired_not_found"
             classifications[classification] = classifications.get(classification, 0) + 1
@@ -643,22 +641,23 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         if entry["id"] not in kept_ids:
             dropped = copy.deepcopy(entry)
             dropped["retired_reason"] = "corpus_size_limit"
-            retired.append(dropped)
-            newly_retired.append(dropped)
+            newly_retired[entry["id"]] = dropped
+    retired = {entry["id"]: entry for entry in updated["retired"]} | newly_retired
     result = {
         "schema_version": SCHEMA_VERSION,
         "entries": sorted(keep, key=lambda item: item["id"]),
-        "retired": sorted(retired, key=lambda item: item["id"]),
+        "retired": [retired[chain_id] for chain_id in sorted(retired.keys() - kept_ids)],
     }
     summary = corpus_summary(result["entries"], classifications, details)
-    if newly_retired:
+    retirement_ids = sorted(newly_retired.keys() - kept_ids)
+    if retirement_ids:
         summary["retired"] = [
             {
-                "entry_id": entry["id"],
-                "reason": entry["retired_reason"],
-                "purposes": entry["purposes"],
+                "entry_id": chain_id,
+                "reason": newly_retired[chain_id]["retired_reason"],
+                "purposes": newly_retired[chain_id]["purposes"],
             }
-            for entry in sorted(newly_retired, key=lambda item: item["id"])
+            for chain_id in retirement_ids
         ]
     return result, summary
 

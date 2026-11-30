@@ -97,7 +97,9 @@ Protection grows with the number of seed and boundary entries kept in the corpus
 
 ## Retired entries in the result
 
-The update summary lists every entry retired by this update, sorted by ID, under `retired`. The field is omitted when this update retires no entries, even if the corpus already holds retired entries.
+A corpus update keeps one current record per ID. When a chain is retired again, the latest record and reason replace its previous retirement. When a retired chain is rediscovered and kept active, the update revives it and removes its retirement record. Older corpus files with the same ID in both lists can still be read.
+
+The update summary lists each entry newly retired and still retired at the end of this update once, sorted by ID, under `retired`. The field is omitted when there are no such entries, even if the corpus already holds retired entries.
 
 ```json
 "retired": [

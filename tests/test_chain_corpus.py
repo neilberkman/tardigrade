@@ -446,14 +446,18 @@ def test_update_deduplicates_signature_state_and_coverage_contributions():
     }
 
 
-def test_retired_key_can_be_rediscovered_without_losing_retirement_record():
+def test_rediscovered_chain_kept_active_is_revived():
     keys = key_chain()
-    active = corpus_entry(keys)
     retired = dict(corpus_entry(keys), retired_reason="not_found_for_4_runs")
-    corpus = {"schema_version": 1, "entries": [active], "retired": [retired]}
+    corpus = {**empty_corpus(), "retired": [retired]}
+    rows = [row(keys, outcome="success")]
 
-    text = corpus_text(corpus)
-    assert text.count(active["id"]) == 2
+    updated, summary = update_corpus(corpus, rows, [], max_entries=1)
+
+    assert updated["entries"] == discovery_candidates(rows)
+    assert updated["retired"] == []
+    assert "retired" not in summary
+    assert yaml.safe_load(corpus_text(updated)) == updated
 
 
 def test_profile_corpus_policy_validates_budgets_strict_modes_and_seeds():
@@ -696,6 +700,62 @@ def test_merge_summary_lists_each_retired_entry_and_reason():
     assert [item["entry_id"] for item in summary["retired"]] == sorted(retired)
     assert set(retired) | {prior["id"]} == {entry["id"] for entry in updated["retired"]}
     assert prior["id"] not in retired
+
+
+@pytest.mark.parametrize("retirement", ["size_limit", "not_found", "both"])
+def test_update_replaces_prior_retirement(retirement):
+    base, rows = size_limit_fixture(candidates=2)
+    rediscovered = discovery_candidates(rows)[-1]
+    chain_id = rediscovered["id"]
+    active = dict(rediscovered, not_found_runs=1)
+    base["retired"] = [dict(active, retired_reason="not_found_for_1_runs")]
+    records = []
+    if retirement in ("not_found", "both"):
+        # Older corpora could keep an active and retired record for the same ID.
+        base["entries"].append(active)
+        records = [{"entry_id": chain_id, "status": "not_found"}]
+
+    updated, summary = update_corpus(
+        base, [] if retirement == "not_found" else rows, records,
+        retain_not_found_runs=1, max_entries=3,
+    )
+
+    if retirement == "not_found":
+        expected = dict(active, not_found_runs=2, last_resolution=[],
+                        retired_reason="not_found_for_2_runs")
+    else:
+        expected = dict(rediscovered, retired_reason="corpus_size_limit")
+    assert yaml.safe_load(corpus_text(updated))["retired"] == [expected]
+    assert summary["retired"] == [{
+        "entry_id": chain_id, "reason": expected["retired_reason"],
+        "purposes": expected["purposes"],
+    }]
+
+
+def test_corpus_merge_command_retires_rediscovered_chains_once(tmp_path, capsys):
+    from tardigrade import cli
+
+    base, rows = size_limit_fixture(candidates=3)
+    base, first_summary = update_corpus(base, rows, [], max_entries=3)
+    deltas = [tmp_path / "one.delta.yaml", tmp_path / "two.delta.yaml"]
+    for path, shard_rows in zip(deltas, (rows[::2], rows[1::2])):
+        write_delta_atomic(path, make_delta(base, shard_rows, []))
+    output = tmp_path / "chains.yaml"
+    summary_path = tmp_path / "summary.json"
+
+    assert cli.main([
+        "corpus", "merge", *(str(path) for path in deltas), "--max-entries", "3",
+        "--output", str(output), "--summary", str(summary_path),
+    ]) == 0
+
+    assert load_corpus(output) == base
+    retired = first_summary["retired"]
+    assert len(retired) == 2
+    assert json.loads(summary_path.read_text())["retired"] == retired
+    assert capsys.readouterr().out.splitlines() == [
+        "retired {} (boundary): corpus_size_limit".format(item["entry_id"])
+        for item in retired
+    ]
 
 
 def test_corpus_merge_command_reports_retired_entries_and_refusal(tmp_path, capsys):
