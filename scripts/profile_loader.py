@@ -3186,26 +3186,32 @@ class TargetSourceConfig:
     target source checkout available.
     """
 
-    __slots__ = ("name", "repository", "revision")
+    __slots__ = ("name", "repository", "revision", "license")
 
     def __init__(
         self,
-        revision: str,
+        revision: Optional[str],
         *,
         name: Optional[str] = None,
         repository: Optional[str] = None,
+        license: Optional[str] = None,
     ) -> None:
         self.name = name
         self.repository = repository
         self.revision = revision
+        self.license = license
 
     def to_dict(self) -> Dict[str, str]:
         """Return deterministic, JSON-ready provenance fields."""
-        result: Dict[str, str] = {"revision": self.revision}
+        result: Dict[str, str] = {}
+        if self.revision is not None:
+            result["revision"] = self.revision
         if self.name is not None:
             result["name"] = self.name
         if self.repository is not None:
             result["repository"] = self.repository
+        if self.license is not None:
+            result["license"] = self.license
         return result
 
 
@@ -9356,6 +9362,24 @@ def _parse_state_probe(raw: Optional[Any]) -> Optional[StateProbeConfig]:
 
 _TARGET_SOURCE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:/@-]{0,255}$")
 _TARGET_SOURCE_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+_TARGET_SOURCE_KEYS = frozenset({"name", "repository", "revision", "commit", "license"})
+_SPDX_LICENSE_REF_RE = re.compile(r"(?:DocumentRef-[A-Za-z0-9.-]+:)?LicenseRef-[A-Za-z0-9.-]+")
+
+
+def _parse_target_license(value: Any) -> str:
+    from license_expression import ExpressionError, get_spdx_licensing
+
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9.()+:\- \t]{1,256}", value) or not value.strip():
+        raise ProfileError("target_source.license: expected an SPDX license expression")
+    licensing = get_spdx_licensing()
+    try:
+        parsed = licensing.parse(value, strict=True)
+        unknown = licensing.unknown_license_keys(parsed)
+    except (ExpressionError, IndexError) as exc:
+        raise ProfileError("target_source.license: invalid SPDX license expression") from exc
+    if any(not _SPDX_LICENSE_REF_RE.fullmatch(key) for key in unknown):
+        raise ProfileError("target_source.license: unknown SPDX license identifier")
+    return str(parsed)
 
 
 def _parse_target_source(raw: Optional[Any]) -> Optional[TargetSourceConfig]:
@@ -9369,11 +9393,12 @@ def _parse_target_source(raw: Optional[Any]) -> Optional[TargetSourceConfig]:
     """
     if raw is None:
         return None
+    license = None
     if isinstance(raw, str):
         revision = raw.strip()
         name = repository = None
     elif isinstance(raw, dict):
-        unknown = sorted(set(raw) - {"name", "repository", "revision", "commit"})
+        unknown = sorted(set(raw) - _TARGET_SOURCE_KEYS)
         if unknown:
             raise ProfileError(
                 "target_source: unknown field(s): {}".format(
@@ -9385,16 +9410,19 @@ def _parse_target_source(raw: Optional[Any]) -> Optional[TargetSourceConfig]:
                 "target_source: specify only one of 'revision' or 'commit'"
             )
         revision_key = "commit" if "commit" in raw else "revision"
-        if revision_key not in raw:
+        if "license" in raw:
+            license = _parse_target_license(raw["license"])
+        if revision_key not in raw and license is None:
             raise ProfileError(
                 "target_source: required field 'revision' (or 'commit') is missing"
             )
         revision = raw.get(revision_key)
-        if not isinstance(revision, str):
-            raise ProfileError(
-                "target_source.{}: expected non-empty string".format(revision_key)
-            )
-        revision = revision.strip()
+        if revision_key in raw:
+            if not isinstance(revision, str):
+                raise ProfileError(
+                    "target_source.{}: expected non-empty string".format(revision_key)
+                )
+            revision = revision.strip()
         name = raw.get("name")
         repository = raw.get("repository")
         for field_name, value in (("name", name), ("repository", repository)):
@@ -9418,7 +9446,7 @@ def _parse_target_source(raw: Optional[Any]) -> Optional[TargetSourceConfig]:
     else:
         raise ProfileError("target_source: expected string or mapping")
 
-    if not revision or len(revision) > 256 or not _TARGET_SOURCE_ID_RE.fullmatch(revision):
+    if revision is not None and not _TARGET_SOURCE_ID_RE.fullmatch(revision):
         raise ProfileError(
             "target_source.revision: expected a non-empty bounded source identifier"
         )
@@ -9426,7 +9454,7 @@ def _parse_target_source(raw: Optional[Any]) -> Optional[TargetSourceConfig]:
         raise ProfileError(
             "target_source.commit: expected a complete 40- or 64-character hexadecimal commit"
         )
-    return TargetSourceConfig(revision, name=name, repository=repository)
+    return TargetSourceConfig(revision, name=name, repository=repository, license=license)
 
 
 _EXPECT_BOOLEAN_FIELDS = frozenset(
@@ -10996,7 +11024,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
     if isinstance(target_source, dict):
         _reject_unknown_keys(
             target_source,
-            frozenset({"name", "repository", "revision", "commit"}),
+            _TARGET_SOURCE_KEYS,
             "target_source",
         )
 
