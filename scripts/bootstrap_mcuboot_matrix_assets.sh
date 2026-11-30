@@ -874,7 +874,7 @@ PY
 }
 
 build_pr2214_offset_geom_images() {
-    local stm32f4_pr2214_geom_app_bin app_config header_size
+    local stm32f4_pr2206_app_bin stm32f4_pr2214_geom_app_bin app_config header_size
 
     require_file "${WEST}"
     require_file "${PYTHON_BIN}"
@@ -882,11 +882,15 @@ build_pr2214_offset_geom_images() {
     require_file "${IMGTOOL_KEY}"
 
     mkdir -p "${ASSETS_DIR}" "${BUILD_ROOT}" "${GENERATED_DIR}"
+    stm32f4_pr2206_app_bin="$(build_shared_stm32f4_pr2206_test_app)"
     stm32f4_pr2214_geom_app_bin="$(build_shared_stm32f4_pr2214_geom_test_app)"
     app_config="$(dirname "${stm32f4_pr2214_geom_app_bin}")/.config"
     header_size="$(app_rom_start_offset "${app_config}")"
 
     msg "Generating STM32F4 PR2214 offset-geom slot images"
+    sign_pr_differential_image \
+        "${stm32f4_pr2206_app_bin}" "0x18000" "1.0.0+0" \
+        "${ASSETS_DIR}/zephyr_head_scratch_stm32f4_pr2206_slot0.bin" "" "32"
     PR_DIFF_STM32F4_OFFSET_GEOM_APP="${stm32f4_pr2214_geom_app_bin}" \
     PR_DIFF_STM32F4_OFFSET_GEOM_HEADER_SIZE="${header_size}" \
     PR_DIFF_TMP="${BUILD_ROOT}" \
@@ -990,6 +994,9 @@ build_pr2206_scratch_geom_images() {
     header_size="$(app_rom_start_offset "${app_config}")"
 
     msg "Generating STM32F4 PR2206 align-32 scratch-geom revert image"
+    sign_pr_differential_image \
+        "${stm32f4_pr2206_app_bin}" "0x18000" "1.0.0+0" \
+        "${ASSETS_DIR}/zephyr_head_scratch_stm32f4_pr2206_slot0.bin" "" "32"
     PR_DIFF_STM32F4_PR2206_APP="${stm32f4_pr2206_app_bin}" \
     PR_DIFF_STM32F4_PR2206_HEADER_SIZE="${header_size}" \
     PR_DIFF_TMP="${BUILD_ROOT}" \

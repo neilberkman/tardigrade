@@ -86,14 +86,20 @@ def package_images(
     header_size: int,
     platform_id: int,
     image_layout: str = "baseline",
+    primary_filename: str | None = None,
+    update_filename: str | None = None,
 ) -> list[Path]:
     if image_layout not in {"baseline", "sector_boundary"}:
         raise ValueError("unsupported nxboot image layout: {}".format(image_layout))
     payload = app_bin.read_bytes()
     output_dir.mkdir(parents=True, exist_ok=True)
     suffix = "" if image_layout == "baseline" else "-sector-boundary"
-    primary = output_dir / "nxboot-primary-v1-h400{}.img".format(suffix)
-    update = output_dir / "nxboot-update-v2-h400{}.img".format(suffix)
+    primary = output_dir / (
+        primary_filename or "nxboot-primary-v1-h400{}.img".format(suffix)
+    )
+    update = output_dir / (
+        update_filename or "nxboot-update-v2-h400{}.img".format(suffix)
+    )
     update_payload = (
         payload
         if image_layout == "baseline"
@@ -132,11 +138,42 @@ def ensure_host_tools() -> None:
         )
 
 
+def _output_filename(value: str) -> str:
+    if not value or Path(value).name != value or value in {".", ".."}:
+        raise argparse.ArgumentTypeError("expected a filename without directory components")
+    return value
+
+
 def _run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> None:
     subprocess.run(cmd, cwd=cwd, check=True, env=env)
 
 
-def build_variant(nuttx_root: Path, apps_root: Path, variant: str, jobs: int) -> None:
+def clean_configured_tree(nuttx_root: Path) -> None:
+    if (nuttx_root / ".config").exists():
+        _run(["make", "distclean"], cwd=nuttx_root)
+
+
+def pinned_version_make_arg(
+    nuttx_root: Path, version_string: str, build_length: int
+) -> str:
+    build = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=nuttx_root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()[:build_length]
+    return f"VERSION_ARG=-v {version_string} -b {build}"
+
+
+def build_variant(
+    nuttx_root: Path,
+    apps_root: Path,
+    variant: str,
+    jobs: int,
+    version_string: str | None = None,
+    version_build_length: int = 9,
+) -> None:
     apps_arg = os.path.relpath(apps_root, nuttx_root)
     ensure_host_tools()
     env = build_env(nuttx_root)
@@ -152,8 +189,13 @@ def build_variant(nuttx_root: Path, apps_root: Path, variant: str, jobs: int) ->
         env=env,
     )
     normalize_generated_config(nuttx_root / ".config", apps_arg, f"nucleo-h743zi:{variant}")
-    _run(["make", "olddefconfig"], cwd=nuttx_root, env=env)
-    _run(["make", f"-j{jobs}"], cwd=nuttx_root, env=env)
+    make_args: list[str] = []
+    if version_string is not None:
+        make_args.append(
+            pinned_version_make_arg(nuttx_root, version_string, version_build_length)
+        )
+    _run(["make", *make_args, "olddefconfig"], cwd=nuttx_root, env=env)
+    _run(["make", *make_args, f"-j{jobs}"], cwd=nuttx_root, env=env)
 
 
 def main() -> int:
@@ -163,6 +205,17 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--header-size", type=lambda x: int(x, 0), default=0x400)
     parser.add_argument("--platform-id", type=lambda x: int(x, 0), default=0x0)
+    parser.add_argument("--loader-filename", type=_output_filename, default="nxboot-loader.elf")
+    parser.add_argument(
+        "--primary-filename",
+        type=_output_filename,
+        default="nxboot-primary-v1-h400.img",
+    )
+    parser.add_argument(
+        "--update-filename",
+        type=_output_filename,
+        default="nxboot-update-v2-h400.img",
+    )
     parser.add_argument(
         "--image-layout",
         choices=("baseline", "sector_boundary"),
@@ -173,6 +226,27 @@ def main() -> int:
         ),
     )
     parser.add_argument("--jobs", type=int, default=8)
+    parser.add_argument(
+        "--version-string",
+        default=None,
+        help="replace NuttX's Git-derived release string with this pinned value",
+    )
+    parser.add_argument("--version-build-length", type=int, default=9)
+    parser.add_argument(
+        "--images-in-output-dir",
+        action="store_true",
+        help="write packaged images beside the loader instead of in output-dir/images",
+    )
+    parser.add_argument(
+        "--loader-only",
+        action="store_true",
+        help="build only nxboot-loader and do not build or package nxboot-app",
+    )
+    parser.add_argument(
+        "--strip-debug",
+        action="store_true",
+        help="strip debug sections from the copied loader ELF",
+    )
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--package-only", type=Path, default=None, metavar="APP_BIN")
     args = parser.parse_args()
@@ -180,6 +254,8 @@ def main() -> int:
     if args.apps_root is not None:
         args.apps_root = args.apps_root.resolve()
     args.output_dir = args.output_dir.resolve()
+    if args.version_string is not None and not (7 <= args.version_build_length <= 40):
+        parser.error("--version-build-length must be between 7 and 40")
 
     verify_nxboot_support(args.nuttx_root)
 
@@ -190,6 +266,8 @@ def main() -> int:
             args.header_size,
             args.platform_id,
             args.image_layout,
+            args.primary_filename,
+            args.update_filename,
         ):
             print(f"wrote {path}")
         return 0
@@ -200,26 +278,54 @@ def main() -> int:
     if args.apps_root is None:
         raise SystemExit("--apps-root is required unless --prepare-only or --package-only is used")
 
-    build_variant(args.nuttx_root, args.apps_root, "nxboot-loader", args.jobs)
-    loader_elf = args.output_dir / "nxboot-loader.elf"
+    clean_configured_tree(args.nuttx_root)
+    build_variant(
+        args.nuttx_root,
+        args.apps_root,
+        "nxboot-loader",
+        args.jobs,
+        args.version_string,
+        args.version_build_length,
+    )
+    loader_elf = args.output_dir / args.loader_filename
     loader_bin = args.output_dir / "nxboot-loader.bin"
     args.output_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(args.nuttx_root / "nuttx", loader_elf)
+    if args.strip_debug:
+        strip = shutil.which("arm-none-eabi-strip")
+        if strip is None:
+            raise RuntimeError("arm-none-eabi-strip not found on PATH")
+        _run([strip, "-g", str(loader_elf)], cwd=args.output_dir)
     shutil.copyfile(args.nuttx_root / "nuttx.bin", loader_bin)
     shutil.copyfile(args.nuttx_root / ".config", args.output_dir / ".config")
 
+    if args.loader_only:
+        return 0
+
     _run(["make", "distclean"], cwd=args.nuttx_root)
-    build_variant(args.nuttx_root, args.apps_root, "nxboot-app", args.jobs)
+    build_variant(
+        args.nuttx_root,
+        args.apps_root,
+        "nxboot-app",
+        args.jobs,
+        args.version_string,
+        args.version_build_length,
+    )
     app_elf = args.output_dir / "nxboot-app.elf"
     app_bin = args.output_dir / "nxboot-app.bin"
     shutil.copyfile(args.nuttx_root / "nuttx", app_elf)
     shutil.copyfile(args.nuttx_root / "nuttx.bin", app_bin)
+    image_output_dir = (
+        args.output_dir if args.images_in_output_dir else args.output_dir / "images"
+    )
     for path in package_images(
         app_bin,
-        args.output_dir / "images",
+        image_output_dir,
         args.header_size,
         args.platform_id,
         args.image_layout,
+        args.primary_filename,
+        args.update_filename,
     ):
         print(f"wrote {path}")
     return 0

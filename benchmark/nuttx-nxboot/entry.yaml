@@ -34,7 +34,7 @@ bug:
       url: https://github.com/apache/nuttx-apps/commit/297f998262f844ee37ec653b68e665efb61b4a94
 
 commits:
-  broken: 45d4c7098bb3a7a6d9b5642efc47df5998c048d5
+  broken: 8579459bb0bf4fa28c044b7b7de71a7a09029b4d
   fixed: 297f998262f844ee37ec653b68e665efb61b4a94
   environment:
     - name: nuttx_broken
@@ -47,10 +47,28 @@ commits:
 build:
   reproducible: true
   script: targets/nuttx_nxboot/build_public_target.py
-  command: >
-    python3 targets/nuttx_nxboot/build_public_target.py
-    --nuttx-dir /path/to/nuttx --apps-dir /path/to/nuttx-apps
-    --output-dir results/nuttx_nxboot_benchmark
+  command: |
+    set -eu
+    bash scripts/install_powerloss_build_toolchain.sh
+    export PATH="$(pwd)/third_party/xpack-arm-none-eabi-gcc-13.2.1-1.1/bin:$PATH"
+    test "$(arm-none-eabi-gcc -dumpfullversion)" = 13.2.1
+    test -d third_party/nuttx/.git || git clone https://github.com/apache/nuttx.git third_party/nuttx
+    test -d third_party/nuttx-apps/.git || git clone https://github.com/apache/nuttx-apps.git third_party/nuttx-apps
+    git -C third_party/nuttx checkout --detach 1630b483d2d1f5b8916aa12ce75ea225e1d2f032
+    git -C third_party/nuttx-apps checkout --detach 8579459bb0bf4fa28c044b7b7de71a7a09029b4d
+    python3 targets/nuttx_nxboot/build_public_target.py \
+      --nuttx-root third_party/nuttx --apps-root third_party/nuttx-apps \
+      --output-dir results/nuttx_nxboot_benchmark --jobs 12 --strip-debug \
+      --version-string 0.0.0 --version-build-length 9 \
+      --loader-filename nxboot_broken.elf --images-in-output-dir \
+      --primary-filename nxboot_primary_v1.bin --update-filename nxboot_update_v2.bin
+    git -C third_party/nuttx checkout --detach 17747ded0aaba11af1dd07422c15354200e65e3e
+    git -C third_party/nuttx-apps checkout --detach 297f998262f844ee37ec653b68e665efb61b4a94
+    python3 targets/nuttx_nxboot/build_public_target.py \
+      --nuttx-root third_party/nuttx --apps-root third_party/nuttx-apps \
+      --output-dir results/nuttx_nxboot_benchmark --jobs 12 --strip-debug \
+      --version-string 0.0.0 --version-build-length 9 \
+      --loader-filename nxboot_fixed.elf --loader-only
   broken_assets:
     - results/nuttx_nxboot_benchmark/nxboot_broken.elf
     - results/nuttx_nxboot_benchmark/nxboot_primary_v1.bin

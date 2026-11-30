@@ -39,17 +39,16 @@ commits:
       commit: 36940db938a8f4a1e919496793ed439850a221c2
 
 build:
-  reproducible: true
+  reproducible: false
   script: scripts/build_mcuboot_head_matrix.sh
   command: "bash scripts/build_mcuboot_head_matrix.sh"
-  broken_assets:
-    - results/oss_validation/assets/oss_mcuboot_pr3011_move_broken.elf
-    - results/oss_validation/assets/zephyr_head_move_nrf52_slot0.bin
-    - results/oss_validation/assets/zephyr_head_move_nrf52_slot1.bin
-  fixed_assets:
-    - results/oss_validation/assets/oss_mcuboot_pr3011_move_fixed.elf
-    - results/oss_validation/assets/zephyr_head_move_nrf52_slot0.bin
-    - results/oss_validation/assets/zephyr_head_move_nrf52_slot1.bin
+  broken_assets: []
+  fixed_assets: []
+  unreproducible_reason: >
+    The PR-specific ELFs were added without a source build command. The named
+    script builds only its pinned MCUboot HEAD and writes oss_mcuboot_head_*
+    outputs; it never checks out the broken and fixed commits or writes either
+    oss_mcuboot_pr3011_move_* ELF.
 
 profiles:
   default:

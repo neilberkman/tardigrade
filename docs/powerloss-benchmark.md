@@ -385,17 +385,20 @@ python3 scripts/run_powerloss_benchmark.py \
 ## Benchmark Results
 
 The scoring round used **Renode 1.17.0**
-(`1.17.0+20260907gitf1dd1b4af`). Ten entries validate, of which eight are
-reproducible. `default` ran on all eight reproducible entries; the three state
-modes ran on the seven MCUboot entries. NuttX state search was not run because
-four shards exceed the scoring host's memory limit.
+(`1.17.0+20260907gitf1dd1b4af`). Ten entries validate, of which four have
+complete source build instructions. `default` ran on all four reproducible
+entries; the three state modes ran on the three MCUboot entries. NuttX state
+search was not run because four shards exceed the scoring host's memory limit.
+Four other entries were exercised in the original scoring campaign, but the
+subsequent clean-checkout audit found that their declared commands did not
+build their PR-specific assets. They are now reported as unreproducible rather
+than retaining scores whose binaries cannot be regenerated from the entry.
 
-- `default` found **6 / 8** bugs and completed the full calibrated trace for
+- `default` found **4 / 4** bugs and completed the full calibrated trace for
   every broken and fixed build.
-- Breadth-first `recovery_state_search` found **3 / 7** MCUboot bugs.
-- `coverage_guided` found the same **3 / 7** MCUboot bugs.
-- `best_first` found **6 / 7** MCUboot bugs, including the only two-cut
-  reproduction in the round.
+- Breadth-first `recovery_state_search` found **2 / 3** MCUboot bugs.
+- `coverage_guided` found the same **2 / 3** MCUboot bugs.
+- `best_first` found **3 / 3** MCUboot bugs.
 
 Every state profile has the same unrestricted first-cut configuration and
 per-build budget: four concurrent shards, 1,800 seconds and 64 new states per
@@ -415,14 +418,6 @@ separately for the two builds.
 
 | Entry | Expected failure | Mode | Found | First failing boot | Boots (broken / fixed) | Wall (broken + fixed) | Stopped by (broken / fixed) | First failing point |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `mcuboot-pr2100` | `wrong_image` | default | yes | 4 | 277 / 277 | 699.75s | complete / complete | `write[3]@0x000F7FF4` |
-| `mcuboot-pr2100` | `wrong_image` | recovery_state_search (breadth_first) | yes | 4 | 64 / 64 | 344.75s | max_new_states / max_new_states | `write[3]@0x000F7FF4` |
-| `mcuboot-pr2100` | `wrong_image` | coverage_guided | yes | 4 | 64 / 64 | 486.65s | max_new_states / max_new_states | `write[3]@0x000F7FF4` |
-| `mcuboot-pr2100` | `wrong_image` | best_first | yes | 6 | 64 / 64 | 317.97s | max_new_states / max_new_states | `write[3]@0x000F7FF4` |
-| `mcuboot-pr2109` | `unrecoverable` | default | yes | 106 | 312 / 312 | 2495.78s | complete / complete | `write[9085]@0x0007A000` |
-| `mcuboot-pr2109` | `unrecoverable` | recovery_state_search (breadth_first) | no | - | 64 / 64 | 415.21s | max_new_states / max_new_states | - |
-| `mcuboot-pr2109` | `unrecoverable` | coverage_guided | no | - | 64 / 64 | 650.50s | max_new_states / max_new_states | - |
-| `mcuboot-pr2109` | `unrecoverable` | best_first | yes | 3 | 64 / 64 | 891.14s | max_new_states / max_new_states | `erase[42]@0x000E7000` |
 | `mcuboot-pr2199` | `semantic_assertion` | default | yes | 1 | 1 / 2 | 101.41s | complete / complete | `erase[0]@0x000F7000` |
 | `mcuboot-pr2199` | `semantic_assertion` | recovery_state_search (breadth_first) | yes | 1 | 1 / 1 | 105.00s | complete / complete | `erase[0]@0x000F7000` |
 | `mcuboot-pr2199` | `semantic_assertion` | coverage_guided | yes | 1 | 1 / 1 | 121.97s | complete / complete | `erase[0]@0x000F7000` |
@@ -435,14 +430,6 @@ separately for the two builds.
 | `mcuboot-pr2214` | `wrong_image` | recovery_state_search (breadth_first) | yes | 1 | 1 / 64 | 256.37s | complete / max_new_states | `write[0]@0x0801FFA0` |
 | `mcuboot-pr2214` | `wrong_image` | coverage_guided | yes | 1 | 1 / 64 | 387.54s | complete / max_new_states | `write[0]@0x0801FFA0` |
 | `mcuboot-pr2214` | `wrong_image` | best_first | yes | 1 | 1 / 64 | 244.88s | complete / max_new_states | `write[0]@0x0801FFA0` |
-| `mcuboot-pr3011-move` | `wrong_image` | default | no | - | 402 / 402 | 1097.52s | complete / complete | - |
-| `mcuboot-pr3011-move` | `wrong_image` | recovery_state_search (breadth_first) | no | - | 64 / 64 | 626.41s | max_new_states / max_new_states | - |
-| `mcuboot-pr3011-move` | `wrong_image` | coverage_guided | no | - | 64 / 64 | 704.43s | max_new_states / max_new_states | - |
-| `mcuboot-pr3011-move` | `wrong_image` | best_first | yes | 42 | 64 / 64 | 494.25s | max_new_states / max_new_states | `write[3]@0x000F7FF4 -> write[0]@0x00081FD8` |
-| `mcuboot-pr3011-offset` | `unrecoverable` | default | no | - | 92 / 92 | 274.01s | complete / complete | - |
-| `mcuboot-pr3011-offset` | `unrecoverable` | recovery_state_search (breadth_first) | no | - | 64 / 64 | 182.87s | max_new_states / max_new_states | - |
-| `mcuboot-pr3011-offset` | `unrecoverable` | coverage_guided | no | - | 64 / 64 | 239.32s | max_new_states / max_new_states | - |
-| `mcuboot-pr3011-offset` | `unrecoverable` | best_first | no | - | 64 / 64 | 167.57s | max_new_states / max_new_states | - |
 | `nuttx-nxboot` | `unrecoverable` | default | yes | 1 | 7 / 7 | 409.77s | complete / complete | `write[65536]@0x08060000` |
 | `nuttx-nxboot` | `unrecoverable` | recovery_state_search (breadth_first) | not run (memory) | - | - | - | not run / not run | - |
 | `nuttx-nxboot` | `unrecoverable` | coverage_guided | not run (memory) | - | - | - | not run / not run | - |
@@ -464,18 +451,10 @@ processes.
    the bugs are found at boots 852 and 1. Their previous infrastructure errors
    are gone.
 2. Best-first ordering materially changes discovery. It reaches
-   `mcuboot-pr2109` at boot 3 through `erase[42]`, versus boot 106 at a late
-   write in `default`; breadth-first and coverage-guided do not reach it under
-   the state cap. It reaches `mcuboot-pr2206` at boot 4, while the other two
-   state modes do not. It is also the only mode to find `mcuboot-pr3011-move`,
-   at boot 42 through the two-cut chain shown in the table. Default cannot
-   expose that recovery-boot cut, and the other state orders exhaust their 64
-   merged states first.
-3. Breadth-first and coverage-guided find the same three bugs. Coverage
+   `mcuboot-pr2206` at boot 4, while the other two state modes do not.
+3. Breadth-first and coverage-guided find the same two bugs. Coverage
    recording and its parity preflight increase wall time, but do not alter
-   the failure coordinates or classes in this round. `mcuboot-pr2100` takes
-   two more boots to fail under best-first because that order interleaves
-   second-generation candidates.
+   the failure coordinates or classes in this round.
 4. The previous round used a 300-second wall setting and a high state cap.
    This round uses four concurrent 1,800-second shards with 64 retained states
    each. MCUboot searches stop on the deterministic state bound before the
@@ -488,4 +467,8 @@ processes.
 | Entry | Project & Reference | Commits (broken -> fixed) | Pinned Build Script | Reason Build Cannot Be Reproduced |
 | --- | --- | --- | --- | --- |
 | `mcuboot-pr1597` | MCUboot (PR #1597, 2acc3b6a) | `bfdf934e` -> `2acc3b6a` | `scripts/bootstrap_mcuboot_matrix_assets.sh` | The one-sector `0x3D4C` test image never enters the broken `g_last_idx > 0` branch. Transplanting the 2023 `swap_move.c` revisions onto the pinned MCUboot/Zephyr tree also passes integer zero as a null `const struct flash_area *` to the current three-argument `boot_read_swap_size` signature, so both revisions fault on recovery. |
+| `mcuboot-pr2100` | MCUboot (PR #2100, 4f393563) | `2ac79767` -> `4f393563` | `scripts/bootstrap_mcuboot_matrix_assets.sh` | The shared slot images are buildable, but the PR-specific ELFs were added without a source build command. The bootstrap script has no build for either commit and never writes the two ELF names. |
+| `mcuboot-pr2109` | MCUboot (PR #2109, c50b332b) | `172694ea` -> `c50b332b` | `scripts/bootstrap_mcuboot_matrix_assets.sh` | The PR-specific ELFs and `zephyr_slot1_large.bin` were added without a source build command. The large image's original application payload and build configuration are not recorded. |
 | `mcuboot-pr2205` | MCUboot (PR #2205, bbd0ee1e) | `c21c3909` -> `bbd0ee1e` | `scripts/bootstrap_mcuboot_matrix_assets.sh` | Upstream reproduced the out-of-bounds read only in the Linux simulator with poisoned memory. On the ARM target, `boot_data` is in `.bss`; unused `sector_buffers` entries are zero-initialized, and the out-of-range read yields a zero sector size rather than a differential firmware failure across the tested layouts. |
+| `mcuboot-pr3011-move` | MCUboot (PR #3011, e7114f7b) | `cf36068c` -> `e7114f7b` | `scripts/build_mcuboot_head_matrix.sh` | The script builds only its pinned HEAD and writes `oss_mcuboot_head_*`; it never checks out the PR pair or writes the listed PR-specific ELFs. |
+| `mcuboot-pr3011-offset` | MCUboot (PR #3011, e7114f7b) | `725d63c9` -> `e7114f7b` | `scripts/build_mcuboot_head_matrix.sh` | The PR-specific ELFs and hand-constructed 6 KiB image pair were added without a source build command. The script builds a different revision and different image sizes. |

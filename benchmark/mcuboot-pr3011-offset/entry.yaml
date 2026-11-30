@@ -36,17 +36,16 @@ commits:
       commit: 36940db938a8f4a1e919496793ed439850a221c2
 
 build:
-  reproducible: true
+  reproducible: false
   script: scripts/build_mcuboot_head_matrix.sh
   command: "bash scripts/build_mcuboot_head_matrix.sh"
-  broken_assets:
-    - results/oss_validation/assets/oss_mcuboot_pr3011_offset_broken.elf
-    - results/oss_validation/assets/zephyr_pr3011_offset_6k_slot0.bin
-    - results/oss_validation/assets/zephyr_pr3011_offset_6k_slot1.bin
-  fixed_assets:
-    - results/oss_validation/assets/oss_mcuboot_pr3011_offset_fixed.elf
-    - results/oss_validation/assets/zephyr_pr3011_offset_6k_slot0.bin
-    - results/oss_validation/assets/zephyr_pr3011_offset_6k_slot1.bin
+  broken_assets: []
+  fixed_assets: []
+  unreproducible_reason: >
+    The PR-specific ELFs and the hand-constructed 6 KiB signed image pair were
+    added without a source build command. The named script builds a different
+    MCUboot revision and different image sizes and never writes any of the four
+    PR-specific outputs.
 
 profiles:
   default:

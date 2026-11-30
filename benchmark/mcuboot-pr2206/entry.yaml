@@ -38,7 +38,10 @@ commits:
 build:
   reproducible: true
   script: scripts/bootstrap_mcuboot_matrix_assets.sh
-  command: "MCUBOOT_BOOTSTRAP_SCOPE=pr2206_geom bash scripts/bootstrap_mcuboot_matrix_assets.sh"
+  command: >
+    bash scripts/install_powerloss_build_toolchain.sh &&
+    GNUARMEMB_TOOLCHAIN_PATH="$(pwd)/third_party/xpack-arm-none-eabi-gcc-13.2.1-1.1"
+    MCUBOOT_BOOTSTRAP_SCOPE=pr2206_geom bash scripts/bootstrap_mcuboot_matrix_assets.sh
   broken_assets:
     - results/oss_validation/assets/oss_mcuboot_pr2206_scratch_geom_broken.elf
     - results/oss_validation/assets/zephyr_head_scratch_stm32f4_pr2206_slot0.bin

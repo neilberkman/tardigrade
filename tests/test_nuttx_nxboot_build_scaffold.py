@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import shutil
 import sys
 import tempfile
@@ -19,9 +20,13 @@ from examples.nxboot_style.gen_nxboot_images import wrap_nxboot_image  # noqa: E
 from targets.nuttx_nxboot.build_public_target import (  # noqa: E402
     NXBOOT_SECTOR_SIZE,
     build_env,
+    build_variant,
+    clean_configured_tree,
     ensure_host_tools,
     normalize_generated_config,
     package_images,
+    pinned_version_make_arg,
+    _output_filename,
     verify_nxboot_support,
 )
 from targets.nuttx_nxboot.generate_runtime_profile import (  # noqa: E402
@@ -71,6 +76,31 @@ class NuttxNxbootBuildScaffoldTest(unittest.TestCase):
                 self.assertGreater(path.stat().st_size, 0x400)
         finally:
             shutil.rmtree(temp_dir)
+
+    def test_package_images_accepts_scored_asset_filenames(self) -> None:
+        temp_dir = Path(tempfile.mkdtemp(prefix="nuttx_nxboot_scored_pkg_"))
+        try:
+            app_bin = temp_dir / "app.bin"
+            app_bin.write_bytes(b"\xAA" * 128)
+            written = package_images(
+                app_bin,
+                temp_dir,
+                0x400,
+                0x42,
+                primary_filename="nxboot_primary_v1.bin",
+                update_filename="nxboot_update_v2.bin",
+            )
+            self.assertEqual(
+                [path.name for path in written],
+                ["nxboot_primary_v1.bin", "nxboot_update_v2.bin"],
+            )
+        finally:
+            shutil.rmtree(temp_dir)
+
+    def test_output_filename_rejects_directory_components(self) -> None:
+        self.assertEqual(_output_filename("nxboot_broken.elf"), "nxboot_broken.elf")
+        with self.assertRaisesRegex(argparse.ArgumentTypeError, "without directory components"):
+            _output_filename("results/nxboot_broken.elf")
 
     def test_package_images_sector_boundary_layout_only_pads_update(self) -> None:
         temp_dir = Path(tempfile.mkdtemp(prefix="nuttx_nxboot_sector_pkg_"))
@@ -136,6 +166,70 @@ class NuttxNxbootBuildScaffoldTest(unittest.TestCase):
             self.assertEqual(Path(env["PATH"].split(":")[0]), tools_dir.resolve())
         finally:
             shutil.rmtree(temp_dir)
+
+    def test_clean_configured_tree_only_distcleans_an_existing_configuration(self) -> None:
+        temp_dir = Path(tempfile.mkdtemp(prefix="nuttx_nxboot_clean_"))
+        try:
+            with mock.patch("targets.nuttx_nxboot.build_public_target._run") as run:
+                clean_configured_tree(temp_dir)
+                run.assert_not_called()
+                (temp_dir / ".config").write_text("CONFIG_TEST=y\n")
+                clean_configured_tree(temp_dir)
+                run.assert_called_once_with(["make", "distclean"], cwd=temp_dir)
+        finally:
+            shutil.rmtree(temp_dir)
+
+    def test_pinned_version_make_arg_uses_exact_build_length(self) -> None:
+        temp_dir = Path(tempfile.mkdtemp(prefix="nuttx_nxboot_version_"))
+        try:
+            with mock.patch(
+                "targets.nuttx_nxboot.build_public_target.subprocess.run"
+            ) as run:
+                run.return_value.stdout = "1630b483d2d1f5b8916aa12ce75ea225e1d2f032\n"
+                make_arg = pinned_version_make_arg(temp_dir, "0.0.0", 9)
+                run.assert_called_once_with(
+                    ["git", "rev-parse", "HEAD"],
+                    cwd=temp_dir,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(make_arg, "VERSION_ARG=-v 0.0.0 -b 1630b483d")
+        finally:
+            shutil.rmtree(temp_dir)
+
+    def test_build_variant_pins_version_after_olddefconfig(self) -> None:
+        events: list[object] = []
+        with (
+            mock.patch(
+                "targets.nuttx_nxboot.build_public_target.ensure_host_tools"
+            ),
+            mock.patch(
+                "targets.nuttx_nxboot.build_public_target.build_env", return_value={}
+            ),
+            mock.patch(
+                "targets.nuttx_nxboot.build_public_target.normalize_generated_config"
+            ),
+            mock.patch(
+                "targets.nuttx_nxboot.build_public_target.pinned_version_make_arg",
+                return_value="VERSION_ARG=-v 0.0.0 -b 1630b483d",
+            ),
+            mock.patch(
+                "targets.nuttx_nxboot.build_public_target._run",
+                side_effect=lambda command, **kwargs: events.append(command),
+            ),
+        ):
+            build_variant(
+                Path("/tmp/nuttx"),
+                Path("/tmp/apps"),
+                "nxboot-loader",
+                12,
+                "0.0.0",
+                9,
+            )
+        version_arg = "VERSION_ARG=-v 0.0.0 -b 1630b483d"
+        self.assertIn(["make", version_arg, "olddefconfig"], events)
+        self.assertIn(["make", version_arg, "-j12"], events)
 
     def test_ensure_host_tools_requires_kconfig_tweak(self) -> None:
         with mock.patch("targets.nuttx_nxboot.build_public_target.shutil.which", return_value=None):

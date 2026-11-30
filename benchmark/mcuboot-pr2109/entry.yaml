@@ -35,17 +35,16 @@ commits:
       commit: 36940db938a8f4a1e919496793ed439850a221c2
 
 build:
-  reproducible: true
+  reproducible: false
   script: scripts/bootstrap_mcuboot_matrix_assets.sh
-  command: "MCUBOOT_BOOTSTRAP_SCOPE=pr2109 bash scripts/bootstrap_mcuboot_matrix_assets.sh"
-  broken_assets:
-    - results/oss_validation/assets/oss_mcuboot_pr2109_scratch_broken.elf
-    - results/oss_validation/assets/zephyr_slot0_padded.bin
-    - results/oss_validation/assets/zephyr_slot1_large.bin
-  fixed_assets:
-    - results/oss_validation/assets/oss_mcuboot_pr2109_scratch_fixed.elf
-    - results/oss_validation/assets/zephyr_slot0_padded.bin
-    - results/oss_validation/assets/zephyr_slot1_large.bin
+  command: "MCUBOOT_BOOTSTRAP_SCOPE=full bash scripts/bootstrap_mcuboot_matrix_assets.sh"
+  broken_assets: []
+  fixed_assets: []
+  unreproducible_reason: >
+    The two ELFs and zephyr_slot1_large.bin were added without a source build
+    command. The bootstrap script builds none of those files, and the large
+    image's original application payload and build configuration are not
+    recorded, so its signed bytes cannot be reconstructed from source.
 
 profiles:
   default:

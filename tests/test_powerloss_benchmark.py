@@ -7,6 +7,9 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+import re
+import shlex
+import subprocess
 import sys
 from typing import Any, Dict
 
@@ -35,18 +38,18 @@ EXPECTED_ENTRY_IDS = (
     "nuttx-nxboot",
 )
 EXPECTED_REPRODUCIBLE_IDS = (
-    "mcuboot-pr2100",
-    "mcuboot-pr2109",
     "mcuboot-pr2199",
     "mcuboot-pr2206",
     "mcuboot-pr2214",
-    "mcuboot-pr3011-move",
-    "mcuboot-pr3011-offset",
     "nuttx-nxboot",
 )
 EXPECTED_UNREPRODUCIBLE_IDS = (
     "mcuboot-pr1597",
+    "mcuboot-pr2100",
+    "mcuboot-pr2109",
     "mcuboot-pr2205",
+    "mcuboot-pr3011-move",
+    "mcuboot-pr3011-offset",
 )
 
 
@@ -155,6 +158,61 @@ def test_discover_all_repo_benchmark_entries():
         else:
             assert entry.unreproducible_reason
             assert len(entry.unreproducible_reason) > 20
+
+
+def _shell_commands(command: str) -> list[list[str]]:
+    normalized = command.replace("\\\n", " ").replace("\n", " ; ")
+    lexer = shlex.shlex(normalized, posix=True, punctuation_chars=";&|")
+    lexer.whitespace_split = True
+    commands: list[list[str]] = []
+    current: list[str] = []
+    for token in lexer:
+        if token in {";", "&&", "||", "|"}:
+            if current:
+                commands.append(current)
+                current = []
+        else:
+            current.append(token)
+    if current:
+        commands.append(current)
+    return commands
+
+
+def test_manifest_build_commands_only_use_options_accepted_by_their_script():
+    for manifest in sorted((ROOT / "benchmark").glob("*/entry.yaml")):
+        data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+        build = data["build"]
+        script = build["script"]
+        invocations = [
+            command[command.index(script) + 1 :]
+            for command in _shell_commands(build["command"])
+            if script in command
+        ]
+        assert invocations, f"{manifest}: build command does not invoke {script}"
+
+        used_options = {
+            token.split("=", 1)[0]
+            for invocation in invocations
+            for token in invocation
+            if token.startswith("--")
+        }
+        if script.endswith(".py"):
+            help_result = subprocess.run(
+                [sys.executable, str(ROOT / script), "--help"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            accepted_options = set(re.findall(r"(?<![\w-])--[a-z0-9][a-z0-9-]*", help_result.stdout))
+            assert used_options <= accepted_options, (
+                f"{manifest}: unsupported options for {script}: "
+                f"{sorted(used_options - accepted_options)}"
+            )
+        else:
+            assert not used_options, (
+                f"{manifest}: shell build script options need an explicit accepted-option check: "
+                f"{sorted(used_options)}"
+            )
 
 
 def test_manifest_validation_rejects_unknown_keys_and_bad_commits(tmp_path: Path):
@@ -610,7 +668,7 @@ def test_score_pair_reports_address_matching_semantic_and_control_differentials(
 
 def test_score_pair_reports_fails_closed_on_infrastructure_or_timeout():
     entry = pb.load_benchmark_entry(
-        ROOT / "benchmark" / "mcuboot-pr2100" / "entry.yaml",
+        ROOT / "benchmark" / "mcuboot-pr2199" / "entry.yaml",
         repo_root=ROOT,
         validate_profiles=False,
     )
@@ -638,8 +696,8 @@ def test_cli_validate_and_score_only_renders_markdown_including_unreproducible(
     validated = json.loads(capsys.readouterr().out)
     assert validated["validated"] is True
     assert validated["entry_count"] == 10
-    assert validated["reproducible_count"] == 8
-    assert validated["unreproducible_count"] == 2
+    assert validated["reproducible_count"] == 4
+    assert validated["unreproducible_count"] == 6
     assert (
         validated["uniform_limits"]["recovery_state_search"]["max_new_states_per_shard"]
         == pb.UNIFORM_STATE_SEARCH_MAX_NEW_STATES
@@ -1146,7 +1204,7 @@ def test_resume_reuses_finished_build_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     entry = pb.load_benchmark_entry(
-        ROOT / "benchmark" / "mcuboot-pr2100" / "entry.yaml",
+        ROOT / "benchmark" / "mcuboot-pr2199" / "entry.yaml",
         repo_root=ROOT,
         validate_profiles=False,
     )

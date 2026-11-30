@@ -495,6 +495,19 @@ class BootstrapMcubootMatrixAssetsScriptTests(unittest.TestCase):
             self.assertNotIn(retired, tracked_set)
             self.assertFalse((ROOT / retired).exists())
 
+    def test_scoped_stm32f4_differential_builds_write_the_shared_slot0(self) -> None:
+        text = SCRIPT.read_text(encoding="utf-8")
+        for function, next_function in (
+            ("build_pr2214_offset_geom_images()", "build_pr2214_offset_geom_elfs()"),
+            ("build_pr2206_scratch_geom_images()", "build_pr2206_scratch_geom_elfs()"),
+        ):
+            with self.subTest(function=function):
+                body = text.split(function, 1)[1].split(next_function, 1)[0]
+                self.assertIn(
+                    '"${ASSETS_DIR}/zephyr_head_scratch_stm32f4_pr2206_slot0.bin"',
+                    body,
+                )
+
     def test_pr3011_move_profiles_cover_exact_fixup_revert_windows(self) -> None:
         broken = yaml.safe_load(
             (ROOT / "profiles" / "mcuboot_pr3011_move_broken.yaml").read_text(
