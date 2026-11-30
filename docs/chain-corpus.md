@@ -74,7 +74,39 @@ The corpus keeps an outcome signature rather than raw memory bytes. A signature 
 
 Set `error_on_regression` to make `fails_again_after_passing` fail the audit. Set `error_on_different_failure` to do the same for `fails_differently`. The summary counts `now_passes` as `fixed` and reports initial outcomes separately in `classifications.first_replay`.
 
-New entries include one representative for each distinct failure signature and resulting persistent state, boots that first reached recovery coverage, and the first and last cut in each adjacent band with the same outcome. Entries are deduplicated by contribution. `max_entries` bounds ordinary retention, but the last representative of a failure signature is protected from eviction.
+New entries include one representative for each distinct failure signature and resulting persistent state, boots that first reached recovery coverage, and the first and last cut in each adjacent band with the same outcome. Entries are deduplicated by contribution.
+
+## Size limit
+
+`max_entries` bounds ordinary retention. These entries are protected from eviction:
+
+- the lowest-ID entry for each distinct outcome signature;
+- every entry already in the corpus whose purposes include `seed` (imported from `seed_chains`) or `boundary` (kept as the first or last cut of an outcome band). An entry stays protected after replay re-keys it, and protection carries over when deduplication folds it into another entry.
+
+Candidates discovered by the current run are not protected for their `boundary` purpose until they are part of the corpus. Protected entries are kept first. The remaining entries, including new candidates, fill only the slots left, in replay order: passing entries, then failing entries, then the rest, each by ID. Everything else is moved to `retired` with `retired_reason: corpus_size_limit`. When no protected entry would fall outside the limit, the selection is the same as without seed and boundary protection.
+
+If the protected entries together exceed `max_entries`, the update is refused and nothing is retired.
+
+```text
+tardigrade corpus: merge refused: 6 protected entries exceed max_entries 4; raise max_entries to at least 6
+```
+
+`tardigrade corpus merge` exits with status 2 and leaves the output files unchanged. An unsharded audit leaves the corpus file unchanged, sets `summary.chain_corpus.refused` to the message, and fails with `FAIL -- chain corpus merge refused: ...`. A shard audit writes its delta even when its replay-only summary exceeds the limit. The combined merge applies the limit.
+
+Protection grows with the number of seed and boundary entries kept in the corpus, not with the number of states one run explores. Each run's own boundary candidates compete for the free slots.
+
+## Retired entries in the result
+
+The update summary lists every entry retired by this update, sorted by ID, under `retired`. The field is omitted when this update retires no entries, even if the corpus already holds retired entries.
+
+```json
+"retired": [
+  {"entry_id": "chain-...", "reason": "corpus_size_limit", "purposes": ["boundary", "new_coverage"]},
+  {"entry_id": "chain-...", "reason": "not_found_for_4_runs", "purposes": ["failure"]}
+]
+```
+
+The list appears in `summary.chain_corpus.summary.retired` in an unsharded audit report. A shard report's summary covers its replay evidence only, so its list shows what that replay alone would retire; the merge output is authoritative for a sharded run. `tardigrade corpus merge` prints one line per retired entry, such as `retired chain-... (boundary, new_coverage): corpus_size_limit`. It prints nothing when no entry is retired. `--summary PATH` writes the complete merge summary as JSON.
 
 ## Importing an existing fixed list
 
