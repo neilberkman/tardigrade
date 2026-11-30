@@ -98,6 +98,20 @@ def test_debug_loop_detection_requires_a_terminal_instruction():
     assert not repeated_terminal_pc(None, 0x100000DF, True)
 
 
+def test_entry_fault_observer_defers_to_a_gdb_breakpoint_for_one_poll():
+    defer_pause = _load_runtime_function("_debug_defer_entry_fault_pause")
+
+    pending, pause = defer_pause(None, "cpu_exception(3)")
+    assert pending == "cpu_exception(3)"
+    assert pause is False
+
+    pending, pause = defer_pause(pending, "cpu_exception(3)")
+    assert pending == "cpu_exception(3)"
+    assert pause is True
+
+    assert defer_pause(pending, None) == (None, False)
+
+
 class _ScriptedBoot:
     """A boot whose CPU state after each 2 ms slice comes from ``timeline``.
 

@@ -25963,6 +25963,13 @@ def _debug_is_repeated_terminal_pc(previous_pc, pc_value, is_terminal):
     )
 
 
+def _debug_defer_entry_fault_pause(pending_reason, observed_reason):
+    """Give a GDB breakpoint one poll to claim an exception-handler stop."""
+    if observed_reason is None:
+        return None, False
+    return observed_reason, pending_reason is not None
+
+
 def _debug_check_first_fault_now(
     cpu_ref,
     fault_handler_addrs,
@@ -26631,6 +26638,7 @@ def run_debug_session(fault_at, fault_type='w'):
             check_budget_s = DEFAULT_BOOT_OBSERVATION_SLICES * max(0.001, float(phase2_time_slice))
         entry_fault_addrs = ()
         entry_has_fsr = False
+        entry_fault_pending = None
         if entry_is_success_slot:
             entry_fault_addrs = _debug_collect_fault_handler_addresses()
             _fsr_fn = globals().get('_cpu_supports_fault_status_registers')
@@ -26688,6 +26696,13 @@ def run_debug_session(fault_at, fault_type='w'):
                         entry_fault_now = _debug_check_first_fault_now(
                             cpu_ref, entry_fault_addrs, entry_has_fsr
                         )
+                        entry_fault_pending, pause_for_entry_fault = (
+                            _debug_defer_entry_fault_pause(
+                                entry_fault_pending, entry_fault_now
+                            )
+                        )
+                    else:
+                        pause_for_entry_fault = False
                     if poll_image_checks and (sticky_vtor['captured'] or sticky_pc['captured']):
                         outcome, _slot, _signals = evaluate_boot_outcome(
                             vtor_now, pc_now,
@@ -26703,10 +26718,15 @@ def run_debug_session(fault_at, fault_type='w'):
                                 'post_reset_checks_unmet' if outcome == 'memory_checks_unmet' else 'budget'
                             )
                             _debug_pause_for_gdb(m_ref, cpu_ref)
-                    elif entry_fault_now is not None:
+                    elif entry_fault_now is not None and pause_for_entry_fault:
                         gdb_terminal_reason = 'pc_captured'
                         gdb_terminal_detail = entry_fault_now
                         _debug_pause_for_gdb(m_ref, cpu_ref)
+                    elif entry_fault_now is not None:
+                        # A user breakpoint at the handler entry and the
+                        # observer can see the same PC concurrently. Yield one
+                        # poll so the GDB stub reports the breakpoint itself.
+                        pass
                     elif sticky_vtor['captured'] and not (
                         entry_is_success_slot
                         and sticky_vtor.get('slot') == boot_entry_slot
