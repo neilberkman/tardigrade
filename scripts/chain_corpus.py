@@ -27,6 +27,15 @@ class ChainCorpusError(ValueError):
     pass
 
 
+class CorpusSizeLimitError(ChainCorpusError):
+    def __init__(self, protected_count: int, max_entries: int, summary: Dict[str, Any]):
+        super().__init__(
+            "merge refused: {} protected entries exceed max_entries {}; "
+            "raise max_entries to at least {}".format(protected_count, max_entries, protected_count)
+        )
+        self.summary = summary
+
+
 def empty_corpus() -> Dict[str, Any]:
     return {"schema_version": SCHEMA_VERSION, "entries": [], "retired": []}
 
@@ -443,7 +452,16 @@ def discovery_candidates(rows: Sequence[Mapping[str, Any]], expected_outcome: st
     return sorted(candidates, key=lambda item: item["id"])
 
 
+# Transient marker for entries that the size limit must keep. It is set on
+# base entries whose purposes include a protected purpose, follows them
+# through re-keying and deduplication, and is removed before output.
+_SIZE_PROTECTED = "_size_protected"
+_SIZE_PROTECTED_PURPOSES = frozenset({"seed", "boundary"})
+
+
 def _merge_candidate(existing: MutableMapping[str, Any], candidate: Mapping[str, Any]) -> None:
+    if candidate.get(_SIZE_PROTECTED):
+        existing[_SIZE_PROTECTED] = True
     seeds = _entry_seed_ids(existing) | _entry_seed_ids(candidate)
     existing["purposes"] = sorted(set(existing.get("purposes") or ()) | set(candidate.get("purposes") or ()))
     if seeds and existing.get("keys"):
@@ -505,10 +523,23 @@ def _deduplicate_contributions(values: Sequence[Mapping[str, Any]]) -> List[Dict
 
 def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                   replay_records: Sequence[Mapping[str, Any]], *, expected_outcome: str = "success",
-                  retain_not_found_runs: int = 3, max_entries: int = 1000) -> tuple[Dict[str, Any], Dict[str, Any]]:
+                  retain_not_found_runs: int = 3, max_entries: int = 1000,
+                  refuse_protected_overflow: bool = True) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """Apply replay results and discoveries to a corpus.
+
+    Base entries whose purposes include ``seed`` or ``boundary`` are kept
+    under ``max_entries`` like outcome-signature owners. When those protected
+    entries cannot fit, the update raises ``ChainCorpusError`` and retires
+    nothing, unless ``refuse_protected_overflow`` is false, in which case the
+    protected entries are all kept above the limit.
+    """
     updated = normalize_corpus(dict(corpus))
     active = {entry["id"]: copy.deepcopy(entry) for entry in updated["entries"]}
+    for entry in active.values():
+        if _SIZE_PROTECTED_PURPOSES.intersection(entry["purposes"]):
+            entry[_SIZE_PROTECTED] = True
     retired = list(updated["retired"])
+    newly_retired: List[Dict[str, Any]] = []
     rows_by_entry = {
         str((row.get("corpus_replay") or {}).get("entry_id")): row
         for row in rows if isinstance(row.get("corpus_replay"), dict)
@@ -527,7 +558,9 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             classification = "not_found"
             if entry["not_found_runs"] > retain_not_found_runs:
                 entry["retired_reason"] = "not_found_for_{}_runs".format(entry["not_found_runs"])
+                entry.pop(_SIZE_PROTECTED, None)
                 retired.append(entry)
+                newly_retired.append(entry)
                 del active[entry_id_value]
                 classification = "retired_not_found"
             classifications[classification] = classifications.get(classification, 0) + 1
@@ -574,24 +607,33 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         else:
             _merge_candidate(previous, candidate)
 
-    # Failure signatures are protected. Remaining entries are kept in stable
-    # regression-first order until the configured bound is reached.
+    # Failure signatures, seeds and boundary entries already in the corpus are
+    # protected. Remaining entries are kept in stable regression-first order
+    # until the configured bound is reached.
     values = _deduplicate_contributions(list(active.values()))
-    protected_ids = set()
     signature_owner = {}
     for entry in sorted(values, key=lambda item: item["id"]):
         if not entry.get("signature"):
             continue
         sig = canonical(entry["signature"])
         signature_owner.setdefault(sig, entry["id"])
-    protected_ids.update(signature_owner.values())
+    purpose_protected = set()
+    for entry in values:
+        if entry.pop(_SIZE_PROTECTED, False):
+            purpose_protected.add(entry["id"])
+    protected_ids = set(signature_owner.values()) | purpose_protected
+    if refuse_protected_overflow and len(protected_ids) > max_entries:
+        raise CorpusSizeLimitError(
+            len(protected_ids), max_entries,
+            corpus_summary(updated["entries"], classifications, details),
+        )
     keep = []
     ordered_values = replay_order(values)
     for entry in ordered_values:
         if entry["id"] in protected_ids:
             keep.append(entry)
     for entry in ordered_values:
-        if entry in keep:
+        if entry["id"] in protected_ids:
             continue
         if len(keep) >= max_entries:
             break
@@ -602,12 +644,23 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             dropped = copy.deepcopy(entry)
             dropped["retired_reason"] = "corpus_size_limit"
             retired.append(dropped)
+            newly_retired.append(dropped)
     result = {
         "schema_version": SCHEMA_VERSION,
         "entries": sorted(keep, key=lambda item: item["id"]),
         "retired": sorted(retired, key=lambda item: item["id"]),
     }
-    return result, corpus_summary(result["entries"], classifications, details)
+    summary = corpus_summary(result["entries"], classifications, details)
+    if newly_retired:
+        summary["retired"] = [
+            {
+                "entry_id": entry["id"],
+                "reason": entry["retired_reason"],
+                "purposes": entry["purposes"],
+            }
+            for entry in sorted(newly_retired, key=lambda item: item["id"])
+        ]
+    return result, summary
 
 
 def corpus_summary(entries, classifications=None, details=()):

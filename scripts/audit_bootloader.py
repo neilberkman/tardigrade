@@ -69,6 +69,7 @@ from audit_report import (
 )
 from recovery_checkpoint import json_digest, validate_checkpoint
 from chain_corpus import (
+    CorpusSizeLimitError,
     corpus_policy_failure,
     corpus_summary,
     corpus_text,
@@ -2264,6 +2265,7 @@ def _finish_chain_corpus(context, profile, rows):
         "error_on_regression": config.error_on_regression,
         "error_on_different_failure": config.error_on_different_failure,
     }
+    refusal = None
     if search.plan_only:
         summary = corpus_summary(base["entries"])
         summary["not_found"] = budget["entries_not_found"]
@@ -2275,9 +2277,12 @@ def _finish_chain_corpus(context, profile, rows):
         )
         write_delta_atomic(path, delta)
         replay_rows = [row for row in rows if row.get("corpus_replay")]
+        # This summary covers replay only; `tardigrade corpus merge` applies
+        # the size limit, including its refusal, to the combined deltas.
         _, summary = update_corpus(
             base, replay_rows, records, expected_outcome=expected,
             retain_not_found_runs=config.retain_not_found_runs, max_entries=config.max_entries,
+            refuse_protected_overflow=False,
         )
         report = {
             **budget,
@@ -2293,13 +2298,20 @@ def _finish_chain_corpus(context, profile, rows):
             "summary": summary,
         }
     else:
-        updated, summary = update_corpus(
-            base, rows, records, expected_outcome=expected,
-            retain_not_found_runs=config.retain_not_found_runs, max_entries=config.max_entries,
-        )
-        if "records" in budget:
-            _write_chain_corpus(context, updated, saved_checkpoint)
+        try:
+            updated, summary = update_corpus(
+                base, rows, records, expected_outcome=expected,
+                retain_not_found_runs=config.retain_not_found_runs, max_entries=config.max_entries,
+            )
+        except CorpusSizeLimitError as exc:
+            refusal = str(exc)
+            summary = exc.summary
+        else:
+            if "records" in budget:
+                _write_chain_corpus(context, updated, saved_checkpoint)
         report = {**budget, "file": context["path"].name, "summary": summary}
+        if refusal:
+            report["refused"] = refusal
     details_by_id = {item["entry_id"]: item for item in summary["entries"]}
     for row in rows:
         replay = row.get("corpus_replay")
@@ -2308,7 +2320,7 @@ def _finish_chain_corpus(context, profile, rows):
         detail = details_by_id.get(str(replay.get("entry_id") or ""))
         if detail:
             replay.update(copy.deepcopy(detail))
-    return report, corpus_policy_failure(summary, policy)
+    return report, refusal or corpus_policy_failure(summary, policy)
 
 
 def _main_single() -> int:

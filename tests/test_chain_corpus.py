@@ -27,6 +27,7 @@ from chain_corpus import (  # noqa: E402
     replay_order,
     update_corpus,
     write_corpus_atomic,
+    write_delta_atomic,
 )
 from chain_keys import cut_keys, entry_id  # noqa: E402
 from chain_keys import TraceKeys  # noqa: E402
@@ -373,9 +374,12 @@ def test_size_bound_never_evicts_last_failure_signature_representative():
     second["signature"] = {"outcome": "no_boot", "issue_reasons": ["boot_outcome"]}
     corpus = {"schema_version": 1, "entries": [first, second], "retired": []}
 
-    updated, _ = update_corpus(corpus, [], [], max_entries=1)
+    updated, _ = update_corpus(corpus, [], [], max_entries=2)
     assert len(updated["entries"]) == 2
     assert {item["signature"]["outcome"] for item in updated["entries"]} == {"wrong_image", "no_boot"}
+
+    with pytest.raises(ChainCorpusError, match="2 protected entries exceed max_entries 1"):
+        merge_deltas([make_delta(corpus, [], [])], max_entries=1)
 
 
 def test_shard_deltas_merge_to_same_corpus_as_unsharded_rows():
@@ -544,3 +548,226 @@ def test_live_fixture_profile_inherits_strict_corpus_policy():
     assert corpus.error_on_regression is True
     assert corpus.error_on_different_failure is True
     assert profile.fault_sweep.phase2_fault.state_search.first_cut_ranges == [(4, 4)]
+
+
+SUCCESS_SIGNATURE = {"outcome": "success", "issue_reasons": [], "fault_class": "recoverable"}
+
+
+def passing_entry(keys, purposes, state):
+    entry = corpus_entry(keys, outcome="pass", ever_passed=True, purposes=purposes)
+    entry["signature"] = dict(SUCCESS_SIGNATURE)
+    entry["state_identity"] = state
+    entry["last_classification"] = "still_passes"
+    return entry
+
+
+def size_limit_fixture(protected_purposes=(("seed",), ("boundary",)), candidates=8):
+    """Base entries chosen to sort after every candidate a search discovers."""
+    pool = [
+        key_chain(function="fn_{}".format(index), indices=(index * 2,))
+        for index in range(candidates + len(protected_purposes))
+    ]
+    pool.sort(key=entry_id)
+    discovered = pool[:candidates]
+    kept = pool[candidates:]
+    base_entries = [
+        passing_entry(keys, list(purposes), "{:064x}".format(1000 + position))
+        for position, (keys, purposes) in enumerate(zip(kept, protected_purposes))
+    ]
+    rows = [
+        row(keys, outcome="success", state="{:064x}".format(position + 1))
+        for position, keys in enumerate(discovered)
+    ]
+    base = {"schema_version": 1, "entries": base_entries, "retired": []}
+    return base, rows
+
+
+def test_size_limit_keeps_seed_and_boundary_entries_over_new_candidates():
+    base, rows = size_limit_fixture()
+    protected = {entry["id"] for entry in base["entries"]}
+    candidates = discovery_candidates(rows)
+    assert len(candidates) == 8
+    # Every candidate sorts ahead of both protected entries in replay order.
+    assert max(item["id"] for item in candidates) < min(protected)
+
+    updated, summary = update_corpus(base, rows, [], max_entries=4)
+
+    kept = {entry["id"] for entry in updated["entries"]}
+    assert protected <= kept
+    assert len(updated["entries"]) == 4
+    assert not protected & {entry["id"] for entry in updated["retired"]}
+    assert not protected & {item["entry_id"] for item in summary["retired"]}
+    by_id = {entry["id"]: entry for entry in updated["entries"]}
+    assert "seed" in by_id[base["entries"][0]["id"]]["purposes"]
+    assert "boundary" in by_id[base["entries"][1]["id"]]["purposes"]
+    assert all("_size_protected" not in entry for entry in updated["entries"] + updated["retired"])
+
+
+def test_new_candidates_fill_only_slots_left_after_protected_entries():
+    base, rows = size_limit_fixture()
+    candidates = replay_order(discovery_candidates(rows))
+
+    updated, _ = update_corpus(base, rows, [], max_entries=5)
+
+    kept = [entry["id"] for entry in updated["entries"]]
+    new_kept = [entry_id for entry_id in kept if entry_id not in {
+        entry["id"] for entry in base["entries"]
+    }]
+    assert len(kept) == 5
+    assert new_kept == [item["id"] for item in candidates[:3]]
+    assert {entry["id"] for entry in updated["retired"]} == {
+        item["id"] for item in candidates[3:]
+    }
+
+
+def test_shard_deltas_keep_protected_entries_like_unsharded_update():
+    base, rows = size_limit_fixture()
+    whole, whole_summary = update_corpus(base, rows, [], max_entries=4)
+    merged, merged_summary = merge_deltas([
+        make_delta(base, rows[::2], []),
+        make_delta(base, rows[1::2], []),
+    ], max_entries=4)
+    assert merged == whole
+    assert merged_summary["retired"] == whole_summary["retired"]
+    assert {entry["id"] for entry in base["entries"]} <= {
+        entry["id"] for entry in merged["entries"]
+    }
+
+
+def test_size_protection_follows_rekeyed_and_deduplicated_entries():
+    base, rows = size_limit_fixture()
+    candidates = discovery_candidates(rows)
+    seed, boundary = base["entries"]
+    boundary["state_identity"] = candidates[-1]["state_identity"]
+    old_seed_id = seed["id"]
+    resolved_keys = key_chain(function="moved", indices=(20,))
+    replay = row(resolved_keys, outcome="success", entry=old_seed_id)
+    replay["corpus_replay_step"] = True
+    record = {"entry_id": old_seed_id, "status": "replayed", "resolved_keys": resolved_keys}
+
+    updated, _ = merge_deltas([make_delta(base, [*rows, replay], [record])], max_entries=3)
+
+    by_id = {entry["id"]: entry for entry in updated["entries"]}
+    assert set(by_id) == {candidates[0]["id"], candidates[-1]["id"], entry_id(resolved_keys)}
+    assert "seed" in by_id[entry_id(resolved_keys)]["purposes"]
+    assert "boundary" in by_id[candidates[-1]["id"]]["purposes"]
+
+
+def test_merge_refuses_when_protected_entries_exceed_limit():
+    base, rows = size_limit_fixture(
+        protected_purposes=(["seed"], ["boundary"], ["boundary", "new_coverage"])
+    )
+    delta = make_delta(base, rows, [])
+
+    with pytest.raises(ChainCorpusError) as refused:
+        merge_deltas([delta], max_entries=2)
+    message = str(refused.value)
+    assert "merge refused" in message
+    # The lowest-ID candidate owns the passing signature and is protected too.
+    assert "4 protected entries exceed max_entries 2" in message
+    assert base["retired"] == []
+
+
+def test_merge_summary_lists_each_retired_entry_and_reason():
+    base, rows = size_limit_fixture()
+    missing = corpus_entry(key_chain(function="gone", indices=(40,)))
+    missing["not_found_runs"] = 1
+    base["entries"].append(missing)
+    prior = corpus_entry(key_chain(function="previously_gone", indices=(42,)))
+    prior["retired_reason"] = "not_found_for_2_runs"
+    base["retired"].append(prior)
+    records = [{"entry_id": missing["id"], "status": "not_found",
+                "resolutions": [{"status": "not_found"}]}]
+    candidates = {item["id"]: item for item in discovery_candidates(rows)}
+
+    updated, summary = merge_deltas(
+        [make_delta(base, rows, records)], retain_not_found_runs=1, max_entries=4,
+    )
+
+    retired = {item["entry_id"]: item for item in summary["retired"]}
+    assert retired[missing["id"]]["reason"] == "not_found_for_2_runs"
+    size_limited = {
+        entry_id for entry_id, item in retired.items() if item["reason"] == "corpus_size_limit"
+    }
+    assert size_limited == set(candidates) - {entry["id"] for entry in updated["entries"]}
+    assert len(size_limited) == 6
+    for entry_id in size_limited:
+        assert retired[entry_id]["purposes"] == candidates[entry_id]["purposes"]
+    assert [item["entry_id"] for item in summary["retired"]] == sorted(retired)
+    assert set(retired) | {prior["id"]} == {entry["id"] for entry in updated["retired"]}
+    assert prior["id"] not in retired
+
+
+def test_corpus_merge_command_reports_retired_entries_and_refusal(tmp_path, capsys):
+    from tardigrade import cli
+
+    base, rows = size_limit_fixture()
+    delta = tmp_path / "one.delta.yaml"
+    write_delta_atomic(delta, make_delta(base, rows, []))
+    output = tmp_path / "chains.yaml"
+    summary_path = tmp_path / "summary.json"
+    command = ["corpus", "merge", str(delta), "--output", str(output)]
+
+    assert cli.main([*command, "--max-entries", "4"]) == 0
+    printed = capsys.readouterr().out.splitlines()
+    assert len(printed) == 6
+    assert cli.main([*command, "--max-entries", "4", "--summary", str(summary_path)]) == 0
+    assert capsys.readouterr().out.splitlines() == printed
+    summary = json.loads(summary_path.read_text())
+    assert len(summary["retired"]) == 6
+    assert printed == [
+        "retired {} ({}): corpus_size_limit".format(item["entry_id"], ", ".join(item["purposes"]))
+        for item in summary["retired"]
+    ]
+    written = yaml.safe_load(output.read_text())
+    assert {entry["id"] for entry in base["entries"]} <= {
+        entry["id"] for entry in written["entries"]
+    }
+
+    refused_output = tmp_path / "refused.yaml"
+    refused_summary = tmp_path / "refused.json"
+    with pytest.raises(SystemExit) as exited:
+        cli.main([
+            "corpus", "merge", str(delta), "--output", str(refused_output),
+            "--max-entries", "1", "--summary", str(refused_summary),
+        ])
+    assert exited.value.code == 2
+    assert "3 protected entries exceed max_entries 1" in capsys.readouterr().err
+    assert not refused_output.exists()
+    assert not refused_summary.exists()
+
+    with pytest.raises(SystemExit, match="2"):
+        cli.main([*command, "--summary", str(output)])
+    assert "must use different paths" in capsys.readouterr().err
+    assert yaml.safe_load(output.read_text()) == written
+    assert cli.main([*command, "--summary", str(summary_path)]) == 0
+    assert capsys.readouterr().out == ""
+    assert "retired" not in json.loads(summary_path.read_text())
+
+
+def test_unsharded_audit_refuses_corpus_update_and_leaves_file(tmp_path):
+    from audit_bootloader import _chain_corpus_context, _finish_chain_corpus
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    search = profile.fault_sweep.phase2_fault.state_search
+    search.corpus.max_entries = 2
+    base, rows = size_limit_fixture()
+    path = tmp_path / "corpus.yaml"
+    write_corpus_atomic(path, base)
+    original = path.read_bytes()
+    rows[0]["recovery_state_search_summary"] = {"corpus": {"records": []}}
+
+    variables = []
+    context = _chain_corpus_context(SimpleNamespace(corpus=path), profile, ROOT, variables)
+    try:
+        report, error = _finish_chain_corpus(context, profile, rows)
+    finally:
+        Path(dict(item.split(":", 1) for item in variables)["CHAIN_CORPUS_FILE"]).unlink(
+            missing_ok=True
+        )
+
+    assert error is not None
+    assert error.startswith("merge refused: 3 protected entries exceed max_entries 2")
+    assert report["refused"] == error
+    assert "retired" not in report["summary"]
+    assert path.read_bytes() == original

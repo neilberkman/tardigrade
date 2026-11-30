@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -148,6 +149,8 @@ def main(argv=None):
     corpus_merge.add_argument("--output", required=True, type=Path)
     corpus_merge.add_argument("--retain-not-found-runs", type=int, default=3)
     corpus_merge.add_argument("--max-entries", type=int, default=1000)
+    corpus_merge.add_argument("--summary", type=Path,
+                              help="write the merge summary, including retired entries, as JSON")
     debug = commands.add_parser("debug", help="open a failing point or state in a Renode GDB session")
     debug.add_argument("--report", "--input", "--sarif", dest="report", type=Path)
     debug.add_argument("--point")
@@ -299,12 +302,23 @@ def main(argv=None):
                     raise ValueError("--retain-not-found-runs must be non-negative")
                 if args.max_entries < 1:
                     raise ValueError("--max-entries must be positive")
-                merged, _summary = merge_deltas(
+                if args.summary and args.summary.resolve() == args.output.resolve():
+                    raise ValueError("--summary and --output must use different paths")
+                merged, summary = merge_deltas(
                     [load_delta(path) for path in args.deltas],
                     retain_not_found_runs=args.retain_not_found_runs,
                     max_entries=args.max_entries,
                 )
                 write_corpus_atomic(args.output, merged)
+                if args.summary:
+                    args.summary.write_text(
+                        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+                    )
+                for item in summary.get("retired", ()):
+                    print("retired {} ({}): {}".format(
+                        item["entry_id"], ", ".join(item["purposes"]) or "no purpose",
+                        item["reason"],
+                    ))
                 return 0
         if args.command == "init":
             if args.timeout is not None and args.timeout <= 0:
