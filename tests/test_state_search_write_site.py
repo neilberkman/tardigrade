@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Neil Berkman
 # SPDX-License-Identifier: Apache-2.0
 
-"""state_search order write_site: ranking, fallbacks, resume and refusals."""
+"""state_search order write_site: ranking, fallbacks, resume and sharding."""
 
 import json
 from pathlib import Path
@@ -644,18 +644,21 @@ def test_write_site_stops_on_a_coverage_plateau_and_resumes():
     ] == [row["recovery_state_search"]["chain"]["text"] for row in complete_rows]
 
 
-def test_write_site_refuses_sharded_searches():
+@pytest.mark.parametrize("shard_count", [2, 4])
+def test_write_site_profiles_accept_sharded_searches(shard_count):
     from recovery_search_shard import ShardedRecoveryStateExplorer
 
     baseline, calibration, boot_state, _booted = _store_fixture()
-    with pytest.raises(RecoverySearchError, match="write_site.*shard_count"):
-        ShardedRecoveryStateExplorer(
-            baseline, calibration, first_cuts=(0,), max_cuts=2, max_new_states=4,
-            max_wall_time_s=30, clock=lambda: 0.0, boot_state=boot_state,
-            order="write_site", shard_count=2, shard_index=0,
-        )
-    with pytest.raises(ProfileError, match="write_site.*shard_count"):
-        RecoveryStateSearchConfig(enabled=True, order="write_site", shard_count=2)
+    explorer = ShardedRecoveryStateExplorer(
+        baseline, calibration, first_cuts=(0,), max_cuts=2, max_new_states=4,
+        max_wall_time_s=30, clock=lambda: 0.0, boot_state=boot_state,
+        order="write_site", shard_count=shard_count, shard_index=0,
+    )
+    assert explorer.order == "write_site"
+    config = RecoveryStateSearchConfig(
+        enabled=True, order="write_site", shard_count=shard_count,
+    )
+    assert config.to_runtime_dict()["shard_count"] == shard_count
     assert RecoveryStateSearchConfig(enabled=True, order="write_site").order == "write_site"
     assert RecoveryStateSearchConfig(enabled=True).order == "breadth_first"
     with pytest.raises(ProfileError, match="best_first, or write_site"):

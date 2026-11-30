@@ -1491,11 +1491,6 @@ class RecoveryStateSearchConfig:
                 "fault_sweep.phase2_fault.state_search.order: "
                 "expected breadth_first, coverage_guided, best_first, or write_site"
             )
-        if normalized_order == "write_site" and self.shard_count > 1:
-            raise ProfileError(
-                "fault_sweep.phase2_fault.state_search.order 'write_site' "
-                "does not support shard_count above 1"
-            )
         self.order = normalized_order
         if max_boots_without_new_coverage is not None:
             if (

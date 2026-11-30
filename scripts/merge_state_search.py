@@ -99,6 +99,12 @@ def collect_edges(target, edges):
             op["tier_key"] = list(cut["tier_key"])
         if "region_tier" in cut:
             op["region_tier"] = str(cut["region_tier"])
+        if "write_site" in cut:
+            op["write_site"] = list(cut["write_site"])
+        if "pc" in cut:
+            op["pc"] = str(cut["pc"])
+        if "call_context" in cut:
+            op["call_context"] = str(cut["call_context"])
         if target.setdefault(op["sequence"], op) != op:
             raise ValueError(f"conflicting trace operation at {cut['address']}")
 
@@ -125,6 +131,9 @@ class RecordedSearch(RecoveryStateExplorer):
         self.checks_by_state_cut = {}
         self.stops = {}
         self.incomplete_frontier = {}
+        self.generation_two_owner = {}
+        self.write_site_partition = {}
+        self.write_site_partition_observations = defaultdict(dict)
         roots = {}
         for report in reports:
             part = report["state_search_shard"]
@@ -163,6 +172,38 @@ class RecordedSearch(RecoveryStateExplorer):
             for row in rows:
                 self.record(row, part, report["expect"]["control_outcome"])
         self.count = len(reports)
+        if self.write_site_partition and not self.stops:
+            expected_shards = set(range(self.count))
+            for key, observations in self.write_site_partition_observations.items():
+                if set(observations) != expected_shards:
+                    raise ValueError(
+                        "write_site partition is missing shard evidence for {}".format(
+                            key
+                        )
+                    )
+                owned = [
+                    index
+                    for index, observation in observations.items()
+                    if observation[0]
+                ]
+                if len(owned) != 1:
+                    raise ValueError(
+                        "write_site partition has {} owners for {}".format(
+                            len(owned), key
+                        )
+                    )
+            ranked = sorted(self.write_site_partition.values())
+            if [item[0] for item in ranked] != list(range(len(ranked))):
+                raise ValueError("write_site partition ranks are not contiguous")
+            owners = {}
+            for _rank, owner, child in ranked:
+                expected = owners.setdefault(child, len(owners) % self.count)
+                if owner != expected:
+                    raise ValueError(
+                        "write_site partition has an invalid owner for state {}".format(
+                            child
+                        )
+                    )
         operations = trace(roots)
         first_search_summary = reports[0]["summary"]["runtime_sweep"]["recovery_state_search"]
         order = first_search_summary.get("order", "breadth_first")
@@ -228,11 +269,60 @@ class RecordedSearch(RecoveryStateExplorer):
             self.terminal[identity] = row["shard_depth_excluded"]
         expansion = row.get("shard_expansion")
         if expansion is not None:
-            if meta["generation"] == 1 and any(
-                state_owner(child, part["shard_count"]) != part["shard_index"]
-                for _, child in expansion["edges"]
-            ):
-                raise ValueError(f"foreign generation-two candidate in shard {part['shard_index']}")
+            if meta["generation"] == 1:
+                for field, owned in (("edges", True), ("peer_edges", False)):
+                    for cut, child in expansion.get(field, ()):
+                        if "write_site_partition_owner" in cut:
+                            owner = cut.get("write_site_partition_owner")
+                            rank = cut.get("write_site_partition_rank")
+                            if (
+                                type(owner) is not int
+                                or not 0 <= owner < part["shard_count"]
+                                or type(rank) is not int
+                                or rank < 0
+                                or (owner == part["shard_index"]) is not owned
+                            ):
+                                raise ValueError(
+                                    "invalid write_site partition edge in shard {}".format(
+                                        part["shard_index"]
+                                    )
+                                )
+                            previous_owner = self.generation_two_owner.setdefault(
+                                child, owner
+                            )
+                            if previous_owner != owner:
+                                raise ValueError(
+                                    "shards disagree on write_site owner for state {}".format(
+                                        child
+                                    )
+                                )
+                            key = (identity, int(cut["trace_sequence"]))
+                            partition = (rank, owner, child)
+                            previous = self.write_site_partition.setdefault(
+                                key, partition
+                            )
+                            if previous != partition:
+                                raise ValueError(
+                                    "shards disagree on write_site partition rank for {}".format(
+                                        key
+                                    )
+                                )
+                            observations = self.write_site_partition_observations[key]
+                            if part["shard_index"] in observations:
+                                raise ValueError(
+                                    "duplicate write_site partition edge in shard {}".format(
+                                        part["shard_index"]
+                                    )
+                                )
+                            observations[part["shard_index"]] = (owned, partition)
+                        elif owned and state_owner(
+                            child, part["shard_count"]
+                        ) != part["shard_index"]:
+                            raise ValueError(
+                                "foreign generation-two candidate in shard {}".format(
+                                    part["shard_index"]
+                                )
+                            )
             collect_edges(self.edges[identity], expansion["edges"])
             collect_edges(self.edges[identity], expansion.get("peer_edges", []))
             self.terminal.setdefault(identity, len(self.edges[identity]))
@@ -273,7 +363,7 @@ class RecordedSearch(RecoveryStateExplorer):
     def _expand(self, frames, selected, counts, preview=False):
         if preview:
             self._merged_projection_steps += 1
-        if self.order == "best_first":
+        if self.order in ("best_first", "write_site"):
             return super()._expand(frames, selected, counts, preview)
         parent, index, _, _ = frames.popleft()
         operations, _ = self._source(parent)
@@ -313,7 +403,9 @@ class RecordedSearch(RecoveryStateExplorer):
 
     def _boot(self, state, chain, generation, operation=None, cross_check_ordinal=None):
         if state not in self.rows:
-            owner = state_owner(state, self.count)
+            owner = self.generation_two_owner.get(
+                state, state_owner(state, self.count)
+            )
             reason = self.stops.get(owner) if generation == 2 else None
             if not self.stops or (
                 generation == 2 and reason is None and self.order != "best_first"

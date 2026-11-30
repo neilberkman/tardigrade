@@ -84,7 +84,7 @@ def model(index=None, limit=100, expire_after=None, sample=1, *, count=4,
             "expect": expect, "profile": "model", "calibrated_writes": 2, "fault_points_tested": 1}
 
 
-def corpus_shard_reports(tmp_path, replay_shard):
+def corpus_shard_reports(tmp_path, replay_shard, order="breadth_first"):
     from audit_bootloader import _chain_corpus_context, _finish_chain_corpus
     from chain_corpus import empty_corpus, load_delta, write_corpus_atomic
     from chain_keys import cut_keys, entry_id
@@ -109,7 +109,7 @@ def corpus_shard_reports(tmp_path, replay_shard):
         entries = json.loads(envelope.read_text())["entries"]
         envelope.unlink()
         entries_by_shard.append(entries)
-        report = model(index, count=2, corpus_entries=entries)
+        report = model(index, count=2, corpus_entries=entries, order=order)
         for row in report["runtime_sweep_results"]:
             if row.get("corpus_replay"):
                 row["boot_outcome"] = "no_boot"
@@ -144,6 +144,88 @@ def test_generation_two_partition_covers_each_candidate_once():
     assert len(expected) == 9
     assert assigned == expected
     assert model(2) == reports[2]
+
+
+@pytest.mark.parametrize("count", [2, 4])
+def test_write_site_partition_is_ranked_deterministic_and_complete(count):
+    from recovery_search_shard import chain_key
+
+    reports = [model(i, count=count, order="write_site") for i in range(count)]
+    observations = {}
+    owned = {}
+    for shard_index, report in enumerate(reports):
+        local = {}
+        for row in report["runtime_sweep_results"]:
+            metadata = row["recovery_state_search"]
+            if metadata["generation"] != 1:
+                continue
+            expansion = row["shard_expansion"]
+            for is_owned, field in ((True, "edges"), (False, "peer_edges")):
+                for cut, identity in expansion.get(field, ()):
+                    key = chain_key([*metadata["chain"]["cuts"], cut])
+                    local[key] = (
+                        cut["write_site_partition_rank"],
+                        cut["write_site_partition_owner"],
+                        identity,
+                        is_owned,
+                    )
+                    if is_owned:
+                        assert key not in owned
+                        owned[key] = shard_index
+        observations[shard_index] = local
+
+    reference = observations[0]
+    assert reference
+    assert all(
+        {key: values[:3] for key, values in local.items()}
+        == {key: values[:3] for key, values in reference.items()}
+        for local in observations.values()
+    )
+    assert set(owned) == set(reference)
+    assert owned == {key: values[1] for key, values in reference.items()}
+    assert sorted(values[0] for values in reference.values()) == list(range(len(reference)))
+
+    novel_owners = []
+    seen_identities = set()
+    for _key, (rank, owner, identity, _is_owned) in sorted(
+        reference.items(), key=lambda item: item[1][0]
+    ):
+        if identity not in seen_identities:
+            seen_identities.add(identity)
+            novel_owners.append(owner)
+    assert novel_owners[:count] == list(range(count))
+
+    expected = {}
+    for row in model(order="write_site")[0]:
+        metadata = row["recovery_state_search"]
+        for chain in [metadata["chain"], *metadata.get("equivalent_chains", ())]:
+            if chain["cut_count"] == 2:
+                expected[chain_key(chain["cuts"])] = metadata["state_identity"]
+    assert {key: values[2] for key, values in reference.items()} == expected
+    assert model(count - 1, count=count, order="write_site") == reports[-1]
+
+
+def test_write_site_partition_keeps_a_convergent_peer_cut_in_common_ranking():
+    explorer = model(1, count=2, explorer_only=True, order="write_site")
+    state = PersistentState.from_bytes(b"\x01\xff")
+    explorer._write_site_phase = "partition"
+    explorer._foreign.add(state.identity_hex())
+
+    assert explorer._needs_boot(0, state)
+
+
+@pytest.mark.parametrize("count", [2, 4])
+def test_merge_matches_single_write_site_search(count):
+    from merge_state_search import merge_reports
+
+    reports = [
+        model(index, count=count, order="write_site", sample=3)
+        for index in reversed(range(count))
+    ]
+    merged = merge_reports(reports)
+    rows, summary = model(order="write_site", sample=3)
+    assert merged["runtime_sweep_results"] == rows
+    assert merged["summary"]["runtime_sweep"]["recovery_state_search"] == summary
 
 
 def test_shard_report_context_omits_disposable_coverage_elf_paths():
@@ -404,6 +486,22 @@ def test_selected_replay_shard_enforces_policy_and_keeps_one_combined_delta(tmp_
     assert len(corpus["summary"]["entries"]) == 1
 
 
+def test_write_site_selected_replay_shard_merges_with_exploration(tmp_path):
+    from merge_state_search import merge_reports
+
+    reports, errors, deltas, entries = corpus_shard_reports(
+        tmp_path, 1, order="write_site"
+    )
+    assert [bool(value) for value in entries] == [False, True]
+    assert errors == [None, "fails again after passing"]
+    assert [len(delta["replay_records"]) for delta in deltas] == [0, 1]
+    merged = merge_reports(reports)
+    assert merged["summary"]["chain_corpus"]["replay_shard"] == 1
+    assert merged["summary"]["runtime_sweep"]["recovery_state_search"][
+        "stopped_reason"
+    ] == "complete"
+
+
 def test_all_replay_shards_report_once_and_disagreement_is_refused(tmp_path):
     import copy
 
@@ -601,3 +699,50 @@ def test_best_first_shard_resume_preserves_evidence_and_counts(index, limit):
     assert actual == rows
     assert resumed_summary == summary
     assert resumed.partition == expected.partition
+
+
+@pytest.mark.parametrize("limit", [1, 3, 6])
+@pytest.mark.parametrize("index", range(4))
+def test_write_site_shard_resume_preserves_ranking_evidence_and_counts(index, limit):
+    first = model(index, limit, explorer_only=True, order="write_site")
+    first.run()
+    checkpoint = json.loads(json.dumps(first.checkpoint({})))
+    expected = model(index, explorer_only=True, order="write_site")
+    rows, summary = expected.run()
+    if checkpoint is None:
+        assert len(first.results) == len(rows)
+        return
+    resumed = model(index, 100 - limit, explorer_only=True, order="write_site")
+    resumed.restore(checkpoint, {})
+    actual, resumed_summary = resumed.run()
+    for row in actual:
+        row["recovery_state_search"].pop("resume_origin")
+    assert actual == rows
+    assert resumed_summary == summary
+    assert resumed.partition == expected.partition
+
+
+@pytest.mark.parametrize("index", range(4))
+def test_write_site_shard_plan_predicts_ranked_second_generation(index):
+    explorer = model(
+        index, explorer_only=True, plan_only=True, order="write_site"
+    )
+    _, summary = explorer.run()
+    assert explorer.checkpoint({}) is None
+    full = model(index, order="write_site")
+    actual = [
+        row
+        for row in full["runtime_sweep_results"]
+        if row["recovery_state_search"]["generation"] <= 2
+    ]
+    plan = summary["generation_two_plan"]
+    assert plan["recovery_boots_through_generation_two"] == len(actual)
+    traces = summary["first_cut_traces"]
+    full_traces = full["summary"]["runtime_sweep"]["recovery_state_search"][
+        "first_cut_traces"
+    ]
+    for plan_row, full_row in zip(traces, full_traces, strict=True):
+        assert {key: plan_row[key] for key in full_row} == full_row
+    assert plan["generation_two_candidates"] == sum(
+        row["owned_generation_two_candidates"] for row in traces
+    )
