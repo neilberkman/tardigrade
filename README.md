@@ -73,7 +73,7 @@ tardigrade audit --profile my_bootloader.yaml --output report.json
 tardigrade report --input report.json --output report.html
 ```
 
-Pick the platform that matches your chip from [Choosing a platform](docs/writing-profiles.md#choosing-a-platform). If your chip is not listed, point `platform` at your own Renode description and use one of the generic memory models. [Writing profiles](docs/writing-profiles.md) documents every field, and `profiles/` has about 190 working profiles to copy from.
+Pick the platform that matches your chip from [Choosing a platform](docs/writing-profiles.md#choosing-a-platform). If your chip is not listed, point `platform` at your own Renode description and use one of the generic memory models. [Writing profiles](docs/writing-profiles.md) documents every field, and `profiles/` has about 240 working profiles to copy from.
 
 If your bootloader is MCUboot built with Zephyr, or NuttX nxboot, `tardigrade init` writes the profile from your build output and boots one clean update to check it:
 
@@ -100,6 +100,7 @@ The Action runs on Linux x86-64 runners. Its `verdict` output is `PASS` only whe
 - [Getting started](docs/getting-started.md) walks through the demo and a first sweep.
 - [Install and commands](docs/installed-command.md) covers `doctor`, `init`, `audit`, `debug` and `export-repro`.
 - [Writing profiles](docs/writing-profiles.md) is the profile reference.
+- [Documentation index](docs/index.md) lists every guide, model and result.
 
 ## Results
 
@@ -130,6 +131,8 @@ MCUboot and Zephyr developers reported and fixed each of these. The repository k
 
 Two open Zephyr FCB issues reported by others, [#121749](https://github.com/zephyrproject-rtos/zephyr/issues/121749) and [#122446](https://github.com/zephyrproject-rtos/zephyr/issues/122446), also reproduce, at Zephyr v3.7.0 and at its current head ([details](docs/zephyr-fcb-settings.md)).
 
+MCUboot #2199, #2206 and #2214, with the nxboot bug above, also form a [benchmark](docs/powerloss-benchmark.md). Each entry rebuilds its broken and fixed firmware from pinned sources and scores every search order on whether it finds the bug, at which boot, and how long it took.
+
 The recovery-state search finds #3009 without anyone choosing the pair of cuts by hand. The pairs for #2100, #2206, #2214 and #3009 run in CI. [Findings and validation history](docs/findings.md) has the point counts, the commits, and two candidate pairs that were examined and dropped.
 
 ## What a pass means
@@ -146,8 +149,10 @@ Some bugs need two power losses: MCUboot #3009 and #3010 above only appear when 
 
 - It boots each distinct flash state once, however many cut sequences lead to it.
 - It can order the search by coverage, expanding first the states whose recovery ran code no earlier boot had run, and stop when new boots stop reaching new code.
-- It can also search best-first: cuts in bootloader metadata come before cuts in bulk image copy, and second cuts are tried without waiting for every first cut to finish.
-- A search can be sized before it runs, stopped and resumed from a checkpoint, and split across machines.
+- It can search best-first: cuts in bootloader metadata come before cuts in bulk image copy, and second cuts are tried without waiting for every first cut to finish. On MCUboot #2206 it reaches the failing state at boot 4; a sweep of single cuts reaches it at boot 852.
+- It can order cuts by the code that issued them, taking the first cut in each writing function and caller before more cuts in one already tried. In a two-cut Zephyr settings-on-FCB search the rarest failure, one state in 984, comes at boot 54 in this order, 73 in coverage order and 702 in breadth-first order.
+- A search can be sized before it runs, split into shards that run on separate machines or one per CI run, and stopped and resumed from a checkpoint. It stops before a boot would overrun its time budget and still reports what it covered.
+- Cut chains that found a failure can be kept in a [corpus](docs/chain-corpus.md) and replayed first against the next build, failing the run if one regresses.
 
 ### Faults, models and targets
 
@@ -155,10 +160,11 @@ Some bugs need two power losses: MCUboot #3009 and #3010 above only appear when 
 | --- | --- |
 | Power loss | Cuts before any flash program or erase. The profile picks what the interrupted operation leaves behind: the old bytes, the new bytes, a subset of the bits, a half-finished erase, or a word that fails ECC on read (STM32L4 and MRAM). |
 | Other faults | 28 fault types in all, among them bit corruption, silent write failure, write rejection, write disturb, driver errors, instruction skip (a glitch model), and I2C and OTP faults. Faults can also land during the recovery writes and during the confirm step between boots. |
+| Wear and weak writes | Erase units wear out past each modelled part's rated endurance and then fail as its datasheet describes. A program or erase can also complete during a voltage dip and decay at a later reset or boot. Program and erase operations take their datasheet durations. |
 | Buffered storage | A write-back mode for storage stacks that hold writes in RAM until a flush. A power cut discards whatever was not yet committed. |
 | Resets | Power loss, software reset and watchdog reset are modelled separately, with reset-cause registers, backup registers and retained RAM on nRF52840, STM32F1, STM32F4 and STM32H7. |
 | Memory models | nRF52840 NVMC; STM32F1, F4, L4 and H7 flash; MRAM; SPI NOR; I2C EEPROM; CFI flash; OTP fuses; a generic command-register controller. |
-| Open-source targets | Ready-made profiles and build scripts for MCUboot (swap-move, swap-scratch and swap-offset; upgrade and revert; nRF52840 and STM32; about 100 profiles), NuttX nxboot, TF-M BL2, wolfBoot and Zephyr storage (NVS, FCB and settings on internal flash, SPI NOR and EEPROM), plus a model of ESP-IDF OTA slot selection. See [supported targets](docs/targets.md). |
+| Open-source targets | Ready-made profiles and build scripts for MCUboot (swap-move, swap-scratch and swap-offset; upgrade and revert; nRF52840 and STM32; about 120 profiles), NuttX nxboot, TF-M BL2, wolfBoot and Zephyr storage (NVS, FCB and settings on internal flash, SPI NOR and EEPROM), plus a model of ESP-IDF OTA slot selection. See [supported targets](docs/targets.md). |
 | Verdicts | Which slot booted, whether its bytes match an approved image, and whether the CPU is executing inside it. State probes and invariants check trailer state, rollback counters and other persistent fields. |
 | Reports | JSON, JUnit XML, SARIF and HTML. Each report also lists its evidence against paragraphs of UN R156 and the EU Cyber Resilience Act, without making a legal determination ([details](docs/software-update-clause-evidence.md)). |
 
