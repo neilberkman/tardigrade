@@ -39,6 +39,8 @@ tardigrade audit --profile profiles/nightly.yaml \
 
 The replay count and wall-time limits apply only to replay. Exploration still receives `max_new_states` and `max_wall_time_s`. The report records `replay_boots`, `exploration_boots`, elapsed replay time, replayed entries, deferred entries, and entries that could not be found. Entries that passed most recently run first, followed by failing entries and coverage entries.
 
+The audit serializes the replay envelope to a temporary JSON file and gives Renode only that file's path. Docker runners mount the containing directory and use the same path inside the container. Corpus size is therefore not constrained by Linux's per-argument limit; no application-specific envelope byte limit remains. The configured entry-count limits are validated when the profile loads.
+
 For a rare complete search, use a profile derived from the nightly profile with `first_cuts.mode: all`, sufficiently large search limits, and the same corpus path. The complete run rechecks prior entries and contributes its discoveries to the same file without a separate import step.
 
 ## Keys and resolution

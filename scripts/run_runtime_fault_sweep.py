@@ -1471,15 +1471,16 @@ if phase2_state_search_raw:
     if not isinstance(phase2_state_search, dict):
         raise RuntimeError('phase2 state search configuration must be a mapping')
 
-chain_corpus_raw = get_optional_var('chain_corpus_b64', '').strip()
+chain_corpus_file = get_optional_var('chain_corpus_file', '').strip()
 chain_corpus = None
-if chain_corpus_raw:
+if chain_corpus_file:
     try:
-        chain_corpus = json.loads(
-            base64.b64decode(chain_corpus_raw).decode('utf-8')
-        )
+        with open(chain_corpus_file, 'r') as stream:
+            chain_corpus = json.load(stream)
     except Exception as exc:
-        raise RuntimeError('chain corpus configuration is malformed: {}'.format(exc))
+        raise RuntimeError(
+            'chain corpus file is unreadable or malformed: {}'.format(exc)
+        )
     if not isinstance(chain_corpus, dict):
         raise RuntimeError('chain corpus configuration must be a mapping')
     if not isinstance(chain_corpus.get('entries'), list):

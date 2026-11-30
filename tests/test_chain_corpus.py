@@ -45,9 +45,54 @@ def test_corpus_uses_tool_helper_with_external_asset_root(tmp_path):
                           profile, tmp_path, variables)
     encoded = dict(item.split(":", 1) for item in variables)
     command = json.loads(base64.b64decode(encoded["CHAIN_CORPUS_SYMBOL_COMMAND_B64"]))
+    try:
+        assert Path(command[1]) == ROOT / "scripts/chain_corpus_symbols.py"
+        assert Path(command[2]) == Path(profile.resolve_path(tmp_path, profile.bootloader_elf))
+    finally:
+        Path(encoded["CHAIN_CORPUS_FILE"]).unlink(missing_ok=True)
 
-    assert Path(command[1]) == ROOT / "scripts/chain_corpus_symbols.py"
-    assert Path(command[2]) == Path(profile.resolve_path(tmp_path, profile.bootloader_elf))
+
+def test_large_corpus_is_passed_by_file_and_mounted_for_docker(tmp_path):
+    from audit_bootloader import _chain_corpus_context
+    from renode_runner import prepare_renode_command
+
+    entries = []
+    for index in range(40):
+        key = {
+            "kind": "write",
+            "function": "write_image",
+            "call_chain": ["caller_{}_{}".format(index, "x" * 4000)],
+            "target": {"address": 0x1000 + index},
+            "occurrence": 1,
+            "index_hint": index,
+        }
+        entries.append(corpus_entry([key]))
+    path = tmp_path / "large-corpus.yaml"
+    write_corpus_atomic(path, dict(empty_corpus(), entries=entries))
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    variables = []
+
+    _chain_corpus_context(SimpleNamespace(corpus=path), profile, ROOT, variables)
+
+    values = dict(item.split(":", 1) for item in variables)
+    envelope_path = Path(values["CHAIN_CORPUS_FILE"])
+    try:
+        assert envelope_path.stat().st_size > 128 * 1024
+        assert len(json.loads(envelope_path.read_text())["entries"]) == len(entries)
+        assert max(map(len, variables)) < 128 * 1024
+        command = prepare_renode_command(
+            "docker://renode:test",
+            ["docker://renode:test", "--variable", "CHAIN_CORPUS_FILE:" + str(envelope_path)],
+            ROOT,
+            {},
+        )
+        assert max(map(len, command)) < 128 * 1024
+        resolved = envelope_path.resolve()
+        assert "CHAIN_CORPUS_FILE:" + str(resolved) in command
+        mount = "{}:{}".format(resolved.parent, resolved.parent)
+        assert mount in command
+    finally:
+        envelope_path.unlink(missing_ok=True)
 
 
 def operation(index, offset=0, pc="0x1000"):
@@ -214,7 +259,16 @@ def test_partial_search_can_resume_from_the_corpus_it_wrote(tmp_path):
     assert saved.get("chain_corpus_write", {}).get("after_sha256") == hashlib.sha256(path.read_bytes()).hexdigest()
     resumed_vars = []
     resumed = _chain_corpus_context(args, profile, ROOT, resumed_vars, saved)
-    assert resumed_vars == variables
+    initial_values = dict(item.split(":", 1) for item in variables)
+    resumed_values = dict(item.split(":", 1) for item in resumed_vars)
+    initial_envelope = Path(initial_values.pop("CHAIN_CORPUS_FILE"))
+    resumed_envelope = Path(resumed_values.pop("CHAIN_CORPUS_FILE"))
+    try:
+        assert initial_values == resumed_values
+        assert initial_envelope.read_bytes() == resumed_envelope.read_bytes()
+    finally:
+        initial_envelope.unlink(missing_ok=True)
+        resumed_envelope.unlink(missing_ok=True)
     result["recovery_state_search_summary"].pop("checkpoint")
     _finish_chain_corpus(resumed, profile, [result])
     assert [(entry["last_outcome"], entry["pass_streak"]) for entry in load_corpus(path)["entries"]] == [

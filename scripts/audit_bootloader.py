@@ -1696,6 +1696,7 @@ def _cache_robot_var_material(
 ) -> List[Dict[str, str]]:
     """Normalize effective Robot variables, hashing every file-valued input."""
     generated_file_keys = {
+        "CHAIN_CORPUS_FILE",
         "PRE_BOOT_STATE_BIN",
         "UPDATE_SEQUENCE_FILE",
         "SUCCESS_CRITERIA_OVERRIDES_FILE",
@@ -1857,6 +1858,7 @@ def _load_calibration_cache(args, profile, repo_root, renode_test, robot_vars, w
 
 def _cleanup_generated_robot_files(robot_vars: List[str]) -> None:
     for prefix in (
+        "CHAIN_CORPUS_FILE:",
         "PRE_BOOT_STATE_BIN:",
         "UPDATE_SEQUENCE_FILE:",
     ):
@@ -2180,9 +2182,12 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
         "config": configured.to_runtime_dict(),
         "named_ranges": named_ranges,
     }
-    encoded = base64.b64encode(
-        json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).decode("ascii")
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", suffix=".json",
+        prefix="tardigrade_chain_corpus_", delete=False,
+    ) as stream:
+        envelope_path = Path(stream.name)
+        json.dump(envelope, stream, sort_keys=True, separators=(",", ":"))
     command = [
         sys.executable,
         str(Path(__file__).resolve().with_name("chain_corpus_symbols.py")),
@@ -2192,7 +2197,7 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
         json.dumps(command, separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
     robot_vars.extend([
-        "CHAIN_CORPUS_B64:" + encoded,
+        "CHAIN_CORPUS_FILE:" + str(envelope_path),
         "CHAIN_CORPUS_SYMBOL_COMMAND_B64:" + encoded_command,
     ])
     return {

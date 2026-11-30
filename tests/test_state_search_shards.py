@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Neil Berkman
 # SPDX-License-Identifier: Apache-2.0
 
-import base64
 import json
 import sys
 from pathlib import Path
@@ -106,8 +105,9 @@ def corpus_shard_reports(tmp_path, replay_shard):
         search.corpus.replay_shard = replay_shard
         variables = []
         context = _chain_corpus_context(SimpleNamespace(corpus=path), profile, ROOT, variables)
-        encoded = dict(item.split(":", 1) for item in variables)["CHAIN_CORPUS_B64"]
-        entries = json.loads(base64.b64decode(encoded))["entries"]
+        envelope = Path(dict(item.split(":", 1) for item in variables)["CHAIN_CORPUS_FILE"])
+        entries = json.loads(envelope.read_text())["entries"]
+        envelope.unlink()
         entries_by_shard.append(entries)
         report = model(index, count=2, corpus_entries=entries)
         for row in report["runtime_sweep_results"]:
@@ -358,8 +358,9 @@ def test_shard_replay_fails_policy_locally_and_once_after_merge(tmp_path):
         search.shard_index = index
         variables = []
         context = _chain_corpus_context(SimpleNamespace(corpus=path), profile, ROOT, variables)
-        encoded = dict(item.split(":", 1) for item in variables)["CHAIN_CORPUS_B64"]
-        entries = json.loads(base64.b64decode(encoded))["entries"]
+        envelope = Path(dict(item.split(":", 1) for item in variables)["CHAIN_CORPUS_FILE"])
+        entries = json.loads(envelope.read_text())["entries"]
+        envelope.unlink()
         report = model(index, count=2, corpus_entries=entries)
         for row in report["runtime_sweep_results"]:
             if row.get("corpus_replay"):
