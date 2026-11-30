@@ -2560,15 +2560,27 @@ fault_sweep:
       shard_index: 0
 ```
 
-Each runner boots the distinct first-cut states and scans their traces. The
-first 32 bits of the persistent state's SHA-256 identity, interpreted as an
-unsigned big-endian integer modulo `shard_count`, assign each generation-two
-candidate to one runner. Equivalent second cuts have the same owner. Below
-generation two, each runner follows its own subtrees. Different subtrees can
-converge on the same deeper state, which each runner boots at most once.
-A runner that encounters another runner's generation-two root again at a
-greater depth leaves that root's expansion to its owner. Calibration and any
-ordinary audit points, including the clean control, run on each runner.
+Each runner boots the distinct first-cut states and scans their traces. For
+`breadth_first`, `coverage_guided`, and `best_first`, the first 32 bits of the
+persistent state's SHA-256 identity, interpreted as an unsigned big-endian
+integer modulo `shard_count`, assign each generation-two candidate to one
+runner. Equivalent second cuts have the same owner.
+
+`write_site` instead finishes those common first-cut traces on every runner,
+ranks all generation-two cuts from the common evidence, and assigns each new
+state identity to the next shard in round-robin order. Later cuts that reach
+the same identity keep its first owner. Thus the earliest distinct candidates
+are distributed across runners, every runner computes the same partition
+without communicating with its peers, and each runner boots its assigned
+slice in write-site rank order. Partition rank and owner travel with the
+recorded merge edge.
+
+Below generation two, each runner follows its own subtrees. Different
+subtrees can converge on the same deeper state, which each runner boots at
+most once. A runner that encounters another runner's generation-two root
+again at a greater depth leaves that root's expansion to its owner.
+Calibration and any ordinary audit points, including the clean control, run
+on each runner.
 
 Run each overlay through the usual audit command and merge the JSON reports:
 
@@ -2577,8 +2589,11 @@ tardigrade merge-state-search --output merged.json shard-[0-3].json
 ```
 
 The merger works offline. It checks the firmware and inherited profile
-digests, Tardigrade commit, running Renode build and shard count. It requires
-one report per index and rejects conflicting outcomes for a persistent state.
+digests, Tardigrade commit, running Renode build, order, and shard count. It
+requires one report per index and rejects conflicting outcomes for a
+persistent state. For `write_site`, it also verifies that complete reports
+agree on every partition rank and owner, contain one owner and peer evidence
+from every shard for each edge, and cover one contiguous ranking.
 It follows the recorded candidate edges using the configured order, restores
 equivalent chains and applies the original state budget to the union.
 Durable shard evidence includes every candidate edge that led to a boot, so a
@@ -2605,8 +2620,10 @@ is refused before continuing. The checkpoint retains the runner's ownership
 and merge evidence along with the ordered frontier. Merge completed resumes
 using the same cumulative budgets across runners. With `plan_only: true`, each
 runner predicts its own generation-two candidates and boots, including its
-repeated first-cut boots. In each first-cut trace, `generation_two_candidates`
-counts all cuts passing the type and address filters. The shard also reports
+repeated first-cut boots. A `write_site` shard performs the same common rank
+and partition pass used for execution, without booting generation-two states.
+In each first-cut trace, `generation_two_candidates` counts all cuts passing
+the type and address filters. The shard also reports
 `owned_generation_two_candidates` once it has classified every candidate in
 that trace. The shard plan totals count owned candidates. A plan contains no
 deeper verdicts for a merge.
@@ -2776,7 +2793,7 @@ Under `fault_sweep.phase2_fault.state_search`:
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `order` | `"breadth_first"` | Expansion order for state search: `"breadth_first"`, `"coverage_guided"` (requires `recovery_coverage` to be enabled), `"best_first"`, or `"write_site"` (not available with `shard_count` above 1). |
+| `order` | `"breadth_first"` | Expansion order for state search: `"breadth_first"`, `"coverage_guided"` (requires `recovery_coverage` to be enabled), `"best_first"`, or `"write_site"`. |
 | `max_boots_without_new_coverage` | `null` | Optional positive integer (`1..1000000`; alias `plateau_boots`, mutually exclusive). Stops state search with `stopped_reason: "coverage_plateau"` when this many consecutive recovery boots reach no new probe PCs. Requires `recovery_coverage` to be enabled and works with every order. |
 
 ##### Scope resolution
@@ -3022,7 +3039,8 @@ signature, diverged from earlier recovery coverage, or produced children
 with new coverage. A child boot that adds no coverage and finds no failure
 lowers the priority of further cuts from that trace.
 
-Shards use the same generation-two ownership rule as the other orders.
+Best-first shards use the same generation-two identity ownership rule as
+`breadth_first` and `coverage_guided`.
 Each shard applies the ranking locally and records cut tiers so the offline
 merge can replay `best_first` over the combined evidence. When periodic live
 checks are enabled, shards record extra generation-two checks so the merger
@@ -3147,10 +3165,16 @@ equal to `breadth_first`:
   a boot adds no state: it is not counted in `states_booted` or against
   `max_new_states`, only against `max_wall_time_s`.
 
-**Refused.** `order: write_site` with `shard_count` above 1 is rejected when
-the profile is loaded, because shards rank their own traces and the offline
-merge has no replay for this order. Resuming a checkpoint that was written
-under another order is rejected by the existing checkpoint input check.
+**Shards.** With `shard_count` above 1, every shard first boots the same
+distinct first-cut states so it has the same recovery traces. It ranks the
+generation-two cuts from that common evidence, distributes newly encountered
+state identities round-robin, and preserves rank order within its assigned
+slice. This puts early site paths on different shards instead of collecting
+them on one runner. The checkpoint retains the common partition cursor,
+owners, pending assigned cuts, and merge evidence. Resuming with another
+order, shard count, or shard index is refused by the checkpoint input checks.
+The offline merger validates the partition and replays `write_site` over the
+union, so a complete merge has the unsharded state and outcome sets.
 
 **Report.** Each cut in a result's chain carries `write_site` (function and
 caller) when names were resolved. The search summary adds:
@@ -3229,7 +3253,9 @@ one boot of the others.
   `max_boots_without_new_coverage`, seeds `initial_coverage` from the control
   row's `executed_pcs`, replays the search over the union of recorded edges in
   the configured order, and recomputes global `recovery_coverage` in the
-  merged visit order. In
+  merged visit order. For `write_site`, the recorded edges retain site names
+  (or address fallbacks) and the common partition rank, allowing the replay to
+  use the same site-path priorities while validating the partition. In
   `summarize_recovery_coverage`, state-search result rows are ordered by
   `state_search_summary.coverage_by_boot` (`boot_index`) before computing
   `first_reached_by` and `coverage_by_boot`, so first-hit attribution always
