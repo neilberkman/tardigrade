@@ -8,7 +8,7 @@ For recovery searches carried across firmware builds, see [Recovery chain corpus
 
 Every profile is a YAML file with `schema_version: 1`. The simplest useful profile needs five things: a platform, a bootloader ELF, memory layout, at least one slot image, and success criteria.
 
-## Target source provenance
+## Target source provenance and license
 
 When the target artifact was built from a separate source checkout, declare
 its source revision explicitly. This metadata is copied into the report
@@ -21,6 +21,7 @@ target_source:
   name: example-bootloader
   repository: https://example.invalid/example/bootloader
   revision: 4f8c0d3e2a1b9876543210fedcba0123456789ab
+  license: Apache-2.0
 ```
 
 `revision` is a bounded, whitespace-free source identifier supplied by the
@@ -30,6 +31,20 @@ Git-specific spelling for a complete hexadecimal object ID; it is normalized
 to `revision` in the report. `revision` and `commit` cannot both be supplied.
 `name` and `repository` are optional descriptive fields and are retained after
 trimming and basic validation.
+
+`license` is the SPDX expression for the target firmware, not for Tardigrade.
+The loader validates and normalizes it with the SPDX license and exception
+lists. Unknown identifiers are refused; `LicenseRef-...` and
+`DocumentRef-...:LicenseRef-...` identifiers are accepted. A license can be
+declared without source provenance:
+
+```yaml
+target_source:
+  license: MIT OR Apache-2.0
+```
+
+If `license` is absent, exported reproducers record `NOASSERTION` and do not
+claim that the firmware is redistributable.
 
 ```yaml
 schema_version: 1
