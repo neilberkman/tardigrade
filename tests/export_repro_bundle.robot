@@ -1,7 +1,7 @@
 *** Settings ***
-Documentation     An exported reproducer bundle holds every file it needs and runs.
-...               Both tests start their own Renode processes: a bundle is only
-...               complete if it loads in a process that has compiled nothing else.
+Documentation     Exported reproducer bundles run with included or user-supplied firmware.
+...               The tests start their own Renode processes: a bundle is only complete
+...               if it loads in a process that has compiled nothing else.
 Library           OperatingSystem
 Library           Process
 
@@ -33,10 +33,13 @@ Every Platform's Bundled Peripheral Sources Compile In A Fresh Renode
     ${output}=    Run Bundle Check    compile    --renode    ${RENODE}    --jobs    2
     Should Contain    ${output}    platform loads passed
 
-Exported Bundle Reproduces Its Recorded Outcome
-    [Documentation]    Audits a tracked profile, exports a bundle for its first
-    ...                failing point and runs the bundle's run.sh to the outcome
-    ...                the audit recorded.
+Exported Bundles Reproduce With Included Or Supplied Firmware
+    [Documentation]    Audits a tracked profile and exports its first failing point
+    ...                both with and without firmware. The included bundle and the
+    ...                omitted bundle after --firmware-dir must reproduce the audit;
+    ...                before supply, the omitted bundle must list missing files and hashes.
     ${output}=    Run Bundle Check    reproduce    --profile    ${PROFILE}
     ...    --renode    ${RENODE}    --renode-test    ${RENODE_TEST}    --audit-arg\=--workers    --audit-arg\=2
-    Should Contain    ${output}    ok: the bundle reproduced the recorded outcome
+    Should Contain    ${output}    ok: the bundle with included firmware reproduced the recorded outcome
+    Should Contain    ${output}    ok: the bundle without firmware clearly reported the missing files and hashes
+    Should Contain    ${output}    ok: the bundle with supplied firmware reproduced the recorded outcome

@@ -7,6 +7,8 @@ description: >
 
 platform: platforms/cortex_m4_flash_fast.repl
 flash_backend: faultFlash
+target_source:
+  license: Apache-2.0
 bootloader:
   elf: results/oss_validation/assets/oss_mcuboot_pr3011_move_broken.elf
   entry: 0x00000000

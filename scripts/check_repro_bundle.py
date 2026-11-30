@@ -7,9 +7,11 @@
               loaded for the life of the process, so a set that lacks a file
               only fails in a process that has loaded nothing else.
 
-``reproduce`` Audit a profile, export a bundle for one of its failing points
-              and run the bundle's ``run.sh --renode``; the bundle has to
-              reach the outcome the audit recorded.
+``reproduce`` Audit a profile, export a bundle for one of its failing points,
+              and test both firmware modes.  A bundle with included firmware
+              and one supplied the same files through ``--firmware-dir`` must
+              reach the recorded outcome; the latter must first report its
+              missing files and hashes clearly.
 """
 
 from __future__ import annotations
@@ -300,52 +302,118 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
         row = rows[0]
         selector = failing_point_selector(row)
         recorded = str(row["boot_outcome"])
-        bundle_dir = work_dir / "bundle"
+        included_bundle = work_dir / "bundle-included"
         export_reproducer(
             report=report_path,
             point=selector,
             profile=Path(args.profile) if args.profile else None,
-            output=bundle_dir,
+            output=included_bundle,
+            include_firmware=True,
             renode_test=renode_test,
             timeout=int(args.timeout),
             repo_root=repo_root,
         )
-        run = subprocess.run(
-            ["./run.sh", "--renode", renode],
-            cwd=str(bundle_dir), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, errors="replace", timeout=args.timeout,
+
+        def run_bundle(bundle_dir: Path, *extra_args: str) -> tuple[subprocess.CompletedProcess, dict]:
+            run = subprocess.run(
+                ["./run.sh", *extra_args, "--renode", renode],
+                cwd=str(bundle_dir), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, errors="replace", timeout=args.timeout,
+            )
+            result_path = bundle_dir / "result.json"
+            result = (
+                json.loads(result_path.read_text(encoding="utf-8"))
+                if result_path.is_file()
+                else {}
+            )
+            return run, result
+
+        def reproduced(run: subprocess.CompletedProcess, result: dict) -> bool:
+            return (
+                run.returncode == 0
+                and result.get("observed_outcome") == recorded
+                and result.get("matches_report") is not False
+            )
+
+        included_run, included_result = run_bundle(included_bundle)
+        omitted_bundle = work_dir / "bundle-omitted"
+        export_reproducer(
+            report=report_path,
+            point=selector,
+            profile=Path(args.profile) if args.profile else None,
+            output=omitted_bundle,
+            renode_test=renode_test,
+            timeout=int(args.timeout),
+            repo_root=repo_root,
         )
-        result_path = bundle_dir / "result.json"
-        observed = None
-        result: dict = {}
-        if result_path.is_file():
-            result = json.loads(result_path.read_text(encoding="utf-8"))
-            observed = result.get("observed_outcome")
+        metadata = json.loads(
+            (omitted_bundle / "state" / "persistent_state.json").read_text(encoding="utf-8")
+        )
+        required_firmware = metadata.get("required_firmware") or []
+        missing_run, missing_result = run_bundle(omitted_bundle)
+        missing_output = missing_run.stdout
+        missing_is_clear = (
+            missing_run.returncode != 0
+            and not missing_result
+            and "Required firmware files" in missing_output
+            and "--firmware-dir DIR" in missing_output
+            and all(
+                str(item.get("path")) in missing_output
+                and str(item.get("sha256")) in missing_output
+                for item in required_firmware
+            )
+        )
+        supplied_run, supplied_result = run_bundle(
+            omitted_bundle,
+            "--firmware-dir",
+            str(included_bundle / "firmware"),
+        )
+
         print("profile: {}".format(report.get("profile")))
         print("point: {}".format(selector))
         print("bundled peripherals: {}".format(
-            " ".join(sorted(p.name for p in (bundle_dir / "peripherals").iterdir()))
+            " ".join(sorted(p.name for p in (included_bundle / "peripherals").iterdir()))
         ))
         print("recorded outcome: {}".format(recorded))
-        print("bundle outcome: {}".format(observed))
-        print("run.sh exit: {}".format(run.returncode))
-        for label, key in (
-            ("recorded failures observed again", "recurred_failures"),
-            ("recorded failures observed on other values", "changed_failures"),
-            ("recorded failures not observed", "missing_failures"),
-            ("observed failures not in the report row", "unrecorded_failures"),
+        print("included bundle outcome: {}".format(included_result.get("observed_outcome")))
+        print("included run.sh exit: {}".format(included_run.returncode))
+        print("missing-firmware run.sh exit: {}".format(missing_run.returncode))
+        print("supplied bundle outcome: {}".format(supplied_result.get("observed_outcome")))
+        print("supplied run.sh exit: {}".format(supplied_run.returncode))
+        for label, result in (
+            ("included", included_result),
+            ("supplied", supplied_result),
         ):
-            items = result.get(key) or ()
-            print("{}: {}".format(label, len(items)))
-            for item in items:
-                print("  - " + describe_failure(item))
-        if run.returncode != 0 or observed != recorded or result.get("matches_report") is False:
-            print("\n".join(run.stdout.splitlines()[-60:]))
-            print("FAIL: the bundle did not reproduce the recorded outcome and failures")
+            for description, key in (
+                ("recorded failures observed again", "recurred_failures"),
+                ("recorded failures observed on other values", "changed_failures"),
+                ("recorded failures not observed", "missing_failures"),
+                ("observed failures not in the report row", "unrecorded_failures"),
+            ):
+                items = result.get(key) or ()
+                print("{} {}: {}".format(label, description, len(items)))
+                for item in items:
+                    print("  - " + describe_failure(item))
+
+        if not reproduced(included_run, included_result):
+            print("\n".join(included_run.stdout.splitlines()[-60:]))
+            print("FAIL: the bundle with included firmware did not reproduce the recorded outcome and failures")
             return 1
-        print("ok: the bundle reproduced the recorded outcome and {} recorded failure(s)".format(
-            len(result.get("recurred_failures") or ())
-        ))
+        print("ok: the bundle with included firmware reproduced the recorded outcome")
+        if not missing_is_clear:
+            print("\n".join(missing_output.splitlines()[-60:]))
+            print("FAIL: the bundle without firmware did not report every required file and hash")
+            return 1
+        print("ok: the bundle without firmware clearly reported the missing files and hashes")
+        if not reproduced(supplied_run, supplied_result):
+            print("\n".join(supplied_run.stdout.splitlines()[-60:]))
+            print("FAIL: the bundle with supplied firmware did not reproduce the recorded outcome and failures")
+            return 1
+        print(
+            "ok: the bundle with supplied firmware reproduced the recorded outcome and {} recorded failure(s)".format(
+                len(supplied_result.get("recurred_failures") or ())
+            )
+        )
         return 0
     finally:
         if not args.work_dir:
