@@ -1143,7 +1143,7 @@ def test_export_zephyr_spi_nor_nvs_broken_and_cli_main(tmp_path, capsys):
     assert rc == 0
     assert str(out_dir.resolve()) in capsys.readouterr().out
     assert (out_dir / "firmware/zephyr_spi_nor_nvs_broken.elf").is_file()
-    assert (out_dir / "fetch_and_build.sh").is_file()
+    assert not (out_dir / "fetch_and_build.sh").exists()
     assert (out_dir / "platforms/nrf52840_external_nvm.repl").is_file()
     assert (out_dir / "peripherals/SPINORFlash.cs").is_file()
     readme = (out_dir / "README.md").read_text(encoding="utf-8")

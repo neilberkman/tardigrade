@@ -338,8 +338,9 @@ no `tardigrade` installation:
 ```sh
 tardigrade export-repro results/pr3011_move_broken.json "3,0" --output repro-pr3011
 cd repro-pr3011
-# Supply the firmware files and hashes listed in README.md, then:
-./run.sh
+# Supply a directory containing the listed firmware names. The runner stages
+# them under firmware/ and verifies the recorded hashes before Renode.
+./run.sh --firmware-dir /path/to/original-images
 ```
 
 Firmware is omitted by default. To include it in the bundle, request that
@@ -372,9 +373,12 @@ Each bundle contains:
   `README.md` and `state/persistent_state.json` list every required path and
   SHA-256 digest whether or not the files are included. `run.sh` refuses a
   missing file or a digest mismatch.
-- `fetch_and_build.sh` when pinned upstream source data lets the exporter
-  provide a build recipe. A target without such provenance remains exportable:
-  its original files must be supplied locally at the listed paths.
+- `fetch_and_build.sh` only when the exporter has a complete, target-specific
+  pinned build recipe. A repository and revision alone are not a build recipe.
+  A target without a recorded recipe remains exportable: pass
+  `--firmware-dir DIR`, or copy its original files to the listed paths. If a
+  recorded recipe fails or omits a required output, `run.sh` prints every
+  required path and digest.
 - `state/persistent_state.bin` and `state/persistent_state.json` containing the
   reconstructed persistent memory image and any uncorrectable ECC or torn-word
   marks. When firmware is omitted, the bootloader region and the image-holding

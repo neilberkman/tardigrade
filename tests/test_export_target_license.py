@@ -4,6 +4,7 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -24,12 +25,15 @@ def _export_fixture(
     tmp_path: Path,
     *,
     license_expression: str | None = None,
+    target_source: dict[str, str] | None = None,
     include_firmware: bool = False,
 ) -> Path:
     profile_path = MRAM_PROFILE
     profile_data = yaml.safe_load(MRAM_PROFILE.read_text(encoding="utf-8"))
-    if license_expression is not None:
-        profile_data["target_source"] = {"license": license_expression}
+    if target_source is not None or license_expression is not None:
+        profile_data["target_source"] = (
+            target_source if target_source is not None else {"license": license_expression}
+        )
         profile_path = tmp_path / "profile.yaml"
         profile_path.write_text(yaml.safe_dump(profile_data), encoding="utf-8")
 
@@ -194,3 +198,54 @@ def test_nonpermissive_license_without_repository_exports_without_firmware(tmp_p
     assert list((bundle / "firmware").iterdir()) == []
     assert not (bundle / "fetch_and_build.sh").exists()
     assert all(digest for digest in required.values())
+
+
+def test_repository_and_revision_do_not_invent_a_build_recipe(tmp_path):
+    bundle = _export_fixture(
+        tmp_path,
+        target_source={
+            "name": "example-target",
+            "repository": "https://example.invalid/source.git",
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "license": "Apache-2.0",
+        },
+    )
+    _metadata, _required = _firmware_metadata(bundle)
+
+    assert not (bundle / "fetch_and_build.sh").exists()
+    assert "--firmware-dir" in (bundle / "README.md").read_text(encoding="utf-8")
+
+
+def test_recorded_build_failure_lists_local_firmware_requirements(tmp_path):
+    bundle = _export_fixture(
+        tmp_path,
+        target_source={
+            "name": "wolfboot",
+            "repository": "https://github.com/wolfSSL/wolfBoot.git",
+            "commit": "ad8dc62131fc0067a3ab25edc1b7e731397712d4",
+            "license": "GPL-3.0-or-later",
+        },
+    )
+    metadata, required = _firmware_metadata(bundle)
+    fetch = bundle / "fetch_and_build.sh"
+    assert fetch.is_file()
+    fetch.write_text("#!/usr/bin/env bash\nexit 9\n", encoding="utf-8")
+
+    failed = subprocess.run(
+        ["./run.sh", "--renode", "/not-used"],
+        cwd=bundle,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=10,
+    )
+
+    assert failed.returncode != 0
+    assert "The recorded source build recipe failed" in failed.stdout
+    assert "Required firmware files" in failed.stdout
+    for path, digest in required.items():
+        assert path in failed.stdout
+        assert digest in failed.stdout
+    assert metadata["license"]["firmware_bundled"] is False
+    assert not (bundle / "result.json").exists()

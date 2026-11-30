@@ -383,45 +383,6 @@ def _render_wolfboot_fetch_and_build_script(
     return "\n".join(lines) + "\n"
 
 
-def _render_generic_pinned_fetch_and_build_script(
-    *,
-    target_name: str,
-    repository: str,
-    commit: str,
-    elf_rel_name: str,
-    build_command: str | None = None,
-) -> str:
-    build_cmd_line = (
-        build_command
-        if build_command
-        else f'make -C "${{SRC_DIR}}" && cp "${{SRC_DIR}}"/*.elf "${{FIRMWARE_DIR}}/{elf_rel_name}"'
-    )
-    return (
-        "#!/usr/bin/env bash\n"
-        f"# Fetch and build {target_name} from pinned upstream source {repository} @ {commit}.\n"
-        "set -euo pipefail\n\n"
-        'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
-        'FIRMWARE_DIR="${SCRIPT_DIR}/firmware"\n'
-        f'if [[ "${{1:-}}" != "--force" && -f "${{FIRMWARE_DIR}}/{elf_rel_name}" ]]; then\n'
-        "    exit 0\n"
-        "fi\n"
-        f'REPO_URL={shlex.quote(repository)}\n'
-        f'PINNED_COMMIT={shlex.quote(commit)}\n'
-        'WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/repro-build.XXXXXX")"\n'
-        'SRC_DIR="${WORK_DIR}/src"\n'
-        'mkdir -p "${FIRMWARE_DIR}" "${SRC_DIR}"\n'
-        'git clone --no-checkout "${REPO_URL}" "${SRC_DIR}"\n'
-        'git -C "${SRC_DIR}" fetch --depth 1 origin "${PINNED_COMMIT}"\n'
-        'git -C "${SRC_DIR}" checkout --force --detach "${PINNED_COMMIT}"\n'
-        'ACTUAL_COMMIT="$(git -C "${SRC_DIR}" rev-parse HEAD)"\n'
-        'if [[ "${ACTUAL_COMMIT}" != "${PINNED_COMMIT}" ]]; then\n'
-        '    echo "ERROR: HEAD ${ACTUAL_COMMIT} != pinned ${PINNED_COMMIT}" >&2\n'
-        "    exit 1\n"
-        "fi\n"
-        f"{build_cmd_line}\n"
-    )
-
-
 def resolve_upstream_provenance(
     target: DebugTarget,
     report_data: dict[str, Any] | None,
@@ -631,19 +592,6 @@ def classify_target_license(
                 submodule_commit=known_entry["submodule_commit"],
                 shipped_config=known_entry["shipped_config"],
             )
-
-    if (
-        fetch_script is None
-        and provenance.get("repository")
-        and provenance.get("commit") not in (None, "unknown")
-        and (known_entry is None or known_entry.get("recipe") != "none")
-    ):
-        fetch_script = _render_generic_pinned_fetch_and_build_script(
-            target_name=provenance.get("name", target.profile.name),
-            repository=provenance["repository"],
-            commit=provenance["commit"],
-            elf_rel_name=target.elf_path.name,
-        )
 
     redistributable = bool(
         declared_licenses and not declared_denial and not known_denial and not file_markers
@@ -3302,6 +3250,7 @@ def _render_run_sh(
         'RENODE_BIN="${RENODE:-}"',
         'DOCKER_IMAGE="${REPRO_DOCKER_IMAGE:-rpx-repro-renode:${RECORDED_RENODE_VERSION}}"',
         'CONTAINER_PREFIX="${REPRO_CONTAINER_PREFIX:-rpx-repro}"',
+        'FIRMWARE_INPUT_DIR=""',
         'ALLOW_VERSION_MISMATCH=0',
         'VERBOSE=0',
         "",
@@ -3326,6 +3275,14 @@ def _render_run_sh(
         '            DOCKER_IMAGE="$2"',
         "            shift 2",
         "            ;;",
+        "        --firmware-dir)",
+        '            if [[ $# -lt 2 ]]; then',
+        '                echo "ERROR: --firmware-dir needs a directory argument." >&2',
+        "                exit 2",
+        "            fi",
+        '            FIRMWARE_INPUT_DIR="$2"',
+        "            shift 2",
+        "            ;;",
         "        --allow-version-mismatch)",
         "            ALLOW_VERSION_MISMATCH=1",
         "            shift",
@@ -3335,7 +3292,7 @@ def _render_run_sh(
         "            shift",
         "            ;;",
         "        --help|-h)",
-        '            echo "Usage: ./run.sh [--docker | --native | --renode PATH] [--docker-image IMAGE] [--allow-version-mismatch] [--verbose]"',
+        '            echo "Usage: ./run.sh [--firmware-dir DIR] [--docker | --native | --renode PATH] [--docker-image IMAGE] [--allow-version-mismatch] [--verbose]"',
         "            exit 0",
         "            ;;",
         "        *)",
@@ -3345,37 +3302,110 @@ def _render_run_sh(
         "    esac",
         "done",
         "",
+        'print_required_firmware() {',
+        '    echo "Required firmware files (relative to the bundle root):" >&2',
     ]
+    for path, expected_sha in firmware_files.items():
+        digest_text = expected_sha.lower() if expected_sha else "SHA-256 unavailable"
+        lines.append(f"    echo {shlex.quote(f'  {path}  {digest_text}')} >&2")
+    lines.extend([
+        '    echo "Copy these files to the listed paths, or pass --firmware-dir DIR containing the same relative names without the firmware/ prefix." >&2',
+        "}",
+        "",
+        "firmware_sha256() {",
+        '    local firmware_path="$1"',
+        "    if command -v sha256sum >/dev/null 2>&1; then",
+        '        sha256sum "${firmware_path}" | awk \'{print $1}\'',
+        "    elif command -v shasum >/dev/null 2>&1; then",
+        '        shasum -a 256 "${firmware_path}" | awk \'{print $1}\'',
+        "    else",
+        "        echo 'ERROR: sha256sum or shasum is required to verify firmware.' >&2",
+        "        return 1",
+        "    fi",
+        "}",
+        "",
+        'if [[ -n "${FIRMWARE_INPUT_DIR}" ]]; then',
+        '    if [[ ! -d "${FIRMWARE_INPUT_DIR}" ]]; then',
+        '        echo "ERROR: Firmware directory does not exist: ${FIRMWARE_INPUT_DIR}" >&2',
+        "        print_required_firmware",
+        "        exit 1",
+        "    fi",
+        '    FIRMWARE_INPUT_DIR="$(cd "${FIRMWARE_INPUT_DIR}" && pwd)"',
+    ])
+    for path, expected_sha in firmware_files.items():
+        path_parts = Path(path).parts
+        source_relative = Path(*path_parts[1:]) if path_parts[:1] == ("firmware",) else Path(path)
+        lines.extend([
+            f"    SOURCE_RELATIVE={shlex.quote(source_relative.as_posix())}",
+            '    SOURCE_PATH="${FIRMWARE_INPUT_DIR}/${SOURCE_RELATIVE}"',
+            f"    TARGET_RELATIVE={shlex.quote(path)}",
+            '    TARGET_PATH="${SCRIPT_DIR}/${TARGET_RELATIVE}"',
+            '    if [[ -f "${SOURCE_PATH}" ]]; then',
+        ])
+        if expected_sha:
+            lines.extend([
+                f"        EXPECTED_SHA256={shlex.quote(expected_sha.lower())}",
+                '        if ! ACTUAL_SHA256="$(firmware_sha256 "${SOURCE_PATH}")"; then',
+                "            print_required_firmware",
+                "            exit 1",
+                "        fi",
+                '        if [[ "${ACTUAL_SHA256,,}" != "${EXPECTED_SHA256}" ]]; then',
+                '            echo "ERROR: SHA-256 mismatch for supplied firmware ${SOURCE_PATH}." >&2',
+                "            print_required_firmware",
+                "            exit 1",
+                "        fi",
+            ])
+        lines.extend([
+            '        if [[ "${SOURCE_PATH}" != "${TARGET_PATH}" ]]; then',
+            f"            mkdir -p {shlex.quote(str(Path(path).parent))}",
+            '            cp -- "${SOURCE_PATH}" "${TARGET_PATH}"',
+            "        fi",
+            "    fi",
+        ])
+    lines.extend([
+        "fi",
+        "",
+    ])
     if has_fetch_script:
         lines.extend([
             f"if [[ ! -f {shlex.quote(elf_rel_path)} ]]; then",
             '    if [[ -x "${SCRIPT_DIR}/fetch_and_build.sh" ]]; then',
-            '        "${SCRIPT_DIR}/fetch_and_build.sh"',
+            '        if ! "${SCRIPT_DIR}/fetch_and_build.sh"; then',
+            '            echo "ERROR: The recorded source build recipe failed." >&2',
+            "            print_required_firmware",
+            "            exit 1",
+            "        fi",
             "    fi",
             "fi",
             "",
         ])
+    lines.append("MISSING_FIRMWARE=0")
     for path in firmware_files:
         lines.extend([
             f"if [[ ! -f {shlex.quote(path)} ]]; then",
-            f"    echo {shlex.quote(f'ERROR: Missing {path}. See README.md for required firmware.')} >&2",
-            "    exit 1",
+            f"    echo {shlex.quote(f'ERROR: Missing {path}.')} >&2",
+            "    MISSING_FIRMWARE=1",
             "fi",
         ])
+    lines.extend([
+        'if [[ "${MISSING_FIRMWARE}" -ne 0 ]]; then',
+        "    print_required_firmware",
+        "    exit 1",
+        "fi",
+        "",
+    ])
+    for path in firmware_files:
         expected_sha = firmware_files[path]
         if expected_sha:
             lines.extend([
                 f"EXPECTED_SHA256={shlex.quote(expected_sha.lower())}",
-                "if command -v sha256sum >/dev/null 2>&1; then",
-                f"    ACTUAL_SHA256=\"$(sha256sum {shlex.quote(path)} | awk '{{print $1}}')\"",
-                "elif command -v shasum >/dev/null 2>&1; then",
-                f"    ACTUAL_SHA256=\"$(shasum -a 256 {shlex.quote(path)} | awk '{{print $1}}')\"",
-                "else",
-                "    echo 'ERROR: sha256sum or shasum is required to verify firmware.' >&2",
+                f"if ! ACTUAL_SHA256=\"$(firmware_sha256 {shlex.quote(path)})\"; then",
+                "    print_required_firmware",
                 "    exit 1",
                 "fi",
                 "if [[ \"${ACTUAL_SHA256,,}\" != \"${EXPECTED_SHA256}\" ]]; then",
                 f"    echo {shlex.quote(f'ERROR: SHA-256 mismatch for {path}.')} >&2",
+                "    print_required_firmware",
                 "    exit 1",
                 "fi",
             ])
@@ -3550,9 +3580,23 @@ def _render_readme_md(
     ])
     if firmware_files:
         if not firmware_bundled:
-            lines.extend(["Place the original firmware at these paths relative to the bundle root.", ""])
+            lines.extend([
+                "Supply the original firmware either by placing it at the paths below relative to ",
+                "the bundle root, or by passing a directory containing the same relative names without the `firmware/` prefix:",
+                "",
+                "```sh",
+                "./run.sh --firmware-dir /path/to/original-images",
+                "```",
+                "",
+                "The runner copies supplied files into `firmware/` and verifies every recorded SHA-256 digest before starting Renode.",
+                "",
+            ])
             if license_decision.fetch_and_build_script:
-                lines.extend(["`fetch_and_build.sh` can build firmware from pinned sources.", ""])
+                lines.extend([
+                    "This bundle also records a target-specific, pinned source recipe in `fetch_and_build.sh`. ",
+                    "If that recipe fails or does not produce every required file, `run.sh` prints the files and hashes that must be supplied.",
+                    "",
+                ])
         for path, digest in firmware_files.items():
             checksum = (
                 f"SHA-256 `{digest}`"
