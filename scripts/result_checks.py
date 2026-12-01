@@ -103,11 +103,24 @@ def _annotate_uncorrectable_cut_word(result: Dict[str, Any]) -> None:
                 cycle_codes.append(UNCORRECTABLE_CUT_WORD_FINDING)
             cycle["finding_codes"] = cycle_codes
 
-    follow_ups = cycle_rows[1:] if len(cycle_rows) > 1 else cycle_rows
-    if follow_ups and all(
+    matching_cycles = [
+        int(cycle.get("cycle", index))
+        for index, cycle in enumerate(cycle_rows)
+        if isinstance(cycle, dict)
+        and cycle.get("finding_class") == UNCORRECTABLE_CUT_WORD_FINDING
+    ]
+    if matching_cycles:
+        result["uncorrectable_cut_word_cycles"] = matching_cycles
+    executed_cycles = [
+        cycle for cycle in cycle_rows
+        if isinstance(cycle, dict)
+        and str(cycle.get("boot_outcome") or "").strip().lower()
+        not in {"skipped", "unreached", ""}
+    ]
+    if executed_cycles and all(
         isinstance(cycle, dict)
         and cycle.get("finding_class") == UNCORRECTABLE_CUT_WORD_FINDING
-        for cycle in follow_ups
+        for cycle in executed_cycles
     ):
         result["finding_class"] = UNCORRECTABLE_CUT_WORD_FINDING
         result["finding_address"] = "0x{:08X}".format(fault_address)
@@ -115,6 +128,39 @@ def _annotate_uncorrectable_cut_word(result: Dict[str, Any]) -> None:
         if UNCORRECTABLE_CUT_WORD_FINDING not in finding_codes:
             finding_codes.append(UNCORRECTABLE_CUT_WORD_FINDING)
         result["finding_codes"] = finding_codes
+
+
+def _invariant_finding_codes(result: Dict[str, Any]) -> List[str]:
+    codes: List[str] = []
+    for violation in result.get("invariant_violations") or ():
+        if not isinstance(violation, dict):
+            continue
+        details = violation.get("details")
+        value = (
+            details.get("finding_code")
+            if isinstance(details, dict)
+            else None
+        ) or violation.get("finding_code") or violation.get("finding")
+        if value is not None:
+            code = str(value)
+            if code not in codes:
+                codes.append(code)
+    return codes
+
+
+def _followup_timeout_cycles(result: Dict[str, Any]) -> List[int]:
+    cycles = result.get("boot_cycles")
+    if not isinstance(cycles, list) or len(cycles) < 2:
+        return []
+    timed_out: List[int] = []
+    for index, cycle in enumerate(cycles[1:], 1):
+        if not isinstance(cycle, dict):
+            continue
+        outcome = str(cycle.get("boot_outcome") or "").strip().lower()
+        stop_reason = str(cycle.get("stop_reason") or "").strip().lower()
+        if outcome == "timeout" or "timeout" in stop_reason:
+            timed_out.append(int(cycle.get("cycle", index)))
+    return timed_out
 
 
 def _failed_check_list(result: Dict[str, Any]) -> List[Dict[str, str]]:
@@ -150,6 +196,12 @@ def _finalize_result_status(result: Dict[str, Any]) -> None:
     failed_checks = _failed_check_list(result)
     if failed_checks:
         result["effective_failed_checks"] = failed_checks
+    finding_codes = list(result.get("finding_codes") or ())
+    for code in _invariant_finding_codes(result):
+        if code not in finding_codes:
+            finding_codes.append(code)
+    if finding_codes:
+        result["finding_codes"] = finding_codes
     result["effective_outcome"] = (
         "checks_failed"
         if str(base_outcome or "").strip().lower() == "success" and failed_checks
@@ -165,7 +217,30 @@ def _finalize_result_status(result: Dict[str, Any]) -> None:
         or previous_status in {"infra_error", "infrastructure_failure"}
         or analysis_status in {"infra_error", "infrastructure_failure"}
     )
-    if infrastructure_failure:
+    followup_timeout_cycles = _followup_timeout_cycles(result)
+    cycles = result.get("boot_cycles")
+    initial_cycle_outcome = ""
+    if isinstance(cycles, list) and cycles and isinstance(cycles[0], dict):
+        initial_cycle_outcome = str(
+            cycles[0].get("boot_outcome") or ""
+        ).strip().lower()
+    followup_only_timeout = bool(
+        result.get("fault_injected") is True and followup_timeout_cycles
+        and initial_cycle_outcome not in {"timeout", "infra_error", "skipped", "unreached"}
+    )
+    skipped = bool(
+        str(base_outcome or "").strip().lower() == "skipped"
+        or str(result.get("boot_outcome") or "").strip().lower() == "skipped"
+        or str(result.get("fault_class") or "").strip().lower() == "skipped"
+        or previous_status == "skipped"
+        or analysis_status == "skipped"
+    )
+    if followup_only_timeout:
+        result["followup_timeout"] = True
+        result["followup_timeout_cycles"] = followup_timeout_cycles
+        result["status"] = "cut_and_judged"
+        result.setdefault("error_kind", "followup_timeout")
+    elif infrastructure_failure:
         timed_out = bool(
             result.get("timeout")
             or str(base_outcome or "").strip().lower() == "timeout"
@@ -173,6 +248,8 @@ def _finalize_result_status(result: Dict[str, Any]) -> None:
         result["effective_outcome"] = "timeout" if timed_out else "infra_error"
         result["status"] = "infrastructure_failure"
         result.setdefault("error_kind", "timeout" if timed_out else "runner_error")
+    elif skipped:
+        result["status"] = "skipped"
     elif result.get("fault_injected") is True:
         result["status"] = "cut_and_judged"
     else:

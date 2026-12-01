@@ -694,16 +694,21 @@ def _parse_mram_torn_word_choices(text):
     return choices
 
 
-def _mram_torn_word_for_point(fault_at, choices, seed):
+def _mram_torn_word_for_point(fault_at, choices, seed, operation_kind=None):
     """Draw the torn-word mode for one fault point.
 
-    The draw depends only on (seed, fault_at), so any point can be replayed
+    The draw depends only on (seed, operation kind, fault_at), so any point can be replayed
     alone with the same seed, and a run's outcomes do not depend on which
     points it contains or their order.  SplitMix64 finalizer over the packed
     pair; the same arithmetic in IronPython and CPython.
     """
     mask64 = 0xFFFFFFFFFFFFFFFF
     x = (((int(seed) & 0xFFFFFFFF) << 32) | (int(fault_at) & 0xFFFFFFFF)) & mask64
+    normalized_kind = str(operation_kind or '').strip().lower()
+    if normalized_kind in ('erase', 'e'):
+        x = x ^ 0xD6E8FEB86659FD93
+    elif normalized_kind in ('program', 'write', 'w'):
+        x = x ^ 0xA0761D6478BD642F
     x = (x + 0x9E3779B97F4A7C15) & mask64
     x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & mask64
     x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & mask64
@@ -719,6 +724,34 @@ def _mram_torn_word_for_point(fault_at, choices, seed):
 
 mram_torn_word_choices = _parse_mram_torn_word_choices(
     get_optional_var('mram_torn_word_choices', '')
+)
+
+
+def _parse_torn_word_point_modes(text):
+    if not str(text or '').strip():
+        return {}
+    try:
+        decoded = base64.b64decode(str(text).strip()).decode('utf-8')
+        payload = json.loads(decoded)
+    except Exception as exc:
+        raise Exception('torn_word_point_modes_b64 is malformed: {}'.format(exc))
+    if not isinstance(payload, dict):
+        raise Exception('torn_word_point_modes_b64 must decode to a mapping')
+    parsed = {}
+    for key, mode in payload.items():
+        parts = str(key).split(':', 1)
+        if len(parts) != 2 or parts[0] not in ('program', 'erase'):
+            raise Exception('invalid torn-word point selector {!r}'.format(key))
+        try:
+            point = int(parts[1])
+        except Exception:
+            raise Exception('invalid torn-word point selector {!r}'.format(key))
+        parsed[(parts[0], point)] = str(mode).strip().lower()
+    return parsed
+
+
+torn_word_point_modes = _parse_torn_word_point_modes(
+    get_optional_var('torn_word_point_modes_b64', '')
 )
 torn_word = get_optional_var('torn_word', 'fixed').strip().lower() or 'fixed'
 if torn_word not in ('fixed', 'untouched', 'programmed', 'partial_bits', 'uncorrectable'):
@@ -833,13 +866,27 @@ def _apply_torn_word_mode():
     return applied
 
 
-def _select_point_torn_word(fault_at):
+def _select_point_torn_word(fault_at, fault_type=None):
     global torn_word
     if not torn_word_choices:
         return None
-    torn_word = _mram_torn_word_for_point(
-        fault_at, torn_word_choices, torn_word_seed
+    kind_fn = globals().get('_operation_kind_for_fault_type')
+    operation_kind = (
+        kind_fn(fault_type) if callable(kind_fn) else None
     )
+    if operation_kind is None and fault_type is not None:
+        operation_kind = (
+            'erase'
+            if str(fault_type).split(':', 1)[0] in ('e', 'a')
+            else 'program'
+        )
+    lookup_kind = operation_kind or 'program'
+    point_modes = globals().get('torn_word_point_modes') or {}
+    torn_word = point_modes.get((lookup_kind, int(fault_at)))
+    if torn_word is None:
+        torn_word = _mram_torn_word_for_point(
+            fault_at, torn_word_choices, torn_word_seed, operation_kind
+        )
     if '_apply_torn_word_mode' in globals():
         _apply_torn_word_mode()
     return torn_word
@@ -908,7 +955,7 @@ def _apply_mram_torn_word_mode():
         _apply_torn_word_mode()
     return applied
 
-def _select_point_mram_torn_word(fault_at):
+def _select_point_mram_torn_word(fault_at, fault_type=None):
     """Set the torn-word mode for one fault point when the run draws per cut.
 
     Returns the drawn mode, or None for a single-mode run (the mode set at
@@ -917,9 +964,24 @@ def _select_point_mram_torn_word(fault_at):
     global mram_torn_word
     if not mram_torn_word_choices:
         return None
-    mram_torn_word = _mram_torn_word_for_point(
-        fault_at, mram_torn_word_choices, mram_torn_word_seed
+    kind_fn = globals().get('_operation_kind_for_fault_type')
+    operation_kind = (
+        kind_fn(fault_type) if callable(kind_fn) else None
     )
+    if operation_kind is None and fault_type is not None:
+        operation_kind = (
+            'erase'
+            if str(fault_type).split(':', 1)[0] in ('e', 'a')
+            else 'program'
+        )
+    lookup_kind = operation_kind or 'program'
+    point_modes = globals().get('torn_word_point_modes') or {}
+    mram_torn_word = point_modes.get((lookup_kind, int(fault_at)))
+    if mram_torn_word is None:
+        mram_torn_word = _mram_torn_word_for_point(
+            fault_at, mram_torn_word_choices, mram_torn_word_seed,
+            operation_kind,
+        )
     _apply_mram_torn_word_mode()
     return mram_torn_word
 
@@ -1684,6 +1746,12 @@ repo_root = get_optional_var('repo_root', '')
 enable_machine_snapshots = str(monitor.GetVariable('enable_machine_snapshots')).strip().lower() in ('1', 'true', 'yes')
 boot_cycle_hook = get_optional_var('boot_cycle_hook', '')
 firmware_reset_symbol = get_optional_var('firmware_reset_symbol', '').strip()
+stimulus_tick_counter_symbol = get_optional_var(
+    'stimulus_tick_counter_symbol', ''
+).strip()
+stimulus_scheduler_state_symbol = get_optional_var(
+    'stimulus_scheduler_state_symbol', ''
+).strip()
 setup_once_per_machine = get_optional_var(
     'setup_once_per_machine', 'false'
 ).strip().lower() in ('1', 'true', 'yes')
@@ -2127,6 +2195,9 @@ def _sync_boot_reset_kinds_from_domain():
         _current_boot_reset_kind = history[-1]
         if _next_reset_kind == 'firmware_requested':
             _next_reset_kind = 'power_loss'
+        _stimulus_api = globals().get('stimulus')
+        if _stimulus_api is not None and hasattr(_stimulus_api, 'after_machine_reset'):
+            _stimulus_api.after_machine_reset()
 
 
 def _before_machine_reset():
@@ -2913,6 +2984,19 @@ if setup_script:
 _phase_setup_runs = set()
 
 
+def _publish_setup_hook_context():
+    """Expose thread-safe probe helpers to Python installed by setup scripts."""
+    context_fn = globals().get('_probe_memory_context')
+    if not callable(context_fn):
+        return None
+    context = context_fn()
+    globals()['probe_memory'] = context['probe_memory']
+    globals()['raw_read_range'] = context['read_range']
+    globals()['raw_uncorrectable_words'] = context['uncorrectable_words']
+    globals()['raw_torn_words'] = context['torn_words']
+    return context
+
+
 def _include_phase_setup(path, phase_key):
     script_path = str(path or '').strip()
     if not script_path:
@@ -2920,10 +3004,19 @@ def _include_phase_setup(path, phase_key):
     key = '{}:{}'.format(str(phase_key or 'profile'), script_path)
     if setup_once_per_machine and key in _phase_setup_runs:
         return False
+    _publish_setup_hook_context()
     monitor.Parse('include @' + script_path)
     if setup_once_per_machine:
         _phase_setup_runs.add(key)
     return True
+
+
+def _begin_fault_point():
+    """Reset point-local setup and stimulus state before a new machine life."""
+    _phase_setup_runs.clear()
+    api = globals().get('stimulus')
+    if api is not None and hasattr(api, 'clear'):
+        api.clear()
 
 
 boundary_setup_env = get_optional_var('boundary_setup_env', '')
@@ -3674,12 +3767,53 @@ def _stimulus_previous_reset_kind():
     return str(globals().get('_current_boot_reset_kind') or 'power_on')
 
 
+def _stimulus_reset_generation():
+    domain = globals().get('power_domain')
+    if domain is None:
+        return None
+    try:
+        return int(domain.BootCount)
+    except Exception:
+        return None
+
+
+_stimulus_value_addresses = {}
+
+
+def _stimulus_symbol_value(value):
+    """Read a pacing counter/gate directly from the system bus."""
+    if isinstance(value, string_types):
+        key = str(value).strip()
+        if not key:
+            raise RuntimeError('stimulus pacing symbol must not be empty')
+        if key not in _stimulus_value_addresses:
+            try:
+                address = int(key, 0)
+            except Exception:
+                addresses = _resolve_elf_symbol_addresses(key)
+                if len(addresses) != 1:
+                    raise RuntimeError(
+                        'stimulus pacing symbol {!r} resolved to {} addresses; '
+                        'expected exactly one'.format(key, len(addresses))
+                    )
+                address = addresses[0]
+            _stimulus_value_addresses[key] = int(address)
+        address = _stimulus_value_addresses[key]
+    else:
+        address = int(value)
+    return as_int(bus.ReadDoubleWord(int(address)))
+
+
 stimulus = StimulusAPI(
     peripheral_resolver=_stimulus_peripheral,
     hook_installer=_install_stimulus_symbol_hook,
     hook_remover=_remove_stimulus_symbol_hook,
     boot_index_provider=_stimulus_boot_index,
     reset_kind_provider=_stimulus_previous_reset_kind,
+    symbol_value_reader=_stimulus_symbol_value,
+    default_tick_counter=(stimulus_tick_counter_symbol or None),
+    default_scheduler_gate=(stimulus_scheduler_state_symbol or None),
+    reset_generation_provider=_stimulus_reset_generation,
 )
 stimulus_api = stimulus
 _firmware_reset_hook_tokens = []
@@ -3687,6 +3821,23 @@ _firmware_reset_hook_tokens = []
 
 def _firmware_requested_reset(_cpu=None, _address=None):
     globals()['_next_reset_kind'] = 'firmware_requested'
+    globals()['_current_boot_reset_kind'] = 'firmware_requested'
+    _stimulus_api = globals().get('stimulus')
+    _observed_boot_index = None
+    if _stimulus_api is not None and hasattr(_stimulus_api, 'observe_reset'):
+        _observed_boot_index = _stimulus_api.observe_reset('firmware_requested')
+    _role = globals().get('_current_boot_role')
+    if isinstance(_role, dict):
+        _role['reset_kind'] = 'firmware_requested'
+        if _observed_boot_index is not None:
+            _role['cycle'] = int(_observed_boot_index)
+        _sync_role_fn = globals().get('_sync_boot_role_globals')
+        if callable(_sync_role_fn):
+            _sync_role_fn(_role)
+    else:
+        globals()['boot_previous_reset_kind'] = 'firmware_requested'
+        if _observed_boot_index is not None:
+            globals()['boot_index'] = int(_observed_boot_index)
 
 
 def _install_firmware_reset_hook():
@@ -5826,7 +5977,39 @@ class ProbeMemory(object):
         count = int(size)
         if count < 0:
             raise ValueError('probe read size must be non-negative')
-        return bytes(bytearray(self._bus.ReadBytes(start, count)))
+        base = int(self._backend.get('bus_base') or 0)
+        offset = start - base
+        if offset < 0:
+            raise ValueError('probe read starts before the selected memory peripheral')
+        data = self._backend.get('data')
+        kind = self._backend.get('kind')
+        if kind == 'mram':
+            target = data
+        elif kind == 'slow':
+            target = getattr(data, 'Nvm', None)
+        else:
+            target = getattr(data, 'Flash', None)
+        if target is None or not hasattr(target, 'ReadBytes'):
+            for candidate in (
+                data,
+                getattr(data, 'Nvm', None) if data is not None else None,
+                getattr(data, 'Flash', None) if data is not None else None,
+            ):
+                if candidate is not None and hasattr(candidate, 'ReadBytes'):
+                    target = candidate
+                    break
+        if target is None or not hasattr(target, 'ReadBytes'):
+            raise RuntimeError(
+                'selected probe memory peripheral does not expose raw ReadBytes'
+            )
+        target_size = getattr(target, 'Size', None)
+        if target_size is not None and offset + count > int(target_size):
+            raise ValueError('probe read extends beyond the selected memory peripheral')
+        try:
+            raw = target.ReadBytes(offset, count)
+        except TypeError:
+            raw = target.ReadBytes(offset, count, None)
+        return bytes(bytearray(raw))
 
     def uncorrectable_words(self, address, size):
         helper = globals().get('_mram_uncorrectable_words_in_range')
@@ -5851,17 +6034,27 @@ class ProbeMemory(object):
         return sorted(words)
 
 
+def _probe_memory_context():
+    probe_memory = ProbeMemory(bus, backend)
+    return {
+        'probe_memory': probe_memory,
+        'read_range': probe_memory.read_range,
+        'uncorrectable_words': probe_memory.uncorrectable_words,
+        'torn_words': probe_memory.torn_words,
+    }
+
+
 def collect_semantic_state(context):
     collect_fn = load_state_probe()
     if collect_fn is None:
         return None
     probe_context = dict(context) if isinstance(context, dict) else {}
     probe_context.setdefault('slot_geometry', _runtime_slot_geometry())
-    probe_memory = ProbeMemory(bus, backend)
-    probe_context.setdefault('probe_memory', probe_memory)
-    probe_context.setdefault('read_range', probe_memory.read_range)
-    probe_context.setdefault('uncorrectable_words', probe_memory.uncorrectable_words)
-    probe_context.setdefault('torn_words', probe_memory.torn_words)
+    probe_context.update(
+        (key, value)
+        for key, value in _probe_memory_context().items()
+        if key not in probe_context
+    )
     _enrich_fn = globals().get('_enrich_context_with_boot_role')
     if callable(_enrich_fn):
         probe_context = _enrich_fn(probe_context)
@@ -6044,6 +6237,7 @@ def run_boot_cycle_hook(next_cycle_index, cycle_records):
             'boot_index': int(next_cycle_index),
             'boot_previous_reset_kind': previous_record.get('reset_kind'),
         }
+        hook_globals.update(_probe_memory_context())
         if isinstance(active_role, dict):
             hook_globals.update({
                 'boot_role': active_role,
@@ -6167,6 +6361,7 @@ def run_boot_cycle_hook_fault(next_cycle_index, cycle_records, hook_fault_at, ho
         'boot_index': int(next_cycle_index),
         'boot_previous_reset_kind': previous_record.get('reset_kind'),
     }
+    hook_globals.update(_probe_memory_context())
     if isinstance(active_role, dict):
         hook_globals.update({
             'boot_role': active_role,
@@ -19437,13 +19632,19 @@ def run_phase2_fault_chain(cuts, cross_check_expected=None, diagnostic=None):
         observation = None
         if diagnostic is not None and cut_index > 0:
             observation = _state_search_begin_live_trace(diagnostic)
-        drawn_mram = _select_point_mram_torn_word(cut_at)
+        try:
+            drawn_mram = _select_point_mram_torn_word(cut_at, cut_type)
+        except TypeError:
+            # Compatibility for embedded/custom harnesses that replace the
+            # selector with the historical one-argument callback.
+            drawn_mram = _select_point_mram_torn_word(cut_at)
         applied_mram = mram_torn_word
-        drawn_flash = (
-            select_flash_torn_word(cut_at)
-            if select_flash_torn_word is not None
-            else None
-        )
+        drawn_flash = None
+        if select_flash_torn_word is not None:
+            try:
+                drawn_flash = select_flash_torn_word(cut_at, cut_type)
+            except TypeError:
+                drawn_flash = select_flash_torn_word(cut_at)
         base_ops = get_total_erases() if cut_type == 'e' else get_total_writes()
         if cut_type == 'e':
             arm_erase_fault(base_ops + cut_at + 1)
@@ -19713,10 +19914,18 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
 
     # --- Phase 1: create degraded state ---
     restore_phase1_baseline()
-    p1_torn_word = _select_point_mram_torn_word(p1_fault_at)
+    try:
+        p1_torn_word = _select_point_mram_torn_word(p1_fault_at, p1_fault_type)
+    except TypeError:
+        p1_torn_word = _select_point_mram_torn_word(p1_fault_at)
     select_flash_torn_word = globals().get('_select_point_torn_word')
     if select_flash_torn_word is not None:
-        p1_flash_torn_word = select_flash_torn_word(p1_fault_at)
+        try:
+            p1_flash_torn_word = select_flash_torn_word(
+                p1_fault_at, p1_fault_type
+            )
+        except TypeError:
+            p1_flash_torn_word = select_flash_torn_word(p1_fault_at)
     p1_applied_torn_word = mram_torn_word
     cpu_ref = monitor.Machine['sysbus.cpu']
     cpu_ref.IsHalted = False
@@ -19943,9 +20152,17 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
     if p1_uncorrectable_offsets:
         _restore_mram_uncorrectable_offsets(p1_uncorrectable_offsets)
     _clear_mram_uncorrectable_read_log()
-    p2_torn_word = _select_point_mram_torn_word(p2_fault_at)
+    try:
+        p2_torn_word = _select_point_mram_torn_word(p2_fault_at, p2_fault_type)
+    except TypeError:
+        p2_torn_word = _select_point_mram_torn_word(p2_fault_at)
     if select_flash_torn_word is not None:
-        p2_flash_torn_word = select_flash_torn_word(p2_fault_at)
+        try:
+            p2_flash_torn_word = select_flash_torn_word(
+                p2_fault_at, p2_fault_type
+            )
+        except TypeError:
+            p2_flash_torn_word = select_flash_torn_word(p2_fault_at)
     p2_applied_torn_word = mram_torn_word
     p2_trace_enabled = (
         diagnostic is None
@@ -24744,6 +24961,7 @@ def run_recovery_state_search():
             int(operation['operation_index']),
             active_choices,
             active_seed,
+            operation.get('kind') or operation.get('operation'),
         )
 
     effective_backend_kind = (
@@ -25922,10 +26140,10 @@ def _debug_prepare_and_arm_cut(cut_index, cut_at, cut_code, previous_snapshot):
         _restore_mram_uncorrectable_offsets(carried_offsets)
     _clear_mram_uncorrectable_read_log()
 
-    _select_point_mram_torn_word(cut_at)
+    _select_point_mram_torn_word(cut_at, code)
     select_flash_tw = globals().get('_select_point_torn_word')
     if callable(select_flash_tw):
-        select_flash_tw(cut_at)
+        select_flash_tw(cut_at, code)
 
     if code.startswith('i:'):
         parts = code.split(':')
@@ -27400,6 +27618,7 @@ def run_debug_session(fault_at, fault_type='w'):
 
 
 if calibration_mode:
+    _begin_fault_point()
     if evaluation_mode == 'state':
         result = {
             'calibration': True,
@@ -28103,12 +28322,13 @@ if calibration_mode:
     log('calibration done: total_writes={}'.format(result.get('total_writes', '?')))
 
 elif debug_mode:
+    _begin_fault_point()
     fp = fault_points[0] if fault_points else int(monitor.GetVariable('fault_at'))
     ft = fault_type_list[0] if fault_type_list else 'w'
     if ft == 'f':
         ensure_read_fault_preflight()
-    point_torn_word = _select_point_mram_torn_word(fp)
-    point_flash_torn_word = _select_point_torn_word(fp)
+    point_torn_word = _select_point_mram_torn_word(fp, ft)
+    point_flash_torn_word = _select_point_torn_word(fp, ft)
     result = run_debug_session(fp, ft)
     result = annotate_boot_span_result(
         annotate_update_sequence_result(
@@ -28161,6 +28381,7 @@ else:
         run_fn = run_execute_fault
 
     for idx, fp in enumerate(fault_points):
+        _begin_fault_point()
         if idx > 0 and evaluation_mode == 'state' and not use_trace_replay:
             reload_images()
             apply_pre_boot_state()
@@ -28170,8 +28391,8 @@ else:
             ft = fault_type_list[idx]
         if ft == 'f':
             ensure_read_fault_preflight()
-        point_torn_word = _select_point_mram_torn_word(fp)
-        point_flash_torn_word = _select_point_torn_word(fp)
+        point_torn_word = _select_point_mram_torn_word(fp, ft)
+        point_flash_torn_word = _select_point_torn_word(fp, ft)
         dispatched = _dispatch_fault_point(fp, ft, run_fn)
         if isinstance(dispatched, list):
             results.extend(dispatched)

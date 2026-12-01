@@ -75,6 +75,7 @@ class FaultPlan:
     clustered_bit_count: int = 0
     first_cut_states_summary: Optional[Dict[str, Any]] = None
     zero_point_fault_kinds: Tuple[str, ...] = ()
+    torn_word_modes: Optional[List[Optional[str]]] = None
 
 
 @dataclasses.dataclass
@@ -479,6 +480,144 @@ def sample_operation_cuts(
         entry
         for index, entry in enumerate(entries)
         if index not in candidates or index in selected
+    ]
+
+
+def _weighted_mode_targets(
+    count: int, choices: List[Tuple[str, int]], *, start: int = 0
+) -> Dict[str, int]:
+    """Allocate a bounded point count across weighted modes without starvation."""
+    if count <= 0 or not choices:
+        return {mode: 0 for mode, _weight in choices}
+    ordered = choices[start:] + choices[:start]
+    targets = {mode: 0 for mode, _weight in choices}
+    remaining = int(count)
+    if count >= len(ordered):
+        for mode, _weight in ordered:
+            targets[mode] += 1
+            remaining -= 1
+    total_weight = sum(weight for _mode, weight in ordered)
+    if remaining <= 0:
+        return targets
+    exact = [remaining * weight / float(total_weight) for _mode, weight in ordered]
+    floors = [int(value) for value in exact]
+    for (mode, _weight), floor in zip(ordered, floors):
+        targets[mode] += floor
+    leftover = remaining - sum(floors)
+    ranked = sorted(
+        range(len(ordered)),
+        key=lambda index: (exact[index] - floors[index], -index),
+        reverse=True,
+    )
+    for index in ranked[:leftover]:
+        targets[ordered[index][0]] += 1
+    return targets
+
+
+def _interleaved_mode_schedule(
+    count: int,
+    ordered: List[Tuple[str, int]],
+    quotas: Dict[str, int],
+) -> List[str]:
+    """Return a deterministic smooth weighted prefix bounded by each quota."""
+    if count <= 0:
+        return []
+    remaining = {
+        mode: max(0, int(quotas.get(mode, 0))) for mode, _weight in ordered
+    }
+    total = sum(remaining.values())
+    if total < count:
+        raise ProfileError("torn-word mode allocation has too few remaining slots")
+    scores = {mode: 0 for mode, _weight in ordered}
+    schedule: List[str] = []
+    for _position in range(count):
+        active = [
+            mode for mode, _weight in ordered if remaining.get(mode, 0) > 0
+        ]
+        if not active:
+            raise ProfileError("torn-word mode allocation exhausted early")
+        for mode in active:
+            scores[mode] += int(quotas.get(mode, 0))
+        chosen = max(active, key=lambda mode: scores[mode])
+        schedule.append(chosen)
+        scores[chosen] -= total
+        remaining[chosen] -= 1
+    return schedule
+
+
+def assign_operation_cut_modes(
+    entries: List[Tuple[int, str]],
+    *,
+    choices: List[Tuple[str, int]],
+    seed: int = 0,
+    overrides: Optional[Dict[Tuple[str, int], str]] = None,
+) -> List[Optional[str]]:
+    """Assign balanced, interleaved torn-word modes to a concrete cut plan.
+
+    Assignments are made independently for program and erase points.  The
+    operation kind is therefore part of the identity even when both kinds use
+    the same numeric cut index.  Duplicate plan entries of the same kind and
+    index deliberately receive the same mode.
+    """
+    if not choices:
+        return [None] * len(entries)
+    normalized_choices = [(str(mode), int(weight)) for mode, weight in choices]
+    if any(weight <= 0 for _mode, weight in normalized_choices):
+        raise ProfileError("torn-word mode weights must be positive")
+    if len({mode for mode, _weight in normalized_choices}) != len(normalized_choices):
+        raise ProfileError("torn-word modes must be unique")
+    valid_modes = {mode for mode, _weight in normalized_choices}
+    point_overrides = dict(overrides or {})
+    unknown_override_modes = sorted(set(point_overrides.values()) - valid_modes)
+    if unknown_override_modes:
+        raise ProfileError(
+            "torn-word cut override mode(s) are not in the configured mode list: {}".format(
+                ", ".join(unknown_override_modes)
+            )
+        )
+
+    unique_by_kind: Dict[str, List[int]] = {}
+    for point, fault_type in entries:
+        kind = operation_kind_for_fault_type(fault_type)
+        if kind in ("program", "erase"):
+            points = unique_by_kind.setdefault(str(kind), [])
+            if int(point) not in points:
+                points.append(int(point))
+
+    assignments: Dict[Tuple[str, int], str] = {}
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    for kind, points in unique_by_kind.items():
+        points.sort()
+        mixed = ((int(seed) & mask64) + 0x9E3779B97F4A7C15) & mask64
+        mixed = ((mixed ^ (mixed >> 30)) * 0xBF58476D1CE4E5B9) & mask64
+        start = int(
+            (mixed + (1 if kind == "erase" else 0))
+            % len(normalized_choices)
+        )
+        ordered = normalized_choices[start:] + normalized_choices[:start]
+        targets = _weighted_mode_targets(len(points), normalized_choices, start=start)
+
+        for point in points:
+            key = (kind, point)
+            if key in point_overrides:
+                mode = point_overrides[key]
+                assignments[key] = mode
+                targets[mode] = max(0, targets.get(mode, 0) - 1)
+
+        remaining_points = [
+            point for point in points if (kind, point) not in assignments
+        ]
+        schedule = _interleaved_mode_schedule(
+            len(remaining_points), ordered, targets
+        )
+        for point, mode in zip(remaining_points, schedule):
+            assignments[(kind, point)] = mode
+
+    return [
+        assignments.get(
+            (str(operation_kind_for_fault_type(fault_type)), int(point))
+        )
+        for point, fault_type in entries
     ]
 
 
@@ -2071,6 +2210,34 @@ def build_fault_plan(
             )
         )
 
+    mode_choices: List[Tuple[str, int]] = []
+    mode_overrides: Dict[Tuple[str, int], str] = {}
+    mode_seed = 0
+    if getattr(profile.fault_sweep, "torn_word_explicit", False):
+        mode_choices = list(getattr(profile.fault_sweep, "torn_word_choices", ()) or ())
+        mode_overrides = dict(
+            getattr(profile.fault_sweep, "torn_word_overrides", {}) or {}
+        )
+        mode_seed = int(getattr(profile.fault_sweep, "torn_word_seed", 0) or 0)
+    else:
+        mode_choices = list(
+            getattr(profile.fault_sweep, "mram_torn_word_choices", ()) or ()
+        )
+        mode_overrides = dict(
+            getattr(profile.fault_sweep, "mram_torn_word_overrides", {}) or {}
+        )
+        mode_seed = int(
+            getattr(profile.fault_sweep, "mram_torn_word_seed", 0) or 0
+        )
+    torn_word_modes = None
+    if mode_choices:
+        torn_word_modes = assign_operation_cut_modes(
+            list(zip(fault_points, effective_ft_list)),
+            choices=mode_choices,
+            seed=mode_seed,
+            overrides=mode_overrides,
+        )
+
     return FaultPlan(
         fault_points=fault_points,
         fault_types_list=fault_types_list,
@@ -2080,4 +2247,5 @@ def build_fault_plan(
         clustered_bit_count=clustered_bit_count,
         first_cut_states_summary=first_cut_states_summary,
         zero_point_fault_kinds=tuple(zero_kinds),
+        torn_word_modes=torn_word_modes,
     )

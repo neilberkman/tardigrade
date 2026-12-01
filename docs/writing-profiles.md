@@ -1699,6 +1699,38 @@ plus an immediate fault snapshot;
 missing capability is refused as an infrastructure error rather than silently
 disabling the check.
 
+#### Streaming program traces from custom word-granular models
+
+Custom MRAM or other word-granular memory peripherals can opt into the native
+streaming path by exposing `ProgramTraceCount` and a public
+`DrainProgramTraceContexts()` method. The method must return an `IEnumerable`
+whose records expose these public fields or properties:
+
+| Member | Contract |
+|---|---|
+| `Index` | One-based program index. Records are yielded in strictly increasing order. |
+| `Offset` | Signed byte offset from the memory peripheral's base. It must be non-negative and the complete record must fit within `Size`. |
+| `Width` | Positive program width in bytes. |
+| `Intended` | Byte array issued by the CPU, exactly `Width` bytes. |
+| `PreProgram` | Bytes present immediately before the program, exactly `Width` bytes. |
+| `PostProgram` | Bytes present immediately after the program (including a torn result), exactly `Width` bytes. |
+| `Faulted` | Boolean indicating that this program was interrupted. |
+| `PC` | Optional issuing program counter as an integer; use zero when unavailable. |
+| `CallContext` | Optional call-context/corpus key string; use null or an empty string when unavailable. |
+
+`ProgramTraceCount` is read before enumeration and must equal the number of
+records yielded. The iterable must produce records lazily rather than first
+assembling a CSV or one large string. Each record and its three byte arrays
+must remain valid until the consumer advances past that record. The sweep
+enumerates a capture once, after trace collection stops; a model may release
+per-record call-context storage as each record is yielded, but it must not
+invalidate later records. A controller wrapper may forward the same method and
+record type from its backing memory. `MappedMRAMTracker`, `NVMemory`,
+`NVMemoryController`, and `GenericNvmController` are reference implementations.
+
+Models without this interface continue to use `ProgramTraceToString()` when it
+is available, which is correct but materializes the complete trace.
+
 ### MRAM torn-word mode
 
 ```yaml
@@ -1738,10 +1770,15 @@ fault_sweep:
     - untouched
     - corrupted: 2
   mram_torn_word_seed: 7 # seeds the draw (and corrupted-mode bit flips)
+  mram_torn_word_overrides: # optional exact assignments; modes must be in the list
+    e[0]: untouched
+    program[17]: corrupted
 ```
 
-- The draw for a point depends only on `mram_torn_word_seed` and the point's fault index (a SplitMix64 hash of the pair, reduced over the summed weights). The same profile and seed give the same outcome per point on every run, independent of point order, heuristic pruning, or sharding, and a single point replayed with the same seed and fault index gets the same outcome.
+- A concrete campaign plan distributes each operation kind's selected cuts across the listed modes according to their weights. When enough cuts exist, every mode receives at least one program cut and one erase cut; assignments are interleaved rather than clustered. The complete kind-qualified plan is passed unchanged to every batch and worker, so sharding does not rebalance it.
+- A fallback draw for an independently replayed point mixes `mram_torn_word_seed`, the operation kind, and the fault index. Program and erase cuts at the same numeric index therefore draw independently.
 - Weights are positive integers; a mode's share of points tends to its weight over the total. Each mode may appear once. A one-entry list draws every point from that mode but still records it.
+- `mram_torn_word_overrides` assigns a listed mode to an exact `program[N]` / `w[N]` or `erase[N]` / `e[N]` cut. Overrides participate in the per-kind allocation, so the remaining cuts are used to fill the other modes' shares. Flash profiles use the analogous `torn_word_overrides` mapping.
 - The string form (`mram_torn_word: untouched`) keeps its existing meaning: one mode for every cut, no per-point draw, and no new result fields.
 - Every listed mode is validated as if it were set alone: `uncorrectable` anywhere in the list is rejected under `evaluation_mode: state`, `durability_model: writeback`, or a backend without uncorrectable read-fault support.
 - The drawn mode is recorded on every non-control fault point result as `mram_torn_word`, and carried into each categorized failure (`failures[]`) and `fault_evidence[]` entry of the sweep summary, so an issue point names the outcome that produced it. Points whose fault type does not use torn words (for example `bit_corruption`) still record the mode the backend held for that point.
@@ -1874,6 +1911,39 @@ fault_sweep:
 ```
 
 `boot_cycles` runs the recovery boot N times. Between each boot, `boot_cycle_hook` runs a Python script that can write to NVM (simulating app confirmation). `expected_rollback_at_cycle` tells the `successful_rollback` invariant when rollback should complete.
+
+### Host stimulus pacing and reset tracking
+
+Setup scripts and Python boot-cycle hooks can queue point-local byte frames with
+the global `stimulus` object. A profile can provide default firmware counters:
+
+```yaml
+fault_sweep:
+  firmware_reset_symbol: system_reset
+  stimulus_tick_counter_symbol: scheduler_ticks
+  stimulus_scheduler_state_symbol: scheduler_running
+  setup_once_per_machine: true
+```
+
+`stimulus.queue_frame(peripheral, data, boot_index=1,
+idle_symbol="line_idle", quiet_gap=3, not_before_tick=20)` installs the idle
+hook only while that boot has pending work (or an unmatched response). With a
+tick-counter symbol, repeated idle-hook hits during one scheduler tick do not
+advance `quiet_gap`. The scheduler-state symbol gates delivery until its value
+is nonzero. Either default can be overridden per frame with `tick_counter` or
+`scheduler_gate`; `scheduler_running_value` selects a value other than nonzero.
+
+The configured firmware-reset symbol advances `stimulus.boot_index` even when
+the firmware requests a reset from inside `RunFor`, and sets
+`stimulus.previous_reset_kind` to `firmware_requested`. Queues, reports,
+`stimulus.once()` keys, and setup-once bookkeeping are cleared at the beginning
+of every fault point, so a cut cannot leak pending input into the next point.
+
+Setup-script Python, including CPU-hook callbacks installed by that script, can
+use `probe_memory.read_range(address, size)` or its `raw_read_range` alias.
+These helpers read the selected persistent-memory peripheral directly and do
+not perform a CPU access, so an uncorrectable word cannot fault the CPU thread.
+The same context exposes `raw_uncorrectable_words` and `raw_torn_words`.
 
 A hook script is a Python file with a `run(monitor)` function (or raw top-level statements executed in the hook namespace). Both `context["boot_role"]` (and top-level `boot_role`, `boot_phase`, `boot_generation`, `boot_source`, `is_computed_source`, `is_live_injection`, `preceding_cut`, `preceding_cuts`, `boot_reset_kind`, `boot_cycle`) and the Renode monitor variables (`$boot_phase`, `$boot_generation`, `$boot_source`, `$boot_reset_kind`, `$boot_cycle`, etc.) are populated before the hook executes:
 
@@ -4065,6 +4135,46 @@ security result inconclusive. Missing coverage for an enabled selector, and
 all runtime or infrastructure failures, remain fail-closed.
 
 For write/erase-style campaigns, a clean `PASS` also requires calibration coverage. If calibration never shows slot data movement, tardigrade treats the run as a failed setup rather than evidence that the bootloader is clean. The report records the authoritative coverage representation in `calibration.coverage.write_trace_source`; exact-only MRAM calibration reports `exact_mram_program_trace` instead of declaring coverage unavailable.
+
+### Known finding classes
+
+Profiles can classify distinct persistent failure states, including classes
+that fail the same checks:
+
+```yaml
+known_findings:
+  first_record_lost:
+    finding_codes: [RECORD_LOSS]
+    exactly_failed_checks: [records_survive]
+    none_failed_checks: [header_survives]
+    cut_index_ranges:
+      program: [2, 8]
+      erase:
+        - {start: 0, end: 1}
+    paths_after_cut:
+      unchanged: [head]
+      lost: ["record[0]"]
+    paths_after_repeat:
+      unchanged: [head]
+      lost: ["record[0]"]
+    written_values: [17]
+    boot_outcomes: [hard_fault, success]
+```
+
+`finding_codes` and the legacy `failed_checks` matcher retain their
+any-overlap behavior. `exactly_failed_checks` requires equality with the full
+observed check set, while `none_failed_checks` rejects a class if any listed
+check failed. Cut ranges are inclusive and qualified by `program` or `erase`.
+Path sets and written values are exact sets; `boot_outcomes` is the ordered
+outcome for every cycle, or it can be a mapping from zero-based cycle index to
+the required outcome. Finding codes in
+`invariant_violations[*].details.finding_code` participate automatically.
+
+Counts are by `state_identity`, so multiple cut points that reach the same
+persistent bytes count once. A state must match exactly one class. With
+`--fail-on-unclassified-findings`, an otherwise passing campaign fails if any
+state does not; the option never changes an existing `FAIL` or `INCONCLUSIVE`
+verdict into a pass.
 
 ### Finding validation stages
 

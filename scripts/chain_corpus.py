@@ -29,11 +29,29 @@ class ChainCorpusError(ValueError):
 
 class CorpusSizeLimitError(ChainCorpusError):
     def __init__(self, protected_count: int, max_entries: int, summary: Dict[str, Any]):
-        super().__init__(
+        message = (
             "merge refused: {} protected entries exceed max_entries {}; "
-            "raise max_entries to at least {}".format(protected_count, max_entries, protected_count)
+            "raise max_entries to at least {}".format(
+                protected_count, max_entries, protected_count
+            )
         )
+        super().__init__(message)
+        self.protected_count = protected_count
+        self.max_entries = max_entries
         self.summary = summary
+        self.report = {
+            "status": "refused",
+            "added": [],
+            "retired": [],
+            "kept": [],
+            "refused": [{
+                "rule": "protected_entries_exceed_max_entries",
+                "protected_count": protected_count,
+                "max_entries": max_entries,
+                "reason": message,
+            }],
+            "merge_summary": summary,
+        }
 
 
 class CorpusPublishRefused(ChainCorpusError):
@@ -757,6 +775,27 @@ def publish_deltas(
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """Merge shard deltas after enforcing working-corpus history invariants."""
     base = normalize_corpus(dict(working))
+    # ``load_corpus(..., seeds=...)`` adds configured, unresolved seeds to the
+    # delta base without writing them to the working file. Recreate that same
+    # view before comparing the two. Only unresolved point-id seeds are
+    # imported; keyed corpus history must still come from the working file.
+    imported_seed_ids = {
+        seed_id
+        for section in ("entries", "retired")
+        for entry in base[section]
+        for seed_id in _entry_seed_ids(entry)
+    }
+    if deltas:
+        first_delta_base = normalize_corpus(dict(deltas[0].get("base") or {}))
+        for entry in first_delta_base["entries"]:
+            if (
+                entry.get("point_ids")
+                and "seed" in entry.get("purposes", ())
+                and entry["id"] not in imported_seed_ids
+            ):
+                base["entries"].append(copy.deepcopy(entry))
+                imported_seed_ids.add(entry["id"])
+        base = normalize_corpus(base)
     refusals: List[Dict[str, Any]] = []
     for index, delta in enumerate(deltas):
         delta_base = normalize_corpus(dict(delta.get("base") or {}))
@@ -807,6 +846,21 @@ def publish_deltas(
     before = {entry["id"]: entry for entry in base["entries"]}
     after = {entry["id"]: entry for entry in merged["entries"]}
 
+    rekeyed_entry_ids: Dict[str, str] = {}
+    rekeyed_seeds: Dict[str, str] = {}
+    for delta in deltas:
+        for record in delta.get("replay_records") or ():
+            old_id = str(record.get("entry_id") or "")
+            resolved_keys = record.get("resolved_keys")
+            old_entry = before.get(old_id)
+            if not resolved_keys or old_entry is None:
+                continue
+            resolved_id = entry_id(resolved_keys)
+            if resolved_id != old_id:
+                rekeyed_entry_ids[old_id] = resolved_id
+                for seed_id in _entry_seed_ids(old_entry):
+                    rekeyed_seeds[seed_id] = resolved_id
+
     for chain_id, entry in before.items():
         if entry.get("ever_passed") and (
             chain_id not in after or not after[chain_id].get("ever_passed")
@@ -815,6 +869,45 @@ def publish_deltas(
                 "rule": "ever_passed_history",
                 "entry_id": chain_id,
                 "reason": "merge would drop or re-key a chain that passed before",
+            })
+
+    for chain_id, entry in before.items():
+        protected_purposes = sorted(
+            _SIZE_PROTECTED_PURPOSES.intersection(entry.get("purposes") or ())
+        )
+        if not protected_purposes or chain_id in after:
+            continue
+        resolved_id = rekeyed_entry_ids.get(chain_id)
+        resolved = after.get(resolved_id or "")
+        if resolved is not None and set(protected_purposes).issubset(
+            resolved.get("purposes") or ()
+        ):
+            continue
+        # Deduplication can transfer a protected contribution without a
+        # replay re-key. Recognize the contribution owner before calling it a
+        # removal.
+        contribution_owner = None
+        signature = entry.get("signature")
+        state_identity = entry.get("state_identity")
+        coverage_signature = entry.get("coverage_signature")
+        for candidate in after.values():
+            if not set(protected_purposes).issubset(candidate.get("purposes") or ()):
+                continue
+            if signature and state_identity and (
+                candidate.get("signature") == signature
+                and candidate.get("state_identity") == state_identity
+            ):
+                contribution_owner = candidate
+                break
+            if coverage_signature and candidate.get("coverage_signature") == coverage_signature:
+                contribution_owner = candidate
+                break
+        if contribution_owner is None:
+            refusals.append({
+                "rule": "protected_purpose_history",
+                "entry_id": chain_id,
+                "purposes": protected_purposes,
+                "reason": "merge would retire or remove a protected corpus chain",
             })
 
     required_seed_ids: Dict[str, str] = {}
@@ -837,11 +930,24 @@ def publish_deltas(
                 "reason": "resolved seed is absent under the chain ID produced by its keys",
             })
 
+    rekeyed_source_ids = {
+        source_id
+        for source_id, target_id in rekeyed_entry_ids.items()
+        if target_id in after and _entry_seed_ids(before[source_id])
+    }
+    rekeyed_target_ids = {
+        target_id for target_id in rekeyed_seeds.values() if target_id in after
+    }
     report = {
         "status": "refused" if refusals else "published",
-        "added": sorted(set(after) - set(before)),
-        "retired": sorted(set(before) - set(after)),
+        "added": sorted(set(after) - set(before) - rekeyed_target_ids),
+        "retired": sorted(set(before) - set(after) - rekeyed_source_ids),
         "kept": sorted(set(before) & set(after)),
+        "rekeyed_seeds": [
+            {"seed_id": seed_id, "entry_id": target_id}
+            for seed_id, target_id in sorted(rekeyed_seeds.items())
+            if target_id in after
+        ],
         "refused": refusals,
         "merge_summary": merge_summary,
     }

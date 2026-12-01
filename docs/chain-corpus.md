@@ -104,7 +104,13 @@ If the protected entries together exceed `max_entries`, the update is refused an
 tardigrade corpus: merge refused: 6 protected entries exceed max_entries 4; raise max_entries to at least 6
 ```
 
-`tardigrade corpus merge` exits with status 2 and leaves the output files unchanged. An unsharded audit leaves the corpus file unchanged, sets `summary.chain_corpus.refused` to the message, and fails with `FAIL -- chain corpus merge refused: ...`. A shard audit writes its delta even when its replay-only summary exceeds the limit. The combined merge applies the limit.
+`tardigrade corpus merge` exits with status 1 and leaves the corpus output
+unchanged. With `--summary` (or `--report`), it still writes a structured
+refusal containing the `protected_entries_exceed_max_entries` rule. An
+unsharded audit leaves the corpus file unchanged, sets
+`summary.chain_corpus.refused` to the message, and fails with `FAIL -- chain
+corpus merge refused: ...`. A shard audit writes its delta even when its
+replay-only summary exceeds the limit. The combined merge applies the limit.
 
 Protection grows with the number of seed and boundary entries kept in the corpus, not with the number of states one run explores. Each run's own boundary candidates compete for the free slots.
 
@@ -135,7 +141,11 @@ corpus:
     - "e[2], w[9]"
 ```
 
-The numeric IDs are used only for the initial import. The corpus keeps the seed ID with the resolved entry, so the seed can stay in the profile while later builds resolve the stored keys. Retirement also retains the seed ID.
+The numeric IDs are used only for the initial import. The corpus keeps the seed
+ID with the resolved entry, so the seed can stay in the profile while later
+builds resolve the stored keys. Publication refuses to retire or remove an
+entry carrying a `seed` or `boundary` purpose merely because replay reported it
+as `not_found` repeatedly.
 
 ## Shards and merge
 
@@ -149,8 +159,16 @@ Set `replay_shard: all` when every independently scheduled shard must check the 
 tardigrade corpus merge \
   results/recovery-chains.yaml.shard-0.delta.yaml \
   results/recovery-chains.yaml.shard-1.delta.yaml \
+  --working results/recovery-chains.yaml \
+  --summary results/recovery-chains.publish.json \
   --output results/recovery-chains.yaml
 ```
+
+`--working` enables guarded publication: every delta must match the complete
+working corpus and list its replay entries. Configured unresolved seeds are
+imported into both views before that comparison. The JSON summary lists a seed
+that resolves to its firmware-keyed chain under `rekeyed_seeds`, not `added`.
+Any refusal leaves `--output` unchanged and records its rule in the summary.
 
 The delta merge applies the same selection, deduplication, retention, and
 ordering as an unsharded run. If your profile overrides the limits, pass

@@ -69,6 +69,7 @@ ${TORN_WORD}                   fixed
 ${TORN_WORD_SEED}              0
 ${TORN_WORD_CHOICES}           ${EMPTY}
 ${TORN_WORD_EXPLICIT}          false
+${TORN_WORD_POINT_MODES_B64}   ${EMPTY}
 ${MARGINAL_OPERATIONS_B64}     ${EMPTY}
 ${INCLUDE_ERASE_FAULT_POINTS}    false
 ${TRACE_REPLAY_CROSS_CHECK_EVERY}    100
@@ -91,6 +92,8 @@ ${VBAT_PRESENT}                ${EMPTY}
 ${ZERO_POINT_EXECUTE_CONTROL}  false
 ${BOOT_CYCLE_HOOK}            ${EMPTY}
 ${FIRMWARE_RESET_SYMBOL}      ${EMPTY}
+${STIMULUS_TICK_COUNTER_SYMBOL}      ${EMPTY}
+${STIMULUS_SCHEDULER_STATE_SYMBOL}   ${EMPTY}
 ${SETUP_ONCE_PER_MACHINE}     false
 ${EXPECTED_ROLLBACK_AT_CYCLE}    ${EMPTY}
 ${SUCCESS_IMAGE_HASH}          false
@@ -325,6 +328,7 @@ Run Runtime Fault Point
     Execute Command    $torn_word_seed="${TORN_WORD_SEED}"
     Execute Command    $torn_word_choices="${TORN_WORD_CHOICES}"
     Execute Command    $torn_word_explicit="${TORN_WORD_EXPLICIT}"
+    Execute Command    $torn_word_point_modes_b64="${TORN_WORD_POINT_MODES_B64}"
     Execute Command    $marginal_operations_b64="${MARGINAL_OPERATIONS_B64}"
     Execute Command    $include_erase_fault_points="${INCLUDE_ERASE_FAULT_POINTS}"
     Execute Command    $trace_replay_cross_check_every="${TRACE_REPLAY_CROSS_CHECK_EVERY}"
@@ -342,6 +346,8 @@ Run Runtime Fault Point
     Execute Command    $zero_point_execute_control="${ZERO_POINT_EXECUTE_CONTROL}"
     Run Keyword If    '${BOOT_CYCLE_HOOK}' != ''    Execute Command    $boot_cycle_hook="${BOOT_CYCLE_HOOK}"
     Execute Command    $firmware_reset_symbol="${FIRMWARE_RESET_SYMBOL}"
+    Execute Command    $stimulus_tick_counter_symbol="${STIMULUS_TICK_COUNTER_SYMBOL}"
+    Execute Command    $stimulus_scheduler_state_symbol="${STIMULUS_SCHEDULER_STATE_SYMBOL}"
     Execute Command    $setup_once_per_machine="${SETUP_ONCE_PER_MACHINE}"
     Run Keyword If    '${EXPECTED_ROLLBACK_AT_CYCLE}' != ''    Execute Command    $expected_rollback_at_cycle=${EXPECTED_ROLLBACK_AT_CYCLE}
     Execute Command    $success_image_hash="${SUCCESS_IMAGE_HASH}"

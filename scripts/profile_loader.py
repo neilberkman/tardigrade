@@ -302,6 +302,45 @@ def _parse_torn_word(value: Any) -> Tuple[str, Tuple[Tuple[str, int], ...]]:
     return choices[0][0], tuple(choices)
 
 
+def _parse_torn_word_overrides(
+    value: Any,
+    *,
+    field: str,
+    valid_modes: set[str],
+) -> Dict[Tuple[str, int], str]:
+    """Parse ``program[N]`` / ``erase[N]`` per-cut mode overrides."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ProfileError("{} must be a mapping of cut selectors to modes".format(field))
+    parsed: Dict[Tuple[str, int], str] = {}
+    selector_re = re.compile(r"^(program|write|w|erase|e)\[(\d+)\]$")
+    for raw_selector, raw_mode in value.items():
+        selector = str(raw_selector).strip().lower()
+        match = selector_re.match(selector)
+        if match is None:
+            raise ProfileError(
+                "{} selector {!r} must be program[N], w[N], erase[N], or e[N]".format(
+                    field, raw_selector
+                )
+            )
+        mode = str(raw_mode).strip().lower()
+        if mode not in valid_modes:
+            raise ProfileError(
+                "Invalid {} mode {!r}. Valid: {}".format(
+                    field, raw_mode, sorted(valid_modes)
+                )
+            )
+        kind = "erase" if match.group(1) in ("erase", "e") else "program"
+        key = (kind, int(match.group(2)))
+        if key in parsed:
+            raise ProfileError(
+                "{} lists {}[{}] more than once".format(field, kind, key[1])
+            )
+        parsed[key] = mode
+    return parsed
+
+
 def _read_repl_tree_text(path: Path, _seen: Optional[set[Path]] = None) -> str:
     if _seen is None:
         _seen = set()
@@ -2694,6 +2733,8 @@ class FaultSweepConfig:
         "boot_cycles",
         "boot_cycle_hook",
         "firmware_reset_symbol",
+        "stimulus_tick_counter_symbol",
+        "stimulus_scheduler_state_symbol",
         "setup_once_per_machine",
         "_raw_boot_cycle_hook",
         "_resolved_boot_cycle_hook",
@@ -2731,10 +2772,12 @@ class FaultSweepConfig:
         "mram_torn_word_explicit",
         "mram_torn_word_seed",
         "mram_torn_word_choices",
+        "mram_torn_word_overrides",
         "torn_word",
         "torn_word_explicit",
         "torn_word_seed",
         "torn_word_choices",
+        "torn_word_overrides",
         "include_erase_fault_points",
         "require_planned_points_per_kind",
         "points",
@@ -2764,6 +2807,8 @@ class FaultSweepConfig:
         boot_cycles: int = 1,
         boot_cycle_hook: Optional[str] = None,
         firmware_reset_symbol: Optional[str] = None,
+        stimulus_tick_counter_symbol: Optional[str] = None,
+        stimulus_scheduler_state_symbol: Optional[str] = None,
         setup_once_per_machine: bool = False,
         vtor_settle_iters: int = 0,
         tracking_start_address: int = 0,
@@ -2800,9 +2845,11 @@ class FaultSweepConfig:
         mram_torn_word: Any = "half",
         mram_torn_word_explicit: bool = False,
         mram_torn_word_seed: int = 0,
+        mram_torn_word_overrides: Any = None,
         torn_word: Any = "fixed",
         torn_word_explicit: bool = False,
         torn_word_seed: int = 0,
+        torn_word_overrides: Any = None,
         include_erase_fault_points: bool = False,
         require_planned_points_per_kind: bool = False,
         points: Optional[List[Tuple[int, str]]] = None,
@@ -2960,6 +3007,16 @@ class FaultSweepConfig:
         self.firmware_reset_symbol = (
             str(firmware_reset_symbol).strip() if firmware_reset_symbol else None
         )
+        self.stimulus_tick_counter_symbol = (
+            str(stimulus_tick_counter_symbol).strip()
+            if stimulus_tick_counter_symbol
+            else None
+        )
+        self.stimulus_scheduler_state_symbol = (
+            str(stimulus_scheduler_state_symbol).strip()
+            if stimulus_scheduler_state_symbol
+            else None
+        )
         self.setup_once_per_machine = bool(setup_once_per_machine)
         self._raw_boot_cycle_hook = self.boot_cycle_hook
         self._resolved_boot_cycle_hook = self.boot_cycle_hook
@@ -3072,6 +3129,29 @@ class FaultSweepConfig:
                 "fault_sweep.mram_torn_word_seed must be between 0 and 0xFFFFFFFF"
             )
         self.mram_torn_word_seed = parsed_seed
+        self.mram_torn_word_overrides = _parse_torn_word_overrides(
+            mram_torn_word_overrides,
+            field="fault_sweep.mram_torn_word_overrides",
+            valid_modes=VALID_MRAM_TORN_WORD_MODES,
+        )
+        configured_mram_modes = {
+            mode for mode, _weight in self.mram_torn_word_choices
+        } or {self.mram_torn_word}
+        unavailable_mram_overrides = sorted(
+            set(self.mram_torn_word_overrides.values()) - configured_mram_modes
+        )
+        if unavailable_mram_overrides:
+            raise ProfileError(
+                "fault_sweep.mram_torn_word_overrides uses mode(s) not present in "
+                "fault_sweep.mram_torn_word: {}".format(
+                    ", ".join(unavailable_mram_overrides)
+                )
+            )
+        if self.mram_torn_word_overrides and not self.mram_torn_word_choices:
+            raise ProfileError(
+                "fault_sweep.mram_torn_word_overrides requires the list form of "
+                "fault_sweep.mram_torn_word"
+            )
         self.torn_word, self.torn_word_choices = _parse_torn_word(torn_word)
         self.torn_word_explicit = bool(torn_word_explicit)
         if self.torn_word_explicit and (
@@ -3098,6 +3178,29 @@ class FaultSweepConfig:
                 "fault_sweep.torn_word_seed requires fault_sweep.torn_word"
             )
         self.torn_word_seed = parsed_torn_seed
+        self.torn_word_overrides = _parse_torn_word_overrides(
+            torn_word_overrides,
+            field="fault_sweep.torn_word_overrides",
+            valid_modes=VALID_TORN_WORD_MODES,
+        )
+        configured_flash_modes = {
+            mode for mode, _weight in self.torn_word_choices
+        } or {self.torn_word}
+        unavailable_flash_overrides = sorted(
+            set(self.torn_word_overrides.values()) - configured_flash_modes
+        )
+        if unavailable_flash_overrides:
+            raise ProfileError(
+                "fault_sweep.torn_word_overrides uses mode(s) not present in "
+                "fault_sweep.torn_word: {}".format(
+                    ", ".join(unavailable_flash_overrides)
+                )
+            )
+        if self.torn_word_overrides and not self.torn_word_choices:
+            raise ProfileError(
+                "fault_sweep.torn_word_overrides requires the list form of "
+                "fault_sweep.torn_word"
+            )
         self.include_erase_fault_points = bool(include_erase_fault_points)
         self.require_planned_points_per_kind = bool(require_planned_points_per_kind)
         self.points = list(points) if points is not None else None
@@ -5012,6 +5115,12 @@ class ProfileConfig:
             "MAX_WRITES_CAP:{}".format(fs.max_writes_cap),
             "BOOT_CYCLES:{}".format(fs.boot_cycles),
             "FIRMWARE_RESET_SYMBOL:{}".format(fs.firmware_reset_symbol or ""),
+            "STIMULUS_TICK_COUNTER_SYMBOL:{}".format(
+                fs.stimulus_tick_counter_symbol or ""
+            ),
+            "STIMULUS_SCHEDULER_STATE_SYMBOL:{}".format(
+                fs.stimulus_scheduler_state_symbol or ""
+            ),
             "SETUP_ONCE_PER_MACHINE:{}".format(
                 "true" if fs.setup_once_per_machine else "false"
             ),
@@ -6895,6 +7004,20 @@ def _parse_fault_sweep(
             raise ProfileError(
                 "fault_sweep.firmware_reset_symbol: expected non-empty symbol"
             )
+    stimulus_tick_counter_symbol = raw.get("stimulus_tick_counter_symbol")
+    if stimulus_tick_counter_symbol is not None:
+        stimulus_tick_counter_symbol = str(stimulus_tick_counter_symbol).strip()
+        if not stimulus_tick_counter_symbol:
+            raise ProfileError(
+                "fault_sweep.stimulus_tick_counter_symbol: expected non-empty symbol"
+            )
+    stimulus_scheduler_state_symbol = raw.get("stimulus_scheduler_state_symbol")
+    if stimulus_scheduler_state_symbol is not None:
+        stimulus_scheduler_state_symbol = str(stimulus_scheduler_state_symbol).strip()
+        if not stimulus_scheduler_state_symbol:
+            raise ProfileError(
+                "fault_sweep.stimulus_scheduler_state_symbol: expected non-empty symbol"
+            )
     expected_rollback_at_cycle = raw.get("expected_rollback_at_cycle")
     if expected_rollback_at_cycle is not None:
         expected_rollback_at_cycle = int(expected_rollback_at_cycle)
@@ -7047,6 +7170,8 @@ def _parse_fault_sweep(
         boot_cycles=boot_cycles,
         boot_cycle_hook=resolved_boot_cycle_hook,
         firmware_reset_symbol=firmware_reset_symbol,
+        stimulus_tick_counter_symbol=stimulus_tick_counter_symbol,
+        stimulus_scheduler_state_symbol=stimulus_scheduler_state_symbol,
         setup_once_per_machine=_parse_bool(
             raw.get("setup_once_per_machine", False),
             "fault_sweep.setup_once_per_machine",
@@ -7117,9 +7242,11 @@ def _parse_fault_sweep(
         mram_torn_word=raw.get("mram_torn_word", "half"),
         mram_torn_word_explicit="mram_torn_word" in raw,
         mram_torn_word_seed=raw.get("mram_torn_word_seed", 0),
+        mram_torn_word_overrides=raw.get("mram_torn_word_overrides"),
         torn_word=raw.get("torn_word", "fixed"),
         torn_word_explicit="torn_word" in raw,
         torn_word_seed=raw.get("torn_word_seed", 0),
+        torn_word_overrides=raw.get("torn_word_overrides"),
         include_erase_fault_points=_parse_bool(
             raw.get("include_erase_fault_points", False),
             "fault_sweep.include_erase_fault_points",
@@ -9452,6 +9579,88 @@ def _parse_target_source(raw: Optional[Any]) -> Optional[TargetSourceConfig]:
     return TargetSourceConfig(revision, name=name, repository=repository)
 
 
+def _known_finding_string_list(value: Any, context: str) -> List[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and item.strip() for item in value
+    ):
+        raise ProfileError(context + ": expected strings")
+    return sorted(set(item.strip() for item in value))
+
+
+def _known_finding_cut_ranges(value: Any, context: str) -> Dict[str, List[Dict[str, int]]]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ProfileError(context + ": expected operation-kind mapping")
+    aliases = {"w": "program", "write": "program", "e": "erase"}
+    parsed: Dict[str, List[Dict[str, int]]] = {}
+    for raw_kind, raw_ranges in value.items():
+        kind = aliases.get(str(raw_kind).strip().lower(), str(raw_kind).strip().lower())
+        if kind not in {"program", "erase"}:
+            raise ProfileError(context + ": operation kind must be program or erase")
+        ranges = raw_ranges
+        if isinstance(ranges, (int, dict)):
+            ranges = [ranges]
+        elif (
+            isinstance(ranges, list) and len(ranges) == 2
+            and all(isinstance(item, int) and not isinstance(item, bool) for item in ranges)
+        ):
+            ranges = [ranges]
+        if not isinstance(ranges, list) or not ranges:
+            raise ProfileError(context + "." + kind + ": expected a non-empty range list")
+        normalized: List[Dict[str, int]] = []
+        for item in ranges:
+            if isinstance(item, bool):
+                raise ProfileError(context + "." + kind + ": invalid boolean range")
+            if isinstance(item, int):
+                start = end = item
+            elif isinstance(item, list) and len(item) == 2:
+                start, end = item
+            elif isinstance(item, dict):
+                start = item.get("start", item.get("min"))
+                end = item.get("end", item.get("max"))
+            else:
+                raise ProfileError(context + "." + kind + ": invalid cut-index range")
+            if (
+                isinstance(start, bool) or isinstance(end, bool)
+                or not isinstance(start, int) or not isinstance(end, int)
+                or start < 0 or end < start
+            ):
+                raise ProfileError(
+                    context + "." + kind + ": range must be non-negative start <= end"
+                )
+            normalized.append({"start": start, "end": end})
+        parsed[kind] = normalized
+    return parsed
+
+
+def _known_finding_paths(value: Any, context: str) -> Dict[str, List[str]]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ProfileError(context + ": expected mapping")
+    unknown = sorted(set(value) - {"unchanged", "lost", "unchanged_paths", "lost_paths"})
+    if unknown:
+        raise ProfileError(context + ": unknown field(s): " + ", ".join(unknown))
+    parsed: Dict[str, List[str]] = {}
+    for canonical, aliases in (
+        ("unchanged", ("unchanged", "unchanged_paths")),
+        ("lost", ("lost", "lost_paths")),
+    ):
+        supplied = [value[key] for key in aliases if key in value]
+        if len(supplied) > 1:
+            raise ProfileError(context + ": duplicate " + canonical + " matcher")
+        if supplied:
+            parsed[canonical] = _known_finding_string_list(
+                supplied[0], context + "." + canonical
+            )
+    return parsed
+
+
 def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
     if raw is None:
         return []
@@ -9475,7 +9684,17 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
         context = "known_findings[{}]".format(index)
         if not isinstance(entry, dict):
             raise ProfileError(context + ": expected mapping")
-        unknown = sorted(set(entry) - {"name", "finding_codes", "failed_checks"})
+        allowed = {
+            "name", "finding_codes", "failed_checks",
+            "exactly_failed_checks", "exact_failed_checks", "failed_checks_exact",
+            "failed_checks_exactly",
+            "none_failed_checks", "excluded_failed_checks", "failed_checks_none",
+            "cut_index_ranges", "cut_index_range", "cut_ranges", "cut_indices",
+            "paths_after_cut", "paths_after_repeat", "paths",
+            "unchanged_paths", "lost_paths", "written_values",
+            "boot_outcomes", "cycle_boot_outcomes", "cycle_outcomes",
+        }
+        unknown = sorted(set(entry) - allowed)
         if unknown:
             raise ProfileError(context + ": unknown field(s): " + ", ".join(unknown))
         name = str(entry.get("name") or "").strip()
@@ -9484,18 +9703,151 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
         if name in names:
             raise ProfileError("known_findings: duplicate name {!r}".format(name))
         names.add(name)
-        matchers: Dict[str, List[str]] = {}
-        for field in ("finding_codes", "failed_checks"):
-            values = entry.get(field) or []
-            if isinstance(values, str):
+        matchers: Dict[str, Any] = {}
+        matchers["finding_codes"] = _known_finding_string_list(
+            entry.get("finding_codes"), context + ".finding_codes"
+        )
+        failed_checks_value = entry.get("failed_checks")
+        structured_failed_checks: Dict[str, Any] = {}
+        if isinstance(failed_checks_value, dict):
+            failed_unknown = sorted(
+                set(failed_checks_value) - {"any", "exact", "exactly", "none"}
+            )
+            if failed_unknown:
+                raise ProfileError(
+                    context + ".failed_checks: unknown field(s): "
+                    + ", ".join(failed_unknown)
+                )
+            structured_failed_checks = failed_checks_value
+            failed_checks_value = structured_failed_checks.get("any")
+        matchers["failed_checks"] = _known_finding_string_list(
+            failed_checks_value, context + ".failed_checks"
+        )
+        for canonical, aliases in (
+            ("exactly_failed_checks", (
+                "exactly_failed_checks", "exact_failed_checks", "failed_checks_exact",
+                "failed_checks_exactly",
+            )),
+            ("none_failed_checks", (
+                "none_failed_checks", "excluded_failed_checks", "failed_checks_none"
+            )),
+        ):
+            structured_keys = (
+                ("exact", "exactly")
+                if canonical == "exactly_failed_checks" else ("none",)
+            )
+            supplied = [entry[key] for key in aliases if key in entry]
+            supplied.extend(
+                structured_failed_checks[key]
+                for key in structured_keys if key in structured_failed_checks
+            )
+            if len(supplied) > 1:
+                raise ProfileError(context + ": duplicate " + canonical + " matcher")
+            if supplied:
+                matchers[canonical] = _known_finding_string_list(
+                    supplied[0], context + "." + canonical
+                )
+        range_values = [
+            entry[key] for key in (
+                "cut_index_ranges", "cut_index_range", "cut_ranges", "cut_indices"
+            )
+            if key in entry
+        ]
+        if len(range_values) > 1:
+            raise ProfileError(context + ": duplicate cut-index range matcher")
+        if range_values:
+            matchers["cut_index_ranges"] = _known_finding_cut_ranges(
+                range_values[0], context + ".cut_index_ranges"
+            )
+        path_matchers: Dict[str, Dict[str, List[str]]] = {}
+        paths = entry.get("paths")
+        if paths is not None:
+            if not isinstance(paths, dict):
+                raise ProfileError(context + ".paths: expected mapping")
+            path_unknown = sorted(set(paths) - {"after_cut", "after_repeat"})
+            if path_unknown:
+                raise ProfileError(
+                    context + ".paths: unknown field(s): " + ", ".join(path_unknown)
+                )
+            for stage in ("after_cut", "after_repeat"):
+                if stage in paths:
+                    path_matchers[stage] = _known_finding_paths(
+                        paths[stage], context + ".paths." + stage
+                    )
+        for stage in ("after_cut", "after_repeat"):
+            key = "paths_" + stage
+            if key in entry:
+                if stage in path_matchers:
+                    raise ProfileError(context + ": duplicate " + key + " matcher")
+                path_matchers[stage] = _known_finding_paths(
+                    entry[key], context + "." + key
+                )
+        for disposition in ("unchanged", "lost"):
+            key = disposition + "_paths"
+            if key not in entry:
+                continue
+            value = entry[key]
+            if isinstance(value, dict):
+                for stage, stage_values in value.items():
+                    if stage not in {"after_cut", "after_repeat"}:
+                        raise ProfileError(context + "." + key + ": invalid stage")
+                    stage_matcher = path_matchers.setdefault(stage, {})
+                    if disposition in stage_matcher:
+                        raise ProfileError(context + ": duplicate path matcher")
+                    stage_matcher[disposition] = _known_finding_string_list(
+                        stage_values, context + "." + key + "." + stage
+                    )
+            else:
+                stage_matcher = path_matchers.setdefault("after_cut", {})
+                if disposition in stage_matcher:
+                    raise ProfileError(context + ": duplicate path matcher")
+                stage_matcher[disposition] = _known_finding_string_list(
+                    value, context + "." + key
+                )
+        for stage, values in path_matchers.items():
+            if values:
+                matchers["paths_" + stage] = values
+        if "written_values" in entry:
+            values = entry["written_values"]
+            if not isinstance(values, list):
                 values = [values]
-            if not isinstance(values, list) or not all(
-                isinstance(value, str) and value.strip() for value in values
-            ):
-                raise ProfileError(context + "." + field + ": expected strings")
-            matchers[field] = sorted(set(value.strip() for value in values))
-        if not matchers["finding_codes"] and not matchers["failed_checks"]:
-            raise ProfileError(context + ": requires finding_codes or failed_checks")
+            matchers["written_values"] = values
+        outcome_values = [
+            entry[key] for key in (
+                "boot_outcomes", "cycle_boot_outcomes", "cycle_outcomes"
+            ) if key in entry
+        ]
+        if len(outcome_values) > 1:
+            raise ProfileError(context + ": duplicate boot-outcome matcher")
+        if outcome_values:
+            values = outcome_values[0]
+            if isinstance(values, list):
+                if not all(isinstance(value, str) and value.strip() for value in values):
+                    raise ProfileError(context + ".boot_outcomes: expected strings")
+                matchers["boot_outcomes"] = [value.strip() for value in values]
+            elif isinstance(values, dict):
+                normalized_outcomes: Dict[str, str] = {}
+                for cycle, outcome in values.items():
+                    try:
+                        cycle_index = int(cycle)
+                    except (TypeError, ValueError):
+                        raise ProfileError(context + ".boot_outcomes: invalid cycle")
+                    if cycle_index < 0 or not isinstance(outcome, str) or not outcome.strip():
+                        raise ProfileError(context + ".boot_outcomes: invalid cycle outcome")
+                    normalized_outcomes[str(cycle_index)] = outcome.strip()
+                matchers["boot_outcomes"] = normalized_outcomes
+            else:
+                raise ProfileError(context + ".boot_outcomes: expected list or mapping")
+        precise_matcher_keys = {
+            "exactly_failed_checks", "none_failed_checks", "cut_index_ranges",
+            "paths_after_cut", "paths_after_repeat", "written_values",
+            "boot_outcomes",
+        }
+        if not (
+            matchers["finding_codes"] or matchers["failed_checks"]
+            or precise_matcher_keys.intersection(matchers)
+        ):
+            raise ProfileError(context + ": requires at least one matcher")
         parsed.append({"name": name, **matchers})
     return parsed
 
@@ -10782,7 +11134,8 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "fault_types",
         "evaluation_mode", "sweep_strategy", "sweep_hash_bypass_symbols",
         "progress_stall_timeout_s", "boot_cycles", "boot_cycle_hook",
-        "firmware_reset_symbol", "setup_once_per_machine",
+        "firmware_reset_symbol", "stimulus_tick_counter_symbol",
+        "stimulus_scheduler_state_symbol", "setup_once_per_machine",
         "vtor_settle_iters",
         "tracking_start_address", "recovery_tracking_start_address", "calibration_stop",
         "expected_rollback_at_cycle", "phase2_fault", "hook_fault",
@@ -10797,8 +11150,10 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "rc_injection_config",
         "mram_torn_word",
         "mram_torn_word_seed",
+        "mram_torn_word_overrides",
         "torn_word",
         "torn_word_seed",
+        "torn_word_overrides",
         "include_erase_fault_points",
         "require_planned_points_per_kind",
         "points",
@@ -12439,6 +12794,12 @@ def main() -> int:
         "max_step_limit": profile.fault_sweep.max_step_limit,
         "boot_cycles": profile.fault_sweep.boot_cycles,
         "firmware_reset_symbol": profile.fault_sweep.firmware_reset_symbol,
+        "stimulus_tick_counter_symbol": (
+            profile.fault_sweep.stimulus_tick_counter_symbol
+        ),
+        "stimulus_scheduler_state_symbol": (
+            profile.fault_sweep.stimulus_scheduler_state_symbol
+        ),
         "setup_once_per_machine": profile.fault_sweep.setup_once_per_machine,
         "calibration_time_slice": profile.fault_sweep.calibration_time_slice,
         "phase1_time_slice": profile.fault_sweep.phase1_time_slice,

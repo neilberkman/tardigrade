@@ -6,6 +6,7 @@ post-sweep reporting and region enrichment logic.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -62,6 +63,21 @@ from read_fault_translation import (
 from recovery_coverage import summarize_recovery_coverage
 from report_points import annotate_point_ids, point_label
 from verdicts import expectation_requires_findings, is_exploratory_expectation
+
+
+def apply_unclassified_finding_policy(verdict: str, unclassified: int) -> str:
+    """Make a verdict stricter when unclassified findings remain.
+
+    The policy is intentionally monotonic: enabling the command-line guard
+    cannot turn an existing failure or incomplete campaign into a pass.
+    """
+    if int(unclassified or 0) <= 0:
+        return verdict
+    if str(verdict or "").strip().upper().startswith("PASS"):
+        return "FAIL -- {} unclassified finding state(s)".format(
+            int(unclassified)
+        )
+    return verdict
 
 
 def ownership_assessment(plan: Any) -> Tuple[bool, str]:
@@ -248,6 +264,12 @@ def categorize_failure(
         "phase": phase,
         "position_pct": round(pct * 100, 2),
     }
+    recovery_search = result.get("recovery_state_search")
+    state_identity = result.get("state_identity")
+    if not state_identity and isinstance(recovery_search, dict):
+        state_identity = recovery_search.get("state_identity")
+    if state_identity:
+        payload["state_identity"] = str(state_identity)
     op_kind = result.get("operation_kind") or operation_kind_for_fault_type(
         result.get("fault_type")
     )
@@ -459,15 +481,27 @@ def summarize_known_findings(
     counts = {str(item["name"]): 0 for item in classes}
     rows_by_state: Dict[str, List[Dict[str, Any]]] = {}
     failure_states: set[str] = set()
+    point_states: Dict[str, str] = {}
+
+    def intrinsic_state_id(row: Dict[str, Any]) -> Optional[str]:
+        search = row.get("recovery_state_search") or {}
+        value = row.get("state_identity") or (
+            search.get("state_identity") if isinstance(search, dict) else None
+        )
+        return str(value) if value else None
 
     def state_id(row: Dict[str, Any]) -> str:
-        search = row.get("recovery_state_search") or {}
-        return str(
-            row.get("point_id")
-            or search.get("state_identity")
-            or point_label(row)
-        )
+        intrinsic = intrinsic_state_id(row)
+        if intrinsic:
+            return intrinsic
+        point = str(row.get("point_id") or point_label(row))
+        return point_states.get(point, point)
 
+    for row in results:
+        intrinsic = intrinsic_state_id(row)
+        point = str(row.get("point_id") or point_label(row))
+        if intrinsic:
+            point_states[point] = intrinsic
     for row in results:
         rows_by_state.setdefault(state_id(row), []).append(row)
     for row in failures:
@@ -479,6 +513,10 @@ def summarize_known_findings(
             row.get("finding_codes")
             or row.get("finding_class")
             or row.get("effective_failed_checks")
+            or row.get("invariant_violations")
+            or row.get("semantic_assertion_failures")
+            or row.get("semantic_observation_failures")
+            or row.get("metadata_delta_violations")
             or any(
                 isinstance(evidence, dict)
                 and (
@@ -492,29 +530,238 @@ def summarize_known_findings(
         ):
             candidate_states.add(identity)
 
+    def add_codes_and_checks(
+        row: Dict[str, Any], codes: set[str], checks: set[str]
+    ) -> None:
+        codes.update(str(value) for value in (row.get("finding_codes") or ()))
+        if row.get("finding_class"):
+            codes.add(str(row["finding_class"]))
+        for failed in row.get("effective_failed_checks") or ():
+            if isinstance(failed, dict) and failed.get("name"):
+                checks.add(str(failed["name"]))
+            elif failed:
+                checks.add(str(failed))
+        for field in (
+            "invariant_violations",
+            "semantic_assertion_failures",
+            "semantic_observation_failures",
+            "metadata_delta_violations",
+        ):
+            for failed in row.get(field) or ():
+                if not isinstance(failed, dict):
+                    if failed:
+                        checks.add(str(failed))
+                    continue
+                name = (
+                    failed.get("name") or failed.get("path")
+                    or failed.get("field") or failed.get("rule")
+                )
+                if name:
+                    checks.add(str(name))
+                details = failed.get("details")
+                code = (
+                    details.get("finding_code")
+                    if isinstance(details, dict) else None
+                ) or failed.get("finding_code") or failed.get("finding")
+                if code:
+                    codes.add(str(code))
+        for evidence in row.get("fault_evidence") or ():
+            if not isinstance(evidence, dict):
+                continue
+            code = (
+                evidence.get("finding_code")
+                or evidence.get("finding")
+                or evidence.get("code")
+            )
+            if code:
+                codes.add(str(code))
+
+    def canonical(value: Any) -> str:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+    def semantic_containers(row: Dict[str, Any]) -> List[Dict[str, Any]]:
+        containers: List[Dict[str, Any]] = [row]
+        signals = row.get("signals")
+        if isinstance(signals, dict):
+            containers.append(signals)
+            if isinstance(signals.get("semantic_state"), dict):
+                containers.append(signals["semantic_state"])
+        if isinstance(row.get("semantic_state"), dict):
+            containers.append(row["semantic_state"])
+        return containers
+
+    def stage_sets(
+        rows: List[Dict[str, Any]], stage: str
+    ) -> Dict[str, set[str]]:
+        found = {"unchanged": set(), "lost": set()}
+
+        def collect(candidate: Any) -> None:
+            if not isinstance(candidate, dict):
+                return
+            for actual, aliases in (
+                ("unchanged", ("unchanged", "unchanged_paths")),
+                ("lost", ("lost", "lost_paths")),
+            ):
+                for alias in aliases:
+                    values = candidate.get(alias)
+                    if isinstance(values, (list, tuple, set)):
+                        found[actual].update(str(value) for value in values)
+
+        for row in rows:
+            row_containers = semantic_containers(row)
+            cycles = row.get("boot_cycles")
+            cycle_containers: List[Dict[str, Any]] = []
+            if isinstance(cycles, list) and cycles:
+                cycle = cycles[0] if stage == "after_cut" else cycles[-1]
+                if isinstance(cycle, dict):
+                    cycle_containers = semantic_containers(cycle)
+
+            # Explicit stage-qualified evidence can live on either the result
+            # or its selected cycle. Unqualified path evidence comes from the
+            # selected cycle when one exists; otherwise the result is the
+            # fallback. This keeps a top-level final semantic state from being
+            # mixed into the first-cycle (after-cut) set, or vice versa.
+            for container in row_containers + cycle_containers:
+                direct = container.get(stage)
+                if not isinstance(direct, dict):
+                    direct = container.get("paths_" + stage)
+                if isinstance(direct, dict):
+                    collect(direct)
+                paths = container.get("paths")
+                if isinstance(paths, dict):
+                    stage_paths = paths.get(stage)
+                    if isinstance(stage_paths, dict):
+                        collect(stage_paths)
+            for container in cycle_containers or row_containers:
+                collect(container)
+                paths = container.get("paths")
+                if isinstance(paths, dict) and not any(
+                    key in paths for key in ("after_cut", "after_repeat")
+                ):
+                    collect(paths)
+        return found
+
+    def written_values(rows: List[Dict[str, Any]]) -> set[str]:
+        values: set[str] = set()
+        for row in rows:
+            containers = semantic_containers(row)
+            for cycle in row.get("boot_cycles") or ():
+                if isinstance(cycle, dict):
+                    containers.extend(semantic_containers(cycle))
+            for container in containers:
+                for key in ("written_values", "values_written"):
+                    found = container.get(key)
+                    if isinstance(found, (list, tuple, set)):
+                        values.update(canonical(value) for value in found)
+                    elif isinstance(found, dict):
+                        values.add(canonical(found))
+            for operation in row.get("write_log") or ():
+                if not isinstance(operation, dict):
+                    continue
+                value = operation.get("written_value")
+                if value is None:
+                    value = operation.get("value", operation.get("intended_value"))
+                if value is not None:
+                    values.add(canonical(value))
+        return values
+
+    def cycle_outcomes(rows: List[Dict[str, Any]]) -> List[str]:
+        best: List[str] = []
+        for row in rows:
+            cycles = row.get("boot_cycles")
+            if isinstance(cycles, list):
+                current = [
+                    str(cycle.get("boot_outcome") or "")
+                    for cycle in cycles if isinstance(cycle, dict)
+                ]
+                if len(current) > len(best):
+                    best = current
+        if best:
+            return best
+        return [
+            str(rows[-1].get("effective_outcome") or rows[-1].get("boot_outcome") or "")
+        ] if rows else []
+
+    def cut_range_match(
+        rows: List[Dict[str, Any]], ranges: Dict[str, Any]
+    ) -> bool:
+        for row in rows:
+            kind = str(
+                row.get("operation_kind")
+                or operation_kind_for_fault_type(row.get("fault_type"))
+                or ""
+            )
+            index = row.get("fault_at")
+            if kind not in ranges or isinstance(index, bool):
+                continue
+            try:
+                numeric_index = int(index)
+            except (TypeError, ValueError):
+                continue
+            if any(
+                int(item["start"]) <= numeric_index <= int(item["end"])
+                for item in ranges[kind]
+            ):
+                return True
+        return False
+
+    def class_matches(
+        item: Dict[str, Any], rows: List[Dict[str, Any]],
+        codes: set[str], checks: set[str]
+    ) -> bool:
+        legacy_codes = {str(value) for value in item.get("finding_codes") or ()}
+        legacy_checks = {str(value) for value in item.get("failed_checks") or ()}
+        if (legacy_codes or legacy_checks) and not (
+            codes.intersection(legacy_codes) or checks.intersection(legacy_checks)
+        ):
+            return False
+        exact_checks = {str(value) for value in item.get("exactly_failed_checks") or ()}
+        if "exactly_failed_checks" in item and checks != exact_checks:
+            return False
+        forbidden_checks = {str(value) for value in item.get("none_failed_checks") or ()}
+        if checks.intersection(forbidden_checks):
+            return False
+        ranges = item.get("cut_index_ranges") or {}
+        if ranges and not cut_range_match(rows, ranges):
+            return False
+        for stage in ("after_cut", "after_repeat"):
+            expected = item.get("paths_" + stage) or {}
+            if expected:
+                actual = stage_sets(rows, stage)
+                for disposition in ("unchanged", "lost"):
+                    if disposition in expected and actual[disposition] != {
+                        str(value) for value in expected[disposition]
+                    }:
+                        return False
+        expected_values = item.get("written_values")
+        if expected_values is not None and written_values(rows) != {
+            canonical(value) for value in expected_values
+        }:
+            return False
+        expected_outcomes = item.get("boot_outcomes")
+        if isinstance(expected_outcomes, list) and cycle_outcomes(rows) != [
+            str(value) for value in expected_outcomes
+        ]:
+            return False
+        if isinstance(expected_outcomes, dict):
+            actual_outcomes = cycle_outcomes(rows)
+            for key, value in expected_outcomes.items():
+                index = int(key)
+                if index >= len(actual_outcomes) or actual_outcomes[index] != str(value):
+                    return False
+        return True
+
     unclassified: List[Dict[str, Any]] = []
     for identity in sorted(candidate_states):
         rows = rows_by_state.get(identity) or []
         codes: set[str] = set()
         checks: set[str] = set()
         for row in rows:
-            codes.update(str(value) for value in (row.get("finding_codes") or ()))
-            if row.get("finding_class"):
-                codes.add(str(row["finding_class"]))
-            for failed in row.get("effective_failed_checks") or ():
-                if isinstance(failed, dict) and failed.get("name"):
-                    checks.add(str(failed["name"]))
-            for evidence in row.get("fault_evidence") or ():
-                if not isinstance(evidence, dict):
-                    continue
-                code = evidence.get("finding_code") or evidence.get("finding") or evidence.get("code")
-                if code:
-                    codes.add(str(code))
+            add_codes_and_checks(row, codes, checks)
         matches = [
             str(item["name"])
             for item in classes
-            if codes.intersection(str(value) for value in item.get("finding_codes") or ())
-            or checks.intersection(str(value) for value in item.get("failed_checks") or ())
+            if class_matches(item, rows, codes, checks)
         ]
         reason = None
         if not rows:

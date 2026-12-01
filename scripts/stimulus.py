@@ -35,25 +35,44 @@ class StimulusAPI:
         hook_remover,
         boot_index_provider,
         reset_kind_provider,
+        symbol_value_reader=None,
+        default_tick_counter=None,
+        default_scheduler_gate=None,
+        reset_generation_provider=None,
     ):
         self._resolve_peripheral = peripheral_resolver
         self._install_hook = hook_installer
         self._remove_hook = hook_remover
         self._boot_index = boot_index_provider
         self._reset_kind = reset_kind_provider
+        self._read_symbol_value = symbol_value_reader
+        self._default_tick_counter = default_tick_counter
+        self._default_scheduler_gate = default_scheduler_gate
+        self._reset_generation = reset_generation_provider
         self._queued = []
         self._events = []
         self._hooks = {}
         self._hook_callbacks = {}
         self._once_keys = set()
         self._next_id = 1
+        self._observed_boot_index = None
+        self._observed_reset_kind = None
+        self._reset_pending = False
+        self._pending_reset_generation = None
 
     @property
     def boot_index(self):
-        return int(self._boot_index())
+        provided = int(self._boot_index())
+        if self._observed_boot_index is None or provided > self._observed_boot_index:
+            self._observed_boot_index = provided
+            self._observed_reset_kind = str(self._reset_kind() or "power_on")
+        return max(provided, int(self._observed_boot_index))
 
     @property
     def previous_reset_kind(self):
+        self.boot_index
+        if self._observed_reset_kind is not None:
+            return str(self._observed_reset_kind)
         return str(self._reset_kind() or "power_on")
 
     def once(self, key, callback):
@@ -77,6 +96,10 @@ class StimulusAPI:
         response_predicate=None,
         line_idle=None,
         label=None,
+        tick_counter=None,
+        not_before_tick=None,
+        scheduler_gate=None,
+        scheduler_running_value=None,
     ):
         target_boot = self.boot_index if boot_index is None else int(boot_index)
         if target_boot < 0:
@@ -89,6 +112,24 @@ class StimulusAPI:
             raise StimulusError("response_predicate must be callable")
         if line_idle is not None and not callable(line_idle):
             raise StimulusError("line_idle must be callable")
+        counter = (
+            self._default_tick_counter
+            if symbol and tick_counter is None
+            else tick_counter
+        )
+        gate = (
+            self._default_scheduler_gate
+            if symbol and scheduler_gate is None
+            else scheduler_gate
+        )
+        if (counter is not None or gate is not None or not_before_tick is not None) and not symbol:
+            raise StimulusError(
+                "tick and scheduler pacing require an idle_symbol"
+            )
+        if not_before_tick is not None:
+            not_before_tick = int(not_before_tick)
+            if counter is None:
+                raise StimulusError("not_before_tick requires a tick_counter")
         frame_id = self._next_id
         self._next_id += 1
         item = {
@@ -99,6 +140,11 @@ class StimulusAPI:
             "idle_symbol": symbol,
             "quiet_gap": gap,
             "quiet_ticks": 0,
+            "tick_counter": counter,
+            "last_tick": None,
+            "not_before_tick": not_before_tick,
+            "scheduler_gate": gate,
+            "scheduler_running_value": scheduler_running_value,
             "response_predicate": response_predicate,
             "line_idle": line_idle,
             "label": str(label) if label is not None else None,
@@ -106,10 +152,9 @@ class StimulusAPI:
             "response_matched": False,
         }
         self._queued.append(item)
-        if symbol:
-            self._ensure_idle_hook(symbol)
-        elif target_boot == self.boot_index:
+        if not symbol and target_boot == self.boot_index:
             self._deliver(item)
+        self._refresh_idle_hooks()
         return frame_id
 
     def queue_frames(self, peripheral, frames, **options):
@@ -125,23 +170,119 @@ class StimulusAPI:
         self._hook_callbacks[symbol] = on_idle
         self._hooks[symbol] = self._install_hook(symbol, on_idle)
 
+    def _read_value(self, value):
+        if callable(value):
+            return value()
+        if self._read_symbol_value is None:
+            raise StimulusError(
+                "symbol pacing requires a symbol_value_reader"
+            )
+        return self._read_symbol_value(value)
+
+    def _item_needs_hook(self, item, current_boot):
+        if item.get("boot_index") != current_boot or not item.get("idle_symbol"):
+            return False
+        if not item.get("delivered"):
+            return True
+        return bool(
+            item.get("response_predicate") is not None
+            and not item.get("response_matched")
+        )
+
+    def _refresh_idle_hooks(self):
+        current_boot = self.boot_index
+        required = set(
+            str(item["idle_symbol"])
+            for item in self._queued
+            if self._item_needs_hook(item, current_boot)
+        )
+        for symbol in list(self._hooks):
+            if symbol not in required:
+                self._remove_hook(self._hooks.pop(symbol))
+                self._hook_callbacks.pop(symbol, None)
+        for symbol in sorted(required):
+            self._ensure_idle_hook(symbol)
+
+    def _reset_generation_value(self):
+        if self._reset_generation is None:
+            return None
+        try:
+            value = self._reset_generation()
+        except Exception:
+            return None
+        return None if value is None else int(value)
+
+    def _complete_pending_reset(self, force=False):
+        if not self._reset_pending:
+            return True
+        current = self._reset_generation_value()
+        if (
+            not force
+            and current is not None
+            and self._pending_reset_generation is not None
+            and current <= self._pending_reset_generation
+        ):
+            return False
+        self._reset_pending = False
+        self._pending_reset_generation = None
+        return True
+
     def pump(self, idle_symbol=None):
         """Advance quiet ticks and deliver at most one eligible frame."""
+        if not self._complete_pending_reset():
+            return None
         current_boot = self.boot_index
         for item in self._queued:
             if item["delivered"] or item["boot_index"] != current_boot:
                 continue
             if item["idle_symbol"] != idle_symbol:
                 continue
+            scheduler_gate = item.get("scheduler_gate")
+            if scheduler_gate is not None:
+                scheduler_value = self._read_value(scheduler_gate)
+                running_value = item.get("scheduler_running_value")
+                scheduler_running = (
+                    bool(scheduler_value)
+                    if running_value is None
+                    else scheduler_value == running_value
+                )
+                if not scheduler_running:
+                    item["quiet_ticks"] = 0
+                    item["last_tick"] = None
+                    continue
             line_idle = item.get("line_idle")
             if line_idle is not None and not bool(line_idle()):
                 item["quiet_ticks"] = 0
+                item["last_tick"] = None
                 continue
-            item["quiet_ticks"] += 1
+            counter = item.get("tick_counter")
+            if counter is None:
+                item["quiet_ticks"] += 1
+            else:
+                current_tick = int(self._read_value(counter))
+                not_before = item.get("not_before_tick")
+                if not_before is not None and current_tick < int(not_before):
+                    item["quiet_ticks"] = 0
+                    item["last_tick"] = None
+                    continue
+                previous_tick = item.get("last_tick")
+                item["last_tick"] = current_tick
+                if previous_tick is None:
+                    if item["quiet_gap"] == 0:
+                        item["quiet_ticks"] = 0
+                    else:
+                        continue
+                elif current_tick < int(previous_tick):
+                    item["quiet_ticks"] = 0
+                    continue
+                else:
+                    item["quiet_ticks"] += current_tick - int(previous_tick)
             if item["quiet_ticks"] < item["quiet_gap"]:
                 continue
             self._deliver(item)
+            self._refresh_idle_hooks()
             return int(item["id"])
+        self._refresh_idle_hooks()
         return None
 
     def _deliver(self, item):
@@ -177,6 +318,12 @@ class StimulusAPI:
                 "previous_reset_kind": self.previous_reset_kind,
                 "idle_symbol": item.get("idle_symbol"),
                 "quiet_gap": int(item["quiet_gap"]),
+                "tick_counter": (
+                    str(item.get("tick_counter"))
+                    if item.get("tick_counter") is not None
+                    else None
+                ),
+                "delivered_at_tick": item.get("last_tick"),
                 "frame_hex": "".join(
                     "{:02x}".format(value) for value in bytearray(frame)
                 ),
@@ -203,26 +350,50 @@ class StimulusAPI:
                         "response": str(response),
                     }
                 )
+        self._refresh_idle_hooks()
         return matched
 
     def before_machine_reset(self):
         for token in list(self._hooks.values()):
             self._remove_hook(token)
         self._hooks.clear()
+        self._hook_callbacks.clear()
         for item in self._queued:
             if not item["delivered"]:
                 item["quiet_ticks"] = 0
+                item["last_tick"] = None
 
     def after_machine_reset(self):
+        self._complete_pending_reset(force=True)
         while self.pump(None) is not None:
             pass
-        pending_symbols = {
-            str(item["idle_symbol"])
-            for item in self._queued
-            if not item["delivered"] and item.get("idle_symbol")
-        }
-        for symbol in sorted(pending_symbols):
-            self._ensure_idle_hook(symbol)
+        self._refresh_idle_hooks()
+
+    def observe_reset(self, reset_kind="firmware_requested"):
+        """Advance the boot index when firmware resets inside an active run."""
+        current = self.boot_index
+        self.before_machine_reset()
+        self._pending_reset_generation = self._reset_generation_value()
+        self._reset_pending = True
+        self._observed_boot_index = current + 1
+        self._observed_reset_kind = str(reset_kind or "warm")
+        # Hooks for the next boot may be installed now, but pump() will not
+        # deliver through them until the reset generation advances.
+        self._refresh_idle_hooks()
+        return int(self._observed_boot_index)
+
+    def clear(self):
+        """Drop all point-local frames, events, hooks, and once keys."""
+        self.before_machine_reset()
+        self._queued = []
+        self._events = []
+        self._hook_callbacks = {}
+        self._once_keys = set()
+        self._next_id = 1
+        self._observed_boot_index = None
+        self._observed_reset_kind = None
+        self._reset_pending = False
+        self._pending_reset_generation = None
 
     def report(self, boot_index=None):
         events = self._events

@@ -73,7 +73,8 @@ def test_effective_status_and_cut_word_finding_are_reported_per_cycle() -> None:
     ]
     assert result["operation_kind"] == "program"
     assert result["status"] == "cut_and_judged"
-    assert result["finding_class"] == "uncorrectable_read_of_cut_word"
+    assert "finding_class" not in result
+    assert result["uncorrectable_cut_word_cycles"] == [1]
     assert result["boot_cycles"][1]["finding_address"] == address
 
 
@@ -176,16 +177,17 @@ def test_stimulus_queues_by_boot_and_reinstalls_idle_hook_after_reset() -> None:
         quiet_gap=2,
         response_predicate=lambda value: value == b"ack",
     )
-    callback = installed[-1][1]
-    callback()
-    assert delivered == []
+    assert installed == []  # Future-boot hooks are not left active.
 
     current.update(boot=1, reset="firmware_requested")
+    api.after_machine_reset()
+    callback = installed[-1][1]
     callback()
     assert delivered == []
     callback()
     assert delivered == [ord("o"), ord("k")]
     assert api.observe_response(b"ack") == [frame_id]
+    assert len(removed) == 1
     assert [event["status"] for event in api.report()] == [
         "delivered",
         "response_matched",
