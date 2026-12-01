@@ -82,6 +82,7 @@ from replay_cross_check import (
     format_replay_cross_check_error,
     replay_cross_check_selected,
 )
+from stimulus import StimulusAPI
 
 
 def _try_disable_backend_fast_path(periph):
@@ -1682,6 +1683,10 @@ boot_cycles_raw = str(monitor.GetVariable('boot_cycles')).strip()
 repo_root = get_optional_var('repo_root', '')
 enable_machine_snapshots = str(monitor.GetVariable('enable_machine_snapshots')).strip().lower() in ('1', 'true', 'yes')
 boot_cycle_hook = get_optional_var('boot_cycle_hook', '')
+firmware_reset_symbol = get_optional_var('firmware_reset_symbol', '').strip()
+setup_once_per_machine = get_optional_var(
+    'setup_once_per_machine', 'false'
+).strip().lower() in ('1', 'true', 'yes')
 expected_rollback_at_cycle = get_optional_int_var('expected_rollback_at_cycle')
 try:
     boot_cycles = int(boot_cycles_raw, 0) if boot_cycles_raw else 1
@@ -2102,7 +2107,7 @@ def _reset_trial_boot_history(initial_next_kind='power_on'):
 
 
 def _sync_boot_reset_kinds_from_domain():
-    global _trial_boot_reset_kinds, _current_boot_reset_kind
+    global _trial_boot_reset_kinds, _current_boot_reset_kind, _next_reset_kind
     dom = globals().get('power_domain')
     if dom is None:
         return
@@ -2112,14 +2117,23 @@ def _sync_boot_reset_kinds_from_domain():
         return
     history = list(globals().get('_trial_boot_reset_kinds') or ())
     if domain_boots > len(history):
+        pending_kind = str(globals().get('_next_reset_kind') or 'warm')
         while len(history) < domain_boots:
-            history.append('warm')
+            history.append(
+                pending_kind if pending_kind == 'firmware_requested' else 'warm'
+            )
+            pending_kind = 'warm'
         _trial_boot_reset_kinds = history
-        _current_boot_reset_kind = 'warm'
+        _current_boot_reset_kind = history[-1]
+        if _next_reset_kind == 'firmware_requested':
+            _next_reset_kind = 'power_loss'
 
 
 def _before_machine_reset():
     global _next_reset_kind, _current_boot_reset_kind
+    _remove_hooks_fn = globals().get('_remove_tardigrade_boot_hooks')
+    if callable(_remove_hooks_fn):
+        _remove_hooks_fn()
     dom = globals().get('power_domain')
     reset_kind = str(globals().get('_next_reset_kind') or 'power_loss')
     if reset_kind != 'power_on':
@@ -2156,6 +2170,9 @@ def _after_machine_reset():
     _sync_role_rk_fn = globals().get('_sync_boot_role_reset_kind')
     if callable(_sync_role_rk_fn):
         _sync_role_rk_fn(reset_kind)
+    _restore_hooks_fn = globals().get('_restore_tardigrade_boot_hooks')
+    if callable(_restore_hooks_fn):
+        _restore_hooks_fn()
 
 
 _ensure_power_reset_domain()
@@ -2893,6 +2910,22 @@ if update_sequence_enabled:
 setup_script = str(monitor.GetVariable('setup_script')).strip()
 if setup_script:
     enable_machine_snapshots = False
+_phase_setup_runs = set()
+
+
+def _include_phase_setup(path, phase_key):
+    script_path = str(path or '').strip()
+    if not script_path:
+        return False
+    key = '{}:{}'.format(str(phase_key or 'profile'), script_path)
+    if setup_once_per_machine and key in _phase_setup_runs:
+        return False
+    monitor.Parse('include @' + script_path)
+    if setup_once_per_machine:
+        _phase_setup_runs.add(key)
+    return True
+
+
 boundary_setup_env = get_optional_var('boundary_setup_env', '')
 boundary_value_raw = get_optional_var('boundary_value', '')
 boundary_durable_state_file = get_optional_var('boundary_durable_state_file', '')
@@ -3586,6 +3619,98 @@ def _resolve_elf_symbol_addresses(sym_name):
                 if not found_addrs:
                     log('elf_symbols: GetSymbolAddress({}) failed: {}'.format(sym_name, _sym_err))
     return sorted(found_addrs)
+
+
+def _stimulus_peripheral(value):
+    if not isinstance(value, string_types):
+        return value
+    name = str(value).strip()
+    if not name:
+        return None
+    try:
+        return monitor.Machine[name]
+    except Exception:
+        try:
+            return monitor.Machine['sysbus.' + name]
+        except Exception:
+            return None
+
+
+def _install_stimulus_symbol_hook(symbol, callback):
+    addresses = _resolve_elf_symbol_addresses(str(symbol))
+    if not addresses:
+        raise RuntimeError(
+            'stimulus idle/reset symbol not found: {}'.format(symbol)
+        )
+    cpu_ref = monitor.Machine['sysbus.cpu']
+    tokens = []
+    for address in addresses:
+        def _hook(cpu_arg, hook_address, _callback=callback):
+            _callback(cpu_arg, hook_address)
+        cpu_ref.AddHook(int(address), _hook)
+        tokens.append((cpu_ref, int(address), _hook))
+    return tokens
+
+
+def _remove_stimulus_symbol_hook(tokens):
+    for cpu_ref, address, callback in list(tokens or ()):
+        try:
+            cpu_ref.RemoveHook(int(address), callback)
+        except Exception:
+            pass
+
+
+def _stimulus_boot_index():
+    role = globals().get('_current_boot_role')
+    if isinstance(role, dict):
+        return int(role.get('cycle', 0) or 0)
+    return int(globals().get('boot_cycle', 0) or 0)
+
+
+def _stimulus_previous_reset_kind():
+    role = globals().get('_current_boot_role')
+    if isinstance(role, dict) and role.get('reset_kind'):
+        return str(role['reset_kind'])
+    return str(globals().get('_current_boot_reset_kind') or 'power_on')
+
+
+stimulus = StimulusAPI(
+    peripheral_resolver=_stimulus_peripheral,
+    hook_installer=_install_stimulus_symbol_hook,
+    hook_remover=_remove_stimulus_symbol_hook,
+    boot_index_provider=_stimulus_boot_index,
+    reset_kind_provider=_stimulus_previous_reset_kind,
+)
+stimulus_api = stimulus
+_firmware_reset_hook_tokens = []
+
+
+def _firmware_requested_reset(_cpu=None, _address=None):
+    globals()['_next_reset_kind'] = 'firmware_requested'
+
+
+def _install_firmware_reset_hook():
+    global _firmware_reset_hook_tokens
+    if not firmware_reset_symbol or _firmware_reset_hook_tokens:
+        return
+    _firmware_reset_hook_tokens = _install_stimulus_symbol_hook(
+        firmware_reset_symbol, _firmware_requested_reset
+    )
+
+
+def _remove_tardigrade_boot_hooks():
+    global _firmware_reset_hook_tokens
+    stimulus.before_machine_reset()
+    _remove_stimulus_symbol_hook(_firmware_reset_hook_tokens)
+    _firmware_reset_hook_tokens = []
+
+
+def _restore_tardigrade_boot_hooks():
+    stimulus.after_machine_reset()
+    _install_firmware_reset_hook()
+
+
+_install_firmware_reset_hook()
 
 _hash_bypass_symbols_raw = str(monitor.GetVariable('hash_bypass_symbols')).strip()
 _hash_bypass_addrs_raw = str(monitor.GetVariable('hash_bypass_addrs')).strip()
@@ -5522,6 +5647,8 @@ def _sync_boot_role_globals(role=None):
     g['boot_cut'] = active['preceding_cut']
     g['boot_reset_kind'] = active['reset_kind']
     g['boot_cycle'] = int(active['cycle'])
+    g['boot_index'] = int(active['cycle'])
+    g['boot_previous_reset_kind'] = active['reset_kind']
     return active
 
 
@@ -5619,6 +5746,8 @@ def _export_boot_role_to_monitor(role=None):
             set_var('boot_is_live_injection', bool(active['is_live_injection']))
             set_var('boot_reset_kind', active['reset_kind'])
             set_var('boot_cycle', int(active['cycle']))
+            set_var('boot_index', int(active['cycle']))
+            set_var('boot_previous_reset_kind', active['reset_kind'])
             cut = active.get('preceding_cut')
             cuts_all = active.get('preceding_cuts') or []
             set_var('boot_preceding_cuts_json', json.dumps(cuts_all, sort_keys=True))
@@ -5675,6 +5804,8 @@ def _enrich_context_with_boot_role(context):
     probe_context.setdefault('reset_kind', role['reset_kind'])
     probe_context.setdefault('boot_reset_kind', role['reset_kind'])
     probe_context.setdefault('cycle', int(role['cycle']))
+    probe_context.setdefault('boot_index', int(role['cycle']))
+    probe_context.setdefault('boot_previous_reset_kind', role['reset_kind'])
     if role['phase'] == 'recovery' and int(role['generation']) > 0:
         probe_context.setdefault('recovery_state_generation', int(role['generation']))
         probe_context.setdefault('phase2_cut', int(role['generation']))
@@ -5684,12 +5815,53 @@ def _enrich_context_with_boot_role(context):
 _sync_boot_role_globals(_current_boot_role)
 
 
+class ProbeMemory(object):
+    """CPU-independent reads and model metadata for state probes."""
+    def __init__(self, system_bus, selected_backend):
+        self._bus = system_bus
+        self._backend = selected_backend
+
+    def read_range(self, address, size):
+        start = int(address)
+        count = int(size)
+        if count < 0:
+            raise ValueError('probe read size must be non-negative')
+        return bytes(bytearray(self._bus.ReadBytes(start, count)))
+
+    def uncorrectable_words(self, address, size):
+        helper = globals().get('_mram_uncorrectable_words_in_range')
+        if not callable(helper):
+            return []
+        start = int(address)
+        return list(helper(start, start + int(size)) or [])
+
+    def torn_words(self, address, size):
+        start = int(address)
+        end = start + int(size)
+        words = set(self.uncorrectable_words(start, int(size)))
+        target = self._backend.get('data')
+        if target is not None and hasattr(target, 'TornWordsToString'):
+            parser = globals().get('_parse_uncorrectable_words_table')
+            if callable(parser):
+                bus_base = int(self._backend.get('bus_base') or 0)
+                for entry in parser(target.TornWordsToString(), bus_base=bus_base):
+                    word_address = int(entry.get('address_int', 0))
+                    if start <= word_address < end:
+                        words.add(entry.get('address') or fmt_u32(word_address))
+        return sorted(words)
+
+
 def collect_semantic_state(context):
     collect_fn = load_state_probe()
     if collect_fn is None:
         return None
     probe_context = dict(context) if isinstance(context, dict) else {}
     probe_context.setdefault('slot_geometry', _runtime_slot_geometry())
+    probe_memory = ProbeMemory(bus, backend)
+    probe_context.setdefault('probe_memory', probe_memory)
+    probe_context.setdefault('read_range', probe_memory.read_range)
+    probe_context.setdefault('uncorrectable_words', probe_memory.uncorrectable_words)
+    probe_context.setdefault('torn_words', probe_memory.torn_words)
     _enrich_fn = globals().get('_enrich_context_with_boot_role')
     if callable(_enrich_fn):
         probe_context = _enrich_fn(probe_context)
@@ -5718,6 +5890,11 @@ def build_cycle_record(cycle_index, boot_outcome, boot_slot, signals, stop_statu
         'signals': dict(signals) if isinstance(signals, dict) else {},
     }
     record['signals'].setdefault('reset_kind', _cycle_reset_kind)
+    _stimulus_api = globals().get('stimulus')
+    if _stimulus_api is not None:
+        _stimulus_events = _stimulus_api.report(boot_index=int(cycle_index))
+        if _stimulus_events:
+            record['stimulus'] = _stimulus_events
     _get_role_fn = globals().get('get_boot_role')
     if callable(_get_role_fn):
         _cycle_role = _get_role_fn()
@@ -5862,6 +6039,10 @@ def run_boot_cycle_hook(next_cycle_index, cycle_records):
             'previous_record': previous_record,
             'next_cycle_index': int(next_cycle_index),
             'success_vtor_slot': success_vtor_slot,
+            'stimulus': globals().get('stimulus'),
+            'stimulus_api': globals().get('stimulus'),
+            'boot_index': int(next_cycle_index),
+            'boot_previous_reset_kind': previous_record.get('reset_kind'),
         }
         if isinstance(active_role, dict):
             hook_globals.update({
@@ -5981,6 +6162,10 @@ def run_boot_cycle_hook_fault(next_cycle_index, cycle_records, hook_fault_at, ho
         'previous_record': previous_record,
         'next_cycle_index': int(next_cycle_index),
         'success_vtor_slot': success_vtor_slot,
+        'stimulus': globals().get('stimulus'),
+        'stimulus_api': globals().get('stimulus'),
+        'boot_index': int(next_cycle_index),
+        'boot_previous_reset_kind': previous_record.get('reset_kind'),
     }
     if isinstance(active_role, dict):
         hook_globals.update({
@@ -8549,7 +8734,11 @@ def apply_pre_boot_state():
         _export_role_fn = globals().get('_export_boot_role_to_monitor')
         if callable(_export_role_fn):
             _export_role_fn()
-        monitor.Parse('include @' + setup_script)
+        _setup_fn = globals().get('_include_phase_setup')
+        if callable(_setup_fn):
+            _setup_fn(setup_script, 'profile')
+        else:
+            monitor.Parse('include @' + setup_script)
     if pre_boot_bin:
         with open(pre_boot_bin, 'rb') as f:
             pbs_data = f.read()
@@ -9253,7 +9442,11 @@ def restore_flash_and_boot(saved_flash):
         _export_role_fn = globals().get('_export_boot_role_to_monitor')
         if callable(_export_role_fn):
             _export_role_fn()
-        monitor.Parse('include @' + _active_recovery_setup_script)
+        _setup_fn = globals().get('_include_phase_setup')
+        if callable(_setup_fn):
+            _setup_fn(_active_recovery_setup_script, 'profile')
+        else:
+            monitor.Parse('include @' + _active_recovery_setup_script)
     # The shell was built from the clean ELF, but hardware reset state belongs
     # to the restored persistent image.  Fetch both vector words only after
     # installing that image, including zero/unprogrammed values.
@@ -9456,7 +9649,12 @@ def _apply_update_phase_pre_boot(phase):
         _export_role_fn = globals().get('_export_boot_role_to_monitor')
         if callable(_export_role_fn):
             _export_role_fn()
-        monitor.Parse('include @' + phase_setup_script)
+        _phase_key = 'update:{}'.format(str(phase.get('name', 'unnamed')))
+        _setup_fn = globals().get('_include_phase_setup')
+        if callable(_setup_fn):
+            _setup_fn(phase_setup_script, _phase_key)
+        else:
+            monitor.Parse('include @' + phase_setup_script)
     _apply_pre_boot_entries(phase.get('pre_boot_state', []))
 
 
@@ -18426,7 +18624,11 @@ def run_execute_fault(
             _export_role_fn = globals().get('_export_boot_role_to_monitor')
             if callable(_export_role_fn):
                 _export_role_fn()
-            monitor.Parse('include @' + setup_script)
+            _setup_fn = globals().get('_include_phase_setup')
+            if callable(_setup_fn):
+                _setup_fn(setup_script, 'profile')
+            else:
+                monitor.Parse('include @' + setup_script)
         prime_bootloader_entry()
         fault_semantic_state = collect_semantic_state({
             'cycle': 0,
@@ -21318,6 +21520,63 @@ def load_mram_program_trace_data(path):
     return events
 
 
+def _iter_native_mram_program_trace(target, memory_size, bus_base):
+    """Yield exact program records without materializing the backend's CSV."""
+    expected_count = int(target.ProgramTraceCount)
+    previous_index = 0
+    count = 0
+    for record in target.DrainProgramTraceContexts():
+        count += 1
+        index = int(record.Index)
+        offset = int(record.Offset)
+        width = int(record.Width)
+        if index <= previous_index:
+            raise ValueError(
+                'program trace indices are not strictly increasing at record {}'.format(
+                    count
+                )
+            )
+        if width <= 0:
+            raise ValueError(
+                'program trace width is not positive at record {}'.format(count)
+            )
+        if offset < 0 or offset > int(memory_size) - width:
+            raise ValueError(
+                'program trace range is outside MRAM at record {}'.format(count)
+            )
+        intended = bytearray(to_py_bytes(record.Intended))
+        pre_program = bytearray(to_py_bytes(record.PreProgram))
+        post_program = bytearray(to_py_bytes(record.PostProgram))
+        if any(len(values) != width for values in (
+            intended, pre_program, post_program
+        )):
+            raise ValueError(
+                'program trace byte width disagrees at record {}'.format(count)
+            )
+        event = {
+            'write_index': index,
+            'program_address': fmt_u32(int(bus_base) + offset),
+            'offset': offset,
+            'program_width': width,
+            'intended_bytes': _program_bytes_hex(intended),
+            'pre_program_bytes': _program_bytes_hex(pre_program),
+            'post_program_bytes': _program_bytes_hex(post_program),
+            'faulted': bool(record.Faulted),
+        }
+        pc = int(record.PC)
+        if pc > 0:
+            event['pc'] = fmt_u32(pc)
+        context = str(record.CallContext or '').strip()
+        if context:
+            event['call_context'] = context
+        yield event
+        previous_index = index
+    if count != expected_count:
+        raise RuntimeError(
+            'MRAM program trace count disagrees with streamed records'
+        )
+
+
 def _little_endian_trace_value(values):
     value = 0
     for byte_index, byte_value in enumerate(bytearray(values)):
@@ -23226,7 +23485,7 @@ def _state_search_preflight():
         )
     required = (
         (
-            'ProgramTraceClear', 'ProgramTraceCount', 'ProgramTraceToString',
+            'ProgramTraceClear', 'ProgramTraceCount',
             'EraseTraceClear', 'EraseTraceEnabled', 'EraseTraceCount',
             'EraseTraceToString',
         )
@@ -23238,6 +23497,11 @@ def _state_search_preflight():
         )
     )
     missing = [name for name in required if not hasattr(target, name)]
+    if uses_program_trace and not (
+        hasattr(target, 'DrainProgramTraceContexts')
+        or hasattr(target, 'ProgramTraceToString')
+    ):
+        missing.append('DrainProgramTraceContexts or ProgramTraceToString')
     if missing:
         raise RuntimeError(
             'recovery state search backend lacks operation trace members: {}'.format(
@@ -23462,6 +23726,61 @@ def _state_search_capture_trace(allow_faulted=False):
     target = _state_search_trace_target()
     erase_map = _state_search_read_erase_map(target)
     if backend.get('kind') == 'mram':
+        if hasattr(target, 'DrainProgramTraceContexts'):
+            program_events = _iter_native_mram_program_trace(
+                target,
+                int(target.Size),
+                int(backend.get('bus_base')),
+            )
+            program_unit = int(
+                getattr(target, 'ProgramUnitSize', 0)
+                or getattr(target, 'WordSize', 0)
+                or 0
+            )
+
+            def native_writes():
+                for expected_index, event in enumerate(program_events, 1):
+                    width = int(event['program_width'])
+                    if (
+                        int(event['write_index']) != expected_index
+                        or width != program_unit
+                        or (event.get('faulted') and not allow_faulted)
+                    ):
+                        raise RuntimeError(
+                            'recovery state search requires contiguous clean '
+                            'whole-unit MRAM program records'
+                        )
+                    write_item = {
+                        'write_index': expected_index,
+                        'offset': int(event['offset']),
+                        'width': width,
+                        'value': _little_endian_trace_value(
+                            _decode_exact_program_bytes(
+                                event['intended_bytes'], width, 'intended bytes'
+                            )
+                        ),
+                        'pre_program_value': _little_endian_trace_value(
+                            _decode_exact_program_bytes(
+                                event['pre_program_bytes'], width,
+                                'pre-program bytes'
+                            )
+                        ),
+                        'completed_value': _little_endian_trace_value(
+                            _decode_exact_program_bytes(
+                                event['post_program_bytes'], width,
+                                'post-program bytes'
+                            )
+                        ),
+                    }
+                    if event.get('pc'):
+                        write_item['pc'] = event['pc']
+                    if event.get('call_context'):
+                        write_item['call_context'] = event['call_context']
+                    yield write_item
+
+            return normalize_compact_trace(iter_merged_operation_traces(
+                native_writes(), _state_search_erases_from_map(erase_map)
+            ))
         write_ctx_text = (
             str(target.WriteCallContextToString())
             if hasattr(target, 'WriteCallContextToString')
@@ -23607,16 +23926,36 @@ def _state_search_timestamp_operation(operation, clock):
 
 def _state_search_timestamp(operations, clock):
     if clock is None:
-        return
-    for op in operations:
-        _state_search_timestamp_operation(op, clock)
+        return operations
+    compact_type = globals().get('CompactTrace')
+    if compact_type is not None and isinstance(operations, compact_type):
+        def timestamped():
+            for operation in operations:
+                _state_search_timestamp_operation(operation, clock)
+                yield operation
+        operations = normalize_compact_trace(timestamped())
+    else:
+        for op in operations:
+            _state_search_timestamp_operation(op, clock)
     target = _state_search_trace_target()
-    if backend['kind'] == 'slow' and hasattr(target, 'ProgramTraceToString'):
+    if backend['kind'] == 'slow' and (
+        hasattr(target, 'DrainProgramTraceContexts')
+        or hasattr(target, 'ProgramTraceToString')
+    ):
         # The legacy integer trace contains post-program storage, including
         # torn bytes on a live cut. Compare the data issued by the CPU instead.
-        events = parse_mram_program_trace(target.ProgramTraceToString(), int(target.Size),
-                                          int(backend.get('bus_base') or 0))
+        events = (
+            _iter_native_mram_program_trace(
+                target, int(target.Size), int(backend.get('bus_base') or 0)
+            )
+            if hasattr(target, 'DrainProgramTraceContexts')
+            else parse_mram_program_trace(
+                target.ProgramTraceToString(), int(target.Size),
+                int(backend.get('bus_base') or 0)
+            )
+        )
         writes = [op for op in operations if op['kind'] == 'write']
+        events = list(events)
         if len(events) != len(writes):
             raise RuntimeError('recovery program and write trace lengths disagree')
         for event, op in zip(events, writes):
@@ -23625,6 +23964,7 @@ def _state_search_timestamp(operations, clock):
                 raise RuntimeError('recovery program and write traces disagree on operation')
             op['intended_value'] = _little_endian_trace_value(
                 _decode_exact_program_bytes(event['intended_bytes'], op['width'], 'intended bytes'))
+    return operations
 
 
 def _state_search_begin_live_trace(diagnostic):
@@ -23654,7 +23994,9 @@ def _state_search_finish_live_trace(diagnostic, observation, injected_cut=None):
     initial, clock = observation
     _state_search_end_live_trace(diagnostic)
     operations = _state_search_capture_trace(allow_faulted=True)
-    _state_search_timestamp(operations, clock)
+    timestamped_operations = _state_search_timestamp(operations, clock)
+    if timestamped_operations is not None:
+        operations = timestamped_operations
     if injected_cut is not None:
         # The backing store froze at the injected operation. A time slice can
         # still contain later CPU activity, which did not supply that snapshot.
@@ -23900,7 +24242,11 @@ def _state_search_boot_state(state, chain, generation, observe_trace=False):
         ) = _state_search_resolve_recovery_trace(
             state, capture_recovery_trace, recovery_start
         )
-        _state_search_timestamp(recovery_operations, trace_clock)
+        timestamped_operations = _state_search_timestamp(
+            recovery_operations, trace_clock
+        )
+        if timestamped_operations is not None:
+            recovery_operations = timestamped_operations
     _corpus_enrich = globals().get('_chain_corpus_enrich_operations')
     if callable(_corpus_enrich):
         recovery_operations = _corpus_enrich(
@@ -25450,7 +25796,11 @@ def _debug_prepare_recovery_boot(
             _export_role_fn = globals().get('_export_boot_role_to_monitor')
             if callable(_export_role_fn):
                 _export_role_fn()
-            monitor.Parse('include @' + setup_script)
+            _setup_fn = globals().get('_include_phase_setup')
+            if callable(_setup_fn):
+                _setup_fn(setup_script, 'profile')
+            else:
+                monitor.Parse('include @' + setup_script)
         prime_bootloader_entry()
     else:
         _phase2_chain_restore(snapshot)
@@ -27338,40 +27688,61 @@ if calibration_mode:
                 else:
                     log('calibration: mixed-width trace; native binary replay disabled')
 
-        if backend['kind'] == 'mram' and hasattr(backend['data'], 'ProgramTraceToString'):
+        if backend['kind'] == 'mram' and (
+            hasattr(backend['data'], 'DrainProgramTraceContexts')
+            or hasattr(backend['data'], 'ProgramTraceToString')
+        ):
             if backend.get('bus_base') is None:
                 raise RuntimeError(
                     'MRAM calibration cannot export exact program addresses: '
                     'backend bus base is unknown'
                 )
-            raw_program_trace = parse_mram_program_trace(
-                backend['data'].ProgramTraceToString(),
-                int(backend['data'].Size),
-                int(backend['bus_base']),
-            )
-            if len(raw_program_trace) != int(backend['data'].ProgramTraceCount):
-                raise RuntimeError(
-                    'MRAM calibration program trace count disagrees with exported trace'
-                )
-            program_trace = [
-                event for event in raw_program_trace
-                if _calibration_event_within_stop(
-                    write_index=event['write_index']
-                )
-            ]
-            if program_trace:
-                calibration_last_program = dict(program_trace[-1])
             program_trace_file = result_file.replace(
                 '.json', '_program_trace.csv'
             )
-            program_trace_has_pc = any(bool(event.get('pc')) for event in program_trace)
+            native_program_stream = hasattr(
+                backend['data'], 'DrainProgramTraceContexts'
+            )
+            if native_program_stream:
+                raw_program_trace = _iter_native_mram_program_trace(
+                    backend['data'],
+                    int(backend['data'].Size),
+                    int(backend['bus_base']),
+                )
+                program_trace_has_pc = True
+            else:
+                raw_program_trace = parse_mram_program_trace(
+                    backend['data'].ProgramTraceToString(),
+                    int(backend['data'].Size),
+                    int(backend['bus_base']),
+                )
+                if len(raw_program_trace) != int(backend['data'].ProgramTraceCount):
+                    raise RuntimeError(
+                        'MRAM calibration program trace count disagrees with exported trace'
+                    )
+                program_trace_has_pc = any(
+                    bool(event.get('pc')) for event in raw_program_trace
+                )
+            program_trace_count = 0
+            p_ctx_file = (
+                program_trace_file[:-4] + '_call_context.txt'
+                if program_trace_file.endswith('.csv')
+                else program_trace_file + '_call_context.txt'
+            )
+            pcf = None
             with open(program_trace_file, 'w') as program_file:
                 program_file.write(
                     exact_program_trace_csv_header(
                         has_pc=program_trace_has_pc
                     ) + '\n'
                 )
-                for event in program_trace:
+                for event in raw_program_trace:
+                    if not _calibration_event_within_stop(
+                        write_index=event['write_index']
+                    ):
+                        continue
+                    program_trace_count += 1
+                    calibration_last_program = dict(event)
                     if program_trace_has_pc:
                         program_file.write(
                             '{},{},{},{},{},{},{},{},{}\n'.format(
@@ -27399,14 +27770,24 @@ if calibration_mode:
                                 'true' if event['faulted'] else 'false',
                             )
                         )
+                    if native_program_stream and event.get('call_context'):
+                        if pcf is None:
+                            pcf = open(p_ctx_file, 'w')
+                        pcf.write('{}:{}\n'.format(
+                            event['write_index'], event['call_context']
+                        ))
+            if pcf is not None:
+                pcf.close()
             log('calibration: wrote {} exact MRAM program entries to {}'.format(
-                len(program_trace), program_trace_file
+                program_trace_count, program_trace_file
             ))
-            if hasattr(backend['data'], 'WriteCallContextToString'):
+            if (
+                not native_program_stream
+                and hasattr(backend['data'], 'WriteCallContextToString')
+            ):
                 try:
                     raw_p_ctx = str(backend['data'].WriteCallContextToString() or '').strip()
                     if raw_p_ctx:
-                        p_ctx_file = program_trace_file[:-4] + '_call_context.txt' if program_trace_file.endswith('.csv') else program_trace_file + '_call_context.txt'
                         with open(p_ctx_file, 'w') as pcf:
                             pcf.write(raw_p_ctx + '\n')
                 except Exception:

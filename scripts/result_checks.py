@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from fault_classification import _effective_boot_result
 from fault_inject import FaultResult, decode_multi_fault_sequence
+from fault_types import operation_kind_for_fault_type
 from invariants import resolve_invariants, run_invariants
 
 if TYPE_CHECKING:
@@ -20,6 +21,163 @@ if TYPE_CHECKING:
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _MISSING = object()
+
+UNCORRECTABLE_CUT_WORD_FINDING = "uncorrectable_read_of_cut_word"
+
+
+def _address_int(value: Any) -> Optional[int]:
+    if isinstance(value, dict):
+        value = (
+            value.get("address_int")
+            if value.get("address_int") is not None
+            else value.get("address") or value.get("word_address")
+        )
+    if value is None or value == "":
+        return None
+    try:
+        return int(value, 0) if isinstance(value, str) else int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _uncorrectable_read_addresses(signals: Any) -> set[int]:
+    if not isinstance(signals, dict):
+        return set()
+    observation = signals.get("uncorrectable_read")
+    if not isinstance(observation, dict) or not observation.get("read_observed"):
+        return set()
+    values = list(observation.get("word_addresses") or ())
+    if observation.get("word_address") is not None:
+        values.append(observation.get("word_address"))
+    return {
+        parsed for parsed in (_address_int(value) for value in values)
+        if parsed is not None
+    }
+
+
+def _annotate_uncorrectable_cut_word(result: Dict[str, Any]) -> None:
+    signals = result.get("signals") if isinstance(result.get("signals"), dict) else {}
+    cycles = result.get("boot_cycles")
+    cycle_rows = cycles if isinstance(cycles, list) and cycles else [result]
+    marked_values = list(signals.get("uncorrectable_words_at_fault") or ())
+    for cycle in cycle_rows:
+        if isinstance(cycle, dict) and isinstance(cycle.get("signals"), dict):
+            marked_values.extend(
+                cycle["signals"].get("uncorrectable_words_at_fault") or ()
+            )
+    marked = {
+        parsed
+        for parsed in (
+            _address_int(value)
+            for value in marked_values
+        )
+        if parsed is not None
+    }
+    evidence = result.get("mram_fault_evidence")
+    fault_address = None
+    if isinstance(evidence, dict):
+        fault_address = _address_int(evidence.get("uncorrectable_word_address"))
+    if fault_address is None:
+        fault_address = _address_int(result.get("fault_address"))
+    if fault_address is None and isinstance(evidence, dict):
+        fault_address = _address_int(
+            evidence.get("program_address") or evidence.get("erase_address")
+        )
+    if fault_address is None or fault_address not in marked:
+        return
+
+    for cycle in cycle_rows:
+        if not isinstance(cycle, dict):
+            continue
+        cycle_signals = cycle.get("signals")
+        if cycle is result:
+            cycle_signals = signals
+        if (
+            str(cycle.get("boot_outcome") or "").strip().lower() == "hard_fault"
+            and fault_address in _uncorrectable_read_addresses(cycle_signals)
+        ):
+            cycle["finding_class"] = UNCORRECTABLE_CUT_WORD_FINDING
+            cycle["finding_address"] = "0x{:08X}".format(fault_address)
+            cycle_codes = list(cycle.get("finding_codes") or ())
+            if UNCORRECTABLE_CUT_WORD_FINDING not in cycle_codes:
+                cycle_codes.append(UNCORRECTABLE_CUT_WORD_FINDING)
+            cycle["finding_codes"] = cycle_codes
+
+    follow_ups = cycle_rows[1:] if len(cycle_rows) > 1 else cycle_rows
+    if follow_ups and all(
+        isinstance(cycle, dict)
+        and cycle.get("finding_class") == UNCORRECTABLE_CUT_WORD_FINDING
+        for cycle in follow_ups
+    ):
+        result["finding_class"] = UNCORRECTABLE_CUT_WORD_FINDING
+        result["finding_address"] = "0x{:08X}".format(fault_address)
+        finding_codes = list(result.get("finding_codes") or ())
+        if UNCORRECTABLE_CUT_WORD_FINDING not in finding_codes:
+            finding_codes.append(UNCORRECTABLE_CUT_WORD_FINDING)
+        result["finding_codes"] = finding_codes
+
+
+def _failed_check_list(result: Dict[str, Any]) -> List[Dict[str, str]]:
+    failed: List[Dict[str, str]] = []
+    for field, kind in (
+        ("invariant_violations", "invariant"),
+        ("semantic_assertion_failures", "semantic_assertion"),
+        ("semantic_observation_failures", "semantic_observation"),
+        ("metadata_delta_violations", "metadata_delta"),
+    ):
+        for index, item in enumerate(result.get(field) or ()):
+            if isinstance(item, dict):
+                name = (
+                    item.get("name")
+                    or item.get("path")
+                    or item.get("field")
+                    or item.get("rule")
+                )
+            else:
+                name = item
+            failed.append({"kind": kind, "name": str(name or "{}[{}]".format(field, index))})
+    return failed
+
+
+def _finalize_result_status(result: Dict[str, Any]) -> None:
+    requested_type = result.get("fault_type") or result.get("fault_requested_type")
+    operation_kind = operation_kind_for_fault_type(requested_type)
+    if operation_kind is None:
+        operation_kind = "control" if result.get("is_control") else "other"
+    if not result.get("operation_kind"):
+        result["operation_kind"] = operation_kind
+    base_outcome, _ = _effective_boot_result(result)
+    failed_checks = _failed_check_list(result)
+    if failed_checks:
+        result["effective_failed_checks"] = failed_checks
+    result["effective_outcome"] = (
+        "checks_failed"
+        if str(base_outcome or "").strip().lower() == "success" and failed_checks
+        else base_outcome
+    )
+    previous_status = str(result.get("status") or "").strip().lower()
+    analysis_status = str(result.get("analysis_status") or "").strip().lower()
+    infrastructure_failure = bool(
+        result.get("infrastructure_error")
+        or result.get("timeout")
+        or str(base_outcome or "").strip().lower() == "infra_error"
+        or str(base_outcome or "").strip().lower() == "timeout"
+        or previous_status in {"infra_error", "infrastructure_failure"}
+        or analysis_status in {"infra_error", "infrastructure_failure"}
+    )
+    if infrastructure_failure:
+        timed_out = bool(
+            result.get("timeout")
+            or str(base_outcome or "").strip().lower() == "timeout"
+        )
+        result["effective_outcome"] = "timeout" if timed_out else "infra_error"
+        result["status"] = "infrastructure_failure"
+        result.setdefault("error_kind", "timeout" if timed_out else "runner_error")
+    elif result.get("fault_injected") is True:
+        result["status"] = "cut_and_judged"
+    else:
+        result["status"] = "not_cut"
+    _annotate_uncorrectable_cut_word(result)
 
 
 def _tokenize_path(path: str) -> List[Any]:
@@ -611,6 +769,7 @@ def annotate_result_checks(
             for field in ("error_pc", "error_peripheral"):
                 if details.get(field) is not None:
                     result.setdefault(field, details[field])
+            _finalize_result_status(result)
             continue
         contract_observation_failures = _evaluate_state_probe_contract(result, profile)
         semantic_failures, observation_failures = _evaluate_semantic_assertions(
@@ -647,3 +806,4 @@ def annotate_result_checks(
             md_failures = _evaluate_metadata_delta(result, profile)
             if md_failures:
                 result["metadata_delta_violations"] = md_failures
+        _finalize_result_status(result)

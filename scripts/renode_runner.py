@@ -402,6 +402,29 @@ def _estimate_batch_runtime_seconds(
     fault_types_list: Optional[List[str]],
     trace_replay: bool,
 ) -> float:
+    configured_point_budget = (
+        parse_renode_point_timeout(os.environ)
+        if "OTA_RENODE_POINT_TIMEOUT_S" in os.environ
+        else None
+    )
+    follow_up_boots = max(
+        0,
+        int(getattr(getattr(profile, "fault_sweep", None), "boot_cycles", 1) or 1) - 1,
+    )
+
+    def boot_count(fault_type: Optional[str]) -> int:
+        raw = str(fault_type or "")
+        if raw.startswith("pc:"):
+            fields = raw.split(":")[1:]
+            chain_boots = max(1, len(fields) // 2)
+        elif raw.startswith("p2:"):
+            chain_boots = 2
+        else:
+            chain_boots = 1
+        return chain_boots + follow_up_boots
+
+    if configured_point_budget is not None:
+        return configured_point_budget * len(fault_points)
     writeback_durability = str(
         getattr(getattr(profile, "fault_sweep", None), "durability_model", "direct")
     ).strip().lower() == "writeback"
@@ -417,8 +440,13 @@ def _estimate_batch_runtime_seconds(
             # the estimate conservative until per-profile timing calibration
             # is available; run_runtime_sweep also forces one point/batch.
             writeback_point_cost_s = 120.0
-            return update_sequence_overhead_s + (
-                len(fault_points) * writeback_point_cost_s
+            return update_sequence_overhead_s + sum(
+                writeback_point_cost_s * boot_count(
+                    fault_types_list[index]
+                    if fault_types_list and index < len(fault_types_list)
+                    else None
+                )
+                for index in range(len(fault_points))
             )
         trace_replay_point_cost_s = 1.25 if "stm32f4" in platform else 0.9
         approved_cfg = getattr(
@@ -435,7 +463,14 @@ def _estimate_batch_runtime_seconds(
                 trace_replay_point_cost_s,
                 12.0 + max(1.0, dwell_s * 4.0),
             )
-        return update_sequence_overhead_s + (len(fault_points) * trace_replay_point_cost_s)
+        return update_sequence_overhead_s + sum(
+            trace_replay_point_cost_s * boot_count(
+                fault_types_list[index]
+                if fault_types_list and index < len(fault_types_list)
+                else None
+            )
+            for index in range(len(fault_points))
+        )
 
     sequential_faults = {"w", "b", "e", "a", "s", "g", "x", "d", "l", "r", "k"}
 
@@ -450,7 +485,12 @@ def _estimate_batch_runtime_seconds(
         return 5.0
 
     return update_sequence_overhead_s + sum(
-        point_cost(i, fp) for i, fp in enumerate(fault_points)
+        point_cost(i, fp) * boot_count(
+            fault_types_list[i]
+            if fault_types_list and i < len(fault_types_list)
+            else None
+        )
+        for i, fp in enumerate(fault_points)
     )
 
 

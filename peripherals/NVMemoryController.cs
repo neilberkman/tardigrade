@@ -683,6 +683,29 @@ namespace Antmicro.Renode.Peripherals.Memory
             get { return AliasTarget != null ? AliasTarget.ProgramTraceCount : programTrace.Count; }
         }
 
+        public IEnumerable<ProgramTraceRecord> DrainProgramTraceContexts()
+        {
+            if(AliasTarget != null)
+            {
+                foreach(var record in AliasTarget.DrainProgramTraceContexts())
+                {
+                    yield return record;
+                }
+                yield break;
+            }
+            foreach(var entry in programTrace)
+            {
+                string context;
+                writeCallContexts.TryGetValue(entry.Index, out context);
+                writeCallContexts.Remove(entry.Index);
+                yield return new ProgramTraceRecord(
+                    entry.Index, entry.Offset, entry.Width,
+                    entry.Intended, entry.PreProgram, entry.PostProgram,
+                    entry.Faulted, entry.PC, context
+                );
+            }
+        }
+
         public string ProgramTraceToString()
         {
             if(AliasTarget != null) return AliasTarget.ProgramTraceToString();
@@ -720,6 +743,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 return;
             }
             programTrace.Clear();
+            writeCallContexts.Clear();
             ClearFaultEvidence();
         }
 
@@ -2539,6 +2563,35 @@ namespace Antmicro.Renode.Peripherals.Memory
             public readonly ulong PC;
         }
 
+        public sealed class ProgramTraceRecord
+        {
+            public ProgramTraceRecord(ulong index, long offset, int width,
+                                      byte[] intended, byte[] preProgram,
+                                      byte[] postProgram, bool faulted,
+                                      ulong pc, string callContext)
+            {
+                Index = index;
+                Offset = offset;
+                Width = width;
+                Intended = intended;
+                PreProgram = preProgram;
+                PostProgram = postProgram;
+                Faulted = faulted;
+                PC = pc;
+                CallContext = callContext;
+            }
+
+            public readonly ulong Index;
+            public readonly long Offset;
+            public readonly int Width;
+            public readonly byte[] Intended;
+            public readonly byte[] PreProgram;
+            public readonly byte[] PostProgram;
+            public readonly bool Faulted;
+            public readonly ulong PC;
+            public readonly string CallContext;
+        }
+
         private sealed class ProgramTraceEntry
         {
             public ProgramTraceEntry(ulong index, long offset, int width,
@@ -2797,6 +2850,12 @@ namespace Antmicro.Renode.Peripherals
         public bool FaultEvidenceExact => Nvm != null && Nvm.FaultEvidenceExact;
         public bool EraseFaultEvidenceExact => Nvm != null && Nvm.EraseFaultEvidenceExact;
         public int ProgramTraceCount => Nvm != null ? Nvm.ProgramTraceCount : 0;
+        public IEnumerable<Antmicro.Renode.Peripherals.Memory.NVMemory.ProgramTraceRecord> DrainProgramTraceContexts()
+        {
+            return Nvm != null
+                ? Nvm.DrainProgramTraceContexts()
+                : Enumerable.Empty<Antmicro.Renode.Peripherals.Memory.NVMemory.ProgramTraceRecord>();
+        }
         public string ProgramTraceToString() { return Nvm != null ? Nvm.ProgramTraceToString() : string.Empty; }
         public void ProgramTraceClear() { Nvm?.ProgramTraceClear(); }
 

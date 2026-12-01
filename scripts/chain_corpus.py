@@ -36,6 +36,16 @@ class CorpusSizeLimitError(ChainCorpusError):
         self.summary = summary
 
 
+class CorpusPublishRefused(ChainCorpusError):
+    def __init__(self, report: Dict[str, Any]):
+        reasons = report.get("refused") or []
+        super().__init__(
+            "corpus publish refused: "
+            + "; ".join(str(item.get("reason") or item) for item in reasons)
+        )
+        self.report = report
+
+
 def empty_corpus() -> Dict[str, Any]:
     return {"schema_version": SCHEMA_VERSION, "entries": [], "retired": []}
 
@@ -536,7 +546,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     updated = normalize_corpus(dict(corpus))
     active = {entry["id"]: copy.deepcopy(entry) for entry in updated["entries"]}
     for entry in active.values():
-        if _SIZE_PROTECTED_PURPOSES.intersection(entry["purposes"]):
+        if _SIZE_PROTECTED_PURPOSES.intersection(entry["purposes"]) or entry.get("ever_passed"):
             entry[_SIZE_PROTECTED] = True
     newly_retired: Dict[str, Dict[str, Any]] = {}
     rows_by_entry = {
@@ -736,6 +746,108 @@ def merge_deltas(deltas: Sequence[Mapping[str, Any]], *, retain_not_found_runs: 
         expected_outcome=expected, retain_not_found_runs=retain_not_found_runs,
         max_entries=max_entries,
     )
+
+
+def publish_deltas(
+    working: Mapping[str, Any],
+    deltas: Sequence[Mapping[str, Any]],
+    *,
+    retain_not_found_runs: int = 3,
+    max_entries: int = 1000,
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """Merge shard deltas after enforcing working-corpus history invariants."""
+    base = normalize_corpus(dict(working))
+    refusals: List[Dict[str, Any]] = []
+    for index, delta in enumerate(deltas):
+        delta_base = normalize_corpus(dict(delta.get("base") or {}))
+        if canonical(delta_base) != canonical(base):
+            refusals.append({
+                "rule": "working_base",
+                "delta": index,
+                "reason": "delta base does not match the complete working corpus",
+            })
+    if refusals:
+        raise CorpusPublishRefused({
+            "status": "refused",
+            "added": [],
+            "retired": [],
+            "kept": [entry["id"] for entry in base["entries"]],
+            "refused": refusals,
+        })
+
+    listed_entry_ids = {
+        str(record.get("entry_id") or "")
+        for delta in deltas
+        for record in (delta.get("replay_records") or ())
+        if isinstance(record, Mapping)
+    }
+    unlisted_entry_ids = sorted(
+        entry["id"]
+        for entry in base["entries"]
+        if entry["id"] not in listed_entry_ids
+    )
+    if unlisted_entry_ids:
+        raise CorpusPublishRefused({
+            "status": "refused",
+            "added": [],
+            "retired": [],
+            "kept": [entry["id"] for entry in base["entries"]],
+            "refused": [{
+                "rule": "complete_replay_listing",
+                "entry_ids": unlisted_entry_ids,
+                "reason": "store reset omitted working-corpus replay records",
+            }],
+        })
+
+    merged, merge_summary = merge_deltas(
+        deltas,
+        retain_not_found_runs=retain_not_found_runs,
+        max_entries=max_entries,
+    )
+    before = {entry["id"]: entry for entry in base["entries"]}
+    after = {entry["id"]: entry for entry in merged["entries"]}
+
+    for chain_id, entry in before.items():
+        if entry.get("ever_passed") and (
+            chain_id not in after or not after[chain_id].get("ever_passed")
+        ):
+            refusals.append({
+                "rule": "ever_passed_history",
+                "entry_id": chain_id,
+                "reason": "merge would drop or re-key a chain that passed before",
+            })
+
+    required_seed_ids: Dict[str, str] = {}
+    for delta in deltas:
+        for record in delta.get("replay_records") or ():
+            old_id = str(record.get("entry_id") or "")
+            resolved_keys = record.get("resolved_keys")
+            old_entry = before.get(old_id)
+            if not resolved_keys or old_entry is None:
+                continue
+            for seed_id in _entry_seed_ids(old_entry):
+                required_seed_ids[seed_id] = entry_id(resolved_keys)
+    for seed_id, resolved_id in sorted(required_seed_ids.items()):
+        resolved = after.get(resolved_id)
+        if resolved is None or seed_id not in _entry_seed_ids(resolved):
+            refusals.append({
+                "rule": "resolved_seed_identity",
+                "seed_id": seed_id,
+                "entry_id": resolved_id,
+                "reason": "resolved seed is absent under the chain ID produced by its keys",
+            })
+
+    report = {
+        "status": "refused" if refusals else "published",
+        "added": sorted(set(after) - set(before)),
+        "retired": sorted(set(before) - set(after)),
+        "kept": sorted(set(before) & set(after)),
+        "refused": refusals,
+        "merge_summary": merge_summary,
+    }
+    if refusals:
+        raise CorpusPublishRefused(report)
+    return merged, report
 
 
 def load_delta(path: Path | str) -> Dict[str, Any]:

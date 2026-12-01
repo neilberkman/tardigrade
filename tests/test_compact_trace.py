@@ -46,7 +46,9 @@ def _same(left, right):
         assert list(mine.items()) == list(theirs.items())
         for key in theirs:
             assert type(mine[key]) is type(theirs[key])
-            if not isinstance(theirs[key], (int, float, str)):
+            if key == "corpus_key":
+                assert mine[key] == theirs[key]
+            elif not isinstance(theirs[key], (int, float, str)):
                 assert mine[key] is theirs[key]
 
 
@@ -149,6 +151,41 @@ def test_spilled_traces_reload_from_files_and_stay_equal(tmp_path):
     assert CompactTrace(long_strings)._decoders is not None
 
 
+def test_wide_word_values_and_corpus_keys_use_spillable_columns(tmp_path):
+    import compact_trace
+    from compact_trace import CompactTrace
+
+    operations = [
+        {
+            "kind": "write",
+            "offset": 16 * index,
+            "width": 16,
+            "value": (1 << 120) | index,
+            "pre_program_value": (1 << 127) | index,
+            "completed_value": (1 << 112) | index,
+            "corpus_key": {
+                "kind": "write",
+                "function": "copy_record",
+                "call_chain": ["dispatch", "worker-{}".format(index % 5)],
+                "target": {"offset": 16 * index},
+                "occurrence": index + 1,
+                "index_hint": index,
+            },
+        }
+        for index in range(200)
+    ]
+    compact_trace.configure_spill(str(tmp_path), resident=1, min_operations=1)
+    try:
+        trace = CompactTrace(operations)
+        assert trace._columns is None
+        assert trace._extras == {}
+        assert list(trace) == operations
+        assert trace._columns["value"].higher
+        assert type(trace._columns["corpus_key"]).__name__ == "_JsonColumn"
+    finally:
+        compact_trace.discard_spill()
+
+
 def test_checkpoint_stream_preserves_the_version_one_document():
     from compact_trace import CompactTrace
     from recovery_checkpoint import json_digest, trace_json_digest, write_checkpoint_json
@@ -209,3 +246,68 @@ def test_native_capture_preserves_write_and_erase_records_and_rejects_truncation
     store.WriteTraceCount = 3
     with pytest.raises(RuntimeError, match="count disagrees"):
         capture(store, clock)
+
+
+def test_native_mram_capture_streams_16_byte_program_records() -> None:
+    from compact_trace import CompactTrace, normalize_compact_trace
+    from recovery_state import iter_merged_operation_traces
+
+    path = ROOT / "scripts" / "run_runtime_fault_sweep.py"
+    functions = {
+        "_decode_exact_program_bytes",
+        "_program_bytes_hex",
+        "_iter_native_mram_program_trace",
+        "_little_endian_trace_value",
+        "_state_search_erases_from_map",
+        "_state_search_capture_trace",
+    }
+    nodes = [
+        node for node in ast.parse(path.read_text()).body
+        if getattr(node, "name", "") in functions
+    ]
+    records = [
+        SimpleNamespace(
+            Index=index + 1,
+            Offset=16 * index,
+            Width=16,
+            Intended=bytes(range(index, index + 16)),
+            PreProgram=bytes([0xFF] * 16),
+            PostProgram=bytes(range(index, index + 16)),
+            Faulted=False,
+            PC=0x08001000 + 4 * index,
+            CallContext="ctx-{}".format(index),
+        )
+        for index in range(3)
+    ]
+
+    class Store:
+        Size = 0x1000
+        ProgramUnitSize = 16
+        ProgramTraceCount = len(records)
+
+        def DrainProgramTraceContexts(self):
+            return iter(records)
+
+        def ProgramTraceToString(self):
+            raise AssertionError("native capture must not build the CSV string")
+
+    store = Store()
+    namespace = {
+        "backend": {"kind": "mram", "bus_base": 0x10000000},
+        "_state_search_trace_target": lambda: store,
+        "_state_search_read_erase_map": lambda _target: {},
+        "iter_merged_operation_traces": iter_merged_operation_traces,
+        "normalize_compact_trace": normalize_compact_trace,
+        "to_py_bytes": bytes,
+        "fmt_u32": lambda value: "0x{:08X}".format(value),
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+
+    trace = namespace["_state_search_capture_trace"]()
+
+    assert isinstance(trace, CompactTrace)
+    assert len(trace) == 3
+    assert trace._extras == {}
+    assert trace[2]["width"] == 16
+    assert trace[2]["value"] > (1 << 64)
+    assert trace[2]["call_context"] == "ctx-2"

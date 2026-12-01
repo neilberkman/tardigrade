@@ -18,6 +18,7 @@ to 32-bit items.
 
 from __future__ import division
 
+import json
 import os
 import pickle
 import shutil
@@ -42,7 +43,8 @@ except NameError:
 
 _U32 = "I" if array("I").itemsize == 4 else "L"
 _MISSING = object()
-_READ_LOW, _READ_WIDE, _READ_FLOAT, _READ_TEXT, _READ_EXTRA = range(5)
+(_READ_LOW, _READ_WIDE, _READ_FLOAT, _READ_TEXT, _READ_EXTRA,
+ _READ_ARBITRARY, _READ_JSON) = range(7)
 _CHUNK = 4096
 # Strings up to this length are interned in a table; longer strings, such as
 # per-operation stack contexts, are packed and compressed in blocks.
@@ -95,37 +97,43 @@ def _bytes_array(typecode, data):
 
 
 class _IntegerColumn(object):
-    """Integers of one type in 0..2**64-1.
+    """Non-negative integers of one type, stored in 32-bit limbs.
 
     IronPython has distinct ``int`` and ``long`` types; a value is read back
     through the type it was stored with. Python 3 has only ``int``.
     """
 
-    __slots__ = ("low", "high", "kind")
+    __slots__ = ("low", "high", "higher", "kind")
 
     def __init__(self, kind):
         self.low = array(_U32)
         self.high = None
+        self.higher = []
         self.kind = kind
 
     def append(self, value):
-        if value < 0 or value >> 64:
+        if value < 0:
             return False
-        if value >> 32:
+        if value >> 32 or self.high is not None:
             if self.high is None:
                 self.high = array(_U32, (0,) * len(self.low))
             self.low.append(int(value & 0xFFFFFFFF))
-            self.high.append(int(value >> 32))
+            self.high.append(int((value >> 32) & 0xFFFFFFFF))
         else:
             self.low.append(int(value))
-            if self.high is not None:
-                self.high.append(0)
+        required = max(0, (int(value).bit_length() + 31) // 32 - 2)
+        while len(self.higher) < required:
+            self.higher.append(array(_U32, (0,) * (len(self.low) - 1)))
+        for position, values in enumerate(self.higher):
+            values.append(int((value >> (64 + 32 * position)) & 0xFFFFFFFF))
         return True
 
     def pad(self):
         self.low.append(0)
         if self.high is not None:
             self.high.append(0)
+        for values in self.higher:
+            values.append(0)
 
     def get(self, index):
         value = self.low[index]
@@ -133,6 +141,10 @@ class _IntegerColumn(object):
             high = self.high[index]
             if high:
                 value = (_long(high) << 32) | value
+        for position, values in enumerate(self.higher):
+            word = values[index]
+            if word:
+                value |= _long(word) << (64 + 32 * position)
         return self.kind(value)
 
 
@@ -172,6 +184,48 @@ class _TextColumn(object):
 
     def get(self, index):
         return self.store.get(self.refs[index])
+
+
+class _JsonColumn(object):
+    """JSON-compatible mappings interned in the shared compressed text store."""
+
+    __slots__ = ("refs", "store")
+
+    def __init__(self, store):
+        self.refs = array("i")
+        self.store = store
+
+    def append(self, value):
+        encoded = _encode_json_mapping(value)
+        if encoded is None:
+            return False
+        ref = self.store.add(encoded)
+        if ref is None:
+            return False
+        self.refs.append(ref)
+        return True
+
+    def pad(self):
+        self.refs.append(0)
+
+    def get(self, index):
+        encoded = self.store.get(self.refs[index])
+        return None if encoded is None else json.loads(encoded)
+
+
+def _encode_json_mapping(value):
+    """Encode an ordinary mapping only when JSON preserves its value."""
+    if type(value) is not dict:
+        return None
+    try:
+        encoded = json.dumps(
+            value, separators=(",", ":"), ensure_ascii=True
+        )
+        if json.loads(encoded) != value:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return encoded
 
 
 class _TextStore(object):
@@ -245,8 +299,9 @@ class CompactTrace(object):
 
     Reading an operation returns a new dictionary equal to the one stored,
     with the same key order and value types. Values that do not fit a column
-    (booleans, ``None``, containers, objects, or integers outside 0..2**64-1)
-    are kept by reference.
+    (booleans, ``None``, general containers, or objects) are kept by reference.
+    Arbitrarily wide non-negative integers use additional typed limbs, while
+    recovery-corpus keys use an interned JSON column.
     """
 
     def __init__(self, operations=()):
@@ -292,13 +347,16 @@ class CompactTrace(object):
             if type(column) is _IntegerColumn:
                 columns.append((key, "int", "long" if column.kind is not int else "int",
                                 _array_bytes(column.low),
-                                None if column.high is None else _array_bytes(column.high)))
+                                None if column.high is None else _array_bytes(column.high),
+                                [_array_bytes(values) for values in column.higher]))
             elif type(column) is _FloatColumn:
-                columns.append((key, "float", None, _array_bytes(column.values), None))
+                columns.append((key, "float", None, _array_bytes(column.values), None, None))
             elif type(column) is _TextColumn:
-                columns.append((key, "text", None, _array_bytes(column.refs), None))
+                columns.append((key, "text", None, _array_bytes(column.refs), None, None))
+            elif type(column) is _JsonColumn:
+                columns.append((key, "json", None, _array_bytes(column.refs), None, None))
             else:
-                columns.append((key, "object", None, None, None))
+                columns.append((key, "object", None, None, None, None))
         state = {
             "shape_ids": _array_bytes(self._shape_ids),
             "columns": columns,
@@ -331,16 +389,22 @@ class CompactTrace(object):
         text._ends = _bytes_array(_U32, state["ends"])
         text._count = state["count"]
         columns = {}
-        for key, kind, integer_kind, first, second in state["columns"]:
+        for key, kind, integer_kind, first, second, third in state["columns"]:
             if kind == "int":
                 column = _IntegerColumn(_long if integer_kind == "long" else int)
                 column.low = _bytes_array(_U32, first)
                 column.high = None if second is None else _bytes_array(_U32, second)
+                column.higher = [
+                    _bytes_array(_U32, values) for values in (third or ())
+                ]
             elif kind == "float":
                 column = _FloatColumn()
                 column.values = _bytes_array("d", first)
             elif kind == "text":
                 column = _TextColumn(text)
+                column.refs = _bytes_array("i", first)
+            elif kind == "json":
+                column = _JsonColumn(text)
                 column.refs = _bytes_array("i", first)
             else:
                 column = _ObjectColumn()
@@ -375,7 +439,7 @@ class CompactTrace(object):
             if column is None:
                 for value in values:
                     if value is not _MISSING:
-                        column = self._new_column(value, start)
+                        column = self._new_column(value, start, key)
                         break
                 self._columns[key] = column
             self._extend(column, key, values, start)
@@ -393,6 +457,8 @@ class CompactTrace(object):
                 column.low.extend(filled)
                 if column.high is not None:
                     column.high.extend([0] * len(filled))
+                for higher in column.higher:
+                    higher.extend([0] * len(filled))
                 return
         elif kind is _FloatColumn:
             if all(value is _MISSING or type(value) is float for value in values):
@@ -408,6 +474,20 @@ class CompactTrace(object):
                     ref = 0
                 elif type(value) is _text_type:
                     ref = column.store.add(value)
+                if ref is None:
+                    ref = 0
+                    self._extras[(start + offset, key)] = value
+                refs.append(ref)
+            column.refs.extend(refs)
+            return
+        elif kind is _JsonColumn:
+            refs = []
+            for offset, value in enumerate(values):
+                if value is _MISSING:
+                    refs.append(0)
+                    continue
+                encoded = _encode_json_mapping(value)
+                ref = None if encoded is None else column.store.add(encoded)
                 if ref is None:
                     ref = 0
                     self._extras[(start + offset, key)] = value
@@ -438,6 +518,13 @@ class CompactTrace(object):
                             values[offset] = column.kind(
                                 (_long(high) << 32) | column.low[start + offset]
                             )
+                for position, higher in enumerate(column.higher):
+                    for offset, word in enumerate(higher[start:end]):
+                        if word:
+                            values[offset] = column.kind(
+                                values[offset]
+                                | (_long(word) << (64 + 32 * position))
+                            )
             elif kind is _FloatColumn:
                 values = column.values[start:end]
             elif kind is _TextColumn:
@@ -447,6 +534,8 @@ class CompactTrace(object):
                     short[ref] if ref >= 0 else store.get(ref)
                     for ref in column.refs[start:end]
                 ]
+            elif kind is _JsonColumn:
+                values = [column.get(index) for index in range(start, end)]
             else:
                 values = None
             columns[key] = values
@@ -473,6 +562,11 @@ class CompactTrace(object):
         column = self._columns[key]
         kind = type(column)
         if kind is _IntegerColumn:
+            if column.higher:
+                return (
+                    key, _READ_ARBITRARY, column.low,
+                    (column.high, column.higher), column.kind,
+                )
             if column.high is None:
                 return (key, _READ_LOW, column.low, None, column.kind)
             return (key, _READ_WIDE, column.low, column.high, column.kind)
@@ -480,10 +574,14 @@ class CompactTrace(object):
             return (key, _READ_FLOAT, column.values, None, None)
         if kind is _TextColumn:
             return (key, _READ_TEXT, column.refs, column.store, None)
+        if kind is _JsonColumn:
+            return (key, _READ_JSON, column.refs, column, None)
         return (key, _READ_EXTRA, None, None, None)
 
-    def _new_column(self, value, count):
-        if type(value) in _INTEGER_TYPES:
+    def _new_column(self, value, count, key=None):
+        if key == "corpus_key" and type(value) is dict:
+            column = _JsonColumn(self._text)
+        elif type(value) in _INTEGER_TYPES:
             column = _IntegerColumn(type(value))
         elif type(value) is float:
             column = _FloatColumn()
@@ -506,6 +604,8 @@ class CompactTrace(object):
             return type(value) is float and column.append(value)
         if kind is _TextColumn:
             return type(value) is _text_type and column.append(value)
+        if kind is _JsonColumn:
+            return type(value) is dict and column.append(value)
         return False
 
     def __len__(self):
@@ -553,6 +653,17 @@ class CompactTrace(object):
                 if high:
                     value = (_long(high) << 32) | value
                 operation[key] = kind(value)
+            elif read == _READ_ARBITRARY:
+                high, higher = second
+                value = first[index]
+                if high is not None and high[index]:
+                    value |= _long(high[index]) << 32
+                for position, values in enumerate(higher):
+                    if values[index]:
+                        value |= _long(values[index]) << (64 + 32 * position)
+                operation[key] = kind(value)
+            elif read == _READ_JSON:
+                operation[key] = second.get(index)
             else:
                 raise KeyError(key)
         return operation

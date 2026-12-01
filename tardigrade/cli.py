@@ -126,6 +126,30 @@ def main(argv=None):
                        help="continue a recovery search from its checkpoint")
     audit.add_argument("--corpus", type=Path,
                        help="read and update a recovery-chain corpus")
+    audit.add_argument(
+        "--results-dir",
+        type=Path,
+        help="directory for retained run artifacts (default: <repo-root>/results)",
+    )
+    audit.add_argument(
+        "--point-budget-s",
+        type=float,
+        help="wall-clock budget in seconds for each fault point and its boot cycles",
+    )
+    audit.add_argument(
+        "--max-cuts",
+        type=int,
+        help="evenly sample at most this many program and erase cuts",
+    )
+    audit.add_argument(
+        "--target-revision",
+        help="revision under test, recorded verbatim in the report",
+    )
+    audit.add_argument(
+        "--fail-on-unclassified-findings",
+        action="store_true",
+        help="fail only when a finding does not match exactly one known class",
+    )
     audit.add_argument("--timeout", type=int, default=None, help="optional wall-clock budget in seconds")
     demo = commands.add_parser("demo", help="run the two-profile power-loss demo")
     demo.add_argument("--renode-test", default=runner)
@@ -146,10 +170,15 @@ def main(argv=None):
     corpus_commands = corpus.add_subparsers(dest="corpus_command", required=True)
     corpus_merge = corpus_commands.add_parser("merge", help="merge shard corpus deltas")
     corpus_merge.add_argument("deltas", nargs="+", type=Path, metavar="DELTA.yaml")
+    corpus_merge.add_argument(
+        "--working",
+        type=Path,
+        help="working corpus to validate and publish against",
+    )
     corpus_merge.add_argument("--output", required=True, type=Path)
     corpus_merge.add_argument("--retain-not-found-runs", type=int, default=3)
     corpus_merge.add_argument("--max-entries", type=int, default=1000)
-    corpus_merge.add_argument("--summary", type=Path,
+    corpus_merge.add_argument("--summary", "--report", dest="summary", type=Path,
                               help="write the merge summary, including retired entries, as JSON")
     debug = commands.add_parser("debug", help="open a failing point or state in a Renode GDB session")
     debug.add_argument("--report", "--input", "--sarif", dest="report", type=Path)
@@ -296,7 +325,14 @@ def main(argv=None):
             return int(bool(merged["summary"].get("chain_corpus", {}).get("policy_failure")))
         if args.command == "corpus":
             sys.path.insert(0, str(RUNTIME / "scripts"))
-            from chain_corpus import load_delta, merge_deltas, write_corpus_atomic
+            from chain_corpus import (
+                CorpusPublishRefused,
+                load_corpus,
+                load_delta,
+                merge_deltas,
+                publish_deltas,
+                write_corpus_atomic,
+            )
             if args.corpus_command == "merge":
                 if args.retain_not_found_runs < 0:
                     raise ValueError("--retain-not-found-runs must be non-negative")
@@ -304,11 +340,29 @@ def main(argv=None):
                     raise ValueError("--max-entries must be positive")
                 if args.summary and args.summary.resolve() == args.output.resolve():
                     raise ValueError("--summary and --output must use different paths")
-                merged, summary = merge_deltas(
-                    [load_delta(path) for path in args.deltas],
-                    retain_not_found_runs=args.retain_not_found_runs,
-                    max_entries=args.max_entries,
-                )
+                deltas = [load_delta(path) for path in args.deltas]
+                if args.working:
+                    try:
+                        merged, summary = publish_deltas(
+                            load_corpus(args.working),
+                            deltas,
+                            retain_not_found_runs=args.retain_not_found_runs,
+                            max_entries=args.max_entries,
+                        )
+                    except CorpusPublishRefused as exc:
+                        if args.summary:
+                            args.summary.write_text(
+                                json.dumps(exc.report, indent=2, sort_keys=True) + "\n",
+                                encoding="utf-8",
+                            )
+                        print(str(exc), file=sys.stderr)
+                        return 1
+                else:
+                    merged, summary = merge_deltas(
+                        deltas,
+                        retain_not_found_runs=args.retain_not_found_runs,
+                        max_entries=args.max_entries,
+                    )
                 write_corpus_atomic(args.output, merged)
                 if args.summary:
                     args.summary.write_text(
@@ -340,6 +394,16 @@ def main(argv=None):
             unknown.extend(["--resume-state-search", str(args.resume_state_search.expanduser().resolve())])
         if args.corpus:
             unknown.extend(["--corpus", str(args.corpus.expanduser().resolve())])
+        if args.results_dir:
+            unknown.extend(["--results-dir", str(args.results_dir.expanduser().resolve())])
+        if args.point_budget_s is not None:
+            unknown.extend(["--point-budget-s", str(args.point_budget_s)])
+        if args.max_cuts is not None:
+            unknown.extend(["--max-cuts", str(args.max_cuts)])
+        if args.target_revision is not None:
+            unknown.extend(["--target-revision", args.target_revision])
+        if args.fail_on_unclassified_findings:
+            unknown.append("--fail-on-unclassified-findings")
         return run_audit(
             args.profile,
             args.output,

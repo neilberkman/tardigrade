@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from fault_inject import apply_clustered_distribution
-from fault_types import FAULT_TYPE_NAME_TO_CODE
+from fault_types import FAULT_TYPE_NAME_TO_CODE, operation_kind_for_fault_type
 from profile_loader import MAX_PROFILE_FAULT_POINTS, ProfileConfig, ProfileError
 from renode_runner import quick_subset
 from trace_utils import (
@@ -402,6 +402,8 @@ def _slice_explicit_points(
 
 def _sample_evenly_spaced_points(points: List[int], *, sample_count: int) -> List[int]:
     """Return up to ``sample_count`` representatives across an ordered point list."""
+    if sample_count <= 0:
+        return []
     if len(points) <= sample_count:
         return list(points)
     if sample_count <= 1:
@@ -413,6 +415,71 @@ def _sample_evenly_spaced_points(points: List[int], *, sample_count: int) -> Lis
         if not indices or indices[-1] != idx:
             indices.append(idx)
     return [points[idx] for idx in indices]
+
+
+def sample_operation_cuts(
+    entries: List[Tuple[int, str]], *, max_cuts: Optional[int]
+) -> List[Tuple[int, str]]:
+    """Evenly bound program/erase cuts while retaining every operation edge."""
+    if max_cuts is None:
+        return list(entries)
+    candidates = [
+        index
+        for index, (_point, fault_type) in enumerate(entries)
+        if operation_kind_for_fault_type(fault_type) in {"program", "erase"}
+    ]
+    if len(candidates) <= max_cuts:
+        return list(entries)
+
+    by_kind: Dict[str, List[int]] = {}
+    for index in candidates:
+        kind = operation_kind_for_fault_type(entries[index][1])
+        by_kind.setdefault(str(kind), []).append(index)
+    required: set[int] = set()
+    for indices in by_kind.values():
+        required.add(indices[0])
+        required.add(indices[-1])
+    if max_cuts < len(required):
+        raise ProfileError(
+            "--max-cuts {} cannot include the first and last cut of {} "
+            "operation kinds; use at least {}".format(
+                max_cuts, len(by_kind), len(required)
+            )
+        )
+
+    allocation = {
+        kind: min(2, len(indices)) for kind, indices in by_kind.items()
+    }
+    slots = max_cuts - sum(allocation.values())
+    while slots > 0:
+        eligible = [
+            kind for kind, indices in by_kind.items()
+            if allocation[kind] < len(indices)
+        ]
+        if not eligible:
+            break
+        kind = max(
+            eligible,
+            key=lambda value: (
+                len(by_kind[value]) / float(allocation[value] + 1),
+                len(by_kind[value]),
+                value,
+            ),
+        )
+        allocation[kind] += 1
+        slots -= 1
+    selected = {
+        index
+        for kind, indices in by_kind.items()
+        for index in _sample_evenly_spaced_points(
+            indices, sample_count=allocation[kind]
+        )
+    }
+    return [
+        entry
+        for index, entry in enumerate(entries)
+        if index not in candidates or index in selected
+    ]
 
 
 def _sample_edge_points(points: List[int], *, sample_count: int) -> List[int]:
@@ -539,6 +606,7 @@ def build_fault_plan(
     fault_step: int = 1,
     fault_start: Optional[int] = None,
     fault_end: Optional[int] = None,
+    max_cuts: Optional[int] = None,
     repo_root: Optional[Path] = None,
 ) -> FaultPlan:
     """Build the full combinatorial fault plan from profile + calibration.
@@ -632,6 +700,7 @@ def build_fault_plan(
         or fault_start is not None
         or fault_end is not None
         or fault_step != 1
+        or max_cuts is not None
     )
     if (
         heuristic_requested
@@ -900,6 +969,10 @@ def build_fault_plan(
 
     if quick and not quick_use_heuristic:
         fault_points = quick_subset(fault_points)
+    if max_cuts is not None and len(fault_points) > max_cuts:
+        fault_points = _sample_evenly_spaced_points(
+            fault_points, sample_count=max_cuts
+        )
     if len(fault_points) > MAX_PROFILE_FAULT_POINTS:
         raise ProfileError(
             "fault plan exceeds safety limit {} base points".format(
@@ -959,6 +1032,9 @@ def build_fault_plan(
                 (int(pt_idx), FAULT_TYPE_NAME_TO_CODE[pt_type])
                 for pt_idx, pt_type in explicit_points
             ]
+            explicit_combined = sample_operation_cuts(
+                explicit_combined, max_cuts=max_cuts
+            )
             write_fps = [(fp, ft) for fp, ft in explicit_combined if ft == "w"]
             combined = _BoundedFaultPointList(explicit_combined)
         else:
@@ -1120,6 +1196,10 @@ def build_fault_plan(
                 )
             if quick and not quick_use_heuristic:
                 erase_fps = quick_subset(erase_fps)
+            if max_cuts is not None and len(erase_fps) > max_cuts:
+                erase_fps = _sample_evenly_spaced_points(
+                    erase_fps, sample_count=max_cuts
+                )
             include_standalone_erases = (
                 "interrupted_erase" in fault_types
                 or (
@@ -1755,6 +1835,9 @@ def build_fault_plan(
                         combined.append((p1_fp, enc))
                         phase2_count += 1
 
+        combined = _BoundedFaultPointList(
+            sample_operation_cuts(list(combined), max_cuts=max_cuts)
+        )
         fault_points = [fp for fp, _ in combined]
         fault_types_list = [ft for _, ft in combined]
         parts = ["{} writes".format(len(write_fps))]
@@ -1827,6 +1910,12 @@ def build_fault_plan(
             file=sys.stderr,
         )
     else:
+        if max_cuts is not None:
+            sampled = sample_operation_cuts(
+                [(point, "w") for point in fault_points],
+                max_cuts=max_cuts,
+            )
+            fault_points = [point for point, _fault_type in sampled]
         print(
             "Running {} requested runtime fault points for '{}'...".format(
                 len(fault_points), profile.name
