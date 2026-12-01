@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from chain_corpus import (  # noqa: E402
     ChainCorpusError,
+    CorpusPublishRefused,
     corpus_text,
     discovery_candidates,
     empty_corpus,
@@ -23,8 +24,10 @@ from chain_corpus import (  # noqa: E402
     make_delta,
     merge_deltas,
     parse_point_chain,
+    publish_deltas,
     replay_classification,
     replay_order,
+    seed_entry,
     update_corpus,
     write_corpus_atomic,
     write_delta_atomic,
@@ -176,6 +179,76 @@ def test_first_seed_outcome_is_neither_fixed_nor_regressed(tmp_path, outcome):
 
     assert summary["classifications"] == {"first_replay": 1}
     assert summary["fixed"] == summary["regressed"] == 0
+
+
+def test_publish_compares_working_corpus_with_configured_seeds_imported():
+    working = empty_corpus()
+    seeded = dict(empty_corpus(), entries=[seed_entry("w[4] -> e[1]")])
+    seed_id = seeded["entries"][0]["id"]
+    delta = make_delta(
+        seeded, [], [{"entry_id": seed_id, "status": "not_found"}]
+    )
+
+    merged, report = publish_deltas(working, [delta])
+
+    assert [entry["id"] for entry in merged["entries"]] == [seed_id]
+    assert report["status"] == "published"
+    assert report["kept"] == [seed_id]
+
+
+@pytest.mark.parametrize("purpose", ["seed", "boundary"])
+def test_publish_refuses_to_retire_protected_purpose(purpose):
+    if purpose == "seed":
+        protected = seed_entry("w[2]")
+    else:
+        protected = corpus_entry(
+            key_chain(function="boundary", indices=(2,)),
+            ever_passed=False,
+            purposes=["boundary"],
+        )
+    base = dict(empty_corpus(), entries=[protected])
+    delta = make_delta(
+        base, [], [{"entry_id": protected["id"], "status": "not_found"}]
+    )
+
+    with pytest.raises(CorpusPublishRefused) as refused:
+        publish_deltas(base, [delta], retain_not_found_runs=0)
+
+    assert refused.value.report["refused"] == [{
+        "rule": "protected_purpose_history",
+        "entry_id": protected["id"],
+        "purposes": [purpose],
+        "reason": "merge would retire or remove a protected corpus chain",
+    }]
+
+
+def test_publish_reports_rekeyed_seed_apart_from_new_chains():
+    seed = seed_entry("w[1]")
+    base = dict(empty_corpus(), entries=[seed])
+    resolved_keys = key_chain(function="resolved_seed", indices=(1,))
+    discovered_keys = key_chain(function="new_chain", indices=(7,))
+    replay = row(
+        resolved_keys, outcome="wrong_image", state="1" * 64, entry=seed["id"]
+    )
+    discovered = row(discovered_keys, outcome="wrong_image", state="2" * 64)
+    record = {
+        "entry_id": seed["id"],
+        "status": "replayed",
+        "resolved_keys": resolved_keys,
+    }
+
+    merged, report = publish_deltas(
+        base, [make_delta(base, [replay, discovered], [record])]
+    )
+
+    resolved_id = entry_id(resolved_keys)
+    new_id = entry_id(discovered_keys)
+    assert {entry["id"] for entry in merged["entries"]} == {resolved_id, new_id}
+    assert report["rekeyed_seeds"] == [{
+        "seed_id": seed["id"], "entry_id": resolved_id,
+    }]
+    assert report["added"] == [new_id]
+    assert report["retired"] == []
 
 
 def test_configured_seed_is_not_reimported_after_resolving_or_moving(tmp_path):
@@ -786,15 +859,23 @@ def test_corpus_merge_command_reports_retired_entries_and_refusal(tmp_path, caps
 
     refused_output = tmp_path / "refused.yaml"
     refused_summary = tmp_path / "refused.json"
-    with pytest.raises(SystemExit) as exited:
-        cli.main([
-            "corpus", "merge", str(delta), "--output", str(refused_output),
-            "--max-entries", "1", "--summary", str(refused_summary),
-        ])
-    assert exited.value.code == 2
+    assert cli.main([
+        "corpus", "merge", str(delta), "--output", str(refused_output),
+        "--max-entries", "1", "--summary", str(refused_summary),
+    ]) == 1
     assert "3 protected entries exceed max_entries 1" in capsys.readouterr().err
     assert not refused_output.exists()
-    assert not refused_summary.exists()
+    refusal = json.loads(refused_summary.read_text())
+    assert refusal["status"] == "refused"
+    assert refusal["refused"] == [{
+        "rule": "protected_entries_exceed_max_entries",
+        "protected_count": 3,
+        "max_entries": 1,
+        "reason": (
+            "merge refused: 3 protected entries exceed max_entries 1; "
+            "raise max_entries to at least 3"
+        ),
+    }]
 
     with pytest.raises(SystemExit, match="2"):
         cli.main([*command, "--summary", str(output)])

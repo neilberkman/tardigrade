@@ -60,6 +60,7 @@ from trigger_discovery import (
     validate_compiled_flash_map,
 )
 from audit_report import (
+    apply_unclassified_finding_policy,
     compute_verdict,
     git_metadata,
     ownership_plan_for_report,
@@ -103,7 +104,11 @@ from renode_runner import (
 )
 from calibration_cache import compute_cache_key, load_calibration, save_calibration
 from fault_plan import CalibrationInputs, FaultPlan, build_fault_plan
-from fault_types import EXECUTE_ONLY_FAULT_TYPES, TRACE_REPLAY_FAULT_TYPES
+from fault_types import (
+    EXECUTE_ONLY_FAULT_TYPES,
+    TRACE_REPLAY_FAULT_TYPES,
+    operation_kind_for_fault_type,
+)
 from security_state_layout import analyze_persistent_state_layout
 from finding_validator import validate_runtime_findings
 from authorization_review_analyzer import analyze_authorization_review, load_trace
@@ -2510,7 +2515,6 @@ def _main_single() -> int:
         _overrides_prefix = "SUCCESS_CRITERIA_OVERRIDES:"
         for rv in robot_vars:
             if rv.startswith(_overrides_prefix):
-                import base64
                 b64_val = rv[len(_overrides_prefix):]
                 padded = b64_val + "=" * (-len(b64_val) % 4)
                 raw_json = base64.b64decode(padded).decode()
@@ -2605,10 +2609,8 @@ def _main_single() -> int:
                     )
                     for data in mc_result["per_component"].values()
                 )
-                mc_verdict = (
-                    "FAIL -- {} unclassified finding state(s)".format(unclassified)
-                    if unclassified
-                    else "PASS -- all finding states classified"
+                mc_verdict = apply_unclassified_finding_policy(
+                    mc_verdict, unclassified
                 )
             if authorization_review_analysis is not None:
                 if authorization_review_analysis["verdict"] == "FAIL":
@@ -3134,6 +3136,37 @@ def _main_single() -> int:
         )
         fault_points = plan.fault_points
         fault_types_list = plan.fault_types_list
+        point_mode_map: Dict[str, str] = {}
+        planned_torn_word_modes = getattr(plan, "torn_word_modes", None)
+        if planned_torn_word_modes:
+            planned_types_for_modes = (
+                list(fault_types_list)
+                if fault_types_list is not None
+                else ["w"] * len(fault_points)
+            )
+            point_mode_map = {
+                "{}:{}".format(
+                    operation_kind_for_fault_type(fault_type) or "program",
+                    int(point),
+                ): str(mode)
+                for point, fault_type, mode in zip(
+                    fault_points, planned_types_for_modes, planned_torn_word_modes
+                )
+                if mode is not None
+            }
+            encoded_point_modes = base64.b64encode(
+                json.dumps(
+                    point_mode_map, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
+            ).decode("ascii")
+            robot_vars = [
+                item
+                for item in robot_vars
+                if not item.startswith("TORN_WORD_POINT_MODES_B64:")
+            ]
+            robot_vars.append(
+                "TORN_WORD_POINT_MODES_B64:{}".format(encoded_point_modes)
+            )
         heuristic_summary = plan.heuristic_summary
         first_cut_states_summary = getattr(plan, "first_cut_states_summary", None)
         swap_progress_summary = getattr(plan, "swap_progress_summary", None)
@@ -3188,6 +3221,38 @@ def _main_single() -> int:
             profile_strict=args.strict_profile,
             profile_strict_root=strict_root,
         )
+        if point_mode_map:
+            mode_field = (
+                "torn_word"
+                if profile.fault_sweep.torn_word_explicit
+                else "mram_torn_word"
+            )
+            for row in sweep_results:
+                if not isinstance(row, dict) or row.get("is_control"):
+                    continue
+                try:
+                    point = int(row.get("fault_at"))
+                except (TypeError, ValueError):
+                    continue
+                kind = operation_kind_for_fault_type(
+                    row.get("fault_type")
+                ) or str(row.get("operation_kind") or "program")
+                planned_mode = point_mode_map.get(
+                    "{}:{}".format(kind, point)
+                )
+                if planned_mode is not None:
+                    observed_mode = row.get(mode_field)
+                    if (
+                        observed_mode is not None
+                        and str(observed_mode) != planned_mode
+                    ):
+                        raise RuntimeError(
+                            "runtime torn-word mode {!r} disagrees with planned "
+                            "mode {!r} for {} cut {}".format(
+                                observed_mode, planned_mode, kind, point
+                            )
+                        )
+                    row[mode_field] = planned_mode
 
         wear_evidence = next((row["flash_wear"] for row in sweep_results if "flash_wear" in row), None)
         if wear_evidence is not None:
@@ -3574,10 +3639,8 @@ def _main_single() -> int:
                 )
                 or 0
             )
-            verdict = (
-                "FAIL -- {} unclassified finding state(s)".format(unclassified)
-                if unclassified
-                else "PASS -- all finding states classified"
+            verdict = apply_unclassified_finding_policy(
+                verdict, unclassified
             )
         verdict = _aggregate_auxiliary_verdict(
             verdict,

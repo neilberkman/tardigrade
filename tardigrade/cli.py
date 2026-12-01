@@ -327,6 +327,7 @@ def main(argv=None):
             sys.path.insert(0, str(RUNTIME / "scripts"))
             from chain_corpus import (
                 CorpusPublishRefused,
+                CorpusSizeLimitError,
                 load_corpus,
                 load_delta,
                 merge_deltas,
@@ -341,28 +342,28 @@ def main(argv=None):
                 if args.summary and args.summary.resolve() == args.output.resolve():
                     raise ValueError("--summary and --output must use different paths")
                 deltas = [load_delta(path) for path in args.deltas]
-                if args.working:
-                    try:
+                try:
+                    if args.working:
                         merged, summary = publish_deltas(
                             load_corpus(args.working),
                             deltas,
                             retain_not_found_runs=args.retain_not_found_runs,
                             max_entries=args.max_entries,
                         )
-                    except CorpusPublishRefused as exc:
-                        if args.summary:
-                            args.summary.write_text(
-                                json.dumps(exc.report, indent=2, sort_keys=True) + "\n",
-                                encoding="utf-8",
-                            )
-                        print(str(exc), file=sys.stderr)
-                        return 1
-                else:
-                    merged, summary = merge_deltas(
-                        deltas,
-                        retain_not_found_runs=args.retain_not_found_runs,
-                        max_entries=args.max_entries,
-                    )
+                    else:
+                        merged, summary = merge_deltas(
+                            deltas,
+                            retain_not_found_runs=args.retain_not_found_runs,
+                            max_entries=args.max_entries,
+                        )
+                except (CorpusPublishRefused, CorpusSizeLimitError) as exc:
+                    if args.summary:
+                        args.summary.write_text(
+                            json.dumps(exc.report, indent=2, sort_keys=True) + "\n",
+                            encoding="utf-8",
+                        )
+                    print(str(exc), file=sys.stderr)
+                    return 1
                 write_corpus_atomic(args.output, merged)
                 if args.summary:
                     args.summary.write_text(
