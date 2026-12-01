@@ -90,6 +90,8 @@ ${RETAINED_REGIONS_B64}        ${EMPTY}
 ${VBAT_PRESENT}                ${EMPTY}
 ${ZERO_POINT_EXECUTE_CONTROL}  false
 ${BOOT_CYCLE_HOOK}            ${EMPTY}
+${FIRMWARE_RESET_SYMBOL}      ${EMPTY}
+${SETUP_ONCE_PER_MACHINE}     false
 ${EXPECTED_ROLLBACK_AT_CYCLE}    ${EMPTY}
 ${SUCCESS_IMAGE_HASH}          false
 ${SUCCESS_IMAGE_HASH_SLOT}     ${EMPTY}
@@ -339,6 +341,8 @@ Run Runtime Fault Point
     Execute Command    $test_runfor_error_label="${TEST_RUNFOR_ERROR_LABEL}"
     Execute Command    $zero_point_execute_control="${ZERO_POINT_EXECUTE_CONTROL}"
     Run Keyword If    '${BOOT_CYCLE_HOOK}' != ''    Execute Command    $boot_cycle_hook="${BOOT_CYCLE_HOOK}"
+    Execute Command    $firmware_reset_symbol="${FIRMWARE_RESET_SYMBOL}"
+    Execute Command    $setup_once_per_machine="${SETUP_ONCE_PER_MACHINE}"
     Run Keyword If    '${EXPECTED_ROLLBACK_AT_CYCLE}' != ''    Execute Command    $expected_rollback_at_cycle=${EXPECTED_ROLLBACK_AT_CYCLE}
     Execute Command    $success_image_hash="${SUCCESS_IMAGE_HASH}"
     Execute Command    $success_image_hash_slot="${SUCCESS_IMAGE_HASH_SLOT}"

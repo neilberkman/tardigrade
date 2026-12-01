@@ -260,6 +260,17 @@ def categorize_failure(
         op_kind = "program"
     if op_kind is not None:
         payload["operation_kind"] = op_kind
+    for field in (
+        "status",
+        "error_kind",
+        "effective_outcome",
+        "effective_failed_checks",
+        "finding_class",
+        "finding_address",
+        "finding_codes",
+    ):
+        if result.get(field) is not None:
+            payload[field] = result.get(field)
     if result.get("mram_torn_word") is not None:
         payload["mram_torn_word"] = result["mram_torn_word"]
     if result.get("torn_word") is not None:
@@ -437,6 +448,98 @@ def categorize_failure(
     if isinstance(result.get("failure_explanation"), dict):
         payload["failure_explanation"] = result["failure_explanation"]
     return payload
+
+
+def summarize_known_findings(
+    results: List[Dict[str, Any]],
+    failures: List[Dict[str, Any]],
+    classes: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Classify each distinct failing state against exactly one known class."""
+    counts = {str(item["name"]): 0 for item in classes}
+    rows_by_state: Dict[str, List[Dict[str, Any]]] = {}
+    failure_states: set[str] = set()
+
+    def state_id(row: Dict[str, Any]) -> str:
+        search = row.get("recovery_state_search") or {}
+        return str(
+            row.get("point_id")
+            or search.get("state_identity")
+            or point_label(row)
+        )
+
+    for row in results:
+        rows_by_state.setdefault(state_id(row), []).append(row)
+    for row in failures:
+        failure_states.add(state_id(row))
+
+    candidate_states = set(failure_states)
+    for identity, rows in rows_by_state.items():
+        if any(
+            row.get("finding_codes")
+            or row.get("finding_class")
+            or row.get("effective_failed_checks")
+            or any(
+                isinstance(evidence, dict)
+                and (
+                    evidence.get("finding_code")
+                    or evidence.get("finding")
+                    or evidence.get("code")
+                )
+                for evidence in (row.get("fault_evidence") or ())
+            )
+            for row in rows
+        ):
+            candidate_states.add(identity)
+
+    unclassified: List[Dict[str, Any]] = []
+    for identity in sorted(candidate_states):
+        rows = rows_by_state.get(identity) or []
+        codes: set[str] = set()
+        checks: set[str] = set()
+        for row in rows:
+            codes.update(str(value) for value in (row.get("finding_codes") or ()))
+            if row.get("finding_class"):
+                codes.add(str(row["finding_class"]))
+            for failed in row.get("effective_failed_checks") or ():
+                if isinstance(failed, dict) and failed.get("name"):
+                    checks.add(str(failed["name"]))
+            for evidence in row.get("fault_evidence") or ():
+                if not isinstance(evidence, dict):
+                    continue
+                code = evidence.get("finding_code") or evidence.get("finding") or evidence.get("code")
+                if code:
+                    codes.add(str(code))
+        matches = [
+            str(item["name"])
+            for item in classes
+            if codes.intersection(str(value) for value in item.get("finding_codes") or ())
+            or checks.intersection(str(value) for value in item.get("failed_checks") or ())
+        ]
+        reason = None
+        if not rows:
+            reason = "finding_without_result_row"
+        elif identity not in failure_states:
+            reason = "finding_without_failure"
+        elif len(matches) == 0:
+            reason = "no_matching_class"
+        elif len(matches) > 1:
+            reason = "multiple_matching_classes"
+        if reason is None:
+            counts[matches[0]] += 1
+        else:
+            unclassified.append({
+                "state": identity,
+                "reason": reason,
+                "matches": matches,
+                "finding_codes": sorted(codes),
+                "failed_checks": sorted(checks),
+            })
+    return {
+        "counts": counts,
+        "unclassified": len(unclassified),
+        "unclassified_states": unclassified,
+    }
 
 
 def summarize_runtime_sweep(
@@ -810,7 +913,10 @@ def summarize_runtime_sweep(
     dos_recovery_points = 0
     instruction_skip_points = 0
     categorized_failures: List[Dict[str, Any]] = []
+    uncorrectable_cut_word_points = 0
     for r in injected:
+        if r.get("finding_class") == "uncorrectable_read_of_cut_word":
+            uncorrectable_cut_word_points += 1
         if _fault_type_base_code(r.get("fault_type")) == "i":
             instruction_skip_points += 1
         ft_name = _fault_type_label(r.get("fault_type"))
@@ -932,6 +1038,7 @@ def summarize_runtime_sweep(
         "bus_fault_points": bus_fault_points,
         "timeout_points": timeout_points,
         "infrastructure_error_points": len(infrastructure_errors),
+        "uncorrectable_read_of_cut_word_points": uncorrectable_cut_word_points,
         "skipped_fault_points": len(skipped_results),
         "protocol_error_points": protocol_error_points,
         "runner_error_points": runner_error_points,
@@ -1012,6 +1119,14 @@ def summarize_runtime_sweep(
             ),
         },
     }
+    known_finding_classes = list(
+        getattr(profile, "known_findings", []) or []
+    ) if profile is not None else []
+    if known_finding_classes:
+        known_summary = summarize_known_findings(results, failures, known_finding_classes)
+        summary["known_findings"] = known_summary
+        summary["known_finding_counts"] = known_summary["counts"]
+        summary["unclassified_findings"] = known_summary["unclassified"]
     if recovery_state_search_batch:
         summary["recovery_state_search"] = dict(recovery_state_search_summary)
         summary["campaign_integrity"]["batch_requests"] = (
@@ -1251,9 +1366,13 @@ def summarize_runtime_sweep(
         control_summary: Dict[str, Any] = {
             "boot_outcome": ctrl.get("boot_outcome"),
             "boot_slot": ctrl.get("boot_slot"),
-            "effective_outcome": ctrl_eff_outcome,
+            "effective_outcome": ctrl.get("effective_outcome", ctrl_eff_outcome),
             "effective_slot": ctrl_eff_slot,
         }
+        if ctrl.get("effective_failed_checks"):
+            control_summary["effective_failed_checks"] = ctrl.get(
+                "effective_failed_checks"
+            )
         if "initial_boot_outcome" in ctrl:
             control_summary["initial_boot_outcome"] = ctrl.get("initial_boot_outcome")
             control_summary["initial_boot_slot"] = ctrl.get("initial_boot_slot")

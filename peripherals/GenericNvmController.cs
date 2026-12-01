@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Peripherals;
@@ -300,6 +301,12 @@ namespace Antmicro.Renode.Peripherals.Memory
         public bool FaultEvidenceExact => Nvm != null && Nvm.FaultEvidenceExact;
         public bool EraseFaultEvidenceExact => Nvm != null && Nvm.EraseFaultEvidenceExact;
         public int ProgramTraceCount => Nvm != null ? Nvm.ProgramTraceCount : 0;
+        public IEnumerable<NVMemory.ProgramTraceRecord> DrainProgramTraceContexts()
+        {
+            return Nvm != null
+                ? Nvm.DrainProgramTraceContexts()
+                : Enumerable.Empty<NVMemory.ProgramTraceRecord>();
+        }
         public string ProgramTraceToString() { return Nvm != null ? Nvm.ProgramTraceToString() : string.Empty; }
         public void ProgramTraceClear() { Nvm?.ProgramTraceClear(); }
 

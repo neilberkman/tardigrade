@@ -975,8 +975,19 @@ def _report_provenance(profile: ProfileConfig, repo_root: Path) -> Dict[str, Any
     another checkout (or before a containerized run); never derive it from a
     runtime path.
     """
-    result: Dict[str, Any] = {"git": git_metadata(repo_root)}
+    metadata = git_metadata(repo_root)
+    result: Dict[str, Any] = {"git": metadata}
     profile_fields = getattr(profile, "__dict__", None)
+    target_revision_override = getattr(profile, "_target_revision_override", None)
+    if (
+        isinstance(profile_fields, dict)
+        and "_target_revision_override" not in profile_fields
+    ):
+        target_revision_override = None
+    if target_revision_override is not None:
+        result["target_source"] = {"revision": str(target_revision_override)}
+        result["target_revision"] = str(target_revision_override)
+        return result
     target_source = getattr(profile, "target_source", None)
     # Bare mocks synthesize every missing attribute. Treat one of those as
     # absent, while rejecting an explicitly assigned malformed value on a
@@ -984,6 +995,13 @@ def _report_provenance(profile: ProfileConfig, repo_root: Path) -> Dict[str, Any
     if target_source is None or (
         isinstance(profile_fields, dict) and "target_source" not in profile_fields
     ):
+        if isinstance(profile, ProfileConfig):
+            revision = metadata.get("commit")
+            if revision and revision != "unavailable":
+                if metadata.get("dirty") == "true":
+                    revision += "-dirty"
+                result["target_source"] = {"revision": revision}
+                result["target_revision"] = revision
         return result
     if isinstance(target_source, TargetSourceConfig):
         result["target_source"] = target_source.to_dict()
@@ -1189,6 +1207,37 @@ def parse_args() -> argparse.Namespace:
         "--fault-end", type=int, default=None,
         help="Last fault point to test (exclusive; default: max_writes).",
     )
+    parser.add_argument(
+        "--max-cuts",
+        type=int,
+        default=None,
+        help=(
+            "Evenly sample at most N program and erase cuts, including the "
+            "first and last cut of every selected operation kind."
+        ),
+    )
+    parser.add_argument(
+        "--results-dir",
+        type=Path,
+        default=None,
+        help="Directory for retained run artifacts (default: <repo-root>/results).",
+    )
+    parser.add_argument(
+        "--point-budget-s",
+        type=float,
+        default=None,
+        help="Wall-clock budget in seconds for each point and all of its boots.",
+    )
+    parser.add_argument(
+        "--target-revision",
+        default=None,
+        help="Revision under test, recorded verbatim in the report.",
+    )
+    parser.add_argument(
+        "--fail-on-unclassified-findings",
+        action="store_true",
+        help="Fail only when a finding does not match exactly one known class.",
+    )
     parser.add_argument("--keep-run-artifacts", action="store_true")
     parser.add_argument(
         "--no-control", action="store_true",
@@ -1331,6 +1380,12 @@ def parse_args() -> argparse.Namespace:
         parser.error("--fault-start must be non-negative")
     if args.fault_end is not None and args.fault_end < 0:
         parser.error("--fault-end must be non-negative")
+    if args.max_cuts is not None and args.max_cuts < 1:
+        parser.error("--max-cuts must be positive")
+    if args.point_budget_s is not None and args.point_budget_s <= 0:
+        parser.error("--point-budget-s must be positive")
+    if args.target_revision is not None and not args.target_revision.strip():
+        parser.error("--target-revision must not be empty")
     if args.reuse_calibration_sha256:
         digest = args.reuse_calibration_sha256.strip().lower()
         if not args.reuse_calibration:
@@ -2328,6 +2383,8 @@ def _main_single() -> int:
     repo_root = Path(args.repo_root) if args.repo_root else REPO_ROOT
     strict_root = repo_root if args.repo_root else None
     temp_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
+    point_budget_env_was_set = "OTA_RENODE_POINT_TIMEOUT_S" in os.environ
+    previous_point_budget_env = os.environ.get("OTA_RENODE_POINT_TIMEOUT_S")
 
     try:
         profile = load_profile(
@@ -2336,6 +2393,10 @@ def _main_single() -> int:
             strict_root=strict_root,
             repo_root=repo_root,
         )
+        if args.target_revision is not None:
+            profile._target_revision_override = args.target_revision
+        if args.point_budget_s is not None:
+            os.environ["OTA_RENODE_POINT_TIMEOUT_S"] = str(args.point_budget_s)
         previous = _checkpoint_header(args.resume_state_search)
         if previous and profile.initial_states and not args.initial_state:
             args.initial_state = previous["inputs"].get("initial_state")
@@ -2354,6 +2415,8 @@ def _main_single() -> int:
                     )
                 )
             profile = profile.resolve_initial_state(matches[0])
+        if args.target_revision is not None:
+            profile._target_revision_override = args.target_revision
         if args.strict_profile:
             _validate_profile_asset_containment(profile, repo_root)
         if previous:
@@ -2477,7 +2540,7 @@ def _main_single() -> int:
 
             # Work directory for multi-component run.
             if args.keep_run_artifacts:
-                execution_dir = repo_root / "results" / "audit_runs"
+                execution_dir = (args.results_dir or (repo_root / "results")) / "audit_runs"
                 execution_dir.mkdir(parents=True, exist_ok=True)
                 work_dir = execution_dir / dt.datetime.now(dt.timezone.utc).strftime(
                     "%Y%m%dT%H%M%SZ"
@@ -2515,6 +2578,7 @@ def _main_single() -> int:
                 fault_step=args.fault_step,
                 fault_start=args.fault_start,
                 fault_end=args.fault_end,
+                max_cuts=args.max_cuts,
                 num_workers=args.workers,
                 max_batch_points=args.max_batch_points,
                 no_trace_replay=args.no_trace_replay,
@@ -2530,6 +2594,22 @@ def _main_single() -> int:
             # results, and combined outcomes.
             combined_summary = mc_result["combined_summary"]
             mc_verdict = _multi_component_verdict(mc_result, profile)
+            if args.fail_on_unclassified_findings:
+                unclassified = sum(
+                    int(
+                        data["summary"].get(
+                            "unclassified_findings",
+                            data["summary"].get("issue_points", 0),
+                        )
+                        or 0
+                    )
+                    for data in mc_result["per_component"].values()
+                )
+                mc_verdict = (
+                    "FAIL -- {} unclassified finding state(s)".format(unclassified)
+                    if unclassified
+                    else "PASS -- all finding states classified"
+                )
             if authorization_review_analysis is not None:
                 if authorization_review_analysis["verdict"] == "FAIL":
                     mc_verdict = "FAIL -- authorization review analysis found a mismatch"
@@ -2608,13 +2688,16 @@ def _main_single() -> int:
 
         # Work directory.
         if args.keep_run_artifacts:
-            execution_dir = repo_root / "results" / "audit_runs"
+            execution_dir = (args.results_dir or (repo_root / "results")) / "audit_runs"
             execution_dir.mkdir(parents=True, exist_ok=True)
             work_dir = execution_dir / dt.datetime.now(dt.timezone.utc).strftime(
                 "%Y%m%dT%H%M%SZ"
             )
             work_dir.mkdir(parents=True, exist_ok=True)
-            report_artifacts_dir = str(work_dir.relative_to(repo_root))
+            try:
+                report_artifacts_dir = str(work_dir.relative_to(repo_root))
+            except ValueError:
+                report_artifacts_dir = str(work_dir)
         else:
             temp_ctx = tempfile.TemporaryDirectory(prefix="ota_audit_")
             work_dir = Path(temp_ctx.name)
@@ -3046,6 +3129,7 @@ def _main_single() -> int:
             fault_step=args.fault_step,
             fault_start=fault_start,
             fault_end=fault_end,
+            max_cuts=args.max_cuts,
             repo_root=repo_root,
         )
         fault_points = plan.fault_points
@@ -3482,6 +3566,19 @@ def _main_single() -> int:
             multi_fault_summary=multi_fault_summary,
             partial_staging_summary=partial_staging_summary,
         )
+        if args.fail_on_unclassified_findings:
+            unclassified = int(
+                sweep_summary.get(
+                    "unclassified_findings",
+                    sweep_summary.get("issue_points", 0),
+                )
+                or 0
+            )
+            verdict = (
+                "FAIL -- {} unclassified finding state(s)".format(unclassified)
+                if unclassified
+                else "PASS -- all finding states classified"
+            )
         verdict = _aggregate_auxiliary_verdict(
             verdict,
             profile,
@@ -3877,6 +3974,13 @@ def _main_single() -> int:
                 pass
         if temp_ctx is not None:
             temp_ctx.cleanup()
+        if args.point_budget_s is not None:
+            if point_budget_env_was_set:
+                os.environ["OTA_RENODE_POINT_TIMEOUT_S"] = str(
+                    previous_point_budget_env
+                )
+            else:
+                os.environ.pop("OTA_RENODE_POINT_TIMEOUT_S", None)
 
 
 def _initial_state_child_command(

@@ -2155,6 +2155,7 @@ def run_multi_component_sweep(
     fault_step: int = 1,
     fault_start: Optional[int] = None,
     fault_end: Optional[int] = None,
+    max_cuts: Optional[int] = None,
     num_workers: int = 1,
     max_batch_points: int = 0,
     no_trace_replay: bool = False,
@@ -2322,6 +2323,7 @@ def run_multi_component_sweep(
             fault_step=max(1, fault_step),
             fault_start=fault_start,
             fault_end=fault_end,
+            max_cuts=max_cuts,
             repo_root=repo_root,
         )
         fault_points = component_plan.fault_points

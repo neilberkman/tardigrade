@@ -396,6 +396,20 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public RecoveryTraceTimes TraceTimes { get; } = new RecoveryTraceTimes();
 
         public int ProgramTraceCount => programTrace.Count;
+        public IEnumerable<ProgramTraceRecord> DrainProgramTraceContexts()
+        {
+            foreach(var entry in programTrace)
+            {
+                string context;
+                writeCallContexts.TryGetValue(entry.Index, out context);
+                writeCallContexts.Remove(entry.Index);
+                yield return new ProgramTraceRecord(
+                    entry.Index, entry.Offset, entry.Width,
+                    entry.Intended, entry.PreProgram, entry.PostProgram,
+                    entry.Faulted, entry.PC, context
+                );
+            }
+        }
         public string ProgramTraceToString()
         {
             var result = new StringBuilder(programTrace.Count * 140);
@@ -1556,6 +1570,34 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             public readonly ulong WritesAt;
             public readonly int EraseSize;
             public readonly ulong PC;
+        }
+
+        public sealed class ProgramTraceRecord
+        {
+            public ProgramTraceRecord(ulong index, long offset, int width,
+                                      byte[] intended, byte[] preProgram,
+                                      byte[] postProgram, bool faulted,
+                                      ulong pc, string callContext)
+            {
+                Index = index;
+                Offset = offset;
+                Width = width;
+                Intended = intended;
+                PreProgram = preProgram;
+                PostProgram = postProgram;
+                Faulted = faulted;
+                PC = pc;
+                CallContext = callContext;
+            }
+            public readonly ulong Index;
+            public readonly long Offset;
+            public readonly int Width;
+            public readonly byte[] Intended;
+            public readonly byte[] PreProgram;
+            public readonly byte[] PostProgram;
+            public readonly bool Faulted;
+            public readonly ulong PC;
+            public readonly string CallContext;
         }
 
         private sealed class ProgramTraceEntry

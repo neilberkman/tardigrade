@@ -2131,6 +2131,7 @@ class ComponentConfig:
             boundary_value=getattr(parent, "boundary_value", None),
             boundary_previous_value=getattr(parent, "boundary_previous_value", None),
             target_source=getattr(parent, "target_source", None),
+            known_findings=getattr(parent, "known_findings", []),
             ownership_manifest_complete=parent.ownership_manifest_complete,
             driver_functions=list(
                 self.driver_functions
@@ -2692,6 +2693,8 @@ class FaultSweepConfig:
         "progress_stall_timeout_s",
         "boot_cycles",
         "boot_cycle_hook",
+        "firmware_reset_symbol",
+        "setup_once_per_machine",
         "_raw_boot_cycle_hook",
         "_resolved_boot_cycle_hook",
         "vtor_settle_iters",
@@ -2760,6 +2763,8 @@ class FaultSweepConfig:
         progress_stall_timeout_s: Optional[float] = None,
         boot_cycles: int = 1,
         boot_cycle_hook: Optional[str] = None,
+        firmware_reset_symbol: Optional[str] = None,
+        setup_once_per_machine: bool = False,
         vtor_settle_iters: int = 0,
         tracking_start_address: int = 0,
         calibration_stop: Optional["CalibrationStopConfig"] = None,
@@ -2952,6 +2957,10 @@ class FaultSweepConfig:
                 )
             )
         self.boot_cycle_hook = str(boot_cycle_hook).strip() if boot_cycle_hook else None
+        self.firmware_reset_symbol = (
+            str(firmware_reset_symbol).strip() if firmware_reset_symbol else None
+        )
+        self.setup_once_per_machine = bool(setup_once_per_machine)
         self._raw_boot_cycle_hook = self.boot_cycle_hook
         self._resolved_boot_cycle_hook = self.boot_cycle_hook
         self.expected_rollback_at_cycle = (
@@ -4040,6 +4049,7 @@ class ProfileConfig:
         boundary_value: Optional[int] = None,
         boundary_previous_value: Optional[int] = None,
         target_source: Optional[TargetSourceConfig] = None,
+        known_findings: Optional[List[Dict[str, Any]]] = None,
         ownership_manifest_complete: bool = False,
         bootloader_algorithm: Optional[str] = None,
         driver_functions: Optional[List[str]] = None,
@@ -4144,6 +4154,7 @@ class ProfileConfig:
         self.boundary_value = boundary_value
         self.boundary_previous_value = boundary_previous_value
         self.target_source: Optional[TargetSourceConfig] = target_source
+        self.known_findings: List[Dict[str, Any]] = list(known_findings or [])
         self.ownership_manifest_complete = ownership_manifest_complete
         if self.multi_component is None:
             _validate_mram_torn_word_backend(
@@ -4286,6 +4297,7 @@ class ProfileConfig:
                 else getattr(self, "boundary_previous_value", None)
             ),
             target_source=getattr(self, "target_source", None),
+            known_findings=getattr(self, "known_findings", []),
             ownership_manifest_complete=self.ownership_manifest_complete,
             driver_functions=list(getattr(self, "driver_functions", ()) or ()),
 
@@ -4999,6 +5011,10 @@ class ProfileConfig:
             ),
             "MAX_WRITES_CAP:{}".format(fs.max_writes_cap),
             "BOOT_CYCLES:{}".format(fs.boot_cycles),
+            "FIRMWARE_RESET_SYMBOL:{}".format(fs.firmware_reset_symbol or ""),
+            "SETUP_ONCE_PER_MACHINE:{}".format(
+                "true" if fs.setup_once_per_machine else "false"
+            ),
             "VTOR_SETTLE_ITERS:{}".format(fs.vtor_settle_iters),
             "TRACKING_START_ADDRESS:0x{:08X}".format(fs.tracking_start_address),
             "MRAM_TORN_WORD:{}".format(fs.mram_torn_word),
@@ -6872,6 +6888,13 @@ def _parse_fault_sweep(
         boot_cycle_hook = str(boot_cycle_hook).strip()
         if not boot_cycle_hook:
             raise ProfileError("fault_sweep.boot_cycle_hook: expected non-empty path")
+    firmware_reset_symbol = raw.get("firmware_reset_symbol")
+    if firmware_reset_symbol is not None:
+        firmware_reset_symbol = str(firmware_reset_symbol).strip()
+        if not firmware_reset_symbol:
+            raise ProfileError(
+                "fault_sweep.firmware_reset_symbol: expected non-empty symbol"
+            )
     expected_rollback_at_cycle = raw.get("expected_rollback_at_cycle")
     if expected_rollback_at_cycle is not None:
         expected_rollback_at_cycle = int(expected_rollback_at_cycle)
@@ -7023,6 +7046,11 @@ def _parse_fault_sweep(
         progress_stall_timeout_s=stall_timeout,
         boot_cycles=boot_cycles,
         boot_cycle_hook=resolved_boot_cycle_hook,
+        firmware_reset_symbol=firmware_reset_symbol,
+        setup_once_per_machine=_parse_bool(
+            raw.get("setup_once_per_machine", False),
+            "fault_sweep.setup_once_per_machine",
+        ),
         vtor_settle_iters=int(raw.get("vtor_settle_iters", 0)),
         tracking_start_address=_parse_int(
             raw.get("tracking_start_address", 0),
@@ -9424,6 +9452,54 @@ def _parse_target_source(raw: Optional[Any]) -> Optional[TargetSourceConfig]:
     return TargetSourceConfig(revision, name=name, repository=repository)
 
 
+def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
+    if raw is None:
+        return []
+    if isinstance(raw, dict):
+        entries = []
+        for name, value in raw.items():
+            if value is None:
+                value = {}
+            if not isinstance(value, dict):
+                raise ProfileError(
+                    "known_findings.{}: expected mapping".format(name)
+                )
+            entries.append(dict(value, name=name))
+    elif isinstance(raw, list):
+        entries = raw
+    else:
+        raise ProfileError("known_findings: expected mapping or list")
+    parsed: List[Dict[str, Any]] = []
+    names: set[str] = set()
+    for index, entry in enumerate(entries):
+        context = "known_findings[{}]".format(index)
+        if not isinstance(entry, dict):
+            raise ProfileError(context + ": expected mapping")
+        unknown = sorted(set(entry) - {"name", "finding_codes", "failed_checks"})
+        if unknown:
+            raise ProfileError(context + ": unknown field(s): " + ", ".join(unknown))
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            raise ProfileError(context + ".name: expected non-empty string")
+        if name in names:
+            raise ProfileError("known_findings: duplicate name {!r}".format(name))
+        names.add(name)
+        matchers: Dict[str, List[str]] = {}
+        for field in ("finding_codes", "failed_checks"):
+            values = entry.get(field) or []
+            if isinstance(values, str):
+                values = [values]
+            if not isinstance(values, list) or not all(
+                isinstance(value, str) and value.strip() for value in values
+            ):
+                raise ProfileError(context + "." + field + ": expected strings")
+            matchers[field] = sorted(set(value.strip() for value in values))
+        if not matchers["finding_codes"] and not matchers["failed_checks"]:
+            raise ProfileError(context + ": requires finding_codes or failed_checks")
+        parsed.append({"name": name, **matchers})
+    return parsed
+
+
 _EXPECT_BOOLEAN_FIELDS = frozenset(
     {
         "should_find_issues",
@@ -10678,6 +10754,7 @@ _STRICT_TOP_LEVEL_KEYS = frozenset(
         "terminal_error_paths",
         "boundary_campaigns",
         "target_source",
+        "known_findings",
         "driver_functions",
     }
 )
@@ -10705,6 +10782,7 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "fault_types",
         "evaluation_mode", "sweep_strategy", "sweep_hash_bypass_symbols",
         "progress_stall_timeout_s", "boot_cycles", "boot_cycle_hook",
+        "firmware_reset_symbol", "setup_once_per_machine",
         "vtor_settle_iters",
         "tracking_start_address", "recovery_tracking_start_address", "calibration_stop",
         "expected_rollback_at_cycle", "phase2_fault", "hook_fault",
@@ -11797,6 +11875,7 @@ def _load_profile(
         raise ProfileError(str(exc)) from exc
     terminal_error_paths = _parse_terminal_error_paths(data.get("terminal_error_paths"))
     target_source = _parse_target_source(data.get("target_source"))
+    known_findings = _parse_known_findings(data.get("known_findings"))
     images = _parse_images(data.get("images"), "images", memory.slots)
 
     pre_boot_state = _parse_pre_boot_state(data.get("pre_boot_state"))
@@ -12230,6 +12309,7 @@ def _load_profile(
         terminal_error_paths=terminal_error_paths,
         boundary_campaigns=boundary_campaigns,
         target_source=target_source,
+        known_findings=known_findings,
         ownership_manifest_complete=ownership_manifest_complete,
         driver_functions=driver_functions,
 
@@ -12358,6 +12438,8 @@ def main() -> int:
         "max_writes": profile.fault_sweep.max_writes,
         "max_step_limit": profile.fault_sweep.max_step_limit,
         "boot_cycles": profile.fault_sweep.boot_cycles,
+        "firmware_reset_symbol": profile.fault_sweep.firmware_reset_symbol,
+        "setup_once_per_machine": profile.fault_sweep.setup_once_per_machine,
         "calibration_time_slice": profile.fault_sweep.calibration_time_slice,
         "phase1_time_slice": profile.fault_sweep.phase1_time_slice,
         "phase2_time_slice": profile.fault_sweep.phase2_time_slice,
