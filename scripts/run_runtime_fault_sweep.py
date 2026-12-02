@@ -2990,10 +2990,7 @@ def _publish_setup_hook_context():
     if not callable(context_fn):
         return None
     context = context_fn()
-    globals()['probe_memory'] = context['probe_memory']
-    globals()['raw_read_range'] = context['read_range']
-    globals()['raw_uncorrectable_words'] = context['uncorrectable_words']
-    globals()['raw_torn_words'] = context['torn_words']
+    globals().update(context)
     return context
 
 
@@ -3006,17 +3003,27 @@ def _include_phase_setup(path, phase_key):
         return False
     _publish_setup_hook_context()
     monitor.Parse('include @' + script_path)
+    _install_reset_hook = globals().get('_install_firmware_reset_hook')
+    if callable(_install_reset_hook):
+        # A setup script may be responsible for loading the ELF that owns the
+        # configured firmware-reset symbol.  Resolve it only after include.
+        _install_reset_hook(required=True)
     if setup_once_per_machine:
         _phase_setup_runs.add(key)
     return True
 
 
-def _begin_fault_point():
-    """Reset point-local setup and stimulus state before a new machine life."""
+def _begin_boot_tree():
+    """Reset setup and stimulus state before an independent machine life."""
     _phase_setup_runs.clear()
     api = globals().get('stimulus')
     if api is not None and hasattr(api, 'clear'):
         api.clear()
+
+
+def _begin_fault_point():
+    """Reset point-local state before the fault point's first boot tree."""
+    _begin_boot_tree()
 
 
 boundary_setup_env = get_optional_var('boundary_setup_env', '')
@@ -3817,6 +3824,8 @@ stimulus = StimulusAPI(
 )
 stimulus_api = stimulus
 _firmware_reset_hook_tokens = []
+_stimulus_machine_reset_delegate = None
+_stimulus_machine_reset_source = None
 
 
 def _firmware_requested_reset(_cpu=None, _address=None):
@@ -3840,13 +3849,65 @@ def _firmware_requested_reset(_cpu=None, _address=None):
             globals()['boot_index'] = int(_observed_boot_index)
 
 
-def _install_firmware_reset_hook():
+def _stimulus_machine_reset_observed(_machine=None):
+    """Complete an in-RunFor reset even when no powerDomain is present."""
+    _stimulus_api = globals().get('stimulus')
+    if (
+        _stimulus_api is not None
+        and bool(getattr(_stimulus_api, 'reset_pending', False))
+        and hasattr(_stimulus_api, 'after_machine_reset')
+    ):
+        _stimulus_api.after_machine_reset()
+
+
+def _install_stimulus_machine_reset_hook():
+    global _stimulus_machine_reset_delegate, _stimulus_machine_reset_source
+    if _stimulus_machine_reset_delegate is not None:
+        return True
+    machine_ref = getattr(monitor, 'Machine', None)
+    if machine_ref is None or not hasattr(machine_ref, 'MachineReset'):
+        return False
+    try:
+        try:
+            from System import Action as _NetAction
+            from Antmicro.Renode.Core import IMachine as _NetIMachine
+            delegate = _NetAction[_NetIMachine](_stimulus_machine_reset_observed)
+        except Exception:
+            delegate = _stimulus_machine_reset_observed
+        machine_ref.MachineReset += delegate
+        _stimulus_machine_reset_source = machine_ref
+        _stimulus_machine_reset_delegate = delegate
+        return True
+    except Exception as exc:
+        log('WARNING: could not install stimulus machine-reset observer: {}'.format(exc))
+        return False
+
+
+def _remove_stimulus_machine_reset_hook():
+    global _stimulus_machine_reset_delegate, _stimulus_machine_reset_source
+    if _stimulus_machine_reset_delegate is None:
+        return
+    try:
+        _stimulus_machine_reset_source.MachineReset -= _stimulus_machine_reset_delegate
+    except Exception:
+        pass
+    _stimulus_machine_reset_delegate = None
+    _stimulus_machine_reset_source = None
+
+
+def _install_firmware_reset_hook(required=False):
     global _firmware_reset_hook_tokens
     if not firmware_reset_symbol or _firmware_reset_hook_tokens:
-        return
-    _firmware_reset_hook_tokens = _install_stimulus_symbol_hook(
-        firmware_reset_symbol, _firmware_requested_reset
-    )
+        return bool(_firmware_reset_hook_tokens)
+    try:
+        _firmware_reset_hook_tokens = _install_stimulus_symbol_hook(
+            firmware_reset_symbol, _firmware_requested_reset
+        )
+    except RuntimeError:
+        if required:
+            raise
+        return False
+    return True
 
 
 def _remove_tardigrade_boot_hooks():
@@ -3854,14 +3915,21 @@ def _remove_tardigrade_boot_hooks():
     stimulus.before_machine_reset()
     _remove_stimulus_symbol_hook(_firmware_reset_hook_tokens)
     _firmware_reset_hook_tokens = []
+    _remove_stimulus_machine_reset_hook()
 
 
 def _restore_tardigrade_boot_hooks():
     stimulus.after_machine_reset()
-    _install_firmware_reset_hook()
+    _install_stimulus_machine_reset_hook()
+    _install_firmware_reset_hook(required=False)
 
 
-_install_firmware_reset_hook()
+_install_stimulus_machine_reset_hook()
+_firmware_reset_symbol_may_be_deferred = bool(setup_script) or any(
+    str((phase or {}).get('setup_script', '') or '').strip()
+    for phase in (update_sequence_phases or ())
+)
+_install_firmware_reset_hook(required=not _firmware_reset_symbol_may_be_deferred)
 
 _hash_bypass_symbols_raw = str(monitor.GetVariable('hash_bypass_symbols')).strip()
 _hash_bypass_addrs_raw = str(monitor.GetVariable('hash_bypass_addrs')).strip()
@@ -5989,26 +6057,54 @@ class ProbeMemory(object):
             target = getattr(data, 'Nvm', None)
         else:
             target = getattr(data, 'Flash', None)
-        if target is None or not hasattr(target, 'ReadBytes'):
+        raw_method_names = ('ReadBytesRaw', 'ReadRawBytes')
+        if target is None or not any(
+                hasattr(target, name) for name in raw_method_names + ('ReadBytes',)):
             for candidate in (
                 data,
                 getattr(data, 'Nvm', None) if data is not None else None,
                 getattr(data, 'Flash', None) if data is not None else None,
             ):
-                if candidate is not None and hasattr(candidate, 'ReadBytes'):
+                if candidate is not None and any(
+                        hasattr(candidate, name)
+                        for name in raw_method_names + ('ReadBytes',)):
                     target = candidate
                     break
-        if target is None or not hasattr(target, 'ReadBytes'):
+        if target is None:
             raise RuntimeError(
-                'selected probe memory peripheral does not expose raw ReadBytes'
+                'selected probe memory peripheral does not expose a raw byte read'
             )
         target_size = getattr(target, 'Size', None)
         if target_size is not None and offset + count > int(target_size):
             raise ValueError('probe read extends beyond the selected memory peripheral')
+        reader = None
+        for method_name in raw_method_names:
+            candidate = getattr(target, method_name, None)
+            if candidate is not None:
+                reader = candidate
+                break
+        if reader is None:
+            reader = getattr(target, 'ReadBytes', None)
+        if reader is None:
+            raise RuntimeError(
+                'selected probe memory peripheral does not expose a raw byte read'
+            )
         try:
-            raw = target.ReadBytes(offset, count)
+            raw = reader(offset, count)
         except TypeError:
-            raw = target.ReadBytes(offset, count, None)
+            raw = reader(offset, count, None)
+        return bytes(bytearray(raw))
+
+    def bus_read_range(self, address, size):
+        """Read a non-NVM range through SystemBus from monitor-safe code."""
+        start = int(address)
+        count = int(size)
+        if count < 0:
+            raise ValueError('probe read size must be non-negative')
+        try:
+            raw = self._bus.ReadBytes(start, count)
+        except TypeError:
+            raw = self._bus.ReadBytes(start, count, None)
         return bytes(bytearray(raw))
 
     def uncorrectable_words(self, address, size):
@@ -6039,8 +6135,12 @@ def _probe_memory_context():
     return {
         'probe_memory': probe_memory,
         'read_range': probe_memory.read_range,
+        'raw_read_range': probe_memory.read_range,
+        'bus_read_range': probe_memory.bus_read_range,
         'uncorrectable_words': probe_memory.uncorrectable_words,
+        'raw_uncorrectable_words': probe_memory.uncorrectable_words,
         'torn_words': probe_memory.torn_words,
+        'raw_torn_words': probe_memory.torn_words,
     }
 
 
@@ -9424,10 +9524,17 @@ def prepare_clean_phase1_state():
 
 def restore_phase1_baseline():
     global _cached_phase1_snapshot_path, _last_phase1_setup_detail
+    _begin_tree_fn = globals().get('_begin_boot_tree')
+    if callable(_begin_tree_fn):
+        _begin_tree_fn()
     _baseline_started = _time.time()
     _set_role_fn = globals().get('_set_boot_role')
     if update_sequence_enabled:
         ensure_update_sequence_fault_baseline()
+        # Baseline construction may have run one or more clean phases.  The
+        # fault phase is a fresh machine life even during the first call.
+        if callable(_begin_tree_fn):
+            _begin_tree_fn()
         _apply_phase_context(update_sequence_fault_phase)
         if callable(_set_role_fn):
             _set_role_fn(
@@ -9854,6 +9961,9 @@ def _apply_update_phase_pre_boot(phase):
 
 
 def _run_clean_update_phase(phase, phase_index):
+    _begin_tree_fn = globals().get('_begin_boot_tree')
+    if callable(_begin_tree_fn):
+        _begin_tree_fn()
     _apply_phase_context(phase)
     _prepare_update_phase_start_state(phase, phase_index)
     phase_name = str(phase.get('name', 'phase_{}'.format(phase_index)))
@@ -16301,6 +16411,9 @@ def run_timed_reset_fault(fault_at):
     fault_injected = True
     fault_address = 0
     actual_writes = get_total_writes() if backend['kind'] != 'slow' else 0
+    _begin_tree_fn = globals().get('_begin_boot_tree')
+    if callable(_begin_tree_fn):
+        _begin_tree_fn()
 
     if backend['kind'] == 'mram':
         mram_size = int(backend['data'].Size)
@@ -18665,6 +18778,9 @@ def run_execute_fault(
                 }
 
             phase2_t0 = _time.time()
+            _begin_tree_fn = globals().get('_begin_boot_tree')
+            if callable(_begin_tree_fn):
+                _begin_tree_fn()
             _set_role_fn = globals().get('_set_boot_role')
             if callable(_set_role_fn):
                 _exec_cut = {
@@ -18775,6 +18891,9 @@ def run_execute_fault(
             if saved_flash is not None:
                 fault_snapshot_bytes = to_py_bytes(saved_flash)
         phase2_t0 = _time.time()
+        _begin_tree_fn = globals().get('_begin_boot_tree')
+        if callable(_begin_tree_fn):
+            _begin_tree_fn()
         _set_role_fn = globals().get('_set_boot_role')
         if callable(_set_role_fn):
             _slow_cut = {
@@ -19076,6 +19195,9 @@ def run_cascading_fault(write_fault_at, erase_fault_at):
     if saved_flash is None:
         saved_flash = flash_ref.ReadBytes(0, flash_size)
 
+    _begin_tree_fn = globals().get('_begin_boot_tree')
+    if callable(_begin_tree_fn):
+        _begin_tree_fn()
     _set_boot_fn = globals().get('_set_boot_role')
     p1_cut_info = {
         'cut': 1,
@@ -19126,6 +19248,9 @@ def run_cascading_fault(write_fault_at, erase_fault_at):
         if saved_flash2 is None:
             saved_flash2 = flash_ref.ReadBytes(0, flash_size)
 
+        _begin_tree_fn = globals().get('_begin_boot_tree')
+        if callable(_begin_tree_fn):
+            _begin_tree_fn()
         p2_cut_info = {
             'cut': 2,
             'operation': 'erase',
@@ -19267,6 +19392,9 @@ def _phase2_chain_snapshot():
 
 
 def _phase2_chain_restore(snapshot):
+    _begin_tree_fn = globals().get('_begin_boot_tree')
+    if callable(_begin_tree_fn):
+        _begin_tree_fn()
     otp = backend.get('otp')
     has_otp_snap = otp is not None and 'otp' in snapshot.get('persistent_values', {})
     if has_otp_snap:
@@ -20104,6 +20232,9 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
 
     # --- Phase 2: recovery boot with fault armed ---
     phase2_t0 = _time.time()
+    _begin_tree_fn = globals().get('_begin_boot_tree')
+    if callable(_begin_tree_fn):
+        _begin_tree_fn()
     p1_cut_info = {
         'cut': 1,
         'operation': 'erase' if is_p1_erase else ('timed' if is_p1_timed else 'write'),
@@ -20357,6 +20488,9 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
 
         # --- Phase 3: boot from double-faulted state ---
         phase3_t0 = _time.time()
+        _begin_tree_fn = globals().get('_begin_boot_tree')
+        if callable(_begin_tree_fn):
+            _begin_tree_fn()
         p2_cut_info = {
             'cut': 2,
             'operation': 'erase' if is_p2_erase else ('timed' if is_p2_timed else 'write'),
@@ -20804,6 +20938,9 @@ def run_multi_fault_sequence(fault_sequence, stage_codes=None):
                 _enable_th_fn()
         else:
             log('mf seq={} restore_stage{}'.format(seq, idx + 1))
+            _begin_tree_fn = globals().get('_begin_boot_tree')
+            if callable(_begin_tree_fn):
+                _begin_tree_fn()
             prev_code = stage_codes[idx - 1]
             stage_reset_kind = 'power_loss' if prev_code in ('w', 'e', 'a', 't') else 'warm'
             _set_kind_fn = globals().get('_set_next_reset_kind')
@@ -20864,6 +21001,9 @@ def run_multi_fault_sequence(fault_sequence, stage_codes=None):
                     seq, idx + 1, retargeted_from, observed_stage_writes, fault_at
                 )
             )
+            _begin_tree_fn = globals().get('_begin_boot_tree')
+            if callable(_begin_tree_fn):
+                _begin_tree_fn()
             prev_code = stage_codes[idx - 1]
             stage_reset_kind = 'power_loss' if prev_code in ('w', 'e', 'a', 't') else 'warm'
             _set_kind_fn = globals().get('_set_next_reset_kind')
@@ -20982,6 +21122,9 @@ def run_multi_fault_sequence(fault_sequence, stage_codes=None):
         }
 
     recovery_t0 = _time.time()
+    _begin_tree_fn = globals().get('_begin_boot_tree')
+    if callable(_begin_tree_fn):
+        _begin_tree_fn()
     last_code = stage_codes[-1] if stage_codes else 'w'
     final_reset_kind = 'power_loss' if last_code in ('w', 'e', 'a', 't') else 'warm'
     _set_kind_fn = globals().get('_set_next_reset_kind')
@@ -22772,6 +22915,9 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
     # machine Reset zeroes MappedMemory, so we must write back the faulted
     # snapshot captured above, then reload the bootloader ELF.
     t_reset = _time.time()
+    _begin_tree_fn = globals().get('_begin_boot_tree')
+    if callable(_begin_tree_fn):
+        _begin_tree_fn()
     _cal_pc_fn = globals().get('_get_calibration_op_pc')
     _native_cal_pc = (
         _cal_pc_fn(fault_type, fault_at)
@@ -23250,6 +23396,9 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
     # machine Reset zeroes MappedMemory, so we must write back the faulted
     # snapshot captured above, then reload the bootloader ELF.
     t_reset = _time.time()
+    _begin_tree_fn = globals().get('_begin_boot_tree')
+    if callable(_begin_tree_fn):
+        _begin_tree_fn()
     _cal_pc_fn = globals().get('_get_calibration_op_pc')
     _replay_cal_pc = (
         mram_fault_evidence.get('fault_pc')
@@ -24340,6 +24489,9 @@ def _state_search_resolve_recovery_trace(state, capture_recovery_trace, tracking
 
 def _state_search_boot_state(state, chain, generation, observe_trace=False):
     global _recovery_marker_precondition
+    _begin_tree_fn = globals().get('_begin_boot_tree')
+    if callable(_begin_tree_fn):
+        _begin_tree_fn()
     _recovery_marker_precondition = None
     started = _time.time()
     snapshot_copy_started = _time.time()

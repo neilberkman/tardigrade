@@ -181,7 +181,7 @@ def test_first_seed_outcome_is_neither_fixed_nor_regressed(tmp_path, outcome):
     assert summary["fixed"] == summary["regressed"] == 0
 
 
-def test_publish_compares_working_corpus_with_configured_seeds_imported():
+def test_publish_compares_working_corpus_with_explicit_configured_seeds():
     working = empty_corpus()
     seeded = dict(empty_corpus(), entries=[seed_entry("w[4] -> e[1]")])
     seed_id = seeded["entries"][0]["id"]
@@ -189,11 +189,48 @@ def test_publish_compares_working_corpus_with_configured_seeds_imported():
         seeded, [], [{"entry_id": seed_id, "status": "not_found"}]
     )
 
-    merged, report = publish_deltas(working, [delta])
+    merged, report = publish_deltas(working, [delta], seeds=["w[4] -> e[1]"])
 
     assert [entry["id"] for entry in merged["entries"]] == [seed_id]
     assert report["status"] == "published"
     assert report["kept"] == [seed_id]
+
+
+def test_publish_refuses_unconfigured_seed_injected_by_delta():
+    seeded = dict(empty_corpus(), entries=[seed_entry("w[4] -> e[1]")])
+    seed_id = seeded["entries"][0]["id"]
+    delta = make_delta(
+        seeded, [], [{"entry_id": seed_id, "status": "not_found"}]
+    )
+
+    with pytest.raises(CorpusPublishRefused) as refused:
+        publish_deltas(empty_corpus(), [delta])
+
+    assert refused.value.report["refused"] == [{
+        "rule": "working_base",
+        "delta": 0,
+        "reason": "delta base does not match the complete working corpus",
+    }]
+
+
+@pytest.mark.parametrize("status", ["not_found", "budget_exhausted", "replayed"])
+def test_partial_replay_does_not_rekey_or_require_resolved_seed(status):
+    seed = seed_entry("w[4] -> e[1]")
+    base = dict(empty_corpus(), entries=[seed])
+    replay = row(key_chain(indices=(4,)), entry=seed["id"])
+    replay["corpus_replay_step"] = True
+    record = {
+        "entry_id": seed["id"],
+        "status": status,
+        "resolved_keys": key_chain(indices=(4,)),
+        "resolutions": [{"status": "exact"}, {"status": "not_found"}],
+    }
+
+    merged, report = publish_deltas(base, [make_delta(base, [replay], [record])])
+
+    assert [entry["id"] for entry in merged["entries"]] == [seed["id"]]
+    assert report["rekeyed_seeds"] == []
+    assert report["retired"] == []
 
 
 @pytest.mark.parametrize("purpose", ["seed", "boundary"])
@@ -235,6 +272,7 @@ def test_publish_reports_rekeyed_seed_apart_from_new_chains():
         "entry_id": seed["id"],
         "status": "replayed",
         "resolved_keys": resolved_keys,
+        "resolutions": [{"status": "exact"}],
     }
 
     merged, report = publish_deltas(
@@ -249,6 +287,78 @@ def test_publish_reports_rekeyed_seed_apart_from_new_chains():
     }]
     assert report["added"] == [new_id]
     assert report["retired"] == []
+
+
+def test_publish_refuses_completed_rekey_of_boundary_entry():
+    boundary = corpus_entry(
+        key_chain(function="old_boundary", indices=(1,)),
+        purposes=["boundary"],
+    )
+    base = dict(empty_corpus(), entries=[boundary])
+    resolved_keys = key_chain(function="new_boundary", indices=(1,))
+    replay = row(resolved_keys, entry=boundary["id"])
+    record = {
+        "entry_id": boundary["id"],
+        "status": "replayed",
+        "resolved_keys": resolved_keys,
+        "resolutions": [{"status": "exact"}],
+    }
+
+    with pytest.raises(CorpusPublishRefused) as refused:
+        publish_deltas(base, [make_delta(base, [replay], [record])])
+
+    assert refused.value.report["refused"] == [{
+        "rule": "protected_purpose_history",
+        "entry_id": boundary["id"],
+        "purposes": ["boundary"],
+        "reason": "merge would retire or remove a protected corpus chain",
+    }]
+
+
+def test_publish_refuses_deduplication_that_removes_protected_id():
+    first = corpus_entry(
+        key_chain(function="boundary_one", indices=(1,)),
+        purposes=["boundary"],
+    )
+    second = corpus_entry(
+        key_chain(function="boundary_two", indices=(2,)),
+        purposes=["boundary"],
+    )
+    base = dict(empty_corpus(), entries=[first, second])
+    records = [
+        {"entry_id": entry["id"], "status": "not_found"}
+        for entry in base["entries"]
+    ]
+
+    with pytest.raises(CorpusPublishRefused) as refused:
+        publish_deltas(base, [make_delta(base, [], records)])
+
+    kept_id = min(first["id"], second["id"])
+    removed_id = max(first["id"], second["id"])
+    assert refused.value.report["kept"] == [kept_id]
+    assert refused.value.report["refused"] == [{
+        "rule": "protected_purpose_history",
+        "entry_id": removed_id,
+        "purposes": ["boundary"],
+        "reason": "merge would retire or remove a protected corpus chain",
+    }]
+
+
+def test_publish_preserves_ever_passed_history_from_retired_entries():
+    keys = key_chain(function="revived", indices=(3,))
+    retired = corpus_entry(keys, outcome="pass", ever_passed=True)
+    retired["retired_reason"] = "corpus_size_limit"
+    base = dict(empty_corpus(), retired=[retired])
+    rediscovery = row(keys, outcome="wrong_image", state="a" * 64)
+
+    with pytest.raises(CorpusPublishRefused) as refused:
+        publish_deltas(base, [make_delta(base, [rediscovery], [])])
+
+    assert refused.value.report["refused"] == [{
+        "rule": "ever_passed_history",
+        "entry_id": retired["id"],
+        "reason": "merge would drop or re-key a chain that passed before",
+    }]
 
 
 def test_configured_seed_is_not_reimported_after_resolving_or_moving(tmp_path):
@@ -829,6 +939,58 @@ def test_corpus_merge_command_retires_rediscovered_chains_once(tmp_path, capsys)
         "retired {} (boundary): corpus_size_limit".format(item["entry_id"])
         for item in retired
     ]
+
+
+def test_corpus_publish_command_prints_retirement_details(tmp_path, capsys):
+    from tardigrade import cli
+
+    entry = corpus_entry(key_chain(function="missing", indices=(5,)))
+    base = dict(empty_corpus(), entries=[entry])
+    working = tmp_path / "working.yaml"
+    delta = tmp_path / "one.delta.yaml"
+    output = working
+    summary_path = tmp_path / "publish.json"
+    write_corpus_atomic(working, base)
+    write_delta_atomic(delta, make_delta(
+        base, [], [{"entry_id": entry["id"], "status": "not_found"}]
+    ))
+
+    assert cli.main([
+        "corpus", "merge", str(delta), "--working", str(working),
+        "--retain-not-found-runs", "0", "--output", str(output),
+        "--summary", str(summary_path),
+    ]) == 0
+
+    assert capsys.readouterr().out.splitlines() == [
+        "retired {} (failure): not_found_for_1_runs".format(entry["id"])
+    ]
+    assert json.loads(summary_path.read_text())["retired"] == [entry["id"]]
+    assert load_corpus(output)["entries"] == []
+
+
+def test_corpus_publish_command_accepts_repeatable_seed_chains(tmp_path):
+    from tardigrade import cli
+
+    seeds = ["w[4] -> e[1]", "e[2]"]
+    seeded = dict(empty_corpus(), entries=[seed_entry(value) for value in seeds])
+    delta = tmp_path / "one.delta.yaml"
+    output = tmp_path / "published.yaml"
+    working = tmp_path / "working.yaml"
+    write_corpus_atomic(working, empty_corpus())
+    write_delta_atomic(delta, make_delta(seeded, [], [
+        {"entry_id": entry["id"], "status": "not_found"}
+        for entry in seeded["entries"]
+    ]))
+
+    assert cli.main([
+        "corpus", "merge", str(delta), "--working", str(working),
+        "--seed-chain", seeds[0], "--seed-chain", seeds[1],
+        "--output", str(output),
+    ]) == 0
+
+    assert {entry["id"] for entry in load_corpus(output)["entries"]} == {
+        entry["id"] for entry in seeded["entries"]
+    }
 
 
 def test_corpus_merge_command_reports_retired_entries_and_refusal(tmp_path, capsys):

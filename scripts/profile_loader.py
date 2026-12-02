@@ -9638,26 +9638,177 @@ def _known_finding_cut_ranges(value: Any, context: str) -> Dict[str, List[Dict[s
     return parsed
 
 
-def _known_finding_paths(value: Any, context: str) -> Dict[str, List[str]]:
+def _known_finding_path_values(value: Any, context: str) -> Any:
+    """Parse either an exact path set or an exact path-to-actual-value map."""
+    if isinstance(value, dict):
+        parsed: Dict[str, Any] = {}
+        for raw_path, actual in value.items():
+            path = str(raw_path).strip()
+            if not path:
+                raise ProfileError(context + ": expected non-empty path names")
+            parsed[path] = actual
+        return parsed
+    return _known_finding_string_list(value, context)
+
+
+def _known_finding_paths(value: Any, context: str) -> Dict[str, Any]:
     if value is None:
         return {}
     if not isinstance(value, dict):
         raise ProfileError(context + ": expected mapping")
-    unknown = sorted(set(value) - {"unchanged", "lost", "unchanged_paths", "lost_paths"})
+    unknown = sorted(
+        set(value) - {
+            "unchanged", "lost", "changed",
+            "unchanged_paths", "lost_paths", "changed_paths",
+        }
+    )
     if unknown:
         raise ProfileError(context + ": unknown field(s): " + ", ".join(unknown))
-    parsed: Dict[str, List[str]] = {}
+    parsed: Dict[str, Any] = {}
     for canonical, aliases in (
         ("unchanged", ("unchanged", "unchanged_paths")),
         ("lost", ("lost", "lost_paths")),
+        ("changed", ("changed", "changed_paths")),
     ):
         supplied = [value[key] for key in aliases if key in value]
         if len(supplied) > 1:
             raise ProfileError(context + ": duplicate " + canonical + " matcher")
         if supplied:
-            parsed[canonical] = _known_finding_string_list(
+            parsed[canonical] = _known_finding_path_values(
                 supplied[0], context + "." + canonical
             )
+    return parsed
+
+
+def _known_finding_chain_lengths(value: Any, context: str) -> List[int]:
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = [value]
+    if not isinstance(value, list) or not value:
+        raise ProfileError(context + ": expected a positive integer or list")
+    parsed: List[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
+            raise ProfileError(context + ": expected positive integers")
+        parsed.append(item)
+    return sorted(set(parsed))
+
+
+def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ProfileError(context + ": expected mapping")
+    operation = value.get("operation_kind", value.get("operation", value.get("kind")))
+    range_value = value.get(
+        "cut_index_ranges",
+        value.get("cut_ranges", value.get("ranges", value.get("indices"))),
+    )
+    operation_keys = set(value).intersection({"program", "write", "w", "erase", "e"})
+    allowed = {
+        "operation_kind", "operation", "kind", "cut_index_ranges",
+        "cut_ranges", "ranges", "indices", "program", "write", "w",
+        "erase", "e", "position", "index",
+    }
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise ProfileError(context + ": unknown field(s): " + ", ".join(unknown))
+    if operation_keys:
+        if operation is not None or range_value is not None or len(operation_keys) != 1:
+            raise ProfileError(context + ": ambiguous operation/range matcher")
+        operation = next(iter(operation_keys))
+        range_value = value[operation]
+    aliases = {"w": "program", "write": "program", "e": "erase"}
+    operation = aliases.get(str(operation).strip().lower(), str(operation).strip().lower())
+    if isinstance(range_value, dict) and range_value and all(
+        aliases.get(str(key).strip().lower(), str(key).strip().lower())
+        in {"program", "erase"}
+        for key in range_value
+    ):
+        parsed_ranges = _known_finding_cut_ranges(
+            range_value, context + ".cut_index_ranges"
+        )
+        if operation == "none" and len(parsed_ranges) == 1:
+            operation = next(iter(parsed_ranges))
+        if set(parsed_ranges) != {operation}:
+            raise ProfileError(context + ": operation kind and ranges disagree")
+        return {"operation_kind": operation, "ranges": parsed_ranges[operation]}
+    if operation not in {"program", "erase"}:
+        raise ProfileError(context + ": operation kind must be program or erase")
+    if range_value is None:
+        raise ProfileError(context + ": requires cut-index ranges")
+    ranges = _known_finding_cut_ranges(
+        {operation: range_value}, context + ".cut_index_ranges"
+    )
+    return {"operation_kind": operation, "ranges": ranges[operation]}
+
+
+def _known_finding_cut_chain(value: Any, context: str) -> Dict[str, Any]:
+    """Normalize positional multi-cut and stable replay identity matchers."""
+    if isinstance(value, list):
+        value = {"positions": value}
+    if not isinstance(value, dict):
+        raise ProfileError(context + ": expected mapping or position list")
+    allowed = {
+        "length", "lengths", "chain_length", "positions", "cuts",
+        "stable_chain_ids", "chain_ids", "entry_ids", "stable_chain_keys",
+        "corpus_entry_ids",
+    }
+    if value and all(str(key).isdigit() for key in value):
+        value = {"positions": value}
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise ProfileError(context + ": unknown field(s): " + ", ".join(unknown))
+    parsed: Dict[str, Any] = {}
+    length_values = [
+        value[key] for key in ("length", "lengths", "chain_length") if key in value
+    ]
+    if len(length_values) > 1:
+        raise ProfileError(context + ": duplicate chain-length matcher")
+    if length_values:
+        parsed["lengths"] = _known_finding_chain_lengths(
+            length_values[0], context + ".length"
+        )
+    positions_values = [value[key] for key in ("positions", "cuts") if key in value]
+    if len(positions_values) > 1:
+        raise ProfileError(context + ": duplicate position matcher")
+    if positions_values:
+        raw_positions = positions_values[0]
+        normalized: Dict[str, Dict[str, Any]] = {}
+        if isinstance(raw_positions, list):
+            position_items = []
+            for list_position, raw_matcher in enumerate(raw_positions):
+                declared = raw_matcher.get(
+                    "position", raw_matcher.get("index", list_position)
+                ) if isinstance(raw_matcher, dict) else list_position
+                position_items.append((declared, raw_matcher))
+        elif isinstance(raw_positions, dict):
+            position_items = list(raw_positions.items())
+        else:
+            raise ProfileError(context + ".positions: expected list or mapping")
+        for raw_position, raw_matcher in position_items:
+            try:
+                position = int(raw_position)
+            except (TypeError, ValueError):
+                raise ProfileError(context + ".positions: invalid position")
+            if position < 0 or str(position) in normalized:
+                raise ProfileError(context + ".positions: invalid or duplicate position")
+            normalized[str(position)] = _known_finding_chain_position(
+                raw_matcher, context + ".positions." + str(position)
+            )
+        if normalized:
+            parsed["positions"] = normalized
+    identity_values = [
+        value[key] for key in (
+            "stable_chain_ids", "chain_ids", "entry_ids", "stable_chain_keys",
+            "corpus_entry_ids",
+        ) if key in value
+    ]
+    if len(identity_values) > 1:
+        raise ProfileError(context + ": duplicate stable-chain identity matcher")
+    if identity_values:
+        parsed["stable_chain_ids"] = _known_finding_string_list(
+            identity_values[0], context + ".stable_chain_ids"
+        )
+    if not parsed:
+        raise ProfileError(context + ": requires length, positions, or stable chain IDs")
     return parsed
 
 
@@ -9686,12 +9837,19 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
             raise ProfileError(context + ": expected mapping")
         allowed = {
             "name", "finding_codes", "failed_checks",
+            "exactly_finding_codes", "exact_finding_codes", "finding_codes_exact",
+            "none_finding_codes", "excluded_finding_codes", "finding_codes_none",
+            "fault_class", "fault_classes",
             "exactly_failed_checks", "exact_failed_checks", "failed_checks_exact",
             "failed_checks_exactly",
             "none_failed_checks", "excluded_failed_checks", "failed_checks_none",
             "cut_index_ranges", "cut_index_range", "cut_ranges", "cut_indices",
+            "cut_chain", "cut_chain_matcher", "chain_matcher", "chain_cuts",
+            "chain_length", "cut_chain_length", "stable_chain_ids", "chain_ids",
+            "stable_chain_keys", "corpus_entry_ids",
             "paths_after_cut", "paths_after_repeat", "paths",
-            "unchanged_paths", "lost_paths", "written_values",
+            "unchanged_paths", "lost_paths", "changed_paths", "written_values",
+            "written_path_values", "stage_written_values",
             "boot_outcomes", "cycle_boot_outcomes", "cycle_outcomes",
         }
         unknown = sorted(set(entry) - allowed)
@@ -9704,9 +9862,54 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
             raise ProfileError("known_findings: duplicate name {!r}".format(name))
         names.add(name)
         matchers: Dict[str, Any] = {}
+        finding_codes_value = entry.get("finding_codes")
+        structured_finding_codes: Dict[str, Any] = {}
+        if isinstance(finding_codes_value, dict):
+            finding_unknown = sorted(
+                set(finding_codes_value) - {"any", "exact", "exactly", "none"}
+            )
+            if finding_unknown:
+                raise ProfileError(
+                    context + ".finding_codes: unknown field(s): "
+                    + ", ".join(finding_unknown)
+                )
+            structured_finding_codes = finding_codes_value
+            finding_codes_value = structured_finding_codes.get("any")
         matchers["finding_codes"] = _known_finding_string_list(
-            entry.get("finding_codes"), context + ".finding_codes"
+            finding_codes_value, context + ".finding_codes"
         )
+        for canonical, aliases in (
+            ("exactly_finding_codes", (
+                "exactly_finding_codes", "exact_finding_codes", "finding_codes_exact",
+            )),
+            ("none_finding_codes", (
+                "none_finding_codes", "excluded_finding_codes", "finding_codes_none",
+            )),
+        ):
+            supplied = [entry[key] for key in aliases if key in entry]
+            structured_keys = (
+                ("exact", "exactly")
+                if canonical == "exactly_finding_codes" else ("none",)
+            )
+            supplied.extend(
+                structured_finding_codes[key]
+                for key in structured_keys if key in structured_finding_codes
+            )
+            if len(supplied) > 1:
+                raise ProfileError(context + ": duplicate " + canonical + " matcher")
+            if supplied:
+                matchers[canonical] = _known_finding_string_list(
+                    supplied[0], context + "." + canonical
+                )
+        fault_class_values = [
+            entry[key] for key in ("fault_class", "fault_classes") if key in entry
+        ]
+        if len(fault_class_values) > 1:
+            raise ProfileError(context + ": duplicate fault-class matcher")
+        if fault_class_values:
+            matchers["fault_classes"] = _known_finding_string_list(
+                fault_class_values[0], context + ".fault_class"
+            )
         failed_checks_value = entry.get("failed_checks")
         structured_failed_checks: Dict[str, Any] = {}
         if isinstance(failed_checks_value, dict):
@@ -9756,10 +9959,65 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
         if len(range_values) > 1:
             raise ProfileError(context + ": duplicate cut-index range matcher")
         if range_values:
-            matchers["cut_index_ranges"] = _known_finding_cut_ranges(
-                range_values[0], context + ".cut_index_ranges"
+            raw_ranges = range_values[0]
+            if isinstance(raw_ranges, dict) and raw_ranges and all(
+                str(key).isdigit() for key in raw_ranges
+            ):
+                matchers["cut_chain"] = _known_finding_cut_chain(
+                    raw_ranges, context + ".cut_index_ranges"
+                )
+            else:
+                matchers["cut_index_ranges"] = _known_finding_cut_ranges(
+                    raw_ranges, context + ".cut_index_ranges"
+                )
+        chain_values = [
+            entry[key] for key in (
+                "cut_chain", "cut_chain_matcher", "chain_matcher", "chain_cuts"
+            ) if key in entry
+        ]
+        chain_parts = any(
+            key in entry for key in (
+                "chain_length", "cut_chain_length", "stable_chain_ids", "chain_ids",
+                "stable_chain_keys", "corpus_entry_ids",
             )
-        path_matchers: Dict[str, Dict[str, List[str]]] = {}
+        )
+        if len(chain_values) > 1 or (chain_values and "cut_chain" in matchers):
+            raise ProfileError(context + ": duplicate cut-chain matcher")
+        parsed_chain = dict(matchers.get("cut_chain") or {})
+        if chain_values:
+            parsed_chain = _known_finding_cut_chain(
+                chain_values[0], context + ".cut_chain"
+            )
+        if chain_parts:
+            raw_chain: Dict[str, Any] = {}
+            length_parts = [
+                entry[key] for key in ("chain_length", "cut_chain_length") if key in entry
+            ]
+            identity_parts = [
+                entry[key] for key in (
+                    "stable_chain_ids", "chain_ids", "stable_chain_keys",
+                    "corpus_entry_ids",
+                ) if key in entry
+            ]
+            if len(length_parts) > 1 or len(identity_parts) > 1:
+                raise ProfileError(context + ": duplicate cut-chain matcher")
+            if length_parts:
+                raw_chain["length"] = length_parts[0]
+            if identity_parts:
+                raw_chain["stable_chain_ids"] = identity_parts[0]
+            parsed_parts = _known_finding_cut_chain(
+                raw_chain, context + ".cut_chain"
+            )
+            duplicates = sorted(set(parsed_chain).intersection(parsed_parts))
+            if duplicates:
+                raise ProfileError(
+                    context + ": duplicate cut-chain " + ", ".join(duplicates)
+                    + " matcher"
+                )
+            parsed_chain.update(parsed_parts)
+        if parsed_chain:
+            matchers["cut_chain"] = parsed_chain
+        path_matchers: Dict[str, Dict[str, Any]] = {}
         paths = entry.get("paths")
         if paths is not None:
             if not isinstance(paths, dict):
@@ -9782,7 +10040,7 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
                 path_matchers[stage] = _known_finding_paths(
                     entry[key], context + "." + key
                 )
-        for disposition in ("unchanged", "lost"):
+        for disposition in ("unchanged", "lost", "changed"):
             key = disposition + "_paths"
             if key not in entry:
                 continue
@@ -9794,24 +10052,54 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
                     stage_matcher = path_matchers.setdefault(stage, {})
                     if disposition in stage_matcher:
                         raise ProfileError(context + ": duplicate path matcher")
-                    stage_matcher[disposition] = _known_finding_string_list(
+                    stage_matcher[disposition] = _known_finding_path_values(
                         stage_values, context + "." + key + "." + stage
                     )
             else:
                 stage_matcher = path_matchers.setdefault("after_cut", {})
                 if disposition in stage_matcher:
                     raise ProfileError(context + ": duplicate path matcher")
-                stage_matcher[disposition] = _known_finding_string_list(
+                stage_matcher[disposition] = _known_finding_path_values(
                     value, context + "." + key
                 )
         for stage, values in path_matchers.items():
             if values:
                 matchers["paths_" + stage] = values
-        if "written_values" in entry:
-            values = entry["written_values"]
-            if not isinstance(values, list):
-                values = [values]
-            matchers["written_values"] = values
+        written_values = [
+            (key, entry[key]) for key in (
+                "written_values", "written_path_values", "stage_written_values"
+            ) if key in entry
+        ]
+        if len(written_values) > 1:
+            raise ProfileError(context + ": duplicate written-value matcher")
+        if written_values:
+            written_key, values = written_values[0]
+            stage_qualified = (
+                isinstance(values, dict)
+                and bool(values)
+                and set(values).issubset({"after_cut", "after_repeat"})
+            )
+            if written_key != "written_values" and not stage_qualified:
+                raise ProfileError(
+                    context + "." + written_key
+                    + ": expected after_cut/after_repeat mapping"
+                )
+            if stage_qualified:
+                parsed_stage_values: Dict[str, Dict[str, Any]] = {}
+                for stage, stage_values in values.items():
+                    if not isinstance(stage_values, dict):
+                        raise ProfileError(
+                            context + ".written_values." + stage
+                            + ": expected path-to-value mapping"
+                        )
+                    parsed_stage_values[stage] = _known_finding_path_values(
+                        stage_values, context + ".written_values." + stage
+                    )
+                matchers["written_path_values"] = parsed_stage_values
+            else:
+                if not isinstance(values, list):
+                    values = [values]
+                matchers["written_values"] = values
         outcome_values = [
             entry[key] for key in (
                 "boot_outcomes", "cycle_boot_outcomes", "cycle_outcomes"
@@ -9839,9 +10127,11 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
             else:
                 raise ProfileError(context + ".boot_outcomes: expected list or mapping")
         precise_matcher_keys = {
+            "exactly_finding_codes", "none_finding_codes", "fault_classes",
             "exactly_failed_checks", "none_failed_checks", "cut_index_ranges",
+            "cut_chain",
             "paths_after_cut", "paths_after_repeat", "written_values",
-            "boot_outcomes",
+            "written_path_values", "boot_outcomes",
         }
         if not (
             matchers["finding_codes"] or matchers["failed_checks"]

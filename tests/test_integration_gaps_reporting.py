@@ -14,8 +14,10 @@ if str(SCRIPTS) not in sys.path:
 
 from audit_report import (  # noqa: E402
     apply_unclassified_finding_policy,
+    summarize_runtime_sweep,
     summarize_known_findings,
 )
+from fault_classification import result_is_timeout  # noqa: E402
 from profile_loader import _parse_known_findings  # noqa: E402
 from result_checks import _finalize_result_status  # noqa: E402
 
@@ -57,7 +59,66 @@ def test_followup_timeout_keeps_cut_and_judged_status() -> None:
     assert result["status"] == "cut_and_judged"
     assert result["followup_timeout"] is True
     assert result["followup_timeout_cycles"] == [1]
-    assert result["error_kind"] == "followup_timeout"
+    assert "error_kind" not in result
+    assert result["effective_outcome"] == "success"
+    assert result_is_timeout(result) is False
+
+    summary = summarize_runtime_sweep([result], expected_fault_points=1)
+    assert summary["timeout_points"] == 0
+    assert summary["issue_points"] == 0
+    assert summary["campaign_integrity"]["timeouts"] == 0
+
+
+def test_followup_budget_timeout_is_recorded_but_terminal_failure_is_not() -> None:
+    result = {
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "boot_cycles": [
+            {"cycle": 0, "boot_outcome": "success"},
+            {"cycle": 1, "boot_outcome": "no_boot", "stop_reason": "budget"},
+            {
+                "cycle": 2,
+                "boot_outcome": "hard_fault",
+                "stop_reason": "wall_timeout(10s)",
+            },
+        ],
+    }
+
+    _finalize_result_status(result)
+
+    assert result["status"] == "cut_and_judged"
+    assert result["followup_timeout_cycles"] == [1]
+
+
+def test_initial_budget_timeout_and_infrastructure_error_are_not_masked() -> None:
+    initial_timeout = {
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": "no_boot",
+        "boot_cycles": [
+            {"cycle": 0, "boot_outcome": "no_boot", "stop_reason": "budget"},
+            {"cycle": 1, "boot_outcome": "timeout"},
+        ],
+    }
+    infrastructure_error = {
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "infrastructure_error": True,
+        "boot_cycles": [
+            {"cycle": 0, "boot_outcome": "success"},
+            {"cycle": 1, "boot_outcome": "timeout"},
+        ],
+    }
+
+    _finalize_result_status(initial_timeout)
+    _finalize_result_status(infrastructure_error)
+
+    assert initial_timeout["status"] == "infrastructure_failure"
+    assert "followup_timeout" not in initial_timeout
+    assert infrastructure_error["status"] == "infrastructure_failure"
+    assert "followup_timeout" not in infrastructure_error
 
 
 def test_initial_timeout_remains_infrastructure_failure_and_skip_is_distinct() -> None:

@@ -40,17 +40,22 @@ SUPPORTED_DISTINCT_STATE_FAULT_TYPES = (
 )
 
 
-def draw_torn_word_for_point(fault_at, choices, seed=0):
+def draw_torn_word_for_point(fault_at, choices, seed=0, operation_kind=None):
     """Draw the deterministic torn-word mode for one zero-based operation index.
 
-    Uses the exact SplitMix64 finalizer over ``(seed, fault_at)`` used by the
-    Renode runtime harness so host planning and device execution always draw
-    identical per-point outcomes.
+    Uses the exact SplitMix64 finalizer over ``(seed, operation kind,
+    fault_at)`` used by the Renode runtime harness so host planning and device
+    execution always draw identical per-point outcomes.
     """
     if not choices:
         raise ValueError("choices must be non-empty")
     mask64 = 0xFFFFFFFFFFFFFFFF
     x = (((int(seed) & 0xFFFFFFFF) << 32) | (int(fault_at) & 0xFFFFFFFF)) & mask64
+    normalized_kind = str(operation_kind or "").strip().lower()
+    if normalized_kind in ("erase", "e"):
+        x = x ^ 0xD6E8FEB86659FD93
+    elif normalized_kind in ("program", "write", "w"):
+        x = x ^ 0xA0761D6478BD642F
     x = (x + 0x9E3779B97F4A7C15) & mask64
     x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & mask64
     x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & mask64
@@ -66,10 +71,21 @@ def draw_torn_word_for_point(fault_at, choices, seed=0):
     return str(choices[-1][0])
 
 
-def resolve_operation_torn_word(operation_index, default_mode, choices=(), seed=0):
+def resolve_operation_torn_word(
+    operation_index,
+    default_mode,
+    choices=(),
+    seed=0,
+    operation_kind=None,
+):
     """Return the torn-word mode for ``operation_index``."""
     if choices:
-        return draw_torn_word_for_point(operation_index, choices, seed=seed)
+        return draw_torn_word_for_point(
+            operation_index,
+            choices,
+            seed=seed,
+            operation_kind=operation_kind,
+        )
     return str(default_mode or "fixed").strip().lower()
 
 
@@ -419,6 +435,8 @@ def compute_first_cut_states(
     torn_word_mode="fixed",
     torn_word_choices=(),
     torn_word_seed=0,
+    torn_word_modes=None,
+    torn_word_overrides=None,
     erase_fill=0xFF,
     corruption_seed=0,
     page_size=4096,
@@ -461,6 +479,7 @@ def compute_first_cut_states(
     representatives = []
     cut_to_state = {}
     cut_to_representative = {}
+    cut_to_torn_word = {}
     candidate_counts = {"write": 0, "erase": 0}
     duplicate_counts = {"write": 0, "erase": 0}
 
@@ -498,12 +517,22 @@ def compute_first_cut_states(
             candidate_counts[kind] += 1
             if phases:
                 phases[phase_idx]["candidate_cuts"] += 1
-            mode = resolve_operation_torn_word(
-                op_index,
-                torn_word_mode,
-                choices=torn_word_choices,
-                seed=torn_word_seed,
-            )
+            operation_kind = "erase" if kind == "erase" else "program"
+            mode_key = (operation_kind, op_index)
+            planned_modes = torn_word_modes or {}
+            configured_overrides = torn_word_overrides or {}
+            if mode_key in planned_modes:
+                mode = str(planned_modes[mode_key])
+            elif mode_key in configured_overrides:
+                mode = str(configured_overrides[mode_key])
+            else:
+                mode = resolve_operation_torn_word(
+                    op_index,
+                    torn_word_mode,
+                    choices=torn_word_choices,
+                    seed=torn_word_seed,
+                    operation_kind=operation_kind,
+                )
             candidate_state = apply_interrupted_operation(
                 prefix,
                 operation,
@@ -519,6 +548,7 @@ def compute_first_cut_states(
             state_id = candidate_state.identity_hex()
             cut_key = (kind, op_index)
             cut_to_state[cut_key] = state_id
+            cut_to_torn_word[cut_key] = mode
             cut_record = {
                 "operation": kind,
                 "operation_index": op_index,
@@ -638,6 +668,10 @@ def compute_first_cut_states(
         "cut_to_state": {
             "{}:{}".format("e" if k[0] == "erase" else "w", k[1]): v
             for k, v in sorted(cut_to_state.items())
+        },
+        "cut_to_torn_word": {
+            "{}:{}".format("e" if k[0] == "erase" else "w", k[1]): v
+            for k, v in sorted(cut_to_torn_word.items())
         },
         "cut_to_representative": {
             "{}:{}".format("e" if k[0] == "erase" else "w", k[1]): "{}:{}".format(
@@ -1382,6 +1416,8 @@ def analyze_profile_first_cut_states(
     cap=None,
     allowed_write_indices=None,
     allowed_erase_indices=None,
+    torn_word_modes=None,
+    torn_word_overrides=None,
     repo_root=None,
 ):
     """Run first-cut state computation and optional phase-spread capping for a profile."""
@@ -1419,14 +1455,25 @@ def analyze_profile_first_cut_states(
         torn_mode = str(getattr(fs, "torn_word", "fixed"))
         torn_choices = tuple(getattr(fs, "torn_word_choices", ()) or ())
         torn_seed = int(getattr(fs, "torn_word_seed", 0) or 0)
+        configured_overrides = dict(
+            getattr(fs, "torn_word_overrides", {}) or {}
+        )
     elif backend_kind == "mram" or bool(getattr(fs, "mram_torn_word_explicit", False)):
         torn_mode = str(getattr(fs, "mram_torn_word", "half"))
         torn_choices = tuple(getattr(fs, "mram_torn_word_choices", ()) or ())
         torn_seed = int(getattr(fs, "mram_torn_word_seed", 0) or 0)
+        configured_overrides = dict(
+            getattr(fs, "mram_torn_word_overrides", {}) or {}
+        )
     else:
         torn_mode = str(getattr(fs, "torn_word", "fixed"))
         torn_choices = tuple(getattr(fs, "torn_word_choices", ()) or ())
         torn_seed = int(getattr(fs, "torn_word_seed", 0) or 0)
+        configured_overrides = dict(
+            getattr(fs, "torn_word_overrides", {}) or {}
+        )
+    if torn_word_overrides is not None:
+        configured_overrides = dict(torn_word_overrides)
 
     effective_cap = (
         cap
@@ -1450,6 +1497,8 @@ def analyze_profile_first_cut_states(
         torn_word_mode=torn_mode,
         torn_word_choices=torn_choices,
         torn_word_seed=torn_seed,
+        torn_word_modes=torn_word_modes,
+        torn_word_overrides=configured_overrides,
         erase_fill=erase_fill,
         corruption_seed=torn_seed,
         page_size=page_size,

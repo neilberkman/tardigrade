@@ -22,6 +22,7 @@ from chain_corpus import (  # noqa: E402
     seed_entry,
 )
 from fault_plan import sample_operation_cuts  # noqa: E402
+from profile_loader import ProfileError  # noqa: E402
 from result_checks import _finalize_result_status  # noqa: E402
 from stimulus import StimulusAPI  # noqa: E402
 
@@ -38,6 +39,34 @@ def test_max_cuts_is_even_and_keeps_program_and_erase_edges() -> None:
     assert programs[0] == 0 and programs[-1] == 9
     assert erases[0] == 0 and erases[-1] == 5
     assert len(sampled) == 8
+
+
+def test_max_cuts_keeps_interior_torn_word_override_pins() -> None:
+    entries = [(index, "w") for index in range(12)] + [
+        (index, "e") for index in range(8)
+    ]
+
+    sampled = sample_operation_cuts(
+        entries,
+        max_cuts=8,
+        pinned_cuts={("program", 7), ("erase", 3)},
+    )
+
+    assert (7, "w") in sampled
+    assert (3, "e") in sampled
+    assert (0, "w") in sampled and (11, "w") in sampled
+    assert (0, "e") in sampled and (7, "e") in sampled
+
+
+def test_max_cuts_rejects_budget_smaller_than_edges_and_pins() -> None:
+    entries = [(index, "w") for index in range(10)]
+
+    with pytest.raises(ProfileError, match="pinned torn-word overrides"):
+        sample_operation_cuts(
+            entries,
+            max_cuts=2,
+            pinned_cuts={("program", 4)},
+        )
 
 
 def test_effective_status_and_cut_word_finding_are_reported_per_cycle() -> None:

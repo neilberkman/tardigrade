@@ -94,7 +94,7 @@ New entries include one representative for each distinct failure signature and r
 entries are protected from eviction:
 
 - the lowest-ID entry for each distinct outcome signature;
-- every entry already in the corpus whose purposes include `seed` (imported from `seed_chains`) or `boundary` (kept as the first or last cut of an outcome band). An entry stays protected after replay re-keys it, and protection carries over when deduplication folds it into another entry.
+- every entry already in the corpus whose purposes include `seed` (imported from `seed_chains`) or `boundary` (kept as the first or last cut of an outcome band). An entry stays protected after replay re-keys it, and protection carries over when deduplication folds it into another entry during an ordinary update.
 
 Candidates discovered by the current run are not protected for their `boundary` purpose until they are part of the corpus. Protected entries are kept first. The remaining entries, including new candidates, fill only the slots left, in replay order: passing entries, then failing entries, then the rest, each by ID. Everything else is moved to `retired` with `retired_reason: corpus_size_limit`. When no protected entry would fall outside the limit, the selection is the same as without seed and boundary protection.
 
@@ -145,7 +145,10 @@ The numeric IDs are used only for the initial import. The corpus keeps the seed
 ID with the resolved entry, so the seed can stay in the profile while later
 builds resolve the stored keys. Publication refuses to retire or remove an
 entry carrying a `seed` or `boundary` purpose merely because replay reported it
-as `not_found` repeatedly.
+as `not_found` repeatedly. A seed is re-keyed only after a replay finishes with
+`status: replayed` and resolves every cut. A partial prefix from a `not_found`
+or budget-exhausted replay does not change the seed identity; nor does a
+`replayed` record whose resolved-key and resolution counts differ.
 
 ## Shards and merge
 
@@ -160,14 +163,25 @@ tardigrade corpus merge \
   results/recovery-chains.yaml.shard-0.delta.yaml \
   results/recovery-chains.yaml.shard-1.delta.yaml \
   --working results/recovery-chains.yaml \
+  --seed-chain "w[17] -> w[4]" \
+  --seed-chain "e[2], w[9]" \
   --summary results/recovery-chains.publish.json \
   --output results/recovery-chains.yaml
 ```
 
 `--working` enables guarded publication: every delta must match the complete
-working corpus and list its replay entries. Configured unresolved seeds are
-imported into both views before that comparison. The JSON summary lists a seed
-that resolves to its firmware-keyed chain under `rekeyed_seeds`, not `added`.
+working corpus and list its replay entries. Pass each configured unresolved
+seed explicitly with the repeatable `--seed-chain` option. The publisher adds
+only those caller-supplied seeds to the working view; it does not trust a seed
+that appears only in a delta. The JSON summary lists a seed that completes its
+replay and resolves to a firmware-keyed chain under `rekeyed_seeds`, not
+`added`.
+
+Publication also preserves committed history. Every existing `seed` and
+`boundary` ID must remain; only a completed seed replay may replace its seed ID
+with the ID derived from all resolved keys. A duplicate contribution does not
+authorize removal of another protected ID. The `ever_passed` flag is protected
+in active and retired history, including when a retired chain is rediscovered.
 Any refusal leaves `--output` unchanged and records its rule in the summary.
 
 The delta merge applies the same selection, deduplication, retention, and
