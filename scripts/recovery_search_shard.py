@@ -62,6 +62,15 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
                 "unsupported shard partition {!r}".format(self.shard_partition)
             )
         super(ShardedRecoveryStateExplorer, self).__init__(*args, **kwargs)
+        if (
+            self.shard_partition == "call_context"
+            and self.order in ("coverage_guided", "best_first")
+        ):
+            raise RecoverySearchError(
+                "call_context shard partition requires breadth_first or "
+                "write_site order; dynamic orders can assign a collapsed state "
+                "from different generation-two chains on different shards"
+            )
         self._evidence = {"roots": [], "expansions": {}, "cross_checks": []}
         self._preview_evidence = None
         self._second_seen = set()
@@ -238,6 +247,13 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
         # durable cursor and records these edges once as it actually reaches them.
         if preview and self._preview_evidence is None:
             self._preview_evidence = {"roots": [], "expansions": {}}
+            # Main exploration may already have assigned a collapsed state to
+            # the first call-context chain that reached it.  Frontier projection
+            # must inherit those durable choices instead of starting from the
+            # pre-run snapshot and assigning the same state from a later chain.
+            self._preview_partition_key_by_identity = dict(
+                self._partition_key_by_identity
+            )
         evidence = self._preview_evidence if preview else self._evidence
         if parent is None:
             if visit:

@@ -78,6 +78,26 @@ def _load_context_map(path: str):
     return namespace["load_trace_call_context_map"](path)
 
 
+def _context_export_helpers():
+    tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
+    selected = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name in {
+            "_filter_calibration_call_context_records",
+            "_write_calibration_call_context_file",
+        }
+    ]
+    namespace = {"os": os}
+    exec(
+        compile(ast.Module(body=selected, type_ignores=[]), str(RUNTIME), "exec"),
+        namespace,
+        namespace,
+    )
+    return namespace
+
+
 def test_all_call_context_companions_round_trip_and_are_reusable(tmp_path: Path) -> None:
     cache = tmp_path / "cache.json"
     calibration = _calibration(tmp_path)
@@ -97,6 +117,109 @@ def test_all_call_context_companions_round_trip_and_are_reusable(tmp_path: Path)
     assert _load_context_map(loaded.program_trace_file) == {
         1: "ctx-one", 2: "ctx-two"
     }
+
+
+def test_stop_truncated_context_exports_round_trip_through_cache(
+    tmp_path: Path,
+) -> None:
+    helpers = _context_export_helpers()
+    write_context = helpers["_write_calibration_call_context_file"]
+    calibration = _calibration(tmp_path)
+    write = Path(calibration.trace_file)
+    erase = Path(calibration.erase_trace_file)
+    program = Path(calibration.program_trace_file)
+    write.write_bytes(
+        b"write_index,flash_offset,value,width,pc\n"
+        b"1,4096,0x44332211,4,0x10000100\n"
+    )
+    program.write_bytes(
+        b"write_index,program_address,offset,width,intended_hex,"
+        b"pre_program_hex,post_program_hex,faulted,pc\n"
+        b"1,0x10001000,4096,4,11223344,ffffffff,11223344,false,0x10000100\n"
+    )
+
+    assert write_context(
+        str(_companion(write)), "1:write-kept\n2:write-after-stop", [1], "write"
+    ) == 1
+    assert write_context(
+        str(_companion(erase)), "1:erase-kept\n2:erase-after-stop", [1], "erase"
+    ) == 1
+    assert write_context(
+        str(_companion(program)),
+        "1:program-kept\n2:program-after-stop",
+        [1],
+        "exact program",
+    ) == 1
+
+    cache = tmp_path / "truncated-cache.json"
+    save_calibration(str(cache), calibration, "truncated-contexts")
+    loaded = load_calibration(
+        str(cache), "truncated-contexts", tmp_path / "restored", allow_unsigned=True
+    )
+
+    assert loaded is not None
+    assert _companion(Path(loaded.trace_file)).read_text() == "1:write-kept\n"
+    assert _companion(Path(loaded.erase_trace_file)).read_text() == "1:erase-kept\n"
+    assert _companion(Path(loaded.program_trace_file)).read_text() == (
+        "1:program-kept\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("context", "message"),
+    [
+        ("missing-separator", "malformed"),
+        ("not-an-index:value", "invalid index"),
+        ("1:", "malformed"),
+        ("1:first\n1:second", "duplicate index"),
+    ],
+)
+def test_context_export_filter_rejects_malformed_nonempty_records(
+    context: str, message: str
+) -> None:
+    filter_records = _context_export_helpers()[
+        "_filter_calibration_call_context_records"
+    ]
+
+    with pytest.raises(ValueError, match=message):
+        filter_records(context, [1], "write")
+
+
+def test_all_context_export_paths_filter_by_their_kept_trace_indices() -> None:
+    tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_write_calibration_call_context_file"
+    ]
+    observed = sorted(
+        (ast.literal_eval(call.args[3]), ast.unparse(call.args[2]))
+        for call in calls
+    )
+
+    assert observed == [
+        ("erase", "[item[0] for item in parsed_erases]"),
+        ("exact program", "program_trace_indices"),
+        ("exact program", "program_trace_indices"),
+        ("write", "[item[0] for item in parsed_trace]"),
+    ]
+
+
+def test_native_program_export_removes_a_stale_companion_when_no_records_survive(
+    tmp_path: Path,
+) -> None:
+    companion = tmp_path / "program_trace_call_context.txt"
+    companion.write_text("1:stale\n")
+    write_context = _context_export_helpers()[
+        "_write_calibration_call_context_file"
+    ]
+
+    assert write_context(
+        str(companion), "1:after-stop", [], "exact program"
+    ) == 0
+    assert not companion.exists()
 
 
 def test_call_context_digest_tampering_is_rejected(tmp_path: Path) -> None:

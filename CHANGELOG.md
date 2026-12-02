@@ -211,6 +211,15 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Call-context shard ownership now carries durable collapsed-state assignments
+  into stopped-search frontier projection. Because shard-local boot feedback can
+  reorder generation-one parents, call-context partitioning rejects
+  `coverage_guided` and `best_first`; `breadth_first` and `write_site` retain
+  exact merged/unsharded parity.
+- Calibration-stop filtering now applies to write, erase, and exact-program
+  call-context companions as well as their trace CSVs. Cached calibration no
+  longer fails when a time slice recorded later context entries, and empty
+  native exports remove stale companion files.
 - Intermediate corpus-replay rows now carry their configured prefix identity
   and accumulated resolution evidence, so known-finding classification never
   mistakes them for exploration and requires exact evidence for stable-ID

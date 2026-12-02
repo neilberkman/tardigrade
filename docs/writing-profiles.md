@@ -2780,6 +2780,10 @@ partitioning requires the bootloader ELF and symbolized operation traces; key
 resolution fails closed instead of reverting to ordinals or state bytes.
 Generation-two merge evidence records the selected key and owner as
 `shard_partition_key` and `shard_partition_owner` on each candidate cut.
+Use this partition with `order: breadth_first` or `order: write_site`.
+`coverage_guided` and `best_first` are rejected because their shard-local
+generation-two boots can reorder the generation-one parents; two shards could
+then select different first chains for one collapsed persistent state.
 
 `write_site` instead finishes those common first-cut traces on every runner
 and ranks all generation-two cuts from the common evidence. With the default
