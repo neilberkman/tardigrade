@@ -249,6 +249,123 @@ def test_observed_chain_identity_rejects_approximate_replays_and_prefixes() -> N
     assert summary["unclassified"] == 2
 
 
+def test_explored_keyed_chain_can_fall_back_to_declared_positions() -> None:
+    keys = [{
+        "kind": "write",
+        "function": "copy",
+        "call_chain": ["boot"],
+        "target": {"address": 0x1010},
+        "occurrence": 1,
+        "index_hint": 3,
+    }]
+    row = _chain_row("explored", "state-explored", 7)
+    row["recovery_state_search"]["chain"]["cuts"] = [{
+        "operation": "write",
+        "operation_index": 3,
+        "address": "0x1010",
+        "corpus_key": keys[0],
+    }]
+    classes = _parse_known_findings({
+        "known": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {
+                "stable_chain_ids": ["chain-not-this-exploration"],
+                "positions": [{"program": [2, 5]}],
+            },
+        }
+    })
+
+    summary = summarize_known_findings(
+        [row], [_failure("explored", "state-explored")], classes
+    )
+
+    assert summary["counts"] == {"known": 1}
+    assert summary["unclassified"] == 0
+
+
+@pytest.mark.parametrize(
+    ("target", "cut_address", "fault_address", "named_ranges"),
+    [
+        ({"range": "exec", "offset": 0x10}, "0x1011", "0x1010", {"exec": 0x1000}),
+        ({"range": "exec", "offset": 0x10}, "0x1010", "0x1011", {"exec": 0x1000}),
+        ({"address": 0x1010}, None, "0x1011", None),
+    ],
+)
+def test_observed_chain_identity_validates_cut_and_final_row_addresses(
+    target, cut_address, fault_address, named_ranges
+) -> None:
+    key = {
+        "kind": "write",
+        "function": "copy",
+        "call_chain": ["boot"],
+        "target": target,
+        "occurrence": 1,
+        "index_hint": 3,
+    }
+    chain_id = entry_id([key])
+    cut = {
+        "operation": "write",
+        "operation_index": 3,
+        "corpus_key": key,
+    }
+    if cut_address is not None:
+        cut["address"] = cut_address
+    row = _chain_row("bad-address", "state-bad-address", 7, entry_id=chain_id)
+    row["fault_address"] = fault_address
+    row["recovery_state_search"]["chain"]["cuts"] = [cut]
+    row["corpus_replay"]["resolutions"] = [
+        {"status": "exact", "observed_key": key}
+    ]
+    classes = _parse_known_findings({
+        "known": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {"stable_chain_ids": [chain_id]},
+        }
+    })
+
+    summary = summarize_known_findings(
+        [row],
+        [_failure("bad-address", "state-bad-address")],
+        classes,
+        named_ranges=named_ranges,
+    )
+
+    assert summary["counts"] == {"known": 0}
+    assert summary["unclassified"] == 1
+
+
+def test_replay_identity_requires_resolution_records_even_with_cut_keys() -> None:
+    key = {
+        "kind": "write",
+        "function": "copy",
+        "call_chain": ["boot"],
+        "target": {"address": 0x1010},
+        "occurrence": 1,
+        "index_hint": 3,
+    }
+    chain_id = entry_id([key])
+    row = _chain_row("missing-resolution", "state-missing", 7, entry_id=chain_id)
+    row["recovery_state_search"]["chain"]["cuts"] = [{
+        "operation": "write",
+        "operation_index": 3,
+        "address": "0x1010",
+        "corpus_key": key,
+    }]
+    classes = _parse_known_findings({
+        "known": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {"stable_chain_ids": [chain_id]},
+        }
+    })
+
+    summary = summarize_known_findings(
+        [row], [_failure("missing-resolution", "state-missing")], classes
+    )
+
+    assert summary["counts"] == {"known": 0}
+    assert summary["unclassified"] == 1
+
+
 def test_accepted_short_chain_ignores_positions_it_does_not_have() -> None:
     one_cut = _chain_row("rs-one", "state-one", 7)
     one_cut["recovery_state_search"]["chain"]["cuts"] = one_cut[
@@ -374,6 +491,38 @@ def test_exact_path_evidence_rejects_conflicting_duplicate_values(reverse: bool)
             "finding_codes": ["RECORD_LOSS"],
             "paths_after_cut": {"changed": {"record[0]": 2}},
             "written_path_values": {"after_cut": {"record[0]": 2}},
+        }
+    })
+
+    summary = summarize_known_findings(
+        [row], [_failure("rs-a", "state-a")], classes
+    )
+
+    assert summary["counts"] == {"ambiguous": 0}
+    assert summary["unclassified"] == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_exact_path_evidence_rejects_cross_disposition_conflicts(reverse: bool) -> None:
+    path_diffs = [
+        {"path": "record[0]", "actual": None, "expected": 0},
+        {"path": "record[0]", "actual": 2, "expected": 0},
+    ]
+    if reverse:
+        path_diffs.reverse()
+    row = {
+        "point_id": "rs-a",
+        "state_identity": "state-a",
+        "finding_codes": ["RECORD_LOSS"],
+        "invariant_violations": [{
+            "name": "records_survive",
+            "details": {"path_diffs": {"after_cut": path_diffs}},
+        }],
+    }
+    classes = _parse_known_findings({
+        "ambiguous": {
+            "finding_codes": ["RECORD_LOSS"],
+            "paths_after_cut": {"changed": {"record[0]": 2}},
         }
     })
 

@@ -355,6 +355,44 @@ def test_publish_preserves_explicitly_deferred_entries() -> None:
     assert report["kept"] == sorted(entry["id"] for entry in entries)
 
 
+@pytest.mark.parametrize("incomplete_status", ["deferred", "budget_exhausted"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_real_replay_supersedes_incomplete_record_across_deltas(
+    incomplete_status, reverse
+) -> None:
+    seed = seed_entry("w[1]")
+    base = dict(empty_corpus(), entries=[seed])
+    resolved_keys = key_chain(function="resolved_seed", indices=(1,))
+    replay = row(resolved_keys, entry=seed["id"])
+    real_record = {
+        "entry_id": seed["id"],
+        "status": "replayed",
+        "resolved_keys": resolved_keys,
+        "resolutions": [{"status": "exact"}],
+    }
+    incomplete_record = {
+        "entry_id": seed["id"],
+        "status": incomplete_status,
+    }
+    if incomplete_status == "deferred":
+        incomplete_record["reason"] = "replay_entry_limit"
+    deltas = [
+        make_delta(base, [], [incomplete_record]),
+        make_delta(base, [replay], [real_record]),
+    ]
+    if reverse:
+        deltas.reverse()
+
+    merged, report = publish_deltas(base, deltas)
+
+    resolved_id = entry_id(resolved_keys)
+    assert [entry["id"] for entry in merged["entries"]] == [resolved_id]
+    assert report["status"] == "published"
+    assert report["rekeyed_seeds"] == [{
+        "seed_id": seed["id"], "entry_id": resolved_id,
+    }]
+
+
 def test_publish_refuses_completed_rekey_of_boundary_entry():
     boundary = corpus_entry(
         key_chain(function="old_boundary", indices=(1,)),

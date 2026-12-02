@@ -479,9 +479,25 @@ def summarize_known_findings(
     results: List[Dict[str, Any]],
     failures: List[Dict[str, Any]],
     classes: List[Dict[str, Any]],
+    named_ranges: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Classify each distinct failing state against exactly one known class."""
     counts = {str(item["name"]): 0 for item in classes}
+    named_range_bases: Dict[str, int] = {}
+    if isinstance(named_ranges, dict):
+        named_range_bases.update(
+            (str(name), int(bounds[0] if isinstance(bounds, (list, tuple)) else bounds))
+            for name, bounds in named_ranges.items()
+        )
+    else:
+        for item in named_ranges or ():
+            if isinstance(item, dict) and item.get("name") is not None:
+                named_range_bases.setdefault(
+                    str(item["name"]),
+                    int(item.get("start", item.get("base"))),
+                )
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                named_range_bases.setdefault(str(item[0]), int(item[1]))
     rows_by_state: Dict[str, List[Dict[str, Any]]] = {}
     failure_states: set[str] = set()
     point_states: Dict[str, str] = {}
@@ -631,6 +647,7 @@ def summarize_known_findings(
             for disposition in ("unchanged", "lost", "changed")
         }
         observed_values: Dict[tuple[str, str], set[str]] = {}
+        observed_dispositions: Dict[str, set[str]] = {}
         missing_actual: set[tuple[str, str]] = set()
 
         def add(disposition: str, path: Any, actual: Any, has_actual: bool) -> None:
@@ -638,6 +655,7 @@ def summarize_known_findings(
                 return
             normalized_path = str(path)
             found[disposition]["paths"].add(normalized_path)
+            observed_dispositions.setdefault(normalized_path, set()).add(disposition)
             if has_actual:
                 encoded = canonical(actual)
                 observed_values.setdefault(
@@ -766,9 +784,14 @@ def summarize_known_findings(
                     candidates.append(nested)
             for candidate in candidates:
                 collect_diff_entries(candidate)
-        found["_conflicts"] = {
+        value_conflicts = {
             key for key, values in observed_values.items() if len(values) > 1
         }
+        disposition_conflicts = {
+            path for path, dispositions in observed_dispositions.items()
+            if len(dispositions) > 1
+        }
+        found["_conflicts"] = value_conflicts.union(disposition_conflicts)
         found["_missing_actual"] = missing_actual
         return found
 
@@ -967,7 +990,9 @@ def summarize_known_findings(
         replay = replay if isinstance(replay, dict) else None
         resolution_keys: Optional[List[Dict[str, Any]]] = None
         observation_present = False
-        if replay is not None and "resolutions" in replay:
+        if replay is not None and "resolutions" not in replay:
+            return None, True, True
+        if replay is not None:
             observation_present = True
             resolutions = replay.get("resolutions")
             if not isinstance(resolutions, list) or len(resolutions) != len(cuts):
@@ -1005,24 +1030,46 @@ def summarize_known_findings(
         if len(keys) != len(cuts) or not keys:
             return None, True, True
 
-        for cut, key in zip(cuts, keys):
+        for cut_index, (cut, key) in enumerate(zip(cuts, keys)):
             kind, _index = cut_kind_and_index(cut)
             key_kind = operation_kind(key.get("kind"))
             if kind not in ("", key_kind):
                 return None, True, True
             target = key.get("target")
-            raw_address = cut.get("address", cut.get("fault_address"))
-            if isinstance(target, dict) and "address" in target and raw_address is not None:
+            expected_address: Optional[int] = None
+            if isinstance(target, dict) and "address" in target:
                 try:
-                    cut_address = (
-                        int(raw_address, 0)
-                        if isinstance(raw_address, str)
-                        else int(raw_address)
-                    )
-                    if cut_address != int(target["address"]):
-                        return None, True, True
+                    expected_address = int(target["address"])
                 except (TypeError, ValueError):
                     return None, True, True
+            elif isinstance(target, dict) and "range" in target:
+                range_name = str(target.get("range") or "")
+                if range_name not in named_range_bases:
+                    return None, True, True
+                try:
+                    expected_address = (
+                        named_range_bases[range_name] + int(target["offset"])
+                    )
+                except (KeyError, TypeError, ValueError):
+                    return None, True, True
+            if expected_address is not None:
+                addresses = []
+                raw_address = cut.get("address", cut.get("fault_address"))
+                if raw_address is not None:
+                    addresses.append(raw_address)
+                if cut_index == len(cuts) - 1 and row.get("fault_address") is not None:
+                    addresses.append(row["fault_address"])
+                for raw_address in addresses:
+                    try:
+                        cut_address = (
+                            int(raw_address, 0)
+                            if isinstance(raw_address, str)
+                            else int(raw_address)
+                        )
+                    except (TypeError, ValueError):
+                        return None, True, True
+                    if cut_address != expected_address:
+                        return None, True, True
 
         canonical_id = entry_id(keys)
         keyed_ids = {
@@ -1071,7 +1118,16 @@ def summarize_known_findings(
             if observed_id is not None:
                 # Verified key identity is authoritative and intentionally
                 # survives operation-index drift.
-                return observed_id in accepted_ids
+                if observed_id in accepted_ids:
+                    return True
+                # Explored rows can carry newly observed keys that are not yet
+                # members of the replay corpus. Their positional matcher is
+                # still authoritative; exact replay rows remain ID-bound.
+                if not isinstance(row.get("corpus_replay"), dict):
+                    return bool(matcher.get("positions")) and positional_cut_chain_match(
+                        cuts, matcher
+                    )
+                return False
             if observation_present:
                 return False
             return bool(matcher.get("positions")) and positional_cut_chain_match(
@@ -1791,7 +1847,26 @@ def summarize_runtime_sweep(
         getattr(profile, "known_findings", []) or []
     ) if profile is not None else []
     if known_finding_classes:
-        known_summary = summarize_known_findings(results, failures, known_finding_classes)
+        known_ranges: List[Dict[str, Any]] = []
+        for region in getattr(profile, "metadata_fault_regions", ()) or ():
+            known_ranges.append({
+                "name": str(region.name),
+                "start": int(region.start),
+                "end": int(region.end),
+            })
+        memory = getattr(profile, "memory", None)
+        for name, slot in sorted((getattr(memory, "slots", {}) or {}).items()):
+            known_ranges.append({
+                "name": str(name),
+                "start": int(slot.base),
+                "end": int(slot.base + slot.size),
+            })
+        known_summary = summarize_known_findings(
+            results,
+            failures,
+            known_finding_classes,
+            named_ranges=known_ranges,
+        )
         summary["known_findings"] = known_summary
         summary["known_finding_counts"] = known_summary["counts"]
         summary["unclassified_findings"] = known_summary["unclassified"]

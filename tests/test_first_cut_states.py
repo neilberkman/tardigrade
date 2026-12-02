@@ -184,6 +184,41 @@ def test_state_computation_reuses_recovery_state_across_backends() -> None:
     assert [corrupted["cut_to_state"][f"w:{idx}"] for idx in range(2)] == canonical
 
 
+def test_first_cut_states_use_disagreeing_pinned_torn_word_mode() -> None:
+    initial = _make_base_state(size=0x100, fill=0xFF)
+    operations = merge_operation_traces(
+        [{"write_index": 1, "offset": 0, "value": 0x12345678, "width": 4}],
+        [],
+    )
+    overrides = {("program", 0): "programmed"}
+
+    analysis = compute_first_cut_states(
+        initial,
+        operations,
+        backend_kind="fast",
+        torn_word_mode="untouched",
+        torn_word_choices=[("untouched", 1)],
+        torn_word_modes=overrides,
+        torn_word_overrides=overrides,
+        erase_fill=0xFF,
+    )
+    expected = apply_interrupted_operation(
+        initial,
+        operations[0],
+        fault_type="w",
+        backend_kind="fast",
+        torn_word_mode="programmed",
+        erase_fill=0xFF,
+    )
+
+    assert analysis["cut_to_torn_word"] == {"w:0": "programmed"}
+    assert analysis["cut_to_state"] == {"w:0": expected.identity_hex()}
+    assert analysis["cut_to_representative"] == {"w:0": "w:0"}
+    assert analysis["selected_representatives"][0]["state_identity"] == (
+        expected.identity_hex()
+    )
+
+
 def test_exhaustive_phase2_first_cut_accounting_requests_erase_trace() -> None:
     profile = load_profile(ROOT / "profiles/mcuboot_pr3011_move_broken.yaml")
 

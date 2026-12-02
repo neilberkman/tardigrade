@@ -2161,6 +2161,20 @@ def _planned_torn_word_point_modes(
     }
 
 
+def _configured_torn_word_point_modes(profile: ProfileConfig) -> Dict[str, str]:
+    """Return every profile pin needed by runtime state-search planning."""
+    fault_sweep = profile.fault_sweep
+    overrides = (
+        fault_sweep.torn_word_overrides
+        if fault_sweep.torn_word_explicit
+        else fault_sweep.mram_torn_word_overrides
+    )
+    return {
+        "{}:{}".format(str(kind), int(point)): str(mode)
+        for (kind, point), mode in overrides.items()
+    }
+
+
 def _torn_word_point_modes_robot_var(point_modes: Dict[str, str]) -> str:
     encoded = base64.b64encode(
         json.dumps(
@@ -2368,11 +2382,12 @@ def run_multi_component_sweep(
                 planned_types,
                 component_plan.torn_word_modes,
             )
-            if point_mode_map:
-                comp_robot_vars = merge_robot_vars(
-                    comp_robot_vars,
-                    [_torn_word_point_modes_robot_var(point_mode_map)],
-                )
+        point_mode_map.update(_configured_torn_word_point_modes(comp_profile))
+        if point_mode_map:
+            comp_robot_vars = merge_robot_vars(
+                comp_robot_vars,
+                [_torn_word_point_modes_robot_var(point_mode_map)],
+            )
 
         _progress(
             "Component '{}': sweeping {} requested runtime plan entries.".format(

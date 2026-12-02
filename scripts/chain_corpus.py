@@ -783,7 +783,17 @@ def merge_deltas(deltas: Sequence[Mapping[str, Any]], *, retain_not_found_runs: 
             })
             rows_by_state.setdefault(key, row)
         for record in delta.get("replay_records") or ():
-            replay_by_entry.setdefault(str(record.get("entry_id") or ""), record)
+            entry_key = str(record.get("entry_id") or "")
+            previous = replay_by_entry.get(entry_key)
+            incomplete_statuses = {"deferred", "budget_exhausted"}
+            if (
+                previous is None
+                or (
+                    str(previous.get("status") or "") in incomplete_statuses
+                    and str(record.get("status") or "") not in incomplete_statuses
+                )
+            ):
+                replay_by_entry[entry_key] = record
     return update_corpus(
         base, list(rows_by_state.values()), list(replay_by_entry.values()),
         expected_outcome=expected, retain_not_found_runs=retain_not_found_runs,
