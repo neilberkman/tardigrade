@@ -1927,23 +1927,42 @@ fault_sweep:
 
 `stimulus.queue_frame(peripheral, data, boot_index=1,
 idle_symbol="line_idle", quiet_gap=3, not_before_tick=20)` installs the idle
-hook only while that boot has pending work (or an unmatched response). With a
-tick-counter symbol, repeated idle-hook hits during one scheduler tick do not
-advance `quiet_gap`. The scheduler-state symbol gates delivery until its value
-is nonzero. Either default can be overridden per frame with `tick_counter` or
-`scheduler_gate`; `scheduler_running_value` selects a value other than nonzero.
+hook only while that boot has a frame ready to pace. Frames sharing a boot and
+idle symbol are strict FIFO: a gated frame blocks later frames, and the quiet
+gap restarts after every delivery. The idle hook is removed while the head
+frame awaits its `response_predicate`; `stimulus.observe_response(...)`
+reinstalls it when the next frame becomes eligible. With a tick-counter symbol,
+repeated idle-hook hits during one scheduler tick do not advance `quiet_gap`.
+The scheduler-state symbol gates delivery until its value is nonzero. Either
+default can be overridden per frame with `tick_counter` or `scheduler_gate`;
+`scheduler_running_value` selects a value other than nonzero.
 
 The configured firmware-reset symbol advances `stimulus.boot_index` even when
 the firmware requests a reset from inside `RunFor`, and sets
-`stimulus.previous_reset_kind` to `firmware_requested`. Queues, reports,
-`stimulus.once()` keys, and setup-once bookkeeping are cleared at the beginning
-of every fault point, so a cut cannot leak pending input into the next point.
+`stimulus.previous_reset_kind` to `firmware_requested`. Reset completion is
+observed from the machine even on platforms without `powerDomain`. Symbol
+resolution is retried after setup scripts run, so those scripts may load the
+ELF that defines `firmware_reset_symbol`.
+
+Queues, reports, observed boot indexes, `stimulus.once()` keys, and setup-once
+bookkeeping belong to one independent emulated machine boot tree. They are
+cleared before each update-sequence phase, when a power-loss cut enters its
+recovery phase, and before each recovery state-search boot. Thus
+`stimulus.once()` and `setup_once_per_machine` mean once for that boot tree,
+not once for the entire fault point or state-search dispatch.
 
 Setup-script Python, including CPU-hook callbacks installed by that script, can
 use `probe_memory.read_range(address, size)` or its `raw_read_range` alias.
-These helpers read the selected persistent-memory peripheral directly and do
-not perform a CPU access, so an uncorrectable word cannot fault the CPU thread.
-The same context exposes `raw_uncorrectable_words` and `raw_torn_words`.
+These helpers read the selected persistent-memory peripheral directly. A custom
+peripheral should expose side-effect-free `ReadBytesRaw(offset, count)`;
+`ReadRawBytes` is accepted for compatibility, followed by `ReadBytes` for
+peripherals whose ordinary byte read is already side-effect-free. The setup and
+boot-cycle contexts both expose the prefixed and unprefixed helper names:
+`read_range`/`raw_read_range`,
+`uncorrectable_words`/`raw_uncorrectable_words`, and
+`torn_words`/`raw_torn_words`. Monitor-thread code that intentionally needs a
+non-NVM SystemBus read can use `bus_read_range(address, size)`; do not use that
+helper from a CPU hook when the access must bypass CPU-visible faults.
 
 A hook script is a Python file with a `run(monitor)` function (or raw top-level statements executed in the hook namespace). Both `context["boot_role"]` (and top-level `boot_role`, `boot_phase`, `boot_generation`, `boot_source`, `is_computed_source`, `is_live_injection`, `preceding_cut`, `preceding_cuts`, `boot_reset_kind`, `boot_cycle`) and the Renode monitor variables (`$boot_phase`, `$boot_generation`, `$boot_source`, `$boot_reset_kind`, `$boot_cycle`, etc.) are populated before the hook executes:
 
@@ -4144,35 +4163,97 @@ that fail the same checks:
 ```yaml
 known_findings:
   first_record_lost:
-    finding_codes: [RECORD_LOSS]
+    exactly_finding_codes: [RECORD_LOSS]
+    none_finding_codes: [HEADER_LOSS]
+    fault_class: unrecoverable
     exactly_failed_checks: [records_survive]
     none_failed_checks: [header_survives]
-    cut_index_ranges:
-      program: [2, 8]
-      erase:
-        - {start: 0, end: 1}
+    cut_chain:
+      # A class can accept one or two cuts. Only listed positions are tested.
+      length: [1, 2]
+      positions:
+        0:
+          program: [[2, 8], [12, 14]]
+        1:
+          operation_kind: erase
+          ranges: [{start: 0, end: 1}]
+      # Optional exact-replay identity; entry IDs do not depend on ordinals.
+      stable_chain_ids: [chain-9e4310]
     paths_after_cut:
-      unchanged: [head]
-      lost: ["record[0]"]
+      unchanged: {head: 4}
+      lost: {"record[0]": null}
     paths_after_repeat:
-      unchanged: [head]
-      lost: ["record[0]"]
-    written_values: [17]
+      unchanged: {head: 4}
+      changed: {"record[0]": 0}
+    written_path_values:
+      after_cut: {"record[0]": 17}
+      after_repeat: {"record[0]": 0}
     boot_outcomes: [hard_fault, success]
 ```
 
 `finding_codes` and the legacy `failed_checks` matcher retain their
-any-overlap behavior. `exactly_failed_checks` requires equality with the full
-observed check set, while `none_failed_checks` rejects a class if any listed
-check failed. Cut ranges are inclusive and qualified by `program` or `erase`.
-Path sets and written values are exact sets; `boot_outcomes` is the ordered
-outcome for every cycle, or it can be a mapping from zero-based cycle index to
-the required outcome. Finding codes in
-`invariant_violations[*].details.finding_code` participate automatically.
+any-overlap behavior. Use `exactly_finding_codes` to require equality with the
+full observed code set and `none_finding_codes` to reject listed codes.
+`fault_class` accepts one value or a list of accepted values. The corresponding
+failed-check matchers are `exactly_failed_checks` and `none_failed_checks`.
+Finding codes in `invariant_violations[*].details.finding_code` participate
+automatically. `finding_class` remains available only to the legacy loose
+`finding_codes` matcher; it is not an observed finding code for an exact-code
+matcher.
+
+The legacy `cut_index_ranges` matcher tests the first cut, with inclusive
+`program` or `erase` ranges. `cut_chain` is the positional form for recovery
+searches. Its `length` is one positive integer or a list of accepted lengths.
+When a shorter accepted length has no listed position, that position is not
+tested; one class can cover a one-cut state while constraining the second cut
+of its two-cut states.
+Each `positions` entry specifies an operation kind and one or more inclusive,
+possibly disjoint ranges. A position can use the compact
+`program: [[2, 8], [12, 14]]` form shown above or the explicit
+`operation_kind` plus `ranges` form. A position list is also accepted, where
+the list index is the cut position. `stable_chain_ids` matches
+`corpus_replay.entry_id`; use it when an exact replayed chain must keep matching
+after operation ordinals move.
+
+Path matchers are exact per disposition. A list such as
+`lost: ["record[0]"]` matches path names only. A mapping such as
+`lost: {"record[0]": null}` also requires the exact observed values. The
+supported dispositions are `unchanged`, `lost`, and `changed`.
+`written_path_values` is an exact stage-and-path-qualified mapping and never
+uses raw `write_log` values. The older list-valued `written_values` matcher is
+retained for profiles that intentionally aggregate unqualified values from
+semantic evidence and the raw write log. `boot_outcomes` is the ordered outcome
+for every cycle, or it can map zero-based cycle indices to required outcomes.
+
+For invariant-driven classification, put structured evidence in
+`invariant_violations[*].details` using this convention:
+
+```yaml
+details:
+  finding_code: RECORD_LOSS
+  path_diffs:
+    after_cut:
+      - {path: head, actual: 4, expected: 4}
+      - {path: "record[0]", actual: null, expected: 17}
+    after_repeat:
+      - {path: "record[0]", actual: 0, expected: 17}
+  written_path_values:
+    after_cut: {"record[0]": 17}
+    after_repeat: {"record[0]": 0}
+```
+
+A diff can set `disposition` explicitly to `unchanged`, `lost`, or `changed`.
+Without it, equal actual and expected values are unchanged, a null actual with
+a non-null expected value is lost, and every other difference is changed.
+`actual_value`/`expected_value` are accepted aliases. The same disposition
+groups can instead be placed directly under `details.after_cut` and
+`details.after_repeat`.
 
 Counts are by `state_identity`, so multiple cut points that reach the same
-persistent bytes count once. A state must match exactly one class. With
-`--fail-on-unclassified-findings`, an otherwise passing campaign fails if any
+persistent bytes count once. Every result row assigned to that identity must
+independently satisfy the class, including its cut chain and cycle outcomes;
+conflicting rows make the state unclassified. A state must match exactly one
+class. With `--fail-on-unclassified-findings`, an otherwise passing campaign fails if any
 state does not; the option never changes an existing `FAIL` or `INCONCLUSIVE`
 verdict into a pass.
 

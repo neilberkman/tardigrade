@@ -419,9 +419,12 @@ def _sample_evenly_spaced_points(points: List[int], *, sample_count: int) -> Lis
 
 
 def sample_operation_cuts(
-    entries: List[Tuple[int, str]], *, max_cuts: Optional[int]
+    entries: List[Tuple[int, str]],
+    *,
+    max_cuts: Optional[int],
+    pinned_cuts: Optional[set[Tuple[str, int]]] = None,
 ) -> List[Tuple[int, str]]:
-    """Evenly bound program/erase cuts while retaining every operation edge."""
+    """Evenly bound operation cuts while retaining edges and configured pins."""
     if max_cuts is None:
         return list(entries)
     candidates = [
@@ -437,19 +440,29 @@ def sample_operation_cuts(
         kind = operation_kind_for_fault_type(entries[index][1])
         by_kind.setdefault(str(kind), []).append(index)
     required: set[int] = set()
+    normalized_pins = {
+        (str(kind).strip().lower(), int(point))
+        for kind, point in (pinned_cuts or set())
+    }
     for indices in by_kind.values():
         required.add(indices[0])
         required.add(indices[-1])
+    for index in candidates:
+        point, fault_type = entries[index]
+        kind = str(operation_kind_for_fault_type(fault_type))
+        if (kind, int(point)) in normalized_pins:
+            required.add(index)
     if max_cuts < len(required):
         raise ProfileError(
-            "--max-cuts {} cannot include the first and last cut of {} "
-            "operation kinds; use at least {}".format(
+            "--max-cuts {} cannot include all operation edges and pinned "
+            "torn-word overrides across {} operation kinds; use at least {}".format(
                 max_cuts, len(by_kind), len(required)
             )
         )
 
     allocation = {
-        kind: min(2, len(indices)) for kind, indices in by_kind.items()
+        kind: sum(1 for index in indices if index in required)
+        for kind, indices in by_kind.items()
     }
     slots = max_cuts - sum(allocation.values())
     while slots > 0:
@@ -469,13 +482,31 @@ def sample_operation_cuts(
         )
         allocation[kind] += 1
         slots -= 1
-    selected = {
-        index
-        for kind, indices in by_kind.items()
-        for index in _sample_evenly_spaced_points(
-            indices, sample_count=allocation[kind]
-        )
-    }
+    selected: set[int] = set(required)
+    for kind, indices in by_kind.items():
+        target = allocation[kind]
+        chosen = {index for index in indices if index in selected}
+        edge_indices = {indices[0], indices[-1]}
+        if chosen.issubset(edge_indices):
+            selected.update(
+                _sample_evenly_spaced_points(indices, sample_count=target)
+            )
+            continue
+        position = {index: ordinal for ordinal, index in enumerate(indices)}
+        while len(chosen) < target:
+            remaining = [index for index in indices if index not in chosen]
+            next_index = max(
+                remaining,
+                key=lambda index: (
+                    min(
+                        abs(position[index] - position[kept])
+                        for kept in chosen
+                    ) if chosen else len(indices),
+                    -position[index],
+                ),
+            )
+            chosen.add(next_index)
+        selected.update(chosen)
     return [
         entry
         for index, entry in enumerate(entries)
@@ -619,6 +650,24 @@ def assign_operation_cut_modes(
         )
         for point, fault_type in entries
     ]
+
+
+def _configured_torn_word_plan(
+    profile: ProfileConfig,
+) -> Tuple[List[Tuple[str, int]], Dict[Tuple[str, int], str], int]:
+    """Return the active multi-mode choices, point overrides, and seed."""
+    fault_sweep = profile.fault_sweep
+    if getattr(fault_sweep, "torn_word_explicit", False):
+        return (
+            list(getattr(fault_sweep, "torn_word_choices", ()) or ()),
+            dict(getattr(fault_sweep, "torn_word_overrides", {}) or {}),
+            int(getattr(fault_sweep, "torn_word_seed", 0) or 0),
+        )
+    return (
+        list(getattr(fault_sweep, "mram_torn_word_choices", ()) or ()),
+        dict(getattr(fault_sweep, "mram_torn_word_overrides", {}) or {}),
+        int(getattr(fault_sweep, "mram_torn_word_seed", 0) or 0),
+    )
 
 
 def _sample_edge_points(points: List[int], *, sample_count: int) -> List[int]:
@@ -816,6 +865,45 @@ def build_fault_plan(
     include_nvs_corruption = "nvs_corruption" in fault_types
     include_timed_bit_corruption = "timed_bit_corruption" in fault_types
     include_metadata_fault = getattr(profile.fault_sweep, "metadata_fault", None) is not None and profile.fault_sweep.metadata_fault.enabled
+    mode_choices, mode_overrides, mode_seed = _configured_torn_word_plan(profile)
+    pinned_operation_cuts = set(mode_overrides)
+    planned_distinct_modes: Optional[Dict[Tuple[str, int], str]] = None
+
+    def planned_modes_for_candidates(
+        candidate_writes: Optional[set[int]],
+        candidate_erases: Optional[set[int]],
+        *,
+        include_candidate_writes: bool,
+        include_candidate_erases: bool,
+    ) -> Optional[Dict[Tuple[str, int], str]]:
+        if not mode_choices:
+            return None
+        entries: List[Tuple[int, str]] = []
+        if include_candidate_writes:
+            writes = (
+                sorted(candidate_writes)
+                if candidate_writes is not None
+                else list(range(max(0, max_writes)))
+            )
+            entries.extend((point, "w") for point in writes)
+        if include_candidate_erases:
+            erases = (
+                sorted(candidate_erases)
+                if candidate_erases is not None
+                else list(range(max(0, total_erases)))
+            )
+            entries.extend((point, "e") for point in erases)
+        assigned = assign_operation_cut_modes(
+            entries,
+            choices=mode_choices,
+            seed=mode_seed,
+            overrides=mode_overrides,
+        )
+        return {
+            (str(operation_kind_for_fault_type(fault_type)), int(point)): str(mode)
+            for (point, fault_type), mode in zip(entries, assigned)
+            if mode is not None
+        }
 
     # -------------------------------------------------------------------
     # Heuristic vs distinct_states vs exhaustive point selection
@@ -962,6 +1050,12 @@ def build_fault_plan(
                 else set()
             )
 
+        planned_distinct_modes = planned_modes_for_candidates(
+            allowed_writes,
+            allowed_erases,
+            include_candidate_writes=cand_writes,
+            include_candidate_erases=cand_erases,
+        )
         first_cut_states_summary = analyze_profile_first_cut_states(
             profile,
             trace_file=trace_file,
@@ -975,6 +1069,8 @@ def build_fault_plan(
             backend_name=calibration.backend_name or profile.flash_backend,
             allowed_write_indices=allowed_writes,
             allowed_erase_indices=allowed_erases,
+            torn_word_modes=planned_distinct_modes,
+            torn_word_overrides=mode_overrides,
             repo_root=repo_root,
         )
         fault_points = [
@@ -1109,9 +1205,14 @@ def build_fault_plan(
     if quick and not quick_use_heuristic:
         fault_points = quick_subset(fault_points)
     if max_cuts is not None and len(fault_points) > max_cuts:
-        fault_points = _sample_evenly_spaced_points(
-            fault_points, sample_count=max_cuts
-        )
+        fault_points = [
+            point
+            for point, _fault_type in sample_operation_cuts(
+                [(point, "w") for point in fault_points],
+                max_cuts=max_cuts,
+                pinned_cuts=pinned_operation_cuts,
+            )
+        ]
     if len(fault_points) > MAX_PROFILE_FAULT_POINTS:
         raise ProfileError(
             "fault plan exceeds safety limit {} base points".format(
@@ -1172,7 +1273,9 @@ def build_fault_plan(
                 for pt_idx, pt_type in explicit_points
             ]
             explicit_combined = sample_operation_cuts(
-                explicit_combined, max_cuts=max_cuts
+                explicit_combined,
+                max_cuts=max_cuts,
+                pinned_cuts=pinned_operation_cuts,
             )
             write_fps = [(fp, ft) for fp, ft in explicit_combined if ft == "w"]
             combined = _BoundedFaultPointList(explicit_combined)
@@ -1336,9 +1439,14 @@ def build_fault_plan(
             if quick and not quick_use_heuristic:
                 erase_fps = quick_subset(erase_fps)
             if max_cuts is not None and len(erase_fps) > max_cuts:
-                erase_fps = _sample_evenly_spaced_points(
-                    erase_fps, sample_count=max_cuts
-                )
+                erase_fps = [
+                    point
+                    for point, _fault_type in sample_operation_cuts(
+                        [(point, "e") for point in erase_fps],
+                        max_cuts=max_cuts,
+                        pinned_cuts=pinned_operation_cuts,
+                    )
+                ]
             include_standalone_erases = (
                 "interrupted_erase" in fault_types
                 or (
@@ -1975,7 +2083,11 @@ def build_fault_plan(
                         phase2_count += 1
 
         combined = _BoundedFaultPointList(
-            sample_operation_cuts(list(combined), max_cuts=max_cuts)
+            sample_operation_cuts(
+                list(combined),
+                max_cuts=max_cuts,
+                pinned_cuts=pinned_operation_cuts,
+            )
         )
         fault_points = [fp for fp, _ in combined]
         fault_types_list = [ft for _, ft in combined]
@@ -2053,6 +2165,7 @@ def build_fault_plan(
             sampled = sample_operation_cuts(
                 [(point, "w") for point in fault_points],
                 max_cuts=max_cuts,
+                pinned_cuts=pinned_operation_cuts,
             )
             fault_points = [point for point, _fault_type in sampled]
         print(
@@ -2147,6 +2260,12 @@ def build_fault_plan(
                         in summary_p2_config.first_fault_types
                         else set()
                     )
+                summary_planned_modes = planned_modes_for_candidates(
+                    summary_allowed_writes,
+                    summary_allowed_erases,
+                    include_candidate_writes=cand_writes,
+                    include_candidate_erases=cand_erases,
+                )
                 first_cut_states_summary = analyze_profile_first_cut_states(
                     profile,
                     trace_file=trace_file,
@@ -2160,6 +2279,8 @@ def build_fault_plan(
                     backend_name=calibration.backend_name or profile.flash_backend,
                     allowed_write_indices=summary_allowed_writes,
                     allowed_erase_indices=summary_allowed_erases,
+                    torn_word_modes=summary_planned_modes,
+                    torn_word_overrides=mode_overrides,
                     repo_root=repo_root,
                 )
         except Exception:
@@ -2210,25 +2331,6 @@ def build_fault_plan(
             )
         )
 
-    mode_choices: List[Tuple[str, int]] = []
-    mode_overrides: Dict[Tuple[str, int], str] = {}
-    mode_seed = 0
-    if getattr(profile.fault_sweep, "torn_word_explicit", False):
-        mode_choices = list(getattr(profile.fault_sweep, "torn_word_choices", ()) or ())
-        mode_overrides = dict(
-            getattr(profile.fault_sweep, "torn_word_overrides", {}) or {}
-        )
-        mode_seed = int(getattr(profile.fault_sweep, "torn_word_seed", 0) or 0)
-    else:
-        mode_choices = list(
-            getattr(profile.fault_sweep, "mram_torn_word_choices", ()) or ()
-        )
-        mode_overrides = dict(
-            getattr(profile.fault_sweep, "mram_torn_word_overrides", {}) or {}
-        )
-        mode_seed = int(
-            getattr(profile.fault_sweep, "mram_torn_word_seed", 0) or 0
-        )
     torn_word_modes = None
     if mode_choices:
         torn_word_modes = assign_operation_cut_modes(
@@ -2237,6 +2339,15 @@ def build_fault_plan(
             seed=mode_seed,
             overrides=mode_overrides,
         )
+        if planned_distinct_modes:
+            for index, (point, fault_type) in enumerate(
+                zip(fault_points, effective_ft_list)
+            ):
+                planned_mode = planned_distinct_modes.get(
+                    (str(operation_kind_for_fault_type(fault_type)), int(point))
+                )
+                if planned_mode is not None:
+                    torn_word_modes[index] = planned_mode
 
     return FaultPlan(
         fault_points=fault_points,

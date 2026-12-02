@@ -364,12 +364,67 @@ def test_mram_torn_word_modes_and_uncorrectable_marks() -> None:
 
 def test_weighted_torn_word_choices_draw_matches_runtime() -> None:
     choices = (("untouched", 1), ("programmed", 1), ("uncorrectable", 2))
-    drawn = [draw_torn_word_for_point(idx, choices, seed=42) for idx in range(16)]
-    assert set(drawn).issubset({"untouched", "programmed", "uncorrectable"})
-    # Drawing is deterministic per (seed, fault_at).
-    assert drawn == [
-        draw_torn_word_for_point(idx, choices, seed=42) for idx in range(16)
+    program = [
+        draw_torn_word_for_point(
+            idx, choices, seed=42, operation_kind="program"
+        )
+        for idx in range(16)
     ]
+    erase = [
+        draw_torn_word_for_point(idx, choices, seed=42, operation_kind="erase")
+        for idx in range(16)
+    ]
+    assert set(program + erase).issubset(
+        {"untouched", "programmed", "uncorrectable"}
+    )
+    assert program != erase
+    assert program == [
+        draw_torn_word_for_point(
+            idx, choices, seed=42, operation_kind="program"
+        )
+        for idx in range(16)
+    ]
+
+
+def test_first_cut_states_use_planned_kind_qualified_modes() -> None:
+    initial = _make_base_state(size=0x100, fill=0xFF, base_address=0)
+    operations = merge_operation_traces(
+        [
+            {"write_index": 1, "offset": 0, "value": 0x11223344, "width": 4},
+            {"write_index": 2, "offset": 4, "value": 0x55667788, "width": 4},
+        ],
+        [
+            {
+                "erase_index": 1,
+                "offset": 0,
+                "writes_at_this_point": 1,
+                "erase_size": 16,
+            }
+        ],
+    )
+    planned = {
+        ("program", 0): "untouched",
+        ("program", 1): "programmed",
+        ("erase", 0): "half",
+    }
+
+    summary = compute_first_cut_states(
+        initial,
+        operations,
+        include_erases=True,
+        backend_kind="mram",
+        torn_word_mode="fixed",
+        torn_word_modes=planned,
+        erase_fill=0xFF,
+        page_size=16,
+        program_unit=4,
+    )
+
+    assert summary["cut_to_torn_word"] == {
+        "e:0": "half",
+        "w:0": "untouched",
+        "w:1": "programmed",
+    }
 
 
 def test_cross_domain_erase_and_write_duplicate_grouping() -> None:

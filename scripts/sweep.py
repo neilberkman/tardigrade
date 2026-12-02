@@ -6,6 +6,7 @@ the CLI entry point.
 
 from __future__ import annotations
 
+import base64
 import os
 import sys
 import importlib.util
@@ -2142,6 +2143,33 @@ def _evaluate_component_state_relations(
     ]
 
 
+def _planned_torn_word_point_modes(
+    fault_points: List[int],
+    fault_types: List[str],
+    torn_word_modes: List[Optional[str]],
+) -> Dict[str, str]:
+    """Build the runtime's operation-qualified per-point mode map."""
+    return {
+        "{}:{}".format(
+            operation_kind_for_fault_type(fault_type) or "program",
+            int(point),
+        ): str(mode)
+        for point, fault_type, mode in zip(
+            fault_points, fault_types, torn_word_modes
+        )
+        if mode is not None
+    }
+
+
+def _torn_word_point_modes_robot_var(point_modes: Dict[str, str]) -> str:
+    encoded = base64.b64encode(
+        json.dumps(
+            point_modes, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    ).decode("ascii")
+    return "TORN_WORD_POINT_MODES_B64:{}".format(encoded)
+
+
 def run_multi_component_sweep(
     repo_root: Path,
     renode_test: str,
@@ -2328,6 +2356,23 @@ def run_multi_component_sweep(
         )
         fault_points = component_plan.fault_points
         fault_types_list = component_plan.fault_types_list
+        point_mode_map: Dict[str, str] = {}
+        if component_plan.torn_word_modes:
+            planned_types = (
+                list(fault_types_list)
+                if fault_types_list is not None
+                else ["w"] * len(fault_points)
+            )
+            point_mode_map = _planned_torn_word_point_modes(
+                fault_points,
+                planned_types,
+                component_plan.torn_word_modes,
+            )
+            if point_mode_map:
+                comp_robot_vars = merge_robot_vars(
+                    comp_robot_vars,
+                    [_torn_word_point_modes_robot_var(point_mode_map)],
+                )
 
         _progress(
             "Component '{}': sweeping {} requested runtime plan entries.".format(
@@ -2367,6 +2412,38 @@ def run_multi_component_sweep(
             profile_strict=profile_strict,
             profile_strict_root=profile_strict_root,
         )
+        if point_mode_map:
+            mode_field = (
+                "torn_word"
+                if comp_profile.fault_sweep.torn_word_explicit
+                else "mram_torn_word"
+            )
+            for row in comp_results:
+                if not isinstance(row, dict) or row.get("is_control"):
+                    continue
+                try:
+                    point = int(row.get("fault_at"))
+                except (TypeError, ValueError):
+                    continue
+                kind = operation_kind_for_fault_type(
+                    row.get("fault_type")
+                ) or str(row.get("operation_kind") or "program")
+                planned_mode = point_mode_map.get("{}:{}".format(kind, point))
+                if planned_mode is None:
+                    continue
+                observed_mode = row.get(mode_field)
+                if observed_mode is not None and str(observed_mode) != planned_mode:
+                    raise RuntimeError(
+                        "runtime torn-word mode {!r} disagrees with planned mode "
+                        "{!r} for component {!r} {} cut {}".format(
+                            observed_mode,
+                            planned_mode,
+                            comp_name,
+                            kind,
+                            point,
+                        )
+                    )
+                row[mode_field] = planned_mode
 
         # Parent-level state relations consume an aggregate ``components``
         # snapshot.  Keep them out of component-local checks; they are

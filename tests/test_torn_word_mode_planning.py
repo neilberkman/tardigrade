@@ -17,8 +17,16 @@ AUDIT = SCRIPTS / "audit_bootloader.py"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from fault_plan import assign_operation_cut_modes  # noqa: E402
+from fault_plan import (  # noqa: E402
+    CalibrationInputs,
+    assign_operation_cut_modes,
+    build_fault_plan,
+)
 from profile_loader import ProfileError, load_profile  # noqa: E402
+from sweep import (  # noqa: E402
+    _planned_torn_word_point_modes,
+    _torn_word_point_modes_robot_var,
+)
 
 
 def test_mode_plan_balances_each_operation_kind_independently() -> None:
@@ -130,6 +138,42 @@ def test_profile_parses_kind_qualified_mode_overrides(tmp_path: Path) -> None:
     assert profile.fault_sweep.mram_torn_word_overrides == {
         ("erase", 0): "untouched",
         ("program", 7): "half",
+    }
+
+
+def test_build_plan_keeps_interior_mode_override_with_max_cuts(
+    tmp_path: Path,
+) -> None:
+    profile = load_profile(_write_profile(tmp_path), strict=True)
+
+    plan = build_fault_plan(
+        profile,
+        CalibrationInputs(max_writes=12, total_erases=6),
+        max_cuts=8,
+    )
+    planned_types = plan.fault_types_list or ["w"] * len(plan.fault_points)
+    entries = list(zip(plan.fault_points, planned_types))
+
+    assert (7, "w") in entries
+    assert (0, "e") in entries
+    assert plan.torn_word_modes[entries.index((7, "w"))] == "half"
+    assert plan.torn_word_modes[entries.index((0, "e"))] == "untouched"
+
+
+def test_multi_component_runtime_variable_carries_operation_qualified_modes() -> None:
+    point_modes = _planned_torn_word_point_modes(
+        [0, 0, 7],
+        ["w", "e", "w"],
+        ["half", "untouched", "programmed"],
+    )
+
+    variable = _torn_word_point_modes_robot_var(point_modes)
+    encoded = variable.split(":", 1)[1]
+
+    assert json.loads(base64.b64decode(encoded).decode("utf-8")) == {
+        "erase:0": "untouched",
+        "program:0": "half",
+        "program:7": "programmed",
     }
 
 

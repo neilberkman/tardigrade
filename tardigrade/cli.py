@@ -175,6 +175,12 @@ def main(argv=None):
         type=Path,
         help="working corpus to validate and publish against",
     )
+    corpus_merge.add_argument(
+        "--seed-chain",
+        action="append",
+        default=[],
+        help="configured point-ID seed chain; repeat for each chain",
+    )
     corpus_merge.add_argument("--output", required=True, type=Path)
     corpus_merge.add_argument("--retain-not-found-runs", type=int, default=3)
     corpus_merge.add_argument("--max-entries", type=int, default=1000)
@@ -347,6 +353,7 @@ def main(argv=None):
                         merged, summary = publish_deltas(
                             load_corpus(args.working),
                             deltas,
+                            seeds=args.seed_chain,
                             retain_not_found_runs=args.retain_not_found_runs,
                             max_entries=args.max_entries,
                         )
@@ -369,7 +376,24 @@ def main(argv=None):
                     args.summary.write_text(
                         json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
                     )
-                for item in summary.get("retired", ()):
+                retired = summary.get("retired", ())
+                if retired and not isinstance(retired[0], dict):
+                    details = {
+                        item["entry_id"]: item
+                        for item in summary.get("merge_summary", {}).get("retired", ())
+                    }
+                    retired_entries = {entry["id"]: entry for entry in merged["retired"]}
+                    retired = [
+                        details.get(entry_id) or {
+                            "entry_id": entry_id,
+                            "purposes": retired_entries.get(entry_id, {}).get("purposes", []),
+                            "reason": retired_entries.get(entry_id, {}).get(
+                                "retired_reason", "removed_by_merge"
+                            ),
+                        }
+                        for entry_id in retired
+                    ]
+                for item in retired:
                     print("retired {} ({}): {}".format(
                         item["entry_id"], ", ".join(item["purposes"]) or "no purpose",
                         item["reason"],

@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from boot_cycle_analysis import cycle_has_unresolved_timeout
 from fault_classification import _effective_boot_result
 from fault_inject import FaultResult, decode_multi_fault_sequence
 from fault_types import operation_kind_for_fault_type
@@ -156,9 +157,7 @@ def _followup_timeout_cycles(result: Dict[str, Any]) -> List[int]:
     for index, cycle in enumerate(cycles[1:], 1):
         if not isinstance(cycle, dict):
             continue
-        outcome = str(cycle.get("boot_outcome") or "").strip().lower()
-        stop_reason = str(cycle.get("stop_reason") or "").strip().lower()
-        if outcome == "timeout" or "timeout" in stop_reason:
+        if cycle_has_unresolved_timeout(cycle):
             timed_out.append(int(cycle.get("cycle", index)))
     return timed_out
 
@@ -209,24 +208,34 @@ def _finalize_result_status(result: Dict[str, Any]) -> None:
     )
     previous_status = str(result.get("status") or "").strip().lower()
     analysis_status = str(result.get("analysis_status") or "").strip().lower()
-    infrastructure_failure = bool(
+    non_timeout_infrastructure_failure = bool(
         result.get("infrastructure_error")
-        or result.get("timeout")
         or str(base_outcome or "").strip().lower() == "infra_error"
-        or str(base_outcome or "").strip().lower() == "timeout"
         or previous_status in {"infra_error", "infrastructure_failure"}
         or analysis_status in {"infra_error", "infrastructure_failure"}
     )
     followup_timeout_cycles = _followup_timeout_cycles(result)
     cycles = result.get("boot_cycles")
     initial_cycle_outcome = ""
+    initial_cycle_timeout = False
     if isinstance(cycles, list) and cycles and isinstance(cycles[0], dict):
         initial_cycle_outcome = str(
             cycles[0].get("boot_outcome") or ""
         ).strip().lower()
+        initial_cycle_timeout = cycle_has_unresolved_timeout(cycles[0])
+    elif str(result.get("initial_boot_outcome") or "").strip().lower() == "timeout":
+        initial_cycle_timeout = True
     followup_only_timeout = bool(
         result.get("fault_injected") is True and followup_timeout_cycles
-        and initial_cycle_outcome not in {"timeout", "infra_error", "skipped", "unreached"}
+        and not initial_cycle_timeout
+        and not non_timeout_infrastructure_failure
+        and initial_cycle_outcome not in {"infra_error", "skipped", "unreached"}
+    )
+    infrastructure_failure = bool(
+        non_timeout_infrastructure_failure
+        or result.get("timeout")
+        or str(base_outcome or "").strip().lower() == "timeout"
+        or initial_cycle_timeout
     )
     skipped = bool(
         str(base_outcome or "").strip().lower() == "skipped"
@@ -239,7 +248,19 @@ def _finalize_result_status(result: Dict[str, Any]) -> None:
         result["followup_timeout"] = True
         result["followup_timeout_cycles"] = followup_timeout_cycles
         result["status"] = "cut_and_judged"
-        result.setdefault("error_kind", "followup_timeout")
+        initial_effective_outcome = (
+            initial_cycle_outcome
+            or str(result.get("initial_boot_outcome") or "").strip().lower()
+            or str(result.get("boot_outcome") or "").strip().lower()
+            or "unknown"
+        )
+        result["effective_outcome"] = (
+            "checks_failed"
+            if initial_effective_outcome == "success" and failed_checks
+            else initial_effective_outcome
+        )
+        if result.get("error_kind") == "followup_timeout":
+            result.pop("error_kind", None)
     elif infrastructure_failure:
         timed_out = bool(
             result.get("timeout")

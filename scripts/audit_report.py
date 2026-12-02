@@ -290,6 +290,8 @@ def categorize_failure(
         "finding_class",
         "finding_address",
         "finding_codes",
+        "followup_timeout",
+        "followup_timeout_cycles",
     ):
         if result.get(field) is not None:
             payload[field] = result.get(field)
@@ -534,8 +536,6 @@ def summarize_known_findings(
         row: Dict[str, Any], codes: set[str], checks: set[str]
     ) -> None:
         codes.update(str(value) for value in (row.get("finding_codes") or ()))
-        if row.get("finding_class"):
-            codes.add(str(row["finding_class"]))
         for failed in row.get("effective_failed_checks") or ():
             if isinstance(failed, dict) and failed.get("name"):
                 checks.add(str(failed["name"]))
@@ -565,6 +565,13 @@ def summarize_known_findings(
                 ) or failed.get("finding_code") or failed.get("finding")
                 if code:
                     codes.add(str(code))
+                if isinstance(details, dict):
+                    codes.update(
+                        str(value) for value in (details.get("finding_codes") or ())
+                    )
+                codes.update(
+                    str(value) for value in (failed.get("finding_codes") or ())
+                )
         for evidence in row.get("fault_evidence") or ():
             if not isinstance(evidence, dict):
                 continue
@@ -575,6 +582,9 @@ def summarize_known_findings(
             )
             if code:
                 codes.add(str(code))
+            codes.update(
+                str(value) for value in (evidence.get("finding_codes") or ())
+            )
 
     def canonical(value: Any) -> str:
         return json.dumps(value, sort_keys=True, separators=(",", ":"))
@@ -590,129 +600,384 @@ def summarize_known_findings(
             containers.append(row["semantic_state"])
         return containers
 
-    def stage_sets(
-        rows: List[Dict[str, Any]], stage: str
-    ) -> Dict[str, set[str]]:
-        found = {"unchanged": set(), "lost": set()}
+    def selected_cycle_containers(
+        row: Dict[str, Any], stage: str
+    ) -> List[Dict[str, Any]]:
+        cycles = row.get("boot_cycles")
+        if not isinstance(cycles, list) or not cycles:
+            return []
+        cycle = cycles[0] if stage == "after_cut" else cycles[-1]
+        return semantic_containers(cycle) if isinstance(cycle, dict) else []
 
-        def collect(candidate: Any) -> None:
-            if not isinstance(candidate, dict):
+    def failure_details(row: Dict[str, Any]) -> List[Dict[str, Any]]:
+        details: List[Dict[str, Any]] = []
+        for field in (
+            "invariant_violations",
+            "semantic_assertion_failures",
+            "semantic_observation_failures",
+            "metadata_delta_violations",
+        ):
+            for failure in row.get(field) or ():
+                if isinstance(failure, dict) and isinstance(failure.get("details"), dict):
+                    details.append(failure["details"])
+        return details
+
+    def stage_evidence(
+        row: Dict[str, Any], stage: str
+    ) -> Dict[str, Dict[str, Any]]:
+        found: Dict[str, Dict[str, Any]] = {
+            disposition: {"paths": set(), "values": {}}
+            for disposition in ("unchanged", "lost", "changed")
+        }
+
+        def add(disposition: str, path: Any, actual: Any, has_actual: bool) -> None:
+            if disposition not in found or path is None:
                 return
-            for actual, aliases in (
-                ("unchanged", ("unchanged", "unchanged_paths")),
-                ("lost", ("lost", "lost_paths")),
-            ):
-                for alias in aliases:
-                    values = candidate.get(alias)
-                    if isinstance(values, (list, tuple, set)):
-                        found[actual].update(str(value) for value in values)
+            normalized_path = str(path)
+            found[disposition]["paths"].add(normalized_path)
+            if has_actual:
+                found[disposition]["values"][normalized_path] = canonical(actual)
 
-        for row in rows:
-            row_containers = semantic_containers(row)
-            cycles = row.get("boot_cycles")
-            cycle_containers: List[Dict[str, Any]] = []
-            if isinstance(cycles, list) and cycles:
-                cycle = cycles[0] if stage == "after_cut" else cycles[-1]
-                if isinstance(cycle, dict):
-                    cycle_containers = semantic_containers(cycle)
+        def collect_group(disposition: str, values: Any) -> None:
+            if isinstance(values, dict):
+                for path, actual in values.items():
+                    add(disposition, path, actual, True)
+                return
+            if not isinstance(values, (list, tuple, set)):
+                return
+            for value in values:
+                if isinstance(value, dict):
+                    path = value.get("path", value.get("name", value.get("field")))
+                    has_actual = any(
+                        key in value for key in ("actual", "actual_value", "value")
+                    )
+                    actual = value.get(
+                        "actual", value.get("actual_value", value.get("value"))
+                    )
+                    add(disposition, path, actual, has_actual)
+                else:
+                    add(disposition, value, None, False)
 
-            # Explicit stage-qualified evidence can live on either the result
-            # or its selected cycle. Unqualified path evidence comes from the
-            # selected cycle when one exists; otherwise the result is the
-            # fallback. This keeps a top-level final semantic state from being
-            # mixed into the first-cycle (after-cut) set, or vice versa.
-            for container in row_containers + cycle_containers:
-                direct = container.get(stage)
-                if not isinstance(direct, dict):
-                    direct = container.get("paths_" + stage)
-                if isinstance(direct, dict):
-                    collect(direct)
-                paths = container.get("paths")
-                if isinstance(paths, dict):
-                    stage_paths = paths.get(stage)
-                    if isinstance(stage_paths, dict):
-                        collect(stage_paths)
-            for container in cycle_containers or row_containers:
-                collect(container)
-                paths = container.get("paths")
+        def collect_diff_entries(values: Any) -> None:
+            if isinstance(values, dict):
+                disposition_keys = {
+                    "unchanged": ("unchanged", "unchanged_paths"),
+                    "lost": ("lost", "lost_paths"),
+                    "changed": ("changed", "changed_paths"),
+                }
+                if any(
+                    alias in values
+                    for aliases in disposition_keys.values() for alias in aliases
+                ):
+                    for disposition, aliases in disposition_keys.items():
+                        for alias in aliases:
+                            if alias in values:
+                                collect_group(disposition, values[alias])
+                    return
+                if any(key in values for key in ("path", "name", "field")):
+                    values = [values]
+                else:
+                    return
+            if not isinstance(values, (list, tuple, set)):
+                return
+            for value in values:
+                if not isinstance(value, dict):
+                    continue
+                entry_stage = value.get("stage")
+                if entry_stage is not None and str(entry_stage) != stage:
+                    continue
+                path = value.get("path", value.get("name", value.get("field")))
+                if path is None:
+                    continue
+                actual_present = any(
+                    key in value for key in ("actual", "actual_value", "value")
+                )
+                actual = value.get(
+                    "actual", value.get("actual_value", value.get("value"))
+                )
+                expected_present = any(
+                    key in value for key in ("expected", "expected_value", "before")
+                )
+                expected = value.get(
+                    "expected", value.get("expected_value", value.get("before"))
+                )
+                disposition = str(
+                    value.get("disposition", value.get("status", value.get("kind", "")))
+                ).lower()
+                aliases = {
+                    "same": "unchanged", "equal": "unchanged", "missing": "lost",
+                    "cleared": "lost", "different": "changed", "corrupt": "changed",
+                    "corrupted": "changed", "change": "changed",
+                }
+                disposition = aliases.get(disposition, disposition)
+                if disposition not in found:
+                    if actual_present and expected_present and actual == expected:
+                        disposition = "unchanged"
+                    elif actual_present and actual is None and expected_present:
+                        disposition = "lost"
+                    else:
+                        disposition = "changed"
+                add(disposition, path, actual, actual_present)
+
+        def collect_container(container: Dict[str, Any], unqualified: bool) -> None:
+            direct = container.get(stage)
+            if direct is None:
+                direct = container.get("paths_" + stage)
+            if direct is not None:
+                collect_diff_entries(direct)
+            paths = container.get("paths")
+            if isinstance(paths, dict) and stage in paths:
+                collect_diff_entries(paths[stage])
+            if unqualified:
+                collect_diff_entries(container)
                 if isinstance(paths, dict) and not any(
                     key in paths for key in ("after_cut", "after_repeat")
                 ):
-                    collect(paths)
+                    collect_diff_entries(paths)
+
+        row_containers = semantic_containers(row)
+        cycle_containers = selected_cycle_containers(row, stage)
+        for container in row_containers + cycle_containers:
+            collect_container(container, False)
+        for container in cycle_containers or row_containers:
+            collect_container(container, True)
+
+        for details in failure_details(row):
+            candidates: List[Any] = [
+                details.get(stage),
+                details.get("paths_" + stage),
+                details.get(stage + "_paths"),
+                details.get(stage + "_diffs"),
+            ]
+            for key in ("path_diffs", "diffs", "paths"):
+                nested = details.get(key)
+                if isinstance(nested, dict):
+                    candidates.append(nested.get(stage))
+                elif isinstance(nested, list):
+                    candidates.append(nested)
+            for candidate in candidates:
+                collect_diff_entries(candidate)
         return found
 
-    def written_values(rows: List[Dict[str, Any]]) -> set[str]:
+    def legacy_written_values(row: Dict[str, Any]) -> set[str]:
         values: set[str] = set()
-        for row in rows:
-            containers = semantic_containers(row)
-            for cycle in row.get("boot_cycles") or ():
-                if isinstance(cycle, dict):
-                    containers.extend(semantic_containers(cycle))
-            for container in containers:
-                for key in ("written_values", "values_written"):
-                    found = container.get(key)
-                    if isinstance(found, (list, tuple, set)):
-                        values.update(canonical(value) for value in found)
-                    elif isinstance(found, dict):
-                        values.add(canonical(found))
-            for operation in row.get("write_log") or ():
-                if not isinstance(operation, dict):
-                    continue
-                value = operation.get("written_value")
-                if value is None:
-                    value = operation.get("value", operation.get("intended_value"))
-                if value is not None:
-                    values.add(canonical(value))
+        containers = semantic_containers(row)
+        for cycle in row.get("boot_cycles") or ():
+            if isinstance(cycle, dict):
+                containers.extend(semantic_containers(cycle))
+        for container in containers:
+            for key in ("written_values", "values_written"):
+                observed = container.get(key)
+                if isinstance(observed, (list, tuple, set)):
+                    values.update(canonical(value) for value in observed)
+                elif isinstance(observed, dict):
+                    values.add(canonical(observed))
+        for operation in row.get("write_log") or ():
+            if not isinstance(operation, dict):
+                continue
+            value = operation.get("written_value")
+            if value is None:
+                value = operation.get("value", operation.get("intended_value"))
+            if value is not None:
+                values.add(canonical(value))
         return values
 
-    def cycle_outcomes(rows: List[Dict[str, Any]]) -> List[str]:
-        best: List[str] = []
-        for row in rows:
-            cycles = row.get("boot_cycles")
-            if isinstance(cycles, list):
-                current = [
-                    str(cycle.get("boot_outcome") or "")
-                    for cycle in cycles if isinstance(cycle, dict)
-                ]
-                if len(current) > len(best):
-                    best = current
-        if best:
-            return best
-        return [
-            str(rows[-1].get("effective_outcome") or rows[-1].get("boot_outcome") or "")
-        ] if rows else []
+    def stage_written_values(row: Dict[str, Any], stage: str) -> Dict[str, str]:
+        values: Dict[str, str] = {}
 
-    def cut_range_match(
-        rows: List[Dict[str, Any]], ranges: Dict[str, Any]
-    ) -> bool:
-        for row in rows:
-            kind = str(
-                row.get("operation_kind")
-                or operation_kind_for_fault_type(row.get("fault_type"))
-                or ""
-            )
-            index = row.get("fault_at")
-            if kind not in ranges or isinstance(index, bool):
-                continue
-            try:
-                numeric_index = int(index)
-            except (TypeError, ValueError):
-                continue
-            if any(
-                int(item["start"]) <= numeric_index <= int(item["end"])
-                for item in ranges[kind]
+        def collect(candidate: Any) -> None:
+            if isinstance(candidate, dict):
+                if any(key in candidate for key in ("path", "name", "field")):
+                    candidate = [candidate]
+                else:
+                    for path, actual in candidate.items():
+                        values[str(path)] = canonical(actual)
+                    return
+            if not isinstance(candidate, (list, tuple, set)):
+                return
+            for item in candidate:
+                if not isinstance(item, dict):
+                    continue
+                item_stage = item.get("stage")
+                if item_stage is not None and str(item_stage) != stage:
+                    continue
+                path = item.get("path", item.get("name", item.get("field")))
+                if path is None or not any(
+                    key in item
+                    for key in ("actual", "actual_value", "value", "written_value")
+                ):
+                    continue
+                values[str(path)] = canonical(item.get(
+                    "actual",
+                    item.get("actual_value", item.get("value", item.get("written_value"))),
+                ))
+
+        row_containers = semantic_containers(row)
+        cycle_containers = selected_cycle_containers(row, stage)
+        for container in row_containers + cycle_containers:
+            for key in (
+                "written_path_values", "written_path_checks", "written_paths",
+                "written_values",
             ):
-                return True
-        return False
+                candidate = container.get(key)
+                if isinstance(candidate, dict) and stage in candidate:
+                    collect(candidate[stage])
+            direct = container.get(stage)
+            if isinstance(direct, dict):
+                for key in (
+                    "written_path_values", "written_path_checks", "written_paths",
+                    "written_values",
+                ):
+                    collect(direct.get(key))
+        for container in cycle_containers or row_containers:
+            for key in (
+                "written_path_values", "written_path_checks", "written_paths",
+                "written_values",
+            ):
+                candidate = container.get(key)
+                if isinstance(candidate, dict) and not any(
+                    key in candidate for key in ("after_cut", "after_repeat")
+                ):
+                    collect(candidate)
+        for details in failure_details(row):
+            for key in (
+                "written_path_values", "written_path_checks", "written_paths",
+                "written_values",
+            ):
+                candidate = details.get(key)
+                if isinstance(candidate, dict) and stage in candidate:
+                    collect(candidate[stage])
+                elif isinstance(candidate, list):
+                    collect(candidate)
+            direct = details.get(stage)
+            if isinstance(direct, dict):
+                for key in (
+                    "written_path_values", "written_path_checks", "written_paths",
+                    "written_values",
+                ):
+                    collect(direct.get(key))
+        return values
 
-    def class_matches(
-        item: Dict[str, Any], rows: List[Dict[str, Any]],
-        codes: set[str], checks: set[str]
-    ) -> bool:
+    def cycle_outcomes(row: Dict[str, Any]) -> List[str]:
+        cycles = row.get("boot_cycles")
+        if isinstance(cycles, list) and cycles:
+            return [
+                str(cycle.get("boot_outcome") or "")
+                for cycle in cycles if isinstance(cycle, dict)
+            ]
+        return [str(row.get("effective_outcome") or row.get("boot_outcome") or "")]
+
+    def operation_kind(value: Any) -> str:
+        aliases = {"w": "program", "write": "program", "e": "erase"}
+        normalized = str(value or "").lower()
+        return aliases.get(normalized, normalized)
+
+    def row_cut_chain(row: Dict[str, Any]) -> List[Dict[str, Any]]:
+        search = row.get("recovery_state_search")
+        chain = search.get("chain") if isinstance(search, dict) else None
+        cuts = chain.get("cuts") if isinstance(chain, dict) else None
+        if isinstance(cuts, list) and cuts:
+            return [cut for cut in cuts if isinstance(cut, dict)]
+        if not any(
+            key in row for key in ("fault_at", "fault_type", "operation_kind")
+        ):
+            return []
+        return [{
+            "operation_kind": row.get("operation_kind"),
+            "operation": operation_kind_for_fault_type(row.get("fault_type")),
+            "operation_index": row.get("fault_at"),
+        }]
+
+    def cut_kind_and_index(cut: Dict[str, Any]) -> tuple[str, Optional[int]]:
+        kind = operation_kind(
+            cut.get("operation_kind") or cut.get("operation")
+            or operation_kind_for_fault_type(cut.get("fault_type"))
+        )
+        raw_index = cut.get(
+            "operation_index", cut.get("cut_index", cut.get("fault_at", cut.get("index")))
+        )
+        if isinstance(raw_index, bool):
+            return kind, None
+        try:
+            return kind, int(raw_index)
+        except (TypeError, ValueError):
+            return kind, None
+
+    def row_cut_range_match(row: Dict[str, Any], ranges: Dict[str, Any]) -> bool:
+        chain = row_cut_chain(row)
+        if not chain:
+            return False
+        kind, index = cut_kind_and_index(chain[0])
+        return index is not None and kind in ranges and any(
+            int(item["start"]) <= index <= int(item["end"])
+            for item in ranges[kind]
+        )
+
+    def stable_chain_ids(row: Dict[str, Any]) -> set[str]:
+        identities: set[str] = set()
+        replay = row.get("corpus_replay")
+        if isinstance(replay, dict) and replay.get("entry_id"):
+            identities.add(str(replay["entry_id"]))
+        search = row.get("recovery_state_search")
+        chain = search.get("chain") if isinstance(search, dict) else None
+        for container in (row, chain if isinstance(chain, dict) else {}):
+            for key in (
+                "stable_chain_id", "stable_chain_key", "chain_id", "entry_id", "id"
+            ):
+                if container.get(key):
+                    identities.add(str(container[key]))
+        return identities
+
+    def cut_chain_match(row: Dict[str, Any], matcher: Dict[str, Any]) -> bool:
+        cuts = row_cut_chain(row)
+        lengths = matcher.get("lengths")
+        accepted_lengths = {int(value) for value in (lengths or ())}
+        if accepted_lengths and len(cuts) not in accepted_lengths:
+            return False
+        accepted_ids = {str(value) for value in matcher.get("stable_chain_ids") or ()}
+        if accepted_ids and not stable_chain_ids(row).intersection(accepted_ids):
+            return False
+        for raw_position, expected in (matcher.get("positions") or {}).items():
+            position = int(raw_position)
+            if position >= len(cuts):
+                if accepted_lengths and len(cuts) in accepted_lengths:
+                    continue
+                return False
+            kind, index = cut_kind_and_index(cuts[position])
+            if kind != str(expected["operation_kind"]) or index is None:
+                return False
+            if not any(
+                int(item["start"]) <= index <= int(item["end"])
+                for item in expected["ranges"]
+            ):
+                return False
+        return True
+
+    def row_matches(item: Dict[str, Any], row: Dict[str, Any]) -> bool:
+        codes: set[str] = set()
+        checks: set[str] = set()
+        add_codes_and_checks(row, codes, checks)
         legacy_codes = {str(value) for value in item.get("finding_codes") or ()}
         legacy_checks = {str(value) for value in item.get("failed_checks") or ()}
+        loose_codes = set(codes)
+        if row.get("finding_class"):
+            loose_codes.add(str(row["finding_class"]))
         if (legacy_codes or legacy_checks) and not (
-            codes.intersection(legacy_codes) or checks.intersection(legacy_checks)
+            loose_codes.intersection(legacy_codes) or checks.intersection(legacy_checks)
+        ):
+            return False
+        exact_codes = {str(value) for value in item.get("exactly_finding_codes") or ()}
+        if "exactly_finding_codes" in item and codes != exact_codes:
+            return False
+        forbidden_codes = {str(value) for value in item.get("none_finding_codes") or ()}
+        if codes.intersection(forbidden_codes):
+            return False
+        expected_fault_classes = {
+            str(value) for value in item.get("fault_classes") or ()
+        }
+        if (
+            expected_fault_classes
+            and str(row.get("fault_class") or "") not in expected_fault_classes
         ):
             return False
         exact_checks = {str(value) for value in item.get("exactly_failed_checks") or ()}
@@ -722,34 +987,56 @@ def summarize_known_findings(
         if checks.intersection(forbidden_checks):
             return False
         ranges = item.get("cut_index_ranges") or {}
-        if ranges and not cut_range_match(rows, ranges):
+        if ranges and not row_cut_range_match(row, ranges):
+            return False
+        chain_matcher = item.get("cut_chain") or {}
+        if chain_matcher and not cut_chain_match(row, chain_matcher):
             return False
         for stage in ("after_cut", "after_repeat"):
             expected = item.get("paths_" + stage) or {}
             if expected:
-                actual = stage_sets(rows, stage)
-                for disposition in ("unchanged", "lost"):
-                    if disposition in expected and actual[disposition] != {
-                        str(value) for value in expected[disposition]
+                actual = stage_evidence(row, stage)
+                for disposition in ("unchanged", "lost", "changed"):
+                    if disposition not in expected:
+                        continue
+                    expected_paths = expected[disposition]
+                    if isinstance(expected_paths, dict):
+                        if actual[disposition]["paths"] != {
+                            str(value) for value in expected_paths
+                        } or actual[disposition]["values"] != {
+                            str(path): canonical(value)
+                            for path, value in expected_paths.items()
+                        }:
+                            return False
+                    elif actual[disposition]["paths"] != {
+                        str(value) for value in expected_paths
                     }:
                         return False
         expected_values = item.get("written_values")
-        if expected_values is not None and written_values(rows) != {
+        if expected_values is not None and legacy_written_values(row) != {
             canonical(value) for value in expected_values
         }:
             return False
+        for stage, expected in (item.get("written_path_values") or {}).items():
+            if stage_written_values(row, stage) != {
+                str(path): canonical(value) for path, value in expected.items()
+            }:
+                return False
         expected_outcomes = item.get("boot_outcomes")
-        if isinstance(expected_outcomes, list) and cycle_outcomes(rows) != [
+        if isinstance(expected_outcomes, list) and cycle_outcomes(row) != [
             str(value) for value in expected_outcomes
         ]:
             return False
         if isinstance(expected_outcomes, dict):
-            actual_outcomes = cycle_outcomes(rows)
+            actual_outcomes = cycle_outcomes(row)
             for key, value in expected_outcomes.items():
                 index = int(key)
                 if index >= len(actual_outcomes) or actual_outcomes[index] != str(value):
                     return False
         return True
+
+    def class_matches(item: Dict[str, Any], rows: List[Dict[str, Any]]) -> bool:
+        return bool(rows) and all(row_matches(item, row) for row in rows)
 
     unclassified: List[Dict[str, Any]] = []
     for identity in sorted(candidate_states):
@@ -761,7 +1048,7 @@ def summarize_known_findings(
         matches = [
             str(item["name"])
             for item in classes
-            if class_matches(item, rows, codes, checks)
+            if class_matches(item, rows)
         ]
         reason = None
         if not rows:

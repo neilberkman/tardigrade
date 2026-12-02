@@ -443,6 +443,11 @@ def _effective_boot_result(result: Dict[str, Any]) -> Tuple[str, Optional[str]]:
     """
     raw_outcome = result.get("initial_boot_outcome") or result.get("boot_outcome") or "unknown"
     raw_slot = result.get("initial_boot_slot") or result.get("boot_slot")
+    if (
+        result.get("followup_timeout") is True
+        and str(result.get("status") or "").strip().lower() == "cut_and_judged"
+    ):
+        return (raw_outcome, raw_slot)
     if result.get("timeout", False):
         return ("timeout", raw_slot)
     mba = result.get("multi_boot_analysis")
@@ -892,6 +897,11 @@ def result_is_skipped(result: Dict[str, Any]) -> bool:
 def result_is_timeout(result: Dict[str, Any]) -> bool:
     if result_has_initial_timeout(result):
         return True
+    if (
+        result.get("followup_timeout") is True
+        and str(result.get("status") or "").strip().lower() == "cut_and_judged"
+    ):
+        return False
     cycles = result.get("boot_cycles")
     if isinstance(cycles, list) and cycles:
         if any(

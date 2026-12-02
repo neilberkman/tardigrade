@@ -229,16 +229,8 @@ def normalize_corpus(raw: Any) -> Dict[str, Any]:
     return normalized
 
 
-def load_corpus(path: Path | str, seeds: Sequence[Any] = ()) -> Dict[str, Any]:
-    source = Path(path)
-    if source.exists():
-        try:
-            raw = yaml.safe_load(source.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError) as exc:
-            raise ChainCorpusError("cannot read chain corpus {}: {}".format(source, exc)) from exc
-        corpus = normalize_corpus(raw)
-    else:
-        corpus = empty_corpus()
+def _import_seeds(corpus: Mapping[str, Any], seeds: Sequence[Any]) -> Dict[str, Any]:
+    corpus = normalize_corpus(dict(corpus))
     by_id = {entry["id"]: entry for entry in corpus["entries"]}
     imported = {
         seed_id for section in ("entries", "retired") for entry in corpus[section]
@@ -249,7 +241,20 @@ def load_corpus(path: Path | str, seeds: Sequence[Any] = ()) -> Dict[str, Any]:
         if entry["id"] not in imported:
             by_id.setdefault(entry["id"], entry)
     corpus["entries"] = sorted(by_id.values(), key=lambda item: item["id"])
-    return corpus
+    return normalize_corpus(corpus)
+
+
+def load_corpus(path: Path | str, seeds: Sequence[Any] = ()) -> Dict[str, Any]:
+    source = Path(path)
+    if source.exists():
+        try:
+            raw = yaml.safe_load(source.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError) as exc:
+            raise ChainCorpusError("cannot read chain corpus {}: {}".format(source, exc)) from exc
+        corpus = normalize_corpus(raw)
+    else:
+        corpus = empty_corpus()
+    return _import_seeds(corpus, seeds)
 
 
 def _plain(value: Any) -> Any:
@@ -549,6 +554,20 @@ def _deduplicate_contributions(values: Sequence[Mapping[str, Any]]) -> List[Dict
     return [entry for entry in groups if entry]
 
 
+def _completed_replay_keys(record: Mapping[str, Any]) -> Any:
+    """Return re-keying evidence only for a complete, successful replay."""
+    if record.get("status") != "replayed":
+        return None
+    resolved_keys = record.get("resolved_keys")
+    if not resolved_keys:
+        return None
+    if "resolutions" in record:
+        resolutions = record.get("resolutions")
+        if not isinstance(resolutions, (list, tuple)) or len(resolved_keys) != len(resolutions):
+            return None
+    return resolved_keys
+
+
 def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                   replay_records: Sequence[Mapping[str, Any]], *, expected_outcome: str = "success",
                   retain_not_found_runs: int = 3, max_entries: int = 1000,
@@ -606,7 +625,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         entry["ever_passed"] = bool(entry.get("ever_passed")) or outcome == "pass"
         entry["pass_streak"] = int(entry.get("pass_streak", 0)) + 1 if outcome == "pass" else 0
         entry["failure_streak"] = int(entry.get("failure_streak", 0)) + 1 if outcome == "fail" else 0
-        resolved_keys = record.get("resolved_keys")
+        resolved_keys = _completed_replay_keys(record)
         if resolved_keys:
             new_id = entry_id(resolved_keys)
             seeds = _entry_seed_ids(entry)
@@ -770,32 +789,12 @@ def publish_deltas(
     working: Mapping[str, Any],
     deltas: Sequence[Mapping[str, Any]],
     *,
+    seeds: Sequence[Any] = (),
     retain_not_found_runs: int = 3,
     max_entries: int = 1000,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """Merge shard deltas after enforcing working-corpus history invariants."""
-    base = normalize_corpus(dict(working))
-    # ``load_corpus(..., seeds=...)`` adds configured, unresolved seeds to the
-    # delta base without writing them to the working file. Recreate that same
-    # view before comparing the two. Only unresolved point-id seeds are
-    # imported; keyed corpus history must still come from the working file.
-    imported_seed_ids = {
-        seed_id
-        for section in ("entries", "retired")
-        for entry in base[section]
-        for seed_id in _entry_seed_ids(entry)
-    }
-    if deltas:
-        first_delta_base = normalize_corpus(dict(deltas[0].get("base") or {}))
-        for entry in first_delta_base["entries"]:
-            if (
-                entry.get("point_ids")
-                and "seed" in entry.get("purposes", ())
-                and entry["id"] not in imported_seed_ids
-            ):
-                base["entries"].append(copy.deepcopy(entry))
-                imported_seed_ids.add(entry["id"])
-        base = normalize_corpus(base)
+    base = _import_seeds(working, seeds)
     refusals: List[Dict[str, Any]] = []
     for index, delta in enumerate(deltas):
         delta_base = normalize_corpus(dict(delta.get("base") or {}))
@@ -845,13 +844,25 @@ def publish_deltas(
     )
     before = {entry["id"]: entry for entry in base["entries"]}
     after = {entry["id"]: entry for entry in merged["entries"]}
+    passed_history_ids = {
+        entry["id"]
+        for section in ("entries", "retired")
+        for entry in base[section]
+        if entry.get("ever_passed")
+    }
+    preserved_passed_ids = {
+        entry["id"]
+        for section in ("entries", "retired")
+        for entry in merged[section]
+        if entry.get("ever_passed")
+    }
 
     rekeyed_entry_ids: Dict[str, str] = {}
     rekeyed_seeds: Dict[str, str] = {}
     for delta in deltas:
         for record in delta.get("replay_records") or ():
             old_id = str(record.get("entry_id") or "")
-            resolved_keys = record.get("resolved_keys")
+            resolved_keys = _completed_replay_keys(record)
             old_entry = before.get(old_id)
             if not resolved_keys or old_entry is None:
                 continue
@@ -861,15 +872,12 @@ def publish_deltas(
                 for seed_id in _entry_seed_ids(old_entry):
                     rekeyed_seeds[seed_id] = resolved_id
 
-    for chain_id, entry in before.items():
-        if entry.get("ever_passed") and (
-            chain_id not in after or not after[chain_id].get("ever_passed")
-        ):
-            refusals.append({
-                "rule": "ever_passed_history",
-                "entry_id": chain_id,
-                "reason": "merge would drop or re-key a chain that passed before",
-            })
+    for chain_id in sorted(passed_history_ids - preserved_passed_ids):
+        refusals.append({
+            "rule": "ever_passed_history",
+            "entry_id": chain_id,
+            "reason": "merge would drop or re-key a chain that passed before",
+        })
 
     for chain_id, entry in before.items():
         protected_purposes = sorted(
@@ -879,42 +887,24 @@ def publish_deltas(
             continue
         resolved_id = rekeyed_entry_ids.get(chain_id)
         resolved = after.get(resolved_id or "")
-        if resolved is not None and set(protected_purposes).issubset(
+        if "seed" in protected_purposes and resolved is not None and set(
+            protected_purposes
+        ).issubset(
             resolved.get("purposes") or ()
         ):
             continue
-        # Deduplication can transfer a protected contribution without a
-        # replay re-key. Recognize the contribution owner before calling it a
-        # removal.
-        contribution_owner = None
-        signature = entry.get("signature")
-        state_identity = entry.get("state_identity")
-        coverage_signature = entry.get("coverage_signature")
-        for candidate in after.values():
-            if not set(protected_purposes).issubset(candidate.get("purposes") or ()):
-                continue
-            if signature and state_identity and (
-                candidate.get("signature") == signature
-                and candidate.get("state_identity") == state_identity
-            ):
-                contribution_owner = candidate
-                break
-            if coverage_signature and candidate.get("coverage_signature") == coverage_signature:
-                contribution_owner = candidate
-                break
-        if contribution_owner is None:
-            refusals.append({
-                "rule": "protected_purpose_history",
-                "entry_id": chain_id,
-                "purposes": protected_purposes,
-                "reason": "merge would retire or remove a protected corpus chain",
-            })
+        refusals.append({
+            "rule": "protected_purpose_history",
+            "entry_id": chain_id,
+            "purposes": protected_purposes,
+            "reason": "merge would retire or remove a protected corpus chain",
+        })
 
     required_seed_ids: Dict[str, str] = {}
     for delta in deltas:
         for record in delta.get("replay_records") or ():
             old_id = str(record.get("entry_id") or "")
-            resolved_keys = record.get("resolved_keys")
+            resolved_keys = _completed_replay_keys(record)
             old_entry = before.get(old_id)
             if not resolved_keys or old_entry is None:
                 continue
