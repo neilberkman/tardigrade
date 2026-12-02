@@ -160,6 +160,25 @@ def test_build_plan_keeps_interior_mode_override_with_max_cuts(
     assert plan.torn_word_modes[entries.index((0, "e"))] == "untouched"
 
 
+def test_quick_plan_keeps_interior_mode_override_when_budget_can_fit_it(
+    tmp_path: Path,
+) -> None:
+    profile = load_profile(_write_profile(tmp_path), strict=True)
+
+    plan = build_fault_plan(
+        profile,
+        CalibrationInputs(max_writes=12, total_erases=6),
+        quick=True,
+        max_cuts=8,
+    )
+    planned_types = plan.fault_types_list or ["w"] * len(plan.fault_points)
+    entries = list(zip(plan.fault_points, planned_types))
+
+    assert (7, "w") in entries
+    assert (0, "e") in entries
+    assert plan.torn_word_modes[entries.index((7, "w"))] == "half"
+
+
 def test_multi_component_runtime_variable_carries_operation_qualified_modes() -> None:
     point_modes = _planned_torn_word_point_modes(
         [0, 0, 7],
@@ -231,6 +250,26 @@ def test_runtime_decodes_kind_qualified_plan_and_keeps_fallback_kind_aware() -> 
     erase = [draw(point, choices, 11, "erase") for point in range(32)]
     assert program == [draw(point, choices, 11, "program") for point in range(32)]
     assert any(left != right for left, right in zip(program, erase))
+
+
+def test_state_search_uses_pinned_mode_instead_of_weighted_draw() -> None:
+    functions = _runtime_functions(
+        "_mram_torn_word_for_point", "_state_search_torn_word_mode"
+    )
+    select = functions["_state_search_torn_word_mode"]
+    draw = functions["_mram_torn_word_for_point"]
+    choices = [("half", 1), ("untouched", 1)]
+    operation = {"kind": "write", "operation_index": 7}
+    drawn = draw(7, choices, 3, "write")
+    pinned = "untouched" if drawn == "half" else "half"
+
+    assert select(
+        operation,
+        "half",
+        choices,
+        3,
+        {("program", 7): pinned},
+    ) == pinned
 
 
 def test_robot_suite_forwards_the_complete_mode_plan_to_embedded_python() -> None:

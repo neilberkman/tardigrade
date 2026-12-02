@@ -675,6 +675,11 @@ def test_corpus_replay_cap_preserves_independent_exploration_budget_and_split():
     assert summary["corpus"]["entries_deferred"] == 1
     assert summary["corpus"]["replay_boots"] == 1
     assert summary["corpus"]["exploration_boots"] == 1
+    assert [record["status"] for record in summary["corpus"]["records"]] == [
+        "replayed", "deferred"
+    ]
+    assert summary["corpus"]["records"][1]["entry_id"] == "two"
+    assert summary["corpus"]["records"][1]["reason"] == "replay_entry_limit"
 
 
 def test_plan_counts_identities_and_boots_in_full_search_order():

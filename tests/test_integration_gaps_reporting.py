@@ -6,6 +6,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -119,6 +121,70 @@ def test_initial_budget_timeout_and_infrastructure_error_are_not_masked() -> Non
     assert "followup_timeout" not in initial_timeout
     assert infrastructure_error["status"] == "infrastructure_failure"
     assert "followup_timeout" not in infrastructure_error
+
+
+def test_initial_unresolved_budget_sets_timeout_labels_and_aggregate() -> None:
+    result = {
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": "no_boot",
+        "infrastructure_error": True,
+        "boot_cycles": [
+            {"cycle": 0, "boot_outcome": "no_boot", "stop_reason": "budget"},
+            {"cycle": 1, "boot_outcome": "timeout", "stop_reason": "wall_timeout"},
+        ],
+    }
+
+    _finalize_result_status(result)
+    summary = summarize_runtime_sweep([result], expected_fault_points=1)
+
+    assert result["status"] == "infrastructure_failure"
+    assert result["effective_outcome"] == "timeout"
+    assert result["error_kind"] == "timeout"
+    assert result["infrastructure_error"] is True
+    assert summary["campaign_integrity"]["timeouts"] == 1
+
+
+@pytest.mark.parametrize("initial", [None, "unknown"])
+def test_followup_timeout_requires_a_concrete_initial_observation(initial) -> None:
+    initial_cycle = {"cycle": 0}
+    if initial is not None:
+        initial_cycle["boot_outcome"] = initial
+    result = {
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": initial or "unknown",
+        "boot_cycles": [
+            initial_cycle,
+            {"cycle": 1, "boot_outcome": "timeout", "stop_reason": "wall_timeout"},
+        ],
+    }
+
+    _finalize_result_status(result)
+
+    assert result["status"] == "infrastructure_failure"
+    assert result["effective_outcome"] == "timeout"
+    assert result["error_kind"] == "timeout"
+    assert "followup_timeout" not in result
+
+
+def test_followup_timeout_exemption_accepts_a_terminal_initial_observation() -> None:
+    result = {
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "boot_cycles": [
+            {"cycle": 0, "boot_outcome": "success"},
+            {"cycle": 1, "boot_outcome": "timeout", "stop_reason": "wall_timeout"},
+        ],
+    }
+
+    _finalize_result_status(result)
+
+    assert result["status"] == "cut_and_judged"
+    assert result["effective_outcome"] == "success"
+    assert result["followup_timeout"] is True
+    assert "error_kind" not in result
 
 
 def test_initial_timeout_remains_infrastructure_failure_and_skip_is_distinct() -> None:

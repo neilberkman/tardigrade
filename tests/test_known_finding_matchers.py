@@ -15,6 +15,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from audit_report import summarize_known_findings  # noqa: E402
+from chain_keys import entry_id  # noqa: E402
 from profile_loader import ProfileError, _parse_known_findings  # noqa: E402
 
 
@@ -134,9 +135,29 @@ def test_parser_combines_positional_cut_ranges_with_chain_metadata() -> None:
 
 
 def test_positional_cut_chain_distinguishes_same_first_cut_and_supports_stable_id() -> None:
+    late_keys = [
+        {
+            "kind": "write", "function": "copy", "call_chain": ["boot"],
+            "target": {"address": 0x1003}, "occurrence": 1, "index_hint": 3,
+        },
+        {
+            "kind": "erase", "function": "cleanup", "call_chain": ["boot"],
+            "target": {"address": 0x2000}, "occurrence": 1, "index_hint": 13,
+        },
+    ]
+    late_id = entry_id(late_keys)
     rows = [
         _chain_row("rs-a", "state-a", 7),
-        _chain_row("rs-b", "state-b", 13, entry_id="chain-late"),
+        _chain_row("rs-b", "state-b", 13, entry_id=late_id),
+    ]
+    rows[1]["recovery_state_search"]["chain"]["cuts"][0].update(
+        corpus_key=late_keys[0], address="0x1003"
+    )
+    rows[1]["recovery_state_search"]["chain"]["cuts"][1].update(
+        corpus_key=late_keys[1], address="0x2000"
+    )
+    rows[1]["corpus_replay"]["resolutions"] = [
+        {"status": "exact", "observed_key": key} for key in late_keys
     ]
     classes = _parse_known_findings(
         {
@@ -149,7 +170,7 @@ def test_positional_cut_chain_distinguishes_same_first_cut_and_supports_stable_i
             },
             "stable_late_chain": {
                 "finding_codes": ["RECORD_LOSS"],
-                "cut_chain": {"stable_chain_ids": ["chain-late"]},
+                "cut_chain": {"stable_chain_ids": [late_id]},
             },
         }
     )
@@ -162,6 +183,70 @@ def test_positional_cut_chain_distinguishes_same_first_cut_and_supports_stable_i
 
     assert summary["counts"] == {"early_second_cut": 1, "stable_late_chain": 1}
     assert summary["unclassified"] == 0
+
+
+def test_observed_chain_identity_rejects_approximate_replays_and_prefixes() -> None:
+    keys = [
+        {
+            "kind": "write", "function": "copy", "call_chain": ["boot"],
+            "target": {"address": 0x1010}, "occurrence": 1, "index_hint": 3,
+        },
+        {
+            "kind": "erase", "function": "cleanup", "call_chain": ["boot"],
+            "target": {"address": 0x2000}, "occurrence": 1, "index_hint": 13,
+        },
+    ]
+    chain_id = entry_id(keys)
+
+    def observed_row(point: str, state: str, *, approximate=False, prefix=False):
+        row = _chain_row(point, state, 13, entry_id=chain_id)
+        observed = [dict(key, index_hint=key["index_hint"] + 30) for key in keys]
+        cuts = row["recovery_state_search"]["chain"]["cuts"]
+        for cut, key in zip(cuts, observed):
+            cut["operation_index"] = key["index_hint"]
+            cut["corpus_key"] = key
+            cut["address"] = hex(key["target"]["address"])
+        row["corpus_replay"]["resolutions"] = [
+            {
+                "status": "approximate" if approximate and index == 0 else "exact",
+                "observed_key": key,
+            }
+            for index, key in enumerate(observed)
+        ]
+        if prefix:
+            row["recovery_state_search"]["chain"]["cuts"] = cuts[:1]
+            row.pop("corpus_replay")
+        return row
+
+    exact = observed_row("exact", "state-exact")
+    approximate = observed_row("approx", "state-approx", approximate=True)
+    prefix = observed_row("prefix", "state-prefix", prefix=True)
+    classes = _parse_known_findings({
+        "known": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {
+                "length": 2,
+                "stable_chain_ids": [chain_id],
+                "positions": [
+                    {"program": [2, 5]},
+                    {"erase": [12, 14]},
+                ],
+            },
+        }
+    })
+
+    summary = summarize_known_findings(
+        [exact, approximate, prefix],
+        [
+            _failure("exact", "state-exact"),
+            _failure("approx", "state-approx"),
+            _failure("prefix", "state-prefix"),
+        ],
+        classes,
+    )
+
+    assert summary["counts"] == {"known": 1}
+    assert summary["unclassified"] == 2
 
 
 def test_accepted_short_chain_ignores_positions_it_does_not_have() -> None:
@@ -257,6 +342,89 @@ def test_invariant_details_supply_exact_path_and_stage_written_values() -> None:
 
     assert summary["counts"] == {"lost_then_cleared": 1}
     assert summary["unclassified"] == 0
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_exact_path_evidence_rejects_conflicting_duplicate_values(reverse: bool) -> None:
+    path_diffs = [
+        {"path": "record[0]", "actual": 1, "expected": 0},
+        {"path": "record[0]", "actual": 2, "expected": 0},
+    ]
+    written = [
+        {"stage": "after_cut", "path": "record[0]", "actual": 1},
+        {"stage": "after_cut", "path": "record[0]", "actual": 2},
+    ]
+    if reverse:
+        path_diffs.reverse()
+        written.reverse()
+    row = {
+        "point_id": "rs-a",
+        "state_identity": "state-a",
+        "finding_codes": ["RECORD_LOSS"],
+        "invariant_violations": [{
+            "name": "records_survive",
+            "details": {
+                "path_diffs": {"after_cut": path_diffs},
+                "written_path_values": written,
+            },
+        }],
+    }
+    classes = _parse_known_findings({
+        "ambiguous": {
+            "finding_codes": ["RECORD_LOSS"],
+            "paths_after_cut": {"changed": {"record[0]": 2}},
+            "written_path_values": {"after_cut": {"record[0]": 2}},
+        }
+    })
+
+    summary = summarize_known_findings(
+        [row], [_failure("rs-a", "state-a")], classes
+    )
+
+    assert summary["counts"] == {"ambiguous": 0}
+    assert summary["unclassified"] == 1
+
+
+def test_written_path_evidence_distinguishes_missing_actual_from_null() -> None:
+    classes = _parse_known_findings({
+        "empty": {
+            "finding_codes": ["RECORD_LOSS"],
+            "written_path_values": {"after_cut": {}},
+        },
+        "explicit_null": {
+            "finding_codes": ["NULL_WRITE"],
+            "written_path_values": {"after_cut": {"record[0]": None}},
+        },
+    })
+    missing = {
+        "point_id": "missing", "state_identity": "missing",
+        "finding_codes": ["RECORD_LOSS"],
+        "invariant_violations": [{
+            "name": "records_survive",
+            "details": {"written_path_values": [
+                {"stage": "after_cut", "path": "record[0]"}
+            ]},
+        }],
+    }
+    explicit_null = {
+        "point_id": "null", "state_identity": "null",
+        "finding_codes": ["NULL_WRITE"],
+        "invariant_violations": [{
+            "name": "records_survive",
+            "details": {"written_path_values": [
+                {"stage": "after_cut", "path": "record[0]", "actual": None}
+            ]},
+        }],
+    }
+
+    summary = summarize_known_findings(
+        [missing, explicit_null],
+        [_failure("missing", "missing"), _failure("null", "null")],
+        classes,
+    )
+
+    assert summary["counts"] == {"empty": 0, "explicit_null": 1}
+    assert summary["unclassified"] == 1
 
 
 def test_exact_codes_none_codes_and_fault_class_are_all_enforced() -> None:

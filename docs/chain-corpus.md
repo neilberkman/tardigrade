@@ -48,6 +48,12 @@ apply only to replay. Exploration still receives `max_new_states` and
 elapsed replay time, replayed entries, deferred entries, and entries that
 could not be found. Entries whose last outcome was a pass run first,
 followed by failing entries and then the remaining entries, each in ID order.
+Every whole entry skipped by a replay count or wall-time limit receives a
+`status: deferred` record with the limiting reason. A partially attempted entry
+retains `status: budget_exhausted`; later untouched entries are listed as
+deferred. These records let guarded publication distinguish budget omissions
+from an unexplained missing replay record and preserve the committed entries
+without changing their history.
 
 The audit serializes the replay envelope to a temporary JSON file and gives Renode only that file's path. Docker runners mount the containing directory and use the same path inside the container. Corpus size is therefore not constrained by Linux's per-argument limit; no application-specific envelope byte limit remains. The configured entry-count limits are validated when the profile loads.
 
@@ -148,7 +154,11 @@ entry carrying a `seed` or `boundary` purpose merely because replay reported it
 as `not_found` repeatedly. A seed is re-keyed only after a replay finishes with
 `status: replayed` and resolves every cut. A partial prefix from a `not_found`
 or budget-exhausted replay does not change the seed identity; nor does a
-`replayed` record whose resolved-key and resolution counts differ.
+`replayed` record whose resolved-key and resolution counts differ. This re-key
+exception applies only to the first resolution of an unresolved ordinal seed
+that still has `point_ids`. Once an entry has canonical keys, its ID is
+established and cannot move merely because its purposes still include `seed`;
+an entry carrying both `seed` and `boundary` is likewise immutable.
 
 ## Shards and merge
 
@@ -178,8 +188,9 @@ replay and resolves to a firmware-keyed chain under `rekeyed_seeds`, not
 `added`.
 
 Publication also preserves committed history. Every existing `seed` and
-`boundary` ID must remain; only a completed seed replay may replace its seed ID
-with the ID derived from all resolved keys. A duplicate contribution does not
+`boundary` ID must remain; only a completed unresolved ordinal seed replay may
+replace its `seed-...` ID with the ID derived from all resolved keys. A
+duplicate contribution does not
 authorize removal of another protected ID. The `ever_passed` flag is protected
 in active and retired history, including when a retired chain is rediscovered.
 Any refusal leaves `--output` unchanged and records its rule in the summary.

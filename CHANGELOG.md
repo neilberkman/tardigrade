@@ -205,6 +205,27 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Known-finding chain IDs are now derived from exact observed corpus keys
+  instead of trusting the requested replay ID. Approximate, incomplete, or
+  contradictory replay evidence fails closed, while exact keys remain stable
+  when operation indices move. Exact path matchers also reject conflicting or
+  value-less duplicate observations instead of keeping the last value.
+- Corpus replay emits an explicit record for every entry deferred by count or
+  wall-time limits. Guarded publication preserves those entries unchanged and
+  permits re-keying only for the first completed resolution of an unresolved
+  ordinal seed; established keyed seed and boundary IDs remain protected.
+- Host stimulus response predicates are scoped to their originating boot,
+  follow-up-hook frames wait for the pending reset, and quiet time accumulated
+  before an earliest-delivery tick now counts toward the independent quiet
+  gate.
+- State-search first-cut reduction and application now use the same pinned
+  operation-qualified torn-word mode. Quick planning retains in-range override
+  points before applying the overall cut cap.
+- An unresolved initial budget timeout now keeps timeout outcome and error
+  labels even when independent infrastructure evidence is present. A later
+  timeout is treated as judged follow-up telemetry only after a concrete
+  initial terminal observation.
+
 - Reproducer bundles now check the report row's invariant, state-relation,
   semantic-check and memory-check failures as well as its boot outcome.
   `run.sh` used to exit 0 whenever the boot outcome matched, so a finding that

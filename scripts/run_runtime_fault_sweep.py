@@ -722,6 +722,26 @@ def _mram_torn_word_for_point(fault_at, choices, seed, operation_kind=None):
     return choices[-1][0]
 
 
+def _state_search_torn_word_mode(
+        operation, active_mode, active_choices, active_seed, point_modes):
+    """Select the authoritative mode used for both first-cut and live replay."""
+    operation_kind = str(
+        operation.get('kind') or operation.get('operation') or 'write'
+    ).strip().lower()
+    lookup_kind = 'erase' if operation_kind in ('erase', 'e') else 'program'
+    planned_mode = (point_modes or {}).get(
+        (lookup_kind, int(operation['operation_index']))
+    )
+    if planned_mode is not None:
+        return str(planned_mode)
+    if not active_choices:
+        return active_mode
+    return _mram_torn_word_for_point(
+        int(operation['operation_index']), active_choices, active_seed,
+        operation_kind,
+    )
+
+
 mram_torn_word_choices = _parse_mram_torn_word_choices(
     get_optional_var('mram_torn_word_choices', '')
 )
@@ -6735,6 +6755,15 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
 
     try:
         for cycle_index in range(int(start_cycle_index), int(boot_cycles)):
+            _stimulus_api = globals().get('stimulus')
+            if (
+                _stimulus_api is not None
+                and hasattr(_stimulus_api, 'begin_machine_reset')
+            ):
+                # The hook is allowed to queue frames for the next cycle, but
+                # it runs before restore_flash_and_boot resets the machine.
+                # Hold immediate delivery until that reset has completed.
+                _stimulus_api.begin_machine_reset()
             if callable(_set_role_fn) and isinstance(_saved_role, dict):
                 _set_role_fn(
                     phase=_saved_role.get('phase', 'recovery' if fault_injected else 'first_operation'),
@@ -6760,6 +6789,11 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                 _set_kind_fn('warm')
             globals()['_pending_recovery_uncorrectable_offsets'] = list(followup_uncorr)
             restore_flash_and_boot(current_flash)
+            if (
+                _stimulus_api is not None
+                and hasattr(_stimulus_api, 'after_machine_reset')
+            ):
+                _stimulus_api.after_machine_reset()
             if followup_uncorr:
                 _restore_mram_uncorrectable_offsets(followup_uncorr)
             if _hash_bypass_active:
@@ -25107,13 +25141,9 @@ def run_recovery_state_search():
         active_choices = torn_word_choices if torn_word_explicit else mram_torn_word_choices
         active_mode = torn_word if torn_word_explicit else mram_torn_word
         active_seed = torn_word_seed if torn_word_explicit else mram_torn_word_seed
-        if not active_choices:
-            return active_mode
-        return _mram_torn_word_for_point(
-            int(operation['operation_index']),
-            active_choices,
-            active_seed,
-            operation.get('kind') or operation.get('operation'),
+        return _state_search_torn_word_mode(
+            operation, active_mode, active_choices, active_seed,
+            globals().get('torn_word_point_modes') or {},
         )
 
     effective_backend_kind = (
@@ -25145,6 +25175,8 @@ def run_recovery_state_search():
             torn_word_seed=(
                 torn_word_seed if torn_word_explicit else mram_torn_word_seed
             ),
+            torn_word_modes=(globals().get('torn_word_point_modes') or {}),
+            torn_word_overrides=(globals().get('torn_word_point_modes') or {}),
             erase_fill=erase_fill,
             corruption_seed=(
                 torn_word_seed if torn_word_explicit else mram_torn_word_seed

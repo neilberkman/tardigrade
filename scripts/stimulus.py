@@ -315,12 +315,6 @@ class StimulusAPI:
             item["quiet_ticks"] += 1
         else:
             current_tick = int(self._read_value(counter))
-            not_before = item.get("not_before_tick")
-            if not_before is not None and current_tick < int(not_before):
-                item["quiet_ticks"] = 0
-                item["last_tick"] = None
-                self._refresh_idle_hooks()
-                return None
             previous_tick = item.get("last_tick")
             item["last_tick"] = current_tick
             if previous_tick is None:
@@ -335,6 +329,12 @@ class StimulusAPI:
                 return None
             else:
                 item["quiet_ticks"] += current_tick - int(previous_tick)
+            not_before = item.get("not_before_tick")
+            if not_before is not None and current_tick < int(not_before):
+                # Earliest-delivery and quiet-line pacing are independent.
+                # Preserve idle time accumulated before the deadline.
+                self._refresh_idle_hooks()
+                return None
         if item["quiet_ticks"] < item["quiet_gap"]:
             self._refresh_idle_hooks()
             return None
@@ -391,9 +391,15 @@ class StimulusAPI:
     def observe_response(self, response):
         """Record every delivered frame whose caller predicate accepts a response."""
         matched = []
+        current_boot = self.boot_index
         for item in self._queued:
             predicate = item.get("response_predicate")
-            if not item["delivered"] or item["response_matched"] or predicate is None:
+            if (
+                item.get("boot_index") != current_boot
+                or not item["delivered"]
+                or item["response_matched"]
+                or predicate is None
+            ):
                 continue
             if bool(predicate(response)):
                 item["response_matched"] = True
@@ -404,7 +410,7 @@ class StimulusAPI:
                         "id": frame_id,
                         "label": item.get("label"),
                         "status": "response_matched",
-                        "boot_index": self.boot_index,
+                        "boot_index": current_boot,
                         "response": str(response),
                     }
                 )
@@ -429,12 +435,16 @@ class StimulusAPI:
             pass
         self._refresh_idle_hooks()
 
-    def observe_reset(self, reset_kind="firmware_requested"):
-        """Advance the boot index when firmware resets inside an active run."""
-        current = self.boot_index
+    def begin_machine_reset(self):
+        """Hold newly queued frames until the pending machine reset completes."""
         self.before_machine_reset()
         self._pending_reset_generation = self._reset_generation_value()
         self._reset_pending = True
+
+    def observe_reset(self, reset_kind="firmware_requested"):
+        """Advance the boot index when firmware resets inside an active run."""
+        current = self.boot_index
+        self.begin_machine_reset()
         self._observed_boot_index = current + 1
         self._observed_reset_kind = str(reset_kind or "warm")
         # Hooks for the next boot may be installed now, but pump() will not
