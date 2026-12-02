@@ -283,6 +283,80 @@ def test_explored_keyed_chain_can_fall_back_to_declared_positions() -> None:
     assert summary["unclassified"] == 0
 
 
+def test_intermediate_replay_row_cannot_use_exploration_positional_fallback() -> None:
+    key = {
+        "kind": "write",
+        "function": "copy",
+        "call_chain": ["boot"],
+        "target": {"address": 0x1010},
+        "occurrence": 1,
+        "index_hint": 3,
+    }
+    row = _chain_row("prefix", "state-prefix", 7)
+    row["recovery_state_search"]["chain"]["cuts"] = [{
+        "operation": "write",
+        "operation_index": 3,
+        "address": "0x1010",
+        "corpus_key": key,
+    }]
+    classes = _parse_known_findings({
+        "known": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {
+                "stable_chain_ids": ["chain-not-this-prefix"],
+                "positions": [{"program": [2, 5]}],
+            },
+        }
+    })
+
+    exploration = summarize_known_findings(
+        [row], [_failure("prefix", "state-prefix")], classes
+    )
+    replay = dict(row, corpus_replay_step=True)
+    replay_summary = summarize_known_findings(
+        [replay], [_failure("prefix", "state-prefix")], classes
+    )
+
+    assert exploration["counts"] == {"known": 1}
+    assert exploration["unclassified"] == 0
+    assert replay_summary["counts"] == {"known": 0}
+    assert replay_summary["unclassified"] == 1
+
+    configured_id = entry_id([key])
+    approximate_key = dict(key, call_chain=["different_caller"])
+    approximate = dict(row, corpus_replay_step=True)
+    approximate["recovery_state_search"] = {
+        "chain": {"cuts": [dict(
+            row["recovery_state_search"]["chain"]["cuts"][0],
+            corpus_key=approximate_key,
+        )]}
+    }
+    approximate["corpus_replay"] = {
+        "entry_id": "chain-full-source",
+        "prefix_entry_id": configured_id,
+        "resolutions": [{
+            "status": "approximate",
+            "observed_key": approximate_key,
+        }],
+    }
+    configured_classes = _parse_known_findings({
+        "configured": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {
+                "stable_chain_ids": [configured_id],
+                "positions": [{"program": [2, 5]}],
+            },
+        }
+    })
+
+    approximate_summary = summarize_known_findings(
+        [approximate], [_failure("prefix", "state-prefix")], configured_classes
+    )
+
+    assert approximate_summary["counts"] == {"configured": 0}
+    assert approximate_summary["unclassified"] == 1
+
+
 @pytest.mark.parametrize(
     ("target", "cut_address", "fault_address", "named_ranges"),
     [

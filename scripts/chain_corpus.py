@@ -749,8 +749,53 @@ def make_delta(base: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     }
 
 
-def merge_deltas(deltas: Sequence[Mapping[str, Any]], *, retain_not_found_runs: int = 3,
-                 max_entries: int = 1000) -> tuple[Dict[str, Any], Dict[str, Any]]:
+def _selected_replay_records(
+    deltas: Sequence[Mapping[str, Any]],
+) -> List[Mapping[str, Any]]:
+    """Choose one deterministic replay result for each corpus entry."""
+    grouped: Dict[str, List[Mapping[str, Any]]] = {}
+    for delta in deltas:
+        for record in delta.get("replay_records") or ():
+            if not isinstance(record, Mapping):
+                continue
+            grouped.setdefault(str(record.get("entry_id") or ""), []).append(record)
+
+    incomplete = {
+        "deferred", "budget_exhausted", "plan_requires_recovery_trace"
+    }
+
+    def priority(record: Mapping[str, Any]) -> int:
+        if _completed_replay_keys(record):
+            return 2
+        if str(record.get("status") or "") in incomplete:
+            return 0
+        return 1
+
+    selected = []
+    for entry_key in sorted(grouped):
+        records = grouped[entry_key]
+        completed = {
+            canonical(_completed_replay_keys(record))
+            for record in records
+            if _completed_replay_keys(record)
+        }
+        if len(completed) > 1:
+            raise ChainCorpusError(
+                "conflicting completed replay records for {}".format(entry_key)
+            )
+        selected.append(
+            max(records, key=lambda record: (priority(record), canonical(record)))
+        )
+    return selected
+
+
+def _merge_deltas_with_records(
+    deltas: Sequence[Mapping[str, Any]],
+    replay_records: Sequence[Mapping[str, Any]],
+    *,
+    retain_not_found_runs: int,
+    max_entries: int,
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
     if not deltas:
         raise ChainCorpusError("no chain corpus deltas")
     first = deltas[0]
@@ -759,7 +804,6 @@ def merge_deltas(deltas: Sequence[Mapping[str, Any]], *, retain_not_found_runs: 
     base = normalize_corpus(dict(first.get("base") or {}))
     expected = str(first.get("expected_outcome") or "success")
     rows_by_state: Dict[str, Mapping[str, Any]] = {}
-    replay_by_entry: Dict[str, Mapping[str, Any]] = {}
     for index, delta in enumerate(deltas):
         if delta.get("delta_schema_version") != DELTA_SCHEMA_VERSION:
             raise ChainCorpusError("unsupported chain corpus delta schema version")
@@ -782,21 +826,19 @@ def merge_deltas(deltas: Sequence[Mapping[str, Any]], *, retain_not_found_runs: 
                 ),
             })
             rows_by_state.setdefault(key, row)
-        for record in delta.get("replay_records") or ():
-            entry_key = str(record.get("entry_id") or "")
-            previous = replay_by_entry.get(entry_key)
-            incomplete_statuses = {"deferred", "budget_exhausted"}
-            if (
-                previous is None
-                or (
-                    str(previous.get("status") or "") in incomplete_statuses
-                    and str(record.get("status") or "") not in incomplete_statuses
-                )
-            ):
-                replay_by_entry[entry_key] = record
     return update_corpus(
-        base, list(rows_by_state.values()), list(replay_by_entry.values()),
+        base, list(rows_by_state.values()), list(replay_records),
         expected_outcome=expected, retain_not_found_runs=retain_not_found_runs,
+        max_entries=max_entries,
+    )
+
+
+def merge_deltas(deltas: Sequence[Mapping[str, Any]], *, retain_not_found_runs: int = 3,
+                 max_entries: int = 1000) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    return _merge_deltas_with_records(
+        deltas,
+        _selected_replay_records(deltas),
+        retain_not_found_runs=retain_not_found_runs,
         max_entries=max_entries,
     )
 
@@ -829,21 +871,17 @@ def publish_deltas(
             "refused": refusals,
         })
 
+    selected_replay_records = _selected_replay_records(deltas)
     listed_entry_ids = {
         str(record.get("entry_id") or "")
-        for delta in deltas
-        for record in (delta.get("replay_records") or ())
-        if isinstance(record, Mapping)
+        for record in selected_replay_records
     }
     invalid_deferred_records = [
         {
-            "delta": delta_index,
             "entry_id": str(record.get("entry_id") or ""),
         }
-        for delta_index, delta in enumerate(deltas)
-        for record in (delta.get("replay_records") or ())
-        if isinstance(record, Mapping)
-        and record.get("status") == "deferred"
+        for record in selected_replay_records
+        if record.get("status") == "deferred"
         and record.get("reason") not in {
             "replay_entry_limit", "replay_wall_time_limit"
         }
@@ -878,8 +916,9 @@ def publish_deltas(
             }],
         })
 
-    merged, merge_summary = merge_deltas(
+    merged, merge_summary = _merge_deltas_with_records(
         deltas,
+        selected_replay_records,
         retain_not_found_runs=retain_not_found_runs,
         max_entries=max_entries,
     )
@@ -900,22 +939,21 @@ def publish_deltas(
 
     rekeyed_entry_ids: Dict[str, str] = {}
     rekeyed_seeds: Dict[str, str] = {}
-    for delta in deltas:
-        for record in delta.get("replay_records") or ():
-            old_id = str(record.get("entry_id") or "")
-            resolved_keys = _completed_replay_keys(record)
-            old_entry = before.get(old_id)
-            if not resolved_keys or old_entry is None:
-                continue
-            resolved_id = entry_id(resolved_keys)
-            if resolved_id != old_id:
-                rekeyed_entry_ids[old_id] = resolved_id
-                # Only an unresolved ordinal seed may move to the canonical
-                # key-derived ID. A keyed entry is already established history,
-                # even when it retains the seed purpose.
-                if old_entry.get("point_ids"):
-                    for seed_id in _entry_seed_ids(old_entry):
-                        rekeyed_seeds[seed_id] = resolved_id
+    for record in selected_replay_records:
+        old_id = str(record.get("entry_id") or "")
+        resolved_keys = _completed_replay_keys(record)
+        old_entry = before.get(old_id)
+        if not resolved_keys or old_entry is None:
+            continue
+        resolved_id = entry_id(resolved_keys)
+        if resolved_id != old_id:
+            rekeyed_entry_ids[old_id] = resolved_id
+            # Only an unresolved ordinal seed may move to the canonical
+            # key-derived ID. A keyed entry is already established history,
+            # even when it retains the seed purpose.
+            if old_entry.get("point_ids"):
+                for seed_id in _entry_seed_ids(old_entry):
+                    rekeyed_seeds[seed_id] = resolved_id
 
     for chain_id in sorted(passed_history_ids - preserved_passed_ids):
         refusals.append({
@@ -948,15 +986,14 @@ def publish_deltas(
         })
 
     required_seed_ids: Dict[str, str] = {}
-    for delta in deltas:
-        for record in delta.get("replay_records") or ():
-            old_id = str(record.get("entry_id") or "")
-            resolved_keys = _completed_replay_keys(record)
-            old_entry = before.get(old_id)
-            if not resolved_keys or old_entry is None:
-                continue
-            for seed_id in _entry_seed_ids(old_entry):
-                required_seed_ids[seed_id] = entry_id(resolved_keys)
+    for record in selected_replay_records:
+        old_id = str(record.get("entry_id") or "")
+        resolved_keys = _completed_replay_keys(record)
+        old_entry = before.get(old_id)
+        if not resolved_keys or old_entry is None:
+            continue
+        for seed_id in _entry_seed_ids(old_entry):
+            required_seed_ids[seed_id] = entry_id(resolved_keys)
     for seed_id, resolved_id in sorted(required_seed_ids.items()):
         resolved = after.get(resolved_id)
         if resolved is None or seed_id not in _entry_seed_ids(resolved):

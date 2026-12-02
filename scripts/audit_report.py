@@ -970,8 +970,14 @@ def summarize_known_findings(
     def declared_chain_ids(row: Dict[str, Any]) -> set[str]:
         identities: set[str] = set()
         replay = row.get("corpus_replay")
-        if isinstance(replay, dict) and replay.get("entry_id"):
-            identities.add(str(replay["entry_id"]))
+        if isinstance(replay, dict):
+            replay_identity = (
+                replay.get("prefix_entry_id")
+                if row.get("corpus_replay_step")
+                else None
+            ) or replay.get("entry_id")
+            if replay_identity:
+                identities.add(str(replay_identity))
         search = row.get("recovery_state_search")
         chain = search.get("chain") if isinstance(search, dict) else None
         for container in (row, chain if isinstance(chain, dict) else {}):
@@ -1115,6 +1121,9 @@ def summarize_known_findings(
         if invalid_identity:
             return False
         if accepted_ids:
+            replay_step = bool(row.get("corpus_replay_step")) or isinstance(
+                row.get("corpus_replay"), dict
+            )
             if observed_id is not None:
                 # Verified key identity is authoritative and intentionally
                 # survives operation-index drift.
@@ -1123,7 +1132,7 @@ def summarize_known_findings(
                 # Explored rows can carry newly observed keys that are not yet
                 # members of the replay corpus. Their positional matcher is
                 # still authoritative; exact replay rows remain ID-bound.
-                if not isinstance(row.get("corpus_replay"), dict):
+                if not replay_step:
                     return bool(matcher.get("positions")) and positional_cut_chain_match(
                         cuts, matcher
                     )

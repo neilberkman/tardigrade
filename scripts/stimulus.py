@@ -59,6 +59,9 @@ class StimulusAPI:
         self._observed_reset_kind = None
         self._reset_pending = False
         self._pending_reset_generation = None
+        self._pending_reset_kind = None
+        self._delivery_hold_depth = 0
+        self._reported_event_count = 0
 
     @property
     def boot_index(self):
@@ -79,6 +82,18 @@ class StimulusAPI:
     def reset_pending(self):
         """Whether a firmware-requested reset has not reached its next boot."""
         return bool(self._reset_pending)
+
+    def hold_delivery(self):
+        """Prevent every pump path from completing a reset or delivering data."""
+        self._delivery_hold_depth += 1
+        self.before_machine_reset()
+
+    def release_delivery(self):
+        """Release one delivery hold without implicitly completing a reset."""
+        if self._delivery_hold_depth <= 0:
+            raise StimulusError("stimulus delivery is not held")
+        self._delivery_hold_depth -= 1
+        self._refresh_idle_hooks()
 
     def once(self, key, callback):
         """Run setup once for the current independent emulated boot tree.
@@ -225,7 +240,7 @@ class StimulusAPI:
             return
 
     def _refresh_idle_hooks(self):
-        if self._reset_pending:
+        if self._reset_pending or self._delivery_hold_depth:
             for token in list(self._hooks.values()):
                 self._remove_hook(token)
             self._hooks.clear()
@@ -280,6 +295,8 @@ class StimulusAPI:
 
     def pump(self, idle_symbol=None):
         """Advance quiet ticks and deliver at most one eligible frame."""
+        if self._delivery_hold_depth:
+            return None
         if not self._complete_pending_reset():
             return None
         current_boot = self.boot_index
@@ -436,11 +453,18 @@ class StimulusAPI:
                 item["last_tick"] = None
 
     def after_machine_reset(self):
+        if self._delivery_hold_depth:
+            return False
         self._complete_pending_reset(force=True)
-        self._observed_reset_kind = str(self._reset_kind() or "warm")
+        reset_kind = self._pending_reset_kind
+        if reset_kind is None:
+            reset_kind = self._reset_kind() or "warm"
+        self._observed_reset_kind = str(reset_kind)
+        self._pending_reset_kind = None
         while self.pump(None) is not None:
             pass
         self._refresh_idle_hooks()
+        return True
 
     def begin_machine_reset(self):
         """Hold newly queued frames until the pending machine reset completes."""
@@ -454,7 +478,8 @@ class StimulusAPI:
     def observe_reset(self, reset_kind="firmware_requested"):
         """Advance the boot index when firmware resets inside an active run."""
         self.begin_machine_reset()
-        self._observed_reset_kind = str(reset_kind or "warm")
+        self._pending_reset_kind = str(reset_kind or "warm")
+        self._observed_reset_kind = self._pending_reset_kind
         # Hook installation waits for after_machine_reset so cached tokens can
         # never refer to the outgoing CPU or a machine replaced by a snapshot.
         self._refresh_idle_hooks()
@@ -472,9 +497,19 @@ class StimulusAPI:
         self._observed_reset_kind = None
         self._reset_pending = False
         self._pending_reset_generation = None
+        self._pending_reset_kind = None
+        self._delivery_hold_depth = 0
+        self._reported_event_count = 0
 
     def report(self, boot_index=None):
         events = self._events
         if boot_index is not None:
             events = [event for event in events if event.get("boot_index") == int(boot_index)]
         return [dict(event) for event in events]
+
+    def drain_report(self):
+        """Return events since the prior logical-cycle report with event bounds."""
+        start = self._reported_event_count
+        end = len(self._events)
+        self._reported_event_count = end
+        return [dict(event) for event in self._events[start:end]], start, end
