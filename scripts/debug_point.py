@@ -750,6 +750,8 @@ def _candidate_state_ids(point: Point) -> list[str]:
 
 def _candidate_corpus_ids(point: Point) -> list[str]:
     replay = (point.row or {}).get("corpus_replay") or {}
+    if replay.get("final", True) is False:
+        return []
     entry_id = str(replay.get("entry_id") or "").strip().lower()
     return [entry_id] if entry_id else []
 

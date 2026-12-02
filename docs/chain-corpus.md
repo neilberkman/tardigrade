@@ -205,7 +205,11 @@ the same values as `--max-entries` and `--retain-not-found-runs` to
 publication select one replay record per entry before applying either update
 or history checks. A complete replay outranks `not_found`, deferred, and
 budget-exhausted records regardless of delta order; contradictory complete
-key resolutions are rejected.
+key resolutions are rejected. Delta schema v2 records the explicit
+`corpus_replay.final` distinction. Version 1 deltas are rejected because a
+completed ordinal `seed-*` replay and an intermediate keyed prefix cannot
+always be distinguished safely; rerun those shards to regenerate their delta
+files.
 
 ## Resuming a partial run
 
@@ -218,8 +222,12 @@ Each intermediate replay boot also records `prefix_entry_id` for the configured
 key prefix and the accumulated resolution evidence observed so far.
 Known-finding matching therefore treats every prefix as replay evidence rather
 than allowing the positional fallback reserved for exploration, and accepts a
-stable ID only when that evidence is exact. Use the full entry ID anywhere a
-state selector is accepted:
+stable ID only when that evidence is exact. The `corpus_replay.final` marker is
+`false` on those intermediate boots and `true` on the completed replay row.
+Corpus grading and full-entry debug selection use only the final row; prefix
+rows remain independent finding evidence and cannot replace or shadow the
+completed result during delta merge. Use the full entry ID anywhere a state
+selector is accepted:
 
 ```sh
 tardigrade debug --report results/nightly.json \

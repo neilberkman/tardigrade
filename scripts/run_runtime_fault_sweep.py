@@ -3887,14 +3887,28 @@ def _stimulus_machine_reset_observed(_machine=None):
     _stimulus_api = globals().get('stimulus')
     if _stimulus_api is None:
         return
-    if (
-        not bool(getattr(_stimulus_api, 'reset_pending', False))
-        and hasattr(_stimulus_api, 'begin_machine_reset')
-    ):
+    if not bool(getattr(_stimulus_api, 'reset_pending', False)):
         # A machine event without the firmware symbol hook is still a new
         # physical boot. Mark it pending before completion so boot-scoped
         # responses and queued frames cannot cross the reset boundary.
-        _stimulus_api.begin_machine_reset()
+        _observed_boot_index = None
+        if hasattr(_stimulus_api, 'observe_reset'):
+            _observed_boot_index = _stimulus_api.observe_reset('warm')
+        elif hasattr(_stimulus_api, 'begin_machine_reset'):
+            _stimulus_api.begin_machine_reset()
+        globals()['_current_boot_reset_kind'] = 'warm'
+        _role = globals().get('_current_boot_role')
+        if isinstance(_role, dict):
+            _role['reset_kind'] = 'warm'
+            if _observed_boot_index is not None:
+                _role['cycle'] = int(_observed_boot_index)
+            _sync_role_fn = globals().get('_sync_boot_role_globals')
+            if callable(_sync_role_fn):
+                _sync_role_fn(_role)
+        else:
+            globals()['boot_previous_reset_kind'] = 'warm'
+            if _observed_boot_index is not None:
+                globals()['boot_index'] = int(_observed_boot_index)
     if hasattr(_stimulus_api, 'after_machine_reset'):
         _stimulus_api.after_machine_reset()
 
@@ -23705,16 +23719,19 @@ def _chain_corpus_start_symbols():
     global _chain_corpus_symbol_process
     if _chain_corpus_symbol_process is not None:
         return _chain_corpus_symbol_process
-    if not chain_corpus_symbol_command:
+    symbol_command = chain_corpus_symbol_command
+    if not symbol_command and isinstance(phase2_state_search, dict):
+        symbol_command = phase2_state_search.get('chain_key_symbol_command')
+    if not symbol_command:
         raise RuntimeError(
-            'chain corpus requires the host DWARF symbol resolver command'
+            'chain-key resolution requires the host DWARF symbol resolver command'
         )
     from System.Diagnostics import Process, ProcessStartInfo
     info = ProcessStartInfo()
-    info.FileName = str(chain_corpus_symbol_command[0])
+    info.FileName = str(symbol_command[0])
     info.Arguments = ' '.join(
         _chain_corpus_quote_argument(item)
-        for item in chain_corpus_symbol_command[1:]
+        for item in symbol_command[1:]
     )
     info.UseShellExecute = False
     info.RedirectStandardInput = True
@@ -23746,7 +23763,18 @@ def _chain_corpus_start_symbols():
 
 
 def _chain_corpus_enrich_operations(operations, flash_base):
-    if chain_corpus is None:
+    first_cuts = (
+        phase2_state_search.get('first_cuts')
+        if isinstance(phase2_state_search, dict)
+        else None
+    ) or {}
+    key_selection = str(first_cuts.get('mode') or '').strip().lower() == 'keys'
+    key_partition = (
+        isinstance(phase2_state_search, dict)
+        and str(phase2_state_search.get('shard_partition') or '').strip().lower()
+        == 'call_context'
+    )
+    if chain_corpus is None and not key_selection and not key_partition:
         return operations
     from chain_keys import cut_keys
     process = _chain_corpus_start_symbols()
@@ -23775,7 +23803,12 @@ def _chain_corpus_enrich_operations(operations, flash_base):
             'chain corpus DWARF symbol resolver returned the wrong operation count'
         )
     ranges = []
-    for item in chain_corpus.get('named_ranges') or ():
+    named_ranges = (
+        (chain_corpus or {}).get('named_ranges')
+        or phase2_state_search.get('chain_key_ranges')
+        or ()
+    )
+    for item in named_ranges:
         ranges.append((str(item['name']), int(item['start']), int(item['end'])))
     keys = cut_keys(operations, frames, int(flash_base), ranges)
     enriched = []
@@ -25161,11 +25194,6 @@ def run_recovery_state_search():
     calibration_operations, total_writes, total_erases = (
         _state_search_load_calibration_operations()
     )
-    selected, excluded = select_first_cut_operations(
-        calibration_operations, phase2_state_search.get('first_cuts')
-    )
-    if not selected:
-        raise RuntimeError('recovery state search selected no in-range first cuts')
 
     reload_images_cached()
     if _hash_bypass_active:
@@ -25177,6 +25205,11 @@ def run_recovery_state_search():
         calibration_operations = _corpus_enrich(
             calibration_operations, flash_base
         )
+    selected, excluded = select_first_cut_operations(
+        calibration_operations, phase2_state_search.get('first_cuts')
+    )
+    if not selected:
+        raise RuntimeError('recovery state search selected no in-range first cuts')
     _site_enrich = globals().get('_write_site_enrich_operations')
     if callable(_site_enrich):
         calibration_operations = _site_enrich(calibration_operations)
@@ -25218,8 +25251,12 @@ def run_recovery_state_search():
         or 4
     )
     first_cuts_config = phase2_state_search.get('first_cuts') or {}
-    use_distinct_first_cuts = bool(first_cuts_config.get('distinct_states')) or (
-        str(first_cuts_config.get('mode') or '').strip().lower() == 'distinct_states'
+    first_cut_mode = str(
+        first_cuts_config.get('mode') or ''
+    ).strip().lower()
+    use_distinct_first_cuts = first_cut_mode != 'keys' and (
+        bool(first_cuts_config.get('distinct_states'))
+        or first_cut_mode == 'distinct_states'
     )
     first_cut_analysis = None
     if use_distinct_first_cuts:
@@ -25261,6 +25298,9 @@ def run_recovery_state_search():
         explorer_class = ShardedRecoveryStateExplorer
         shard_options = dict((key, phase2_state_search[key])
                             for key in ('shard_count', 'shard_index'))
+        shard_options['shard_partition'] = phase2_state_search.get(
+            'shard_partition', 'state_identity'
+        )
 
     _ss_metadata_regions = list(phase2_state_search.get('metadata_regions') or ())
     if not _ss_metadata_regions and isinstance(globals().get('metadata_regions'), (list, tuple)):

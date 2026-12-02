@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Neil Berkman
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import json
 import sys
 from pathlib import Path
@@ -12,7 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from audit_report import summarize_runtime_sweep
-from profile_loader import ProfileError, RecoveryStateSearchConfig, load_profile
+from profile_loader import (
+    ChainCorpusConfig, ProfileError, RecoveryStateSearchConfig, load_profile,
+)
 from recovery_search import RecoveryStateExplorer
 from recovery_state import PersistentState, merge_operation_traces
 from tardigrade.cli import main
@@ -25,8 +28,18 @@ def operations(values):
 
 
 def model(index=None, limit=100, expire_after=None, sample=1, *, count=4,
-          explorer_only=False, plan_only=False, order="breadth_first", corpus_entries=()):
+          explorer_only=False, plan_only=False, order="breadth_first", corpus_entries=(),
+          shard_partition="state_identity", executable_byte=None):
     boots = []
+    def traced_operations(values):
+        trace = operations(values)
+        if shard_partition != "call_context":
+            return trace
+        from chain_keys import cut_keys
+        frames = [("write_image", "boot_go")] * len(trace)
+        keys = cut_keys(trace, frames, 0, ())
+        return tuple(dict(operation, corpus_key=key) for operation, key in zip(trace, keys))
+
     def boot(state, chain, generation):
         value = state.materialize()["nvm"][0]
         boots.append((generation, state.identity_hex()))
@@ -38,13 +51,15 @@ def model(index=None, limit=100, expire_after=None, sample=1, *, count=4,
             values = (20, 21, 1)
         else:
             values = (42,)
-        ops = operations([(1, 0xff), *((0, v) for v in values)])
+        ops = traced_operations([(1, 0xff), *((0, v) for v in values)])
         return ({"fault_injected": True, "boot_outcome": "no_boot" if value == 20 else "success",
                  "boot_slot": "exec", "signals": {}}, ops)
 
     options = dict(
-        initial_state=PersistentState.from_bytes(b"\xff\xff"),
-        calibration_operations=operations([(0, 1), (0, 2)]),
+        initial_state=PersistentState.from_bytes(
+            b"\xff\xff" if executable_byte is None else bytes((0xff, 0xff, executable_byte))
+        ),
+        calibration_operations=traced_operations([(0, 1), (0, 2)]),
         first_cuts=[0, 1], max_cuts=4, max_new_states=limit, max_wall_time_s=1,
         clock=lambda: int(expire_after is not None and len(boots) >= expire_after),
         boot_state=boot, backend_kind="mram", torn_word_mode="programmed",
@@ -66,6 +81,7 @@ def model(index=None, limit=100, expire_after=None, sample=1, *, count=4,
     else:
         from recovery_search_shard import ShardedRecoveryStateExplorer
         explorer = ShardedRecoveryStateExplorer(shard_index=index, shard_count=count,
+                                                shard_partition=shard_partition,
                                                 plan_only=plan_only, **options)
     if explorer_only:
         return explorer
@@ -144,6 +160,181 @@ def test_generation_two_partition_covers_each_candidate_once():
     assert len(expected) == 9
     assert assigned == expected
     assert model(2) == reports[2]
+
+
+def call_context_partition_observations(reports):
+    from chain_keys import entry_id
+
+    owners = {}
+    identities = {}
+    partition_keys = {}
+    owned = {}
+    for shard_index, report in enumerate(reports):
+        for row in report["runtime_sweep_results"]:
+            metadata = row.get("recovery_state_search") or {}
+            if metadata.get("generation") != 1:
+                continue
+            expansion = row["shard_expansion"]
+            for is_owned, field in ((True, "edges"), (False, "peer_edges")):
+                for cut, identity in expansion.get(field, ()):
+                    cuts = [*metadata["chain"]["cuts"], cut]
+                    chain_id = entry_id([item["corpus_key"] for item in cuts])
+                    owner = cut["shard_partition_owner"]
+                    assert (owner == shard_index) is is_owned
+                    owners.setdefault(chain_id, owner)
+                    identities.setdefault(chain_id, identity)
+                    partition_keys.setdefault(identity, set()).add(
+                        cut["shard_partition_key"]
+                    )
+                    if is_owned:
+                        assert chain_id not in owned
+                        owned[chain_id] = shard_index
+    assert owners == owned
+    assert all(len(keys) == 1 for keys in partition_keys.values())
+    return owners, identities, partition_keys
+
+
+def test_call_context_partition_survives_unrelated_executable_byte_changes():
+    count = 4
+    before = [
+        model(index, count=count, shard_partition="call_context", executable_byte=0x11)
+        for index in range(count)
+    ]
+    after = [
+        model(index, count=count, shard_partition="call_context", executable_byte=0x22)
+        for index in range(count)
+    ]
+
+    before_owners, before_identities, _ = call_context_partition_observations(before)
+    after_owners, after_identities, _ = call_context_partition_observations(after)
+
+    assert before_owners == after_owners
+    assert set(before_identities) == set(after_identities)
+    assert all(
+        before_identities[chain_id] != after_identities[chain_id]
+        for chain_id in before_identities
+    )
+    assert len(set(before_identities.values())) < len(before_identities)
+
+    from merge_state_search import merge_reports
+
+    merged = merge_reports(before)
+    state_rows = [
+        row for row in merged["runtime_sweep_results"]
+        if "recovery_state_search" in row
+    ]
+    identities = [row["recovery_state_search"]["state_identity"] for row in state_rows]
+    assert len(identities) == len(set(identities))
+
+
+def test_call_context_partition_keeps_first_chain_key_for_collapsed_state():
+    from chain_keys import cut_keys, entry_id
+
+    explorer = model(
+        0, count=2, explorer_only=True, shard_partition="call_context",
+        executable_byte=0x11,
+    )
+    operations_one = operations([(0, 3), (0, 4)])
+    operations_two = operations([(0, 5), (0, 6)])
+    keys_one = cut_keys(operations_one, [("one",)] * 2, 0, ())
+    keys_two = cut_keys(operations_two, [("two",)] * 2, 0, ())
+    cuts_one = [dict(operation="write", corpus_key=key) for key in keys_one]
+    cuts_two = [dict(operation="write", corpus_key=key) for key in keys_two]
+    identity = "a" * 64
+
+    first_key, first_owner = explorer._call_context_partition(identity, cuts_one)
+    second_key, second_owner = explorer._call_context_partition(identity, cuts_two)
+
+    assert first_key == entry_id(keys_one)
+    assert second_key == first_key
+    assert second_owner == first_owner
+    assert entry_id(keys_two) != first_key
+
+
+@pytest.mark.parametrize("tamper", ["key", "owner"])
+def test_merge_refuses_tampered_call_context_partition_evidence(tamper):
+    from merge_state_search import merge_reports
+
+    reports = json.loads(json.dumps([
+        model(index, count=2, shard_partition="call_context", executable_byte=0x11)
+        for index in range(2)
+    ]))
+    cut = next(
+        cut
+        for row in reports[0]["runtime_sweep_results"]
+        if (row.get("recovery_state_search") or {}).get("generation") == 1
+        for field in ("edges", "peer_edges")
+        for cut, _identity in row["shard_expansion"].get(field, ())
+    )
+    if tamper == "key":
+        cut["shard_partition_key"] = "chain-1"
+    else:
+        cut["shard_partition_owner"] = 1 - cut["shard_partition_owner"]
+
+    with pytest.raises(ValueError, match="partition"):
+        merge_reports(reports)
+
+
+def test_merge_refuses_mismatched_shard_partition_modes():
+    from merge_state_search import merge_reports
+
+    reports = [
+        model(index, count=2, shard_partition="call_context", executable_byte=0x11)
+        for index in range(2)
+    ]
+    reports[1]["state_search_shard"]["shard_partition"] = "state_identity"
+
+    with pytest.raises(ValueError, match="mismatched shard_partition"):
+        merge_reports(reports)
+
+
+def test_stopped_call_context_owner_is_used_for_missing_generation_two_state():
+    from merge_state_search import merge_reports
+
+    complete = [
+        model(index, count=2, shard_partition="call_context", executable_byte=0x11)
+        for index in range(2)
+    ]
+    owners, _identities, _keys = call_context_partition_observations(complete)
+    stopped_owner = next(iter(owners.values()))
+    reports = [
+        model(
+            index,
+            count=2,
+            expire_after=1 if index == stopped_owner else None,
+            shard_partition="call_context",
+            executable_byte=0x11,
+        )
+        for index in range(2)
+    ]
+
+    merged = merge_reports(reports)
+
+    assert merged["state_search_merge"]["stopped_shards"] == {
+        stopped_owner: "max_wall_time_s"
+    }
+    assert merged["summary"]["runtime_sweep"]["recovery_state_search"][
+        "stopped_reason"
+    ] == "max_wall_time_s"
+
+
+def test_call_context_partition_combines_with_write_site_order():
+    from merge_state_search import merge_reports
+
+    reports = [
+        model(
+            index, count=2, order="write_site", shard_partition="call_context",
+            executable_byte=0x11,
+        )
+        for index in range(2)
+    ]
+
+    merged = merge_reports(reports)
+    rows, summary = model(
+        order="write_site", shard_partition="call_context", executable_byte=0x11
+    )
+    assert merged["runtime_sweep_results"] == rows
+    assert merged["summary"]["runtime_sweep"]["recovery_state_search"] == summary
 
 
 @pytest.mark.parametrize("count", [2, 4])
@@ -551,6 +742,48 @@ def test_invalid_shard_config(count, index):
     assert "shard_count" not in RecoveryStateSearchConfig().to_runtime_dict()
 
 
+def test_call_context_shard_partition_profile_and_no_corpus_runtime_wiring(tmp_path):
+    config = RecoveryStateSearchConfig(
+        enabled=True, shard_count=4, shard_index=2,
+        shard_partition="call_context",
+    )
+    assert config.to_runtime_dict()["shard_partition"] == "call_context"
+
+    overlay = tmp_path / "call-context-shard.yaml"
+    overlay.write_text(
+        "base_profile: {}\n"
+        "fault_sweep:\n"
+        "  phase2_fault:\n"
+        "    state_search:\n"
+        "      shard_count: 4\n"
+        "      shard_index: 2\n"
+        "      shard_partition: call_context\n".format(
+            ROOT / "tests/fixtures/chain_corpus/profile.yaml"
+        )
+    )
+    profile = load_profile(overlay, repo_root=ROOT)
+    search = profile.fault_sweep.phase2_fault.state_search
+    assert isinstance(search.corpus, ChainCorpusConfig)
+    encoded = next(
+        value.split(":", 1)[1]
+        for value in profile.robot_vars(ROOT)
+        if value.startswith("PHASE2_STATE_SEARCH_B64:")
+    )
+    runtime = json.loads(base64.b64decode(encoded))
+
+    assert runtime["shard_partition"] == "call_context"
+    assert runtime["chain_key_symbol_command"][2].endswith("firmware.elf")
+    assert runtime["chain_key_ranges"]
+    assert "corpus" not in runtime
+
+
+def test_invalid_shard_partition_is_rejected():
+    with pytest.raises(ProfileError, match="shard_partition"):
+        RecoveryStateSearchConfig(
+            shard_count=2, shard_partition="executable_bytes"
+        )
+
+
 @pytest.mark.parametrize("detached", [False, True])
 def test_merge_refuses_cross_check_without_positive_evidence(detached):
     from merge_state_search import merge_reports
@@ -584,6 +817,44 @@ def test_shard_resume_preserves_evidence_and_counts(index, limit):
     assert actual == rows
     assert resumed_summary == summary
     assert resumed.partition == expected.partition
+
+
+def test_call_context_shard_resume_preserves_partition_keys():
+    first = model(
+        1, limit=3, count=2, explorer_only=True,
+        shard_partition="call_context", executable_byte=0x11,
+    )
+    first.run()
+    checkpoint = json.loads(json.dumps(first.checkpoint({})))
+    expected = model(
+        1, count=2, explorer_only=True,
+        shard_partition="call_context", executable_byte=0x11,
+    )
+    expected_rows, expected_summary = expected.run()
+    resumed = model(
+        1, limit=97, count=2, explorer_only=True,
+        shard_partition="call_context", executable_byte=0x11,
+    )
+    resumed.restore(checkpoint, {})
+    actual_rows, actual_summary = resumed.run()
+    for row in actual_rows:
+        row["recovery_state_search"].pop("resume_origin", None)
+
+    assert actual_rows == expected_rows
+    assert actual_summary == expected_summary
+    assert resumed.partition == expected.partition
+
+
+def test_checkpoint_rejects_different_shard_partition():
+    first = model(
+        1, limit=1, count=2, explorer_only=True,
+        shard_partition="call_context", executable_byte=0x11,
+    )
+    first.run()
+    checkpoint = first.checkpoint({})
+
+    with pytest.raises(ValueError, match="shard_partition"):
+        model(1, count=2, explorer_only=True).restore(checkpoint, {})
 
 
 @pytest.mark.parametrize("index,count,field", [(0, 4, "shard_index"), (1, 3, "shard_count"),

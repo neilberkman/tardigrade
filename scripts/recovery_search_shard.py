@@ -8,13 +8,38 @@ This module also runs inside Renode's IronPython.
 
 from recovery_search import (
     RecoveryStateExplorer,
+    RecoverySearchError,
     format_cut,
     _recovery_exclusion,
 )
+from chain_keys import entry_id as chain_entry_id
 
 
 def state_owner(identity_hex, count):
     return int(identity_hex[:8], 16) % count
+
+
+def call_context_partition_key(cuts):
+    keys = [cut.get("corpus_key") for cut in cuts]
+    if not keys or any(key is None for key in keys):
+        raise RecoverySearchError(
+            "call_context shard partition requires a call-context key for every cut"
+        )
+    return chain_entry_id(keys)
+
+
+def partition_key_owner(key, count):
+    text = str(key)
+    suffix = text[len("chain-"):] if text.startswith("chain-") else ""
+    if len(suffix) != 24 or any(
+        character not in "0123456789abcdef" for character in suffix
+    ):
+        raise ValueError("invalid call-context shard partition key {!r}".format(key))
+    return int(suffix[:8], 16) % count
+
+
+def call_context_owner(cuts, count):
+    return partition_key_owner(call_context_partition_key(cuts), count)
 
 
 def chain_key(cuts):
@@ -29,11 +54,20 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
     def __init__(self, *args, **kwargs):
         self.shard_count = kwargs.pop("shard_count")
         self.shard_index = kwargs.pop("shard_index")
+        self.shard_partition = str(
+            kwargs.pop("shard_partition", "state_identity") or "state_identity"
+        )
+        if self.shard_partition not in ("state_identity", "call_context"):
+            raise RecoverySearchError(
+                "unsupported shard partition {!r}".format(self.shard_partition)
+            )
         super(ShardedRecoveryStateExplorer, self).__init__(*args, **kwargs)
         self._evidence = {"roots": [], "expansions": {}, "cross_checks": []}
         self._preview_evidence = None
         self._second_seen = set()
         self._foreign = set()
+        self._partition_key_by_identity = {}
+        self._preview_partition_key_by_identity = {}
         # write_site first boots every distinct first-cut state on every
         # runner.  Those common traces are then ranked to completion before
         # any owned child is booted.  Consequently every runner computes the
@@ -46,6 +80,23 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
         self._write_site_partition_seen = set()
         self._write_site_deferred = []
         self._write_site_owned_records = []
+
+    def _call_context_partition(self, identity, chain, preview=False):
+        by_identity = (
+            self._preview_partition_key_by_identity
+            if preview
+            else self._partition_key_by_identity
+        )
+        key = by_identity.get(identity)
+        if key is None:
+            key = call_context_partition_key(chain)
+            by_identity[identity] = key
+        return key, partition_key_owner(key, self.shard_count)
+
+    @staticmethod
+    def _annotate_partition(cut, key, owner):
+        cut["shard_partition_key"] = key
+        cut["shard_partition_owner"] = owner
 
     def _write_site_root_expand(self, frames, selected, counts, preview):
         """Expand only the common calibration frame during the root phase."""
@@ -95,10 +146,18 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
         identity = state.identity_hex()
         rank = self._write_site_partition_rank
         self._write_site_partition_rank += 1
-        owner = self._write_site_owner_by_identity.get(identity)
-        if owner is None:
-            owner = len(self._write_site_owner_by_identity) % self.shard_count
-            self._write_site_owner_by_identity[identity] = owner
+        if self.shard_partition == "call_context":
+            _operations, prefix = self._source(parent)
+            partition_key, owner = self._call_context_partition(
+                identity, prefix + (cut,)
+            )
+            self._annotate_partition(cut, partition_key, owner)
+            self._write_site_owner_by_identity.setdefault(identity, owner)
+        else:
+            owner = self._write_site_owner_by_identity.get(identity)
+            if owner is None:
+                owner = len(self._write_site_owner_by_identity) % self.shard_count
+                self._write_site_owner_by_identity[identity] = owner
         cut["write_site_partition_rank"] = rank
         cut["write_site_partition_owner"] = owner
         edge = [cut, identity]
@@ -219,7 +278,15 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
                 return result
             if not preview:
                 self._second_seen.add(identity)
-            if state_owner(identity, self.shard_count) != self.shard_index:
+            if self.shard_partition == "call_context":
+                _operations, prefix = self._source(parent)
+                partition_key, owner = self._call_context_partition(
+                    identity, prefix + (cut,), preview=preview
+                )
+                self._annotate_partition(cut, partition_key, owner)
+            else:
+                owner = state_owner(identity, self.shard_count)
+            if owner != self.shard_index:
                 if not preview:
                     self._foreign.add(identity)
                 expansion.setdefault("peer_edges", []).append(edge)
@@ -366,8 +433,10 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
         if data is not None:
             data["shard"] = {
                 "shard_index": self.shard_index, "shard_count": self.shard_count,
+                "shard_partition": self.shard_partition,
                 "evidence": self._evidence,
                 "second_seen": sorted(self._second_seen), "foreign": sorted(self._foreign),
+                "partition_keys": sorted(self._partition_key_by_identity.items()),
             }
             if self.order == "write_site":
                 data["shard"]["write_site_partition"] = {
@@ -380,11 +449,22 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
         return data
 
     def restore(self, checkpoint, inputs):
+        saved_partition = (checkpoint.get("shard") or {}).get(
+            "shard_partition", "state_identity"
+        )
+        if saved_partition != self.shard_partition:
+            raise RecoverySearchError(
+                "state search checkpoint mismatch: shard_partition"
+            )
         super(ShardedRecoveryStateExplorer, self).restore(checkpoint, inputs)
         shard = checkpoint["shard"]
         self._evidence = shard["evidence"]
         self._second_seen = set(shard["second_seen"])
         self._foreign = set(shard["foreign"])
+        self._partition_key_by_identity = dict(
+            (str(identity), str(key))
+            for identity, key in (shard.get("partition_keys") or ())
+        )
         if self.order == "write_site":
             state = shard.get("write_site_partition") or {}
             self._write_site_phase = str(state.get("phase") or "roots")
@@ -416,6 +496,9 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
 
     def run(self, on_progress=None, preflight_exhausted=False):
         self._preview_evidence = None
+        self._preview_partition_key_by_identity = dict(
+            self._partition_key_by_identity
+        )
         results, summary = super(ShardedRecoveryStateExplorer, self).run(
             on_progress, preflight_exhausted
         )
@@ -440,6 +523,7 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
                 trace["owned_generation_two_candidates"] = owned
         self.partition = {
             "shard_index": self.shard_index, "shard_count": self.shard_count,
+            "shard_partition": self.shard_partition,
             "max_cuts": self.max_cuts, "max_new_states": self.budget.max_new_states,
             "cross_check_every": 0 if self.cross_check is None else self.cross_check_every,
             "roots": self._evidence["roots"] + (self._preview_evidence or {}).get("roots", []),

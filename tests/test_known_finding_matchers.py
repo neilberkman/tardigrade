@@ -357,6 +357,37 @@ def test_intermediate_replay_row_cannot_use_exploration_positional_fallback() ->
     assert approximate_summary["unclassified"] == 1
 
 
+def test_unkeyed_replay_step_cannot_use_stable_id_positional_fallback() -> None:
+    row = _chain_row("unkeyed", "state-unkeyed", 7)
+    row["recovery_state_search"]["chain"]["cuts"] = [{
+        "operation": "write",
+        "operation_index": 3,
+    }]
+    classes = _parse_known_findings({
+        "known": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {
+                "stable_chain_ids": ["chain-configured"],
+                "positions": [{"program": [2, 5]}],
+            },
+        }
+    })
+
+    exploration = summarize_known_findings(
+        [row], [_failure("unkeyed", "state-unkeyed")], classes
+    )
+    replay = summarize_known_findings(
+        [dict(row, corpus_replay_step=True)],
+        [_failure("unkeyed", "state-unkeyed")],
+        classes,
+    )
+
+    assert exploration["counts"] == {"known": 1}
+    assert exploration["unclassified"] == 0
+    assert replay["counts"] == {"known": 0}
+    assert replay["unclassified"] == 1
+
+
 @pytest.mark.parametrize(
     ("target", "cut_address", "fault_address", "named_ranges"),
     [

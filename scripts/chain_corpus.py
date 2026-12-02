@@ -19,7 +19,7 @@ from fault_classification import result_has_issues, result_issue_reasons
 
 
 SCHEMA_VERSION = 1
-DELTA_SCHEMA_VERSION = 1
+DELTA_SCHEMA_VERSION = 2
 _POINT = re.compile(r"^\s*([we])\[(\d+)\]\s*$", re.IGNORECASE)
 
 
@@ -588,7 +588,9 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     newly_retired: Dict[str, Dict[str, Any]] = {}
     rows_by_entry = {
         str((row.get("corpus_replay") or {}).get("entry_id")): row
-        for row in rows if isinstance(row.get("corpus_replay"), dict)
+        for row in rows
+        if isinstance(row.get("corpus_replay"), dict)
+        and row["corpus_replay"].get("final", True) is not False
     }
     classifications: Dict[str, int] = {}
     details = []
@@ -740,13 +742,62 @@ def corpus_policy_failure(summary, policy):
 
 def make_delta(base: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                replay_records: Sequence[Mapping[str, Any]], expected_outcome: str = "success") -> Dict[str, Any]:
-    return {
+    delta = {
         "delta_schema_version": DELTA_SCHEMA_VERSION,
         "base": normalize_corpus(dict(base)),
         "expected_outcome": expected_outcome,
         "replay_records": copy.deepcopy(list(replay_records)),
         "rows": copy.deepcopy([row for row in rows if row.get("recovery_state_search")]),
     }
+    _validate_delta_schema([delta])
+    return delta
+
+
+def _validate_delta_schema(deltas: Sequence[Mapping[str, Any]]) -> None:
+    for index, delta in enumerate(deltas):
+        if not isinstance(delta, Mapping):
+            raise ChainCorpusError(
+                "chain corpus delta {} must be a mapping".format(index)
+            )
+        version = delta.get("delta_schema_version")
+        if version != DELTA_SCHEMA_VERSION:
+            raise ChainCorpusError(
+                "unsupported chain corpus delta schema version {} in delta {}; "
+                "expected {} (re-run the shard to record final replay rows)".format(
+                    version, index, DELTA_SCHEMA_VERSION
+                )
+            )
+        rows = delta.get("rows")
+        if not isinstance(rows, (list, tuple)):
+            raise ChainCorpusError(
+                "chain corpus delta {} rows must be a list".format(index)
+            )
+        for row in rows:
+            if not isinstance(row, Mapping):
+                raise ChainCorpusError(
+                    "chain corpus delta {} contains a non-mapping row".format(index)
+                )
+            replay = row.get("corpus_replay")
+            if row.get("corpus_replay_step"):
+                if not isinstance(replay, Mapping):
+                    raise ChainCorpusError(
+                        "chain corpus delta {} has a replay row without a "
+                        "corpus_replay mapping; re-run the shard".format(index)
+                    )
+                if not isinstance(replay.get("final"), bool):
+                    raise ChainCorpusError(
+                        "chain corpus delta {} has a replay row without boolean "
+                        "corpus_replay.final; re-run the shard".format(index)
+                    )
+            if (
+                isinstance(replay, Mapping)
+                and "resolutions" in replay
+                and not isinstance(replay.get("resolutions"), (list, tuple))
+            ):
+                raise ChainCorpusError(
+                    "chain corpus delta {} has non-list "
+                    "corpus_replay.resolutions".format(index)
+                )
 
 
 def _selected_replay_records(
@@ -817,10 +868,20 @@ def _merge_deltas_with_records(
                 search.get("state_identity") or canonical(search.get("chain") or {})
             )
             replay = row.get("corpus_replay") or {}
+            replay_resolutions = replay.get("resolutions")
+            replay_depth = (
+                len(replay_resolutions)
+                if isinstance(replay_resolutions, (list, tuple))
+                else search.get("generation", -1)
+            )
             key = canonical({
                 "identity": identity,
                 "source": (
-                    "corpus:" + str(replay.get("entry_id") or "")
+                    {
+                        "corpus": str(replay.get("entry_id") or ""),
+                        "final": replay.get("final", True) is not False,
+                        "depth": replay_depth,
+                    }
                     if row.get("corpus_replay_step")
                     else "exploration"
                 ),
@@ -835,6 +896,7 @@ def _merge_deltas_with_records(
 
 def merge_deltas(deltas: Sequence[Mapping[str, Any]], *, retain_not_found_runs: int = 3,
                  max_entries: int = 1000) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    _validate_delta_schema(deltas)
     return _merge_deltas_with_records(
         deltas,
         _selected_replay_records(deltas),
@@ -852,6 +914,7 @@ def publish_deltas(
     max_entries: int = 1000,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """Merge shard deltas after enforcing working-corpus history invariants."""
+    _validate_delta_schema(deltas)
     base = _import_seeds(working, seeds)
     refusals: List[Dict[str, Any]] = []
     for index, delta in enumerate(deltas):
@@ -1037,4 +1100,5 @@ def load_delta(path: Path | str) -> Dict[str, Any]:
         raise ChainCorpusError("cannot read chain corpus delta {}: {}".format(path, exc)) from exc
     if not isinstance(value, dict):
         raise ChainCorpusError("chain corpus delta must be a mapping")
+    _validate_delta_schema([value])
     return value

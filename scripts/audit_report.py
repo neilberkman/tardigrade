@@ -1137,7 +1137,7 @@ def summarize_known_findings(
                         cuts, matcher
                     )
                 return False
-            if observation_present:
+            if observation_present or replay_step:
                 return False
             return bool(matcher.get("positions")) and positional_cut_chain_match(
                 cuts, matcher

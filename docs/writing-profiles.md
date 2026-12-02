@@ -1960,7 +1960,10 @@ after the new or snapshot-restored CPU is active, so cached hook tokens never
 refer to the outgoing machine. In a Python boot-cycle hook, `next_cycle_index`
 remains the logical campaign cycle while `boot_index` is this monotonic physical
 boot identity; pass `boot_index` to queued frames that set an explicit boot
-target.
+target. A reset event without the configured firmware-request hook records a
+`warm` previous-reset kind, rather than inheriting `firmware_requested` or
+`power_on` from the prior boot. Repeated completion callbacks do not overwrite
+an explicit reset kind, and a later ordinary transition consumes no stale kind.
 Each logical cycle record drains all stimulus events since the preceding
 record, including events on both sides of an in-cycle physical reset, and
 records the half-open indices in `stimulus_event_bounds` (`start`, `end`).
@@ -2472,11 +2475,32 @@ and [Recovery coverage](#recovery-coverage). The
 
 ##### Cut selection and persistent state
 
-The four first-cut modes select the normal first/middle/last quick set, all
+The five first-cut modes select the normal first/middle/last quick set, all
 calibration operations, the union of the configured inclusive index ranges, or
 the distinct first-cut representative set (`distinct_states`, which is also the
 default when `fault_sweep.sweep_strategy: distinct_states` is configured and
-`first_cuts.mode` is omitted).
+`first_cuts.mode` is omitted). `keys` selects configured build-independent
+call-context keys:
+
+```yaml
+first_cuts:
+  mode: keys
+  keys:
+    - kind: write
+      function: persist_record
+      call_chain: [commit_record, main]
+      target: {range: staging, offset: 0x120}
+      occurrence: 1
+      index_hint: 47
+```
+
+The key uses the chain-corpus cut-key contract. `index_hint` records the old
+ordinal but is not part of the identity. After the one normal calibration pass,
+the runner enriches the trace with DWARF function, call-chain, target, and
+occurrence data, then resolves every configured key. Only an `exact` resolution
+is accepted. An `approximate` result (including a changed call chain), an
+ambiguous match, or `not_found` stops the search instead of silently selecting
+the old ordinal. Key selection does not require a configured chain corpus.
 Selection is applied independently to the write and erase domains named by
 `first_fault_types`; for example, range `0..8` selects those erase indices in an
 erase-only search. Address ranges restrict recovery operations that may become
@@ -2733,22 +2757,39 @@ fault_sweep:
     state_search:
       shard_count: 4
       shard_index: 0
+      shard_partition: call_context
 ```
 
 Each runner boots the distinct first-cut states and scans their traces. For
-`breadth_first`, `coverage_guided`, and `best_first`, the first 32 bits of the
-persistent state's SHA-256 identity, interpreted as an unsigned big-endian
-integer modulo `shard_count`, assign each generation-two candidate to one
-runner. Equivalent second cuts have the same owner.
+`breadth_first`, `coverage_guided`, and `best_first`, the default
+`shard_partition: state_identity` uses the first 32 bits of the persistent
+state's SHA-256 identity, interpreted as an unsigned big-endian integer modulo
+`shard_count`, to assign each generation-two candidate to one runner.
+Equivalent second cuts have the same owner.
 
-`write_site` instead finishes those common first-cut traces on every runner,
-ranks all generation-two cuts from the common evidence, and assigns each new
-state identity to the next shard in round-robin order. Later cuts that reach
-the same identity keep its first owner. Thus the earliest distinct candidates
-are distributed across runners, every runner computes the same partition
-without communicating with its peers, and each runner boots its assigned
-slice in write-site rank order. Partition rank and owner travel with the
-recorded merge edge.
+Set `shard_partition: call_context` for shard rotation across firmware builds.
+This mode derives ownership from the stable chain ID of the ordered
+call-context cut keys, excluding each key's ordinal hint. If several cut chains
+produce the same full persistent state, the first encountered chain supplies
+the partition key and all equivalent chains keep that owner. The complete
+`PersistentState.identity_hex()` remains the identity used for state reuse,
+intra-run deduplication, equivalent-chain reporting, and offline merge
+equivalence. Consequently, an unrelated executable-byte change can change the
+full state IDs without redistributing unchanged keyed chains. Call-context
+partitioning requires the bootloader ELF and symbolized operation traces; key
+resolution fails closed instead of reverting to ordinals or state bytes.
+Generation-two merge evidence records the selected key and owner as
+`shard_partition_key` and `shard_partition_owner` on each candidate cut.
+
+`write_site` instead finishes those common first-cut traces on every runner
+and ranks all generation-two cuts from the common evidence. With the default
+partition it assigns each new state identity to the next shard in round-robin
+order. With `shard_partition: call_context`, the stable chain key assigns the
+owner while the common rank still controls execution order. Later cuts that
+reach the same identity keep its first owner. Thus every runner computes the
+same partition without communicating with its peers, and each runner boots
+its assigned slice in write-site rank order. Partition rank and owner travel
+with the recorded merge edge.
 
 Below generation two, each runner follows its own subtrees. Different
 subtrees can converge on the same deeper state, which each runner boots at
@@ -2764,7 +2805,10 @@ tardigrade merge-state-search --output merged.json shard-[0-3].json
 ```
 
 The merger works offline. It checks the firmware and inherited profile
-digests, Tardigrade commit, running Renode build, order, and shard count. It
+digests, Tardigrade commit, running Renode build, order, shard count, and shard
+partition mode. For call-context partitioning it verifies the recorded stable
+partition key and owner before replaying the edge, while continuing to merge
+and deduplicate rows by the full persistent-state identity. It
 requires one report per index and rejects conflicting outcomes for a
 persistent state. For `write_site`, it also verifies that complete reports
 agree on every partition rank and owner, contain one owner and peer evidence
@@ -2790,8 +2834,9 @@ periodic cross-checks are enabled, each runner also records live-check
 evidence for the deeper candidate chains in its subtrees so the merged report
 retains the exact checks selected by an unsharded search.
 
-Resume a shard with the same `shard_index` and `shard_count`. Changing either
-is refused before continuing. The checkpoint retains the runner's ownership
+Resume a shard with the same `shard_index`, `shard_count`, and
+`shard_partition`. Changing any of them is refused before continuing. The
+checkpoint retains the runner's ownership
 and merge evidence along with the ordered frontier. Merge completed resumes
 using the same cumulative budgets across runners. With `plan_only: true`, each
 runner predicts its own generation-two candidates and boots, including its
@@ -4757,7 +4802,7 @@ calibration Robot variables are included. The runner identity includes its
 available version and binary hashes, or the Docker image digest or locally
 resolved image ID. A mutable image tag must resolve to an image ID.
 
-Cache files use JSON schema version 6 with a 256 MiB input limit, bounded
+Cache files use JSON schema version 7 with a 256 MiB input limit, bounded
 counters, per-artifact digests, and agreement checks between CSV and binary
 traces. Exact MRAM program traces and writeback barrier diagnostics are also
 validated. A missing unpinned cache or an explicitly trusted unsigned cache
@@ -4794,6 +4839,14 @@ Do not use the unsigned option for shared CI caches, pull-request artifacts, or
 paths writable by another user or job. A digest fetched alongside an untrusted
 cache is not a trust anchor; pin it in reviewed configuration or carry it over
 a separately authenticated channel.
+
+The cache also preserves the write, erase, and exact-program
+`*_call_context.txt` companions beside their trace CSVs. Each companion has an
+independent digest and is restored with the same filename convention, so chain
+corpus replay and `state_search.first_cuts.mode: keys` keep exact call-context
+resolution under `--reuse-calibration`. The loader rejects a companion without
+its parent trace, malformed or non-UTF-8 records, duplicate or unknown indices,
+and digest mismatches.
 
 #### Cached calibration trace CSV columns
 

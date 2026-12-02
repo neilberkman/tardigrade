@@ -585,6 +585,7 @@ def test_each_corpus_replay_boot_carries_configured_prefix_identity() -> None:
         replay = row["corpus_replay"]
         assert replay["entry_id"] == source_id
         assert replay["prefix_entry_id"] == entry_id(keys[:index])
+        assert replay["final"] is (index == len(replay_rows))
         assert len(replay["resolutions"]) == index
 
 
