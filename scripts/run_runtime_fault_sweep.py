@@ -8437,6 +8437,54 @@ def _iter_call_context_records(lines):
             continue
 
 
+def _filter_calibration_call_context_records(text, kept_indices, label):
+    """Return canonical context records whose trace rows survived calibration."""
+    kept = set(int(index) for index in kept_indices)
+    records = []
+    observed = set()
+    for line_number, raw_line in enumerate(str(text or '').split('\n'), 1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if ':' not in line:
+            raise ValueError(
+                '{} call-context line {} is malformed'.format(label, line_number)
+            )
+        index_text, context = line.split(':', 1)
+        try:
+            index = int(index_text.strip(), 0)
+        except Exception:
+            raise ValueError(
+                '{} call-context line {} has an invalid index'.format(
+                    label, line_number
+                )
+            )
+        if index < 0 or not context.strip():
+            raise ValueError(
+                '{} call-context line {} is malformed'.format(label, line_number)
+            )
+        if index in observed:
+            raise ValueError(
+                '{} call-context has duplicate index {}'.format(label, index)
+            )
+        observed.add(index)
+        if index in kept:
+            records.append('{}:{}'.format(index, context.strip()))
+    return records
+
+
+def _write_calibration_call_context_file(path, text, kept_indices, label):
+    records = _filter_calibration_call_context_records(
+        text, kept_indices, label
+    )
+    if records:
+        with open(path, 'w') as stream:
+            stream.write('\n'.join(records) + '\n')
+    elif os.path.exists(path):
+        os.unlink(path)
+    return len(records)
+
+
 def _decode_exact_program_bytes(value, width, field_name):
     text = str(value or '').strip()
     if len(text) != int(width) * 2:
@@ -28173,14 +28221,18 @@ if calibration_mode:
                     len(parsed_trace), trace_file
                 ))
                 if hasattr(calibration_trace_target, 'WriteCallContextToString'):
+                    raw_w_ctx = ''
                     try:
                         raw_w_ctx = str(calibration_trace_target.WriteCallContextToString() or '').strip()
-                        if raw_w_ctx:
-                            w_ctx_file = trace_file[:-4] + '_call_context.txt' if trace_file.endswith('.csv') else trace_file + '_call_context.txt'
-                            with open(w_ctx_file, 'w') as wcf:
-                                wcf.write(raw_w_ctx + '\n')
                     except Exception:
-                        pass
+                        raw_w_ctx = ''
+                    w_ctx_file = trace_file[:-4] + '_call_context.txt' if trace_file.endswith('.csv') else trace_file + '_call_context.txt'
+                    _write_calibration_call_context_file(
+                        w_ctx_file,
+                        raw_w_ctx,
+                        [item[0] for item in parsed_trace],
+                        'write',
+                    )
                 if trace_file_bin:
                     with open(trace_file_bin, 'wb') as tfb:
                         for write_idx, flash_off, value, _width, _pc in parsed_trace:
@@ -28228,12 +28280,13 @@ if calibration_mode:
                     bool(event.get('pc')) for event in raw_program_trace
                 )
             program_trace_count = 0
+            program_trace_indices = []
+            program_trace_contexts = []
             p_ctx_file = (
                 program_trace_file[:-4] + '_call_context.txt'
                 if program_trace_file.endswith('.csv')
                 else program_trace_file + '_call_context.txt'
             )
-            pcf = None
             with open(program_trace_file, 'w') as program_file:
                 program_file.write(
                     exact_program_trace_csv_header(
@@ -28246,6 +28299,7 @@ if calibration_mode:
                     ):
                         continue
                     program_trace_count += 1
+                    program_trace_indices.append(int(event['write_index']))
                     calibration_last_program = dict(event)
                     if program_trace_has_pc:
                         program_file.write(
@@ -28275,27 +28329,31 @@ if calibration_mode:
                             )
                         )
                     if native_program_stream and event.get('call_context'):
-                        if pcf is None:
-                            pcf = open(p_ctx_file, 'w')
-                        pcf.write('{}:{}\n'.format(
+                        program_trace_contexts.append('{}:{}'.format(
                             event['write_index'], event['call_context']
                         ))
-            if pcf is not None:
-                pcf.close()
             log('calibration: wrote {} exact MRAM program entries to {}'.format(
                 program_trace_count, program_trace_file
             ))
-            if (
-                not native_program_stream
-                and hasattr(backend['data'], 'WriteCallContextToString')
-            ):
+            if native_program_stream:
+                _write_calibration_call_context_file(
+                    p_ctx_file,
+                    '\n'.join(program_trace_contexts),
+                    program_trace_indices,
+                    'exact program',
+                )
+            elif hasattr(backend['data'], 'WriteCallContextToString'):
+                raw_p_ctx = ''
                 try:
                     raw_p_ctx = str(backend['data'].WriteCallContextToString() or '').strip()
-                    if raw_p_ctx:
-                        with open(p_ctx_file, 'w') as pcf:
-                            pcf.write(raw_p_ctx + '\n')
                 except Exception:
-                    pass
+                    raw_p_ctx = ''
+                _write_calibration_call_context_file(
+                    p_ctx_file,
+                    raw_p_ctx,
+                    program_trace_indices,
+                    'exact program',
+                )
             if int(tracking_start_address_config or 0):
                 tracking_base = _write_tracking_base_artifact(program_trace_file)
             else:
@@ -28375,14 +28433,18 @@ if calibration_mode:
                 log('calibration: wrote {} binary erase entries to {}'.format(erase_bin_count, erase_trace_file_bin))
                 log('calibration: {} total erases'.format(total_erases))
                 if hasattr(calibration_trace_target, 'EraseCallContextToString'):
+                    raw_e_ctx = ''
                     try:
                         raw_e_ctx = str(calibration_trace_target.EraseCallContextToString() or '').strip()
-                        if raw_e_ctx:
-                            e_ctx_file = erase_trace_file[:-4] + '_call_context.txt' if erase_trace_file.endswith('.csv') else erase_trace_file + '_call_context.txt'
-                            with open(e_ctx_file, 'w') as ecf:
-                                ecf.write(raw_e_ctx + '\n')
                     except Exception:
-                        pass
+                        raw_e_ctx = ''
+                    e_ctx_file = erase_trace_file[:-4] + '_call_context.txt' if erase_trace_file.endswith('.csv') else erase_trace_file + '_call_context.txt'
+                    _write_calibration_call_context_file(
+                        e_ctx_file,
+                        raw_e_ctx,
+                        [item[0] for item in parsed_erases],
+                        'erase',
+                    )
 
         total_i2c_transactions = get_total_i2c_transactions()
         total_otp_blows = get_total_otp_blows()

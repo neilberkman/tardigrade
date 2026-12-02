@@ -1640,6 +1640,15 @@ class RecoveryStateSearchConfig:
                 "expected breadth_first, coverage_guided, best_first, or write_site"
             )
         self.order = normalized_order
+        if (
+            self.shard_count > 1
+            and self.shard_partition == "call_context"
+            and self.order in ("coverage_guided", "best_first")
+        ):
+            raise ProfileError(
+                "state_search.shard_partition call_context requires "
+                "state_search.order breadth_first or write_site"
+            )
         if max_boots_without_new_coverage is not None:
             if (
                 isinstance(max_boots_without_new_coverage, bool)

@@ -16,7 +16,7 @@ from audit_report import summarize_runtime_sweep
 from profile_loader import (
     ChainCorpusConfig, ProfileError, RecoveryStateSearchConfig, load_profile,
 )
-from recovery_search import RecoveryStateExplorer
+from recovery_search import RecoverySearchError, RecoveryStateExplorer
 from recovery_state import PersistentState, merge_operation_traces
 from tardigrade.cli import main
 
@@ -225,6 +225,85 @@ def test_call_context_partition_survives_unrelated_executable_byte_changes():
     ]
     identities = [row["recovery_state_search"]["state_identity"] for row in state_rows]
     assert len(identities) == len(set(identities))
+
+
+@pytest.mark.parametrize("limit", [3, 4, 5])
+def test_stopped_call_context_preview_keeps_durable_collapsed_state_owner(limit):
+    from merge_state_search import merge_reports
+
+    reports = [
+        model(
+            index,
+            limit=limit,
+            count=2,
+            shard_partition="call_context",
+            executable_byte=0x11,
+        )
+        for index in range(2)
+    ]
+
+    merged = merge_reports(reports)
+    rows, summary = model(
+        limit=limit,
+        shard_partition="call_context",
+        executable_byte=0x11,
+    )
+
+    assert merged["runtime_sweep_results"] == rows
+    assert merged["summary"]["runtime_sweep"]["recovery_state_search"] == summary
+
+
+@pytest.mark.parametrize("order", ["breadth_first", "write_site"])
+def test_call_context_partition_matches_unsharded_state_set_for_static_orders(order):
+    from merge_state_search import merge_reports
+
+    merged = merge_reports([
+        model(
+            index,
+            count=2,
+            order=order,
+            shard_partition="call_context",
+            executable_byte=0x11,
+        )
+        for index in range(2)
+    ])
+    rows, summary = model(
+        order=order,
+        shard_partition="call_context",
+        executable_byte=0x11,
+    )
+
+    assert merged["runtime_sweep_results"] == rows
+    assert merged["summary"]["runtime_sweep"]["recovery_state_search"] == summary
+
+
+@pytest.mark.parametrize("order", ["coverage_guided", "best_first"])
+def test_call_context_partition_rejects_dynamic_orders(order):
+    with pytest.raises(ProfileError, match="requires.*breadth_first or write_site"):
+        RecoveryStateSearchConfig(
+            enabled=True,
+            shard_count=2,
+            shard_partition="call_context",
+            order=order,
+        )
+
+    with pytest.raises(RecoverySearchError, match="requires breadth_first or write_site"):
+        model(
+            0,
+            count=2,
+            order=order,
+            shard_partition="call_context",
+            executable_byte=0x11,
+        )
+
+    config = RecoveryStateSearchConfig(
+        enabled=True,
+        shard_count=2,
+        shard_partition="state_identity",
+        order=order,
+    )
+    assert config.order == order
+    assert model(0, count=2, order=order, explorer_only=True).order == order
 
 
 def test_call_context_partition_keeps_first_chain_key_for_collapsed_state():
