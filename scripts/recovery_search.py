@@ -293,6 +293,47 @@ def select_first_cut_operations(operations, first_cuts):
         if kind not in kinds:
             kinds.append(kind)
 
+    if str(config.get("mode", "quick")).strip().lower() == "keys":
+        requested = config.get("keys") or ()
+        if not isinstance(requested, (list, tuple)) or not requested:
+            raise RecoverySearchError("key first-cut selection requires at least one key")
+        trace_keys = TraceKeys(
+            [operation.get("corpus_key") for operation in operations]
+        )
+        selected = []
+        for position, key in enumerate(requested):
+            if not isinstance(key, dict):
+                raise RecoverySearchError(
+                    "first-cut key {} is not a mapping".format(position)
+                )
+            resolution = trace_keys.resolve(key)
+            status = str(resolution.get("status") or "not_found")
+            if status != "exact":
+                detail = resolution.get("reason")
+                if not detail and resolution.get("differences"):
+                    detail = "differences: {}".format(
+                        ", ".join(str(item) for item in resolution["differences"])
+                    )
+                raise RecoverySearchError(
+                    "first-cut key {} resolved as {}{}; exact call-context "
+                    "resolution is required".format(
+                        position,
+                        status,
+                        ": " + str(detail) if detail else "",
+                    )
+                )
+            observed = resolution["observed"]
+            kind = str(observed["kind"])
+            if kind not in kinds:
+                raise RecoverySearchError(
+                    "first-cut key {} resolves to {}, but that operation domain "
+                    "is not enabled by first_fault_types".format(position, kind)
+                )
+            point = (kind, int(observed["index_hint"]))
+            if point not in selected:
+                selected.append(point)
+        return tuple(selected), {"write": 0, "erase": 0}
+
     counts = dict((kind, 0) for kind in ("write", "erase"))
     for operation in _operation_fields(operations, {"kind"}):
         kind = str(operation.get("kind") or "")
@@ -1696,6 +1737,7 @@ class RecoveryStateExplorer(object):
                     "prefix_entry_id": chain_entry_id(
                         configured_prefix or prefix_keys
                     ),
+                    "final": False,
                     "previous_outcome": entry.get("last_outcome"),
                     "previous_signature": copy.deepcopy(entry.get("signature")),
                     "resolutions": prefix_resolutions,
@@ -1706,6 +1748,7 @@ class RecoveryStateExplorer(object):
                     "prefix_entry_id": chain_entry_id(
                         (entry.get("keys") or record["resolved_keys"])
                     ),
+                    "final": True,
                     "previous_outcome": entry.get("last_outcome"),
                     "previous_signature": copy.deepcopy(entry.get("signature")),
                     "resolutions": copy.deepcopy(record["resolutions"]),

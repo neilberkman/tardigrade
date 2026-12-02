@@ -1698,7 +1698,8 @@ def _state_search_checkpoint_vars(
         "vars": settings,
         "search": {key: value for key, value in config.items()
                    if key not in ("max_new_states", "max_wall_time_s",
-                                  "write_site_symbol_command")},
+                                  "write_site_symbol_command",
+                                  "chain_key_symbol_command")},
         "hash_bypass": not args.no_hash_bypass,
         "suite": _sha256_path(repo_root / (args.robot_suite or DEFAULT_ROBOT_SUITE)),
     })
@@ -1798,9 +1799,16 @@ def _cache_robot_var_material(
                 entry["file_sha256"] = json_digest(_cache_manifest_material(manifest, checkout_root))
             if key == "PHASE2_STATE_SEARCH_B64" and value:
                 search = json.loads(base64.b64decode(value))
-                if "write_site_symbol_command" in search:
-                    # The command is used by the search after calibration.
-                    del search["write_site_symbol_command"]
+                removed_host_command = False
+                for command_key in (
+                    "write_site_symbol_command", "chain_key_symbol_command"
+                ):
+                    if command_key in search:
+                        # Host commands run after calibration and contain
+                        # checkout-local interpreter/helper/ELF paths.
+                        del search[command_key]
+                        removed_host_command = True
+                if removed_host_command:
                     entry["value"] = json_digest(search)
         material.append(entry)
     return material
@@ -2336,7 +2344,11 @@ def _finish_chain_corpus(context, profile, rows):
             context["path"].name + ".shard-{}.delta.yaml".format(search.shard_index)
         )
         write_delta_atomic(path, delta)
-        replay_rows = [row for row in rows if row.get("corpus_replay")]
+        replay_rows = [
+            row for row in rows
+            if isinstance(row.get("corpus_replay"), dict)
+            and row["corpus_replay"].get("final", True) is not False
+        ]
         # This summary covers replay only; `tardigrade corpus merge` applies
         # the size limit, including its refusal, to the combined deltas.
         _, summary = update_corpus(
@@ -2376,6 +2388,8 @@ def _finish_chain_corpus(context, profile, rows):
     for row in rows:
         replay = row.get("corpus_replay")
         if not isinstance(replay, dict):
+            continue
+        if replay.get("final", True) is False:
             continue
         detail = details_by_id.get(str(replay.get("entry_id") or ""))
         if detail:

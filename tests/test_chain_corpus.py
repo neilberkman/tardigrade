@@ -21,6 +21,7 @@ from chain_corpus import (  # noqa: E402
     discovery_candidates,
     empty_corpus,
     load_corpus,
+    load_delta,
     make_delta,
     merge_deltas,
     parse_point_chain,
@@ -219,6 +220,7 @@ def test_partial_replay_does_not_rekey_or_require_resolved_seed(status):
     base = dict(empty_corpus(), entries=[seed])
     replay = row(key_chain(indices=(4,)), entry=seed["id"])
     replay["corpus_replay_step"] = True
+    replay["corpus_replay"]["final"] = True
     record = {
         "entry_id": seed["id"],
         "status": status,
@@ -397,6 +399,112 @@ def test_completed_replay_supersedes_weaker_record_across_deltas(
     }]
 
 
+def test_v1_delta_rejects_ambiguous_completed_seed_replay(tmp_path) -> None:
+    seed = seed_entry("w[1] -> w[2]")
+    base = dict(empty_corpus(), entries=[seed])
+    resolved_keys = key_chain(function="resolved_seed", indices=(1, 2))
+    replay = row(resolved_keys, outcome="success", entry=seed["id"])
+    replay["corpus_replay_step"] = True
+    replay["corpus_replay"].update(
+        final=True,
+        prefix_entry_id=entry_id(resolved_keys),
+        resolutions=[
+            {"status": "exact", "observed_key": key} for key in resolved_keys
+        ],
+    )
+    record = {
+        "entry_id": seed["id"],
+        "status": "replayed",
+        "resolved_keys": resolved_keys,
+        "resolutions": replay["corpus_replay"]["resolutions"],
+    }
+    legacy = make_delta(base, [replay], [record])
+    legacy["rows"][0]["corpus_replay"].pop("final")
+    legacy["delta_schema_version"] = 1
+    path = tmp_path / "legacy.delta.yaml"
+    path.write_text(yaml.safe_dump(legacy))
+
+    with pytest.raises(ChainCorpusError, match=r"schema version 1.+expected 2"):
+        load_delta(path)
+    with pytest.raises(ChainCorpusError, match=r"schema version 1.+expected 2"):
+        merge_deltas([legacy])
+    with pytest.raises(ChainCorpusError, match=r"schema version 1.+expected 2"):
+        publish_deltas(base, [legacy])
+    mislabeled = dict(legacy, delta_schema_version=2)
+    with pytest.raises(ChainCorpusError, match="without boolean corpus_replay.final"):
+        merge_deltas([mislabeled])
+
+
+def test_v2_explicit_final_rekeys_completed_ordinal_seed() -> None:
+    seed = seed_entry("w[1] -> w[2]")
+    base = dict(empty_corpus(), entries=[seed])
+    resolved_keys = key_chain(function="resolved_seed", indices=(1, 2))
+    replay = row(resolved_keys, outcome="success", entry=seed["id"])
+    replay["corpus_replay_step"] = True
+    replay["corpus_replay"].update(
+        final=True,
+        prefix_entry_id=entry_id(resolved_keys),
+        resolutions=[
+            {"status": "exact", "observed_key": key} for key in resolved_keys
+        ],
+    )
+    record = {
+        "entry_id": seed["id"],
+        "status": "replayed",
+        "resolved_keys": resolved_keys,
+        "resolutions": replay["corpus_replay"]["resolutions"],
+    }
+    delta = make_delta(base, [replay], [record])
+
+    merged, report = publish_deltas(base, [delta])
+
+    resolved_id = entry_id(resolved_keys)
+    assert delta["delta_schema_version"] == 2
+    assert [entry["id"] for entry in merged["entries"]] == [resolved_id]
+    assert report["rekeyed_seeds"] == [{
+        "seed_id": seed["id"], "entry_id": resolved_id,
+    }]
+
+
+def test_v2_delta_rejects_malformed_replay_resolutions_cleanly() -> None:
+    keys = key_chain(indices=(1,))
+    entry = corpus_entry(keys)
+    base = dict(empty_corpus(), entries=[entry])
+    replay = row(keys, entry=entry["id"])
+    replay["corpus_replay_step"] = True
+    replay["corpus_replay"].update(final=False, resolutions={"status": "exact"})
+    with pytest.raises(ChainCorpusError, match="non-list corpus_replay.resolutions"):
+        make_delta(base, [replay], [{
+            "entry_id": entry["id"], "status": "not_found"
+        }])
+
+
+def test_v2_delta_requires_replay_mapping_for_every_replay_step() -> None:
+    keys = key_chain(indices=(1,))
+    entry = corpus_entry(keys)
+    base = dict(empty_corpus(), entries=[entry])
+    replay = row(keys)
+    replay["corpus_replay_step"] = True
+    with pytest.raises(ChainCorpusError, match="without a corpus_replay mapping"):
+        make_delta(base, [replay], [{
+            "entry_id": entry["id"], "status": "not_found"
+        }])
+
+
+@pytest.mark.parametrize("rows", [None, "", {}, 0])
+def test_v2_delta_requires_rows_to_be_a_list(rows) -> None:
+    delta = {
+        "delta_schema_version": 2,
+        "base": empty_corpus(),
+        "expected_outcome": "success",
+        "replay_records": [],
+        "rows": rows,
+    }
+
+    with pytest.raises(ChainCorpusError, match="rows must be a list"):
+        merge_deltas([delta])
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_delta_merge_rejects_conflicting_completed_replays(reverse) -> None:
     seed = seed_entry("w[1]")
@@ -546,6 +654,105 @@ def test_plan_resolves_only_the_first_cut_and_preserves_corpus_file(tmp_path):
     assert report["entries_not_found"] == report["replay_boots"] == 0
     assert path.read_bytes() == original
     assert error is None
+
+
+@pytest.mark.parametrize("shard_count", [1, 2])
+@pytest.mark.parametrize("match_by_position", [False, True])
+def test_finish_preserves_failing_replay_prefix_for_known_findings(
+    tmp_path, shard_count, match_by_position
+) -> None:
+    from audit_bootloader import _finish_chain_corpus
+    from audit_report import summarize_known_findings, summarize_runtime_sweep
+    from profile_loader import _parse_known_findings
+    from recovery_search import RecoveryStateExplorer
+    from recovery_state import PersistentState
+
+    keys = key_chain(indices=(0, 1))
+    entry = corpus_entry(keys)
+    base = dict(empty_corpus(), entries=[entry])
+    calibration = [dict(
+        operation(0), write_index=1, value=1, width=1, corpus_key=keys[0]
+    )]
+    recovery = [dict(
+        operation(1, offset=1), write_index=2, value=2, width=1,
+        corpus_key=keys[1],
+    )]
+
+    def boot(_state, _chain, generation):
+        return ({
+            "fault_injected": True,
+            "boot_outcome": "wrong_image" if generation == 1 else "success",
+            "signals": {},
+        }, recovery if generation == 1 else ())
+
+    explorer = RecoveryStateExplorer(
+        initial_state=PersistentState.from_bytes(b"\x00\x00", base_address=0x1000),
+        calibration_operations=calibration,
+        first_cuts=[],
+        max_cuts=2,
+        max_new_states=0,
+        max_wall_time_s=60,
+        clock=lambda: 0,
+        boot_state=boot,
+        flash_base=0x1000,
+        backend_kind="mram",
+        torn_word_mode="programmed",
+        corpus_entries=[entry],
+        corpus_replay_max_entries=1,
+    )
+    explorer._replay_corpus()
+    rows = explorer.results
+    rows[0]["recovery_state_search_summary"] = {
+        "corpus": explorer.summary["corpus"]
+    }
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    search = profile.fault_sweep.phase2_fault.state_search
+    search.shard_count = shard_count
+    search.shard_index = 0
+    path = tmp_path / "corpus.yaml"
+    write_corpus_atomic(path, base)
+    corpus_context = {
+        "path": path,
+        "base": base,
+        "config": search.corpus,
+        "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+
+    report, error = _finish_chain_corpus(
+        corpus_context,
+        profile,
+        rows,
+    )
+    runtime = summarize_runtime_sweep(
+        rows,
+        expected_fault_points=len(rows),
+        expected_control_points=0,
+    )
+    prefix = rows[0]
+    failures = [{
+        "point_id": prefix["point_id"],
+        "state_identity": prefix["recovery_state_search"]["state_identity"],
+    }]
+    cut_chain = (
+        {"positions": [{"program": [0]}]}
+        if match_by_position
+        else {"stable_chain_ids": [entry_id(keys[:1])]}
+    )
+    classes = _parse_known_findings({
+        "prefix_failure": {"cut_chain": cut_chain}
+    })
+    known = summarize_known_findings(rows, failures, classes)
+
+    assert error is None
+    assert report["summary"]["classifications"] == {"now_passes": 1}
+    assert runtime["issue_points"] == 1
+    assert prefix["corpus_replay"]["final"] is False
+    assert len(prefix["corpus_replay"]["resolutions"]) == 1
+    assert "current_outcome" not in prefix["corpus_replay"]
+    assert rows[1]["corpus_replay"]["final"] is True
+    assert rows[1]["corpus_replay"]["current_outcome"] == "pass"
+    assert known["counts"] == {"prefix_failure": 1}, known
+    assert known["unclassified"] == 0
 
 
 def test_partial_search_can_resume_from_the_corpus_it_wrote(tmp_path):
@@ -721,6 +928,7 @@ def test_shard_merge_deduplicates_replay_records_and_live_rows():
     base = {"schema_version": 1, "entries": [entry], "retired": []}
     replay_row = row(keys, entry=entry["id"])
     replay_row["corpus_replay_step"] = True
+    replay_row["corpus_replay"]["final"] = True
     discovered = row(
         key_chain(function="new_exploration", indices=(3,)),
         state=(replay_row["recovery_state_search"]["state_identity"]),
@@ -736,6 +944,81 @@ def test_shard_merge_deduplicates_replay_records_and_live_rows():
         make_delta(base, [replay_row], [record]),
     ])
     assert merged == whole
+
+
+def test_merge_keeps_final_replay_when_prefix_has_same_state_identity() -> None:
+    keys = key_chain(indices=(0, 1))
+    entry = corpus_entry(keys)
+    base = dict(empty_corpus(), entries=[entry])
+    prefix = row(keys[:1], outcome="wrong_image", state="a" * 64, entry=entry["id"])
+    prefix["corpus_replay_step"] = True
+    prefix["corpus_replay"].update(
+        final=False,
+        prefix_entry_id=entry_id(keys[:1]),
+        resolutions=[{"status": "exact", "observed_key": keys[0]}],
+    )
+    final = row(keys, outcome="success", state="a" * 64, entry=entry["id"])
+    final["corpus_replay_step"] = True
+    final["corpus_replay"].update(
+        final=True,
+        prefix_entry_id=entry["id"],
+        resolutions=[
+            {"status": "exact", "observed_key": key} for key in keys
+        ],
+    )
+    record = {
+        "entry_id": entry["id"],
+        "status": "replayed",
+        "resolved_keys": keys,
+        "resolutions": final["corpus_replay"]["resolutions"],
+    }
+
+    merged, summary = merge_deltas([
+        make_delta(base, [prefix, final], [record])
+    ])
+
+    assert merged["entries"][0]["last_outcome"] == "pass"
+    assert summary["classifications"] == {"now_passes": 1}
+
+
+@pytest.mark.parametrize("weaker_status", ["not_found", "budget_exhausted"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_prefix_from_weaker_delta_cannot_override_completed_final_row(
+    weaker_status, reverse
+) -> None:
+    keys = key_chain(indices=(0, 1))
+    entry = corpus_entry(keys)
+    base = dict(empty_corpus(), entries=[entry])
+    final = row(keys, outcome="success", state="f" * 64, entry=entry["id"])
+    final["corpus_replay_step"] = True
+    final["corpus_replay"].update(final=True, resolutions=[
+        {"status": "exact", "observed_key": key} for key in keys
+    ])
+    prefix = row(keys[:1], outcome="wrong_image", state="e" * 64, entry=entry["id"])
+    prefix["corpus_replay_step"] = True
+    prefix["corpus_replay"].update(
+        final=False,
+        prefix_entry_id=entry_id(keys[:1]),
+        resolutions=[{"status": "exact", "observed_key": keys[0]}],
+    )
+    complete = {
+        "entry_id": entry["id"],
+        "status": "replayed",
+        "resolved_keys": keys,
+        "resolutions": final["corpus_replay"]["resolutions"],
+    }
+    weaker = {"entry_id": entry["id"], "status": weaker_status}
+    deltas = [
+        make_delta(base, [final], [complete]),
+        make_delta(base, [prefix], [weaker]),
+    ]
+    if reverse:
+        deltas.reverse()
+
+    merged, summary = merge_deltas(deltas)
+
+    assert merged["entries"][0]["last_outcome"] == "pass"
+    assert summary["classifications"] == {"now_passes": 1}
 
 
 def test_update_deduplicates_signature_state_and_coverage_contributions():
@@ -965,6 +1248,7 @@ def test_size_protection_follows_rekeyed_and_deduplicated_entries():
     resolved_keys = key_chain(function="moved", indices=(20,))
     replay = row(resolved_keys, outcome="success", entry=old_seed_id)
     replay["corpus_replay_step"] = True
+    replay["corpus_replay"]["final"] = True
     record = {"entry_id": old_seed_id, "status": "replayed", "resolved_keys": resolved_keys}
 
     updated, _ = merge_deltas([make_delta(base, [*rows, replay], [record])], max_entries=3)

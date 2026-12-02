@@ -1407,6 +1407,88 @@ class ChainCorpusConfig:
         }
 
 
+def _parse_first_cut_keys(raw: Any, context: str) -> List[Dict[str, Any]]:
+    """Validate first-cut keys with the canonical chain-key schema."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ProfileError("{}: expected list".format(context))
+    keys: List[Dict[str, Any]] = []
+    required = {
+        "kind", "function", "call_chain", "target", "occurrence", "index_hint",
+    }
+    for index, value in enumerate(raw):
+        item_context = "{}[{}]".format(context, index)
+        if not isinstance(value, dict):
+            raise ProfileError("{}: expected mapping".format(item_context))
+        missing = sorted(required - set(value))
+        unknown = sorted(set(value) - required)
+        if missing or unknown:
+            raise ProfileError(
+                "{}: invalid chain key (missing={}, unknown={})".format(
+                    item_context, missing, unknown
+                )
+            )
+        kind = value["kind"]
+        if kind not in ("write", "erase"):
+            raise ProfileError("{}.kind: expected write or erase".format(item_context))
+        function = value["function"]
+        if not isinstance(function, str) or not function.strip():
+            raise ProfileError("{}.function: expected non-empty text".format(item_context))
+        call_chain = value["call_chain"]
+        if not isinstance(call_chain, list) or not all(
+            isinstance(frame, str) and frame.strip() for frame in call_chain
+        ):
+            raise ProfileError(
+                "{}.call_chain: expected a list of function names".format(item_context)
+            )
+        target = value["target"]
+        if not isinstance(target, dict) or set(target) not in (
+            {"address"}, {"range", "offset"}
+        ):
+            raise ProfileError(
+                "{}.target: expected address or range and offset".format(item_context)
+            )
+        if "address" in target:
+            address = target["address"]
+            if type(address) is not int or not 0 <= address <= 0xFFFFFFFF:
+                raise ProfileError(
+                    "{}.target.address: expected uint32".format(item_context)
+                )
+            normalized_target = {"address": int(address)}
+        else:
+            range_name = target["range"]
+            offset = target["offset"]
+            if not isinstance(range_name, str) or not range_name.strip():
+                raise ProfileError(
+                    "{}.target.range: expected non-empty text".format(item_context)
+                )
+            if type(offset) is not int or not 0 <= offset <= 0xFFFFFFFF:
+                raise ProfileError(
+                    "{}.target.offset: expected uint32".format(item_context)
+                )
+            normalized_target = {"range": range_name.strip(), "offset": int(offset)}
+        occurrence = value["occurrence"]
+        index_hint = value["index_hint"]
+        if type(occurrence) is not int or not 1 <= occurrence <= MAX_PROFILE_FAULT_POINTS:
+            raise ProfileError(
+                "{}.occurrence: expected a positive bounded integer".format(item_context)
+            )
+        if type(index_hint) is not int or not 0 <= index_hint < MAX_PROFILE_FAULT_POINTS:
+            raise ProfileError(
+                "{}.index_hint: expected a bounded non-negative integer".format(item_context)
+            )
+        keys.append({
+            "kind": kind,
+            "function": function.strip(),
+            "call_chain": [frame.strip() for frame in call_chain],
+            "target": normalized_target,
+            "occurrence": int(occurrence),
+            "index_hint": int(index_hint),
+        })
+    return keys
+
+
 class RecoveryStateSearchConfig:
     """Trace-derived recovery-state exploration limits and selection."""
 
@@ -1418,6 +1500,7 @@ class RecoveryStateSearchConfig:
         "use_distinct_first_cuts",
         "max_distinct_states",
         "first_cut_ranges",
+        "first_cut_keys",
         "max_cuts",
         "max_new_states",
         "max_wall_time_s",
@@ -1426,6 +1509,7 @@ class RecoveryStateSearchConfig:
         "determinism_preflight",
         "shard_count",
         "shard_index",
+        "shard_partition",
         "order",
         "max_boots_without_new_coverage",
         "corpus",
@@ -1439,6 +1523,7 @@ class RecoveryStateSearchConfig:
         use_distinct_first_cuts: bool = False,
         max_distinct_states: Optional[int] = None,
         first_cut_ranges: Optional[List[Tuple[int, int]]] = None,
+        first_cut_keys: Optional[List[Dict[str, Any]]] = None,
         max_cuts: int = 2,
         max_new_states: int = 1000,
         max_wall_time_s: float = 900.0,
@@ -1447,6 +1532,7 @@ class RecoveryStateSearchConfig:
         plan_only: bool = False,
         shard_count: int = 1,
         shard_index: int = 0,
+        shard_partition: str = "state_identity",
         order: str = "breadth_first",
         max_boots_without_new_coverage: Optional[int] = None,
         determinism_preflight: int = 0,
@@ -1471,12 +1557,18 @@ class RecoveryStateSearchConfig:
         self.max_distinct_states = (
             None if max_distinct_states is None else int(max_distinct_states)
         )
-        if self.first_cut_mode not in ("quick", "all", "ranges", "distinct_states"):
+        if self.first_cut_mode not in (
+            "quick", "all", "ranges", "distinct_states", "keys"
+        ):
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.first_cuts.mode: "
-                "expected quick, all, ranges, or distinct_states"
+                "expected quick, all, ranges, distinct_states, or keys"
             )
         self.first_cut_ranges = list(first_cut_ranges or [])
+        self.first_cut_keys = _parse_first_cut_keys(
+            first_cut_keys,
+            "fault_sweep.phase2_fault.state_search.first_cuts.keys",
+        )
         if self.first_cut_mode == "ranges" and not self.first_cut_ranges:
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.first_cuts.ranges: "
@@ -1486,6 +1578,16 @@ class RecoveryStateSearchConfig:
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.first_cuts.ranges: "
                 "only valid when mode is ranges"
+            )
+        if self.first_cut_mode == "keys" and not self.first_cut_keys:
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.first_cuts.keys: "
+                "at least one key is required when mode is keys"
+            )
+        if self.first_cut_mode != "keys" and self.first_cut_keys:
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.first_cuts.keys: "
+                "only valid when mode is keys"
             )
         self.max_cuts = int(max_cuts)
         if self.max_cuts < 2 or self.max_cuts > 8:
@@ -1515,6 +1617,13 @@ class RecoveryStateSearchConfig:
             raise ProfileError("state_search.shard_index must be an integer in [0, shard_count)")
         self.shard_count = shard_count
         self.shard_index = shard_index
+        self.shard_partition = str(
+            shard_partition or "state_identity"
+        ).strip().lower()
+        if self.shard_partition not in ("state_identity", "call_context"):
+            raise ProfileError(
+                "state_search.shard_partition must be state_identity or call_context"
+            )
         self.address_ranges = list(address_ranges or [])
         self.cross_check_every = int(cross_check_every)
         if self.cross_check_every < 0 or self.cross_check_every > MAX_PROFILE_FAULT_POINTS:
@@ -1572,6 +1681,8 @@ class RecoveryStateSearchConfig:
                 first_cuts_payload["max_distinct_states"] = int(
                     self.max_distinct_states
                 )
+        if self.first_cut_mode == "keys":
+            first_cuts_payload["keys"] = [dict(key) for key in self.first_cut_keys]
         payload: Dict[str, Any] = {
             "enabled": self.enabled,
             **({"plan_only": True} if self.plan_only else {}),
@@ -1587,6 +1698,8 @@ class RecoveryStateSearchConfig:
             **({"determinism_preflight": self.determinism_preflight} if self.determinism_preflight else {}),
             **({"shard_count": self.shard_count, "shard_index": self.shard_index}
                if self.shard_count > 1 else {}),
+            **({"shard_partition": self.shard_partition}
+               if self.shard_count > 1 and self.shard_partition != "state_identity" else {}),
             "order": self.order,
             "max_boots_without_new_coverage": self.max_boots_without_new_coverage,
             **({"corpus": self.corpus.to_runtime_dict()} if self.corpus.enabled else {}),
@@ -5288,6 +5401,36 @@ class ProfileConfig:
                     fs.phase2_fault.fault_types
                 )
                 if (
+                    fs.phase2_fault.state_search.first_cut_mode == "keys"
+                    or fs.phase2_fault.state_search.shard_partition == "call_context"
+                ):
+                    state_search_runtime["chain_key_symbol_command"] = [
+                        sys.executable,
+                        str(
+                            Path(__file__).resolve().with_name(
+                                "chain_corpus_symbols.py"
+                            )
+                        ),
+                        self.resolve_path(repo_root, self.bootloader_elf),
+                    ]
+                    named_ranges = [
+                        {
+                            "name": str(region.name),
+                            "start": int(region.start),
+                            "end": int(region.end),
+                        }
+                        for region in (self.metadata_fault_regions or ())
+                    ]
+                    named_ranges.extend(
+                        {
+                            "name": str(name),
+                            "start": int(slot.base),
+                            "end": int(slot.base + slot.size),
+                        }
+                        for name, slot in sorted(self.memory.slots.items())
+                    )
+                    state_search_runtime["chain_key_ranges"] = named_ranges
+                if (
                     fs.phase2_fault.state_search.order == "best_first"
                     and fs.heuristic_config is not None
                     and fs.heuristic_config.critical_regions
@@ -7728,6 +7871,10 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
         "fault_sweep.phase2_fault.state_search.first_cuts.ranges",
         MAX_PROFILE_FAULT_POINTS - 1,
     )
+    first_keys = _parse_first_cut_keys(
+        first_cuts.get("keys", []),
+        "fault_sweep.phase2_fault.state_search.first_cuts.keys",
+    )
     address_ranges = _parse_recovery_state_ranges(
         raw.get("address_ranges", []),
         "fault_sweep.phase2_fault.state_search.address_ranges",
@@ -7795,6 +7942,7 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
         first_cut_mode=str(first_cuts.get("mode", "quick")),
         first_cut_mode_explicit="mode" in first_cuts,
         first_cut_ranges=first_ranges,
+        first_cut_keys=first_keys,
         max_cuts=int(raw.get("max_cuts", 2)),
         max_new_states=int(raw.get("max_new_states", 1000)),
         max_wall_time_s=max_wall_time_s,
@@ -7803,6 +7951,7 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
         determinism_preflight=raw.get("determinism_preflight", 0),
         shard_count=raw.get("shard_count", 1),
         shard_index=raw.get("shard_index", 0),
+        shard_partition=raw.get("shard_partition", "state_identity"),
         order=str(raw.get("order", "breadth_first")),
         max_boots_without_new_coverage=max_boots_without_new_coverage,
         corpus=corpus,
@@ -11824,7 +11973,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                     {
                         "enabled", "plan_only", "first_cuts", "max_cuts", "max_new_states",
                         "max_wall_time_s", "address_ranges", "cross_check_every", "determinism_preflight",
-                        "shard_count", "shard_index",
+                        "shard_count", "shard_index", "shard_partition",
                         "order", "max_boots_without_new_coverage",
                         "plateau_boots", "recovery_coverage", "corpus",
                     }
@@ -11835,7 +11984,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
             if isinstance(first_cuts, dict):
                 _reject_unknown_keys(
                     first_cuts,
-                    frozenset({"mode", "ranges"}),
+                    frozenset({"mode", "ranges", "keys"}),
                     "fault_sweep.phase2_fault.state_search.first_cuts",
                 )
             nested_cov = state_search.get("recovery_coverage")

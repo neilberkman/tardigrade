@@ -393,6 +393,31 @@ def test_resolve_state_search_by_corpus_entry_id(tmp_path):
         assert target.cuts == ((2, "w"), (0, "w"))
 
 
+def test_corpus_entry_selector_ignores_prefix_only_replay_row(tmp_path):
+    report_path, state_id = _make_mram_state_search_report(tmp_path)
+    report = json.loads(report_path.read_text())
+    target_row = next(
+        row for row in report["runtime_sweep_results"]
+        if (row.get("recovery_state_search") or {}).get("state_identity") == state_id
+    )
+    target_row["corpus_replay"] = {
+        "entry_id": "chain-0123456789abcdef01234567",
+        "prefix_entry_id": "chain-fedcba9876543210fedcba98",
+        "final": False,
+    }
+    report_path.write_text(json.dumps(report))
+
+    with pytest.raises(
+        DebugError,
+        match="corpus entry 'chain-0123456789abcdef01234567' not found",
+    ):
+        resolve_debug_target(
+            report=report_path,
+            state="chain-0123456789abcdef01234567",
+            repo_root=ROOT,
+        )
+
+
 def test_resolve_from_sarif_report_and_reproduction_blocks(tmp_path):
     sarif_path = tmp_path / "mram.sarif"
     fixture_data = json.loads(MRAM_FIXTURE.read_text(encoding="utf-8"))

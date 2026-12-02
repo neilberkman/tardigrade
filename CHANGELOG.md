@@ -116,6 +116,12 @@ The format follows [common-changelog](https://common-changelog.org/).
   (`examples/two_cycle_recovery/`) exercising `boot_cycles: 2` failure-then-
   success recovery, `boot_cycles: 3` alternation, `memory_checks`, and
   non-zero `tracking_start_address` recovery-write accounting.
+- Sharded recovery searches can use `shard_partition: call_context` to keep
+  unchanged keyed cut chains on the same rotating shard across firmware-byte
+  changes. Full persistent-state identities continue to drive state reuse and
+  merge deduplication, and the offline merger validates each stable key and
+  owner. This mode provisions call-context resolution without requiring a
+  chain corpus.
 
 ### Changed
 
@@ -208,14 +214,19 @@ The format follows [common-changelog](https://common-changelog.org/).
 - Intermediate corpus-replay rows now carry their configured prefix identity
   and accumulated resolution evidence, so known-finding classification never
   mistakes them for exploration and requires exact evidence for stable-ID
-  acceptance. Delta merge and guarded publication also select the same
-  deterministic replay record, including when a completed replay follows a
-  missing or budget-limited result.
+  acceptance. Prefix and final rows are explicitly distinguished: only final
+  rows grade the full corpus entry or satisfy full-entry debug selection, while
+  prefix findings remain available to reports. Delta merge and guarded
+  publication also select the same deterministic replay record, including when
+  a completed replay follows a missing or budget-limited result. Corpus delta
+  schema v2 requires the final-row marker and rejects ambiguous v1 shard
+  output, which must be regenerated before publication.
 - Recovery setup now holds stimulus delivery across every pump path, rebinds
   reset observers and firmware symbol hooks after snapshot replacement, and
-  preserves explicit firmware-reset reasons. Unsolicited resets advance the
-  physical boot identity, while logical-cycle records retain stimulus events
-  from every physical boot with non-overlapping event bounds.
+  preserves explicit firmware-reset reasons across generation and redundant
+  completion callbacks. Unsolicited resets advance the physical boot identity
+  with a non-requested reset kind, while logical-cycle records retain stimulus
+  events from every physical boot with non-overlapping event bounds.
 - Result finalization preserves specific timeout and infrastructure error kinds;
   a timed-out follow-up no longer masks an independent infrastructure failure.
 - Known-finding replay identity now requires complete exact resolutions and

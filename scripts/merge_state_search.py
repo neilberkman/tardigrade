@@ -24,7 +24,12 @@ from fault_classification import (
 )
 from profile_loader import ExpectConfig
 from recovery_search import RecoveryStateExplorer
-from recovery_search_shard import chain_key, state_owner
+from recovery_search_shard import (
+    call_context_partition_key,
+    chain_key,
+    partition_key_owner,
+    state_owner,
+)
 from report_security_status import attach_security_aggregate
 
 
@@ -43,6 +48,7 @@ def portable_report_context(context):
 def ordered_shards(reports):
     by_index = {}
     inputs = {}
+    shard_partition = None
     for report in reports:
         shard = report.get("state_search_shard")
         if not isinstance(shard, dict):
@@ -50,6 +56,14 @@ def ordered_shards(reports):
         index, count = shard.get("shard_index"), shard.get("shard_count")
         if type(count) is not int or count < 2 or type(index) is not int or not 0 <= index < count:
             raise ValueError(f"invalid shard_index {index} for shard_count {count}")
+        current_partition = shard.get("shard_partition", "state_identity")
+        if current_partition not in ("state_identity", "call_context"):
+            raise ValueError(
+                f"shard {index} has invalid shard_partition {current_partition!r}"
+            )
+        if shard_partition is not None and current_partition != shard_partition:
+            raise ValueError(f"shard {index} mismatched shard_partition")
+        shard_partition = current_partition
         for field in INPUTS:
             value = shard.get(field)
             if field != "shard_count" and (not isinstance(value, str) or not value.strip()):
@@ -78,6 +92,8 @@ def ordered_shards(reports):
     for index in range(inputs["shard_count"]):
         if index not in by_index:
             raise ValueError(f"missing shard {index}")
+    if shard_partition != "state_identity":
+        inputs["shard_partition"] = shard_partition
     return [by_index[i] for i in sorted(by_index)], inputs
 
 
@@ -88,7 +104,7 @@ class StateID(str):
         return str(self)
 
 
-def collect_edges(target, edges):
+def collect_edges(target, edges, include_corpus_key=False):
     for cut, identity in edges:
         if not isinstance(identity, str) or not re.fullmatch("[0-9a-f]{64}", identity):
             raise ValueError(f"invalid persistent state identity {identity!r}")
@@ -105,6 +121,8 @@ def collect_edges(target, edges):
             op["pc"] = str(cut["pc"])
         if "call_context" in cut:
             op["call_context"] = str(cut["call_context"])
+        if include_corpus_key and "corpus_key" in cut:
+            op["corpus_key"] = copy.deepcopy(cut["corpus_key"])
         if target.setdefault(op["sequence"], op) != op:
             raise ValueError(f"conflicting trace operation at {cut['address']}")
 
@@ -132,6 +150,11 @@ class RecordedSearch(RecoveryStateExplorer):
         self.stops = {}
         self.incomplete_frontier = {}
         self.generation_two_owner = {}
+        self.shard_partition = reports[0]["state_search_shard"].get(
+            "shard_partition", "state_identity"
+        )
+        self.generation_two_partition_key = {}
+        self.partition_key_candidates = defaultdict(set)
         self.write_site_partition = {}
         self.write_site_partition_observations = defaultdict(dict)
         roots = {}
@@ -147,7 +170,11 @@ class RecordedSearch(RecoveryStateExplorer):
                 if reason not in ("max_new_states", "max_wall_time_s", "coverage_plateau"):
                     raise ValueError(f"shard {index} has unknown stopped_reason {reason}")
                 self.stops[index] = reason
-            collect_edges(roots, part["roots"])
+            collect_edges(
+                roots,
+                part["roots"],
+                include_corpus_key=self.shard_partition == "call_context",
+            )
             for key, check in part["cross_checks"]:
                 self.record_check(index, tuple(key), check)
             rows = [
@@ -195,12 +222,21 @@ class RecordedSearch(RecoveryStateExplorer):
             ranked = sorted(self.write_site_partition.values())
             if [item[0] for item in ranked] != list(range(len(ranked))):
                 raise ValueError("write_site partition ranks are not contiguous")
-            owners = {}
-            for _rank, owner, child in ranked:
-                expected = owners.setdefault(child, len(owners) % self.count)
-                if owner != expected:
+            if self.shard_partition == "state_identity":
+                owners = {}
+                for _rank, owner, child in ranked:
+                    expected = owners.setdefault(child, len(owners) % self.count)
+                    if owner != expected:
+                        raise ValueError(
+                            "write_site partition has an invalid owner for state {}".format(
+                                child
+                            )
+                        )
+        if self.shard_partition == "call_context":
+            for child, partition_key in self.generation_two_partition_key.items():
+                if partition_key not in self.partition_key_candidates[child]:
                     raise ValueError(
-                        "write_site partition has an invalid owner for state {}".format(
+                        "call_context partition key does not identify a chain for state {}".format(
                             child
                         )
                     )
@@ -272,6 +308,44 @@ class RecordedSearch(RecoveryStateExplorer):
             if meta["generation"] == 1:
                 for field, owned in (("edges", True), ("peer_edges", False)):
                     for cut, child in expansion.get(field, ()):
+                        if self.shard_partition == "call_context":
+                            partition_key = cut.get("shard_partition_key")
+                            partition_owner = cut.get("shard_partition_owner")
+                            if (
+                                type(partition_owner) is not int
+                                or not 0 <= partition_owner < part["shard_count"]
+                                or partition_key_owner(
+                                    partition_key, part["shard_count"]
+                                ) != partition_owner
+                                or (partition_owner == part["shard_index"]) is not owned
+                            ):
+                                raise ValueError(
+                                    "invalid call_context partition edge in shard {}".format(
+                                        part["shard_index"]
+                                    )
+                                )
+                            candidate_key = call_context_partition_key([
+                                *meta["chain"]["cuts"], cut,
+                            ])
+                            self.partition_key_candidates[child].add(candidate_key)
+                            previous_key = self.generation_two_partition_key.setdefault(
+                                child, partition_key
+                            )
+                            if previous_key != partition_key:
+                                raise ValueError(
+                                    "shards disagree on call_context partition key for state {}".format(
+                                        child
+                                    )
+                                )
+                            previous_owner = self.generation_two_owner.setdefault(
+                                child, partition_owner
+                            )
+                            if previous_owner != partition_owner:
+                                raise ValueError(
+                                    "shards disagree on call_context owner for state {}".format(
+                                        child
+                                    )
+                                )
                         if "write_site_partition_owner" in cut:
                             owner = cut.get("write_site_partition_owner")
                             rank = cut.get("write_site_partition_rank")
@@ -315,16 +389,25 @@ class RecordedSearch(RecoveryStateExplorer):
                                     )
                                 )
                             observations[part["shard_index"]] = (owned, partition)
-                        elif owned and state_owner(
-                            child, part["shard_count"]
-                        ) != part["shard_index"]:
+                        elif (
+                            self.shard_partition == "state_identity"
+                            and owned
+                            and state_owner(child, part["shard_count"])
+                            != part["shard_index"]
+                        ):
                             raise ValueError(
                                 "foreign generation-two candidate in shard {}".format(
                                     part["shard_index"]
                                 )
                             )
-            collect_edges(self.edges[identity], expansion["edges"])
-            collect_edges(self.edges[identity], expansion.get("peer_edges", []))
+            collect_edges(
+                self.edges[identity], expansion["edges"],
+                include_corpus_key=self.shard_partition == "call_context",
+            )
+            collect_edges(
+                self.edges[identity], expansion.get("peer_edges", []),
+                include_corpus_key=self.shard_partition == "call_context",
+            )
             self.terminal.setdefault(identity, len(self.edges[identity]))
             # Overlapping boots see the same trace. A wall limit can leave
             # one runner with a shorter prefix of that trace.
@@ -403,9 +486,15 @@ class RecordedSearch(RecoveryStateExplorer):
 
     def _boot(self, state, chain, generation, operation=None, cross_check_ordinal=None):
         if state not in self.rows:
-            owner = self.generation_two_owner.get(
-                state, state_owner(state, self.count)
-            )
+            if (
+                generation == 2
+                and self.shard_partition == "call_context"
+                and state not in self.generation_two_owner
+            ):
+                raise ValueError(
+                    "missing call_context partition evidence for state {}".format(state)
+                )
+            owner = self.generation_two_owner.get(state, state_owner(state, self.count))
             reason = self.stops.get(owner) if generation == 2 else None
             if not self.stops or (
                 generation == 2 and reason is None and self.order != "best_first"

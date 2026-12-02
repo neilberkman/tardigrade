@@ -413,6 +413,7 @@ def test_pre_reset_hook_queue_cannot_deliver_into_the_outgoing_boot() -> None:
     assert delivered == []
     api.after_machine_reset()
     assert delivered == [(1, b"new-boot")]
+    assert api.previous_reset_kind == "warm"
 
 
 def test_followup_runner_marks_transition_before_role_and_hook() -> None:
@@ -823,8 +824,85 @@ def test_explicit_firmware_reset_kind_survives_stale_provider() -> None:
 
     api.observe_reset("firmware_requested")
     api.after_machine_reset()
+    api.after_machine_reset()
 
     assert api.previous_reset_kind == "firmware_requested"
+
+
+def test_generation_completion_consumes_explicit_kind_before_next_reset() -> None:
+    generation = {"value": 0}
+    provider = {"kind": "power_on"}
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: None,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: provider["kind"],
+        reset_generation_provider=lambda: generation["value"],
+    )
+
+    api.observe_reset("firmware_requested")
+    generation["value"] += 1
+    api.pump(None)
+    assert api.previous_reset_kind == "firmware_requested"
+    api.after_machine_reset()
+    assert api.previous_reset_kind == "firmware_requested"
+
+    api.begin_machine_reset()
+    provider["kind"] = "warm"
+    api.after_machine_reset()
+
+    assert api.previous_reset_kind == "warm"
+
+
+def test_new_transition_clears_uncompleted_explicit_reset_kind() -> None:
+    provider = {"kind": "power_on"}
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: None,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: provider["kind"],
+    )
+
+    api.observe_reset("firmware_requested")
+    api.begin_machine_reset()
+    provider["kind"] = "warm"
+    api.after_machine_reset()
+
+    assert api.previous_reset_kind == "warm"
+
+
+def test_unsolicited_reset_after_firmware_reset_records_warm_kind() -> None:
+    role = {"cycle": 0, "reset_kind": "power_on"}
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: None,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: role["reset_kind"],
+    )
+    namespace = _runtime_nodes(
+        "_firmware_requested_reset",
+        "_stimulus_machine_reset_observed",
+        globals_dict={
+            "stimulus": api,
+            "_current_boot_role": role,
+            "_next_reset_kind": "power_loss",
+            "_current_boot_reset_kind": "power_on",
+        },
+    )
+
+    namespace["_firmware_requested_reset"]()
+    namespace["_stimulus_machine_reset_observed"]()
+    assert api.previous_reset_kind == "firmware_requested"
+
+    namespace["_stimulus_machine_reset_observed"]()
+
+    assert api.boot_index == 2
+    assert api.previous_reset_kind == "warm"
+    assert namespace["_current_boot_reset_kind"] == "warm"
+    assert role == {"cycle": 2, "reset_kind": "warm"}
 
 
 def test_snapshot_load_rebinds_reset_observer_and_firmware_hook() -> None:

@@ -35,7 +35,7 @@ from writeback_reconstruction import (
 )
 
 
-CACHE_VERSION = 6
+CACHE_VERSION = 7
 MAX_CACHE_BYTES = 256 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 MAX_COUNTER = 100_000_000
@@ -60,12 +60,18 @@ CACHE_FIELDS = {
     "barrier_audit",
     "trace_file_b64",
     "trace_file_sha256",
+    "trace_call_context_file_b64",
+    "trace_call_context_file_sha256",
     "erase_trace_file_b64",
     "erase_trace_file_sha256",
+    "erase_trace_call_context_file_b64",
+    "erase_trace_call_context_file_sha256",
     "trace_file_bin_b64",
     "trace_file_bin_sha256",
     "program_trace_file_b64",
     "program_trace_file_sha256",
+    "program_trace_call_context_file_b64",
+    "program_trace_call_context_file_sha256",
     "tracking_base_file_b64",
     "tracking_base_file_sha256",
     "erase_trace_file_bin_b64",
@@ -118,6 +124,17 @@ def _artifact_payload(path: Optional[str]) -> tuple[Optional[str], Optional[str]
         return None, None
     data = base64.b64decode(encoded, validate=True)
     return encoded, hashlib.sha256(data).hexdigest()
+
+
+def _call_context_companion(path: Optional[str]) -> Optional[str]:
+    if not path:
+        return None
+    text = str(path)
+    return (
+        text[:-4] + "_call_context.txt"
+        if text.endswith(".csv")
+        else text + "_call_context.txt"
+    )
 
 
 def _decode_artifact(payload: Dict[str, Any], field: str) -> Optional[bytes]:
@@ -338,6 +355,57 @@ def _validate_trace_pair(
     return len(rows)
 
 
+def _trace_indices(data: Optional[bytes], *, name: str) -> set[int]:
+    if data is None:
+        return set()
+    decoded = csv.reader(io.StringIO(data.decode("utf-8"), newline=""))
+    header = next(decoded)
+    return {
+        int(row[0])
+        for row in _parse_trace_csv(data, name=name, header=header)
+    }
+
+
+def _validate_call_context_artifact(
+    data: Optional[bytes], *, name: str, trace_indices: set[int]
+) -> None:
+    if data is None:
+        return
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("{} call-context artifact must be UTF-8".format(name)) from exc
+    observed: set[int] = set()
+    for line_number, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        index_text, separator, context = line.partition(":")
+        if not separator or not context.strip():
+            raise ValueError(
+                "{} call-context artifact line {} is malformed".format(
+                    name, line_number
+                )
+            )
+        try:
+            index = int(index_text.strip(), 0)
+        except ValueError as exc:
+            raise ValueError(
+                "{} call-context artifact line {} has an invalid index".format(
+                    name, line_number
+                )
+            ) from exc
+        if index in observed:
+            raise ValueError(
+                "{} call-context artifact has duplicate index {}".format(name, index)
+            )
+        if index not in trace_indices:
+            raise ValueError(
+                "{} call-context index {} is absent from its trace".format(name, index)
+            )
+        observed.add(index)
+
+
 def _validate_cache_payload(payload: Any) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("calibration cache must contain a JSON object")
@@ -418,11 +486,29 @@ def _validate_cache_payload(payload: Any) -> Dict[str, Any]:
     validate_barrier_audit(payload["barrier_audit"])
 
     trace_csv = _decode_artifact(payload, "trace_file_b64")
+    trace_context = _decode_artifact(payload, "trace_call_context_file_b64")
     erase_csv = _decode_artifact(payload, "erase_trace_file_b64")
+    erase_context = _decode_artifact(
+        payload, "erase_trace_call_context_file_b64"
+    )
     trace_bin = _decode_artifact(payload, "trace_file_bin_b64")
     program_csv = _decode_artifact(payload, "program_trace_file_b64")
+    program_context = _decode_artifact(
+        payload, "program_trace_call_context_file_b64"
+    )
     tracking_base = _decode_artifact(payload, "tracking_base_file_b64")
     erase_bin = _decode_artifact(payload, "erase_trace_file_bin_b64")
+    for context_name, context_data, trace_data in (
+        ("write", trace_context, trace_csv),
+        ("erase", erase_context, erase_csv),
+        ("exact program", program_context, program_csv),
+    ):
+        if context_data is not None and trace_data is None:
+            raise ValueError(
+                "{} call-context artifact requires its trace artifact".format(
+                    context_name
+                )
+            )
     write_rows = _validate_trace_pair(trace_csv, trace_bin, erase=False)
     erase_rows = _validate_trace_pair(erase_csv, erase_bin, erase=True)
     program_entries: List[Dict[str, Any]] = []
@@ -434,6 +520,21 @@ def _validate_cache_payload(payload: Any) -> Dict[str, Any]:
         program_entries = parse_exact_program_trace_csv(
             program_text, source="cached exact MRAM program trace"
         )
+    _validate_call_context_artifact(
+        trace_context,
+        name="write",
+        trace_indices=_trace_indices(trace_csv, name="write trace"),
+    )
+    _validate_call_context_artifact(
+        erase_context,
+        name="erase",
+        trace_indices=_trace_indices(erase_csv, name="erase trace"),
+    )
+    _validate_call_context_artifact(
+        program_context,
+        name="exact program",
+        trace_indices={int(entry["write_index"]) for entry in program_entries},
+    )
     if tracking_base is not None and program_csv is None:
         raise ValueError(
             "deferred tracking base requires an exact MRAM program trace"
@@ -615,13 +716,22 @@ def save_calibration(
             "refusing to save incomplete calibration with RunFor infrastructure error"
         )
     trace_b64, trace_sha256 = _artifact_payload(cal.trace_file)
+    trace_context_b64, trace_context_sha256 = _artifact_payload(
+        _call_context_companion(cal.trace_file)
+    )
     erase_trace_b64, erase_trace_sha256 = _artifact_payload(cal.erase_trace_file)
+    erase_context_b64, erase_context_sha256 = _artifact_payload(
+        _call_context_companion(cal.erase_trace_file)
+    )
     trace_bin_b64, trace_bin_sha256 = _artifact_payload(cal.trace_file_bin)
     program_trace_b64, program_trace_sha256 = _artifact_payload(
         cal.program_trace_file
     )
+    program_context_b64, program_context_sha256 = _artifact_payload(
+        _call_context_companion(cal.program_trace_file)
+    )
     tracking_base_path = (
-        cal.program_trace_file + ".tracking_base.bin"
+        str(cal.program_trace_file) + ".tracking_base.bin"
         if cal.program_trace_file
         else None
     )
@@ -651,12 +761,18 @@ def save_calibration(
         "barrier_audit": validate_barrier_audit(cal.barrier_audit),
         "trace_file_b64": trace_b64,
         "trace_file_sha256": trace_sha256,
+        "trace_call_context_file_b64": trace_context_b64,
+        "trace_call_context_file_sha256": trace_context_sha256,
         "erase_trace_file_b64": erase_trace_b64,
         "erase_trace_file_sha256": erase_trace_sha256,
+        "erase_trace_call_context_file_b64": erase_context_b64,
+        "erase_trace_call_context_file_sha256": erase_context_sha256,
         "trace_file_bin_b64": trace_bin_b64,
         "trace_file_bin_sha256": trace_bin_sha256,
         "program_trace_file_b64": program_trace_b64,
         "program_trace_file_sha256": program_trace_sha256,
+        "program_trace_call_context_file_b64": program_context_b64,
+        "program_trace_call_context_file_sha256": program_context_sha256,
         "tracking_base_file_b64": tracking_base_b64,
         "tracking_base_file_sha256": tracking_base_sha256,
         "erase_trace_file_bin_b64": erase_trace_bin_b64,
@@ -749,9 +865,16 @@ def load_calibration(
         return None
 
     trace_csv = _decode_artifact(payload, "trace_file_b64")
+    trace_context = _decode_artifact(payload, "trace_call_context_file_b64")
     erase_csv = _decode_artifact(payload, "erase_trace_file_b64")
+    erase_context = _decode_artifact(
+        payload, "erase_trace_call_context_file_b64"
+    )
     trace_bin = _decode_artifact(payload, "trace_file_bin_b64")
     program_csv = _decode_artifact(payload, "program_trace_file_b64")
+    program_context = _decode_artifact(
+        payload, "program_trace_call_context_file_b64"
+    )
     tracking_base = _decode_artifact(payload, "tracking_base_file_b64")
     erase_bin = _decode_artifact(payload, "erase_trace_file_bin_b64")
 
@@ -764,7 +887,21 @@ def load_calibration(
     program_trace_file = _restore_artifact(
         program_csv, trace_dir / "program_trace.csv"
     )
+    if trace_file is not None:
+        _restore_artifact(
+            trace_context,
+            Path(_call_context_companion(trace_file)),
+        )
+    if erase_trace_file is not None:
+        _restore_artifact(
+            erase_context,
+            Path(_call_context_companion(erase_trace_file)),
+        )
     if program_trace_file is not None:
+        _restore_artifact(
+            program_context,
+            Path(_call_context_companion(program_trace_file)),
+        )
         _restore_artifact(
             tracking_base,
             Path(program_trace_file + ".tracking_base.bin"),

@@ -291,6 +291,11 @@ class StimulusAPI:
             return False
         self._reset_pending = False
         self._pending_reset_generation = None
+        completed_kind = self._pending_reset_kind
+        if completed_kind is None:
+            completed_kind = self._reset_kind() or "warm"
+        self._observed_reset_kind = str(completed_kind)
+        self._pending_reset_kind = None
         return True
 
     def pump(self, idle_symbol=None):
@@ -455,12 +460,10 @@ class StimulusAPI:
     def after_machine_reset(self):
         if self._delivery_hold_depth:
             return False
+        reset_was_pending = self._reset_pending
         self._complete_pending_reset(force=True)
-        reset_kind = self._pending_reset_kind
-        if reset_kind is None:
-            reset_kind = self._reset_kind() or "warm"
-        self._observed_reset_kind = str(reset_kind)
-        self._pending_reset_kind = None
+        if not reset_was_pending and self._observed_reset_kind is None:
+            self._observed_reset_kind = str(self._reset_kind() or "warm")
         while self.pump(None) is not None:
             pass
         self._refresh_idle_hooks()
@@ -470,6 +473,7 @@ class StimulusAPI:
         """Hold newly queued frames until the pending machine reset completes."""
         current = self.boot_index
         self.before_machine_reset()
+        self._pending_reset_kind = None
         if not self._reset_pending:
             self._observed_boot_index = current + 1
         self._pending_reset_generation = self._reset_generation_value()
