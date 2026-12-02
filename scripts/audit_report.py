@@ -48,6 +48,7 @@ from bypass_probe import (
     build_defense_in_depth_layers,
     classify_probe_result,
 )
+from chain_keys import cut_identity, entry_id
 from fault_types import (
     TRACE_COVERAGE_FAULT_TYPES,
     _fault_type_label,
@@ -629,6 +630,8 @@ def summarize_known_findings(
             disposition: {"paths": set(), "values": {}}
             for disposition in ("unchanged", "lost", "changed")
         }
+        observed_values: Dict[tuple[str, str], set[str]] = {}
+        missing_actual: set[tuple[str, str]] = set()
 
         def add(disposition: str, path: Any, actual: Any, has_actual: bool) -> None:
             if disposition not in found or path is None:
@@ -636,7 +639,13 @@ def summarize_known_findings(
             normalized_path = str(path)
             found[disposition]["paths"].add(normalized_path)
             if has_actual:
-                found[disposition]["values"][normalized_path] = canonical(actual)
+                encoded = canonical(actual)
+                observed_values.setdefault(
+                    (disposition, normalized_path), set()
+                ).add(encoded)
+                found[disposition]["values"].setdefault(normalized_path, encoded)
+            else:
+                missing_actual.add((disposition, normalized_path))
 
         def collect_group(disposition: str, values: Any) -> None:
             if isinstance(values, dict):
@@ -757,6 +766,10 @@ def summarize_known_findings(
                     candidates.append(nested)
             for candidate in candidates:
                 collect_diff_entries(candidate)
+        found["_conflicts"] = {
+            key for key, values in observed_values.items() if len(values) > 1
+        }
+        found["_missing_actual"] = missing_actual
         return found
 
     def legacy_written_values(row: Dict[str, Any]) -> set[str]:
@@ -782,8 +795,23 @@ def summarize_known_findings(
                 values.add(canonical(value))
         return values
 
-    def stage_written_values(row: Dict[str, Any], stage: str) -> Dict[str, str]:
+    def stage_written_values(
+        row: Dict[str, Any], stage: str
+    ) -> tuple[Dict[str, str], set[str], set[str]]:
         values: Dict[str, str] = {}
+        observed_values: Dict[str, set[str]] = {}
+        missing_actual: set[str] = set()
+
+        def add(path: Any, actual: Any, has_actual: bool) -> None:
+            if path is None:
+                return
+            normalized_path = str(path)
+            if not has_actual:
+                missing_actual.add(normalized_path)
+                return
+            encoded = canonical(actual)
+            observed_values.setdefault(normalized_path, set()).add(encoded)
+            values.setdefault(normalized_path, encoded)
 
         def collect(candidate: Any) -> None:
             if isinstance(candidate, dict):
@@ -791,7 +819,7 @@ def summarize_known_findings(
                     candidate = [candidate]
                 else:
                     for path, actual in candidate.items():
-                        values[str(path)] = canonical(actual)
+                        add(path, actual, True)
                     return
             if not isinstance(candidate, (list, tuple, set)):
                 return
@@ -802,15 +830,15 @@ def summarize_known_findings(
                 if item_stage is not None and str(item_stage) != stage:
                     continue
                 path = item.get("path", item.get("name", item.get("field")))
-                if path is None or not any(
+                has_actual = any(
                     key in item
                     for key in ("actual", "actual_value", "value", "written_value")
-                ):
-                    continue
-                values[str(path)] = canonical(item.get(
+                )
+                actual = item.get(
                     "actual",
                     item.get("actual_value", item.get("value", item.get("written_value"))),
-                ))
+                )
+                add(path, actual, has_actual)
 
         row_containers = semantic_containers(row)
         cycle_containers = selected_cycle_containers(row, stage)
@@ -856,7 +884,10 @@ def summarize_known_findings(
                     "written_values",
                 ):
                     collect(direct.get(key))
-        return values
+        conflicts = {
+            path for path, observed in observed_values.items() if len(observed) > 1
+        }
+        return values, conflicts, missing_actual
 
     def cycle_outcomes(row: Dict[str, Any]) -> List[str]:
         cycles = row.get("boot_cycles")
@@ -913,7 +944,7 @@ def summarize_known_findings(
             for item in ranges[kind]
         )
 
-    def stable_chain_ids(row: Dict[str, Any]) -> set[str]:
+    def declared_chain_ids(row: Dict[str, Any]) -> set[str]:
         identities: set[str] = set()
         replay = row.get("corpus_replay")
         if isinstance(replay, dict) and replay.get("entry_id"):
@@ -928,19 +959,90 @@ def summarize_known_findings(
                     identities.add(str(container[key]))
         return identities
 
-    def cut_chain_match(row: Dict[str, Any], matcher: Dict[str, Any]) -> bool:
-        cuts = row_cut_chain(row)
-        lengths = matcher.get("lengths")
-        accepted_lengths = {int(value) for value in (lengths or ())}
-        if accepted_lengths and len(cuts) not in accepted_lengths:
-            return False
-        accepted_ids = {str(value) for value in matcher.get("stable_chain_ids") or ()}
-        if accepted_ids and not stable_chain_ids(row).intersection(accepted_ids):
-            return False
-        for raw_position, expected in (matcher.get("positions") or {}).items():
+    def observed_chain_identity(
+        row: Dict[str, Any], cuts: List[Dict[str, Any]]
+    ) -> tuple[Optional[str], bool, bool]:
+        """Return (canonical ID, invalid evidence, observation present)."""
+        replay = row.get("corpus_replay")
+        replay = replay if isinstance(replay, dict) else None
+        resolution_keys: Optional[List[Dict[str, Any]]] = None
+        observation_present = False
+        if replay is not None and "resolutions" in replay:
+            observation_present = True
+            resolutions = replay.get("resolutions")
+            if not isinstance(resolutions, list) or len(resolutions) != len(cuts):
+                return None, True, True
+            resolution_keys = []
+            for resolution in resolutions:
+                if (
+                    not isinstance(resolution, dict)
+                    or str(resolution.get("status") or "").lower() != "exact"
+                    or not isinstance(resolution.get("observed_key"), dict)
+                ):
+                    return None, True, True
+                resolution_keys.append(resolution["observed_key"])
+
+        cut_keys: Optional[List[Dict[str, Any]]] = None
+        if any("corpus_key" in cut for cut in cuts):
+            observation_present = True
+            if not all(isinstance(cut.get("corpus_key"), dict) for cut in cuts):
+                return None, True, True
+            cut_keys = [cut["corpus_key"] for cut in cuts]
+
+        keys = resolution_keys or cut_keys
+        if resolution_keys is not None and cut_keys is not None:
+            if [canonical(cut_identity(key)) for key in resolution_keys] != [
+                canonical(cut_identity(key)) for key in cut_keys
+            ]:
+                return None, True, True
+        if keys is None:
+            # A replay request is not an observed identity. Missing resolution
+            # evidence must not authorize either an ID match or a positional
+            # fallback.
+            if replay is not None and replay.get("entry_id"):
+                return None, True, True
+            return None, False, observation_present
+        if len(keys) != len(cuts) or not keys:
+            return None, True, True
+
+        for cut, key in zip(cuts, keys):
+            kind, _index = cut_kind_and_index(cut)
+            key_kind = operation_kind(key.get("kind"))
+            if kind not in ("", key_kind):
+                return None, True, True
+            target = key.get("target")
+            raw_address = cut.get("address", cut.get("fault_address"))
+            if isinstance(target, dict) and "address" in target and raw_address is not None:
+                try:
+                    cut_address = (
+                        int(raw_address, 0)
+                        if isinstance(raw_address, str)
+                        else int(raw_address)
+                    )
+                    if cut_address != int(target["address"]):
+                        return None, True, True
+                except (TypeError, ValueError):
+                    return None, True, True
+
+        canonical_id = entry_id(keys)
+        keyed_ids = {
+            value for value in declared_chain_ids(row) if value.startswith("chain-")
+        }
+        if keyed_ids and keyed_ids != {canonical_id}:
+            return None, True, True
+        return canonical_id, False, True
+
+    def positional_cut_chain_match(
+        cuts: List[Dict[str, Any]], matcher: Dict[str, Any]
+    ) -> bool:
+        positions = matcher.get("positions") or {}
+        if not positions:
+            return True
+        for raw_position, expected in positions.items():
             position = int(raw_position)
             if position >= len(cuts):
-                if accepted_lengths and len(cuts) in accepted_lengths:
+                lengths = matcher.get("lengths") or ()
+                if lengths and len(cuts) in {int(value) for value in lengths}:
                     continue
                 return False
             kind, index = cut_kind_and_index(cuts[position])
@@ -952,6 +1054,30 @@ def summarize_known_findings(
             ):
                 return False
         return True
+
+    def cut_chain_match(row: Dict[str, Any], matcher: Dict[str, Any]) -> bool:
+        cuts = row_cut_chain(row)
+        lengths = matcher.get("lengths")
+        accepted_lengths = {int(value) for value in (lengths or ())}
+        if accepted_lengths and len(cuts) not in accepted_lengths:
+            return False
+        accepted_ids = {str(value) for value in matcher.get("stable_chain_ids") or ()}
+        observed_id, invalid_identity, observation_present = (
+            observed_chain_identity(row, cuts)
+        )
+        if invalid_identity:
+            return False
+        if accepted_ids:
+            if observed_id is not None:
+                # Verified key identity is authoritative and intentionally
+                # survives operation-index drift.
+                return observed_id in accepted_ids
+            if observation_present:
+                return False
+            return bool(matcher.get("positions")) and positional_cut_chain_match(
+                cuts, matcher
+            )
+        return positional_cut_chain_match(cuts, matcher)
 
     def row_matches(item: Dict[str, Any], row: Dict[str, Any]) -> bool:
         codes: set[str] = set()
@@ -996,11 +1122,18 @@ def summarize_known_findings(
             expected = item.get("paths_" + stage) or {}
             if expected:
                 actual = stage_evidence(row, stage)
+                if actual["_conflicts"]:
+                    return False
                 for disposition in ("unchanged", "lost", "changed"):
                     if disposition not in expected:
                         continue
                     expected_paths = expected[disposition]
                     if isinstance(expected_paths, dict):
+                        if any(
+                            (disposition, str(path)) in actual["_missing_actual"]
+                            for path in expected_paths
+                        ):
+                            return False
                         if actual[disposition]["paths"] != {
                             str(value) for value in expected_paths
                         } or actual[disposition]["values"] != {
@@ -1018,7 +1151,8 @@ def summarize_known_findings(
         }:
             return False
         for stage, expected in (item.get("written_path_values") or {}).items():
-            if stage_written_values(row, stage) != {
+            actual_values, conflicts, missing_actual = stage_written_values(row, stage)
+            if conflicts or missing_actual or actual_values != {
                 str(path): canonical(value) for path, value in expected.items()
             }:
                 return False

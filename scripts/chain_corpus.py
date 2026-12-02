@@ -597,6 +597,12 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         entry = active.get(entry_id_value)
         if entry is None:
             continue
+        if record.get("status") in {
+            "deferred", "budget_exhausted", "plan_requires_recovery_trace"
+        }:
+            # A replay budget made no complete observation for this entry.
+            # Keep its committed identity and all historical fields unchanged.
+            continue
         resolutions = copy.deepcopy(record.get("resolutions") or [])
         entry["last_resolution"] = resolutions
         if record.get("status") == "not_found":
@@ -819,6 +825,31 @@ def publish_deltas(
         for record in (delta.get("replay_records") or ())
         if isinstance(record, Mapping)
     }
+    invalid_deferred_records = [
+        {
+            "delta": delta_index,
+            "entry_id": str(record.get("entry_id") or ""),
+        }
+        for delta_index, delta in enumerate(deltas)
+        for record in (delta.get("replay_records") or ())
+        if isinstance(record, Mapping)
+        and record.get("status") == "deferred"
+        and record.get("reason") not in {
+            "replay_entry_limit", "replay_wall_time_limit"
+        }
+    ]
+    if invalid_deferred_records:
+        raise CorpusPublishRefused({
+            "status": "refused",
+            "added": [],
+            "retired": [],
+            "kept": [entry["id"] for entry in base["entries"]],
+            "refused": [{
+                "rule": "deferred_replay_manifest",
+                "records": invalid_deferred_records,
+                "reason": "deferred replay records require a recognized budget reason",
+            }],
+        })
     unlisted_entry_ids = sorted(
         entry["id"]
         for entry in base["entries"]
@@ -869,8 +900,12 @@ def publish_deltas(
             resolved_id = entry_id(resolved_keys)
             if resolved_id != old_id:
                 rekeyed_entry_ids[old_id] = resolved_id
-                for seed_id in _entry_seed_ids(old_entry):
-                    rekeyed_seeds[seed_id] = resolved_id
+                # Only an unresolved ordinal seed may move to the canonical
+                # key-derived ID. A keyed entry is already established history,
+                # even when it retains the seed purpose.
+                if old_entry.get("point_ids"):
+                    for seed_id in _entry_seed_ids(old_entry):
+                        rekeyed_seeds[seed_id] = resolved_id
 
     for chain_id in sorted(passed_history_ids - preserved_passed_ids):
         refusals.append({
@@ -887,11 +922,13 @@ def publish_deltas(
             continue
         resolved_id = rekeyed_entry_ids.get(chain_id)
         resolved = after.get(resolved_id or "")
-        if "seed" in protected_purposes and resolved is not None and set(
-            protected_purposes
-        ).issubset(
-            resolved.get("purposes") or ()
-        ):
+        ordinal_seed_resolution = bool(
+            entry.get("point_ids")
+            and protected_purposes == ["seed"]
+            and resolved is not None
+            and "seed" in (resolved.get("purposes") or ())
+        )
+        if ordinal_seed_resolution:
             continue
         refusals.append({
             "rule": "protected_purpose_history",
@@ -923,7 +960,7 @@ def publish_deltas(
     rekeyed_source_ids = {
         source_id
         for source_id, target_id in rekeyed_entry_ids.items()
-        if target_id in after and _entry_seed_ids(before[source_id])
+        if target_id in after and before[source_id].get("point_ids")
     }
     rekeyed_target_ids = {
         target_id for target_id in rekeyed_seeds.values() if target_id in after

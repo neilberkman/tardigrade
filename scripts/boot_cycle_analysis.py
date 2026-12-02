@@ -67,6 +67,12 @@ def cycle_has_unresolved_timeout(record):
     return outcome not in _CONCRETE_TERMINAL_BOOT_OUTCOMES
 
 
+def cycle_has_concrete_terminal_outcome(record):
+    """Return whether a cycle contains a judged terminal boot observation."""
+    outcome = str(record.get("boot_outcome") or "").strip().lower()
+    return outcome in _CONCRETE_TERMINAL_BOOT_OUTCOMES
+
+
 def cycle_has_infrastructure_error(record):
     """Return whether a required boot cycle ended in infrastructure failure."""
     outcome = str(record.get("boot_outcome") or "").strip().lower()

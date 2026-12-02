@@ -1604,16 +1604,28 @@ class RecoveryStateExplorer(object):
         started = self.budget.clock()
         replay_boots_before = self.budget.booted
         records = self.summary["corpus"]["records"]
+
+        def defer_entries(entries, reason):
+            for deferred in entries:
+                records.append({
+                    "entry_id": str(deferred.get("id") or ""),
+                    "status": "deferred",
+                    "reason": str(reason),
+                })
+                self.summary["corpus"]["entries_deferred"] += 1
+
         for entry_ordinal, entry in enumerate(self.corpus_entries):
             if entry_ordinal >= self.corpus_replay_max_entries:
-                self.summary["corpus"]["entries_deferred"] += 1
-                continue
+                defer_entries(
+                    self.corpus_entries[entry_ordinal:], "replay_entry_limit"
+                )
+                break
             if (
                 self.corpus_replay_max_wall_time_s is not None
                 and self.budget.clock() - started >= self.corpus_replay_max_wall_time_s
             ):
-                self.summary["corpus"]["entries_deferred"] += (
-                    len(self.corpus_entries) - entry_ordinal
+                defer_entries(
+                    self.corpus_entries[entry_ordinal:], "replay_wall_time_limit"
                 )
                 break
             expected_cuts = len(entry.get("keys") or entry.get("point_ids") or ())
@@ -1667,9 +1679,7 @@ class RecoveryStateExplorer(object):
                     elapsed_s = self.budget.clock() - started
                     if not self.budget.work_fits("boot", self.corpus_replay_max_wall_time_s - elapsed_s):
                         record["status"] = "budget_exhausted"
-                        self.summary["corpus"]["entries_deferred"] += (
-                            len(self.corpus_entries) - entry_ordinal
-                        )
+                        self.summary["corpus"]["entries_deferred"] += 1
                         break
                 final_result, operations, trace_base = self._corpus_boot(
                     candidate, chain, operation
@@ -1684,6 +1694,10 @@ class RecoveryStateExplorer(object):
                 self.summary["corpus"]["entries_replayed"] += 1
             records.append(record)
             if record["status"] == "budget_exhausted":
+                defer_entries(
+                    self.corpus_entries[entry_ordinal + 1:],
+                    "replay_wall_time_limit",
+                )
                 break
         replay_boots = self.budget.booted - replay_boots_before
         self.summary["corpus"]["replay_boots"] = replay_boots

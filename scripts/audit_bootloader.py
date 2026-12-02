@@ -3154,6 +3154,17 @@ def _main_single() -> int:
                 )
                 if mode is not None
             }
+        fault_sweep = profile.fault_sweep
+        configured_point_overrides = (
+            getattr(fault_sweep, "torn_word_overrides", {})
+            if getattr(fault_sweep, "torn_word_explicit", False)
+            else getattr(fault_sweep, "mram_torn_word_overrides", {})
+        ) or {}
+        for (operation_kind, point), mode in configured_point_overrides.items():
+            point_mode_map[
+                "{}:{}".format(str(operation_kind), int(point))
+            ] = str(mode)
+        if point_mode_map:
             encoded_point_modes = base64.b64encode(
                 json.dumps(
                     point_mode_map, sort_keys=True, separators=(",", ":")

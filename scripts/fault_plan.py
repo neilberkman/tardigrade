@@ -869,6 +869,19 @@ def build_fault_plan(
     pinned_operation_cuts = set(mode_overrides)
     planned_distinct_modes: Optional[Dict[Tuple[str, int], str]] = None
 
+    def quick_subset_with_pins(points: List[int], operation_kind: str) -> List[int]:
+        """Apply quick sampling without discarding in-range torn-mode pins."""
+        if len(points) <= 3:
+            return list(points)
+        selected = set(quick_subset(points))
+        point_set = set(points)
+        selected.update(
+            int(point)
+            for kind, point in pinned_operation_cuts
+            if str(kind) == operation_kind and int(point) in point_set
+        )
+        return [point for point in points if point in selected]
+
     def planned_modes_for_candidates(
         candidate_writes: Optional[set[int]],
         candidate_erases: Optional[set[int]],
@@ -1203,7 +1216,7 @@ def build_fault_plan(
             fault_points = []
 
     if quick and not quick_use_heuristic:
-        fault_points = quick_subset(fault_points)
+        fault_points = quick_subset_with_pins(fault_points, "program")
     if max_cuts is not None and len(fault_points) > max_cuts:
         fault_points = [
             point
@@ -1437,7 +1450,7 @@ def build_fault_plan(
                     fault_end=fault_end,
                 )
             if quick and not quick_use_heuristic:
-                erase_fps = quick_subset(erase_fps)
+                erase_fps = quick_subset_with_pins(erase_fps, "erase")
             if max_cuts is not None and len(erase_fps) > max_cuts:
                 erase_fps = [
                     point

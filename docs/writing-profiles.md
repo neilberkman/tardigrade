@@ -1933,6 +1933,8 @@ gap restarts after every delivery. The idle hook is removed while the head
 frame awaits its `response_predicate`; `stimulus.observe_response(...)`
 reinstalls it when the next frame becomes eligible. With a tick-counter symbol,
 repeated idle-hook hits during one scheduler tick do not advance `quiet_gap`.
+Quiet ticks accumulated while the line is idle before `not_before_tick` count
+toward that gap; the earliest tick and quiet interval are independent gates.
 The scheduler-state symbol gates delivery until its value is nonzero. Either
 default can be overridden per frame with `tick_counter` or `scheduler_gate`;
 `scheduler_running_value` selects a value other than nonzero.
@@ -1943,6 +1945,10 @@ the firmware requests a reset from inside `RunFor`, and sets
 observed from the machine even on platforms without `powerDomain`. Symbol
 resolution is retried after setup scripts run, so those scripts may load the
 ELF that defines `firmware_reset_symbol`.
+Response predicates match only frames delivered in the current boot. A reply
+after reset cannot complete a request from the retired boot. A boot-cycle hook
+runs before the machine reset, but frames it queues for the published next
+cycle remain held until that reset completes.
 
 Queues, reports, observed boot indexes, `stimulus.once()` keys, and setup-once
 bookkeeping belong to one independent emulated machine boot tree. They are
@@ -2461,6 +2467,11 @@ Selection is applied independently to the write and erase domains named by
 erase-only search. Address ranges restrict recovery operations that may become
 later cuts. Operations outside the ranges still update the computed prefix, so
 later states remain exact.
+Operation-qualified torn-word overrides are authoritative for both distinct
+first-cut reduction and the subsequent interrupted-operation application.
+When `--quick` and `--max-cuts` are combined, in-range override points are
+reserved before the cap sampler runs; the command refuses a cap too small for
+the required operation edges and pins.
 
 Recovery candidates use `phase2_fault.fault_types`: `power_loss` selects
 program operations and `interrupted_erase` selects erase operations. A traced
@@ -4212,8 +4223,14 @@ possibly disjoint ranges. A position can use the compact
 `program: [[2, 8], [12, 14]]` form shown above or the explicit
 `operation_kind` plus `ranges` form. A position list is also accepted, where
 the list index is the cut position. `stable_chain_ids` matches
-`corpus_replay.entry_id`; use it when an exact replayed chain must keep matching
-after operation ordinals move.
+the canonical ID derived from the ordered observed corpus keys, not the
+requested replay ID. Every replay resolution must be exact, the observed key
+kind and target must agree with its cut, and any declared keyed ID must agree
+with the derived ID. The key identity excludes the ordinal hint, so an exact
+replay keeps matching when operation indices move. Approximate, incomplete, or
+contradictory evidence is rejected. When a row has no replay identity evidence,
+the positional constraints are the fallback; an approximate replay never
+falls back to positions.
 
 Path matchers are exact per disposition. A list such as
 `lost: ["record[0]"]` matches path names only. A mapping such as
@@ -4224,6 +4241,9 @@ uses raw `write_log` values. The older list-valued `written_values` matcher is
 retained for profiles that intentionally aggregate unqualified values from
 semantic evidence and the raw write log. `boot_outcomes` is the ordered outcome
 for every cycle, or it can map zero-based cycle indices to required outcomes.
+Duplicate observations of one stage and path must agree. Missing `actual` is
+different from an explicit `actual: null`, and neither is treated as an absent
+path; conflicting or value-less evidence cannot satisfy an exact value map.
 
 For invariant-driven classification, put structured evidence in
 `invariant_violations[*].details` using this convention:
@@ -4450,6 +4470,11 @@ Infrastructure errors remain point-wide. If any required boot cycle ends in an
 infrastructure error, including a follow-up after a concrete initial result,
 the point counts in `infrastructure_error`, not `evaluated` or `issues`, and
 the campaign remains incomplete.
+An unresolved cycle-0 budget remains labeled `effective_outcome: timeout` and
+`error_kind: timeout` even when the row also retains independent infrastructure
+evidence. Conversely, a later timeout receives the judged follow-up exemption
+only when cycle 0 contains a concrete terminal observation; missing and
+`unknown` initial outcomes remain incomplete timeout points.
 
 The compatibility fields `total_fault_points`, `bricks`, `issue_points`, and
 `brick_rate` remain under `summary.runtime_sweep`. They count only the main

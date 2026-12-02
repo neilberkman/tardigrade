@@ -75,16 +75,13 @@ def test_tick_counter_and_scheduler_gate_control_delivery() -> None:
     idle()  # Repeated hits in one tick do not advance the gap.
     values["ticks"] = 11
     idle()
-    assert delivered == []
-    values["ticks"] = 12
-    idle()
 
     assert delivered == [b"request"]
     assert len(removed) == 1  # Response callbacks do not need the idle hook.
     assert api.observe_response(b"ok") == [1]
     assert len(removed) == 1
     event = api.report()[0]
-    assert event["delivered_at_tick"] == 12
+    assert event["delivered_at_tick"] == 11
     assert event["tick_counter"] == "ticks"
 
 
@@ -132,10 +129,55 @@ def test_multiple_frames_are_fifo_and_restart_the_inter_frame_gap() -> None:
     idle()  # A repeated hit at tick 7 cannot consume the next frame's gap.
     values["ticks"] = 8
     idle()
-    assert delivered == [b"first"]
-    values["ticks"] = 9
-    idle()
     assert delivered == [b"first", b"second"]
+
+
+def test_quiet_time_before_deadline_counts_only_while_line_is_idle() -> None:
+    values = {"ticks": 6, "idle": True}
+    delivered: list[bytes] = []
+    installed: list[object] = []
+
+    def install(_symbol, callback):
+        installed.append(callback)
+        return callback
+
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=install,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+        symbol_value_reader=values.__getitem__,
+    )
+    api.queue_frame(
+        "uart", b"continuous", idle_symbol="idle", quiet_gap=3,
+        tick_counter="ticks", not_before_tick=10,
+        line_idle=lambda: values["idle"],
+    )
+    callback = installed[-1]
+    callback()
+    values["ticks"] = 9
+    callback()
+    values["ticks"] = 10
+    callback()
+    assert delivered == [b"continuous"]
+
+    values.update(ticks=7, idle=False)
+    api.queue_frame(
+        "uart", b"late-idle", idle_symbol="idle", quiet_gap=3,
+        tick_counter="ticks", not_before_tick=10,
+        line_idle=lambda: values["idle"],
+    )
+    callback = installed[-1]
+    callback()
+    values.update(ticks=9, idle=True)
+    callback()
+    values["ticks"] = 10
+    callback()
+    assert delivered == [b"continuous"]
+    values["ticks"] = 12
+    callback()
+    assert delivered == [b"continuous", b"late-idle"]
 
 
 def test_response_wait_removes_hook_and_reinstalls_it_for_next_frame() -> None:
@@ -251,6 +293,72 @@ def test_unpaced_next_boot_frame_waits_for_reset_completion() -> None:
     api.after_machine_reset()
     assert delivered == [b"after"]
     assert api.reset_pending is False
+
+
+def test_response_matching_is_scoped_to_the_originating_boot() -> None:
+    current = {"boot": 0}
+    delivered: list[bytes] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: current["boot"],
+        reset_kind_provider=lambda: "warm" if current["boot"] else "power_on",
+    )
+    first = api.queue_frame(
+        "uart", b"first", response_predicate=lambda value: value == b"ack"
+    )
+    api.begin_machine_reset()
+    current["boot"] = 1
+    second = api.queue_frame(
+        "uart", b"second", response_predicate=lambda value: value == b"ack"
+    )
+    assert delivered == [b"first"]
+    api.after_machine_reset()
+    assert delivered == [b"first", b"second"]
+
+    assert api.observe_response(b"ack") == [second]
+    assert first != second
+    assert [
+        event["id"] for event in api.report(boot_index=1)
+        if event["status"] == "response_matched"
+    ] == [second]
+
+
+def test_pre_reset_hook_queue_cannot_deliver_into_the_outgoing_boot() -> None:
+    role = {"cycle": 0}
+    delivered: list[tuple[int, bytes]] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: (
+            lambda frame: delivered.append((role["cycle"], frame))
+        ),
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: role["cycle"],
+        reset_kind_provider=lambda: "warm" if role["cycle"] else "power_on",
+    )
+
+    api.begin_machine_reset()
+    role["cycle"] = 1  # The follow-up role is published before its hook runs.
+    api.queue_frame("uart", b"new-boot")
+    assert delivered == []
+    api.after_machine_reset()
+    assert delivered == [(1, b"new-boot")]
+
+
+def test_followup_runner_marks_transition_before_role_and_hook() -> None:
+    source = RUNTIME.read_text(encoding="utf-8")
+    block = source.split(
+        "def _continue_followup_boot_cycles(", 1
+    )[1].split("\ndef run_followup_boot_cycles(", 1)[0]
+
+    begin = block.index("_stimulus_api.begin_machine_reset()")
+    publish_role = block.index("_set_role_fn(\n", begin)
+    hook = block.index("run_boot_cycle_hook(cycle_index, cycle_records)", publish_role)
+    reset = block.index("restore_flash_and_boot(current_flash)", hook)
+    complete = block.index("_stimulus_api.after_machine_reset()", reset)
+
+    assert begin < publish_role < hook < reset < complete
 
 
 def test_clear_resets_observed_boot_index_for_a_new_boot_tree() -> None:

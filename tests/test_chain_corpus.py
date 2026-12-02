@@ -289,6 +289,72 @@ def test_publish_reports_rekeyed_seed_apart_from_new_chains():
     assert report["retired"] == []
 
 
+@pytest.mark.parametrize("purposes", [["seed"], ["seed", "boundary"]])
+def test_publish_never_rekeys_an_established_keyed_seed(purposes):
+    original = corpus_entry(
+        key_chain(function="established_seed", indices=(1,)),
+        purposes=purposes,
+    )
+    base = dict(empty_corpus(), entries=[original])
+    resolved_keys = key_chain(function="different_callers", indices=(1,))
+    replay = row(resolved_keys, entry=original["id"])
+    record = {
+        "entry_id": original["id"],
+        "status": "replayed",
+        "resolved_keys": resolved_keys,
+        "resolutions": [{
+            "status": "approximate",
+            "observed_key": resolved_keys[0],
+            "differences": ["call_chain"],
+        }],
+    }
+
+    with pytest.raises(CorpusPublishRefused) as refused:
+        publish_deltas(base, [make_delta(base, [replay], [record])])
+
+    report = refused.value.report
+    assert report["retired"] == [original["id"]]
+    assert report["added"] == [entry_id(resolved_keys)]
+    assert report["refused"] == [{
+        "rule": "protected_purpose_history",
+        "entry_id": original["id"],
+        "purposes": sorted(purposes),
+        "reason": "merge would retire or remove a protected corpus chain",
+    }]
+
+
+def test_publish_preserves_explicitly_deferred_entries() -> None:
+    entries = [
+        corpus_entry(key_chain(function="first", indices=(1,))),
+        corpus_entry(key_chain(function="second", indices=(2,))),
+    ]
+    entries[1]["signature"] = {
+        "outcome": "hard_fault", "issue_reasons": ["fault_exception"]
+    }
+    base = dict(empty_corpus(), entries=entries)
+    records = [
+        {
+            "entry_id": entries[0]["id"],
+            "status": "budget_exhausted",
+            "resolutions": [{"status": "exact"}],
+        },
+        {
+            "entry_id": entries[1]["id"],
+            "status": "deferred",
+            "reason": "replay_entry_limit",
+        },
+    ]
+
+    merged, report = publish_deltas(base, [make_delta(base, [], records)])
+
+    assert {entry["id"]: entry for entry in merged["entries"]} == {
+        entry["id"]: entry for entry in base["entries"]
+    }
+    assert merged["retired"] == base["retired"]
+    assert report["status"] == "published"
+    assert report["kept"] == sorted(entry["id"] for entry in entries)
+
+
 def test_publish_refuses_completed_rekey_of_boundary_entry():
     boundary = corpus_entry(
         key_chain(function="old_boundary", indices=(1,)),
