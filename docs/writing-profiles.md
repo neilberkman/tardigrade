@@ -1949,13 +1949,21 @@ Response predicates match only frames delivered in the current boot. A reply
 after reset cannot complete a request from the retired boot. A boot-cycle hook
 runs before the machine reset, but frames it queues for the published next
 cycle remain held until recovery setup, persistent-memory restoration, profile
-setup, and boot-entry priming complete. Every machine reset advances an
-internal monotonic boot identity, including a follow-up reset after firmware
-already reset within the prior cycle. Paced hooks are installed only after the
-new or snapshot-restored CPU is active, so cached hook tokens never refer to
-the outgoing machine. In a Python boot-cycle hook, `next_cycle_index` remains
-the logical campaign cycle while `boot_index` is this monotonic physical boot
-identity; pass `boot_index` to queued frames that set an explicit boot target.
+setup, and boot-entry priming complete. The hold covers direct pumps and reset
+generation changes during both ordinary and snapshot recovery, and a setup
+exception releases the hold without delivering queued data. Snapshot loads
+detach the old machine observer and firmware-reset symbol hooks before
+replacement and resolve both again on the new machine. Every machine reset
+advances an internal monotonic boot identity, including a follow-up reset after
+firmware already reset within the prior cycle. Paced hooks are installed only
+after the new or snapshot-restored CPU is active, so cached hook tokens never
+refer to the outgoing machine. In a Python boot-cycle hook, `next_cycle_index`
+remains the logical campaign cycle while `boot_index` is this monotonic physical
+boot identity; pass `boot_index` to queued frames that set an explicit boot
+target.
+Each logical cycle record drains all stimulus events since the preceding
+record, including events on both sides of an in-cycle physical reset, and
+records the half-open indices in `stimulus_event_bounds` (`start`, `end`).
 
 Queues, reports, observed boot indexes, `stimulus.once()` keys, and setup-once
 bookkeeping belong to one independent emulated machine boot tree. They are

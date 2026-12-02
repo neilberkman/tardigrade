@@ -15,7 +15,7 @@ from collections import defaultdict, deque
 
 from recovery_trace_comparison import RecoveryTraceMismatch
 from recovery_checkpoint import SnapshotWriter, restore_snapshots, validate_checkpoint
-from chain_keys import TraceKeys, canonical
+from chain_keys import TraceKeys, canonical, entry_id as chain_entry_id
 from recovery_state import (
     normalize_trace,
     apply_completed_operation,
@@ -1684,9 +1684,28 @@ class RecoveryStateExplorer(object):
                 final_result, operations, trace_base = self._corpus_boot(
                     candidate, chain, operation
                 )
+                # Every physical replay boot carries its configured prefix
+                # identity and accumulated resolution evidence. Without this,
+                # intermediate rows look like live exploration and can
+                # incorrectly use positional matching.
+                prefix_resolutions = copy.deepcopy(record["resolutions"])
+                prefix_keys = copy.deepcopy(record["resolved_keys"])
+                configured_prefix = (entry.get("keys") or ())[:cut_index + 1]
+                final_result["corpus_replay"] = {
+                    "entry_id": record["entry_id"],
+                    "prefix_entry_id": chain_entry_id(
+                        configured_prefix or prefix_keys
+                    ),
+                    "previous_outcome": entry.get("last_outcome"),
+                    "previous_signature": copy.deepcopy(entry.get("signature")),
+                    "resolutions": prefix_resolutions,
+                }
             if record["status"] == "replayed" and final_result is not None:
                 final_result["corpus_replay"] = {
                     "entry_id": record["entry_id"],
+                    "prefix_entry_id": chain_entry_id(
+                        (entry.get("keys") or record["resolved_keys"])
+                    ),
                     "previous_outcome": entry.get("last_outcome"),
                     "previous_signature": copy.deepcopy(entry.get("signature")),
                     "resolutions": copy.deepcopy(record["resolutions"]),

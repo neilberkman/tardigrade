@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import recovery_search  # noqa: E402
+from chain_keys import entry_id  # noqa: E402
 from recovery_search import (  # noqa: E402
     RecoverySearchError,
     RecoveryStateExplorer,
@@ -544,6 +545,47 @@ def test_corpus_replay_resolves_shifted_operation_key_before_exploration(order):
     record = summary["corpus"]["records"][0]
     assert record["resolutions"][0]["status"] == "exact"
     assert record["resolved_keys"][0]["index_hint"] == 3
+
+
+def test_each_corpus_replay_boot_carries_configured_prefix_identity() -> None:
+    calibration, calibration_keys = _key_trace(
+        merge_operation_traces([_write(1, 0, 0x10)], []), ["first"]
+    )
+    recovery, recovery_keys = _key_trace(
+        merge_operation_traces([_write(2, 1, 0x20)], []), ["second"]
+    )
+    keys = calibration_keys + recovery_keys
+    source_id = entry_id(keys)
+
+    def boot(_state, _chain, generation):
+        return (
+            {"boot_outcome": "success", "signals": {}},
+            recovery if generation == 1 else (),
+        )
+
+    explorer = RecoveryStateExplorer(
+        PersistentState.from_bytes(b"\xff\xff", base_address=0x1000),
+        calibration,
+        first_cuts=(("write", 0),),
+        max_cuts=2,
+        max_new_states=1,
+        max_wall_time_s=30,
+        clock=lambda: 1.0,
+        boot_state=boot,
+        flash_base=0x1000,
+        corpus_entries=[{"id": source_id, "keys": keys}],
+        corpus_replay_max_entries=1,
+    )
+
+    results, _summary = explorer.run()
+    replay_rows = [row for row in results if row.get("corpus_replay_step")]
+
+    assert len(replay_rows) == 2
+    for index, row in enumerate(replay_rows, 1):
+        replay = row["corpus_replay"]
+        assert replay["entry_id"] == source_id
+        assert replay["prefix_entry_id"] == entry_id(keys[:index])
+        assert len(replay["resolutions"]) == index
 
 
 def test_plan_only_resolves_corpus_entry_without_booting_it():

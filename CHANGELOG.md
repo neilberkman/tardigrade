@@ -205,6 +205,17 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Intermediate corpus-replay rows now carry their configured prefix identity
+  and accumulated resolution evidence, so known-finding classification never
+  mistakes them for exploration and requires exact evidence for stable-ID
+  acceptance. Delta merge and guarded publication also select the same
+  deterministic replay record, including when a completed replay follows a
+  missing or budget-limited result.
+- Recovery setup now holds stimulus delivery across every pump path, rebinds
+  reset observers and firmware symbol hooks after snapshot replacement, and
+  preserves explicit firmware-reset reasons. Unsolicited resets advance the
+  physical boot identity, while logical-cycle records retain stimulus events
+  from every physical boot with non-overlapping event bounds.
 - Result finalization preserves specific timeout and infrastructure error kinds;
   a timed-out follow-up no longer masks an independent infrastructure failure.
 - Known-finding replay identity now requires complete exact resolutions and

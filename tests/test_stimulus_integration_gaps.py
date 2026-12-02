@@ -454,7 +454,7 @@ def test_followup_runner_marks_transition_before_role_and_hook() -> None:
     cycle_record = source.split("def build_cycle_record(", 1)[1].split(
         "\ndef _boot_followup_cycle(", 1
     )[0]
-    assert "boot_index=int(_stimulus_api.boot_index)" in cycle_record
+    assert "_stimulus_api.drain_report()" in cycle_record
 
 
 def _run_restore_flash_and_boot(snapshot: bool, *, fail_setup: bool = False):
@@ -559,6 +559,76 @@ def test_restore_clears_stimulus_deferral_when_recovery_setup_raises() -> None:
 
     assert namespace["_defer_stimulus_after_machine_reset"] is False
     assert events == []
+
+
+def test_restore_delivery_hold_survives_generation_advance_and_all_pump_paths() -> None:
+    generation = {"value": 0}
+    delivered: list[bytes] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+        reset_generation_provider=lambda: generation["value"],
+    )
+
+    def restore_contents(_saved_flash):
+        generation["value"] += 1
+        api.queue_frame("uart", b"setup-frame", boot_index=1)
+        assert api.pump(None) is None
+        assert api.after_machine_reset() is False
+        assert delivered == []
+
+    namespace = _runtime_nodes(
+        "restore_flash_and_boot",
+        globals_dict={
+            "stimulus": api,
+            "_restore_flash_and_boot_contents": restore_contents,
+        },
+    )
+
+    api.begin_machine_reset()
+    api.queue_frame("uart", b"hook-frame", boot_index=1)
+    assert delivered == []
+    namespace["restore_flash_and_boot"](b"persistent")
+
+    assert delivered == [b"hook-frame", b"setup-frame"]
+    assert api.reset_pending is False
+
+
+def test_restore_exception_releases_delivery_hold_without_delivering() -> None:
+    generation = {"value": 0}
+    delivered: list[bytes] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+        reset_generation_provider=lambda: generation["value"],
+    )
+
+    def fail_restore(_saved_flash):
+        api.begin_machine_reset()
+        generation["value"] += 1
+        api.queue_frame("uart", b"after-failure", boot_index=1)
+        raise RuntimeError("setup failed")
+
+    namespace = _runtime_nodes(
+        "restore_flash_and_boot",
+        globals_dict={
+            "stimulus": api,
+            "_restore_flash_and_boot_contents": fail_restore,
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="setup failed"):
+        namespace["restore_flash_and_boot"](b"persistent")
+
+    assert delivered == []
+    assert api.after_machine_reset() is True
+    assert delivered == [b"after-failure"]
 
 
 def test_clear_resets_observed_boot_index_for_a_new_boot_tree() -> None:
@@ -712,6 +782,198 @@ def test_machine_reset_observation_completes_pending_stimulus_reset() -> None:
     ns["_stimulus_machine_reset_observed"]()
 
     assert events == ["complete"]
+
+
+def test_unsolicited_machine_reset_advances_boot_and_isolates_responses() -> None:
+    delivered: list[bytes] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "warm",
+    )
+    first = api.queue_frame(
+        "uart", b"first", response_predicate=lambda response: response == b"ack"
+    )
+    second = api.queue_frame(
+        "uart", b"second", boot_index=1,
+        response_predicate=lambda response: response == b"ack",
+    )
+    namespace = _runtime_nodes(
+        "_stimulus_machine_reset_observed", globals_dict={"stimulus": api}
+    )
+
+    namespace["_stimulus_machine_reset_observed"]()
+
+    assert api.boot_index == 1
+    assert delivered == [b"first", b"second"]
+    assert api.observe_response(b"ack") == [second]
+    assert first != second
+
+
+def test_explicit_firmware_reset_kind_survives_stale_provider() -> None:
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: None,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+
+    api.observe_reset("firmware_requested")
+    api.after_machine_reset()
+
+    assert api.previous_reset_kind == "firmware_requested"
+
+
+def test_snapshot_load_rebinds_reset_observer_and_firmware_hook() -> None:
+    events: list[str] = []
+
+    class EventSource:
+        def __init__(self):
+            self.handlers = []
+
+        def __iadd__(self, callback):
+            self.handlers.append(callback)
+            return self
+
+        def __isub__(self, callback):
+            self.handlers.remove(callback)
+            return self
+
+        def fire(self, machine):
+            for callback in list(self.handlers):
+                callback(machine)
+
+    class Machine:
+        def __init__(self, name):
+            self.name = name
+            self.MachineReset = EventSource()
+            self.firmware_callbacks = []
+
+    old_machine = Machine("old")
+    new_machine = Machine("new")
+
+    class Monitor:
+        Machine = old_machine
+
+        def Parse(self, command):
+            events.append(command)
+            if command.startswith("Load @"):
+                self.Machine = new_machine
+
+    monitor = Monitor()
+
+    class API:
+        reset_pending = False
+
+        def before_machine_reset(self):
+            events.append("before")
+
+        def after_machine_reset(self):
+            events.append("after")
+            self.reset_pending = False
+
+        def begin_machine_reset(self):
+            events.append("begin")
+            self.reset_pending = True
+
+        def observe_reset(self, kind):
+            events.append("observe:" + kind)
+            self.reset_pending = True
+            return 1
+
+    api = API()
+
+    def install_symbol(_symbol, callback):
+        token = (monitor.Machine, callback)
+        monitor.Machine.firmware_callbacks.append(callback)
+        return [token]
+
+    def remove_symbol(tokens):
+        for machine, callback in tokens:
+            machine.firmware_callbacks.remove(callback)
+
+    namespace = _runtime_nodes(
+        "_firmware_requested_reset",
+        "_stimulus_machine_reset_observed",
+        "_install_stimulus_machine_reset_hook",
+        "_remove_stimulus_machine_reset_hook",
+        "_install_firmware_reset_hook",
+        "_remove_tardigrade_boot_hooks",
+        "_restore_tardigrade_boot_hooks",
+        "load_machine_snapshot",
+        globals_dict={
+            "monitor": monitor,
+            "stimulus": api,
+            "firmware_reset_symbol": "request_reset",
+            "_install_stimulus_symbol_hook": install_symbol,
+            "_remove_stimulus_symbol_hook": remove_symbol,
+            "_firmware_reset_hook_tokens": [],
+            "_stimulus_machine_reset_delegate": None,
+            "_stimulus_machine_reset_source": None,
+            "_machine_selector": "new",
+            "refresh_runtime_handles": lambda: events.append("refresh"),
+            "log": events.append,
+            "_next_reset_kind": "power_loss",
+            "_current_boot_reset_kind": "power_on",
+        },
+    )
+    assert namespace["_install_stimulus_machine_reset_hook"]() is True
+    assert namespace["_install_firmware_reset_hook"]() is True
+
+    namespace["load_machine_snapshot"]("recovery.save")
+
+    assert old_machine.MachineReset.handlers == []
+    assert old_machine.firmware_callbacks == []
+    assert len(new_machine.MachineReset.handlers) == 1
+    assert len(new_machine.firmware_callbacks) == 1
+    before_old_fire = list(events)
+    old_machine.MachineReset.fire(old_machine)
+    assert events == before_old_fire
+
+    new_machine.firmware_callbacks[0]()
+    new_machine.MachineReset.fire(new_machine)
+    assert events[-2:] == ["observe:firmware_requested", "after"]
+    assert "refresh" in events
+
+
+def test_cycle_record_drains_stimulus_across_physical_boots_without_leakage() -> None:
+    delivered: list[bytes] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "warm",
+    )
+    api.queue_frame("uart", b"before-reset")
+    api.observe_reset("firmware_requested")
+    api.after_machine_reset()
+    api.queue_frame("uart", b"after-reset")
+    namespace = _runtime_nodes(
+        "build_cycle_record",
+        globals_dict={
+            "stimulus": api,
+            "collect_semantic_state": lambda _context: None,
+            "_current_boot_reset_kind": "firmware_requested",
+        },
+    )
+
+    first = namespace["build_cycle_record"](0, "success", "a", {})
+    api.queue_frame("uart", b"next-cycle")
+    second = namespace["build_cycle_record"](1, "success", "a", {})
+
+    assert [event["boot_index"] for event in first["stimulus"]] == [0, 1]
+    assert first["stimulus_event_bounds"] == {"start": 0, "end": 2}
+    assert [event["frame_hex"] for event in first["stimulus"]] == [
+        "6265666f72652d7265736574", "61667465722d7265736574"
+    ]
+    assert second["stimulus_event_bounds"] == {"start": 2, "end": 3}
+    assert [event["frame_hex"] for event in second["stimulus"]] == [
+        "6e6578742d6379636c65"
+    ]
 
 
 def test_firmware_reset_symbol_resolution_can_be_deferred_and_retried() -> None:

@@ -355,10 +355,12 @@ def test_publish_preserves_explicitly_deferred_entries() -> None:
     assert report["kept"] == sorted(entry["id"] for entry in entries)
 
 
-@pytest.mark.parametrize("incomplete_status", ["deferred", "budget_exhausted"])
+@pytest.mark.parametrize(
+    "superseded_status", ["deferred", "budget_exhausted", "not_found"]
+)
 @pytest.mark.parametrize("reverse", [False, True])
-def test_real_replay_supersedes_incomplete_record_across_deltas(
-    incomplete_status, reverse
+def test_completed_replay_supersedes_weaker_record_across_deltas(
+    superseded_status, reverse
 ) -> None:
     seed = seed_entry("w[1]")
     base = dict(empty_corpus(), entries=[seed])
@@ -370,27 +372,56 @@ def test_real_replay_supersedes_incomplete_record_across_deltas(
         "resolved_keys": resolved_keys,
         "resolutions": [{"status": "exact"}],
     }
-    incomplete_record = {
+    weaker_record = {
         "entry_id": seed["id"],
-        "status": incomplete_status,
+        "status": superseded_status,
     }
-    if incomplete_status == "deferred":
-        incomplete_record["reason"] = "replay_entry_limit"
+    if superseded_status == "deferred":
+        weaker_record["reason"] = "replay_entry_limit"
     deltas = [
-        make_delta(base, [], [incomplete_record]),
+        make_delta(base, [], [weaker_record]),
         make_delta(base, [replay], [real_record]),
     ]
     if reverse:
         deltas.reverse()
 
+    merged_directly, _ = merge_deltas(deltas)
     merged, report = publish_deltas(base, deltas)
 
     resolved_id = entry_id(resolved_keys)
+    assert merged_directly == merged
     assert [entry["id"] for entry in merged["entries"]] == [resolved_id]
     assert report["status"] == "published"
     assert report["rekeyed_seeds"] == [{
         "seed_id": seed["id"], "entry_id": resolved_id,
     }]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_delta_merge_rejects_conflicting_completed_replays(reverse) -> None:
+    seed = seed_entry("w[1]")
+    base = dict(empty_corpus(), entries=[seed])
+    first_keys = key_chain(function="first_resolution", indices=(1,))
+    second_keys = key_chain(function="second_resolution", indices=(1,))
+    deltas = [
+        make_delta(base, [], [{
+            "entry_id": seed["id"],
+            "status": "replayed",
+            "resolved_keys": first_keys,
+            "resolutions": [{"status": "exact"}],
+        }]),
+        make_delta(base, [], [{
+            "entry_id": seed["id"],
+            "status": "replayed",
+            "resolved_keys": second_keys,
+            "resolutions": [{"status": "exact"}],
+        }]),
+    ]
+    if reverse:
+        deltas.reverse()
+
+    with pytest.raises(ChainCorpusError, match="conflicting completed replay"):
+        merge_deltas(deltas)
 
 
 def test_publish_refuses_completed_rekey_of_boundary_entry():

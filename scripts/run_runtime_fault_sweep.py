@@ -3885,11 +3885,17 @@ def _firmware_requested_reset(_cpu=None, _address=None):
 def _stimulus_machine_reset_observed(_machine=None):
     """Complete an in-RunFor reset even when no powerDomain is present."""
     _stimulus_api = globals().get('stimulus')
+    if _stimulus_api is None:
+        return
     if (
-        _stimulus_api is not None
-        and bool(getattr(_stimulus_api, 'reset_pending', False))
-        and hasattr(_stimulus_api, 'after_machine_reset')
+        not bool(getattr(_stimulus_api, 'reset_pending', False))
+        and hasattr(_stimulus_api, 'begin_machine_reset')
     ):
+        # A machine event without the firmware symbol hook is still a new
+        # physical boot. Mark it pending before completion so boot-scoped
+        # responses and queued frames cannot cross the reset boundary.
+        _stimulus_api.begin_machine_reset()
+    if hasattr(_stimulus_api, 'after_machine_reset'):
         _stimulus_api.after_machine_reset()
 
 
@@ -6219,9 +6225,18 @@ def build_cycle_record(cycle_index, boot_outcome, boot_slot, signals, stop_statu
     record['signals'].setdefault('reset_kind', _cycle_reset_kind)
     _stimulus_api = globals().get('stimulus')
     if _stimulus_api is not None:
-        _stimulus_events = _stimulus_api.report(
-            boot_index=int(_stimulus_api.boot_index)
-        )
+        if hasattr(_stimulus_api, 'drain_report'):
+            _stimulus_events, _stimulus_start, _stimulus_end = (
+                _stimulus_api.drain_report()
+            )
+            record['stimulus_event_bounds'] = {
+                'start': int(_stimulus_start),
+                'end': int(_stimulus_end),
+            }
+        else:
+            _stimulus_events = _stimulus_api.report(
+                boot_index=int(_stimulus_api.boot_index)
+            )
         if _stimulus_events:
             record['stimulus'] = _stimulus_events
     _get_role_fn = globals().get('get_boot_role')
@@ -9468,12 +9483,20 @@ def save_machine_snapshot(path):
 
 
 def load_machine_snapshot(path):
-    monitor.Parse('Load @{}'.format(path))
-    monitor.Parse('mach set {}'.format(_machine_selector))
-    refresh_runtime_handles()
-    _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
-    if callable(_enable_th_fn):
-        _enable_th_fn()
+    _remove_hooks_fn = globals().get('_remove_tardigrade_boot_hooks')
+    if callable(_remove_hooks_fn):
+        _remove_hooks_fn()
+    try:
+        monitor.Parse('Load @{}'.format(path))
+        monitor.Parse('mach set {}'.format(_machine_selector))
+        refresh_runtime_handles()
+        _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
+        if callable(_enable_th_fn):
+            _enable_th_fn()
+    finally:
+        _restore_hooks_fn = globals().get('_restore_tardigrade_boot_hooks')
+        if callable(_restore_hooks_fn):
+            _restore_hooks_fn()
 
 
 def restore_initial_flash_cache():
@@ -9816,12 +9839,21 @@ def _restore_flash_and_boot_contents(saved_flash):
 
 def restore_flash_and_boot(saved_flash):
     """Restore a recovery machine while holding stimulus until setup is complete."""
+    _stimulus_api = globals().get('stimulus')
+    _delivery_held = bool(
+        _stimulus_api is not None
+        and hasattr(_stimulus_api, 'hold_delivery')
+        and hasattr(_stimulus_api, 'release_delivery')
+    )
+    if _delivery_held:
+        _stimulus_api.hold_delivery()
     globals()['_defer_stimulus_after_machine_reset'] = True
     try:
         _restore_flash_and_boot_contents(saved_flash)
     finally:
         globals()['_defer_stimulus_after_machine_reset'] = False
-    _stimulus_api = globals().get('stimulus')
+        if _delivery_held:
+            _stimulus_api.release_delivery()
     if _stimulus_api is not None and hasattr(_stimulus_api, 'after_machine_reset'):
         _stimulus_api.after_machine_reset()
 

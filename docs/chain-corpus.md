@@ -201,7 +201,11 @@ Any refusal leaves `--output` unchanged and records its rule in the summary.
 The delta merge applies the same selection, deduplication, retention, and
 ordering as an unsharded run. If your profile overrides the limits, pass
 the same values as `--max-entries` and `--retain-not-found-runs` to
-`corpus merge`. Their CLI defaults are 1,000 and 3.
+`corpus merge`. Their CLI defaults are 1,000 and 3. Merge and guarded
+publication select one replay record per entry before applying either update
+or history checks. A complete replay outranks `not_found`, deferred, and
+budget-exhausted records regardless of delta order; contradictory complete
+key resolutions are rejected.
 
 ## Resuming a partial run
 
@@ -209,7 +213,13 @@ Continue with `--resume-state-search` and the same corpus configuration. A check
 
 ## Reproducing an entry
 
-The audit report attaches the corpus entry ID to each replayed live result. Use that ID anywhere a state selector is accepted:
+The audit report attaches the corpus entry ID to each replayed live result.
+Each intermediate replay boot also records `prefix_entry_id` for the configured
+key prefix and the accumulated resolution evidence observed so far.
+Known-finding matching therefore treats every prefix as replay evidence rather
+than allowing the positional fallback reserved for exploration, and accepts a
+stable ID only when that evidence is exact. Use the full entry ID anywhere a
+state selector is accepted:
 
 ```sh
 tardigrade debug --report results/nightly.json \
