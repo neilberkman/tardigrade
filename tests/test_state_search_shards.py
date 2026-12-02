@@ -279,6 +279,8 @@ def test_call_context_partition_matches_unsharded_state_set_for_static_orders(or
 
 @pytest.mark.parametrize("order", ["coverage_guided", "best_first"])
 def test_call_context_partition_rejects_dynamic_orders(order):
+    from merge_state_search import merge_reports
+
     with pytest.raises(ProfileError, match="requires.*breadth_first or write_site"):
         RecoveryStateSearchConfig(
             enabled=True,
@@ -304,6 +306,22 @@ def test_call_context_partition_rejects_dynamic_orders(order):
     )
     assert config.order == order
     assert model(0, count=2, order=order, explorer_only=True).order == order
+
+    reports = json.loads(json.dumps([
+        model(
+            index,
+            count=2,
+            shard_partition="call_context",
+            executable_byte=0x11,
+        )
+        for index in range(2)
+    ]))
+    for report in reports:
+        report["summary"]["runtime_sweep"]["recovery_state_search"][
+            "order"
+        ] = order
+    with pytest.raises(ValueError, match="requires breadth_first or write_site"):
+        merge_reports(reports)
 
 
 def test_call_context_partition_keeps_first_chain_key_for_collapsed_state():
@@ -414,6 +432,40 @@ def test_call_context_partition_combines_with_write_site_order():
     )
     assert merged["runtime_sweep_results"] == rows
     assert merged["summary"]["runtime_sweep"]["recovery_state_search"] == summary
+
+
+@pytest.mark.parametrize(
+    "shard_partition,executable_byte",
+    [("state_identity", None), ("call_context", 0x11)],
+)
+def test_budget_stopped_write_site_merge_reuses_peer_cross_checks(
+    shard_partition, executable_byte
+):
+    from merge_state_search import merge_reports
+
+    reports = [
+        model(
+            index,
+            limit=6,
+            count=2,
+            sample=1,
+            order="write_site",
+            shard_partition=shard_partition,
+            executable_byte=executable_byte,
+        )
+        for index in range(2)
+    ]
+
+    merged = merge_reports(reports)
+    summary = merged["summary"]["runtime_sweep"]["recovery_state_search"]
+    assert merged["state_search_merge"]["stopped_shards"] == {
+        0: "max_new_states",
+        1: "max_new_states",
+    }
+    assert summary["stopped_reason"] == "max_new_states"
+    assert summary["states_booted"] == 6
+    assert summary["cross_checks_run"] == 6
+    assert summary["cross_checks_passed"] == 6
 
 
 @pytest.mark.parametrize("count", [2, 4])

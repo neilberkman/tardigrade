@@ -211,6 +211,13 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Calibration-stop filtering no longer creates or caches an empty binary erase
+  trace when no erase survives the stop boundary. Header-only CSV exports stay
+  reusable, and stale binary and call-context companions are removed.
+- Budget-stopped `write_site` shard reports can reuse validated peer cross-check
+  evidence for the same persistent state and final trace cut. Offline report
+  merging also rejects call-context shards that claim a dynamic search order,
+  matching profile and live-explorer validation.
 - Call-context shard ownership now carries durable collapsed-state assignments
   into stopped-search frontier projection. Because shard-local boot feedback can
   reorder generation-one parents, call-context partitioning rejects

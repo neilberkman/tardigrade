@@ -8485,6 +8485,38 @@ def _write_calibration_call_context_file(path, text, kept_indices, label):
     return len(records)
 
 
+def _write_calibration_erase_trace_artifacts(
+    erase_trace_file, parsed_erases, erase_has_pc
+):
+    """Write retained erase rows and omit an empty binary companion."""
+    erase_trace_file_bin = (
+        erase_trace_file[:-4] + '.bin'
+        if erase_trace_file.endswith('.csv')
+        else erase_trace_file + '.bin'
+    )
+    with open(erase_trace_file, 'w') as ef:
+        ef.write(erase_trace_csv_header(has_pc=erase_has_pc) + '\n')
+        if parsed_erases:
+            with open(erase_trace_file_bin, 'wb') as efb:
+                for erase_idx, flash_off, writes_at, erase_sz, erase_pc in parsed_erases:
+                    if erase_has_pc:
+                        pc_str = fmt_u32(erase_pc) if erase_pc > 0 else ''
+                        ef.write('{},{},{},{},{}\n'.format(
+                            erase_idx, flash_off, writes_at, erase_sz, pc_str
+                        ))
+                    else:
+                        ef.write('{},{},{},{}\n'.format(
+                            erase_idx, flash_off, writes_at, erase_sz
+                        ))
+                    efb.write(struct.pack('<III', writes_at, flash_off, erase_sz))
+        elif os.path.exists(erase_trace_file_bin):
+            os.unlink(erase_trace_file_bin)
+    return (
+        erase_trace_file_bin if parsed_erases else None,
+        len(parsed_erases),
+    )
+
+
 def _decode_exact_program_bytes(value, width, field_name):
     text = str(value or '').strip()
     if len(text) != int(width) * 2:
@@ -28383,7 +28415,6 @@ if calibration_mode:
             erase_count = int(calibration_trace_target.EraseTraceCount)
             if erase_count > 0:
                 erase_trace_file = result_file.replace('.json', '_erase_trace.csv')
-                erase_trace_file_bin = result_file.replace('.json', '_erase_trace.bin')
                 erase_data = calibration_trace_target.EraseTraceToString()
                 parsed_erases = []
                 erase_has_pc = False
@@ -28415,22 +28446,14 @@ if calibration_mode:
                         ):
                             continue
                         parsed_erases.append((erase_idx, flash_off, writes_at, fallback_sz, 0))
-                with open(erase_trace_file, 'w') as ef:
-                    ef.write(
-                        erase_trace_csv_header(has_pc=erase_has_pc) + '\n'
+                erase_trace_file_bin, erase_bin_count = (
+                    _write_calibration_erase_trace_artifacts(
+                        erase_trace_file, parsed_erases, erase_has_pc
                     )
-                    with open(erase_trace_file_bin, 'wb') as efb:
-                        erase_bin_count = 0
-                        for erase_idx, flash_off, writes_at, erase_sz, erase_pc in parsed_erases:
-                            if erase_has_pc:
-                                pc_str = fmt_u32(erase_pc) if erase_pc > 0 else ''
-                                ef.write('{},{},{},{},{}\n'.format(erase_idx, flash_off, writes_at, erase_sz, pc_str))
-                            else:
-                                ef.write('{},{},{},{}\n'.format(erase_idx, flash_off, writes_at, erase_sz))
-                            efb.write(struct.pack('<III', writes_at, flash_off, erase_sz))
-                            erase_bin_count += 1
-                log('calibration: wrote {} erase trace entries to {}'.format(erase_count, erase_trace_file))
-                log('calibration: wrote {} binary erase entries to {}'.format(erase_bin_count, erase_trace_file_bin))
+                )
+                log('calibration: wrote {} erase trace entries to {}'.format(erase_bin_count, erase_trace_file))
+                if erase_trace_file_bin:
+                    log('calibration: wrote {} binary erase entries to {}'.format(erase_bin_count, erase_trace_file_bin))
                 log('calibration: {} total erases'.format(total_erases))
                 if hasattr(calibration_trace_target, 'EraseCallContextToString'):
                     raw_e_ctx = ''

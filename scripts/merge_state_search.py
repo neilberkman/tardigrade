@@ -153,6 +153,31 @@ class RecordedSearch(RecoveryStateExplorer):
         self.shard_partition = reports[0]["state_search_shard"].get(
             "shard_partition", "state_identity"
         )
+        first_search_summary = reports[0]["summary"]["runtime_sweep"][
+            "recovery_state_search"
+        ]
+        order = first_search_summary.get("order", "breadth_first")
+        if (
+            self.shard_partition == "call_context"
+            and order in ("coverage_guided", "best_first")
+        ):
+            raise ValueError(
+                "call_context shard_partition requires breadth_first or write_site order"
+            )
+        max_boots_without_new_coverage = first_search_summary.get(
+            "max_boots_without_new_coverage"
+        )
+        for report in reports[1:]:
+            other_summary = report["summary"]["runtime_sweep"][
+                "recovery_state_search"
+            ]
+            if other_summary.get("order", "breadth_first") != order:
+                raise ValueError("shards disagree on order")
+            if (
+                other_summary.get("max_boots_without_new_coverage")
+                != max_boots_without_new_coverage
+            ):
+                raise ValueError("shards disagree on max_boots_without_new_coverage")
         self.generation_two_partition_key = {}
         self.partition_key_candidates = defaultdict(set)
         self.write_site_partition = {}
@@ -241,15 +266,6 @@ class RecordedSearch(RecoveryStateExplorer):
                         )
                     )
         operations = trace(roots)
-        first_search_summary = reports[0]["summary"]["runtime_sweep"]["recovery_state_search"]
-        order = first_search_summary.get("order", "breadth_first")
-        max_boots_without_new_coverage = first_search_summary.get("max_boots_without_new_coverage")
-        for report in reports[1:]:
-            other_summary = report["summary"]["runtime_sweep"]["recovery_state_search"]
-            if other_summary.get("order", "breadth_first") != order:
-                raise ValueError("shards disagree on order")
-            if other_summary.get("max_boots_without_new_coverage") != max_boots_without_new_coverage:
-                raise ValueError("shards disagree on max_boots_without_new_coverage")
         control_coverage = ()
         for row in reports[0].get("runtime_sweep_results") or ():
             if isinstance(row, dict) and row.get("is_control"):
@@ -526,7 +542,7 @@ class RecordedSearch(RecoveryStateExplorer):
         ):
             return None
         check = self.checks.get(chain_key(chain))
-        if check is None and self.order == "best_first" and chain:
+        if check is None and self.order in ("best_first", "write_site") and chain:
             check = self.checks_by_state_cut.get((state, chain[-1]["trace_sequence"]))
         if check is None:
             if "max_wall_time_s" not in self.stops.values():

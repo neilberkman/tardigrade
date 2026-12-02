@@ -7,6 +7,7 @@ import ast
 import base64
 import json
 import os
+import struct
 import sys
 from pathlib import Path
 
@@ -96,6 +97,32 @@ def _context_export_helpers():
         namespace,
     )
     return namespace
+
+
+def _erase_export_helper():
+    tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
+    selected = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_write_calibration_erase_trace_artifacts"
+    ]
+    namespace = {
+        "erase_trace_csv_header": lambda has_pc=False: (
+            "erase_index,flash_offset,writes_at_this_point,erase_size,pc"
+            if has_pc
+            else "erase_index,flash_offset,writes_at_this_point,erase_size"
+        ),
+        "fmt_u32": lambda value: "0x{:08X}".format(value),
+        "os": os,
+        "struct": struct,
+    }
+    exec(
+        compile(ast.Module(body=selected, type_ignores=[]), str(RUNTIME), "exec"),
+        namespace,
+        namespace,
+    )
+    return namespace["_write_calibration_erase_trace_artifacts"]
 
 
 def test_all_call_context_companions_round_trip_and_are_reusable(tmp_path: Path) -> None:
@@ -220,6 +247,70 @@ def test_native_program_export_removes_a_stale_companion_when_no_records_survive
         str(companion), "1:after-stop", [], "exact program"
     ) == 0
     assert not companion.exists()
+
+
+def test_calibration_stop_with_no_retained_erases_omits_binary_and_round_trips(
+    tmp_path: Path,
+) -> None:
+    calibration = _calibration(tmp_path)
+    erase = Path(calibration.erase_trace_file)
+    erase_binary = erase.with_suffix(".bin")
+    erase_binary.write_bytes(b"stale")
+
+    binary_path, retained = _erase_export_helper()(str(erase), [], False)
+    write_context = _context_export_helpers()[
+        "_write_calibration_call_context_file"
+    ]
+    assert write_context(
+        str(_companion(erase)), "1:after-stop", [], "erase"
+    ) == 0
+
+    assert retained == 0
+    assert binary_path is None
+    assert not erase_binary.exists()
+    assert erase.read_text() == (
+        "erase_index,flash_offset,writes_at_this_point,erase_size\n"
+    )
+    assert not _companion(erase).exists()
+
+    calibration.erase_trace_file_bin = binary_path
+    cache = tmp_path / "zero-erase-cache.json"
+    save_calibration(str(cache), calibration, "zero-retained-erases")
+    payload = json.loads(cache.read_text(encoding="utf-8"))
+    assert payload["erase_trace_file_bin_b64"] is None
+
+    loaded = load_calibration(
+        str(cache),
+        "zero-retained-erases",
+        tmp_path / "restored-zero-erases",
+        allow_unsigned=True,
+    )
+    assert loaded is not None
+    assert loaded.erase_trace_file_bin is None
+    assert Path(loaded.erase_trace_file).read_bytes() == erase.read_bytes()
+
+
+def test_erase_export_preserves_retained_rows_and_binary_companion(
+    tmp_path: Path,
+) -> None:
+    erase = tmp_path / "erase.csv"
+    parsed = [
+        (1, 0x1000, 3, 4096, 0x10000100),
+        (2, 0x2000, 7, 8192, 0),
+    ]
+
+    binary_path, retained = _erase_export_helper()(str(erase), parsed, True)
+
+    assert retained == 2
+    assert binary_path == str(erase.with_suffix(".bin"))
+    assert erase.read_text() == (
+        "erase_index,flash_offset,writes_at_this_point,erase_size,pc\n"
+        "1,4096,3,4096,0x10000100\n"
+        "2,8192,7,8192,\n"
+    )
+    assert Path(binary_path).read_bytes() == struct.pack(
+        "<IIIIII", 3, 0x1000, 4096, 7, 0x2000, 8192
+    )
 
 
 def test_call_context_digest_tampering_is_rejected(tmp_path: Path) -> None:
