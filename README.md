@@ -4,7 +4,7 @@ Tardigrade tests whether firmware survives losing power in the middle of an upda
 
 A device can lose power again while it is recovering, so tardigrade also follows each recovery boot and cuts that, up to eight cuts deep.
 
-It works on your own bootloader and on the open-source ones. You describe a bootloader in a short profile: where the slots are, which images go in them, and what a successful boot looks like. That covers any Cortex-M firmware that writes to flash, whether it is a bootloader, an updater inside the application or a storage layer. The repository has ready-made profiles and build scripts for MCUboot, NuttX nxboot, TF-M BL2 and wolfBoot. A campaign against nxboot found a power-loss bug that is now fixed upstream, and the MCUboot profiles reproduce bugs its developers found and fixed ([Results](#results)).
+It works on your own bootloader and on the open-source ones. You describe a bootloader in a short profile: where the slots are, which images go in them, and what a successful boot looks like. That covers any Cortex-M firmware that writes to flash, whether it is a bootloader, an updater inside the application or a storage layer. The repository has ready-made profiles and build scripts for MCUboot, NuttX nxboot, TF-M BL2 and wolfBoot. Campaigns against nxboot and wolfBoot found bugs that are now fixed upstream, and the MCUboot profiles reproduce bugs its developers found and fixed ([Results](#results)).
 
 Besides power loss it can inject bit corruption, failed writes, skipped instructions, and I2C and OTP faults.
 
@@ -104,11 +104,13 @@ The Action runs on Linux x86-64 runners. Its `verdict` output is `PASS` only whe
 
 ## Results
 
-The NuttX nxboot failure below is the one tardigrade found. Every other bug named in this section was found and fixed by other people. Tardigrade reproduces those after the fact, as a check that it catches real failures.
+The NuttX nxboot and wolfBoot failures below are the ones tardigrade found. Every other bug named in this section was found and fixed by other people. Tardigrade reproduces those after the fact, as a check that it catches real failures.
 
 ### Found by tardigrade
 
 A campaign against upstream NuttX nxboot found that at 92 of 94 tested power cuts the bootloader jumped into partially written firmware. The fixes went into NuttX in two pull requests, both merged in March 2026. [apache/nuttx#18552](https://github.com/apache/nuttx/pull/18552) fixed a flash translation layer that ignored `O_DIRECT` and buffered writes in RAM. [apache/nuttx-apps#3428](https://github.com/apache/nuttx-apps/pull/3428) added flush barriers to nxboot and made it check the image CRC, where before it checked only the header.
+
+A campaign against wolfBoot on STM32H7 found that journal records were rejected by the HAL's flags-page handling, so updates were never armed and dual-journal recovery could not start a second generation. The report in [wolfSSL/wolfBoot#1007](https://github.com/wolfSSL/wolfBoot/issues/1007) led to the HAL compatibility fix in [wolfSSL/wolfBoot#1014](https://github.com/wolfSSL/wolfBoot/pull/1014), merged as `b6e9cf2` in December 2026.
 
 ### Contributed upstream
 
