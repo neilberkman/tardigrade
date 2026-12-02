@@ -145,6 +145,54 @@ def test_initial_unresolved_budget_sets_timeout_labels_and_aggregate() -> None:
     assert summary["campaign_integrity"]["timeouts"] == 1
 
 
+def test_finalized_timeout_preserves_specific_wall_timeout_kind() -> None:
+    result = {
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": "timeout",
+        "timeout": True,
+        "error_kind": "wall_timeout",
+        "boot_cycles": [{"cycle": 0, "boot_outcome": "timeout"}],
+    }
+
+    _finalize_result_status(result)
+
+    assert result["status"] == "infrastructure_failure"
+    assert result["effective_outcome"] == "timeout"
+    assert result["error_kind"] == "wall_timeout"
+
+
+@pytest.mark.parametrize(
+    ("error_kind", "expected_kind"),
+    [
+        ("invariant_evaluation_error", "invariant_evaluation_error"),
+        (None, "runner_error"),
+    ],
+)
+def test_followup_timeout_does_not_replace_independent_infrastructure_error(
+    error_kind, expected_kind
+) -> None:
+    result = {
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "infrastructure_error": True,
+        "boot_cycles": [
+            {"cycle": 0, "boot_outcome": "success"},
+            {"cycle": 1, "boot_outcome": "timeout", "stop_reason": "wall_timeout"},
+        ],
+    }
+    if error_kind is not None:
+        result["error_kind"] = error_kind
+
+    _finalize_result_status(result)
+
+    assert result["status"] == "infrastructure_failure"
+    assert result["effective_outcome"] == "infra_error"
+    assert result["error_kind"] == expected_kind
+    assert "followup_timeout" not in result
+
+
 @pytest.mark.parametrize("initial", [None, "unknown"])
 def test_followup_timeout_requires_a_concrete_initial_observation(initial) -> None:
     initial_cycle = {"cycle": 0}

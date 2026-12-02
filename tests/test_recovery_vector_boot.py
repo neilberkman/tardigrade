@@ -89,8 +89,14 @@ def test_recovery_primes_only_after_faulted_flash_overlay():
         if isinstance(node, ast.FunctionDef)
     }
 
+    restore_contents = functions["_restore_flash_and_boot_contents"]
     restore = functions["restore_flash_and_boot"]
-    assert restore.rfind("prime_bootloader_entry()") > restore.find("WriteBytes")
+    assert restore_contents.rfind("prime_bootloader_entry()") > restore_contents.find(
+        "WriteBytes"
+    )
+    assert restore.find("_restore_flash_and_boot_contents(saved_flash)") < restore.find(
+        "_stimulus_api.after_machine_reset()"
+    )
     assert "prime_bootloader_entry()" not in functions["prepare_recovery_shell_state"]
     assert "if _recovery_zero_vector_guard:" in functions["run_until_done"]
     assert "'reason': 'no_boot_zero_vectors'" in functions["run_until_done"]

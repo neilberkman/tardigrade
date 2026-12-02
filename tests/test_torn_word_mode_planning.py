@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 RUNTIME = SCRIPTS / "run_runtime_fault_sweep.py"
 AUDIT = SCRIPTS / "audit_bootloader.py"
+SWEEP = SCRIPTS / "sweep.py"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
@@ -24,6 +25,7 @@ from fault_plan import (  # noqa: E402
 )
 from profile_loader import ProfileError, load_profile  # noqa: E402
 from sweep import (  # noqa: E402
+    _configured_torn_word_point_modes,
     _planned_torn_word_point_modes,
     _torn_word_point_modes_robot_var,
 )
@@ -196,6 +198,26 @@ def test_multi_component_runtime_variable_carries_operation_qualified_modes() ->
     }
 
 
+def test_multi_component_state_search_forwards_profile_overrides(tmp_path: Path) -> None:
+    profile = load_profile(_write_profile(tmp_path), strict=True)
+
+    assert _configured_torn_word_point_modes(profile) == {
+        "erase:0": "untouched",
+        "program:7": "half",
+    }
+
+
+def test_multi_component_sweep_merges_profile_pins_before_runtime_encoding() -> None:
+    source = SWEEP.read_text(encoding="utf-8")
+    block = source.split("def run_multi_component_sweep(", 1)[1]
+    merge = block.index(
+        "point_mode_map.update(_configured_torn_word_point_modes(comp_profile))"
+    )
+    encode = block.index("_torn_word_point_modes_robot_var(point_mode_map)", merge)
+
+    assert merge < encode
+
+
 def test_override_mode_must_be_in_the_campaign_mode_list(tmp_path: Path) -> None:
     with pytest.raises(ProfileError, match="not present"):
         load_profile(_write_profile(tmp_path, "programmed"), strict=True)
@@ -270,6 +292,27 @@ def test_state_search_uses_pinned_mode_instead_of_weighted_draw() -> None:
         3,
         {("program", 7): pinned},
     ) == pinned
+
+
+def test_state_search_limits_first_cut_pin_to_generation_one() -> None:
+    functions = _runtime_functions(
+        "_mram_torn_word_for_point",
+        "_state_search_torn_word_mode",
+        "_state_search_generation_torn_word_mode",
+    )
+    select = functions["_state_search_generation_torn_word_mode"]
+    draw = functions["_mram_torn_word_for_point"]
+    operation = {"kind": "write", "operation_index": 7}
+    choices = [("half", 1), ("untouched", 1)]
+    drawn = draw(7, choices, 3, "write")
+    pinned = "untouched" if drawn == "half" else "half"
+
+    assert select(
+        operation, 1, "half", choices, 3, {("program", 7): pinned}
+    ) == pinned
+    assert select(
+        operation, 2, "half", choices, 3, {("program", 7): pinned}
+    ) == drawn
 
 
 def test_robot_suite_forwards_the_complete_mode_plan_to_embedded_python() -> None:

@@ -53,7 +53,10 @@ Every whole entry skipped by a replay count or wall-time limit receives a
 retains `status: budget_exhausted`; later untouched entries are listed as
 deferred. These records let guarded publication distinguish budget omissions
 from an unexplained missing replay record and preserve the committed entries
-without changing their history.
+without changing their history. When multiple shard deltas mention the same
+entry, any completed replay record supersedes a `deferred` or
+`budget_exhausted` record regardless of delta order; a budget-only shard cannot
+hide another shard's real replay result.
 
 The audit serializes the replay envelope to a temporary JSON file and gives Renode only that file's path. Docker runners mount the containing directory and use the same path inside the container. Corpus size is therefore not constrained by Linux's per-argument limit; no application-specific envelope byte limit remains. The configured entry-count limits are validated when the profile loads.
 

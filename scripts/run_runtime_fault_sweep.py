@@ -742,6 +742,19 @@ def _state_search_torn_word_mode(
     )
 
 
+def _state_search_generation_torn_word_mode(
+        operation, generation, active_mode, active_choices, active_seed,
+        point_modes):
+    """Apply planned point overrides only to the campaign's first cut."""
+    return _state_search_torn_word_mode(
+        operation,
+        active_mode,
+        active_choices,
+        active_seed,
+        point_modes if int(generation) == 1 else {},
+    )
+
+
 mram_torn_word_choices = _parse_mram_torn_word_choices(
     get_optional_var('mram_torn_word_choices', '')
 )
@@ -3939,7 +3952,8 @@ def _remove_tardigrade_boot_hooks():
 
 
 def _restore_tardigrade_boot_hooks():
-    stimulus.after_machine_reset()
+    if not bool(globals().get('_defer_stimulus_after_machine_reset', False)):
+        stimulus.after_machine_reset()
     _install_stimulus_machine_reset_hook()
     _install_firmware_reset_hook(required=False)
 
@@ -6205,7 +6219,9 @@ def build_cycle_record(cycle_index, boot_outcome, boot_slot, signals, stop_statu
     record['signals'].setdefault('reset_kind', _cycle_reset_kind)
     _stimulus_api = globals().get('stimulus')
     if _stimulus_api is not None:
-        _stimulus_events = _stimulus_api.report(boot_index=int(cycle_index))
+        _stimulus_events = _stimulus_api.report(
+            boot_index=int(_stimulus_api.boot_index)
+        )
         if _stimulus_events:
             record['stimulus'] = _stimulus_events
     _get_role_fn = globals().get('get_boot_role')
@@ -6342,6 +6358,12 @@ def run_boot_cycle_hook(next_cycle_index, cycle_records):
     _set_monitor_hook_var('boot_cycle_previous_outcome', previous_record.get('boot_outcome'))
     _export_role_fn = globals().get('_export_boot_role_to_monitor')
     active_role = _export_role_fn() if callable(_export_role_fn) else None
+    _stimulus_api = globals().get('stimulus')
+    _stimulus_boot_index = (
+        int(_stimulus_api.boot_index)
+        if _stimulus_api is not None
+        else int(next_cycle_index)
+    )
     if hook_path.lower().endswith('.py'):
         hook_globals = {
             '__name__': '__tardigrade_boot_cycle_hook__',
@@ -6352,9 +6374,9 @@ def run_boot_cycle_hook(next_cycle_index, cycle_records):
             'previous_record': previous_record,
             'next_cycle_index': int(next_cycle_index),
             'success_vtor_slot': success_vtor_slot,
-            'stimulus': globals().get('stimulus'),
-            'stimulus_api': globals().get('stimulus'),
-            'boot_index': int(next_cycle_index),
+            'stimulus': _stimulus_api,
+            'stimulus_api': _stimulus_api,
+            'boot_index': _stimulus_boot_index,
             'boot_previous_reset_kind': previous_record.get('reset_kind'),
         }
         hook_globals.update(_probe_memory_context())
@@ -6789,11 +6811,6 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                 _set_kind_fn('warm')
             globals()['_pending_recovery_uncorrectable_offsets'] = list(followup_uncorr)
             restore_flash_and_boot(current_flash)
-            if (
-                _stimulus_api is not None
-                and hasattr(_stimulus_api, 'after_machine_reset')
-            ):
-                _stimulus_api.after_machine_reset()
             if followup_uncorr:
                 _restore_mram_uncorrectable_offsets(followup_uncorr)
             if _hash_bypass_active:
@@ -9690,7 +9707,7 @@ def prepare_cold_reset(apply_tracking_gate=True):
         flash_ref.WriteBytes(0, nvm_snapshot)
 
 
-def restore_flash_and_boot(saved_flash):
+def _restore_flash_and_boot_contents(saved_flash):
     # Common pattern: restore a cached post-reset machine shell, then overlay
     # the faulted flash snapshot.  This preserves semantics while avoiding
     # repeated full reset/ELF reload work on every point.
@@ -9795,6 +9812,18 @@ def restore_flash_and_boot(saved_flash):
     _last_recovery_setup_detail['total_s'] = round(
         max(0.0, _time.time() - _restore_started), 6
     )
+
+
+def restore_flash_and_boot(saved_flash):
+    """Restore a recovery machine while holding stimulus until setup is complete."""
+    globals()['_defer_stimulus_after_machine_reset'] = True
+    try:
+        _restore_flash_and_boot_contents(saved_flash)
+    finally:
+        globals()['_defer_stimulus_after_machine_reset'] = False
+    _stimulus_api = globals().get('stimulus')
+    if _stimulus_api is not None and hasattr(_stimulus_api, 'after_machine_reset'):
+        _stimulus_api.after_machine_reset()
 
 def _load_images_mapping(images_map):
     if not images_map:
@@ -25141,8 +25170,8 @@ def run_recovery_state_search():
         active_choices = torn_word_choices if torn_word_explicit else mram_torn_word_choices
         active_mode = torn_word if torn_word_explicit else mram_torn_word
         active_seed = torn_word_seed if torn_word_explicit else mram_torn_word_seed
-        return _state_search_torn_word_mode(
-            operation, active_mode, active_choices, active_seed,
+        return _state_search_generation_torn_word_mode(
+            operation, generation, active_mode, active_choices, active_seed,
             globals().get('torn_word_point_modes') or {},
         )
 

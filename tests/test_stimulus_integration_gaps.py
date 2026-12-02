@@ -7,6 +7,8 @@ import ast
 import sys
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -261,10 +263,10 @@ def test_reset_observation_activates_future_boot_and_clear_isolates_points() -> 
     assert api.observe_reset("firmware_requested") == 1
     assert api.boot_index == 1
     assert api.previous_reset_kind == "firmware_requested"
-    assert len(installed) == 1
-    installed[-1][1]()
-    assert delivered == []  # The reset routine ran, but reset is not complete.
+    assert installed == []
     reset_generation["value"] += 1
+    api.after_machine_reset()
+    assert len(installed) == 1
     installed[-1][1]()
     assert delivered == [b"next"]
     assert len(removed) == 1
@@ -325,6 +327,73 @@ def test_response_matching_is_scoped_to_the_originating_boot() -> None:
     ] == [second]
 
 
+def test_followup_reset_advances_beyond_an_in_run_reset_boot() -> None:
+    role = {"cycle": 0}
+    delivered: list[bytes] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: role["cycle"],
+        reset_kind_provider=lambda: "warm" if role["cycle"] else "power_on",
+    )
+
+    assert api.observe_reset("firmware_requested") == 1
+    api.after_machine_reset()
+    first = api.queue_frame(
+        "uart", b"first", response_predicate=lambda value: value == b"ack"
+    )
+    assert delivered == [b"first"]
+
+    api.begin_machine_reset()
+    role["cycle"] = 1
+    physical_boot_index = api.boot_index
+    second = api.queue_frame(
+        "uart",
+        b"second",
+        boot_index=physical_boot_index,
+        response_predicate=lambda value: value == b"ack",
+    )
+    assert physical_boot_index == 2
+    assert delivered == [b"first"]
+    api.after_machine_reset()
+
+    assert delivered == [b"first", b"second"]
+    assert api.observe_response(b"ack") == [second]
+    assert first != second
+    assert [event["id"] for event in api.report(boot_index=1)] == [first]
+    assert [event["id"] for event in api.report(boot_index=2)] == [
+        second,
+        second,
+    ]
+
+
+def test_paced_frame_does_not_cache_an_outgoing_cpu_hook_during_reset() -> None:
+    role = {"cycle": 0}
+    installed: list[tuple[str, object]] = []
+
+    def install(symbol, callback):
+        token = (symbol, callback)
+        installed.append(token)
+        return token
+
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: None,
+        hook_installer=install,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: role["cycle"],
+        reset_kind_provider=lambda: "warm" if role["cycle"] else "power_on",
+    )
+
+    api.begin_machine_reset()
+    role["cycle"] = 1
+    api.queue_frame("uart", b"paced", idle_symbol="idle")
+    assert installed == []
+
+    api.after_machine_reset()
+    assert [symbol for symbol, _callback in installed] == ["idle"]
+
+
 def test_pre_reset_hook_queue_cannot_deliver_into_the_outgoing_boot() -> None:
     role = {"cycle": 0}
     delivered: list[tuple[int, bytes]] = []
@@ -356,9 +425,140 @@ def test_followup_runner_marks_transition_before_role_and_hook() -> None:
     publish_role = block.index("_set_role_fn(\n", begin)
     hook = block.index("run_boot_cycle_hook(cycle_index, cycle_records)", publish_role)
     reset = block.index("restore_flash_and_boot(current_flash)", hook)
-    complete = block.index("_stimulus_api.after_machine_reset()", reset)
 
-    assert begin < publish_role < hook < reset < complete
+    assert begin < publish_role < hook < reset
+    assert "_stimulus_api.after_machine_reset()" not in block[reset:]
+
+    restore = source.split("def restore_flash_and_boot(saved_flash):", 1)[1].split(
+        "\ndef _load_images_mapping(", 1
+    )[0]
+    contents = source.split(
+        "def _restore_flash_and_boot_contents(saved_flash):", 1
+    )[1].split("\ndef restore_flash_and_boot(saved_flash):", 1)[0]
+    prepare = contents.index("prepare_recovery_shell_state()")
+    snapshot = contents.index("load_machine_snapshot(_cached_recovery_snapshot_path)")
+    prime = contents.index("prime_bootloader_entry()")
+    restore_contents = restore.index("_restore_flash_and_boot_contents(saved_flash)")
+    complete = restore.index("_stimulus_api.after_machine_reset()")
+
+    assert prepare < prime
+    assert snapshot < prime
+    assert restore_contents < complete
+
+    hook = source.split("def run_boot_cycle_hook(next_cycle_index, cycle_records):", 1)[
+        1
+    ].split("\ndef run_boot_cycle_hook_fault(", 1)[0]
+    assert "int(_stimulus_api.boot_index)" in hook
+    assert "'boot_index': _stimulus_boot_index" in hook
+
+    cycle_record = source.split("def build_cycle_record(", 1)[1].split(
+        "\ndef _boot_followup_cycle(", 1
+    )[0]
+    assert "boot_index=int(_stimulus_api.boot_index)" in cycle_record
+
+
+def _run_restore_flash_and_boot(snapshot: bool, *, fail_setup: bool = False):
+    events: list[str] = []
+
+    class Clock:
+        value = 0.0
+
+        @classmethod
+        def time(cls):
+            cls.value += 0.01
+            return cls.value
+
+    class Flash:
+        def WriteBytes(self, _offset, _data):
+            events.append("flash_overlay")
+
+    class Data:
+        pass
+
+    data = Data()
+    data.Flash = Flash()
+
+    class Stimulus:
+        def after_machine_reset(self):
+            events.append("stimulus_after")
+
+    def prepare():
+        events.append("prepare_shell")
+        if fail_setup:
+            raise RuntimeError("setup failed")
+
+    namespace = _runtime_nodes(
+        "_restore_flash_and_boot_contents",
+        "restore_flash_and_boot",
+        globals_dict={
+            "_time": Clock,
+            "_capture_recovery_marker_precondition": lambda: events.append("capture"),
+            "enable_machine_snapshots": bool(snapshot),
+            "prepare_recovery_shell_state": prepare,
+            "get_machine_snapshot_path": lambda _kind: "recovery.save",
+            "save_machine_snapshot": lambda _path: events.append("snapshot_save"),
+            "load_machine_snapshot": lambda _path: events.append("snapshot_load"),
+            "_verify_recovery_marker_cleared": lambda: events.append("verify_marker"),
+            "backend": {"kind": "fast", "data": data},
+            "get_boot_role": lambda: {"phase": "recovery"},
+            "setup_script": "",
+            "update_sequence_enabled": False,
+            "prime_bootloader_entry": lambda: events.append("prime_entry"),
+            "stimulus": Stimulus(),
+            "_cached_recovery_snapshot_path": "recovery.save" if snapshot else None,
+            "_last_recovery_setup_detail": {},
+            "_next_reset_kind": "warm",
+            "_trial_boot_reset_kinds": [],
+        },
+    )
+    namespace["restore_flash_and_boot"](b"persistent")
+    return events, namespace
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "path_event"),
+    [(False, "prepare_shell"), (True, "snapshot_load")],
+)
+def test_restore_paths_deliver_stimulus_only_after_recovery_setup(
+    snapshot: bool, path_event: str
+) -> None:
+    events, namespace = _run_restore_flash_and_boot(snapshot)
+
+    assert path_event in events
+    assert events.index(path_event) < events.index("flash_overlay")
+    assert events.index("flash_overlay") < events.index("prime_entry")
+    assert events[-1] == "stimulus_after"
+    assert namespace["_defer_stimulus_after_machine_reset"] is False
+
+
+def test_restore_clears_stimulus_deferral_when_recovery_setup_raises() -> None:
+    events: list[str] = []
+
+    class Stimulus:
+        def after_machine_reset(self):
+            events.append("stimulus_after")
+
+    namespace = _runtime_nodes(
+        "_restore_flash_and_boot_contents",
+        "restore_flash_and_boot",
+        globals_dict={
+            "_time": type("Clock", (), {"time": staticmethod(lambda: 0.0)}),
+            "_capture_recovery_marker_precondition": lambda: None,
+            "enable_machine_snapshots": False,
+            "prepare_recovery_shell_state": lambda: (_ for _ in ()).throw(
+                RuntimeError("setup failed")
+            ),
+            "_cached_recovery_snapshot_path": None,
+            "_last_recovery_setup_detail": {},
+            "stimulus": Stimulus(),
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="setup failed"):
+        namespace["restore_flash_and_boot"](b"persistent")
+
+    assert namespace["_defer_stimulus_after_machine_reset"] is False
+    assert events == []
 
 
 def test_clear_resets_observed_boot_index_for_a_new_boot_tree() -> None:

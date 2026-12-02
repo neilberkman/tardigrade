@@ -1948,7 +1948,14 @@ ELF that defines `firmware_reset_symbol`.
 Response predicates match only frames delivered in the current boot. A reply
 after reset cannot complete a request from the retired boot. A boot-cycle hook
 runs before the machine reset, but frames it queues for the published next
-cycle remain held until that reset completes.
+cycle remain held until recovery setup, persistent-memory restoration, profile
+setup, and boot-entry priming complete. Every machine reset advances an
+internal monotonic boot identity, including a follow-up reset after firmware
+already reset within the prior cycle. Paced hooks are installed only after the
+new or snapshot-restored CPU is active, so cached hook tokens never refer to
+the outgoing machine. In a Python boot-cycle hook, `next_cycle_index` remains
+the logical campaign cycle while `boot_index` is this monotonic physical boot
+identity; pass `boot_index` to queued frames that set an explicit boot target.
 
 Queues, reports, observed boot indexes, `stimulus.once()` keys, and setup-once
 bookkeeping belong to one independent emulated machine boot tree. They are
@@ -2469,6 +2476,10 @@ later cuts. Operations outside the ranges still update the computed prefix, so
 later states remain exact.
 Operation-qualified torn-word overrides are authoritative for both distinct
 first-cut reduction and the subsequent interrupted-operation application.
+Multi-component campaigns forward the component profile's overrides into
+state search. An override selects generation one's first cut only; later
+recovery cuts at the same operation index use the configured deterministic
+draw rather than inheriting the first-cut pin.
 When `--quick` and `--max-cuts` are combined, in-range override points are
 reserved before the cap sampler runs; the command refuses a cap too small for
 the required operation edges and pins.
@@ -4225,12 +4236,16 @@ possibly disjoint ranges. A position can use the compact
 the list index is the cut position. `stable_chain_ids` matches
 the canonical ID derived from the ordered observed corpus keys, not the
 requested replay ID. Every replay resolution must be exact, the observed key
-kind and target must agree with its cut, and any declared keyed ID must agree
-with the derived ID. The key identity excludes the ordinal hint, so an exact
-replay keeps matching when operation indices move. Approximate, incomplete, or
-contradictory evidence is rejected. When a row has no replay identity evidence,
-the positional constraints are the fallback; an approximate replay never
-falls back to positions.
+kind and target address must agree with its cut and the row's final fault
+address, and any declared keyed ID must agree with the derived ID. Named-range
+targets are resolved from profile metadata regions and slots before address
+comparison. A replay row must carry the complete `resolutions` list; cut keys
+alone cannot substitute for it. The key identity excludes the ordinal hint, so
+an exact replay keeps matching when operation indices move. Approximate,
+incomplete, or contradictory replay evidence is rejected. An explored row can
+carry newly observed keys whose ID is not yet listed by the class and still use
+the positional constraints as its fallback. Replay rows remain bound to exact
+accepted IDs, and an approximate replay never falls back to positions.
 
 Path matchers are exact per disposition. A list such as
 `lost: ["record[0]"]` matches path names only. A mapping such as
@@ -4241,9 +4256,10 @@ uses raw `write_log` values. The older list-valued `written_values` matcher is
 retained for profiles that intentionally aggregate unqualified values from
 semantic evidence and the raw write log. `boot_outcomes` is the ordered outcome
 for every cycle, or it can map zero-based cycle indices to required outcomes.
-Duplicate observations of one stage and path must agree. Missing `actual` is
-different from an explicit `actual: null`, and neither is treated as an absent
-path; conflicting or value-less evidence cannot satisfy an exact value map.
+Duplicate observations of one stage and path must agree and must not assign the
+same path to different dispositions. Missing `actual` is different from an
+explicit `actual: null`, and neither is treated as an absent path; conflicting
+or value-less evidence cannot satisfy an exact value map.
 
 For invariant-driven classification, put structured evidence in
 `invariant_violations[*].details` using this convention:
@@ -4470,11 +4486,14 @@ Infrastructure errors remain point-wide. If any required boot cycle ends in an
 infrastructure error, including a follow-up after a concrete initial result,
 the point counts in `infrastructure_error`, not `evaluated` or `issues`, and
 the campaign remains incomplete.
-An unresolved cycle-0 budget remains labeled `effective_outcome: timeout` and
-`error_kind: timeout` even when the row also retains independent infrastructure
-evidence. Conversely, a later timeout receives the judged follow-up exemption
-only when cycle 0 contains a concrete terminal observation; missing and
-`unknown` initial outcomes remain incomplete timeout points.
+An unresolved cycle-0 budget remains labeled `effective_outcome: timeout` even
+when the row also retains independent infrastructure evidence. A missing or
+generic runner error kind becomes `timeout`, while a specific kind such as
+`wall_timeout` remains intact. A later timeout receives the judged follow-up
+exemption only when cycle 0 contains a concrete terminal observation. If the
+row independently records an infrastructure error, the later timeout does not
+replace its `infra_error` outcome or specific error kind. Missing and `unknown`
+initial outcomes remain incomplete timeout points.
 
 The compatibility fields `total_fault_points`, `bricks`, `issue_points`, and
 `brick_rate` remain under `summary.runtime_sweep`. They count only the main

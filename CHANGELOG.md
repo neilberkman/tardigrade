@@ -205,6 +205,18 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Result finalization preserves specific timeout and infrastructure error kinds;
+  a timed-out follow-up no longer masks an independent infrastructure failure.
+- Known-finding replay identity now requires complete exact resolutions and
+  validates named-range and final-row addresses. Explored keyed chains can use
+  positional fallback, and cross-disposition path conflicts fail closed.
+- Machine resets advance stimulus boot identity monotonically, rebuild paced
+  hooks only on the restored CPU, and hold unpaced follow-up frames until
+  recovery setup and flash restoration finish.
+- Multi-component state search forwards configured torn-word pins, applies
+  first-cut pins only to generation one, and uses the same pinned outcome for
+  distinct-state reduction. Completed shard replays supersede deferred records
+  for the same corpus entry regardless of delta order.
 - Known-finding chain IDs are now derived from exact observed corpus keys
   instead of trusting the requested replay ID. Approximate, incomplete, or
   contradictory replay evidence fails closed, while exact keys remain stable

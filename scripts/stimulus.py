@@ -225,6 +225,12 @@ class StimulusAPI:
             return
 
     def _refresh_idle_hooks(self):
+        if self._reset_pending:
+            for token in list(self._hooks.values()):
+                self._remove_hook(token)
+            self._hooks.clear()
+            self._hook_callbacks.clear()
+            return
         current_boot = self.boot_index
         symbols = set(
             str(item["idle_symbol"])
@@ -431,24 +437,26 @@ class StimulusAPI:
 
     def after_machine_reset(self):
         self._complete_pending_reset(force=True)
+        self._observed_reset_kind = str(self._reset_kind() or "warm")
         while self.pump(None) is not None:
             pass
         self._refresh_idle_hooks()
 
     def begin_machine_reset(self):
         """Hold newly queued frames until the pending machine reset completes."""
+        current = self.boot_index
         self.before_machine_reset()
+        if not self._reset_pending:
+            self._observed_boot_index = current + 1
         self._pending_reset_generation = self._reset_generation_value()
         self._reset_pending = True
 
     def observe_reset(self, reset_kind="firmware_requested"):
         """Advance the boot index when firmware resets inside an active run."""
-        current = self.boot_index
         self.begin_machine_reset()
-        self._observed_boot_index = current + 1
         self._observed_reset_kind = str(reset_kind or "warm")
-        # Hooks for the next boot may be installed now, but pump() will not
-        # deliver through them until the reset generation advances.
+        # Hook installation waits for after_machine_reset so cached tokens can
+        # never refer to the outgoing CPU or a machine replaced by a snapshot.
         self._refresh_idle_hooks()
         return int(self._observed_boot_index)
 

@@ -280,12 +280,16 @@ def _finalize_result_status(result: Dict[str, Any]) -> None:
             result.get("timeout")
             or str(base_outcome or "").strip().lower() == "timeout"
             or initial_cycle_timeout
-            or bool(followup_timeout_cycles)
+            or (
+                bool(followup_timeout_cycles)
+                and not non_timeout_infrastructure_failure
+            )
         )
         result["effective_outcome"] = "timeout" if timed_out else "infra_error"
         result["status"] = "infrastructure_failure"
         if timed_out:
-            result["error_kind"] = "timeout"
+            if result.get("error_kind") in (None, "", "runner_error"):
+                result["error_kind"] = "timeout"
         else:
             result.setdefault("error_kind", "runner_error")
     elif skipped:
