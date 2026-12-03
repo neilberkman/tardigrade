@@ -499,7 +499,7 @@ def test_call_context_partition_combines_with_write_site_order():
     "shard_partition,executable_byte",
     [("state_identity", None), ("call_context", 0x11)],
 )
-def test_budget_stopped_write_site_merge_reuses_peer_cross_checks(
+def test_budget_stopped_write_site_merge_counts_only_exact_cross_checks(
     shard_partition, executable_byte
 ):
     from merge_state_search import merge_reports
@@ -525,12 +525,18 @@ def test_budget_stopped_write_site_merge_reuses_peer_cross_checks(
     }
     assert summary["stopped_reason"] == "max_new_states"
     assert summary["states_booted"] == 6
-    assert summary["cross_checks_run"] == 6
-    assert summary["cross_checks_passed"] == 6
+    assert summary["cross_checks_run"] == 4
+    assert summary["cross_checks_passed"] == 4
+    assert summary["cross_checks_skipped_by_budget"] == 2
 
 
-@pytest.mark.parametrize("order", ["best_first", "write_site"])
-def test_budget_stopped_dynamic_merge_reuses_peer_state_cross_check(order):
+@pytest.mark.parametrize(
+    "order,checks_run,checks_skipped",
+    [("best_first", 8, 0), ("write_site", 4, 2)],
+)
+def test_budget_stopped_dynamic_merge_counts_only_recorded_cross_checks(
+    order, checks_run, checks_skipped
+):
     from merge_state_search import merge_reports
 
     reports = [
@@ -553,8 +559,40 @@ def test_budget_stopped_dynamic_merge_reuses_peer_state_cross_check(order):
     }
     assert summary["stopped_reason"] == "max_new_states"
     assert summary["states_booted"] == 6
-    assert summary["cross_checks_run"] >= 6
-    assert summary["cross_checks_passed"] == summary["cross_checks_run"]
+    assert summary["cross_checks_run"] == checks_run
+    assert summary["cross_checks_passed"] == checks_run
+    assert summary.get("cross_checks_skipped_by_budget", 0) == checks_skipped
+
+
+def test_budget_stopped_chain_does_not_borrow_peer_at_same_state_and_position():
+    from merge_state_search import RecordedSearch
+    from recovery_search_shard import chain_key
+
+    peer = (
+        {"operation": "write", "operation_index": 0, "trace_sequence": 0},
+        {"operation": "write", "operation_index": 3, "trace_sequence": 3},
+    )
+    chain = (
+        {"operation": "write", "operation_index": 1, "trace_sequence": 1},
+        {"operation": "write", "operation_index": 3, "trace_sequence": 3},
+    )
+    search = object.__new__(RecordedSearch)
+    search.order = "breadth_first"
+    search.stops = {1: "max_new_states"}
+    search.cross_check_every = 1
+    search.checks = {chain_key(peer): {"matched": True, "source": "peer"}}
+    search.summary = {
+        "states_booted": 1,
+        "cross_checks_run": 0,
+        "cross_checks_passed": 0,
+    }
+
+    assert search._maybe_cross_check(
+        "same-state", chain, 2, None, selection_ordinal=1
+    ) is None
+    assert search.summary["cross_checks_run"] == 0
+    assert search.summary["cross_checks_passed"] == 0
+    assert search.summary["cross_checks_skipped_by_budget"] == 1
 
 
 @pytest.mark.parametrize(
@@ -566,19 +604,22 @@ def test_budget_stopped_dynamic_merge_reuses_peer_state_cross_check(order):
         ("write_site", "max_new_states"),
     ],
 )
-def test_budget_stopped_merge_reuses_peer_state_cross_check_for_deeper_state(
+def test_budget_stopped_orders_do_not_borrow_peer_cross_check_for_deeper_state(
     order, stopped_reason
 ):
     from merge_state_search import RecordedSearch
+    from recovery_search_shard import chain_key
 
-    check = {"matched": True, "source": "peer"}
+    peer = (
+        {"operation": "write", "operation_index": 0, "trace_sequence": 0},
+        {"operation": "write", "operation_index": 2, "trace_sequence": 2},
+        {"operation": "write", "operation_index": 1, "trace_sequence": 1},
+    )
     search = object.__new__(RecordedSearch)
     search.order = order
     search.stops = {0: stopped_reason}
     search.cross_check_every = 1
-    search.checks = {}
-    search.checks_by_state_cut = {}
-    search.checks_by_state = {"state": check}
+    search.checks = {chain_key(peer): {"matched": True, "source": "peer"}}
     search.summary = {
         "states_booted": 2,
         "cross_checks_run": 0,
@@ -589,88 +630,75 @@ def test_budget_stopped_merge_reuses_peer_state_cross_check_for_deeper_state(
         {"operation": "write", "operation_index": 1, "trace_sequence": 1},
         {"operation": "write", "operation_index": 1, "trace_sequence": 1},
     )
+
+    assert search._maybe_cross_check(
+        "state", chain, 3, None, selection_ordinal=1
+    ) is None
+    assert search.summary["cross_checks_run"] == 0
+    assert search.summary["cross_checks_passed"] == 0
+    assert search.summary["cross_checks_skipped_by_budget"] == 1
+
+
+def test_budget_stopped_merge_attaches_its_own_exact_cross_check():
+    from merge_state_search import RecordedSearch
+    from recovery_search_shard import chain_key
+
+    check = {"matched": True, "source": "exact"}
+    search = object.__new__(RecordedSearch)
+    search.order = "write_site"
+    search.stops = {0: "max_new_states"}
+    search.cross_check_every = 1
+    search.summary = {
+        "states_booted": 2,
+        "cross_checks_run": 0,
+        "cross_checks_passed": 0,
+    }
+    chain = (
+        {"operation": "write", "operation_index": 0, "trace_sequence": 0},
+        {"operation": "write", "operation_index": 1, "trace_sequence": 1},
+        {"operation": "write", "operation_index": 1, "trace_sequence": 1},
+    )
+    search.checks = {chain_key(chain): check}
 
     assert search._maybe_cross_check(
         "state", chain, 3, None, selection_ordinal=1
     ) == check
     assert search.summary["cross_checks_run"] == 1
     assert search.summary["cross_checks_passed"] == 1
+    assert search.summary.get("cross_checks_skipped_by_budget", 0) == 0
 
 
 @pytest.mark.parametrize(
-    "order,stopped_reason",
-    [
-        ("breadth_first", "coverage_plateau"),
-        ("coverage_guided", "max_new_states"),
-    ],
+    "order", ["breadth_first", "coverage_guided", "best_first", "write_site"]
 )
-def test_budget_stopped_static_merge_reuses_peer_state_cut_cross_check(
-    order, stopped_reason
-):
+def test_complete_merge_rejects_missing_exact_cross_check(order):
     from merge_state_search import RecordedSearch
+    from recovery_search_shard import chain_key
 
-    check = {"matched": True, "source": "peer"}
     search = object.__new__(RecordedSearch)
     search.order = order
-    search.stops = {0: stopped_reason}
+    search.stops = {}
     search.cross_check_every = 1
-    search.checks = {}
-    search.checks_by_state_cut = {("state", 1): check}
-    search.checks_by_state = {}
     search.summary = {
         "states_booted": 2,
         "cross_checks_run": 0,
         "cross_checks_passed": 0,
     }
-    chain = (
+    peer = (
         {"operation": "write", "operation_index": 0, "trace_sequence": 0},
-        {"operation": "write", "operation_index": 1, "trace_sequence": 1},
-        {"operation": "write", "operation_index": 1, "trace_sequence": 1},
+        {"operation": "write", "operation_index": 2, "trace_sequence": 1},
     )
-
-    assert search._maybe_cross_check(
-        "state", chain, 3, None, selection_ordinal=1
-    ) == check
-
-
-@pytest.mark.parametrize(
-    "generation,stops,checks_by_state_cut",
-    [
-        (3, {}, {}),
-        (3, {}, {("state", 2): {"matched": True}}),
-        (2, {0: "max_new_states"}, {}),
-    ],
-)
-def test_peer_state_cross_check_fallback_preserves_strict_boundaries(
-    generation, stops, checks_by_state_cut
-):
-    from merge_state_search import RecordedSearch
-
-    search = object.__new__(RecordedSearch)
-    search.order = "breadth_first"
-    search.stops = stops
-    search.cross_check_every = 1
-    search.checks = {}
-    search.checks_by_state_cut = checks_by_state_cut
-    search.checks_by_state = {"state": {"matched": True}}
-    search.summary = {
-        "states_booted": 2,
-        "cross_checks_run": 0,
-        "cross_checks_passed": 0,
-    }
-    chain = tuple(
-        {
-            "operation": "write",
-            "operation_index": index,
-            "trace_sequence": index,
-        }
-        for index in range(generation)
+    chain = (
+        {"operation": "write", "operation_index": 1, "trace_sequence": 2},
+        {"operation": "write", "operation_index": 2, "trace_sequence": 1},
     )
+    search.checks = {chain_key(peer): {"matched": True, "source": "peer"}}
 
     with pytest.raises(ValueError, match="missing cross-check evidence"):
         search._maybe_cross_check(
-            "state", chain, generation, None, selection_ordinal=1
+            "same-state", chain, 2, None, selection_ordinal=1
         )
+    assert search.summary.get("cross_checks_skipped_by_budget", 0) == 0
 
 
 @pytest.mark.parametrize("count", [2, 4])
@@ -1269,10 +1297,10 @@ def test_shard_plan_predicts_owned_second_generation(index):
     assert plan["generation_two_candidates"] == sum(counts)
 
 
-@pytest.mark.parametrize("sample", [0, 1, 2, 3])
-def test_best_first_unlimited_shard_merge_matches_single_and_breadth_first_outcomes(sample):
+def test_best_first_unlimited_shard_merge_without_cross_checks_matches_single():
     from merge_state_search import merge_reports
 
+    sample = 0
     reports = [model(i, limit=100, sample=sample, order="best_first") for i in reversed(range(4))]
     merged = merge_reports(reports)
     rows, summary = model(limit=100, sample=sample, order="best_first")
@@ -1285,6 +1313,18 @@ def test_best_first_unlimited_shard_merge_matches_single_and_breadth_first_outco
     } == {
         r["recovery_state_search"]["state_identity"]: r["boot_outcome"] for r in bfs_rows
     }
+
+
+@pytest.mark.parametrize("sample", [1, 2, 3])
+def test_complete_best_first_merge_rejects_unchecked_representative_chain(sample):
+    from merge_state_search import merge_reports
+
+    reports = [
+        model(i, limit=100, sample=sample, order="best_first")
+        for i in reversed(range(4))
+    ]
+    with pytest.raises(ValueError, match="missing cross-check evidence"):
+        merge_reports(reports)
 
 
 @pytest.mark.parametrize("limit", [1, 3, 6])

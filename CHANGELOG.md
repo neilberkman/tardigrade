@@ -232,17 +232,15 @@ The format follows [common-changelog](https://common-changelog.org/).
 - Offline state-search merging normalizes reported search orders before shard
   agreement and call-context compatibility checks, closing mixed-case and
   surrounding-whitespace bypasses of the dynamic-order rejection.
-- Budget-stopped searches can reuse validated peer cross-check evidence for a
-  generation-three-or-later persistent state when equivalent chains end at
-  different trace positions. Complete searches retain their existing
-  cross-check validation boundaries.
+- Offline state-search merging keeps each live cross-check bound to its exact
+  cut chain. A budget-stopped merge reports missing checks as
+  `cross_checks_skipped_by_budget`; a complete merge still rejects missing
+  evidence.
 - Calibration-stop filtering no longer creates or caches an empty binary erase
   trace when no erase survives the stop boundary. Header-only CSV exports stay
   reusable, and stale binary and call-context companions are removed.
-- Budget-stopped `write_site` shard reports can reuse validated peer cross-check
-  evidence for the same persistent state and final trace cut. Offline report
-  merging also rejects call-context shards that claim a dynamic search order,
-  matching profile and live-explorer validation.
+- Offline report merging rejects call-context shards that claim a dynamic
+  search order, matching profile and live-explorer validation.
 - Call-context shard ownership now carries durable collapsed-state assignments
   into stopped-search frontier projection. Because shard-local boot feedback can
   reorder generation-one parents, call-context partitioning rejects

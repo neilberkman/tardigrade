@@ -146,8 +146,6 @@ class RecordedSearch(RecoveryStateExplorer):
         self.filters = {}
         self.terminal = {}
         self.checks = {}
-        self.checks_by_state = {}
-        self.checks_by_state_cut = {}
         self.stops = {}
         self.incomplete_frontier = {}
         self.generation_two_owner = {}
@@ -321,9 +319,6 @@ class RecordedSearch(RecoveryStateExplorer):
             if "cross_check" in chain:
                 cuts = chain.get("chain", chain)["cuts"]
                 self.record_check(part["shard_index"], chain_key(cuts), chain["cross_check"])
-                if cuts:
-                    self.checks_by_state.setdefault(identity, chain["cross_check"])
-                    self.checks_by_state_cut[(identity, cuts[-1]["trace_sequence"])] = chain["cross_check"]
         if "shard_depth_excluded" in row:
             self.terminal[identity] = row["shard_depth_excluded"]
         expansion = row.get("shard_expansion")
@@ -549,15 +544,11 @@ class RecordedSearch(RecoveryStateExplorer):
         ):
             return None
         check = self.checks.get(chain_key(chain))
-        if check is None and chain and (
-            self.order in ("best_first", "write_site") or self.stops
-        ):
-            check = self.checks_by_state_cut.get((state, chain[-1]["trace_sequence"]))
-        if check is None and generation > 2 and self.stops:
-            check = self.checks_by_state.get(state)
         if check is None:
-            if "max_wall_time_s" not in self.stops.values():
+            if not self.stops:
                 raise ValueError(f"missing cross-check evidence for {chain_key(chain)}")
+            self.summary.setdefault("cross_checks_skipped_by_budget", 0)
+            self.summary["cross_checks_skipped_by_budget"] += 1
             return None
         self.summary["cross_checks_run"] += 1
         self.summary["cross_checks_passed"] += 1
