@@ -23,6 +23,7 @@ from audit_bootloader import (  # noqa: E402
     _multi_component_campaign_robot_vars,
     _multi_component_verdict,
     _renode_cache_identity,
+    _retained_audit_runs_dir,
     _run_initial_state_matrix,
     _validate_profile_asset_containment,
     parse_args,
@@ -31,6 +32,21 @@ from fault_inject import FaultResult  # noqa: E402
 from fault_classification import result_issue_reasons  # noqa: E402
 from invariants import run_invariants  # noqa: E402
 from profile_loader import load_profile  # noqa: E402
+
+
+def test_retained_audit_runs_dir_resolves_relative_results_before_renode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    monkeypatch.chdir(checkout)
+
+    relative = _retained_audit_runs_dir(Path("campaign/results"), ROOT)
+    default = _retained_audit_runs_dir(None, ROOT)
+
+    assert relative == checkout / "campaign/results/audit_runs"
+    assert relative.is_absolute()
+    assert default == (ROOT / "results/audit_runs").resolve()
 
 
 class _Component:

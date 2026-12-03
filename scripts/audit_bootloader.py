@@ -2423,6 +2423,14 @@ def _finish_chain_corpus(context, profile, rows):
     return report, refusal or corpus_policy_failure(summary, policy)
 
 
+def _retained_audit_runs_dir(
+    results_dir: Optional[Path], repo_root: Path
+) -> Path:
+    """Return an absolute root so Renode can lock generated config files."""
+    root = results_dir if results_dir is not None else repo_root / "results"
+    return root.resolve() / "audit_runs"
+
+
 def _main_single() -> int:
     args = parse_args()
     repo_root = Path(args.repo_root) if args.repo_root else REPO_ROOT
@@ -2584,7 +2592,9 @@ def _main_single() -> int:
 
             # Work directory for multi-component run.
             if args.keep_run_artifacts:
-                execution_dir = (args.results_dir or (repo_root / "results")) / "audit_runs"
+                execution_dir = _retained_audit_runs_dir(
+                    args.results_dir, repo_root
+                )
                 execution_dir.mkdir(parents=True, exist_ok=True)
                 work_dir = execution_dir / dt.datetime.now(dt.timezone.utc).strftime(
                     "%Y%m%dT%H%M%SZ"
@@ -2730,7 +2740,7 @@ def _main_single() -> int:
 
         # Work directory.
         if args.keep_run_artifacts:
-            execution_dir = (args.results_dir or (repo_root / "results")) / "audit_runs"
+            execution_dir = _retained_audit_runs_dir(args.results_dir, repo_root)
             execution_dir.mkdir(parents=True, exist_ok=True)
             work_dir = execution_dir / dt.datetime.now(dt.timezone.utc).strftime(
                 "%Y%m%dT%H%M%SZ"
