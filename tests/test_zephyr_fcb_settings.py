@@ -122,6 +122,12 @@ class TestZephyrFcbSettingsTargetsAndSeeds(unittest.TestCase):
         self.assertIn('HEAD_ZEPHYR_COMMIT="${HEAD_ZEPHYR_COMMIT:-', script)
         self.assertIn('ZEPHYR_FCB_BUILD_SCOPE="${ZEPHYR_FCB_BUILD_SCOPE:-all}"', script)
         self.assertIn('all|head-only)', script)
+        self.assertIn(
+            'ZEPHYR_FCB_RETAIN_DWARF="${ZEPHYR_FCB_RETAIN_DWARF:-0}"',
+            script,
+        )
+        self.assertIn('DEBUG_CMAKE_ARGS+=("-DCONFIG_DEBUG_INFO=y")', script)
+        self.assertIn('if [[ "${ZEPHYR_FCB_RETAIN_DWARF}" != "1" ]]', script)
         self.assertIn("if known_head:", script)
         self.assertIn("if name in elf_issues:", script)
 
@@ -393,6 +399,11 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn('cron: "0 9 * * 3"', workflow)
         self.assertIn("ZEPHYR_FCB_BUILD_SCOPE=head-only", workflow)
+        self.assertIn("ZEPHYR_FCB_RETAIN_DWARF=1", workflow)
+        self.assertLess(
+            workflow.index("ZEPHYR_FCB_RETAIN_DWARF=1"),
+            workflow.index("targets/zephyr_fcb_settings/build_public_targets.sh"),
+        )
         overlay_base = "../profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml"
         self.assertIn(f'"base_profile": "{overlay_base}"', workflow)
         self.assertTrue((ROOT / "results" / overlay_base).resolve().is_file())

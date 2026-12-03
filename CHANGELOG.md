@@ -11,7 +11,8 @@ The format follows [common-changelog](https://common-changelog.org/).
 - A weekly Zephyr settings-on-FCB current-head hunt builds the resolved
   upstream revision, explores all first cuts in `write_site` order across four
   low-concurrency call-context shards, and carries a guarded recovery-chain
-  corpus between successful runs. Exact known classes cover the documented
+  corpus between successful runs. Its ELF retains DWARF function data required
+  to resolve call-context keys. Exact known classes cover the documented
   #121749 and #122446 observations; new, ambiguous, or moved findings fail the
   novelty policy and retain merged evidence.
 - The weekly MCUboot current-head workflow keeps its eight-profile quick

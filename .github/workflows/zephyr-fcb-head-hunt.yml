@@ -119,6 +119,7 @@ jobs:
           HEAD_ZEPHYR_WS="${workspace}" \
           BUILD_ROOT="${RUNNER_TEMP}/zephyr-fcb-build" \
           ZEPHYR_FCB_BUILD_SCOPE=head-only \
+          ZEPHYR_FCB_RETAIN_DWARF=1 \
           WEST="$(command -v west)" \
           PYTHON_BIN="$(command -v python3)" \
             targets/zephyr_fcb_settings/build_public_targets.sh

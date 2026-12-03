@@ -111,7 +111,9 @@ the resolved Zephyr SHA in both the profile overlay and the audit report.
 The search covers all calibrated program and erase operations in `write_site`
 order with four call-context shards. `max-parallel: 1` keeps host memory and
 Renode concurrency bounded while preserving four independent exploration
-budgets. A guarded chain-corpus merge publishes useful recovery paths as a
+budgets. The workflow retains DWARF function data in its current-head ELF so
+call-context keys and write sites can be resolved before the search starts. A
+guarded chain-corpus merge publishes useful recovery paths as a
 90-day artifact; the next successful run restores the newest published corpus
 before exploring the new revision.
 

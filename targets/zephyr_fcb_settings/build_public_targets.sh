@@ -44,6 +44,18 @@ case "${ZEPHYR_FCB_BUILD_SCOPE}" in
         exit 1
         ;;
 esac
+ZEPHYR_FCB_RETAIN_DWARF="${ZEPHYR_FCB_RETAIN_DWARF:-0}"
+case "${ZEPHYR_FCB_RETAIN_DWARF}" in
+    0|1) ;;
+    *)
+        echo "ERROR: ZEPHYR_FCB_RETAIN_DWARF must be '0' or '1'" >&2
+        exit 1
+        ;;
+esac
+DEBUG_CMAKE_ARGS=()
+if [[ "${ZEPHYR_FCB_RETAIN_DWARF}" == "1" ]]; then
+    DEBUG_CMAKE_ARGS+=("-DCONFIG_DEBUG_INFO=y")
+fi
 
 ZEPHYR_WS="${ZEPHYR_WS:-${BUILD_ROOT}/zephyrproject}"
 HEAD_ZEPHYR_WS="${HEAD_ZEPHYR_WS:-${BUILD_ROOT}/zephyrproject-head}"
@@ -121,6 +133,16 @@ mkdir -p "${OUT_DIR}" "${BUILD_ROOT}"
 WEST_MANIFEST="${BUILD_ROOT}/west-manifest.freeze.yml"
 HEAD_WEST_MANIFEST="${BUILD_ROOT}/west-manifest-head.freeze.yml"
 
+copy_target_elf() {
+    local source="$1"
+    local destination="$2"
+
+    cp "${source}" "${destination}"
+    if [[ "${ZEPHYR_FCB_RETAIN_DWARF}" != "1" ]]; then
+        "${STRIP_BIN}" -g "${destination}"
+    fi
+}
+
 if [[ "${ZEPHYR_FCB_BUILD_SCOPE}" == "all" ]]; then
     prepare_zephyr_ws "${ZEPHYR_WS}" "${PINNED_ZEPHYR_COMMIT}" "${WEST_MANIFEST}"
 fi
@@ -144,10 +166,12 @@ build_four_targets() {
             -DCONF_FILE="${SCRIPT_DIR}/fcb_raw/prj_internal.conf" \
             -DDTC_OVERLAY_FILE="${SCRIPT_DIR}/fcb_raw/app_internal.overlay" \
             "-DCMAKE_GDB:FILEPATH=${GDB_BIN}" \
-            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}"
+            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}" \
+            "${DEBUG_CMAKE_ARGS[@]}"
     )
-    cp "${BUILD_ROOT}/zephyr_fcb_raw_internal${suffix}/zephyr/zephyr.elf" "${OUT_DIR}/zephyr_fcb_raw_internal${suffix}.elf"
-    "${STRIP_BIN}" -g "${OUT_DIR}/zephyr_fcb_raw_internal${suffix}.elf"
+    copy_target_elf \
+        "${BUILD_ROOT}/zephyr_fcb_raw_internal${suffix}/zephyr/zephyr.elf" \
+        "${OUT_DIR}/zephyr_fcb_raw_internal${suffix}.elf"
 
     echo "[build] Building raw FCB SPI NOR target (${suffix:-v3.7.0})..."
     (
@@ -163,10 +187,12 @@ build_four_targets() {
             -DCONF_FILE="${SCRIPT_DIR}/fcb_raw/prj_spi_nor.conf" \
             -DDTC_OVERLAY_FILE="${SCRIPT_DIR}/fcb_raw/app_spi_nor.overlay" \
             "-DCMAKE_GDB:FILEPATH=${GDB_BIN}" \
-            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}"
+            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}" \
+            "${DEBUG_CMAKE_ARGS[@]}"
     )
-    cp "${BUILD_ROOT}/zephyr_fcb_raw_spi_nor${suffix}/zephyr/zephyr.elf" "${OUT_DIR}/zephyr_fcb_raw_spi_nor${suffix}.elf"
-    "${STRIP_BIN}" -g "${OUT_DIR}/zephyr_fcb_raw_spi_nor${suffix}.elf"
+    copy_target_elf \
+        "${BUILD_ROOT}/zephyr_fcb_raw_spi_nor${suffix}/zephyr/zephyr.elf" \
+        "${OUT_DIR}/zephyr_fcb_raw_spi_nor${suffix}.elf"
 
     echo "[build] Building settings-on-FCB internal target (${suffix:-v3.7.0})..."
     (
@@ -182,10 +208,12 @@ build_four_targets() {
             -DCONF_FILE="${SCRIPT_DIR}/settings_fcb/prj_internal.conf" \
             -DDTC_OVERLAY_FILE="${SCRIPT_DIR}/settings_fcb/app_internal.overlay" \
             "-DCMAKE_GDB:FILEPATH=${GDB_BIN}" \
-            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}"
+            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}" \
+            "${DEBUG_CMAKE_ARGS[@]}"
     )
-    cp "${BUILD_ROOT}/zephyr_settings_fcb_internal${suffix}/zephyr/zephyr.elf" "${OUT_DIR}/zephyr_settings_fcb_internal${suffix}.elf"
-    "${STRIP_BIN}" -g "${OUT_DIR}/zephyr_settings_fcb_internal${suffix}.elf"
+    copy_target_elf \
+        "${BUILD_ROOT}/zephyr_settings_fcb_internal${suffix}/zephyr/zephyr.elf" \
+        "${OUT_DIR}/zephyr_settings_fcb_internal${suffix}.elf"
 
     echo "[build] Building settings-on-FCB SPI NOR target (${suffix:-v3.7.0})..."
     (
@@ -201,10 +229,12 @@ build_four_targets() {
             -DCONF_FILE="${SCRIPT_DIR}/settings_fcb/prj_spi_nor.conf" \
             -DDTC_OVERLAY_FILE="${SCRIPT_DIR}/settings_fcb/app_spi_nor.overlay" \
             "-DCMAKE_GDB:FILEPATH=${GDB_BIN}" \
-            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}"
+            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}" \
+            "${DEBUG_CMAKE_ARGS[@]}"
     )
-    cp "${BUILD_ROOT}/zephyr_settings_fcb_spi_nor${suffix}/zephyr/zephyr.elf" "${OUT_DIR}/zephyr_settings_fcb_spi_nor${suffix}.elf"
-    "${STRIP_BIN}" -g "${OUT_DIR}/zephyr_settings_fcb_spi_nor${suffix}.elf"
+    copy_target_elf \
+        "${BUILD_ROOT}/zephyr_settings_fcb_spi_nor${suffix}/zephyr/zephyr.elf" \
+        "${OUT_DIR}/zephyr_settings_fcb_spi_nor${suffix}.elf"
 }
 
 if [[ "${ZEPHYR_FCB_BUILD_SCOPE}" == "all" ]]; then
