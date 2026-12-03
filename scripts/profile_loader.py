@@ -29,7 +29,7 @@ import sys
 import tempfile
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from fault_inject import BootloaderRegionConfig, FaultDistributionConfig, MetadataFaultRegion
 from fault_types import (
@@ -4380,6 +4380,17 @@ class ProfileConfig:
         self.boundary_previous_value = boundary_previous_value
         self.target_source: Optional[TargetSourceConfig] = target_source
         self.known_findings: List[Dict[str, Any]] = list(known_findings or [])
+        key_position_classes = _known_finding_key_position_classes(
+            self.known_findings
+        )
+        state_search = self.fault_sweep.phase2_fault.state_search
+        if state_search.enabled and key_position_classes and not self.bootloader_elf:
+            raise ProfileError(
+                "known_findings class(es) {} use write-site key fields, but "
+                "the state search has no bootloader.elf symbol source".format(
+                    ", ".join(repr(name) for name in key_position_classes)
+                )
+            )
         self.ownership_manifest_complete = ownership_manifest_complete
         if self.multi_component is None:
             _validate_mram_torn_word_backend(
@@ -5403,6 +5414,13 @@ class ProfileConfig:
                 state_search_runtime = (
                     fs.phase2_fault.state_search.to_runtime_dict()
                 )
+                key_position_classes = _known_finding_key_position_classes(
+                    self.known_findings
+                )
+                if key_position_classes:
+                    state_search_runtime["known_finding_key_classes"] = (
+                        key_position_classes
+                    )
                 state_search_runtime["first_cuts"]["fault_types"] = list(
                     fs.phase2_fault.first_fault_types
                 )
@@ -5412,6 +5430,7 @@ class ProfileConfig:
                 if (
                     fs.phase2_fault.state_search.first_cut_mode == "keys"
                     or fs.phase2_fault.state_search.shard_partition == "call_context"
+                    or key_position_classes
                 ):
                     state_search_runtime["chain_key_symbol_command"] = [
                         sys.executable,
@@ -10549,6 +10568,38 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
     return parsed
 
 
+_KNOWN_FINDING_POSITION_KEY_FIELDS = frozenset({
+    "function", "call_chain", "call_chains", "call_chain_contains",
+    "cut_ids", "target", "target_ranges", "occurrence",
+    "occurrence_range",
+})
+
+
+def _known_finding_position_uses_keys(position: Any) -> bool:
+    if not isinstance(position, dict):
+        return False
+    if _KNOWN_FINDING_POSITION_KEY_FIELDS.intersection(position):
+        return True
+    return any(
+        _known_finding_position_uses_keys(branch)
+        for branch in position.get("any_of") or ()
+    )
+
+
+def _known_finding_key_position_classes(
+    known_findings: Sequence[Mapping[str, Any]],
+) -> List[str]:
+    classes = []
+    for finding in known_findings:
+        positions = (finding.get("cut_chain") or {}).get("positions") or {}
+        if any(
+            _known_finding_position_uses_keys(position)
+            for position in positions.values()
+        ):
+            classes.append(str(finding.get("name") or ""))
+    return sorted(set(classes))
+
+
 _EXPECT_BOOLEAN_FIELDS = frozenset(
     {
         "should_find_issues",
@@ -12837,6 +12888,38 @@ def _load_profile(
     description = str(data.get("description", ""))
     platform = str(_require(data, "platform"))
 
+    known_findings = _parse_known_findings(data.get("known_findings"))
+    key_position_classes = _known_finding_key_position_classes(known_findings)
+    fault_sweep_raw = data.get("fault_sweep") or {}
+    phase2_raw = (
+        fault_sweep_raw.get("phase2_fault") or {}
+        if isinstance(fault_sweep_raw, dict) else {}
+    )
+    state_search_raw = (
+        phase2_raw.get("state_search") or {}
+        if isinstance(phase2_raw, dict) else {}
+    )
+    state_search_enabled = (
+        isinstance(state_search_raw, dict)
+        and state_search_raw.get("enabled") is True
+    )
+    bootloader_raw = data.get("bootloader")
+    symbol_source = (
+        bootloader_raw.get("elf")
+        if isinstance(bootloader_raw, dict) else None
+    )
+    if (
+        key_position_classes
+        and state_search_enabled
+        and (not isinstance(symbol_source, str) or not symbol_source.strip())
+    ):
+        raise ProfileError(
+            "known_findings class(es) {} use write-site key fields, but "
+            "the state search has no bootloader.elf symbol source".format(
+                ", ".join(repr(class_name) for class_name in key_position_classes)
+            )
+        )
+
     bootloader = _require(data, "bootloader")
     bootloader_elf = _image_path(_require(bootloader, "elf", "bootloader"), "bootloader.elf")
     bootloader_entry = _parse_int(
@@ -12927,7 +13010,6 @@ def _load_profile(
         raise ProfileError(str(exc)) from exc
     terminal_error_paths = _parse_terminal_error_paths(data.get("terminal_error_paths"))
     target_source = _parse_target_source(data.get("target_source"))
-    known_findings = _parse_known_findings(data.get("known_findings"))
     images = _parse_images(data.get("images"), "images", memory.slots)
 
     pre_boot_state = _parse_pre_boot_state(data.get("pre_boot_state"))

@@ -23863,7 +23863,16 @@ def _chain_corpus_enrich_operations(operations, flash_base):
         and str(phase2_state_search.get('shard_partition') or '').strip().lower()
         == 'call_context'
     )
-    if chain_corpus is None and not key_selection and not key_partition:
+    known_finding_keys = bool(
+        isinstance(phase2_state_search, dict)
+        and phase2_state_search.get('known_finding_key_classes')
+    )
+    if (
+        chain_corpus is None
+        and not key_selection
+        and not key_partition
+        and not known_finding_keys
+    ):
         return operations
     from chain_keys import cut_keys
     process = _chain_corpus_start_symbols()

@@ -583,6 +583,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     """
     updated = normalize_corpus(dict(corpus))
     active = {entry["id"]: copy.deepcopy(entry) for entry in updated["entries"]}
+    committed_active = copy.deepcopy(active)
     input_active_ids = set(active)
     retired_history = {
         entry["id"]: copy.deepcopy(entry) for entry in updated["retired"]
@@ -599,10 +600,12 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     }
     classifications: Dict[str, int] = {}
     details = []
+    completed_updates: Dict[str, List[Dict[str, Any]]] = {}
+    rekeyed_sources: set[str] = set()
     for record in replay_records:
         entry_id_value = str(record.get("entry_id") or "")
-        entry = active.get(entry_id_value)
-        if entry is None:
+        committed_entry = committed_active.get(entry_id_value)
+        if committed_entry is None:
             continue
         if record.get("status") in {
             "deferred", "budget_exhausted", "plan_requires_recovery_trace"
@@ -611,6 +614,9 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             # Keep its committed identity and all historical fields unchanged.
             continue
         resolutions = copy.deepcopy(record.get("resolutions") or [])
+        entry = active.get(entry_id_value)
+        if entry is None:
+            continue
         entry["last_resolution"] = resolutions
         if record.get("status") == "not_found":
             entry["not_found_runs"] = int(entry.get("not_found_runs", 0)) + 1
@@ -631,18 +637,19 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         outcome = result_outcome(row, expected_outcome)
         signature = result_signature(row, expected_outcome)
         resolved_keys = _completed_replay_keys(record)
-        recorded_entry = None
-        if resolved_keys:
-            new_id = entry_id(resolved_keys)
-            if new_id != entry_id_value:
-                recorded_entry = active.get(new_id) or retired_history.get(new_id)
-        history = recorded_entry or entry
+        target_id = entry_id(resolved_keys) if resolved_keys else entry_id_value
+        recorded_entry = (
+            committed_active.get(target_id) or retired_history.get(target_id)
+        )
+        history = recorded_entry or committed_entry
         classification = replay_classification(history, outcome, signature)
         if recorded_entry is not None:
             resolved = copy.deepcopy(recorded_entry)
             resolved.pop("retired_reason", None)
-            _merge_candidate(resolved, entry)
+            _merge_candidate(resolved, committed_entry)
             entry = resolved
+        else:
+            entry = copy.deepcopy(committed_entry)
         entry["last_resolution"] = resolutions
         entry["signature"] = signature
         entry["last_outcome"] = outcome
@@ -657,22 +664,43 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         ):
             entry[_SIZE_PROTECTED] = True
         if resolved_keys:
-            new_id = entry_id(resolved_keys)
             seeds = _entry_seed_ids(entry)
-            if new_id != entry_id_value:
+            if target_id != entry_id_value:
                 if recorded_entry is None:
                     entry["keys"] = copy.deepcopy(resolved_keys)
-                    entry["id"] = new_id
+                    entry["id"] = target_id
                 entry.pop("point_ids", None)
                 if seeds:
                     entry["seed_ids"] = sorted(seeds)
-                del active[entry_id_value]
-                active[new_id] = entry
-                entry_id_value = new_id
+                rekeyed_sources.add(entry_id_value)
+                entry_id_value = target_id
+        completed_updates.setdefault(target_id, []).append(entry)
         classifications[classification] = classifications.get(classification, 0) + 1
         details.append({"entry_id": entry_id_value, "classification": classification,
                         "previous_outcome": record.get("previous_outcome"),
                         "current_outcome": outcome, "resolutions": resolutions})
+
+    for source_id in rekeyed_sources:
+        active.pop(source_id, None)
+    for target_id, candidates in sorted(completed_updates.items()):
+        # Several committed entries can replay to the same stable chain in one
+        # run. Classify every observation against committed history above, then
+        # choose one deterministic result: a failure wins over a pass, and
+        # canonical evidence breaks ties. Aliases and protected purposes from
+        # every observation still accumulate on the one stored entry.
+        winner = copy.deepcopy(max(
+            candidates,
+            key=lambda candidate: (
+                candidate.get("last_outcome") == "fail",
+                canonical(candidate),
+            ),
+        ))
+        for candidate in candidates:
+            _merge_candidate(winner, candidate)
+        winner["ever_passed"] = any(
+            bool(candidate.get("ever_passed")) for candidate in candidates
+        )
+        active[target_id] = winner
 
     for candidate in discovery_candidates(rows, expected_outcome):
         previous = active.get(candidate["id"])

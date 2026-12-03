@@ -505,6 +505,129 @@ def test_seed_collision_keeps_active_chain_recorded_keys():
     assert corpus_history_refusals(base, updated, [record]) == []
 
 
+def _colliding_replay_update(*, committed_outcome="fail", pass_streak=0):
+    keys = key_chain(function="colliding_chain", indices=(4,))
+    keyed = corpus_entry(
+        keys,
+        outcome=committed_outcome,
+        ever_passed=committed_outcome == "pass",
+    )
+    keyed["pass_streak"] = pass_streak
+    keyed["failure_streak"] = 1 if committed_outcome == "fail" else 0
+    seed = seed_entry("w[4]")
+    seed["purposes"] = ["boundary", "seed"]
+    base = dict(empty_corpus(), entries=[keyed, seed])
+
+    def replay(source, outcome):
+        result = row(keys, entry=source["id"], outcome=outcome)
+        result["corpus_replay_step"] = True
+        result["corpus_replay"]["final"] = True
+        record = {
+            "entry_id": source["id"], "status": "replayed",
+            "resolved_keys": keys,
+            "resolutions": [{"status": "exact", "observed_key": keys[0]}],
+        }
+        return result, record
+
+    return base, keyed, seed, replay
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_colliding_pass_replays_use_committed_failure_history(reverse):
+    base, keyed, seed, replay = _colliding_replay_update()
+    keyed_row, keyed_record = replay(keyed, "success")
+    seed_row, seed_record = replay(seed, "success")
+    observations = [(keyed_row, keyed_record), (seed_row, seed_record)]
+    if reverse:
+        observations.reverse()
+
+    updated, summary = update_corpus(
+        base,
+        [result for result, _record in observations],
+        [record for _result, record in observations],
+    )
+
+    assert [entry["id"] for entry in updated["entries"]] == [keyed["id"]]
+    surviving = updated["entries"][0]
+    assert surviving["last_outcome"] == "pass"
+    assert surviving["last_classification"] == "now_passes"
+    assert surviving["pass_streak"] == 1
+    assert surviving["failure_streak"] == 0
+    assert surviving["seed_ids"] == [seed["id"]]
+    assert surviving["purposes"] == ["boundary", "failure", "seed"]
+    assert summary["classifications"] == {"now_passes": 2}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_colliding_pass_replays_increment_committed_pass_streak_once(reverse):
+    base, keyed, seed, replay = _colliding_replay_update(
+        committed_outcome="pass", pass_streak=3,
+    )
+    observations = [replay(keyed, "success"), replay(seed, "success")]
+    if reverse:
+        observations.reverse()
+
+    updated, _ = update_corpus(
+        base,
+        [result for result, _record in observations],
+        [record for _result, record in observations],
+    )
+
+    surviving = updated["entries"][0]
+    assert surviving["last_outcome"] == "pass"
+    assert surviving["last_classification"] == "still_passes"
+    assert surviving["pass_streak"] == 4
+    assert surviving["seed_ids"] == [seed["id"]]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_failure_wins_colliding_replays_independent_of_record_order(reverse):
+    base, keyed, seed, replay = _colliding_replay_update()
+    observations = [replay(keyed, "success"), replay(seed, "wrong_image")]
+    if reverse:
+        observations.reverse()
+
+    updated, _ = update_corpus(
+        base,
+        [result for result, _record in observations],
+        [record for _result, record in observations],
+    )
+
+    surviving = updated["entries"][0]
+    assert surviving["last_outcome"] == "fail"
+    assert surviving["last_classification"] == "fails_differently"
+    assert surviving["pass_streak"] == 0
+    assert surviving["failure_streak"] == 2
+    assert surviving["ever_passed"] is True
+    assert surviving["seed_ids"] == [seed["id"]]
+
+
+def test_single_point_seed_import_keeps_first_replay_behavior():
+    seed = seed_entry("w[4]")
+    keys = key_chain(function="single_import", indices=(4,))
+    result = row(keys, entry=seed["id"], outcome="success")
+    result["corpus_replay_step"] = True
+    result["corpus_replay"]["final"] = True
+    record = {
+        "entry_id": seed["id"], "status": "replayed",
+        "resolved_keys": keys,
+        "resolutions": [{"status": "exact", "observed_key": keys[0]}],
+    }
+
+    updated, summary = update_corpus(
+        dict(empty_corpus(), entries=[seed]), [result], [record]
+    )
+
+    surviving = updated["entries"][0]
+    assert surviving["id"] == entry_id(keys)
+    assert surviving["keys"] == keys
+    assert surviving["last_outcome"] == "pass"
+    assert surviving["last_classification"] == "first_replay"
+    assert surviving["pass_streak"] == 1
+    assert surviving["seed_ids"] == [seed["id"]]
+    assert summary["classifications"] == {"first_replay": 1}
+
+
 def test_seed_collision_keeps_recorded_keys_through_delta_publication():
     base, existing, seed, replay, record, recorded, observed = _seed_collision_fixture()
     records = [record, {

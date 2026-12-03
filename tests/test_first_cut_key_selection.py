@@ -21,6 +21,8 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from profile_loader import ProfileError, load_profile  # noqa: E402
+from profile_loader import _parse_known_findings  # noqa: E402
+from audit_report import summarize_known_findings  # noqa: E402
 from recovery_search import (  # noqa: E402
     RecoverySearchError,
     select_first_cut_operations,
@@ -38,7 +40,10 @@ def _key(*, call_chain=None, target=None, index_hint=99):
     }
 
 
-def _enrich_without_corpus(operations, state_search=None, flash_base=0x1000):
+def _enrich_without_corpus(
+    operations, state_search=None, flash_base=0x1000, *,
+    symbol_start=None, corpus=None,
+):
     tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
     node = next(
         item
@@ -63,14 +68,14 @@ def _enrich_without_corpus(operations, state_search=None, flash_base=0x1000):
         StandardOutput = Output()
 
     namespace = {
-        "chain_corpus": None,
+        "chain_corpus": corpus,
         "phase2_state_search": state_search or {
             "first_cuts": {"mode": "keys"},
             "chain_key_ranges": [
                 {"name": "exec", "start": 0x1000, "end": 0x1100}
             ],
         },
-        "_chain_corpus_start_symbols": lambda: Process(),
+        "_chain_corpus_start_symbols": symbol_start or (lambda: Process()),
         "json": json,
     }
     exec(
@@ -170,6 +175,195 @@ def test_profile_provisions_key_resolution_without_a_corpus(tmp_path: Path) -> N
         state_search=runtime,
         flash_base=0x10100000,
     )
+    assert enriched[0]["corpus_key"] == _key(index_hint=7)
+
+
+def _known_site_class(function="persist_record"):
+    return {
+        "known_site": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {
+                "positions": {
+                    0: {
+                        "operation_kind": "program",
+                        "ranges": [7],
+                        "function": function,
+                        "call_chain_contains": ["commit_record"],
+                    }
+                }
+            },
+        }
+    }
+
+
+@pytest.mark.parametrize("function,expected", [
+    ("persist_record", 1),
+    ("different_function", 0),
+])
+def test_known_write_site_positions_enrich_without_corpus_and_classify(
+    function, expected,
+) -> None:
+    operation = {
+        "kind": "write",
+        "operation_index": 7,
+        "offset": 0x10,
+        "pc": "0x08000100",
+        "call_context": "0x08000200@stack",
+    }
+    state_search = {
+        "first_cuts": {"mode": "all"},
+        "known_finding_key_classes": ["known_site"],
+        "chain_key_ranges": [
+            {"name": "exec", "start": 0x1000, "end": 0x1100}
+        ],
+    }
+    enriched = _enrich_without_corpus(
+        [operation], state_search=state_search
+    )
+    cut = {
+        "operation": "write",
+        "operation_index": 7,
+        "address": 0x1010,
+        "corpus_key": enriched[0]["corpus_key"],
+    }
+    result = {
+        "point_id": "w[7]",
+        "state_identity": "known-state",
+        "finding_codes": ["RECORD_LOSS"],
+        "recovery_state_search": {
+            "state_identity": "known-state",
+            "chain": {"cuts": [cut]},
+        },
+    }
+
+    summary = summarize_known_findings(
+        [result],
+        [{"point_id": "w[7]", "state_identity": "known-state"}],
+        _parse_known_findings(_known_site_class(function)),
+        named_ranges={"exec": 0x1000},
+    )
+
+    assert summary["counts"] == {"known_site": expected}
+    assert summary["unclassified"] == 1 - expected
+
+
+def test_ordinal_only_known_positions_do_not_start_symbol_resolver() -> None:
+    operations = [{
+        "kind": "write", "operation_index": 7, "offset": 0x10,
+        "pc": "0x08000100", "call_context": "0x08000200@stack",
+    }]
+
+    returned = _enrich_without_corpus(
+        operations,
+        state_search={"first_cuts": {"mode": "all"}},
+        symbol_start=lambda: pytest.fail("symbol resolver started"),
+    )
+
+    assert returned == operations
+    assert "corpus_key" not in returned[0]
+
+
+def test_profile_provisions_symbols_for_known_write_site_class(tmp_path: Path) -> None:
+    raw = yaml.safe_load(
+        (ROOT / "tests/fixtures/chain_corpus/profile.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    search = raw["fault_sweep"]["phase2_fault"]["state_search"]
+    search.pop("corpus", None)
+    search["first_cuts"] = {"mode": "all"}
+    raw["known_findings"] = _known_site_class()
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+    profile = load_profile(path)
+    encoded = next(
+        item.split(":", 1)[1]
+        for item in profile.robot_vars(ROOT)
+        if item.startswith("PHASE2_STATE_SEARCH_B64:")
+    )
+    runtime = json.loads(base64.b64decode(encoded))
+
+    assert runtime["first_cuts"]["mode"] == "all"
+    assert runtime["known_finding_key_classes"] == ["known_site"]
+    assert Path(runtime["chain_key_symbol_command"][1]).name == (
+        "chain_corpus_symbols.py"
+    )
+
+
+def test_ordinal_only_known_class_provisions_no_symbol_command(tmp_path: Path) -> None:
+    raw = yaml.safe_load(
+        (ROOT / "tests/fixtures/chain_corpus/profile.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    search = raw["fault_sweep"]["phase2_fault"]["state_search"]
+    search.pop("corpus", None)
+    search["first_cuts"] = {"mode": "all"}
+    raw["known_findings"] = {
+        "ordinal_only": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {"positions": {
+                0: {"operation_kind": "program", "ranges": [7]},
+            }},
+        }
+    }
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+    profile = load_profile(path)
+    encoded = next(
+        item.split(":", 1)[1]
+        for item in profile.robot_vars(ROOT)
+        if item.startswith("PHASE2_STATE_SEARCH_B64:")
+    )
+    runtime = json.loads(base64.b64decode(encoded))
+
+    assert "known_finding_key_classes" not in runtime
+    assert "chain_key_symbol_command" not in runtime
+
+
+def test_known_write_site_class_without_symbol_source_names_class(tmp_path: Path) -> None:
+    raw = yaml.safe_load(
+        (ROOT / "tests/fixtures/chain_corpus/profile.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    raw["bootloader"].pop("elf")
+    search = raw["fault_sweep"]["phase2_fault"]["state_search"]
+    search.pop("corpus", None)
+    search["first_cuts"] = {"mode": "all"}
+    raw["known_findings"] = _known_site_class()
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+    with pytest.raises(
+        ProfileError,
+        match=r"known_findings class\(es\) 'known_site'.+bootloader\.elf",
+    ):
+        load_profile(path)
+
+
+@pytest.mark.parametrize("trigger", ["corpus", "keys", "call_context"])
+def test_existing_chain_key_triggers_still_enrich_operations(trigger) -> None:
+    state_search = {
+        "first_cuts": {"mode": "keys" if trigger == "keys" else "all"},
+        "chain_key_ranges": [
+            {"name": "exec", "start": 0x1000, "end": 0x1100}
+        ],
+    }
+    if trigger == "call_context":
+        state_search["shard_partition"] = "call_context"
+
+    enriched = _enrich_without_corpus(
+        [{
+            "kind": "write", "operation_index": 7, "offset": 0x10,
+            "pc": "0x08000100", "call_context": "0x08000200@stack",
+        }],
+        state_search=state_search,
+        corpus={} if trigger == "corpus" else None,
+    )
+
     assert enriched[0]["corpus_key"] == _key(index_hint=7)
 
 
