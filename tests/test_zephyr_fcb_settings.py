@@ -126,7 +126,7 @@ class TestZephyrFcbSettingsTargetsAndSeeds(unittest.TestCase):
             'ZEPHYR_FCB_RETAIN_DWARF="${ZEPHYR_FCB_RETAIN_DWARF:-0}"',
             script,
         )
-        self.assertIn('DEBUG_CMAKE_ARGS+=("-DCONFIG_DEBUG_INFO=y")', script)
+        self.assertNotIn("-DCONFIG_DEBUG_INFO", script)
         self.assertIn('if [[ "${ZEPHYR_FCB_RETAIN_DWARF}" != "1" ]]', script)
         self.assertIn("if known_head:", script)
         self.assertIn("if name in elf_issues:", script)

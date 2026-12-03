@@ -52,11 +52,6 @@ case "${ZEPHYR_FCB_RETAIN_DWARF}" in
         exit 1
         ;;
 esac
-DEBUG_CMAKE_ARGS=()
-if [[ "${ZEPHYR_FCB_RETAIN_DWARF}" == "1" ]]; then
-    DEBUG_CMAKE_ARGS+=("-DCONFIG_DEBUG_INFO=y")
-fi
-
 ZEPHYR_WS="${ZEPHYR_WS:-${BUILD_ROOT}/zephyrproject}"
 HEAD_ZEPHYR_WS="${HEAD_ZEPHYR_WS:-${BUILD_ROOT}/zephyrproject-head}"
 WEST="${WEST:-$(command -v west || true)}"
@@ -166,8 +161,7 @@ build_four_targets() {
             -DCONF_FILE="${SCRIPT_DIR}/fcb_raw/prj_internal.conf" \
             -DDTC_OVERLAY_FILE="${SCRIPT_DIR}/fcb_raw/app_internal.overlay" \
             "-DCMAKE_GDB:FILEPATH=${GDB_BIN}" \
-            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}" \
-            "${DEBUG_CMAKE_ARGS[@]}"
+            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}"
     )
     copy_target_elf \
         "${BUILD_ROOT}/zephyr_fcb_raw_internal${suffix}/zephyr/zephyr.elf" \
@@ -187,8 +181,7 @@ build_four_targets() {
             -DCONF_FILE="${SCRIPT_DIR}/fcb_raw/prj_spi_nor.conf" \
             -DDTC_OVERLAY_FILE="${SCRIPT_DIR}/fcb_raw/app_spi_nor.overlay" \
             "-DCMAKE_GDB:FILEPATH=${GDB_BIN}" \
-            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}" \
-            "${DEBUG_CMAKE_ARGS[@]}"
+            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}"
     )
     copy_target_elf \
         "${BUILD_ROOT}/zephyr_fcb_raw_spi_nor${suffix}/zephyr/zephyr.elf" \
@@ -208,8 +201,7 @@ build_four_targets() {
             -DCONF_FILE="${SCRIPT_DIR}/settings_fcb/prj_internal.conf" \
             -DDTC_OVERLAY_FILE="${SCRIPT_DIR}/settings_fcb/app_internal.overlay" \
             "-DCMAKE_GDB:FILEPATH=${GDB_BIN}" \
-            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}" \
-            "${DEBUG_CMAKE_ARGS[@]}"
+            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}"
     )
     copy_target_elf \
         "${BUILD_ROOT}/zephyr_settings_fcb_internal${suffix}/zephyr/zephyr.elf" \
@@ -229,8 +221,7 @@ build_four_targets() {
             -DCONF_FILE="${SCRIPT_DIR}/settings_fcb/prj_spi_nor.conf" \
             -DDTC_OVERLAY_FILE="${SCRIPT_DIR}/settings_fcb/app_spi_nor.overlay" \
             "-DCMAKE_GDB:FILEPATH=${GDB_BIN}" \
-            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}" \
-            "${DEBUG_CMAKE_ARGS[@]}"
+            "-DPython3_EXECUTABLE:FILEPATH=${PYTHON_BIN}"
     )
     copy_target_elf \
         "${BUILD_ROOT}/zephyr_settings_fcb_spi_nor${suffix}/zephyr/zephyr.elf" \
