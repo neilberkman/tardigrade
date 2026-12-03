@@ -2033,6 +2033,79 @@ def _resolve_elf_symbol_addrs(elf_path: Path, symbols: list[str]) -> dict[str, s
     return resolved
 
 
+def _elf_symbol_address_table(elf_path: Path) -> dict[str, list[int]]:
+    """Return every defined symbol name and its distinct Thumb-cleared addresses."""
+    if not elf_path.is_file():
+        return {}
+    addresses: dict[str, set[int]] = {}
+    parsed_symbol_table = False
+    try:
+        from elftools.elf.elffile import ELFFile
+        from elftools.elf.sections import SymbolTableSection
+
+        with elf_path.open("rb") as stream:
+            elffile = ELFFile(stream)
+            for section in elffile.iter_sections():
+                if not isinstance(section, SymbolTableSection):
+                    continue
+                parsed_symbol_table = True
+                for sym in section.iter_symbols():
+                    name = str(sym.name or "")
+                    if not name or sym["st_shndx"] == "SHN_UNDEF":
+                        continue
+                    symbol_type = str(sym["st_info"]["type"])
+                    if symbol_type in {"STT_FILE", "STT_SECTION"}:
+                        continue
+                    addresses.setdefault(name, set()).add(int(sym["st_value"]) & ~1)
+    except Exception:
+        parsed_symbol_table = False
+
+    if not parsed_symbol_table:
+        nm_bin = shutil.which("arm-none-eabi-nm") or shutil.which("nm")
+        if nm_bin:
+            try:
+                proc = subprocess.run(
+                    [nm_bin, str(elf_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    for line in proc.stdout.splitlines():
+                        parts = line.split()
+                        if len(parts) < 3:
+                            continue
+                        try:
+                            address = int(parts[0], 16) & ~1
+                        except ValueError:
+                            continue
+                        addresses.setdefault(parts[2], set()).add(address)
+            except Exception:
+                pass
+    return {
+        name: sorted(values)
+        for name, values in addresses.items()
+        if values
+    }
+
+
+def _reproducer_symbol_addresses(
+    prof: Any,
+    repo_root: Path,
+) -> dict[str, list[str]]:
+    """Resolve analysis-ELF symbols without bundling or loading that ELF."""
+    if not getattr(prof, "symbols_elf", None):
+        return {}
+    source = Path(prof.resolve_path(repo_root, prof.symbols_elf)).resolve()
+    # Setup scripts may choose hook and pacing names from runtime data, so a
+    # static scan cannot determine the subset the standalone run will need.
+    return {
+        name: [f"0x{address:08X}" for address in addresses]
+        for name, addresses in _elf_symbol_address_table(source).items()
+    }
+
+
 def _slot_scrub_extent(
     prof: Any,
     repo_root: Path,
@@ -2153,6 +2226,7 @@ def _build_recovery_config_dict(
         else list(getattr(fs, "sweep_hash_bypass_symbols", None) or [])
     )
     bypass_addrs = _resolve_elf_symbol_addrs(target.elf_path, bypass_syms)
+    symbol_addresses = _reproducer_symbol_addresses(prof, repo_root)
 
     rec_tracking_start = (
         int(fs.recovery_tracking_start_address)
@@ -2328,6 +2402,8 @@ def _build_recovery_config_dict(
             "bootloader_region": success_checks.get("bootloader_region"),
         },
     }
+    if symbol_addresses:
+        recovery_cfg["symbol_addresses"] = symbol_addresses
     if setup_args:
         recovery_cfg["setup_args"] = setup_args
     if stimulus_frames:
@@ -2679,6 +2755,63 @@ def _probe_memory_context(bus, backend_dev, backend_kind, nvm_base, nvm_size, ps
     }
 
 
+def _enrich_probe_context_with_boot_role(context, boot_role, cycle):
+    role = dict(boot_role or {})
+    role.setdefault('phase', 'recovery')
+    role.setdefault('generation', 1)
+    role.setdefault('source', 'computed_source')
+    role.setdefault('is_computed_source', True)
+    role.setdefault('is_live_injection', False)
+    role.setdefault('preceding_cut', None)
+    role.setdefault('preceding_cuts', [])
+    role.setdefault('cut', role.get('preceding_cut'))
+    role.setdefault('reset_kind', 'power_on')
+    role['cycle'] = int(cycle)
+    if isinstance(role.get('preceding_cut'), dict):
+        role['preceding_cut'] = dict(role['preceding_cut'])
+        role['cut'] = dict(role['preceding_cut'])
+    else:
+        role['preceding_cut'] = None
+        role['cut'] = None
+    role['preceding_cuts'] = [
+        dict(item) for item in (role.get('preceding_cuts') or ())
+        if isinstance(item, dict)
+    ]
+    context['boot_role'] = role
+    context.setdefault('phase', role['phase'])
+    context.setdefault('boot_phase', role['phase'])
+    context.setdefault('generation', int(role['generation']))
+    context.setdefault('boot_generation', int(role['generation']))
+    context.setdefault('source', role['source'])
+    context.setdefault('boot_source', role['source'])
+    context.setdefault('is_computed_source', bool(role['is_computed_source']))
+    context.setdefault('is_live_injection', bool(role['is_live_injection']))
+    context.setdefault('preceding_cut', role['preceding_cut'])
+    context.setdefault('preceding_cuts', role['preceding_cuts'])
+    context.setdefault('cut', role['preceding_cut'])
+    context.setdefault('reset_kind', role['reset_kind'])
+    context.setdefault('boot_reset_kind', role['reset_kind'])
+    context.setdefault('cycle', int(role['cycle']))
+    context.setdefault('boot_index', int(role['cycle']))
+    context.setdefault('boot_previous_reset_kind', role['reset_kind'])
+    if role['phase'] == 'recovery' and int(role['generation']) > 0:
+        context.setdefault('recovery_state_generation', int(role['generation']))
+        context.setdefault('phase2_cut', int(role['generation']))
+    return context
+
+
+def _standalone_symbol_addresses(bus, recovery_config, symbol):
+    try:
+        return [int(str(symbol), 0) & ~1]
+    except Exception:
+        values = (recovery_config.get('symbol_addresses') or {}).get(str(symbol))
+        if values is not None:
+            if not isinstance(values, (list, tuple)):
+                values = [values]
+            return sorted(set(int(str(value), 0) & ~1 for value in values))
+        return [int(bus.GetSymbolAddress(str(symbol))) & ~1]
+
+
 def _collect_probe_state(meta, cwd, bus, stage, boot_outcome, boot_slot, signals,
                          backend_dev=None, backend_kind='fast', nvm_base=0,
                          nvm_size=0, pstate=None, cycle=0, boot_role=None):
@@ -2706,20 +2839,16 @@ def _collect_probe_state(meta, cwd, bus, stage, boot_outcome, boot_slot, signals
     for v_name, v_value in variables:
         monitor.Parse('${}=0x{:08X}'.format(v_name, v_value))
     context = {
-        'cycle': int(cycle),
         'boot_outcome': boot_outcome,
         'boot_slot': boot_slot,
         'fault_injected': True,
         'stage': stage,
-        'phase': 'recovery',
-        'boot_phase': 'recovery',
-        'reset_kind': 'power_on',
         'slot_geometry': geometry,
-        'boot_role': dict(boot_role or {}),
         'config': dict(
             (meta.get('result_checks') or {}).get('state_probe_config') or {}
         ),
     }
+    _enrich_probe_context_with_boot_role(context, boot_role, cycle)
     context.update(_probe_memory_context(
         bus, backend_dev, backend_kind, nvm_base, nvm_size, pstate or {}
     ))
@@ -2804,18 +2933,14 @@ def run_standalone_reproducer():
         'cycle': 0,
     }
 
-    def _stimulus_symbol_address(symbol):
-        try:
-            return int(str(symbol), 0) & ~1
-        except Exception:
-            return int(bus.GetSymbolAddress(str(symbol))) & ~1
-
     def _install_stimulus_hook(symbol, callback):
-        address = _stimulus_symbol_address(symbol)
-        def hook(cpu, hook_address):
-            callback(cpu, hook_address)
-        cpu_ref.AddHook(address, hook)
-        return [(cpu_ref, address, hook)]
+        tokens = []
+        for address in _standalone_symbol_addresses(bus, rcfg, symbol):
+            def hook(cpu, hook_address, _callback=callback):
+                _callback(cpu, hook_address)
+            cpu_ref.AddHook(address, hook)
+            tokens.append((cpu_ref, address, hook))
+        return tokens
 
     def _remove_stimulus_hook(tokens):
         for hooked_cpu, address, callback in list(tokens or ()):
@@ -2825,7 +2950,13 @@ def run_standalone_reproducer():
                 pass
 
     def _stimulus_symbol_value(value):
-        return _as_int(bus.ReadDoubleWord(_stimulus_symbol_address(value)))
+        addresses = _standalone_symbol_addresses(bus, rcfg, value)
+        if len(addresses) != 1:
+            raise RuntimeError(
+                'stimulus pacing symbol {!r} resolved to {} addresses; '
+                'expected exactly one'.format(value, len(addresses))
+            )
+        return _as_int(bus.ReadDoubleWord(addresses[0]))
 
     stimulus = StimulusAPI(
         peripheral_resolver=lambda value: (

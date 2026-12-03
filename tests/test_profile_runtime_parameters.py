@@ -320,7 +320,7 @@ def test_probe_config_matches_sweep_and_bundle(tmp_path: Path) -> None:
     _exec_source(
         _render_reproduce_recovery_py(),
         "reproduce_recovery.py",
-        {"_collect_probe_state"},
+        {"_collect_probe_state", "_enrich_probe_context_with_boot_role"},
         bundle_namespace,
     )
     bundle_state = bundle_namespace["_collect_probe_state"](
@@ -349,6 +349,74 @@ def test_probe_config_matches_sweep_and_bundle(tmp_path: Path) -> None:
         pstate={},
     )
     assert sweep_state == bundle_state == {"layout": "journal-v3"}
+
+
+def test_bundle_probe_context_tracks_each_boot_reset_identity(tmp_path: Path) -> None:
+    checks = tmp_path / "checks"
+    checks.mkdir()
+    (checks / "probe.py").write_text(
+        "def collect_state(bus, monitor, context):\n"
+        "    return {key: context[key] for key in (\n"
+        "        'cycle', 'boot_index', 'reset_kind', 'boot_reset_kind',\n"
+        "        'boot_previous_reset_kind', 'generation', 'boot_generation',\n"
+        "        'source', 'boot_source', 'phase', 'boot_phase')}\n",
+        encoding="utf-8",
+    )
+
+    class Monitor:
+        def Parse(self, _command):
+            return None
+
+    namespace = {
+        "os": __import__("os"),
+        "_probe_memory_context": lambda *_args: {},
+        "monitor": Monitor(),
+    }
+    _exec_source(
+        _render_reproduce_recovery_py(),
+        "reproduce_recovery.py",
+        {"_collect_probe_state", "_enrich_probe_context_with_boot_role"},
+        namespace,
+    )
+    meta = {
+        "result_checks": {"state_probe": "probe.py"},
+        "recovery_config": {
+            "bootloader_entry": "0x10000000",
+            "sram_start": "0x20000000",
+            "sram_end": "0x20001000",
+            "slots": {},
+        },
+    }
+    common = (meta, str(tmp_path), object(), "post_boot", "success", "exec", {})
+    first = namespace["_collect_probe_state"](
+        *common,
+        cycle=0,
+        boot_role={
+            "phase": "recovery",
+            "generation": 1,
+            "source": "computed_source",
+            "reset_kind": "power_on",
+        },
+    )
+    second = namespace["_collect_probe_state"](
+        *common,
+        cycle=1,
+        boot_role={
+            "phase": "recovery",
+            "generation": 1,
+            "source": "computed_source",
+            "reset_kind": "warm",
+        },
+    )
+
+    assert first["reset_kind"] == first["boot_reset_kind"] == "power_on"
+    assert first["cycle"] == first["boot_index"] == 0
+    assert second["reset_kind"] == second["boot_reset_kind"] == "warm"
+    assert second["boot_previous_reset_kind"] == "warm"
+    assert second["cycle"] == second["boot_index"] == 1
+    assert second["generation"] == second["boot_generation"] == 1
+    assert second["source"] == second["boot_source"] == "computed_source"
+    assert second["phase"] == second["boot_phase"] == "recovery"
 
 
 def test_profiles_without_runtime_parameters_keep_empty_transport() -> None:

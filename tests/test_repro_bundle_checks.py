@@ -8,6 +8,7 @@ ones under test.
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import os
@@ -365,7 +366,8 @@ def test_export_carries_multi_cycle_rows_into_the_bundle(tmp_path):
 
 def test_bundle_carries_recovery_setup_and_boot_cycle_hook(tmp_path):
     (tmp_path / "recovery_setup.py").write_text(
-        "stimulus.once('setup', lambda: None)\n", encoding="utf-8"
+        "stimulus.queue_frame('uart', [1], idle_symbol='cut_fence')\n",
+        encoding="utf-8",
     )
     (tmp_path / "next_boot.py").write_text(
         "assert stimulus is stimulus_api\nassert boot_role['phase'] == 'recovery'\n",
@@ -373,10 +375,14 @@ def test_bundle_carries_recovery_setup_and_boot_cycle_hook(tmp_path):
     )
     profile = _write_profile(
         tmp_path,
+        f"symbols_elf: {ROOT / 'examples/recovery_coverage_parity/firmware.elf'}\n"
         "setup_script: recovery_setup.py\n"
         "fault_sweep:\n"
         "  boot_cycles: 2\n"
-        "  boot_cycle_hook: next_boot.py\n",
+        "  boot_cycle_hook: next_boot.py\n"
+        "  firmware_reset_symbol: cut_fence\n"
+        "  stimulus_tick_counter_symbol: cut_fence\n"
+        "  stimulus_scheduler_state_symbol: cut_fence\n",
     )
     cycles = [
         {
@@ -399,8 +405,36 @@ def test_bundle_carries_recovery_setup_and_boot_cycle_hook(tmp_path):
     meta = json.loads((bundle / "state/persistent_state.json").read_text())
     assert meta["recovery_config"]["setup_script"] == "hooks/recovery_setup.py"
     assert meta["recovery_config"]["boot_cycle_hook"] == "hooks/next_boot.py"
+    assert meta["recovery_config"]["firmware_reset_symbol"] == "cut_fence"
+    assert meta["recovery_config"]["stimulus_tick_counter_symbol"] == "cut_fence"
+    assert meta["recovery_config"]["stimulus_scheduler_state_symbol"] == "cut_fence"
     assert (bundle / "hooks/recovery_setup.py").is_file()
     assert (bundle / "hooks/next_boot.py").is_file()
+    symbol_addresses = meta["recovery_config"]["symbol_addresses"]
+    assert symbol_addresses["cut_fence"] == ["0x10000014"]
+    # The analysis ELF wins when both it and the loaded bootloader define a name.
+    assert symbol_addresses["Reset_Handler"] == ["0x10000028"]
+
+    source = (bundle / "reproduce_recovery.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    resolver = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_standalone_symbol_addresses"
+    )
+    namespace = {}
+    exec(
+        compile(ast.Module(body=[resolver], type_ignores=[]), str(bundle), "exec"),
+        namespace,
+    )
+
+    class LoadedBootloaderBus:
+        def GetSymbolAddress(self, _name):
+            raise KeyError("analysis-only symbol is not loaded")
+
+    assert namespace["_standalone_symbol_addresses"](
+        LoadedBootloaderBus(), meta["recovery_config"], "cut_fence"
+    ) == [0x10000014]
 
 
 def test_a_row_whose_boot_cycles_all_left_the_same_state_is_checked(tmp_path):
