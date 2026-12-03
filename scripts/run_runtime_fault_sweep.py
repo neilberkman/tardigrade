@@ -3573,8 +3573,8 @@ def disarm_vtor_watchpoint():
 # ---------------------------------------------------------------------------
 # Hash bypass: skip hash validation functions for faster Phase 2 emulation.
 # Patches flash with Thumb instructions (movs r0,#0; bx lr) so the function
-# returns 0 immediately.  Applied after each reload_images_cached() since the
-# image restore overwrites the patch.
+# returns 0 immediately.  The patch is part of the cached clean fault baseline
+# and is also applied defensively after restores that use another baseline.
 # ---------------------------------------------------------------------------
 _bootloader_elf_path = str(monitor.GetVariable('bootloader_elf')).strip()
 _nm_lines = None
@@ -9612,7 +9612,7 @@ def restore_initial_flash_cache():
         return True
     reload_images()
     apply_pre_boot_state()
-    cache_initial_flash()
+    cache_initial_flash_with_runtime_patches()
     return False
 
 
@@ -10359,6 +10359,15 @@ def cache_initial_flash():
             0, int(b['data'].Nvm.Size)
         )
 
+
+def cache_initial_flash_with_runtime_patches():
+    # Replay and live injection must begin with the same complete persistent
+    # image.  Cache the bootloader patch too: writeback reconstruction starts
+    # from this snapshot, while live Phase 1 executes with the bypass active.
+    if _hash_bypass_active:
+        apply_hash_bypass()
+    cache_initial_flash()
+
 def reload_images_cached():
     # Restore flash from cached snapshot if available; otherwise fall back
     # to full reload_images + apply_pre_boot_state and cache the result.
@@ -10394,7 +10403,7 @@ def reload_images_cached():
     else:
         reload_images()
         apply_pre_boot_state()
-        cache_initial_flash()
+        cache_initial_flash_with_runtime_patches()
 
 def resolve_slot_hash_extent(
     slot_base,
@@ -25923,7 +25932,7 @@ if not update_sequence_enabled and _writeback_preflight_before_machine_writes is
 
 # Cache initial flash state for fast restore during sweep.
 if not update_sequence_enabled and _writeback_preflight_before_machine_writes is None:
-    cache_initial_flash()
+    cache_initial_flash_with_runtime_patches()
     cache_initial_otp()
 
 # ---------------------------------------------------------------------------

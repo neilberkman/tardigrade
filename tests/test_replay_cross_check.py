@@ -27,6 +27,7 @@ from recovery_state import (  # noqa: E402
     apply_interrupted_operation,
     merge_operation_traces,
 )
+from writeback_reconstruction import reconstruct_committed_snapshot  # noqa: E402
 
 
 RUNTIME_PATH = ROOT / "scripts" / "run_runtime_fault_sweep.py"
@@ -363,6 +364,53 @@ def test_flash_list_erase_cross_check_computes_the_selected_partial_bits_state(t
     assert computed.materialize() == expected.materialize()
     target = computed.materialize()["nvm"][cut * 4 : (cut + 1) * 4]
     assert target not in (b"\x00" * 4, b"\xFF" * 4)
+
+
+def test_stm32f4_cut_zero_replay_and_live_use_the_same_bootloader_baseline():
+    flash_base = 0x08000000
+    flash_size = 0x60000
+    bootloader_offset = 0x84C
+    scratch_offset = 0x40000
+    scratch_size = 0x20000
+    hash_bypass = bytes.fromhex("00207047")
+    flash = bytearray(b"\xFF" * flash_size)
+    flash[bootloader_offset : bootloader_offset + 4] = bytes.fromhex("2d4a10b1")
+    cached = {}
+
+    def apply_hash_bypass():
+        flash[bootloader_offset : bootloader_offset + 4] = hash_bypass
+
+    def cache_initial_flash():
+        cached["flash"] = bytes(flash)
+
+    namespace = _runtime_functions("cache_initial_flash_with_runtime_patches")
+    namespace.update(
+        {
+            "_hash_bypass_active": True,
+            "apply_hash_bypass": apply_hash_bypass,
+            "cache_initial_flash": cache_initial_flash,
+        }
+    )
+    namespace["cache_initial_flash_with_runtime_patches"]()
+
+    replay, discarded = reconstruct_committed_snapshot(
+        cached["flash"],
+        [(1, 0x5FFD8, 0xFFFFFF02, 4)],
+        [(scratch_offset, 0, scratch_size)],
+        fault_at=0,
+        flash_base_addr=flash_base,
+        page_size=scratch_size,
+        capacity=128,
+    )
+    live = bytearray(cached["flash"])
+    live[scratch_offset : scratch_offset + scratch_size] = b"\xFF" * scratch_size
+
+    assert discarded == 0
+    assert replay[bootloader_offset : bootloader_offset + 4] == hash_bypass
+    assert replay[bootloader_offset : bootloader_offset + 4] == live[
+        bootloader_offset : bootloader_offset + 4
+    ]
+    assert replay == live
 
 
 def test_summary_counts_checks_and_excludes_mismatch_verdict_from_totals():
