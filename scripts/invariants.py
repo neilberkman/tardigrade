@@ -1455,6 +1455,322 @@ def check_atomic_state_groups(
         )
 
 
+def _reference_atomicity_flatten(
+    value: Any, prefix: str = ""
+) -> Dict[str, Any]:
+    """Flatten semantic probe mappings into dotted leaf paths."""
+    if not isinstance(value, dict):
+        if not prefix:
+            raise ValueError("reference_state_atomicity state must be a mapping")
+        return {prefix: value}
+    flattened: Dict[str, Any] = {}
+    for key in sorted(value, key=str):
+        component = str(key)
+        if not component:
+            raise ValueError("reference_state_atomicity state contains an empty key")
+        path = component if not prefix else prefix + "." + component
+        child = value[key]
+        if isinstance(child, dict):
+            flattened.update(_reference_atomicity_flatten(child, path))
+        else:
+            flattened[path] = child
+    return flattened
+
+
+def _reference_atomicity_ignored(path: str, ignored: Sequence[str]) -> bool:
+    return any(path == item or path.startswith(item + ".") for item in ignored)
+
+
+def _reference_atomicity_record_state(record: Any, label: str) -> Dict[str, Any]:
+    if not isinstance(record, dict):
+        raise ValueError("reference_state_atomicity {} record is missing".format(label))
+    state = record.get("semantic_state")
+    if not isinstance(state, dict):
+        signals = record.get("signals")
+        if isinstance(signals, dict):
+            state = signals.get("semantic_state")
+    if not isinstance(state, dict):
+        raise ValueError(
+            "reference_state_atomicity {} record is missing semantic_state".format(
+                label
+            )
+        )
+    return state
+
+
+def _reference_atomicity_observation(
+    path: str,
+    before: Any,
+    after: Any,
+    actual: Any,
+    stage: str,
+    phase: str,
+) -> Dict[str, Any]:
+    return {
+        "path": path,
+        "before": before,
+        "after": after,
+        "actual": actual,
+        "stage": stage,
+        "phase": phase,
+    }
+
+
+def check_reference_state_atomicity(
+    result: FaultResult,
+    invariant_config: Optional[Dict[str, Any]] = None,
+    result_dict: Optional[Dict[str, Any]] = None,
+    boot_cycles: Optional[List[Dict[str, Any]]] = None,
+    control_state: Optional[Dict[str, Any]] = None,
+    pre_state: Optional[Dict[str, Any]] = None,
+    **_: Any,
+) -> None:
+    """Judge cut and repeat states against observed before/after references.
+
+    The final state of the last uncut update-sequence phase is the ``before``
+    reference.  The clean control's final probe state is the ``after``
+    reference.  Profiles therefore name paths and exceptions without copying
+    build- or run-dependent values into YAML.
+    """
+    if result.is_control:
+        return
+    raw_config = (invariant_config or {}).get("reference_state_atomicity")
+    if raw_config is None:
+        return
+    if not isinstance(raw_config, dict):
+        raise ValueError("reference_state_atomicity must be a mapping")
+    result_dict = result_dict or {}
+    if result_dict.get("fault_injected") is False:
+        return
+    sequence = result_dict.get("update_sequence")
+    phase_records = sequence.get("phase_records") if isinstance(sequence, dict) else None
+    if not isinstance(phase_records, list) or not phase_records:
+        raise ValueError(
+            "reference_state_atomicity requires update_sequence phase_records telemetry"
+        )
+    clean_records = []
+    for index, record in enumerate(phase_records):
+        if not isinstance(record, dict):
+            raise ValueError(
+                "reference_state_atomicity phase_records[{}] must be a mapping".format(
+                    index
+                )
+            )
+        if not isinstance(record.get("fault_injection"), bool):
+            raise ValueError(
+                "reference_state_atomicity phase_records[{}].fault_injection must be boolean".format(
+                    index
+                )
+            )
+        if record["fault_injection"] is False:
+            _reference_atomicity_record_state(
+                record, "uncut phase {}".format(index)
+            )
+            clean_records.append(record)
+    if not clean_records:
+        raise ValueError(
+            "reference_state_atomicity requires a phase without fault injection"
+        )
+    before_state = _reference_atomicity_record_state(
+        clean_records[-1], "last uncut phase"
+    )
+    after_state = control_state if isinstance(control_state, dict) else pre_state
+    if not isinstance(after_state, dict):
+        raise ValueError(
+            "reference_state_atomicity requires the control final semantic state"
+        )
+
+    raw_ignored = raw_config.get("ignore", [])
+    raw_must_change = raw_config.get("must_change", [])
+    if not isinstance(raw_ignored, list) or not all(
+        isinstance(path, str) and path.strip() for path in raw_ignored
+    ):
+        raise ValueError("reference_state_atomicity ignore must be a list of paths")
+    if not isinstance(raw_must_change, list) or not all(
+        isinstance(path, str) and path.strip() for path in raw_must_change
+    ):
+        raise ValueError("reference_state_atomicity must_change must be a list of paths")
+    ignored = [path.strip() for path in raw_ignored]
+    must_change = [path.strip() for path in raw_must_change]
+    tolerated = raw_config.get("tolerated", {}) or {}
+    tolerated_states = raw_config.get("tolerated_states", []) or []
+    if not isinstance(tolerated, dict) or any(
+        not isinstance(values, list) for values in tolerated.values()
+    ):
+        raise ValueError("reference_state_atomicity tolerated must map paths to lists")
+    if not isinstance(tolerated_states, list) or any(
+        not isinstance(state, dict) for state in tolerated_states
+    ):
+        raise ValueError("reference_state_atomicity tolerated_states must be a list of mappings")
+    before_flat = _reference_atomicity_flatten(before_state)
+    after_flat = _reference_atomicity_flatten(after_state)
+    reference_paths = set(before_flat) | set(after_flat)
+    tracked_paths = sorted(
+        path for path in reference_paths
+        if not _reference_atomicity_ignored(path, ignored)
+    )
+    for path in tracked_paths:
+        if path not in before_flat or path not in after_flat:
+            missing_from = "before" if path not in before_flat else "after"
+            raise ValueError(
+                "reference_state_atomicity path {!r} is missing from {} reference".format(
+                    path, missing_from
+                )
+            )
+    for path in must_change:
+        if _reference_atomicity_ignored(path, ignored):
+            raise ValueError(
+                "reference_state_atomicity must_change path {!r} is ignored".format(path)
+            )
+        if path not in before_flat or path not in after_flat:
+            raise ValueError(
+                "reference_state_atomicity must_change path {!r} is missing".format(path)
+            )
+        if before_flat[path] == after_flat[path]:
+            raise ValueError(
+                "reference_state_atomicity must_change path {!r} did not change in the control".format(
+                    path
+                )
+            )
+
+    changed_paths = [
+        path for path in tracked_paths if before_flat[path] != after_flat[path]
+    ]
+    unchanged_paths = [
+        path for path in tracked_paths if before_flat[path] == after_flat[path]
+    ]
+    for index, state in enumerate(tolerated_states):
+        if set(state) != set(changed_paths):
+            raise ValueError(
+                "reference_state_atomicity tolerated_states[{}] must name every changed path".format(
+                    index
+                )
+            )
+
+    cycles = boot_cycles
+    if cycles is None:
+        cycles = result_dict.get("boot_cycles")
+    cut_state: Dict[str, Any]
+    repeat_states: List[Tuple[int, Dict[str, Any]]] = []
+    if isinstance(cycles, list) and cycles:
+        cut_state = _reference_atomicity_record_state(cycles[0], "cut cycle")
+        repeat_states = [
+            (index, _reference_atomicity_record_state(record, "repeat cycle {}".format(index)))
+            for index, record in enumerate(cycles[1:], start=1)
+        ]
+    else:
+        if not isinstance(result.nvm_state, dict):
+            raise ValueError("reference_state_atomicity requires semantic cut state")
+        cut_state = result.nvm_state
+
+    cut_observations: List[Dict[str, Any]] = []
+    cut_by_path: Dict[str, Dict[str, Any]] = {}
+    for path in tracked_paths:
+        actual = _lookup_dotted_state_path(
+            cut_state, path, "reference_state_atomicity cut"
+        )
+        if actual == before_flat[path]:
+            phase = "before"
+        elif actual == after_flat[path]:
+            phase = "after"
+        elif actual in tolerated.get(path, []):
+            phase = "tolerated"
+        else:
+            phase = "unexpected"
+        observation = _reference_atomicity_observation(
+            path, before_flat[path], after_flat[path], actual, "cut", phase
+        )
+        cut_observations.append(observation)
+        cut_by_path[path] = observation
+
+    tolerated_state_index = None
+    for index, state in enumerate(tolerated_states):
+        matched = True
+        for path in changed_paths:
+            expected = state[path]
+            if expected == "$before":
+                expected = before_flat[path]
+            elif expected == "$after":
+                expected = after_flat[path]
+            if cut_by_path[path]["actual"] != expected:
+                matched = False
+                break
+        if matched:
+            tolerated_state_index = index
+            break
+
+    violations: List[Dict[str, Any]] = []
+    unchanged_failures = [
+        cut_by_path[path] for path in unchanged_paths
+        if cut_by_path[path]["phase"] not in {"before", "tolerated"}
+    ]
+    violations.extend(unchanged_failures)
+    changed_phases = {
+        cut_by_path[path]["phase"] for path in changed_paths
+        if cut_by_path[path]["phase"] != "tolerated"
+    }
+    atomic_cut_ok = (
+        tolerated_state_index is not None
+        or not changed_phases
+        or changed_phases == {"before"}
+        or changed_phases == {"after"}
+    )
+    if not atomic_cut_ok:
+        violations.extend(cut_by_path[path] for path in changed_paths)
+
+    repeat_observations: List[Dict[str, Any]] = []
+    for cycle_index, state in repeat_states:
+        for path in tracked_paths:
+            actual = _lookup_dotted_state_path(
+                state, path, "reference_state_atomicity repeat"
+            )
+            expected = after_flat[path] if path in changed_paths else before_flat[path]
+            phase = "after" if actual == expected else "unexpected"
+            observation = _reference_atomicity_observation(
+                path, before_flat[path], after_flat[path], actual,
+                "repeat", phase,
+            )
+            observation["cycle"] = cycle_index
+            repeat_observations.append(observation)
+            if phase == "unexpected":
+                violations.append(observation)
+
+    if not violations:
+        return
+    # A path can be relevant to both the atomic mixture and another rule; keep
+    # one detailed record per stage/cycle/path.
+    unique_violations: List[Dict[str, Any]] = []
+    seen = set()
+    for violation in violations:
+        key = (violation["stage"], violation.get("cycle"), violation["path"])
+        if key not in seen:
+            seen.add(key)
+            unique_violations.append(violation)
+    raise InvariantViolation(
+        invariant_name="reference_state_atomicity",
+        description=(
+            "Observed state did not match an atomic reference boundary: {}.".format(
+                ", ".join(
+                    "{}:{}".format(item["stage"], item["path"])
+                    for item in unique_violations
+                )
+            )
+        ),
+        result=result,
+        details={
+            "finding_code": "REFERENCE_STATE_ATOMICITY_VIOLATION",
+            "violations": unique_violations,
+            "cut_observations": cut_observations,
+            "repeat_observations": repeat_observations,
+            "changed_paths": changed_paths,
+            "unchanged_paths": unchanged_paths,
+            "before_phase": clean_records[-1].get("phase_name"),
+            "tolerated_state": tolerated_state_index,
+            "fault_at": result.fault_at,
+        },
+    )
+
+
 def _parse_monotonic_state_fields(
     raw: Any,
 ) -> List[Tuple[str, str]]:
@@ -2189,6 +2505,7 @@ _ALL_INVARIANTS: List[InvariantFn] = [
     check_boot_target_matches_metadata,
     check_last_known_good_preserved,
     check_atomic_state_groups,
+    check_reference_state_atomicity,
     check_monotonic_state_fields,
     check_state_relations,
     check_transaction_state_isolation,
@@ -2221,6 +2538,7 @@ _INVARIANT_REGISTRY: Dict[str, InvariantFn] = {
     "boot_target_matches_metadata": check_boot_target_matches_metadata,
     "last_known_good_preserved": check_last_known_good_preserved,
     "atomic_state_groups": check_atomic_state_groups,
+    "reference_state_atomicity": check_reference_state_atomicity,
     "monotonic_state_fields": check_monotonic_state_fields,
     "state_relations": check_state_relations,
     "transaction_state_isolation": check_transaction_state_isolation,

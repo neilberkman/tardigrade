@@ -156,15 +156,32 @@ def _row_inputs(row: Dict[str, Any], report_data: Optional[Dict[str, Any]], prof
     }
     if row.get("operation_kind"):
         inputs["operation_kind"] = row["operation_kind"]
+    control = None
+    if isinstance(report_data, dict):
+        control = report_data.get("control_result")
+        if not isinstance(control, dict):
+            control = next(
+                (
+                    candidate
+                    for candidate in report_data.get("runtime_sweep_results", ())
+                    if isinstance(candidate, dict) and candidate.get("is_control")
+                ),
+                None,
+            )
     pre_state = row.get("pre_state")
     if not isinstance(pre_state, dict) and isinstance(report_data, dict):
         from result_checks import _derive_runtime_pre_state
 
-        control = report_data.get("control_result")
         if isinstance(control, dict):
             pre_state = _derive_runtime_pre_state(row, control, profile)
     if isinstance(pre_state, dict):
         inputs["pre_state"] = pre_state
+    if isinstance(control, dict):
+        from result_checks import _result_state_payload
+
+        control_state = _result_state_payload(control)
+        if isinstance(control_state, dict):
+            inputs["control_state"] = control_state
     return inputs
 
 

@@ -11564,6 +11564,10 @@ def _parse_invariant_config(raw: Optional[Any]) -> Dict[str, Any]:
         _validate_transaction_state_isolation_config(
             parsed["transaction_state_isolation"]
         )
+    if "reference_state_atomicity" in parsed:
+        _validate_reference_state_atomicity_config(
+            parsed["reference_state_atomicity"]
+        )
     if "persistent_state_fail_closed" in parsed:
         _validate_persistent_state_fail_closed_config(
             parsed["persistent_state_fail_closed"]
@@ -11581,6 +11585,81 @@ def _validate_persistent_state_fail_closed_config(raw: Any) -> None:
         raise ProfileError(
             "invariant_config.persistent_state_fail_closed: mapping must be empty"
         )
+
+
+def _reference_atomicity_path_list(raw: Any, context: str) -> List[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ProfileError("{}: expected list".format(context))
+    paths: List[str] = []
+    for index, path in enumerate(raw):
+        if not isinstance(path, str) or not path.strip():
+            raise ProfileError(
+                "{}[{}]: expected non-empty string".format(context, index)
+            )
+        normalized = path.strip()
+        if normalized in paths:
+            raise ProfileError(
+                "{}[{}]: duplicate path {!r}".format(context, index, normalized)
+            )
+        paths.append(normalized)
+    return paths
+
+
+def _validate_reference_state_atomicity_config(raw: Any) -> None:
+    """Validate reference-derived cut/repeat atomicity configuration."""
+    context = "invariant_config.reference_state_atomicity"
+    if not isinstance(raw, dict):
+        raise ProfileError("{}: expected mapping".format(context))
+    unknown = sorted(
+        set(raw) - {"must_change", "tolerated", "tolerated_states", "ignore"}
+    )
+    if unknown:
+        raise ProfileError(
+            "{}: unknown field(s): {}".format(context, ", ".join(unknown))
+        )
+    must_change = _reference_atomicity_path_list(
+        raw.get("must_change"), context + ".must_change"
+    )
+    ignored = _reference_atomicity_path_list(
+        raw.get("ignore"), context + ".ignore"
+    )
+    overlap = sorted(set(must_change) & set(ignored))
+    if overlap:
+        raise ProfileError(
+            "{}: must_change path(s) also ignored: {}".format(
+                context, ", ".join(overlap)
+            )
+        )
+    tolerated = raw.get("tolerated", {})
+    if not isinstance(tolerated, dict):
+        raise ProfileError("{}.tolerated: expected mapping".format(context))
+    for path, values in tolerated.items():
+        if not isinstance(path, str) or not path.strip():
+            raise ProfileError("{}.tolerated: paths must be non-empty strings".format(context))
+        if not isinstance(values, list) or not values:
+            raise ProfileError(
+                "{}.tolerated.{}: expected non-empty list".format(context, path)
+            )
+    tolerated_states = raw.get("tolerated_states", [])
+    if not isinstance(tolerated_states, list):
+        raise ProfileError("{}.tolerated_states: expected list".format(context))
+    for index, state in enumerate(tolerated_states):
+        state_context = "{}.tolerated_states[{}]".format(context, index)
+        if not isinstance(state, dict) or not state:
+            raise ProfileError("{}: expected non-empty mapping".format(state_context))
+        for path, value in state.items():
+            if not isinstance(path, str) or not path.strip():
+                raise ProfileError("{}: paths must be non-empty strings".format(state_context))
+            if isinstance(value, str) and value.startswith("$") and value not in {
+                "$before", "$after",
+            }:
+                raise ProfileError(
+                    "{}.{}: expected $before, $after, or a literal value".format(
+                        state_context, path
+                    )
+                )
 
 
 _SUCCESS_EFFECT_OPS = {

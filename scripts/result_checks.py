@@ -685,6 +685,7 @@ def _evaluate_invariants(
     pre_state: Optional[Dict[str, Any]] = None,
     repo_root: Optional[Path] = None,
     write_spans: Optional[List[Tuple[int, int]]] = None,
+    control_state: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     if not profile.invariants:
         return []
@@ -746,6 +747,7 @@ def _evaluate_invariants(
         fault_result,
         invariant_fns,
         pre_state=pre_state,
+        control_state=control_state,
         write_log=result.get("write_log"),
         write_spans=write_spans,
         partition_ranges=_profile_partition_ranges(profile),
@@ -975,6 +977,11 @@ def annotate_result_checks(
             result,
             profile,
             pre_state=pre_state,
+            control_state=(
+                _result_state_payload(control_result)
+                if isinstance(control_result, dict)
+                else None
+            ),
             repo_root=repo_root,
             write_spans=write_spans,
         )

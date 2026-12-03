@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Reference-derived atomicity checks for cut and repeat states."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from fault_inject import FaultResult  # noqa: E402
+from invariants import (  # noqa: E402
+    InvariantViolation,
+    check_reference_state_atomicity,
+    resolve_invariants,
+    run_invariants,
+)
+from profile_loader import ProfileError, _parse_invariant_config  # noqa: E402
+from result_checks import annotate_result_checks  # noqa: E402
+from repro_bundle_export import _row_inputs  # noqa: E402
+
+
+BEFORE = {
+    "commit": {"a": 0, "b": 0, "c": 0},
+    "untouched": {"value": 7},
+    "diagnostic": {"counter": 10},
+}
+AFTER = {
+    "commit": {"a": 1, "b": 1, "c": 1},
+    "untouched": {"value": 7},
+    "diagnostic": {"counter": 11},
+}
+CONFIG = {
+    "reference_state_atomicity": {
+        "must_change": ["commit.a", "commit.b", "commit.c"],
+        "ignore": ["diagnostic"],
+    }
+}
+
+
+def _fault_result(state, *, control=False):
+    return FaultResult(
+        fault_at=4,
+        boot_outcome="success",
+        boot_slot="exec",
+        nvm_state=state,
+        raw_log="",
+        is_control=control,
+    )
+
+
+def _result_dict(cut_state, cycles=None):
+    result = {
+        "update_sequence": {
+            "phase_records": [
+                {
+                    "phase_name": "initial",
+                    "fault_injection": False,
+                    "semantic_state": {
+                        "commit": {"a": -1, "b": -1, "c": -1},
+                        "untouched": {"value": 6},
+                        "diagnostic": {"counter": 9},
+                    },
+                },
+                {
+                    "phase_name": "last_clean",
+                    "fault_injection": False,
+                    "semantic_state": BEFORE,
+                },
+                {
+                    "phase_name": "faulted",
+                    "fault_injection": True,
+                    "semantic_state": cut_state,
+                },
+            ]
+        }
+    }
+    if cycles is not None:
+        result["boot_cycles"] = cycles
+    return result
+
+
+def _check(cut_state, *, config=CONFIG, cycles=None):
+    check_reference_state_atomicity(
+        _fault_result(cut_state),
+        invariant_config=config,
+        result_dict=_result_dict(cut_state, cycles),
+        boot_cycles=cycles,
+        control_state=AFTER,
+    )
+
+
+def test_is_registered() -> None:
+    assert resolve_invariants(["reference_state_atomicity"]) == [
+        check_reference_state_atomicity
+    ]
+
+
+def test_mixed_cut_lists_every_changed_path_and_uses_last_clean_phase() -> None:
+    cut = {
+        "commit": {"a": 1, "b": 0, "c": 0},
+        "untouched": {"value": 7},
+        "diagnostic": {"counter": 100},
+    }
+
+    with pytest.raises(InvariantViolation) as raised:
+        _check(cut)
+
+    details = raised.value.details
+    assert details["before_phase"] == "last_clean"
+    assert [item["path"] for item in details["violations"]] == [
+        "commit.a", "commit.b", "commit.c"
+    ]
+    assert details["violations"][0] == {
+        "path": "commit.a",
+        "before": 0,
+        "after": 1,
+        "actual": 1,
+        "stage": "cut",
+        "phase": "after",
+    }
+
+
+def test_untouched_path_change_is_reported_with_reference_values() -> None:
+    cut = {
+        "commit": {"a": 0, "b": 0, "c": 0},
+        "untouched": {"value": 8},
+        "diagnostic": {"counter": 50},
+    }
+
+    with pytest.raises(InvariantViolation) as raised:
+        _check(cut)
+
+    assert raised.value.details["violations"] == [{
+        "path": "untouched.value",
+        "before": 7,
+        "after": 7,
+        "actual": 8,
+        "stage": "cut",
+        "phase": "unexpected",
+    }]
+
+
+def test_declared_coherent_mixture_and_per_path_tolerance_pass() -> None:
+    config = {
+        "reference_state_atomicity": {
+            "must_change": ["commit.a", "commit.b", "commit.c"],
+            "ignore": ["diagnostic"],
+            "tolerated": {"untouched.value": [8]},
+            "tolerated_states": [{
+                "commit.a": "$after",
+                "commit.b": "$before",
+                "commit.c": "$before",
+            }],
+        }
+    }
+    cut = {
+        "commit": {"a": 1, "b": 0, "c": 0},
+        "untouched": {"value": 8},
+        "diagnostic": {"counter": 500},
+    }
+
+    _check(cut, config=config)
+
+
+def test_must_change_without_a_control_change_is_evaluation_error() -> None:
+    unchanged_control = {
+        **AFTER,
+        "commit": {"a": 0, "b": 1, "c": 1},
+    }
+    violations = run_invariants(
+        _fault_result(BEFORE),
+        [check_reference_state_atomicity],
+        invariant_config=CONFIG,
+        result_dict=_result_dict(BEFORE),
+        control_state=unchanged_control,
+    )
+
+    assert [item.invariant_name for item in violations] == [
+        "invariant_evaluation_error"
+    ]
+    assert "commit.a" in violations[0].description
+
+
+def test_repeat_requires_every_changed_path_to_reach_after() -> None:
+    repeat = {
+        "commit": {"a": 1, "b": 0, "c": 1},
+        "untouched": {"value": 7},
+        "diagnostic": {"counter": 12},
+    }
+    cycles = [
+        {"cycle": 0, "semantic_state": BEFORE},
+        {"cycle": 1, "semantic_state": repeat},
+    ]
+
+    with pytest.raises(InvariantViolation) as raised:
+        _check(repeat, cycles=cycles)
+
+    assert raised.value.details["violations"] == [{
+        "path": "commit.b",
+        "before": 0,
+        "after": 1,
+        "actual": 0,
+        "stage": "repeat",
+        "phase": "unexpected",
+        "cycle": 1,
+    }]
+
+
+def test_absent_configuration_is_a_noop_and_config_is_validated() -> None:
+    check_reference_state_atomicity(
+        _fault_result({"anything": "goes"}), invariant_config={}, result_dict={}
+    )
+    assert _parse_invariant_config(CONFIG) == CONFIG
+    with pytest.raises(ProfileError, match="unknown field"):
+        _parse_invariant_config({
+            "reference_state_atomicity": {"must_change": ["x"], "typo": True}
+        })
+    with pytest.raises(ProfileError, match=r"expected \$before"):
+        _parse_invariant_config({
+            "reference_state_atomicity": {
+                "tolerated_states": [{"x": "$old"}]
+            }
+        })
+
+    check_reference_state_atomicity(
+        _fault_result({}),
+        invariant_config=CONFIG,
+        result_dict={"fault_injected": False},
+        control_state=AFTER,
+    )
+
+
+def test_result_annotation_supplies_the_control_final_probe_state() -> None:
+    profile = SimpleNamespace(
+        invariants=["reference_state_atomicity"],
+        invariant_config=CONFIG,
+        invariant_providers=[],
+        resolve_path=lambda _root, path: path,
+        success_criteria=SimpleNamespace(boot_register_values=None),
+        memory=SimpleNamespace(slots={}, write_granularity=4),
+        ownership_plan=None,
+        expect=SimpleNamespace(control_outcome="success"),
+        semantic_assertions={},
+        state_probe=None,
+        fault_sweep=None,
+    )
+    control = {
+        "is_control": True,
+        "fault_at": -1,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "semantic_state": AFTER,
+        "signals": {},
+    }
+    cut = {
+        "fault_at": 4,
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "semantic_state": {
+            "commit": {"a": 1, "b": 0, "c": 0},
+            "untouched": {"value": 7},
+            "diagnostic": {"counter": 12},
+        },
+        "update_sequence": _result_dict(BEFORE)["update_sequence"],
+        "signals": {},
+    }
+
+    annotate_result_checks([control, cut], profile)
+
+    assert cut["pre_state"] == AFTER
+    assert cut["invariant_violations"][0]["name"] == "reference_state_atomicity"
+
+
+def test_bundle_inputs_take_control_state_from_runtime_results() -> None:
+    control = {
+        "is_control": True,
+        "boot_outcome": "success",
+        "semantic_state": AFTER,
+    }
+    row = {
+        "fault_at": 4,
+        "fault_type": "w",
+        "pre_state": BEFORE,
+    }
+
+    inputs = _row_inputs(
+        row,
+        {"runtime_sweep_results": [control, row]},
+        SimpleNamespace(),
+    )
+
+    assert inputs["control_state"] == AFTER

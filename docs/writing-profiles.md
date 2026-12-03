@@ -2096,7 +2096,7 @@ A point fails if any assertion doesn't match, even if the device booted.
 
 ### Built-in invariants
 
-Tardigrade ships 19 named postcondition invariants. Enable them by name:
+Tardigrade ships named postcondition invariants. Enable them by name:
 
 ```yaml
 invariants:
@@ -2115,6 +2115,7 @@ invariants:
   - last_known_good_preserved # at least one slot has a valid image
   - no_oob_writes # no writes outside normalized durable ownership ranges
   - atomic_state_groups # jointly committed persistent state is all-before or all-after
+  - reference_state_atomicity # derive atomic boundaries from live probe states
   - monotonic_state_fields # configured numeric persistent state does not regress
   - state_relations # cross-component compatibility rules
   - success_implies_effect # successful API return has its durable effect
@@ -2150,6 +2151,43 @@ remain at their `before` values or all may reach their `after` values. Any
 mixture is reported as an interrupted durable commit. The contract is explicit
 so independently updatable components are not treated as an atomic group
 accidentally.
+
+When literal values vary by build or run, `reference_state_atomicity` derives
+them from the campaign itself. It uses the semantic state at the end of the
+last `update_sequence` phase without fault injection as `before`, and the
+clean control's final semantic state as `after`. Every leaf path present in
+those references is checked automatically:
+
+```yaml
+invariants: [reference_state_atomicity]
+invariant_config:
+  reference_state_atomicity:
+    must_change:
+      - records.index
+      - records.generation
+      - records.checksum
+    ignore: [diagnostics]
+    tolerated:
+      counters.retries: [1, 2]
+    tolerated_states:
+      - records.index: $after
+        records.generation: $before
+        records.checksum: $before
+```
+
+On the first judged boot after the cut, paths unchanged by the control must
+retain their `before` value. Changed paths must be coherently all `before` or
+all `after`. `tolerated` accepts additional values for individual paths;
+`tolerated_states` declares an intentional coherent mixture and must name
+every changed path, using `$before`, `$after`, or a literal value. An `ignore`
+entry excludes that path and its descendants.
+
+Every subsequent judged boot is a repeat: changed paths must equal `after`,
+and unchanged paths must equal their common reference value. A `must_change`
+path that did not change in the clean control is an invariant evaluation
+error, as are missing phase records, probe states, or paths. Violations report
+the path plus its `before`, `after`, and actual values. Profiles that do not
+configure this invariant retain their existing behavior.
 
 For numeric policy state such as a policy epoch or credential epoch, require
 the value to remain nondecreasing across a fault/recovery boundary. Configure

@@ -249,6 +249,8 @@ def bundle_observation(source: Dict[str, Any], inputs: Dict[str, Any]) -> Dict[s
         observation["operation_kind"] = inputs["operation_kind"]
     if isinstance(inputs.get("pre_state"), dict):
         observation["pre_state"] = inputs["pre_state"]
+    if isinstance(inputs.get("control_state"), dict):
+        observation["control_state"] = inputs["control_state"]
     for stage in ("semantic_state", "fault_semantic_state"):
         if isinstance(source.get(stage), dict):
             observation[stage] = source[stage]
@@ -280,6 +282,7 @@ def evaluate_checks(
             dict(observation),
             _profile_view(config, root, names),
             pre_state=observation.get("pre_state"),
+            control_state=observation.get("control_state"),
             repo_root=root,
         )
 
