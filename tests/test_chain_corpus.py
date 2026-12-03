@@ -325,6 +325,115 @@ def test_publish_refuses_to_retire_protected_purpose(purpose):
     }]
 
 
+def _completed_point_seed_import(*, boundary=False):
+    seed = seed_entry("w[0]")
+    if boundary:
+        seed["purposes"].append("boundary")
+        seed["purposes"].sort()
+    keys = key_chain(function="imported_seed", indices=(0,))
+    replay = row(keys, entry=seed["id"], outcome="success")
+    resolutions = [{"status": "exact", "observed_key": keys[0]}]
+    record = {
+        "entry_id": seed["id"], "status": "replayed",
+        "resolved_keys": keys, "resolutions": resolutions,
+    }
+    return dict(empty_corpus(), entries=[seed]), seed, keys, replay, record
+
+
+def test_boundary_seed_can_complete_keyed_import_without_losing_protection():
+    base, seed, keys, replay, record = _completed_point_seed_import(boundary=True)
+
+    updated, _ = update_corpus(base, [replay], [record])
+    published, report = publish_deltas(
+        base, [make_delta(base, [replay], [record])]
+    )
+
+    assert corpus_history_refusals(base, updated, [record]) == []
+    assert published == updated
+    assert report["refused"] == []
+    assert [entry["id"] for entry in updated["entries"]] == [entry_id(keys)]
+    imported = updated["entries"][0]
+    assert imported["purposes"] == ["boundary", "seed"]
+    assert imported["seed_ids"] == [seed["id"]]
+
+
+def test_seed_only_point_entry_still_completes_keyed_import():
+    base, seed, keys, replay, record = _completed_point_seed_import()
+
+    updated, _ = update_corpus(base, [replay], [record])
+
+    assert corpus_history_refusals(base, updated, [record]) == []
+    assert updated["entries"][0]["id"] == entry_id(keys)
+    assert updated["entries"][0]["seed_ids"] == [seed["id"]]
+
+
+def test_boundary_seed_disappearance_without_completed_import_is_refused():
+    seed = seed_entry("w[0]")
+    seed["purposes"] = ["boundary", "seed"]
+    seed["not_found_runs"] = 3
+    base = dict(empty_corpus(), entries=[seed])
+    record = {"entry_id": seed["id"], "status": "not_found"}
+
+    updated, _ = update_corpus(
+        base, [], [record], retain_not_found_runs=3,
+    )
+
+    assert corpus_history_refusals(base, updated, [record]) == [{
+        "rule": "protected_purpose_history",
+        "entry_id": seed["id"],
+        "purposes": ["boundary", "seed"],
+        "reason": "merge would retire or remove a protected corpus chain",
+    }]
+
+
+@pytest.mark.parametrize("corruption", ["missing_alias", "dropped_purpose", "wrong_id"])
+def test_boundary_seed_import_requires_exact_target_alias_and_purposes(corruption):
+    base, seed, _keys, replay, record = _completed_point_seed_import(boundary=True)
+    updated, _ = update_corpus(base, [replay], [record])
+    imported = updated["entries"][0]
+    if corruption == "missing_alias":
+        imported.pop("seed_ids")
+    elif corruption == "dropped_purpose":
+        imported["purposes"].remove("boundary")
+    else:
+        wrong_keys = key_chain(function="wrong_target", indices=(0,))
+        imported["keys"] = wrong_keys
+        imported["id"] = entry_id(wrong_keys)
+
+    refusals = corpus_history_refusals(base, updated, [record])
+
+    assert {
+        "rule": "protected_purpose_history",
+        "entry_id": seed["id"],
+        "purposes": ["boundary", "seed"],
+        "reason": "merge would retire or remove a protected corpus chain",
+    } in refusals
+
+
+def test_keyed_seed_boundary_entry_cannot_rekey_through_import_exception():
+    original_keys = key_chain(function="established", indices=(0,))
+    original = corpus_entry(
+        original_keys, purposes=["boundary", "seed"],
+    )
+    base = dict(empty_corpus(), entries=[original])
+    moved_keys = key_chain(function="different_site", indices=(0,))
+    replay = row(moved_keys, entry=original["id"])
+    record = {
+        "entry_id": original["id"], "status": "replayed",
+        "resolved_keys": moved_keys,
+        "resolutions": [{"status": "exact", "observed_key": moved_keys[0]}],
+    }
+
+    updated, _ = update_corpus(base, [replay], [record])
+
+    assert corpus_history_refusals(base, updated, [record]) == [{
+        "rule": "protected_purpose_history",
+        "entry_id": original["id"],
+        "purposes": ["boundary", "seed"],
+        "reason": "merge would retire or remove a protected corpus chain",
+    }]
+
+
 def test_publish_reports_rekeyed_seed_apart_from_new_chains():
     seed = seed_entry("w[1]")
     base = dict(empty_corpus(), entries=[seed])

@@ -1012,9 +1012,11 @@ def _corpus_history_guard(
         resolved = after.get(resolved_id or "")
         ordinal_seed_resolution = bool(
             entry.get("point_ids")
-            and protected_purposes == ["seed"]
             and resolved is not None
-            and "seed" in (resolved.get("purposes") or ())
+            and chain_id in (resolved.get("seed_ids") or ())
+            and set(protected_purposes).issubset(
+                resolved.get("purposes") or ()
+            )
         )
         if ordinal_seed_resolution:
             continue
