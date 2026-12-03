@@ -2160,6 +2160,11 @@ def _build_recovery_config_dict(
         else (int(fs.tracking_start_address or 0) if target.state_search_gated else 0)
     )
     phase = prof.faulted_update_phase
+    setup_args = dict(getattr(prof, "setup_args", None) or {})
+    stimulus_frames = list(getattr(prof, "stimulus_frames", None) or ())
+    if phase is not None:
+        setup_args.update(getattr(phase, "setup_args", None) or {})
+        stimulus_frames.extend(getattr(phase, "stimulus_frames", None) or ())
     setup_script = (
         getattr(phase, "setup_script", None) if phase is not None else None
     ) or prof.setup_script
@@ -2323,6 +2328,10 @@ def _build_recovery_config_dict(
             "bootloader_region": success_checks.get("bootloader_region"),
         },
     }
+    if setup_args:
+        recovery_cfg["setup_args"] = setup_args
+    if stimulus_frames:
+        recovery_cfg["stimulus_frames"] = stimulus_frames
     return recovery_cfg, bytes(final_bytes), scrubbed_regions
 
 
@@ -2707,6 +2716,9 @@ def _collect_probe_state(meta, cwd, bus, stage, boot_outcome, boot_slot, signals
         'reset_kind': 'power_on',
         'slot_geometry': geometry,
         'boot_role': dict(boot_role or {}),
+        'config': dict(
+            (meta.get('result_checks') or {}).get('state_probe_config') or {}
+        ),
     }
     context.update(_probe_memory_context(
         bus, backend_dev, backend_kind, nvm_base, nvm_size, pstate or {}
@@ -2960,13 +2972,24 @@ def run_standalone_reproducer():
         'boot_role': boot_role,
         'boot_index': 0,
         'boot_previous_reset_kind': 'power_on',
+        'setup_args': dict(rcfg.get('setup_args') or {}),
     })
 
     setup_rel = str(rcfg.get('setup_script') or '').strip()
-    if setup_rel:
-        setup_path = os.path.join(cwd, setup_rel)
-        stimulus.hold_delivery()
-        try:
+    setup_path = os.path.join(cwd, setup_rel) if setup_rel else ''
+    stimulus.hold_delivery()
+    try:
+        for group_index, group in enumerate(rcfg.get('stimulus_frames') or ()):
+            stimulus.queue_frames(
+                str(group.get('peripheral') or ''),
+                list(group.get('frames') or ()),
+                boot_index=int(group.get('boot_index', 0)),
+                idle_symbol=group.get('idle_symbol'),
+                quiet_gap=int(group.get('quiet_gap', 1)),
+                not_before_tick=group.get('not_before_tick'),
+                label='profile:recovery:{}'.format(group_index),
+            )
+        if setup_rel:
             if setup_path.lower().endswith('.py'):
                 setup_globals = dict(globals())
                 setup_globals.update({
@@ -2975,13 +2998,15 @@ def run_standalone_reproducer():
                     'monitor': monitor,
                     'bus': bus,
                     'boot_role': boot_role,
+                    'setup_args': dict(rcfg.get('setup_args') or {}),
                 })
                 with open(setup_path, 'r') as setup_file:
                     exec(compile(setup_file.read(), setup_path, 'exec'), setup_globals, setup_globals)
             else:
                 monitor.Parse('include @' + setup_path)
-        finally:
-            stimulus.release_delivery()
+    finally:
+        stimulus.release_delivery()
+    if setup_rel or rcfg.get('stimulus_frames'):
         while stimulus.pump(None) is not None:
             pass
 
@@ -3509,6 +3534,7 @@ def run_standalone_reproducer():
             'boot_preceding_cuts': boot_role.get('preceding_cuts'),
             'boot_reset_kind': boot_role.get('reset_kind'),
             'boot_cycle': boot_role.get('cycle'),
+            'setup_args': dict(rcfg.get('setup_args') or {}),
         })
         if hook_path.lower().endswith('.py'):
             with open(hook_path, 'r') as hook_file:

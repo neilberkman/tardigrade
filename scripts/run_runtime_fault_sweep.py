@@ -2070,6 +2070,28 @@ stimulus_scheduler_state_symbol = get_optional_var(
 setup_once_per_machine = get_optional_var(
     'setup_once_per_machine', 'false'
 ).strip().lower() in ('1', 'true', 'yes')
+
+
+def _decode_profile_json_variable(name, default, expected_type):
+    raw = get_optional_var(name, '').strip()
+    if not raw:
+        return default
+    try:
+        value = json.loads(base64.b64decode(raw).decode('utf-8'))
+    except Exception as exc:
+        raise RuntimeError('{} is malformed: {}'.format(name, exc))
+    if not isinstance(value, expected_type):
+        raise RuntimeError('{} decoded to the wrong type'.format(name))
+    return value
+
+
+setup_args = _decode_profile_json_variable('setup_args_b64', {}, dict)
+declarative_stimulus_frames = _decode_profile_json_variable(
+    'stimulus_frames_b64', [], list
+)
+state_probe_config = _decode_profile_json_variable(
+    'state_probe_config_b64', {}, dict
+)
 expected_rollback_at_cycle = get_optional_int_var('expected_rollback_at_cycle')
 try:
     boot_cycles = int(boot_cycles_raw, 0) if boot_cycles_raw else 1
@@ -3042,6 +3064,8 @@ _base_phase_context = {
     'boot_cycles': int(boot_cycles),
     'boot_cycle_hook': boot_cycle_hook,
     'expected_rollback_at_cycle': expected_rollback_at_cycle,
+    'setup_args': dict(setup_args),
+    'stimulus_frames': list(declarative_stimulus_frames),
     'success_criteria': {
         'vtor_in_slot': success_vtor_slot,
         'vector_table_offset': int(success_vector_offset),
@@ -3077,8 +3101,23 @@ def _apply_phase_context(phase=None):
     global success_otadata_expect, success_otadata_expect_scope
     global success_allow_fault_after_success
     global success_checks_config, success_checks_parse_error
+    global setup_args, declarative_stimulus_frames
 
     context = _base_phase_context if phase is None else phase
+    setup_args = dict(
+        context.get('setup_args', _base_phase_context['setup_args']) or {}
+    )
+    declarative_stimulus_frames = list(
+        context.get(
+            'stimulus_frames', _base_phase_context['stimulus_frames']
+        ) or []
+    )
+    globals()['setup_args'] = setup_args
+    queue_frames = globals().get('_queue_declarative_stimulus_frames')
+    if callable(queue_frames):
+        queue_frames(
+            str(context.get('name', 'profile') if isinstance(context, dict) else 'profile')
+        )
     criteria = context.get('success_criteria', {}) if isinstance(context, dict) else {}
     boot_cycles = max(1, int(context.get('boot_cycles', _base_phase_context['boot_cycles']) or 1))
     boot_cycle_hook = str(
@@ -3354,6 +3393,13 @@ def _begin_boot_tree():
     api = globals().get('stimulus')
     if api is not None and hasattr(api, 'clear'):
         api.clear()
+    queued = globals().get('_declarative_stimulus_runs')
+    if isinstance(queued, set):
+        queued.clear()
+    if not globals().get('update_sequence_enabled', False):
+        queue_frames = globals().get('_queue_declarative_stimulus_frames')
+        if callable(queue_frames):
+            queue_frames('profile')
 
 
 def _begin_fault_point():
@@ -4173,6 +4219,44 @@ stimulus = StimulusAPI(
     reset_generation_provider=_stimulus_reset_generation,
 )
 stimulus_api = stimulus
+_declarative_stimulus_runs = set()
+
+
+def _queue_declarative_stimulus_frames(phase_key='profile'):
+    """Queue the active profile/phase frames once per independent boot tree."""
+    frames_config = list(globals().get('declarative_stimulus_frames') or ())
+    if not frames_config:
+        return []
+    key = '{}:{}'.format(
+        str(phase_key or 'profile'),
+        json.dumps(frames_config, sort_keys=True, separators=(',', ':')),
+    )
+    if key in _declarative_stimulus_runs:
+        return []
+    queued = []
+    for group_index, group in enumerate(frames_config):
+        if not isinstance(group, dict):
+            raise RuntimeError(
+                'stimulus_frames[{}] must be a mapping'.format(group_index)
+            )
+        options = {
+            'boot_index': int(group.get('boot_index', 0)),
+            'idle_symbol': group.get('idle_symbol'),
+            'quiet_gap': int(group.get('quiet_gap', 1)),
+            'not_before_tick': group.get('not_before_tick'),
+            'label': 'profile:{}:{}'.format(phase_key, group_index),
+        }
+        queued.extend(
+            stimulus.queue_frames(
+                str(group.get('peripheral') or ''),
+                list(group.get('frames') or ()),
+                **options
+            )
+        )
+    _declarative_stimulus_runs.add(key)
+    return queued
+
+
 _firmware_reset_hook_tokens = []
 _stimulus_machine_reset_delegate = None
 _stimulus_machine_reset_source = None
@@ -6520,6 +6604,7 @@ def collect_semantic_state(context):
     if collect_fn is None:
         return None
     probe_context = dict(context) if isinstance(context, dict) else {}
+    probe_context.setdefault('config', dict(state_probe_config))
     probe_context.setdefault('slot_geometry', _runtime_slot_geometry())
     probe_context.update(
         (key, value)
@@ -6724,6 +6809,7 @@ def run_boot_cycle_hook(next_cycle_index, cycle_records):
             'stimulus_api': _stimulus_api,
             'boot_index': _stimulus_boot_index,
             'boot_previous_reset_kind': previous_record.get('reset_kind'),
+            'setup_args': dict(globals().get('setup_args') or {}),
         }
         hook_globals.update(_probe_memory_context())
         if isinstance(active_role, dict):
@@ -6848,6 +6934,7 @@ def run_boot_cycle_hook_fault(next_cycle_index, cycle_records, hook_fault_at, ho
         'stimulus_api': globals().get('stimulus'),
         'boot_index': int(next_cycle_index),
         'boot_previous_reset_kind': previous_record.get('reset_kind'),
+        'setup_args': dict(globals().get('setup_args') or {}),
     }
     hook_globals.update(_probe_memory_context())
     if isinstance(active_role, dict):
@@ -7648,6 +7735,7 @@ def run_confirm_cycle_fault(cc_fault_at, cc_fault_type='w'):
                 'success_vtor_slot': success_vtor_slot,
                 'confirm_function_address': confirm_addr,
                 'confirm_function_name': _confirm_cycle_function,
+                'setup_args': dict(globals().get('setup_args') or {}),
             }
             if isinstance(active_role, dict):
                 hook_globals.update({
@@ -10614,6 +10702,9 @@ def ensure_update_sequence_fault_baseline():
     for idx, phase in enumerate(update_sequence_phases):
         phase_name = str(phase.get('name', 'phase_{}'.format(idx)))
         if bool(phase.get('fault_injection')):
+            _begin_tree_fn = globals().get('_begin_boot_tree')
+            if callable(_begin_tree_fn):
+                _begin_tree_fn()
             _apply_phase_context(phase)
             _prepare_update_phase_start_state(phase, idx)
             _cached_update_sequence_fault_flash = _snapshot_current_flash()

@@ -175,6 +175,29 @@ branch on `boot_phase == "first_operation"` vs `boot_phase == "recovery"` (or
 `boot_generation`) to seed an initial request on boot one and deliver a host
 recovery message on recovery boots.
 
+Profiles can also supply JSON-compatible arguments to a shared setup script:
+
+```yaml
+setup_args:
+  request: prepare
+  block_count: 12
+update_sequence:
+  - name: prepare
+    setup_script: targets/store/setup.resc
+    setup_args:
+      request: seed
+  - name: install
+    fault_injection: true
+    setup_script: targets/store/setup.resc
+    setup_args:
+      request: install
+```
+
+The global `setup_args` is available to the setup script and Python boot-cycle
+hooks. Phase entries inherit the profile mapping and override keys they set.
+The resolved profile section of the audit report records both the profile
+mapping and each phase's merged mapping.
+
 Wherever the engine controls execution, a computed-source recovery boot
 (`state_search` and trace replay) and a live recovery boot (`run_execute_fault`,
 `run_phase2_fault`, and `run_phase2_fault_chain`) execute the identical
@@ -2003,6 +2026,28 @@ fault_sweep:
   setup_once_per_machine: true
 ```
 
+For fixed traffic, the same queue can be declared without profile-specific
+script code. `stimulus_frames` is accepted at profile level and on each update
+phase; phase lists are appended to the profile list. `boot_index` selects the
+logical cycle. The runtime queues these entries before it invokes the active
+setup script, and the resulting delivery events are the same events produced by
+`stimulus.queue_frame`:
+
+```yaml
+stimulus_frames:
+  - peripheral: sysbus.uart0
+    boot_index: 0
+    frames: ["prepare", [0x52, 0x45, 0x41, 0x44]]
+    idle_symbol: line_idle
+    quiet_gap: 3
+    not_before_tick: 20
+```
+
+`peripheral` and a non-empty `frames` list are required. `boot_index` defaults
+to `0`, `quiet_gap` defaults to `1`, and `idle_symbol` plus
+`not_before_tick` use the pacing rules below. The resolved profile section of
+the report includes the normalized entries and each phase's combined list.
+
 `stimulus.queue_frame(peripheral, data, boot_index=1,
 idle_symbol="line_idle", quiet_gap=3, not_before_tick=20)` installs the idle
 hook only while that boot has a frame ready to pace. Frames sharing a boot and
@@ -2122,9 +2167,17 @@ A state probe is a Python script that reads NVM after each fault point and expor
 ```yaml
 state_probe:
   script: targets/nxboot/probe.py
+  config:
+    layout:
+      metadata_base: 0x10070000
+      record_size: 32
 ```
 
 The probe script must define `collect_state(bus, context) -> dict` or `probe(monitor) -> dict` (and optionally `describe_ranges(context) -> list[dict]` for failure explanations). At every probe stage (`"fault_snapshot"`, `"boot_cycle"`, `"post_boot"`, `"update_phase_post_boot"`, and offline `describe_ranges`), `context["boot_role"]` (along with `context["boot_phase"]`, `context["boot_generation"]`, `context["boot_source"]`, `context["is_computed_source"]`, `context["is_live_injection"]`, `context["preceding_cut"]`, `context["preceding_cuts"]`, and `context["reset_kind"]`, plus the matching probe module globals) describes the active boot's role. The returned state is available to assertions and invariants as `nvm_state`.
+
+`state_probe.config` is an optional JSON-compatible mapping. `collect_state`
+receives it as `context["config"]` in both a normal sweep and a standalone
+reproduction bundle, and the audit report records the resolved mapping.
 
 `describe_ranges` entries name persistent address ranges with `name`, `start`, and `size` or `end`. Ranges may overlap; a differing span is reported with every range that contains it. See [Failure explanations](failure-explanations.md).
 

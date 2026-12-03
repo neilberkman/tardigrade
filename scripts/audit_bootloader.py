@@ -153,6 +153,54 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RENODE_TEST = os.environ.get("RENODE_TEST", "renode-test")
 
 
+def _resolved_runtime_profile(profile: Any) -> Optional[Dict[str, Any]]:
+    """Return the profile parameters consumed by runtime scripts and probes."""
+    phases = list(getattr(profile, "update_sequence", None) or ())
+    probe_config = dict(
+        getattr(getattr(profile, "state_probe", None), "config", None) or {}
+    )
+    if not any(
+        (
+            getattr(profile, "setup_args", None),
+            getattr(profile, "stimulus_frames", None),
+            probe_config,
+            any(
+                getattr(phase, "setup_args", None)
+                or getattr(phase, "stimulus_frames", None)
+                for phase in phases
+            ),
+        )
+    ):
+        return None
+    return {
+        "setup_args": dict(getattr(profile, "setup_args", None) or {}),
+        "stimulus_frames": list(
+            getattr(profile, "stimulus_frames", None) or ()
+        ),
+        "state_probe": (
+            {
+                "config": probe_config
+            }
+            if getattr(profile, "state_probe", None) is not None
+            else None
+        ),
+        "update_sequence": [
+            {
+                "name": phase.name,
+                "setup_args": {
+                    **dict(getattr(profile, "setup_args", None) or {}),
+                    **dict(getattr(phase, "setup_args", None) or {}),
+                },
+                "stimulus_frames": (
+                    list(getattr(profile, "stimulus_frames", None) or ())
+                    + list(getattr(phase, "stimulus_frames", None) or ())
+                ),
+            }
+            for phase in phases
+        ],
+    }
+
+
 def _resolve_hash_bypass_addresses(
     elf_path: str,
     symbols: List[str],
@@ -2817,6 +2865,9 @@ def _main_single() -> int:
                 },
                 **_report_provenance(profile, repo_root),
             }
+            resolved_runtime_profile = _resolved_runtime_profile(profile)
+            if resolved_runtime_profile is not None:
+                payload["resolved_profile"] = resolved_runtime_profile
 
             attach_security_aggregate(payload)
             runs = None
@@ -4123,12 +4174,20 @@ def _main_single() -> int:
                     "format": profile.state_probe.format,
                     "contract_version": profile.state_probe.contract_version,
                     "required_paths": profile.state_probe.required_paths,
+                    **(
+                        {"config": profile.state_probe.config}
+                        if profile.state_probe.config
+                        else {}
+                    ),
                 }
                 if getattr(profile, "state_probe", None) is not None
                 else None
             ),
             "invariant_providers": list(getattr(profile, "invariant_providers", []) or []),
         }
+        resolved_runtime_profile = _resolved_runtime_profile(profile)
+        if resolved_runtime_profile is not None:
+            payload["resolved_profile"] = resolved_runtime_profile
         calibration_source = calibration_source_override or "executed"
         if calibration_source_override is None and cal is None:
             if profile.fault_sweep.max_writes == "auto" and eval_mode == "state":

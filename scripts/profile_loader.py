@@ -2324,6 +2324,8 @@ class ComponentConfig:
                 if getattr(self, "driver_functions", None)
                 else getattr(parent, "driver_functions", ())
             ),
+            setup_args=parent.setup_args,
+            stimulus_frames=parent.stimulus_frames,
         )
         resolved.auto_update_trigger = bool(
             getattr(parent, "auto_update_trigger", False)
@@ -3427,7 +3429,7 @@ class SecurityPolicyConfig:
 
 
 class StateProbeConfig:
-    __slots__ = ("script", "format", "contract_version", "required_paths")
+    __slots__ = ("script", "format", "contract_version", "required_paths", "config")
 
     def __init__(
         self,
@@ -3435,11 +3437,13 @@ class StateProbeConfig:
         format: str = "tardigrade.semantic-state/v1",
         contract_version: int = 1,
         required_paths: Optional[List[str]] = None,
+        config: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.script = script
         self.format = format
         self.contract_version = max(1, int(contract_version))
         self.required_paths = required_paths or []
+        self.config = dict(config or {})
 
 
 class TargetSourceConfig:
@@ -3578,6 +3582,8 @@ class UpdatePhase:
         "images",
         "start_images",
         "setup_script",
+        "setup_args",
+        "stimulus_frames",
         "pre_boot_state",
         "success_criteria",
         "boot_cycles",
@@ -3596,6 +3602,8 @@ class UpdatePhase:
         images: Optional[Dict[str, str]] = None,
         start_images: Optional[Dict[str, str]] = None,
         setup_script: Optional[str] = None,
+        setup_args: Optional[Dict[str, Any]] = None,
+        stimulus_frames: Optional[List[Dict[str, Any]]] = None,
         pre_boot_state: Optional[List["PreBootWrite"]] = None,
         success_criteria: Optional["SuccessCriteria"] = None,
         boot_cycles: int = 1,
@@ -3609,6 +3617,8 @@ class UpdatePhase:
         self.images = images or {}
         self.start_images = start_images or {}
         self.setup_script = str(setup_script).strip() if setup_script else None
+        self.setup_args = dict(setup_args or {})
+        self.stimulus_frames = [dict(item) for item in (stimulus_frames or [])]
         self.pre_boot_state = pre_boot_state or []
         self.success_criteria = success_criteria or SuccessCriteria()
         self.boot_cycles = max(1, int(boot_cycles))
@@ -4345,6 +4355,8 @@ class ProfileConfig:
         ownership_manifest_complete: bool = False,
         bootloader_algorithm: Optional[str] = None,
         driver_functions: Optional[List[str]] = None,
+        setup_args: Optional[Dict[str, Any]] = None,
+        stimulus_frames: Optional[List[Dict[str, Any]]] = None,
 
     ) -> None:
         self.schema_version = schema_version
@@ -4367,6 +4379,10 @@ class ProfileConfig:
         self.images = images
         self.pre_boot_state = pre_boot_state
         self.setup_script = setup_script
+        self.setup_args: Dict[str, Any] = dict(setup_args or {})
+        self.stimulus_frames: List[Dict[str, Any]] = [
+            dict(item) for item in (stimulus_frames or [])
+        ]
         self.extra_peripherals = extra_peripherals or []
         self.success_criteria = success_criteria
         self.fault_sweep = fault_sweep
@@ -4632,6 +4648,8 @@ class ProfileConfig:
             known_findings=getattr(self, "known_findings", []),
             ownership_manifest_complete=self.ownership_manifest_complete,
             driver_functions=list(getattr(self, "driver_functions", ()) or ()),
+            setup_args=self.setup_args,
+            stimulus_frames=self.stimulus_frames,
 
         )
         if state.update_trigger is not None and state.pre_boot_state is None:
@@ -5195,6 +5213,13 @@ class ProfileConfig:
                         self.resolve_path(repo_root, phase.setup_script)
                         if phase.setup_script
                         else ""
+                    ),
+                    "setup_args": {
+                        **self.setup_args,
+                        **phase.setup_args,
+                    },
+                    "stimulus_frames": (
+                        list(self.stimulus_frames) + list(phase.stimulus_frames)
                     ),
                     "pre_boot_state": [
                         {"address": int(write.address), "u32": int(write.u32)}
@@ -5827,6 +5852,28 @@ class ProfileConfig:
             vars_list.append(
                 "SETUP_SCRIPT:{}".format(self.resolve_path(repo_root, self.setup_script))
             )
+        if self.setup_args:
+            vars_list.append(
+                "SETUP_ARGS_B64:{}".format(
+                    base64.b64encode(
+                        json.dumps(
+                            self.setup_args, sort_keys=True, separators=(",", ":")
+                        ).encode("utf-8")
+                    ).decode("ascii")
+                )
+            )
+        if self.stimulus_frames:
+            vars_list.append(
+                "STIMULUS_FRAMES_B64:{}".format(
+                    base64.b64encode(
+                        json.dumps(
+                            self.stimulus_frames,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                    ).decode("ascii")
+                )
+            )
         # Boundary campaigns use fixed harness variables for transport.  The
         # runner materializes the validated declared name inside Renode just
         # before including the setup script; exposing an arbitrary Robot
@@ -5850,6 +5897,18 @@ class ProfileConfig:
                     self.resolve_path(repo_root, self.state_probe.script)
                 )
             )
+            if self.state_probe.config:
+                vars_list.append(
+                    "STATE_PROBE_CONFIG_B64:{}".format(
+                        base64.b64encode(
+                            json.dumps(
+                                self.state_probe.config,
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            ).encode("utf-8")
+                        ).decode("ascii")
+                    )
+                )
 
         # Bootloader integrity check.
         if sc.bootloader_integrity:
@@ -9904,6 +9963,86 @@ def _parse_state_fuzzer(raw: Optional[Dict[str, Any]]) -> StateFuzzerConfig:
     )
 
 
+def _parse_runtime_mapping(raw: Any, context: str) -> Dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ProfileError("{}: expected mapping".format(context))
+    if any(not isinstance(key, str) or not key for key in raw):
+        raise ProfileError("{}: keys must be non-empty strings".format(context))
+    try:
+        return json.loads(json.dumps(raw, sort_keys=True))
+    except (TypeError, ValueError) as exc:
+        raise ProfileError("{}: values must be JSON-compatible: {}".format(context, exc))
+
+
+def _parse_stimulus_frames(raw: Any, context: str) -> List[Dict[str, Any]]:
+    if raw is None:
+        return []
+    entries = raw if isinstance(raw, list) else [raw]
+    if not entries:
+        raise ProfileError("{}: expected non-empty list".format(context))
+    allowed = {
+        "peripheral", "boot_index", "frames", "idle_symbol", "quiet_gap",
+        "not_before_tick",
+    }
+    parsed: List[Dict[str, Any]] = []
+    for index, entry in enumerate(entries):
+        item_context = "{}[{}]".format(context, index)
+        if not isinstance(entry, dict):
+            raise ProfileError("{}: expected mapping".format(item_context))
+        unknown = sorted(set(entry) - allowed)
+        if unknown:
+            raise ProfileError(
+                "{}: unknown field(s): {}".format(item_context, ", ".join(unknown))
+            )
+        peripheral = entry.get("peripheral")
+        if not isinstance(peripheral, str) or not peripheral.strip():
+            raise ProfileError("{}.peripheral: expected non-empty string".format(item_context))
+        frames = entry.get("frames")
+        if not isinstance(frames, list) or not frames:
+            raise ProfileError("{}.frames: expected non-empty list".format(item_context))
+        try:
+            normalized_frames = json.loads(json.dumps(frames))
+        except (TypeError, ValueError) as exc:
+            raise ProfileError(
+                "{}.frames: values must be JSON-compatible: {}".format(item_context, exc)
+            )
+        boot_index = _parse_int(entry.get("boot_index", 0), item_context + ".boot_index")
+        quiet_gap = _parse_int(entry.get("quiet_gap", 1), item_context + ".quiet_gap")
+        if boot_index < 0:
+            raise ProfileError("{}.boot_index: expected non-negative integer".format(item_context))
+        if quiet_gap < 0:
+            raise ProfileError("{}.quiet_gap: expected non-negative integer".format(item_context))
+        idle_symbol = entry.get("idle_symbol")
+        if idle_symbol is not None:
+            if not isinstance(idle_symbol, str) or not idle_symbol.strip():
+                raise ProfileError("{}.idle_symbol: expected non-empty string".format(item_context))
+            idle_symbol = idle_symbol.strip()
+        not_before_tick = entry.get("not_before_tick")
+        if not_before_tick is not None:
+            not_before_tick = _parse_int(
+                not_before_tick, item_context + ".not_before_tick"
+            )
+            if not_before_tick < 0:
+                raise ProfileError(
+                    "{}.not_before_tick: expected non-negative integer".format(item_context)
+                )
+            if not idle_symbol:
+                raise ProfileError(
+                    "{}.not_before_tick requires idle_symbol".format(item_context)
+                )
+        parsed.append({
+            "peripheral": peripheral.strip(),
+            "boot_index": boot_index,
+            "frames": normalized_frames,
+            "idle_symbol": idle_symbol,
+            "quiet_gap": quiet_gap,
+            "not_before_tick": not_before_tick,
+        })
+    return parsed
+
+
 def _parse_state_probe(raw: Optional[Any]) -> Optional[StateProbeConfig]:
     if raw is None:
         return None
@@ -9940,6 +10079,7 @@ def _parse_state_probe(raw: Optional[Any]) -> Optional[StateProbeConfig]:
         format=format_name,
         contract_version=contract_version,
         required_paths=required_paths,
+        config=_parse_runtime_mapping(raw.get("config"), "state_probe.config"),
     )
 
 
@@ -11261,6 +11401,12 @@ def _parse_update_sequence(
             description=str(entry.get("description", "")),
             images=phase_images,
             setup_script=phase_setup_script,
+            setup_args=_parse_runtime_mapping(
+                entry.get("setup_args"), ctx + ".setup_args"
+            ),
+            stimulus_frames=_parse_stimulus_frames(
+                entry.get("stimulus_frames"), ctx + ".stimulus_frames"
+            ),
             pre_boot_state=_parse_pre_boot_state(entry.get("pre_boot_state")),
             success_criteria=phase_success,
             boot_cycles=phase_boot_cycles,
@@ -12263,6 +12409,7 @@ _STRICT_TOP_LEVEL_KEYS = frozenset(
     {
         "schema_version", "name", "description", "platform", "bootloader",
         "memory", "images", "pre_boot_state", "update_trigger", "setup_script",
+        "setup_args", "stimulus_frames",
         "flash_backend", "nvm_controller", "otp_peripheral", "extra_peripherals",
         "state_probe", "success_criteria", "success_criteria_overrides",
         "fault_sweep", "update_sequence", "state_fuzzer", "security_policy",
@@ -12349,7 +12496,8 @@ _STRICT_UPDATE_TRIGGER_KEYS = frozenset(
 
 _STRICT_UPDATE_PHASE_KEYS = frozenset(
     {
-        "name", "description", "images", "setup_script", "pre_boot_state",
+        "name", "description", "images", "setup_script", "setup_args",
+        "stimulus_frames", "pre_boot_state",
         "success_criteria", "boot_cycles", "boot_cycle_hook",
         "expected_rollback_at_cycle", "fault_injection", "fault_types",
     }
@@ -12983,7 +13131,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
     if isinstance(state_probe_value, dict):
         _reject_unknown_keys(
             state_probe_value,
-            frozenset({"script", "required_paths", "contract_version", "format"}),
+            frozenset({"script", "required_paths", "contract_version", "format", "config"}),
             "state_probe",
         )
 
@@ -13460,6 +13608,10 @@ def _load_profile(
     setup_script = data.get("setup_script")
     if setup_script is not None:
         setup_script = str(setup_script)
+    setup_args = _parse_runtime_mapping(data.get("setup_args"), "setup_args")
+    stimulus_frames = _parse_stimulus_frames(
+        data.get("stimulus_frames"), "stimulus_frames"
+    )
     flash_backend_raw = data.get("flash_backend")
     flash_backend: Optional[str] = str(flash_backend_raw) if flash_backend_raw is not None else None
 
@@ -13895,6 +14047,8 @@ def _load_profile(
         known_findings=known_findings,
         ownership_manifest_complete=ownership_manifest_complete,
         driver_functions=driver_functions,
+        setup_args=setup_args,
+        stimulus_frames=stimulus_frames,
 
     )
     profile.auto_update_trigger = auto_update_trigger
@@ -14109,6 +14263,11 @@ def main() -> int:
                 "format": profile.state_probe.format,
                 "contract_version": profile.state_probe.contract_version,
                 "required_paths": profile.state_probe.required_paths,
+                **(
+                    {"config": profile.state_probe.config}
+                    if profile.state_probe.config
+                    else {}
+                ),
             }
             if profile.state_probe is not None
             else None
@@ -14125,6 +14284,21 @@ def main() -> int:
                 "boot_cycles": phase.boot_cycles,
                 "boot_cycle_hook": phase.boot_cycle_hook,
                 "fault_types": phase.fault_types,
+                **(
+                    {"setup_args": {**profile.setup_args, **phase.setup_args}}
+                    if profile.setup_args or phase.setup_args
+                    else {}
+                ),
+                **(
+                    {
+                        "stimulus_frames": (
+                            list(profile.stimulus_frames)
+                            + list(phase.stimulus_frames)
+                        )
+                    }
+                    if profile.stimulus_frames or phase.stimulus_frames
+                    else {}
+                ),
             }
             for phase in profile.update_sequence
         ],
@@ -14216,6 +14390,10 @@ def main() -> int:
             else None
         ),
     }
+    if profile.setup_args:
+        info["setup_args"] = profile.setup_args
+    if profile.stimulus_frames:
+        info["stimulus_frames"] = profile.stimulus_frames
     print(json.dumps(info, indent=2, sort_keys=True))
     return 0
 

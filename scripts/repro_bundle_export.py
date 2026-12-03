@@ -330,6 +330,8 @@ def prepare_bundle_checks(
             "row_inputs": inputs,
             "skipped_checks": [],
         }
+        if probe is not None and getattr(probe, "config", None):
+            config["state_probe_config"] = _json_safe(probe.config)
         observation, state_note = _recorded_observation(row, inputs, bool(probe_script))
         evaluated = _run_dry_run(stage_root, config, _json_safe(observation))
         reason = state_note or _UNOBSERVABLE
