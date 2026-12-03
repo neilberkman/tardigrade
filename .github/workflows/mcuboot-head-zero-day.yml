@@ -384,7 +384,8 @@ jobs:
           set -euo pipefail
           python3 scripts/action_helpers.py require-bounded-state-search-report \
             --report "results/deep/${PROFILE_SLUG}/report.json" \
-            --max-new-states 48
+            --max-new-states 48 \
+            --corpus-replay-max-entries 128
 
       - name: Publish validated corpus for next rotation
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

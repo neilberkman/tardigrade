@@ -515,6 +515,12 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
         self.assertIn("--no-assert-verdict", workflow)
         self.assertIn("require-bounded-state-search-report", workflow)
         self.assertIn("--max-new-states 192", workflow)
+        self.assertIn("--corpus-replay-max-entries 32", workflow)
+        search = load_profile(
+            ROOT / "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml",
+            strict=True,
+        ).fault_sweep.phase2_fault.state_search
+        self.assertEqual(search.corpus.replay_max_entries, 32)
         self.assertIn("max-parallel: 4", workflow)
         self.assertIn("shard: [0, 1, 2, 3]", workflow)
         self.assertIn("corpus merge", workflow)

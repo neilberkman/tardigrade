@@ -98,7 +98,12 @@ def _bounded_report() -> dict:
                     "recovery_operations_excluded_by_max_cuts": 0,
                     "cross_checks_run": 127,
                     "cross_checks_passed": 127,
-                    "corpus": {"entries_not_found": 0, "entries_deferred": 0},
+                    "corpus": {
+                        "entries_available": 0,
+                        "entries_replayed": 0,
+                        "entries_not_found": 0,
+                        "entries_deferred": 0,
+                    },
                 },
                 "point_counts": {
                     "first_cut_states": {
@@ -141,6 +146,7 @@ def _bounded_report() -> dict:
             },
             "chain_corpus": {
                 "policy": {"error_on_regression": True},
+                "entries_available": 0, "entries_replayed": 0,
                 "entries_deferred": 0, "entries_not_found": 0,
                 "summary": {"regressed": 0, "not_found": 0},
             },
@@ -153,10 +159,55 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "report.json"
             path.write_text(json.dumps(report), encoding="utf-8")
-            require_bounded_state_search_report(path, expected_max_new_states=192)
+            require_bounded_state_search_report(
+                path,
+                expected_max_new_states=192,
+                expected_replay_max_entries=32,
+            )
 
     def test_accepts_clean_max_new_states_stop(self):
         self._check(_bounded_report())
+
+    def test_accepts_complete_replay_of_capped_corpus_subset(self):
+        report = _bounded_report()
+        corpora = (
+            report["summary"]["runtime_sweep"]["recovery_state_search"]["corpus"],
+            report["summary"]["chain_corpus"],
+        )
+        for corpus in corpora:
+            corpus.update({
+                "entries_available": 167,
+                "entries_replayed": 32,
+                "entries_deferred": 135,
+            })
+        self._check(report)
+
+    def test_accepts_corpus_assigned_to_another_shard(self):
+        report = _bounded_report()
+        report["summary"]["chain_corpus"].update({
+            "entries_available": 167,
+            "entries_replayed": 0,
+            "entries_deferred": 0,
+            "replayed_here": False,
+        })
+        self._check(report)
+
+    def test_rejects_incomplete_or_inconsistent_capped_corpus_replay(self):
+        for name, replayed, deferred in (
+            ("below_cap", 31, 136),
+            ("missing_entry", 32, 134),
+        ):
+            report = _bounded_report()
+            corpus = report["summary"]["runtime_sweep"]["recovery_state_search"][
+                "corpus"
+            ]
+            corpus.update({
+                "entries_available": 167,
+                "entries_replayed": replayed,
+                "entries_deferred": deferred,
+            })
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self._check(report)
 
     def test_rejects_incomplete_coverage_and_failed_cross_check(self):
         for name in ("coverage", "cross_check"):
@@ -190,8 +241,13 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
             ("state_search_shard", "max_new_states"),
             ("summary", "runtime_sweep", "campaign_integrity"),
             ("summary", "runtime_sweep", "recovery_state_search", "cross_checks_run"),
+            (
+                "summary", "runtime_sweep", "recovery_state_search", "corpus",
+                "entries_available",
+            ),
             ("summary", "runtime_sweep", "point_counts", "first_cut_states", "tested_states"),
             ("summary", "runtime_sweep", "control", "signals", "expectations_met"),
+            ("summary", "chain_corpus", "entries_replayed"),
             ("summary", "chain_corpus", "entries_not_found"),
         )
         for path in paths:

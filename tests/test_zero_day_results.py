@@ -119,6 +119,7 @@ class TestCanonicalProfileSlug(unittest.TestCase):
         validate = steps[validate_index]["run"]
         self.assertIn("require-bounded-state-search-report", validate)
         self.assertIn("--max-new-states 48", validate)
+        self.assertIn("--corpus-replay-max-entries 128", validate)
         publish = steps[publish_index]
         self.assertNotEqual(publish.get("if"), "always()")
         self.assertEqual(publish["with"]["retention-days"], 90)

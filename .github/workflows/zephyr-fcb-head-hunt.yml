@@ -239,7 +239,8 @@ jobs:
         run: |
           python3 scripts/action_helpers.py require-bounded-state-search-report \
             --report "results/shard-${SHARD_INDEX}.json" \
-            --max-new-states 192
+            --max-new-states 192 \
+            --corpus-replay-max-entries 32
 
       - name: Upload shard evidence
         if: always()

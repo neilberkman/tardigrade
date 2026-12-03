@@ -421,8 +421,45 @@ def _require_zero(parent: Mapping[str, Any], key: str, path: str) -> None:
         raise ValueError("{}.{} must be zero, got {}".format(path, key, value))
 
 
+def _require_corpus_replay_accounting(
+    corpus: Mapping[str, Any],
+    path: str,
+    *,
+    expected_replay_max_entries: int | None,
+) -> None:
+    _require_zero(corpus, "entries_not_found", path)
+    replayed_here = corpus.get("replayed_here")
+    if replayed_here is not None and not isinstance(replayed_here, bool):
+        raise ValueError("{}.replayed_here must be a boolean".format(path))
+    if replayed_here is False:
+        _required_int(corpus, "entries_available", path)
+        _require_zero(corpus, "entries_replayed", path)
+        _require_zero(corpus, "entries_deferred", path)
+        return
+    if expected_replay_max_entries is None:
+        _require_zero(corpus, "entries_deferred", path)
+        return
+
+    available = _required_int(corpus, "entries_available", path)
+    replayed = _required_int(corpus, "entries_replayed", path)
+    deferred = _required_int(corpus, "entries_deferred", path)
+    expected_replayed = min(available, expected_replay_max_entries)
+    if replayed != expected_replayed:
+        raise ValueError(
+            "{}.entries_replayed must equal min(entries_available, replay cap), "
+            "expected {}, got {}".format(path, expected_replayed, replayed)
+        )
+    if replayed + deferred != available:
+        raise ValueError(
+            "{} replay accounting must cover entries_available".format(path)
+        )
+
+
 def require_bounded_state_search_report(
-    report_path: Path, *, expected_max_new_states: int
+    report_path: Path,
+    *,
+    expected_max_new_states: int,
+    expected_replay_max_entries: int | None = None,
 ) -> None:
     """Accept only a clean search stopped solely by its new-state bound."""
     if (
@@ -431,6 +468,15 @@ def require_bounded_state_search_report(
         or expected_max_new_states < 1
     ):
         raise ValueError("expected max_new_states must be a positive integer")
+    if (
+        expected_replay_max_entries is not None
+        and (
+            not isinstance(expected_replay_max_entries, int)
+            or isinstance(expected_replay_max_entries, bool)
+            or expected_replay_max_entries < 1
+        )
+    ):
+        raise ValueError("expected corpus replay cap must be a positive integer")
     payload = json.loads(report_path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("report must contain a JSON object")
@@ -508,8 +554,11 @@ def require_bounded_state_search_report(
     if _required_int(search, "cross_checks_passed", "recovery_state_search") != cross_checks:
         raise ValueError("all recovery state-search cross-checks must pass")
     search_corpus = _required_object(search, "corpus", "recovery_state_search")
-    for field in ("entries_not_found", "entries_deferred"):
-        _require_zero(search_corpus, field, "recovery_state_search.corpus")
+    _require_corpus_replay_accounting(
+        search_corpus,
+        "recovery_state_search.corpus",
+        expected_replay_max_entries=expected_replay_max_entries,
+    )
 
     point_counts = _required_object(runtime, "point_counts", "runtime_sweep")
     first_cuts = _required_object(point_counts, "first_cut_states", "point_counts")
@@ -581,8 +630,11 @@ def require_bounded_state_search_report(
     policy = _required_object(corpus, "policy", "chain_corpus")
     if policy.get("error_on_regression") is not True:
         raise ValueError("chain corpus regression policy must be enabled")
-    for field in ("entries_deferred", "entries_not_found"):
-        _require_zero(corpus, field, "chain_corpus")
+    _require_corpus_replay_accounting(
+        corpus,
+        "chain_corpus",
+        expected_replay_max_entries=expected_replay_max_entries,
+    )
     corpus_summary = _required_object(corpus, "summary", "chain_corpus")
     for field in ("regressed", "not_found"):
         _require_zero(corpus_summary, field, "chain_corpus.summary")
@@ -640,6 +692,7 @@ def _build_parser() -> argparse.ArgumentParser:
     bounded = subparsers.add_parser("require-bounded-state-search-report")
     bounded.add_argument("--report", required=True)
     bounded.add_argument("--max-new-states", required=True, type=int)
+    bounded.add_argument("--corpus-replay-max-entries", type=int)
     return parser
 
 
@@ -682,7 +735,9 @@ def main() -> int:
             require_conclusive_runtime_report(Path(args.report))
         elif args.command == "require-bounded-state-search-report":
             require_bounded_state_search_report(
-                Path(args.report), expected_max_new_states=args.max_new_states
+                Path(args.report),
+                expected_max_new_states=args.max_new_states,
+                expected_replay_max_entries=args.corpus_replay_max_entries,
             )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print("ERROR: {}".format(exc), file=os.sys.stderr)
