@@ -428,7 +428,7 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
         self.assertTrue((ROOT / "results" / overlay_base).resolve().is_file())
         self.assertIn("--target-revision", workflow)
         self.assertIn("--fail-on-unclassified-findings", workflow)
-        self.assertIn("max-parallel: 1", workflow)
+        self.assertIn("max-parallel: 4", workflow)
         self.assertIn("shard: [0, 1, 2, 3]", workflow)
         self.assertIn("corpus merge", workflow)
         self.assertIn("--working results/corpus/zephyr-fcb-head-chains.yaml", workflow)
