@@ -169,7 +169,7 @@ def _row_inputs(row: Dict[str, Any], report_data: Optional[Dict[str, Any]], prof
 
 
 def _recorded_observation(row: Dict[str, Any], inputs: Dict[str, Any], has_probe: bool) -> Tuple[Dict[str, Any], Optional[str]]:
-    """The row as a bundle would have observed it, and why its state is left out."""
+    """The row as the bundle's final judged boot will observe it."""
     from result_checks import _result_state_payload
 
     source = dict(row)
@@ -178,18 +178,7 @@ def _recorded_observation(row: Dict[str, Any], inputs: Dict[str, Any], has_probe
         source.pop("fault_semantic_state", None)
     state_note = None
     state = _result_state_payload(row)
-    cycles = row.get("boot_cycles")
-    cycle_count = len(cycles) if isinstance(cycles, list) else 0
-    if cycle_count > 1 and not all(
-        isinstance(cycle, dict) and cycle.get("semantic_state") == state for cycle in cycles
-    ):
-        # The row's checks ran on the last cycle's state.  A bundle boots once,
-        # so it sees that state only when no cycle changed it.
-        state_note = (
-            "the row's checks ran on state read after {} boot cycles, which is not "
-            "the state after each of them; a bundle boots once".format(cycle_count)
-        )
-    elif has_probe and isinstance(state, dict):
+    if has_probe and isinstance(state, dict):
         source["semantic_state"] = state
     return checks.bundle_observation(source, inputs), state_note
 

@@ -348,18 +348,59 @@ def test_bundle_carries_the_probe_and_the_modules_the_checker_imports(relation_b
     assert "state relation same_epoch" in readme
 
 
-def test_export_refuses_a_recorded_failure_the_bundle_cannot_observe(tmp_path):
+def test_export_carries_multi_cycle_rows_into_the_bundle(tmp_path):
     profile = _write_profile(tmp_path)
     # The relation failed on the state the third boot cycle left; a bundle boots once.
     cycles = [{"cycle": index, "boot_outcome": "success", "boot_slot": "exec",
                "semantic_state": {"a": {"epoch": 2}, "b": {"epoch": 2 if index < 2 else 1}}}
               for index in range(3)]
     report, state_id = _write_report(tmp_path, profile, row_overrides={"boot_cycles": cycles})
-    with pytest.raises(ExportReproError, match="cannot observe 1 recorded failure") as refusal:
-        export_reproducer(report=report, state=state_id[:12], output=tmp_path / "bundle", repo_root=ROOT)
-    assert "state relation same_epoch" in str(refusal.value)
-    assert "3 boot cycles" in str(refusal.value)
-    assert not (tmp_path / "bundle").exists()
+    bundle = tmp_path / "bundle"
+    export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
+    meta = json.loads((bundle / "state/persistent_state.json").read_text())
+    assert meta["recovery_config"]["boot_cycles"] == 3
+    assert len(meta["report_boot_cycles"]) == 3
+    assert meta["result_checks"]["invariants"] == ["state_relations"]
+
+
+def test_bundle_carries_recovery_setup_and_boot_cycle_hook(tmp_path):
+    (tmp_path / "recovery_setup.py").write_text(
+        "stimulus.once('setup', lambda: None)\n", encoding="utf-8"
+    )
+    (tmp_path / "next_boot.py").write_text(
+        "assert stimulus is stimulus_api\nassert boot_role['phase'] == 'recovery'\n",
+        encoding="utf-8",
+    )
+    profile = _write_profile(
+        tmp_path,
+        "setup_script: recovery_setup.py\n"
+        "fault_sweep:\n"
+        "  boot_cycles: 2\n"
+        "  boot_cycle_hook: next_boot.py\n",
+    )
+    cycles = [
+        {
+            "cycle": index,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "semantic_state": {"a": {"epoch": 2}, "b": {"epoch": 1}},
+        }
+        for index in range(2)
+    ]
+    report, state_id = _write_report(
+        tmp_path, profile, row_overrides={"boot_cycles": cycles}
+    )
+    bundle = tmp_path / "bundle"
+
+    export_reproducer(
+        report=report, state=state_id[:12], output=bundle, repo_root=ROOT
+    )
+
+    meta = json.loads((bundle / "state/persistent_state.json").read_text())
+    assert meta["recovery_config"]["setup_script"] == "hooks/recovery_setup.py"
+    assert meta["recovery_config"]["boot_cycle_hook"] == "hooks/next_boot.py"
+    assert (bundle / "hooks/recovery_setup.py").is_file()
+    assert (bundle / "hooks/next_boot.py").is_file()
 
 
 def test_a_row_whose_boot_cycles_all_left_the_same_state_is_checked(tmp_path):
@@ -375,7 +416,7 @@ def test_a_row_whose_boot_cycles_all_left_the_same_state_is_checked(tmp_path):
     assert _run_bundle(bundle, _fake_renode(tmp_path)).returncode == 0
 
 
-def test_a_check_the_bundle_cannot_evaluate_is_left_out_and_named(tmp_path):
+def test_multi_cycle_bundle_evaluates_checks_on_the_final_cycle(tmp_path):
     profile = _write_profile(tmp_path)
     cycles = [{"cycle": index, "boot_outcome": "success", "boot_slot": "exec",
                "semantic_state": {"a": {"epoch": 2}, "b": {"epoch": 1 + index}}} for index in range(2)]
@@ -386,10 +427,8 @@ def test_a_check_the_bundle_cannot_evaluate_is_left_out_and_named(tmp_path):
     bundle = tmp_path / "bundle"
     export_reproducer(report=report, state=state_id[:12], output=bundle, repo_root=ROOT)
     checks = json.loads((bundle / "state/persistent_state.json").read_text(encoding="utf-8"))["result_checks"]
-    assert checks["invariants"] == []
-    assert [item["check"] for item in checks["skipped_checks"]] == ["invariant state_relations"]
-    assert "2 boot cycles" in checks["skipped_checks"][0]["reason"]
-    assert "Not evaluated: invariant state_relations" in (bundle / "README.md").read_text(encoding="utf-8")
+    assert checks["invariants"] == ["state_relations"]
+    assert checks["skipped_checks"] == []
 
 
 def test_failed_memory_checks_are_compared_with_the_row(tmp_path):

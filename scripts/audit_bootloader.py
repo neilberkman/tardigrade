@@ -2357,6 +2357,9 @@ def _finish_chain_corpus(context, profile, rows):
     policy = {
         "error_on_regression": config.error_on_regression,
         "error_on_different_failure": config.error_on_different_failure,
+        "error_on_not_found": config.error_on_not_found,
+        "error_on_deferred": config.error_on_deferred,
+        "error_on_approximate": config.error_on_approximate,
     }
     refusal = None
     structured_refusals = None
@@ -2437,7 +2440,10 @@ def _finish_chain_corpus(context, profile, rows):
         detail = details_by_id.get(str(replay.get("entry_id") or ""))
         if detail:
             replay.update(copy.deepcopy(detail))
-    return report, refusal or corpus_policy_failure(summary, policy)
+    policy_error = None
+    if report.get("replayed_here", True):
+        policy_error = corpus_policy_failure(summary, policy, records)
+    return report, refusal or policy_error
 
 
 def _retained_audit_runs_dir(

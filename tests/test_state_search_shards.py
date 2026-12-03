@@ -1225,6 +1225,108 @@ def test_selected_replay_shard_enforces_policy_and_keeps_one_combined_delta(tmp_
     assert len(corpus["summary"]["entries"]) == 1
 
 
+@pytest.mark.parametrize(
+    ("policy", "status", "resolutions", "expected"),
+    [
+        ("error_on_not_found", "not_found", [], "not found"),
+        ("error_on_deferred", "deferred", [], "deferred"),
+        (
+            "error_on_approximate",
+            "replayed",
+            [{"status": "approximate"}],
+            "approximate resolution",
+        ),
+    ],
+)
+def test_merged_shards_enforce_replay_record_policies(
+    tmp_path, policy, status, resolutions, expected
+):
+    from merge_state_search import merge_reports
+
+    reports, _errors, _deltas, _entries = corpus_shard_reports(tmp_path, 1)
+    for report in reports:
+        corpus = report["summary"]["chain_corpus"]
+        corpus["policy"] = {
+            "error_on_regression": False,
+            "error_on_different_failure": False,
+            "error_on_not_found": False,
+            "error_on_deferred": False,
+            "error_on_approximate": False,
+            policy: True,
+        }
+    replay = reports[1]["summary"]["chain_corpus"]
+    record = replay["records"][0]
+    record["status"] = status
+    record["resolutions"] = resolutions
+    replay["entries_replayed"] = int(status == "replayed")
+    replay["entries_not_found"] = int(status == "not_found")
+    replay["entries_deferred"] = int(status == "deferred")
+
+    merged = merge_reports(reports)
+
+    assert merged["verdict"].startswith("FAIL -- chain corpus")
+    assert expected in merged["verdict"]
+    assert record["entry_id"] in merged["verdict"]
+
+
+def test_all_replay_shards_enforce_approximate_policy_from_every_shard(tmp_path):
+    from merge_state_search import merge_reports
+
+    reports, _errors, _deltas, _entries = corpus_shard_reports(tmp_path, "all")
+    for report in reports:
+        report["summary"]["chain_corpus"]["policy"] = {
+            "error_on_regression": False,
+            "error_on_different_failure": False,
+            "error_on_not_found": False,
+            "error_on_deferred": False,
+            "error_on_approximate": True,
+        }
+    record = reports[1]["summary"]["chain_corpus"]["records"][0]
+    record["resolutions"] = [{"status": "approximate"}]
+
+    merged = merge_reports(reports)
+
+    assert merged["verdict"].startswith("FAIL -- chain corpus")
+    assert "shard 1" in merged["verdict"]
+    assert "approximate resolution" in merged["verdict"]
+
+
+def test_complete_search_policy_uses_merged_corpus_replay_accounting(tmp_path):
+    from merge_state_search import merge_reports
+
+    reports, _errors, _deltas, _entries = corpus_shard_reports(tmp_path, 1)
+    for report in reports:
+        report["state_search_shard"]["report_context"][
+            "require_complete_state_search"
+        ] = True
+        search = report["summary"]["runtime_sweep"]["recovery_state_search"]
+        search.setdefault("first_cuts_out_of_range", 0)
+        search.setdefault("first_cut_programs_out_of_range", 0)
+        search.setdefault("first_cut_erases_out_of_range", 0)
+        report["summary"]["chain_corpus"]["policy"] = {
+            "error_on_regression": False,
+            "error_on_different_failure": False,
+            "error_on_not_found": False,
+            "error_on_deferred": False,
+            "error_on_approximate": False,
+        }
+    replay = reports[1]["summary"]["chain_corpus"]
+    replay["entries_replayed"] = 0
+    replay["entries_not_found"] = 0
+    replay["entries_deferred"] = 0
+
+    merged = merge_reports(reports)
+
+    assert merged["verdict"].startswith("FAIL")
+    assert "complete state-search policy" in merged["verdict"]
+    assert "replay accounting must balance" in merged["verdict"]
+    corpus = merged["summary"]["runtime_sweep"]["recovery_state_search"][
+        "corpus"
+    ]
+    assert corpus["entries_available"] == 1
+    assert corpus["entries_replayed"] == 0
+
+
 def test_write_site_selected_replay_shard_merges_with_exploration(tmp_path):
     from merge_state_search import merge_reports
 

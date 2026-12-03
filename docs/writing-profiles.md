@@ -1943,6 +1943,20 @@ The scheduler-state symbol gates delivery until its value is nonzero. Either
 default can be overridden per frame with `tick_counter` or `scheduler_gate`;
 `scheduler_running_value` selects a value other than nonzero.
 
+Frame data may be a callable; it is evaluated immediately before delivery, so
+the frame can use state learned from earlier responses. Set
+`require_previous_reset_kind="firmware_requested"` (or another reset kind) to
+bind a frame to the transition that starts its target boot. A mismatch records
+a `cancelled` event instead of delivering the frame. Scripts can use
+`stimulus.cancel_pending(boot_index=None, reason="...")` to cancel only
+undelivered frames while retaining earlier events, boot observations, and
+`once()` keys. `stimulus.on_boot(callback)` invokes `callback(boot_index,
+previous_reset_kind)` once after each physical boot completes; restoring a
+snapshot of the same boot does not invoke it again. If a response predicate
+returns false, the API records `response_rejected` and cancels later frames for
+the same boot and idle symbol, allowing a refused sequence to terminate
+without leaving its FIFO blocked.
+
 The configured firmware-reset symbol advances `stimulus.boot_index` even when
 the firmware requests a reset from inside `RunFor`, and sets
 `stimulus.previous_reset_kind` to `firmware_requested`. Reset completion is

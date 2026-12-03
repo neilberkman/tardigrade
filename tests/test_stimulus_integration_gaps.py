@@ -1054,6 +1054,121 @@ def test_cycle_record_drains_stimulus_across_physical_boots_without_leakage() ->
     ]
 
 
+def test_cancel_pending_preserves_history_and_once_scope() -> None:
+    delivered: list[bytes] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    once_calls: list[str] = []
+    api.once("setup", lambda: once_calls.append("first"))
+    api.queue_frame("uart", b"earlier")
+    first = api.queue_frame("uart", b"a", boot_index=1)
+    second = api.queue_frame("uart", b"b", boot_index=1)
+
+    assert api.cancel_pending(1, reason="sequence complete") == [first, second]
+    assert api.once("setup", lambda: once_calls.append("again")) is None
+    assert delivered == [b"earlier"]
+    assert [(event["id"], event["status"]) for event in api.report()] == [
+        (1, "delivered"),
+        (first, "cancelled"),
+        (second, "cancelled"),
+    ]
+    assert once_calls == ["first"]
+
+
+@pytest.mark.parametrize(
+    ("reset_kind", "expected_delivery", "expected_status"),
+    [
+        ("warm", [], "cancelled"),
+        ("firmware_requested", [b"request"], "delivered"),
+    ],
+)
+def test_required_previous_reset_kind_controls_delivery(
+    reset_kind: str, expected_delivery: list[bytes], expected_status: str
+) -> None:
+    delivered: list[bytes] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    api.queue_frame(
+        "uart",
+        b"request",
+        boot_index=1,
+        require_previous_reset_kind="firmware_requested",
+    )
+
+    if reset_kind == "firmware_requested":
+        api.observe_reset(reset_kind)
+    else:
+        api.begin_machine_reset()
+    api.after_machine_reset()
+
+    assert delivered == expected_delivery
+    assert api.report()[-1]["status"] == expected_status
+
+
+def test_on_boot_is_once_per_physical_boot_and_not_snapshot_restore() -> None:
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: None,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    observed: list[tuple[int, str]] = []
+
+    api.on_boot(lambda index, kind: observed.append((index, kind)))
+    api.before_machine_reset()
+    api.after_machine_reset()  # Restoring a snapshot does not start a new boot.
+    api.observe_reset("firmware_requested")
+    api.after_machine_reset()
+    api.before_machine_reset()
+    api.after_machine_reset()
+
+    assert observed == [(0, "power_on"), (1, "firmware_requested")]
+
+
+def test_callable_frames_use_delivery_state_and_rejection_cancels_fifo() -> None:
+    values = {"value": "one"}
+    delivered: list[bytes] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    frame = lambda: values["value"].encode("ascii")
+    api.queue_frame("uart", frame, response_predicate=lambda value: value == b"ok")
+    api.queue_frame("uart", frame, response_predicate=lambda value: value == b"ok")
+    third = api.queue_frame("uart", frame)
+
+    assert delivered == [b"one"]
+    values["value"] = "two"
+    assert api.observe_response(b"ok") == [1]
+    assert delivered == [b"one", b"two"]
+    values["value"] = "three"
+    assert api.observe_response(b"no") == []
+
+    assert delivered == [b"one", b"two"]
+    assert any(
+        event["id"] == 2 and event["status"] == "response_rejected"
+        for event in api.report()
+    )
+    assert any(
+        event["id"] == third and event["status"] == "cancelled"
+        for event in api.report()
+    )
+
+
 def test_firmware_reset_symbol_resolution_can_be_deferred_and_retried() -> None:
     attempts: list[str] = []
 

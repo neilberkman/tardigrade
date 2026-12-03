@@ -30,6 +30,9 @@ fault_sweep:
         max_entries: 1000
         error_on_regression: true
         error_on_different_failure: false
+        error_on_not_found: false
+        error_on_deferred: false
+        error_on_approximate: false
 ```
 
 `path` follows the [profile input path rules](writing-profiles.md#profile-inheritance).
@@ -93,7 +96,7 @@ The corpus keeps an outcome signature rather than raw memory bytes. A signature 
 | `fails_again_after_passing` | An entry that passed on an earlier run fails again. |
 | `still_passes` | A passing regression check still passes. |
 
-Set `error_on_regression` to make `fails_again_after_passing` fail the audit. Set `error_on_different_failure` to do the same for `fails_differently`. The summary counts `now_passes` as `fixed` and reports initial outcomes separately in `classifications.first_replay`.
+Set `error_on_regression` to make `fails_again_after_passing` fail the audit. Set `error_on_different_failure` to do the same for `fails_differently`. `error_on_not_found` and `error_on_deferred` require every selected entry to be replayed, while `error_on_approximate` requires every replayed cut to resolve exactly. Policy failures name the affected entry IDs. A shard that is not responsible for replay (`replayed_here: false`) records the policy but does not enforce it. The summary counts `now_passes` as `fixed` and reports initial outcomes separately in `classifications.first_replay`.
 
 New entries include one representative for each distinct failure signature and resulting persistent state, boots that first reached recovery coverage, and the first and last cut in each adjacent band with the same outcome. Entries are deduplicated by contribution.
 

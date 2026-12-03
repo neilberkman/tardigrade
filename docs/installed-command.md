@@ -352,6 +352,10 @@ Each bundle contains:
   value; see [Firmware handling](#firmware-handling).
 - `reproduce.resc` and `reproduce_recovery.py` to load the platform, ELF, and
   reconstructed persistent state and boot the recovery in Renode.
+- `hooks/`, when configured, containing the recovery setup script and
+  boot-cycle hook. The standalone run supplies the same `stimulus`,
+  `boot_role`, and probe-memory helpers, and executes every judged boot cycle
+  recorded by the row.
 - `run.sh` and `Dockerfile` so `./run.sh` (or `./run.sh --native`) runs the
   recovery and prints `Observed outcome: <outcome>` and
   `Expected outcome: <outcome>`.
@@ -364,12 +368,18 @@ Each bundle contains:
 
 ### What a bundle checks
 
-`run.sh` exits 0 only when the recovery boot gives the report row's boot
+`run.sh` exits 0 only when the final judged recovery boot gives the report row's boot
 outcome and the same check failures the row recorded. A row can boot
 successfully and still be a finding, because an invariant, a state relation, a
 semantic assertion or a memory check failed after the boot; a bundle that
 compared only the boot outcome would call such a finding reproduced after the
 failure had gone.
+
+`result.json` includes `boot_cycles` with each cycle's outcome, slot, check
+results, semantic state, and delivered stimulus events. Probe contexts expose
+`probe_memory`, `read_range`, `raw_read_range`, `bus_read_range`,
+`uncorrectable_words`, and `torn_words` (plus the `raw_` aliases), backed by
+the restored persistent-memory peripheral rather than CPU reads.
 
 At export, the row's recorded failures go into `state/persistent_state.json`
 as `expected_failures`:

@@ -382,6 +382,38 @@ def verify_bundle(bundle: Path, out=sys.stdout) -> int:
     if result.get("state_probe_error"):
         problems.append("the state probe failed: {}".format(result["state_probe_error"]))
 
+    expected_cycles = list(meta.get("report_boot_cycles") or ())
+    observed_cycles = list(result.get("boot_cycles") or ())
+    if expected_cycles:
+        if len(observed_cycles) != len(expected_cycles):
+            problems.append(
+                "observed {} boot cycle(s), report row has {}".format(
+                    len(observed_cycles), len(expected_cycles)
+                )
+            )
+        for index, (expected_cycle, observed_cycle) in enumerate(
+            zip(expected_cycles, observed_cycles)
+        ):
+            expected_cycle_outcome = str(expected_cycle.get("boot_outcome"))
+            observed_cycle_outcome = str(observed_cycle.get("boot_outcome"))
+            if expected_cycle_outcome != observed_cycle_outcome:
+                problems.append(
+                    "boot cycle {} outcome ({}) does not match report ({})".format(
+                        index, observed_cycle_outcome, expected_cycle_outcome
+                    )
+                )
+            expected_cycle_memory = memory_check_failures(expected_cycle)
+            observed_cycle_memory = memory_check_failures(observed_cycle)
+            cycle_comparison = compare_failures(
+                expected_cycle_memory, observed_cycle_memory
+            )
+            if any(cycle_comparison[key] for key in ("changed", "missing", "unrecorded")):
+                problems.append(
+                    "boot cycle {} memory-check failures do not match the report".format(
+                        index
+                    )
+                )
+
     observed = observed_failures(result, config, bundle / CHECKS_DIR_NAME)
     comparison = compare_failures(expected, observed)
     if comparison["changed"]:

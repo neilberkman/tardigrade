@@ -19,6 +19,7 @@ from chain_corpus import (  # noqa: E402
     CorpusPublishRefused,
     CorpusSizeLimitError,
     corpus_history_refusals,
+    corpus_policy_failure,
     corpus_summary,
     corpus_text,
     discovery_candidates,
@@ -1600,6 +1601,9 @@ def test_profile_corpus_policy_validates_budgets_strict_modes_and_seeds():
         max_entries=30,
         error_on_regression=True,
         error_on_different_failure=True,
+        error_on_not_found=True,
+        error_on_deferred=True,
+        error_on_approximate=True,
         seed_chains=["w[1] -> e[2]"],
     )
     assert config.enabled is True
@@ -1610,6 +1614,9 @@ def test_profile_corpus_policy_validates_budgets_strict_modes_and_seeds():
         "max_entries": 30,
         "error_on_regression": True,
         "error_on_different_failure": True,
+        "error_on_not_found": True,
+        "error_on_deferred": True,
+        "error_on_approximate": True,
     }
     with pytest.raises(ProfileError, match="invalid point-id"):
         ChainCorpusConfig(seed_chains=["1,2"])
@@ -1623,6 +1630,41 @@ def test_profile_corpus_policy_validates_budgets_strict_modes_and_seeds():
             shard_count=2,
             corpus=ChainCorpusConfig(replay_shard=2),
         )
+
+
+def test_corpus_replay_completeness_policies_name_entry_ids() -> None:
+    summary = corpus_summary([])
+    records = [
+        {"entry_id": "missing-b", "status": "not_found"},
+        {"entry_id": "missing-a", "status": "not_found"},
+        {"entry_id": "later", "status": "deferred"},
+        {
+            "entry_id": "moved",
+            "status": "replayed",
+            "resolutions": [{"status": "approximate"}],
+        },
+        {
+            "entry_id": "exact",
+            "status": "replayed",
+            "resolutions": [{"status": "exact"}],
+        },
+    ]
+
+    failure = corpus_policy_failure(
+        summary,
+        {
+            "error_on_not_found": True,
+            "error_on_deferred": True,
+            "error_on_approximate": True,
+        },
+        records,
+    )
+
+    assert failure == (
+        "not found: missing-a, missing-b, deferred: later, "
+        "approximate resolution: moved"
+    )
+    assert corpus_policy_failure(summary, {}, records) is None
 
 
 def test_profile_loads_selected_corpus_replay_shard(tmp_path):

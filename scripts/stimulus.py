@@ -54,6 +54,8 @@ class StimulusAPI:
         self._hooks = {}
         self._hook_callbacks = {}
         self._once_keys = set()
+        self._boot_callbacks = []
+        self._notified_boots = set()
         self._next_id = 1
         self._observed_boot_index = None
         self._observed_reset_kind = None
@@ -111,6 +113,20 @@ class StimulusAPI:
         self._once_keys.add(normalized)
         return result
 
+    def on_boot(self, callback):
+        """Run ``callback`` once after each physical boot has completed.
+
+        The callback receives ``(boot_index, previous_reset_kind)``.  Boot
+        indexes already observed by this API are not emitted again when a
+        machine snapshot is restored.
+        """
+        if not callable(callback):
+            raise StimulusError("on_boot callback must be callable")
+        self._boot_callbacks.append(callback)
+        if not self._reset_pending and not self._delivery_hold_depth:
+            self._notify_boot()
+        return callback
+
     def queue_frame(
         self,
         peripheral,
@@ -125,6 +141,7 @@ class StimulusAPI:
         not_before_tick=None,
         scheduler_gate=None,
         scheduler_running_value=None,
+        require_previous_reset_kind=None,
     ):
         target_boot = self.boot_index if boot_index is None else int(boot_index)
         if target_boot < 0:
@@ -137,6 +154,9 @@ class StimulusAPI:
             raise StimulusError("response_predicate must be callable")
         if line_idle is not None and not callable(line_idle):
             raise StimulusError("line_idle must be callable")
+        required_reset = (
+            str(require_previous_reset_kind or "").strip() or None
+        )
         counter = (
             self._default_tick_counter
             if symbol and tick_counter is None
@@ -160,7 +180,7 @@ class StimulusAPI:
         item = {
             "id": frame_id,
             "peripheral": peripheral,
-            "frame": _frame_bytes(frame),
+            "frame": frame,
             "boot_index": target_boot,
             "idle_symbol": symbol,
             "quiet_gap": gap,
@@ -175,6 +195,8 @@ class StimulusAPI:
             "label": str(label) if label is not None else None,
             "delivered": False,
             "response_matched": False,
+            "response_rejected": False,
+            "require_previous_reset_kind": required_reset,
         }
         self._queued.append(item)
         if not symbol and target_boot == self.boot_index:
@@ -206,10 +228,71 @@ class StimulusAPI:
 
     @staticmethod
     def _item_complete(item):
+        if item.get("cancelled"):
+            return True
         if not item.get("delivered"):
             return False
         predicate = item.get("response_predicate")
-        return predicate is None or bool(item.get("response_matched"))
+        return (
+            predicate is None
+            or bool(item.get("response_matched"))
+            or bool(item.get("response_rejected"))
+        )
+
+    def _cancel_item(self, item, reason):
+        if item.get("delivered") or item.get("cancelled"):
+            return False
+        item["cancelled"] = True
+        self._events.append(
+            {
+                "id": int(item["id"]),
+                "label": item.get("label"),
+                "status": "cancelled",
+                "boot_index": int(item["boot_index"]),
+                "idle_symbol": item.get("idle_symbol"),
+                "reason": str(reason or "cancelled"),
+            }
+        )
+        return True
+
+    def cancel_pending(self, boot_index=None, reason="cancelled by script"):
+        """Cancel undelivered frames without clearing boot-tree history."""
+        selected_boot = None if boot_index is None else int(boot_index)
+        cancelled = []
+        for item in self._queued:
+            if selected_boot is not None and item.get("boot_index") != selected_boot:
+                continue
+            if self._cancel_item(item, reason):
+                cancelled.append(int(item["id"]))
+        self._refresh_idle_hooks()
+        return cancelled
+
+    def _notify_boot(self):
+        boot_index = self.boot_index
+        if boot_index in self._notified_boots:
+            return
+        reset_kind = self.previous_reset_kind
+        # Mark first so a callback that queues an immediate frame cannot
+        # recursively notify the same boot.
+        self._notified_boots.add(boot_index)
+        for callback in list(self._boot_callbacks):
+            callback(boot_index, reset_kind)
+
+    def _cancel_reset_kind_mismatches(self, boot_index):
+        actual = self.previous_reset_kind
+        for item in self._queued:
+            required = item.get("require_previous_reset_kind")
+            if (
+                item.get("boot_index") == boot_index
+                and required is not None
+                and required != actual
+            ):
+                self._cancel_item(
+                    item,
+                    "previous reset kind mismatch: required {}, observed {}".format(
+                        required, actual
+                    ),
+                )
 
     def _first_pending_item(self, current_boot, idle_symbol):
         for item in self._queued:
@@ -305,6 +388,8 @@ class StimulusAPI:
         if not self._complete_pending_reset():
             return None
         current_boot = self.boot_index
+        self._notify_boot()
+        self._cancel_reset_kind_mismatches(current_boot)
         item = self._first_pending_item(current_boot, idle_symbol)
         if item is None:
             self._refresh_idle_hooks()
@@ -373,7 +458,8 @@ class StimulusAPI:
 
     def _deliver(self, item):
         peripheral = self._resolve_peripheral(item["peripheral"])
-        frame = item["frame"]
+        source = item["frame"]
+        frame = _frame_bytes(source() if callable(source) else source)
         if peripheral is None:
             raise StimulusError("stimulus peripheral was not found")
         if callable(peripheral):
@@ -442,6 +528,24 @@ class StimulusAPI:
                         "response": str(response),
                     }
                 )
+            else:
+                item["response_rejected"] = True
+                frame_id = int(item["id"])
+                self._events.append(
+                    {
+                        "id": frame_id,
+                        "label": item.get("label"),
+                        "status": "response_rejected",
+                        "boot_index": current_boot,
+                        "response": str(response),
+                    }
+                )
+                for candidate in self._queued:
+                    if (
+                        candidate.get("boot_index") == current_boot
+                        and candidate.get("idle_symbol") == item.get("idle_symbol")
+                    ):
+                        self._cancel_item(candidate, "response rejected")
         while self.pump(None) is not None:
             pass
         self._refresh_idle_hooks()
@@ -496,6 +600,8 @@ class StimulusAPI:
         self._events = []
         self._hook_callbacks = {}
         self._once_keys = set()
+        self._boot_callbacks = []
+        self._notified_boots = set()
         self._next_id = 1
         self._observed_boot_index = None
         self._observed_reset_kind = None

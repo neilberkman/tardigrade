@@ -1315,6 +1315,9 @@ class ChainCorpusConfig:
         "max_entries",
         "error_on_regression",
         "error_on_different_failure",
+        "error_on_not_found",
+        "error_on_deferred",
+        "error_on_approximate",
         "seed_chains",
         "replay_shard",
     )
@@ -1328,6 +1331,9 @@ class ChainCorpusConfig:
         max_entries: int = 1000,
         error_on_regression: bool = False,
         error_on_different_failure: bool = False,
+        error_on_not_found: bool = False,
+        error_on_deferred: bool = False,
+        error_on_approximate: bool = False,
         seed_chains: Optional[List[str]] = None,
         replay_shard: Any = 0,
     ) -> None:
@@ -1367,6 +1373,9 @@ class ChainCorpusConfig:
         self.max_entries = max_entries
         self.error_on_regression = bool(error_on_regression)
         self.error_on_different_failure = bool(error_on_different_failure)
+        self.error_on_not_found = bool(error_on_not_found)
+        self.error_on_deferred = bool(error_on_deferred)
+        self.error_on_approximate = bool(error_on_approximate)
         if replay_shard != "all" and (type(replay_shard) is not int or replay_shard < 0):
             raise ProfileError(
                 "state_search.corpus.replay_shard must be a non-negative integer or 'all'"
@@ -1403,6 +1412,9 @@ class ChainCorpusConfig:
             "max_entries": self.max_entries,
             "error_on_regression": self.error_on_regression,
             "error_on_different_failure": self.error_on_different_failure,
+            "error_on_not_found": self.error_on_not_found,
+            "error_on_deferred": self.error_on_deferred,
+            "error_on_approximate": self.error_on_approximate,
             **({"replay_shard": self.replay_shard} if self.replay_shard != 0 else {}),
         }
 
@@ -8008,6 +8020,18 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
                 corpus_raw.get("error_on_different_failure", False),
                 "fault_sweep.phase2_fault.state_search.corpus.error_on_different_failure",
             ),
+            error_on_not_found=_parse_bool(
+                corpus_raw.get("error_on_not_found", False),
+                "fault_sweep.phase2_fault.state_search.corpus.error_on_not_found",
+            ),
+            error_on_deferred=_parse_bool(
+                corpus_raw.get("error_on_deferred", False),
+                "fault_sweep.phase2_fault.state_search.corpus.error_on_deferred",
+            ),
+            error_on_approximate=_parse_bool(
+                corpus_raw.get("error_on_approximate", False),
+                "fault_sweep.phase2_fault.state_search.corpus.error_on_approximate",
+            ),
             seed_chains=corpus_raw.get("seed_chains", []),
             replay_shard=corpus_raw.get("replay_shard", 0),
         )
@@ -12407,6 +12431,8 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                             "path", "replay_max_entries", "replay_max_wall_time_s",
                             "retain_not_found_runs", "max_entries",
                             "error_on_regression", "error_on_different_failure",
+                            "error_on_not_found", "error_on_deferred",
+                            "error_on_approximate",
                             "seed_chains", "replay_shard",
                         }
                     ),

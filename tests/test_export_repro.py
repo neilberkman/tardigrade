@@ -1623,3 +1623,46 @@ def test_standalone_reproducer_distinguishes_intact_previous_image(tmp_path, mon
     assert marker_only["observed_outcome"] == "wrong_image"
     assert marker_only["previous_image_evidence"] == "unavailable"
 
+
+def test_standalone_probe_context_reads_raw_state_and_marked_words() -> None:
+    import ast
+
+    source = export_repro._render_reproduce_recovery_py()
+    tree = ast.parse(source)
+    wanted = {
+        "_as_int",
+        "_fmt_u32",
+        "_read_nvm_bytes",
+        "ProbeMemory",
+        "_probe_memory_context",
+    }
+    body = [
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted
+    ]
+    namespace: dict[str, object] = {}
+    exec(compile(ast.Module(body=body, type_ignores=[]), "reproducer", "exec"), namespace)
+
+    class Backend:
+        WordSize = 16
+
+        def ReadBytes(self, offset, count):
+            return bytes(range(int(offset), int(offset) + int(count)))
+
+        def UncorrectableWordsToString(self):
+            return "0x10:0x08000010"
+
+        def TornWordsToString(self):
+            return "0x20:0x08000020"
+
+    context = namespace["_probe_memory_context"](
+        object(), Backend(), "mram", 0x08000000, 0x100, {}
+    )
+
+    assert context["probe_memory"].read_range(0x08000004, 4) == b"\x04\x05\x06\x07"
+    assert context["raw_read_range"](0x08000004, 4) == b"\x04\x05\x06\x07"
+    assert context["uncorrectable_words"](0x08000000, 0x30) == ["0x08000010"]
+    assert context["torn_words"](0x08000000, 0x30) == [
+        "0x08000010", "0x08000020"
+    ]
+

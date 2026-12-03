@@ -640,10 +640,43 @@ def merge_corpus_reports(reports, exploration_boots):
                     )
     merged = {key: copy.deepcopy(value) for key, value in first.items() if key != "delta"}
     merged["exploration_boots"] = exploration_boots
-    error = corpus_policy_failure(merged["summary"], merged["policy"])
+    policy_errors = []
+    for index, part in enumerate(parts):
+        if part.get("replayed_here") is not True:
+            continue
+        failure = corpus_policy_failure(
+            part["summary"], part["policy"], part.get("records") or ()
+        )
+        if failure:
+            policy_errors.append(
+                "shard {}: {}".format(index, failure)
+                if assignment == "all"
+                else failure
+            )
+    error = "; ".join(policy_errors) or None
     if error:
         merged["policy_failure"] = error
     return merged, error
+
+
+def merged_search_corpus(corpus):
+    """Return the replay accounting block consumed by complete-search policy."""
+    fields = (
+        "entries_available",
+        "entries_replayed",
+        "entries_not_found",
+        "entries_deferred",
+        "replay_boots",
+        "exploration_boots",
+        "replay_elapsed_s",
+        "records",
+        "replayed_here",
+    )
+    return {
+        field: copy.deepcopy(corpus[field])
+        for field in fields
+        if field in corpus
+    }
 
 
 def merge_reports(reports):
@@ -743,12 +776,14 @@ def merge_reports(reports):
     if regions:
         sweep["region_breakdown"] = regions
     sweep["point_counts"]["sources"] = ["runtime_sweep"]
+    corpus, corpus_error = merge_corpus_reports(reports, summary["states_booted"])
+    if corpus is not None:
+        summary["corpus"] = merged_search_corpus(corpus)
     sweep["recovery_state_search"] = summary
     verdict = compute_verdict(sweep, expect)
     if summary["stopped_reason"] != "complete":
         sweep["campaign_complete"] = sweep["campaign_integrity"]["complete"] = False
         verdict = f"INCONCLUSIVE -- state search stopped on {summary['stopped_reason']}"
-    corpus, corpus_error = merge_corpus_reports(reports, summary["states_booted"])
     if corpus_error:
         verdict = "FAIL -- chain corpus " + corpus_error
     if context.get("require_complete_state_search") is True:

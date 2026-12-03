@@ -785,13 +785,41 @@ def corpus_summary(entries, classifications=None, details=(), *, new_ids=()):
     }
 
 
-def corpus_policy_failure(summary, policy):
+def corpus_policy_failure(summary, policy, records=()):
     classifications = summary["classifications"]
     errors = []
     if policy.get("error_on_regression") and classifications.get("fails_again_after_passing"):
         errors.append("fails again after passing")
     if policy.get("error_on_different_failure") and classifications.get("fails_differently"):
         errors.append("fails differently")
+    records = list(records or ())
+    if policy.get("error_on_not_found"):
+        entry_ids = sorted({
+            str(record.get("entry_id")) for record in records
+            if record.get("status") == "not_found" and record.get("entry_id")
+        })
+        if entry_ids:
+            errors.append("not found: " + ", ".join(entry_ids))
+    if policy.get("error_on_deferred"):
+        entry_ids = sorted({
+            str(record.get("entry_id")) for record in records
+            if record.get("status") == "deferred" and record.get("entry_id")
+        })
+        if entry_ids:
+            errors.append("deferred: " + ", ".join(entry_ids))
+    if policy.get("error_on_approximate"):
+        entry_ids = sorted({
+            str(record.get("entry_id")) for record in records
+            if record.get("status") == "replayed"
+            and record.get("entry_id")
+            and any(
+                resolution.get("status") != "exact"
+                for resolution in (record.get("resolutions") or ())
+                if isinstance(resolution, Mapping)
+            )
+        })
+        if entry_ids:
+            errors.append("approximate resolution: " + ", ".join(entry_ids))
     return ", ".join(errors) or None
 
 

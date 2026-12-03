@@ -2159,6 +2159,21 @@ def _build_recovery_config_dict(
         if fs.recovery_tracking_start_address is not None
         else (int(fs.tracking_start_address or 0) if target.state_search_gated else 0)
     )
+    phase = prof.faulted_update_phase
+    setup_script = (
+        getattr(phase, "setup_script", None) if phase is not None else None
+    ) or prof.setup_script
+    boot_cycle_hook = (
+        getattr(phase, "boot_cycle_hook", None) if phase is not None else None
+    ) or fs.boot_cycle_hook
+    boot_cycles = int(
+        (getattr(phase, "boot_cycles", None) if phase is not None else None)
+        or fs.boot_cycles
+        or 1
+    )
+    recorded_cycles = (target.row or {}).get("boot_cycles")
+    if isinstance(recorded_cycles, list):
+        boot_cycles = max(boot_cycles, len(recorded_cycles))
 
     scrubbed_regions: list[dict[str, Any]] = []
     final_bytes = bytearray(state.nvm_bytes)
@@ -2266,6 +2281,16 @@ def _build_recovery_config_dict(
         "watchdog_frequency": getattr(prof, "watchdog_frequency", None),
         "otp_peripheral": getattr(prof, "otp_peripheral", None) or "",
         "nvm_controller": getattr(prof, "nvm_controller", None) or "",
+        "setup_script": (
+            "hooks/" + Path(str(setup_script)).name if setup_script else ""
+        ),
+        "boot_cycle_hook": (
+            "hooks/" + Path(str(boot_cycle_hook)).name if boot_cycle_hook else ""
+        ),
+        "boot_cycles": boot_cycles,
+        "firmware_reset_symbol": fs.firmware_reset_symbol or "",
+        "stimulus_tick_counter_symbol": fs.stimulus_tick_counter_symbol or "",
+        "stimulus_scheduler_state_symbol": fs.stimulus_scheduler_state_symbol or "",
         "slots": {
             s_name: {
                 "base": f"0x{int(s_cfg.base):08X}",
@@ -2381,7 +2406,8 @@ def _render_reproduce_resc(
 def _render_reproduce_recovery_py() -> str:
     """Return the recovery boot and outcome script for Renode's IronPython 2.7."""
     shared_checks = (SCRIPT_DIR / "success_checks.py").read_text(encoding="utf-8")
-    return shared_checks + '''
+    stimulus_api = (SCRIPT_DIR / "stimulus.py").read_text(encoding="utf-8")
+    return shared_checks + "\n" + stimulus_api + '''
 
 # Standalone Renode recovery boot and outcome evaluator (IronPython 2.7 compatible).
 
@@ -2396,6 +2422,11 @@ import time as _time
 from Antmicro.Renode.Peripherals.CPU import RegisterValue
 from System import Array, Byte, Convert
 from System.IO import File as NetFile
+
+try:
+    string_types = (basestring,)
+except NameError:
+    string_types = (str,)
 
 
 def _as_int(val):
@@ -2548,7 +2579,100 @@ def _slot_has_uncorrectable_words(backend_dev, nvm_base, start, end):
     return False
 
 
-def _collect_probe_state(meta, cwd, bus, stage, boot_outcome, boot_slot, signals):
+class ProbeMemory(object):
+    """CPU-independent reads and model metadata for bundle state probes."""
+    def __init__(self, bus, backend_dev, backend_kind, nvm_base, nvm_size, pstate):
+        self._bus = bus
+        self._backend = backend_dev
+        self._kind = backend_kind
+        self._base = int(nvm_base)
+        self._size = int(nvm_size)
+        self._pstate = pstate
+
+    def read_range(self, address, size):
+        start = int(address)
+        count = int(size)
+        if count < 0:
+            raise ValueError('probe read size must be non-negative')
+        if start < self._base or start + count > self._base + self._size:
+            raise ValueError('probe read extends beyond the selected memory peripheral')
+        return _read_nvm_bytes(
+            self._bus, self._backend, self._kind, self._base, start, count
+        )
+
+    def bus_read_range(self, address, size):
+        count = int(size)
+        if count < 0:
+            raise ValueError('probe read size must be non-negative')
+        return bytes(bytearray(self._bus.ReadBytes(int(address), count)))
+
+    def _marked_words(self, method_name, fallback_offsets):
+        target = self._backend
+        if not hasattr(target, method_name):
+            target = getattr(target, 'Nvm', None)
+        entries = []
+        if target is not None and hasattr(target, method_name):
+            for line in str(getattr(target, method_name)()).splitlines():
+                try:
+                    offset, address = (int(item, 0) for item in line.split(':', 1))
+                    if address == offset:
+                        address += self._base
+                    entries.append(address)
+                except Exception:
+                    pass
+        if not entries:
+            entries = [self._base + int(offset) for offset in fallback_offsets or ()]
+        return entries
+
+    def _words_in_range(self, addresses, address, size):
+        start = int(address)
+        end = start + int(size)
+        target = self._backend
+        if target is None:
+            target = getattr(self._backend, 'Nvm', None)
+        width = int(getattr(target, 'WordSize', getattr(target, 'ProgramUnitSize', 8)) or 8)
+        return [
+            _fmt_u32(word) for word in sorted(set(addresses))
+            if word < end and word + width > start
+        ]
+
+    def uncorrectable_words(self, address, size):
+        words = self._marked_words(
+            'UncorrectableWordsToString', self._pstate.get('uncorrectable_offsets')
+        )
+        return self._words_in_range(words, address, size)
+
+    def torn_words(self, address, size):
+        words = self._marked_words(
+            'TornWordsToString', self._pstate.get('torn_word_offsets')
+        )
+        words.extend(
+            self._marked_words(
+                'UncorrectableWordsToString', self._pstate.get('uncorrectable_offsets')
+            )
+        )
+        return self._words_in_range(words, address, size)
+
+
+def _probe_memory_context(bus, backend_dev, backend_kind, nvm_base, nvm_size, pstate):
+    probe_memory = ProbeMemory(
+        bus, backend_dev, backend_kind, nvm_base, nvm_size, pstate
+    )
+    return {
+        'probe_memory': probe_memory,
+        'read_range': probe_memory.read_range,
+        'raw_read_range': probe_memory.read_range,
+        'bus_read_range': probe_memory.bus_read_range,
+        'uncorrectable_words': probe_memory.uncorrectable_words,
+        'raw_uncorrectable_words': probe_memory.uncorrectable_words,
+        'torn_words': probe_memory.torn_words,
+        'raw_torn_words': probe_memory.torn_words,
+    }
+
+
+def _collect_probe_state(meta, cwd, bus, stage, boot_outcome, boot_slot, signals,
+                         backend_dev=None, backend_kind='fast', nvm_base=0,
+                         nvm_size=0, pstate=None, cycle=0, boot_role=None):
     # The profile's state probe, called as the sweep calls it: on the restored
     # state before the boot ('fault_snapshot') and after the boot ('post_boot').
     probe_rel = str((meta.get('result_checks') or {}).get('state_probe') or '')
@@ -2573,7 +2697,7 @@ def _collect_probe_state(meta, cwd, bus, stage, boot_outcome, boot_slot, signals
     for v_name, v_value in variables:
         monitor.Parse('${}=0x{:08X}'.format(v_name, v_value))
     context = {
-        'cycle': 0,
+        'cycle': int(cycle),
         'boot_outcome': boot_outcome,
         'boot_slot': boot_slot,
         'fault_injected': True,
@@ -2582,7 +2706,11 @@ def _collect_probe_state(meta, cwd, bus, stage, boot_outcome, boot_slot, signals
         'boot_phase': 'recovery',
         'reset_kind': 'power_on',
         'slot_geometry': geometry,
+        'boot_role': dict(boot_role or {}),
     }
+    context.update(_probe_memory_context(
+        bus, backend_dev, backend_kind, nvm_base, nvm_size, pstate or {}
+    ))
     if signals is not None:
         context['signals'] = signals
     with open(probe_path, 'r') as pf:
@@ -2651,6 +2779,54 @@ def run_standalone_reproducer():
     backend_kind = str(pstate.get('backend_kind') or 'fast')
     flash_backend = str(pstate.get('flash_backend') or 'faultFlash')
     backend_dev = _resolve_peripheral(m_ref, flash_backend)
+    boot_role = {
+        'phase': 'recovery',
+        'generation': 1,
+        'source': 'computed_source',
+        'is_computed_source': True,
+        'is_live_injection': False,
+        'preceding_cut': (meta.get('cuts') or [None])[-1],
+        'preceding_cuts': list(meta.get('cuts') or ()),
+        'cut': (meta.get('cuts') or [None])[-1],
+        'reset_kind': 'power_on',
+        'cycle': 0,
+    }
+
+    def _stimulus_symbol_address(symbol):
+        try:
+            return int(str(symbol), 0) & ~1
+        except Exception:
+            return int(bus.GetSymbolAddress(str(symbol))) & ~1
+
+    def _install_stimulus_hook(symbol, callback):
+        address = _stimulus_symbol_address(symbol)
+        def hook(cpu, hook_address):
+            callback(cpu, hook_address)
+        cpu_ref.AddHook(address, hook)
+        return [(cpu_ref, address, hook)]
+
+    def _remove_stimulus_hook(tokens):
+        for hooked_cpu, address, callback in list(tokens or ()):
+            try:
+                hooked_cpu.RemoveHook(int(address), callback)
+            except Exception:
+                pass
+
+    def _stimulus_symbol_value(value):
+        return _as_int(bus.ReadDoubleWord(_stimulus_symbol_address(value)))
+
+    stimulus = StimulusAPI(
+        peripheral_resolver=lambda value: (
+            _resolve_peripheral(m_ref, value) if isinstance(value, string_types) else value
+        ),
+        hook_installer=_install_stimulus_hook,
+        hook_remover=_remove_stimulus_hook,
+        boot_index_provider=lambda: int(boot_role['cycle']),
+        reset_kind_provider=lambda: str(boot_role['reset_kind']),
+        symbol_value_reader=_stimulus_symbol_value,
+        default_tick_counter=(rcfg.get('stimulus_tick_counter_symbol') or None),
+        default_scheduler_gate=(rcfg.get('stimulus_scheduler_state_symbol') or None),
+    )
 
     # Reload ELF and any base images for slow/scrubbed backends before applying persistent state
     if backend_kind == 'slow' or pstate.get('scrubbed_code_regions'):
@@ -2774,11 +2950,66 @@ def run_standalone_reproducer():
         if hasattr(mram_target, 'ClearUncorrectableReadLog'):
             mram_target.ClearUncorrectableReadLog()
 
+    probe_helpers = _probe_memory_context(
+        bus, backend_dev, backend_kind, nvm_base, nvm_size, pstate
+    )
+    globals().update(probe_helpers)
+    globals().update({
+        'stimulus': stimulus,
+        'stimulus_api': stimulus,
+        'boot_role': boot_role,
+        'boot_index': 0,
+        'boot_previous_reset_kind': 'power_on',
+    })
+
+    setup_rel = str(rcfg.get('setup_script') or '').strip()
+    if setup_rel:
+        setup_path = os.path.join(cwd, setup_rel)
+        stimulus.hold_delivery()
+        try:
+            if setup_path.lower().endswith('.py'):
+                setup_globals = dict(globals())
+                setup_globals.update({
+                    '__name__': '__tardigrade_recovery_setup__',
+                    '__file__': setup_path,
+                    'monitor': monitor,
+                    'bus': bus,
+                    'boot_role': boot_role,
+                })
+                with open(setup_path, 'r') as setup_file:
+                    exec(compile(setup_file.read(), setup_path, 'exec'), setup_globals, setup_globals)
+            else:
+                monitor.Parse('include @' + setup_path)
+        finally:
+            stimulus.release_delivery()
+        while stimulus.pump(None) is not None:
+            pass
+
+    firmware_reset_symbol = str(rcfg.get('firmware_reset_symbol') or '').strip()
+    if firmware_reset_symbol:
+        def _firmware_reset_requested(_cpu=None, _address=None):
+            boot_role['reset_kind'] = 'firmware_requested'
+            boot_role['cycle'] = stimulus.observe_reset('firmware_requested')
+        _install_stimulus_hook(firmware_reset_symbol, _firmware_reset_requested)
+
+    def _machine_reset_observed(_machine=None):
+        if not stimulus.reset_pending:
+            boot_role['cycle'] = stimulus.observe_reset('warm')
+            boot_role['reset_kind'] = 'warm'
+        stimulus.after_machine_reset()
+
+    try:
+        m_ref.MachineReset += _machine_reset_observed
+    except Exception:
+        pass
+
     probe_error = None
     fault_semantic_state = None
     try:
         fault_semantic_state = _collect_probe_state(
-            meta, cwd, bus, 'fault_snapshot', 'power_loss_boundary', None, None
+            meta, cwd, bus, 'fault_snapshot', 'power_loss_boundary', None, None,
+            backend_dev, backend_kind, nvm_base, nvm_size, pstate,
+            cycle=0, boot_role=boot_role
         )
     except Exception as probe_exc:
         probe_error = 'fault_snapshot: {}: {}'.format(type(probe_exc).__name__, probe_exc)
@@ -3221,7 +3452,9 @@ def run_standalone_reproducer():
     result_payload['signals'] = check_signals
     try:
         probe_state = _collect_probe_state(
-            meta, cwd, bus, 'post_boot', observed_outcome, boot_slot, check_signals
+            meta, cwd, bus, 'post_boot', observed_outcome, boot_slot, check_signals,
+            backend_dev, backend_kind, nvm_base, nvm_size, pstate,
+            cycle=int(boot_role['cycle']), boot_role=boot_role
         )
         if probe_state is not None:
             result_payload['semantic_state'] = probe_state
@@ -3229,6 +3462,268 @@ def run_standalone_reproducer():
         probe_error = 'post_boot: {}: {}'.format(type(probe_exc).__name__, probe_exc)
     if fault_semantic_state is not None:
         result_payload['fault_semantic_state'] = fault_semantic_state
+    stimulus_events = stimulus.report()
+    if stimulus_events:
+        result_payload['stimulus'] = stimulus_events
+    first_cycle_events, first_event_start, first_event_end = stimulus.drain_report()
+    cycle_records = [{
+        'cycle': 0,
+        'boot_outcome': observed_outcome,
+        'boot_slot': boot_slot,
+        'stop_reason': stop_reason,
+        'success_checks': check_results,
+        'failed_memory_checks': failed_mem_checks,
+        'semantic_state': result_payload.get('semantic_state'),
+        'stimulus': first_cycle_events,
+        'stimulus_event_bounds': {
+            'start': first_event_start, 'end': first_event_end,
+        },
+        'reset_kind': 'power_on',
+    }]
+
+    def _run_boot_cycle_hook(next_cycle_index):
+        hook_rel = str(rcfg.get('boot_cycle_hook') or '').strip()
+        if not hook_rel:
+            return
+        hook_path = os.path.join(cwd, hook_rel)
+        hook_globals = dict(globals())
+        hook_globals.update(probe_helpers)
+        hook_globals.update({
+            '__name__': '__tardigrade_boot_cycle_hook__',
+            '__file__': hook_path,
+            'monitor': monitor,
+            'bus': bus,
+            'cycle_records': cycle_records,
+            'previous_record': cycle_records[-1],
+            'next_cycle_index': int(next_cycle_index),
+            'success_vtor_slot': eff_vtor_slot,
+            'stimulus': stimulus,
+            'stimulus_api': stimulus,
+            'boot_index': int(stimulus.boot_index),
+            'boot_previous_reset_kind': cycle_records[-1].get('reset_kind'),
+            'boot_role': boot_role,
+            'boot_phase': boot_role.get('phase'),
+            'boot_generation': boot_role.get('generation'),
+            'boot_source': boot_role.get('source'),
+            'boot_preceding_cut': boot_role.get('preceding_cut'),
+            'boot_preceding_cuts': boot_role.get('preceding_cuts'),
+            'boot_reset_kind': boot_role.get('reset_kind'),
+            'boot_cycle': boot_role.get('cycle'),
+        })
+        if hook_path.lower().endswith('.py'):
+            with open(hook_path, 'r') as hook_file:
+                exec(compile(hook_file.read(), hook_path, 'exec'), hook_globals, hook_globals)
+        else:
+            monitor.Parse('include @' + hook_path)
+
+    def _followup_cycle(cycle_index):
+        stimulus.begin_machine_reset()
+        boot_role.update({
+            'cycle': int(cycle_index),
+            'reset_kind': 'warm',
+        })
+        globals().update({
+            'boot_role': boot_role,
+            'boot_index': int(cycle_index),
+            'boot_previous_reset_kind': 'warm',
+        })
+        _run_boot_cycle_hook(cycle_index)
+        stimulus.hold_delivery()
+        try:
+            monitor.Parse('machine Reset')
+            monitor.Parse('machine Pause')
+            for vreg in rcfg.get('volatile_regions') or ():
+                v_base = int(str(vreg['base']), 0)
+                v_size = int(vreg['size'])
+                if v_size > 0:
+                    bus.WriteBytes(Array.CreateInstance(Byte, v_size), v_base)
+            if marker_addr != 0 and sram_start <= marker_addr < sram_end:
+                bus.WriteDoubleWord(marker_addr, 0)
+            if mram_target is not None:
+                if hasattr(mram_target, 'ClearUncorrectableWords'):
+                    mram_target.ClearUncorrectableWords()
+                for marked_offset in pstate.get('uncorrectable_offsets') or ():
+                    mram_target.MarkWordUncorrectable(int(marked_offset))
+        finally:
+            stimulus.release_delivery()
+
+        next_sp = _as_int(bus.ReadDoubleWord(boot_entry))
+        next_pc = _as_int(bus.ReadDoubleWord(boot_entry + 4))
+        cpu_ref.SetRegisterUnsafe(13, RegisterValue.Create(next_sp, 32))
+        cpu_ref.PC = RegisterValue.Create(next_pc, 32)
+        bus.WriteDoubleWord(0xE000ED08, boot_entry)
+        cpu_ref.IsHalted = False
+        stimulus.after_machine_reset()
+
+        local_vtor = {'captured': False, 'value': 0, 'slot': None}
+        local_pc = {'captured': False, 'value': 0, 'slot': None}
+        local_stop = 'budget'
+        local_exception = 0
+        local_lockup = False
+        local_start_wall = _time.time()
+        local_start_virt = _read_machine_virtual_s(m_ref)
+        local_last_progress = local_start_virt
+        local_last_pc = None
+        local_halt_hits = 0
+        settle_remaining = settle_iters
+        for _cycle_it in range(1, max_iters + 1):
+            monitor.Parse('emulation RunFor "{}"'.format(slice_str))
+            now_virt = _read_machine_virtual_s(m_ref)
+            pc_value = _as_int(cpu_ref.GetRegisterUnsafe(15))
+            vtor_value = _as_int(bus.ReadDoubleWord(0xE000ED08))
+            for name, bounds in slot_ranges.items():
+                if bounds[0] <= vtor_value < bounds[1] and vtor_value != 0:
+                    local_vtor.update(captured=True, value=vtor_value, slot=name)
+                if bounds[0] <= (pc_value & ~1) < bounds[1]:
+                    local_pc.update(captured=True, value=pc_value, slot=name)
+            try:
+                ipsr = _as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF
+                if ipsr in (3, 4, 5, 6):
+                    local_exception = ipsr
+                local_lockup = bool(getattr(cpu_ref, 'IsLockedUp', False))
+            except Exception:
+                pass
+            sample_slot = local_vtor['slot'] or local_pc['slot']
+            if sample_slot and poll_address_checks:
+                if settle_remaining > 0:
+                    settle_remaining -= 1
+                else:
+                    _hash_ok, _matched, _checks, _digest, _extent, _rejected = evaluate_boot_checks(sample_slot)
+                    if (not _hash_ok or not _checks['config_checks_ok']
+                            or not _checks['bootloader_integrity_ok']):
+                        local_stop = 'content_mismatch'
+                        break
+                    if _checks['memory_checks_ok']:
+                        local_stop = 'success_checks_held'
+                        break
+            elif local_vtor['captured']:
+                if settle_remaining > 0:
+                    settle_remaining -= 1
+                else:
+                    local_stop = 'vtor_captured'
+                    break
+            if local_lockup or local_exception:
+                local_stop = 'fault_exception'
+                break
+            pc_norm = pc_value & ~1
+            if local_last_pc == pc_norm and _is_terminal_halt_pc(bus, pc_value):
+                local_halt_hits += 1
+                if local_halt_hits >= 2:
+                    local_stop = 'no_boot_terminal_loop'
+                    break
+            else:
+                local_halt_hits = 0
+            if local_last_pc != pc_norm:
+                local_last_progress = now_virt
+            elif stall_timeout_s > 0 and now_virt - local_last_progress >= max(0.05, stall_timeout_s):
+                local_stop = 'no_boot_stall'
+                break
+            local_last_pc = pc_norm
+            if _time.time() - local_start_wall >= wall_timeout_s:
+                local_stop = 'wall_timeout'
+                break
+
+        final_cycle_vtor = _as_int(bus.ReadDoubleWord(0xE000ED08))
+        final_cycle_pc = _as_int(cpu_ref.GetRegisterUnsafe(15))
+        cycle_vtor = local_vtor['value'] if local_vtor['captured'] else final_cycle_vtor
+        cycle_slot = local_vtor['slot'] or local_pc['slot']
+        cycle_hash_ok, cycle_image, cycle_checks, _digest, _extent, _rejected = evaluate_boot_checks(cycle_slot)
+        cycle_vtor_ok = not bool(eff_vtor_slot)
+        if eff_vtor_slot == 'any':
+            cycle_vtor_ok = cycle_slot is not None
+        elif eff_vtor_slot in slot_ranges:
+            lo, hi = slot_ranges[eff_vtor_slot]
+            cycle_vtor_ok = lo <= cycle_vtor < hi
+        cycle_pc_ok = True
+        if eff_pc_slot in slot_ranges:
+            lo, hi = slot_ranges[eff_pc_slot]
+            cycle_pc_ok = lo + vec_offset <= (final_cycle_pc & ~1) < hi or local_pc['slot'] == eff_pc_slot
+        cycle_marker = _as_int(bus.ReadDoubleWord(marker_addr)) if marker_addr else 0
+        cycle_marker_ok = not marker_addr or cycle_marker == marker_value
+        if local_exception == 5:
+            cycle_outcome = 'bus_fault'
+        elif local_exception in (3, 4, 6) or local_lockup:
+            cycle_outcome = 'hard_fault'
+        elif local_stop == 'wall_timeout':
+            cycle_outcome = 'timeout'
+        elif cycle_slot is None:
+            cycle_outcome = 'no_boot'
+        elif cycle_vtor % 128:
+            cycle_outcome = 'misaligned_vtor'
+        elif not cycle_pc_ok:
+            cycle_outcome = 'wrong_pc'
+        elif (not cycle_vtor_ok or not cycle_marker_ok or not cycle_hash_ok
+              or not cycle_checks['config_checks_ok']
+              or not cycle_checks['bootloader_integrity_ok']):
+            cycle_outcome = 'wrong_image'
+        elif not cycle_checks['memory_checks_ok']:
+            cycle_outcome = 'memory_checks_unmet'
+        else:
+            cycle_outcome = 'success'
+        cycle_failed = []
+        for check in cycle_checks['memory_checks']:
+            if not check['ok']:
+                failure = dict(check)
+                failure['summary'] = 'memory_check[{}] @ {} did not pass'.format(
+                    check.get('index'), check.get('address') or 'unknown'
+                )
+                cycle_failed.append(failure)
+        cycle_signals = {}
+        if cycle_checks.get('requested'):
+            cycle_signals['success_checks'] = cycle_checks
+        if cycle_image is not None:
+            cycle_signals['matched_image'] = cycle_image
+            cycle_signals['matched_allowed_image'] = cycle_image
+        cycle_state = None
+        try:
+            cycle_state = _collect_probe_state(
+                meta, cwd, bus, 'post_boot', cycle_outcome, cycle_slot,
+                cycle_signals, backend_dev, backend_kind, nvm_base, nvm_size,
+                pstate, cycle=cycle_index, boot_role=boot_role
+            )
+        except Exception as cycle_probe_exc:
+            result_payload['state_probe_error'] = 'cycle {}: {}: {}'.format(
+                cycle_index, type(cycle_probe_exc).__name__, cycle_probe_exc
+            )
+        cycle_events, event_start, event_end = stimulus.drain_report()
+        return {
+            'cycle': int(cycle_index),
+            'boot_outcome': cycle_outcome,
+            'boot_slot': cycle_slot,
+            'stop_reason': local_stop,
+            'vtor': _fmt_u32(cycle_vtor),
+            'pc': _fmt_u32(final_cycle_pc),
+            'success_checks': cycle_checks,
+            'failed_memory_checks': cycle_failed,
+            'semantic_state': cycle_state,
+            'signals': cycle_signals,
+            'matched_allowed_image': cycle_image,
+            'stimulus': cycle_events,
+            'stimulus_event_bounds': {'start': event_start, 'end': event_end},
+            'reset_kind': str(boot_role['reset_kind']),
+            'emulated_s': round(max(0.0, _read_machine_virtual_s(m_ref) - local_start_virt), 6),
+        }
+
+    for cycle_index in range(1, int(rcfg.get('boot_cycles', 1) or 1)):
+        cycle_records.append(_followup_cycle(cycle_index))
+    if len(cycle_records) > 1:
+        final_cycle = cycle_records[-1]
+        result_payload.update({
+            'observed_outcome': final_cycle['boot_outcome'],
+            'matches_report': final_cycle['boot_outcome'] == report_outcome,
+            'boot_slot': final_cycle['boot_slot'],
+            'stop_reason': final_cycle['stop_reason'],
+            'vtor': final_cycle['vtor'],
+            'pc': final_cycle['pc'],
+            'success_checks': final_cycle['success_checks'],
+            'failed_memory_checks': final_cycle['failed_memory_checks'],
+            'signals': final_cycle['signals'],
+            'matched_image': final_cycle['matched_allowed_image'],
+            'matched_allowed_image': final_cycle['matched_allowed_image'],
+            'semantic_state': final_cycle['semantic_state'],
+            'stimulus': stimulus.report(),
+        })
+    result_payload['boot_cycles'] = cycle_records
     if probe_error is not None:
         result_payload['state_probe_error'] = probe_error
     if previous_image_evidence is not None:
@@ -3239,7 +3734,7 @@ def run_standalone_reproducer():
     with open(res_path, 'w') as rf:
         rf.write(json.dumps(result_payload, indent=2, sort_keys=True) + '\\n')
 
-    print('Observed outcome: {}'.format(observed_outcome))
+    print('Observed outcome: {}'.format(result_payload['observed_outcome']))
     print('Expected outcome: {}'.format(expected_outcome))
 
 
@@ -3905,6 +4400,36 @@ def _export_resolved_reproducer(
             license_decision,
             repo_root,
         )
+        hooks_dir = bundle_dir / "hooks"
+        runtime_script_values = [
+            getattr(target.profile, "setup_script", None),
+            getattr(target.profile.fault_sweep, "boot_cycle_hook", None),
+        ]
+        faulted_phase = target.profile.faulted_update_phase
+        if faulted_phase is not None:
+            runtime_script_values.extend([
+                getattr(faulted_phase, "setup_script", None),
+                getattr(faulted_phase, "boot_cycle_hook", None),
+            ])
+        for script_value in runtime_script_values:
+            if not script_value:
+                continue
+            source = Path(
+                target.profile.resolve_path(repo_root, str(script_value))
+            ).resolve()
+            if not source.is_file():
+                raise ExportReproError(
+                    "reproducer runtime script was not found: {}".format(source)
+                )
+            hooks_dir.mkdir(parents=True, exist_ok=True)
+            destination = hooks_dir / source.name
+            if destination.exists() and destination.read_bytes() != source.read_bytes():
+                raise ExportReproError(
+                    "reproducer runtime scripts have the same basename: {}".format(
+                        source.name
+                    )
+                )
+            shutil.copy2(source, destination)
         final_state_sha256 = hashlib.sha256(final_state_bytes).hexdigest().lower()
 
         total_len = len(final_state_bytes)
@@ -3987,6 +4512,7 @@ def _export_resolved_reproducer(
             "report_outcome": report_outcome,
             "report_fault_class": target.expected_fault_class,
             "report_boot_slot": (target.row or {}).get("boot_slot"),
+            "report_boot_cycles": (target.row or {}).get("boot_cycles") or [],
             "renode_version": recorded_renode_version,
             "upstream_commit": provenance.get("commit", "unknown"),
             "target_source": provenance,
