@@ -81,6 +81,148 @@ def apply_unclassified_finding_policy(verdict: str, unclassified: int) -> str:
     return verdict
 
 
+def complete_state_search_policy_reason(
+    sweep_summary: Dict[str, Any],
+) -> Optional[str]:
+    """Return the first failed complete-state-search requirement.
+
+    This policy is deliberately separate from the ordinary campaign verdict:
+    exploratory searches may legitimately stop at a configured bound, while a
+    caller opting into this gate is asking for evidence that the entire search
+    frontier was exhausted and checked.
+    """
+    search = sweep_summary.get("recovery_state_search")
+    if not isinstance(search, dict):
+        return "recovery_state_search is missing"
+
+    stopped_reason = search.get("stopped_reason")
+    if stopped_reason != "complete":
+        return "recovery_state_search.stopped_reason must be complete, got {!r}".format(
+            stopped_reason
+        )
+
+    def _count(
+        mapping: Dict[str, Any], field: str, path: str
+    ) -> Tuple[Optional[int], Optional[str]]:
+        value = mapping.get(field)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return None, "{}.{} must be a non-negative integer".format(path, field)
+        return value, None
+
+    computed, error = _count(
+        search, "first_cut_states_computed", "recovery_state_search"
+    )
+    if error:
+        return error
+    selected, error = _count(search, "first_cuts_selected", "recovery_state_search")
+    if error:
+        return error
+    if computed != selected:
+        return (
+            "recovery_state_search.first_cut_states_computed must equal "
+            "first_cuts_selected ({} != {})"
+        ).format(computed, selected)
+
+    for field in (
+        "first_cuts_out_of_range",
+        "first_cut_programs_out_of_range",
+        "first_cut_erases_out_of_range",
+    ):
+        count, error = _count(search, field, "recovery_state_search")
+        if error:
+            return error
+        if count:
+            return "recovery_state_search.{} must be zero, got {}".format(
+                field, count
+            )
+
+    checks_run, error = _count(search, "cross_checks_run", "recovery_state_search")
+    if error:
+        return error
+    checks_passed, error = _count(
+        search, "cross_checks_passed", "recovery_state_search"
+    )
+    if error:
+        return error
+    if checks_passed != checks_run:
+        return (
+            "recovery_state_search.cross_checks_passed must equal "
+            "cross_checks_run ({} != {})"
+        ).format(checks_passed, checks_run)
+
+    corpus = search.get("corpus")
+    if not isinstance(corpus, dict):
+        return "recovery_state_search.corpus is missing"
+    available, error = _count(
+        corpus, "entries_available", "recovery_state_search.corpus"
+    )
+    if error:
+        return error
+    replayed, error = _count(
+        corpus, "entries_replayed", "recovery_state_search.corpus"
+    )
+    if error:
+        return error
+    not_found, error = _count(
+        corpus, "entries_not_found", "recovery_state_search.corpus"
+    )
+    if error:
+        return error
+    deferred, error = _count(
+        corpus, "entries_deferred", "recovery_state_search.corpus"
+    )
+    if error:
+        return error
+    replayed_here = corpus.get("replayed_here")
+    if replayed_here is not None and not isinstance(replayed_here, bool):
+        return "recovery_state_search.corpus.replayed_here must be a boolean"
+    if replayed_here is not False and replayed + not_found + deferred != available:
+        return (
+            "recovery_state_search.corpus replay accounting must balance "
+            "entries_available ({} + {} + {} != {})"
+        ).format(replayed, not_found, deferred, available)
+
+    integrity = sweep_summary.get("campaign_integrity")
+    if not isinstance(integrity, dict):
+        return "campaign_integrity is missing"
+    if integrity.get("complete") is not True:
+        return "campaign_integrity.complete must be true"
+
+    unclassified = sweep_summary.get("unclassified_findings")
+    if (
+        not isinstance(unclassified, int)
+        or isinstance(unclassified, bool)
+        or unclassified < 0
+    ):
+        known = sweep_summary.get("known_findings")
+        unclassified = known.get("unclassified") if isinstance(known, dict) else None
+    if (
+        not isinstance(unclassified, int)
+        or isinstance(unclassified, bool)
+        or unclassified < 0
+    ):
+        return "unclassified_findings must be a non-negative integer"
+    if unclassified:
+        return "unclassified_findings must be zero, got {}".format(unclassified)
+    return None
+
+
+def apply_complete_state_search_policy(
+    verdict: str, sweep_summary: Dict[str, Any]
+) -> str:
+    """Apply the opt-in complete-search gate without hiding prior failures."""
+    reason = complete_state_search_policy_reason(sweep_summary)
+    if reason is None:
+        return verdict
+    detail = "complete state-search policy: {}".format(reason)
+    normalized = str(verdict or "").strip()
+    if normalized.upper().startswith("PASS"):
+        return "FAIL -- " + detail
+    if normalized.upper().startswith("FAIL"):
+        return "{} ({})".format(verdict, detail)
+    return "FAIL -- {} (prior verdict: {})".format(detail, normalized or "unavailable")
+
+
 def ownership_assessment(plan: Any) -> Tuple[bool, str]:
     """Return whether whole-device ownership was assessed, including components."""
     if not isinstance(plan, dict):

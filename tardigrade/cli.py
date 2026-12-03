@@ -150,6 +150,11 @@ def main(argv=None):
         action="store_true",
         help="fail only when a finding does not match exactly one known class",
     )
+    audit.add_argument(
+        "--require-complete-state-search",
+        action="store_true",
+        help="fail unless the recovery state search and its evidence are complete",
+    )
     audit.add_argument("--timeout", type=int, default=None, help="optional wall-clock budget in seconds")
     demo = commands.add_parser("demo", help="run the two-profile power-loss demo")
     demo.add_argument("--renode-test", default=runner)
@@ -429,6 +434,8 @@ def main(argv=None):
             unknown.extend(["--target-revision", args.target_revision])
         if args.fail_on_unclassified_findings:
             unknown.append("--fail-on-unclassified-findings")
+        if args.require_complete_state_search:
+            unknown.append("--require-complete-state-search")
         return run_audit(
             args.profile,
             args.output,

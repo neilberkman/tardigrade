@@ -60,6 +60,7 @@ from trigger_discovery import (
     validate_compiled_flash_map,
 )
 from audit_report import (
+    apply_complete_state_search_policy,
     apply_unclassified_finding_policy,
     compute_verdict,
     git_metadata,
@@ -1243,6 +1244,11 @@ def parse_args() -> argparse.Namespace:
         "--fail-on-unclassified-findings",
         action="store_true",
         help="Fail only when a finding does not match exactly one known class.",
+    )
+    parser.add_argument(
+        "--require-complete-state-search",
+        action="store_true",
+        help="Fail unless the recovery state search completed with all evidence checked.",
     )
     parser.add_argument("--keep-run-artifacts", action="store_true")
     parser.add_argument(
@@ -2673,6 +2679,21 @@ def _main_single() -> int:
                 mc_verdict = apply_unclassified_finding_policy(
                     mc_verdict, unclassified
                 )
+            if args.require_complete_state_search:
+                for component_name, data in sorted(mc_result["per_component"].items()):
+                    gated = apply_complete_state_search_policy(
+                        "PASS", data["summary"]
+                    )
+                    if not gated.startswith("PASS"):
+                        if mc_verdict.startswith("PASS"):
+                            mc_verdict = "{} (component {})".format(
+                                gated, component_name
+                            )
+                        else:
+                            mc_verdict = "{} (component {}: {})".format(
+                                mc_verdict, component_name, gated
+                            )
+                        break
             if authorization_review_analysis is not None:
                 if authorization_review_analysis["verdict"] == "FAIL":
                     mc_verdict = "FAIL -- authorization review analysis found a mismatch"
@@ -3714,6 +3735,8 @@ def _main_single() -> int:
             verdict = apply_unclassified_finding_policy(
                 verdict, unclassified
             )
+        if args.require_complete_state_search:
+            verdict = apply_complete_state_search_policy(verdict, sweep_summary)
         verdict = _aggregate_auxiliary_verdict(
             verdict,
             profile,
@@ -3865,6 +3888,9 @@ def _main_single() -> int:
                     # does not require the profile or firmware on disk.
                     payload["state_search_shard"]["report_context"] = {
                         "expect": {k: getattr(profile.expect, k) for k in ExpectConfig.__slots__},
+                        "require_complete_state_search": bool(
+                            args.require_complete_state_search
+                        ),
                         "page_size": profile.memory.page_size,
                         "slots": {name: {"base": slot.base, "size": slot.size}
                                   for name, slot in profile.memory.slots.items()},

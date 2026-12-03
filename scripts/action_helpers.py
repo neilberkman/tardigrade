@@ -24,6 +24,7 @@ from report_security_status import (
     build_security_aggregate,
     validate_security_aggregate,
 )
+from audit_report import complete_state_search_policy_reason
 
 
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -458,12 +459,12 @@ def _require_corpus_replay_accounting(
 def require_bounded_state_search_report(
     report_path: Path,
     *,
-    expected_max_new_states: int,
+    expected_max_new_states: int | None,
     expected_replay_max_entries: int | None = None,
     evidence_policy: str = "complete-first-cuts",
 ) -> None:
     """Accept only a clean search stopped solely by its new-state bound."""
-    if (
+    if evidence_policy != "complete" and (
         not isinstance(expected_max_new_states, int)
         or isinstance(expected_max_new_states, bool)
         or expected_max_new_states < 1
@@ -478,11 +479,20 @@ def require_bounded_state_search_report(
         )
     ):
         raise ValueError("expected corpus replay cap must be a positive integer")
-    if evidence_policy not in ("complete-first-cuts", "best-first-zero-issue"):
+    if evidence_policy not in (
+        "complete-first-cuts", "best-first-zero-issue", "complete"
+    ):
         raise ValueError("unsupported bounded state-search evidence policy")
     payload = json.loads(report_path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("report must contain a JSON object")
+    if evidence_policy == "complete":
+        summary = _required_object(payload, "summary", "report")
+        runtime = _required_object(summary, "runtime_sweep", "summary")
+        reason = complete_state_search_policy_reason(dict(runtime))
+        if reason is not None:
+            raise ValueError(reason)
+        return
     if payload.get("verdict") != "FAIL — campaign result coverage is incomplete":
         raise ValueError("report must have the bounded incomplete-coverage verdict")
 
@@ -756,11 +766,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     bounded = subparsers.add_parser("require-bounded-state-search-report")
     bounded.add_argument("--report", required=True)
-    bounded.add_argument("--max-new-states", required=True, type=int)
+    bounded.add_argument("--max-new-states", type=int)
     bounded.add_argument("--corpus-replay-max-entries", type=int)
     bounded.add_argument(
-        "--evidence-policy",
-        choices=("complete-first-cuts", "best-first-zero-issue"),
+        "--evidence-policy", "--policy", dest="evidence_policy",
+        choices=("complete-first-cuts", "best-first-zero-issue", "complete"),
         default="complete-first-cuts",
     )
     return parser

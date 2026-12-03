@@ -178,6 +178,37 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
                 evidence_policy="best-first-zero-issue",
             )
 
+    def _check_complete(self, report: dict) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            require_bounded_state_search_report(
+                path,
+                expected_max_new_states=None,
+                evidence_policy="complete",
+            )
+
+    @staticmethod
+    def _complete_report() -> dict:
+        report = _bounded_report()
+        report["verdict"] = "PASS"
+        runtime = report["summary"]["runtime_sweep"]
+        runtime.update({
+            "campaign_complete": True,
+            "issue_points": 4,
+            "bricks": 0,
+        })
+        runtime["campaign_integrity"]["complete"] = True
+        search = runtime["recovery_state_search"]
+        search.update({
+            "complete": True,
+            "stopped_reason": "complete",
+            "first_cuts_selected": 67,
+            "first_cut_states_computed": 67,
+            "states_excluded_by_max_new_states": 0,
+        })
+        return report
+
     @staticmethod
     def _best_first_report() -> dict:
         report = _bounded_report()
@@ -209,6 +240,43 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
 
     def test_accepts_clean_bounded_best_first_frontier(self):
         self._check_best_first(self._best_first_report())
+
+    def test_complete_policy_accepts_classified_findings(self):
+        self._check_complete(self._complete_report())
+
+    def test_complete_policy_names_each_failed_requirement(self):
+        cases = (
+            ("stopped_reason", "recovery_state_search.stopped_reason"),
+            ("first_cuts", "first_cut_states_computed"),
+            ("out_of_range", "first_cuts_out_of_range"),
+            ("cross_checks", "cross_checks_passed"),
+            ("corpus", "replay accounting"),
+            ("integrity", "campaign_integrity.complete"),
+            ("unclassified", "unclassified_findings"),
+        )
+        for name, expected in cases:
+            report = self._complete_report()
+            runtime = report["summary"]["runtime_sweep"]
+            search = runtime["recovery_state_search"]
+            if name == "stopped_reason":
+                search["stopped_reason"] = "max_wall_time_s"
+            elif name == "first_cuts":
+                search["first_cut_states_computed"] = 66
+            elif name == "out_of_range":
+                search["first_cuts_out_of_range"] = 1
+            elif name == "cross_checks":
+                search["cross_checks_passed"] -= 1
+            elif name == "corpus":
+                search["corpus"].update({
+                    "entries_available": 2,
+                    "entries_replayed": 1,
+                })
+            elif name == "integrity":
+                runtime["campaign_integrity"]["complete"] = False
+            else:
+                runtime["unclassified_findings"] = 1
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, expected):
+                self._check_complete(report)
 
     def test_rejects_bad_best_first_order_issue_or_skip_reason(self):
         for name in ("order", "issue", "skip_reason", "operation_accounting"):

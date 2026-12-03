@@ -2924,6 +2924,17 @@ reused states separately for program-first and erase-first roots. Canonical
 point accounting uses `state_search_single_cut` for program-first states and
 `state_search_single_cut_erase` for erase-first states.
 
+Pass `--require-complete-state-search` when an audit must exhaust the search
+rather than merely report the configured stopping bound. The gate requires a
+`complete` stop, every selected first-cut state to be computed, zero
+out-of-range first cuts, all live cross-checks to pass, balanced corpus replay
+accounting, complete campaign integrity, and zero unclassified findings.
+Classified findings do not fail this gate. Composite-action callers can apply
+the same check to a saved report with
+`scripts/action_helpers.py require-bounded-state-search-report --policy complete`;
+`--max-new-states` is not required for that policy. A sharded audit records the
+policy in each shard and reapplies it after offline merging.
+
 Second cuts support the `fast`, `mram`, and controller-backed `slow` backend
 kinds, with two controller-specific limits. In state evaluation, a program
 power-loss pair applies the first interrupted copy, the recovery copy with its

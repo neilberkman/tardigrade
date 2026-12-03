@@ -14,6 +14,7 @@ from collections import defaultdict
 from types import SimpleNamespace
 
 from audit_report import (
+    apply_complete_state_search_policy,
     compute_region_breakdown, compute_verdict, ownership_plan_for_report,
     qualify_ownership_verdict, summarize_runtime_sweep,
 )
@@ -737,6 +738,8 @@ def merge_reports(reports):
     corpus, corpus_error = merge_corpus_reports(reports, summary["states_booted"])
     if corpus_error:
         verdict = "FAIL -- chain corpus " + corpus_error
+    if context.get("require_complete_state_search") is True:
+        verdict = apply_complete_state_search_policy(verdict, sweep)
     report = {k: first[k] for k in ("profile", "schema_version", "expect", "git", "calibrated_writes",
                                      "calibrated_erases", "fault_points_tested", "fault_points_tested_scope",
                                      "calibration", "target_source", "security_policy", "contracts") if k in first}

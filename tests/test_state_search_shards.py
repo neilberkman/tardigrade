@@ -1073,6 +1073,21 @@ def test_one_runner_wall_limit_makes_union_incomplete():
     assert sweep["recovery_state_search"]["states_excluded_by_wall_time"] == 3
 
 
+def test_complete_search_policy_is_reapplied_to_merged_shards():
+    from merge_state_search import merge_reports
+
+    reports = [model(i, expire_after=1 if i == 2 else None) for i in range(4)]
+    for report in reports:
+        report["state_search_shard"]["report_context"][
+            "require_complete_state_search"
+        ] = True
+
+    merged = merge_reports(reports)
+
+    assert "complete state-search policy" in merged["verdict"]
+    assert "recovery_state_search.stopped_reason" in merged["verdict"]
+
+
 @pytest.mark.parametrize("field,value", [("firmware_sha256", "a"*64), ("profile_sha256", "b"*64),
                                          ("tardigrade_revision", "c"*40), ("renode_version", "1.16.1"),
                                          ("shard_count", 5)])
