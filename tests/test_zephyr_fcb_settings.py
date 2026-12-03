@@ -326,7 +326,7 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
         self.assertEqual(search.first_cut_mode, "all")
         self.assertEqual(search.max_cuts, 2)
         self.assertEqual(search.max_new_states, 192)
-        self.assertEqual(search.max_wall_time_s, 1500)
+        self.assertEqual(search.max_wall_time_s, 1800)
         self.assertEqual(search.corpus.replay_shard, 0)
         self.assertEqual(search.corpus.seed_chains, ["w[19]", "w[61]"])
         self.assertTrue(search.corpus.error_on_regression)
@@ -528,6 +528,17 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
         self.assertIn('--seed-chain "w[19]"', workflow)
         self.assertIn('--seed-chain "w[61]"', workflow)
         self.assertIn("zephyr-fcb-chain-corpus", workflow)
+        gate_index = workflow.index("- name: Require all shards to pass novelty policy")
+        merge_index = workflow.index("- name: Merge reports and publish guarded corpus deltas")
+        self.assertLess(gate_index, merge_index)
+        publish_section = workflow.split(
+            "- name: Publish corpus for the next scheduled run", 1
+        )[1].split("- name:", 1)[0]
+        self.assertIn("if: success() &&", publish_section)
+        self.assertEqual(
+            workflow.count("- name: Require all shards to pass novelty policy"),
+            1,
+        )
 
     def test_durability_oracle_accepts_clean_and_in_flight_states(self) -> None:
         # 1. Cut before Op 1 completes (Op 1 in flight -> absent at mount: K4 @ seq=12).

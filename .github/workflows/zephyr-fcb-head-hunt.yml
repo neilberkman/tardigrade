@@ -265,6 +265,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Require all shards to pass novelty policy
+        env:
+          SEARCH_RESULT: ${{ needs.search.result }}
+        run: |
+          if [ "${SEARCH_RESULT}" != "success" ]; then
+            echo "One or more state-search shards failed or were cancelled" >&2
+            exit 1
+          fi
+
       - name: Download target and working corpus
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -318,19 +327,9 @@ jobs:
             results/corpus/zephyr-fcb-head-chains.yaml
 
       - name: Publish corpus for the next scheduled run
-        if: always() && hashFiles('results/corpus/zephyr-fcb-head-chains.yaml') != ''
+        if: success() && hashFiles('results/corpus/zephyr-fcb-head-chains.yaml') != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: zephyr-fcb-chain-corpus
           retention-days: 90
           path: results/corpus/zephyr-fcb-head-chains.yaml
-
-      - name: Require all shards to pass novelty policy
-        if: always()
-        env:
-          SEARCH_RESULT: ${{ needs.search.result }}
-        run: |
-          if [ "${SEARCH_RESULT}" != "success" ]; then
-            echo "One or more state-search shards failed or were cancelled" >&2
-            exit 1
-          fi

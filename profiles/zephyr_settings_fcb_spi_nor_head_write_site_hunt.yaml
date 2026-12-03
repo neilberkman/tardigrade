@@ -224,7 +224,7 @@ fault_sweep:
       address_ranges: []
       max_cuts: 2
       max_new_states: 192
-      max_wall_time_s: 1500
+      max_wall_time_s: 1800
       cross_check_every: 8
       corpus:
         path: results/zephyr-fcb-head-chains.yaml
