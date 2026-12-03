@@ -101,6 +101,40 @@ current head `06b50e7c66d2`) is completely covered by `#121749` and `#122446`.
 No observation in our sweeps or two-cut recovery-state searches falls outside
 these two upstream issues.
 
+### 1.4 Scheduled Upstream-Head Novelty Hunt
+
+`.github/workflows/zephyr-fcb-head-hunt.yml` builds the requested public
+Zephyr revision (weekly `main` by default) and runs
+`zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml`. The workflow records
+the resolved Zephyr SHA in both the profile overlay and the audit report.
+
+The search covers all calibrated program and erase operations in `write_site`
+order with four call-context shards. `max-parallel: 1` keeps host memory and
+Renode concurrency bounded while preserving four independent exploration
+budgets. A guarded chain-corpus merge publishes useful recovery paths as a
+90-day artifact; the next successful run restores the newest published corpus
+before exploring the new revision.
+
+The profile uses exact primary finding-code sets and exact current calibration
+first-cut positions for the two documented failures:
+
+- The exact combination of `acknowledged_record_lost_or_stale`,
+  `deleted_key_reappeared`, and `post_recovery_write_failed` identifies the
+  `#121749` active-sector erasure observation in this settings workload.
+- The exact combination of `acknowledged_record_lost_or_stale` and
+  `torn_record_value` identifies the `#122446` erased-CRC collision.
+
+The position checks deliberately fail closed. If upstream moves either write,
+the observation is unclassified until its new trace and call-context evidence
+are reviewed; a broad symptom match cannot silently absorb a new defect.
+The same two points seed the recovery corpus, so successful replay replaces
+their ordinal hints with call-context keys for later builds.
+
+The workflow passes `--fail-on-unclassified-findings`, so either known class
+can remain visible without making the exploratory campaign fail, while any
+new or ambiguous durability finding fails its shard. Zero findings remain a
+valid result when an upstream revision fixes the known issues.
+
 ## 2. Pinned Target Builds (`36940db938a8` and `06b50e7c66d2`) and API Differences
 
 `targets/zephyr_fcb_settings/build_public_targets.sh` builds all four target

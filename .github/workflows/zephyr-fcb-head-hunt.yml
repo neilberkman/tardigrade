@@ -1,0 +1,325 @@
+name: zephyr-fcb-head-hunt
+
+permissions:
+  contents: read
+  actions: read
+
+on:
+  schedule:
+    - cron: "0 9 * * 3"
+  workflow_dispatch:
+    inputs:
+      zephyr_ref:
+        description: Public Zephyr ref to build
+        required: true
+        default: main
+      renode_url:
+        description: Renode archive URL
+        required: true
+        default: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux.tar.gz
+      renode_sha256:
+        description: SHA-256 of the Renode archive
+        required: true
+        default: d47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe
+
+concurrency:
+  group: zephyr-fcb-head-hunt-${{ github.event.inputs.zephyr_ref || 'main' }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    outputs:
+      zephyr_commit: ${{ steps.build.outputs.zephyr_commit }}
+    env:
+      TOOLCHAIN_VERSION: 13.2.1-1.1
+      TOOLCHAIN_URL: https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v13.2.1-1.1/xpack-arm-none-eabi-gcc-13.2.1-1.1-linux-x64.tar.gz
+      TOOLCHAIN_SHA256: 1252a8cafe9237de27a765376697230368eec21db44dc3f1edeb8d838dabd530
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install host dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake curl device-tree-compiler git make \
+            ninja-build python3 python3-pip python3-venv xz-utils
+
+      - name: Install pinned Arm GNU toolchain
+        run: |
+          set -euxo pipefail
+          tarball="${RUNNER_TEMP}/arm-toolchain.tar.gz"
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            "${TOOLCHAIN_URL}" -o "${tarball}"
+          echo "${TOOLCHAIN_SHA256}  ${tarball}" | sha256sum -c -
+          tar -xzf "${tarball}" -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/xpack-arm-none-eabi-gcc-${TOOLCHAIN_VERSION}/bin" \
+            >> "${GITHUB_PATH}"
+
+      - name: Install Zephyr build dependencies
+        run: python3 -m pip install --user -r requirements-oss-build.txt
+
+      - name: Restore the latest published chain corpus
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p results/corpus
+          previous_run="$(gh run list \
+            --workflow zephyr-fcb-head-hunt.yml \
+            --branch "${GITHUB_REF_NAME}" \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId // empty')"
+          if [ -n "${previous_run}" ]; then
+            gh run download "${previous_run}" \
+              --name zephyr-fcb-chain-corpus \
+              --dir results/corpus || true
+          fi
+          if [ ! -s results/corpus/zephyr-fcb-head-chains.yaml ]; then
+            python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from chain_corpus import empty_corpus, write_corpus_atomic
+          write_corpus_atomic(
+              Path("results/corpus/zephyr-fcb-head-chains.yaml"),
+              empty_corpus(),
+          )
+          PY
+          fi
+
+      - name: Build Zephyr FCB current-head targets
+        id: build
+        env:
+          ZEPHYR_REF_INPUT: ${{ inputs.zephyr_ref || 'main' }}
+        run: |
+          set -euxo pipefail
+          ref="$(python3 scripts/action_helpers.py normalize-git-ref \
+            --name zephyr_ref --value "${ZEPHYR_REF_INPUT}")"
+          workspace="${RUNNER_TEMP}/zephyrproject-head"
+          mkdir -p "${workspace}/zephyr"
+          git -C "${workspace}/zephyr" init
+          git -C "${workspace}/zephyr" remote add origin \
+            https://github.com/zephyrproject-rtos/zephyr
+          git -C "${workspace}/zephyr" fetch --depth 1 origin "${ref}"
+          git -C "${workspace}/zephyr" checkout --detach FETCH_HEAD
+          zephyr_commit="$(git -C "${workspace}/zephyr" rev-parse HEAD)"
+          export GNUARMEMB_TOOLCHAIN_PATH="${RUNNER_TEMP}/xpack-arm-none-eabi-gcc-${TOOLCHAIN_VERSION}"
+          HEAD_ZEPHYR_COMMIT="${zephyr_commit}" \
+          HEAD_ZEPHYR_WS="${workspace}" \
+          BUILD_ROOT="${RUNNER_TEMP}/zephyr-fcb-build" \
+          ZEPHYR_FCB_BUILD_SCOPE=head-only \
+          WEST="$(command -v west)" \
+          PYTHON_BIN="$(command -v python3)" \
+            targets/zephyr_fcb_settings/build_public_targets.sh
+          printf '%s\n' "${zephyr_commit}" \
+            > targets/zephyr_fcb_settings/build/zephyr_head_commit.txt
+          echo "zephyr_commit=${zephyr_commit}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload current-head target and working corpus
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zephyr-fcb-head-assets
+          retention-days: 7
+          path: |
+            targets/zephyr_fcb_settings/build/
+            results/corpus/zephyr-fcb-head-chains.yaml
+
+  search:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      RENODE_URL: ${{ inputs.renode_url || 'https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux.tar.gz' }}
+      RENODE_SHA256: ${{ inputs.renode_sha256 || 'd47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe' }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download target and working corpus
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zephyr-fcb-head-assets
+          path: .
+
+      - name: Install .NET for Renode
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install Renode
+        run: |
+          set -euxo pipefail
+          tarball="${RUNNER_TEMP}/renode.tar.gz"
+          python3 scripts/action_helpers.py download-renode \
+            --url "${RENODE_URL}" --sha256 "${RENODE_SHA256}" --output "${tarball}"
+          mkdir -p "${RUNNER_TEMP}/renode"
+          tar -xzf "${tarball}" -C "${RUNNER_TEMP}/renode" --strip-components=1
+          python3 -m pip install --user \
+            -c requirements-renode-constraints.txt \
+            -r "${RUNNER_TEMP}/renode/tests/requirements.txt"
+          echo "${RUNNER_TEMP}/renode" >> "${GITHUB_PATH}"
+
+      - name: Install Python dependencies
+        run: python3 -m pip install --user -r requirements.txt
+
+      - name: Create current-revision shard profile
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          ZEPHYR_COMMIT: ${{ needs.build.outputs.zephyr_commit }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import yaml
+
+          shard = int(os.environ["SHARD_INDEX"])
+          revision = os.environ["ZEPHYR_COMMIT"]
+          overlay = {
+              "base_profile": "../profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml",
+              "name": f"zephyr_settings_fcb_spi_nor_head_write_site_hunt_shard_{shard}",
+              "target_source": {
+                  "name": "zephyr",
+                  "repository": "https://github.com/zephyrproject-rtos/zephyr",
+                  "commit": revision,
+              },
+              "fault_sweep": {
+                  "phase2_fault": {
+                      "state_search": {
+                          "shard_count": 4,
+                          "shard_index": shard,
+                      }
+                  }
+              },
+          }
+          path = Path(f"results/shard-{shard}.profile.yaml")
+          path.parent.mkdir(parents=True, exist_ok=True)
+          path.write_text(yaml.safe_dump(overlay, sort_keys=False), encoding="utf-8")
+          PY
+
+      - name: Search current Zephyr head
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          ZEPHYR_COMMIT: ${{ needs.build.outputs.zephyr_commit }}
+        run: |
+          set -euo pipefail
+          python3 scripts/audit_bootloader.py \
+            --profile "results/shard-${SHARD_INDEX}.profile.yaml" \
+            --renode-test "${RUNNER_TEMP}/renode/renode-test" \
+            --workers 1 \
+            --corpus results/corpus/zephyr-fcb-head-chains.yaml \
+            --results-dir "results/run-${SHARD_INDEX}" \
+            --point-budget-s 300 \
+            --target-revision "${ZEPHYR_COMMIT}" \
+            --fail-on-unclassified-findings \
+            --output "results/shard-${SHARD_INDEX}.json"
+
+      - name: Upload shard evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zephyr-fcb-shard-${{ matrix.shard }}
+          retention-days: 90
+          if-no-files-found: warn
+          path: |
+            results/shard-${{ matrix.shard }}.json
+            results/shard-${{ matrix.shard }}.profile.yaml
+            results/corpus/*.delta.yaml
+            results/run-${{ matrix.shard }}/
+
+  publish:
+    needs: [build, search]
+    if: always()
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download target and working corpus
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zephyr-fcb-head-assets
+          path: .
+
+      - name: Download shard evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: zephyr-fcb-shard-*
+          merge-multiple: true
+          path: results/shards
+
+      - name: Install Python dependencies
+        run: python3 -m pip install --user -r requirements.txt
+
+      - name: Merge reports and publish guarded corpus deltas
+        run: |
+          set -euo pipefail
+          python3 -c 'from tardigrade.cli import main; raise SystemExit(main())' \
+            merge-state-search \
+            --output results/zephyr-fcb-head-merged.json \
+            results/shards/shard-0.json \
+            results/shards/shard-1.json \
+            results/shards/shard-2.json \
+            results/shards/shard-3.json
+          python3 -c 'from tardigrade.cli import main; raise SystemExit(main())' \
+            corpus merge \
+            results/shards/corpus/zephyr-fcb-head-chains.yaml.shard-0.delta.yaml \
+            results/shards/corpus/zephyr-fcb-head-chains.yaml.shard-1.delta.yaml \
+            results/shards/corpus/zephyr-fcb-head-chains.yaml.shard-2.delta.yaml \
+            results/shards/corpus/zephyr-fcb-head-chains.yaml.shard-3.delta.yaml \
+            --working results/corpus/zephyr-fcb-head-chains.yaml \
+            --seed-chain "w[19]" \
+            --seed-chain "w[61]" \
+            --retain-not-found-runs 3 \
+            --max-entries 256 \
+            --summary results/zephyr-fcb-corpus-publish.json \
+            --output results/corpus/zephyr-fcb-head-chains.yaml
+
+      - name: Upload merged campaign evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zephyr-fcb-head-${{ needs.build.outputs.zephyr_commit }}
+          retention-days: 90
+          if-no-files-found: warn
+          path: |
+            results/zephyr-fcb-head-merged.json
+            results/zephyr-fcb-corpus-publish.json
+            results/corpus/zephyr-fcb-head-chains.yaml
+
+      - name: Publish corpus for the next scheduled run
+        if: always() && hashFiles('results/corpus/zephyr-fcb-head-chains.yaml') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zephyr-fcb-chain-corpus
+          retention-days: 90
+          path: results/corpus/zephyr-fcb-head-chains.yaml
+
+      - name: Require all shards to pass novelty policy
+        if: always()
+        env:
+          SEARCH_RESULT: ${{ needs.search.result }}
+        run: |
+          if [ "${SEARCH_RESULT}" != "success" ]; then
+            echo "One or more state-search shards failed or were cancelled" >&2
+            exit 1
+          fi

@@ -5,8 +5,8 @@
 # Reproducibly build the pinned open-source Zephyr targets for Flash Circular
 # Buffer (FCB, subsys/fs/fcb) and the settings subsystem's FCB backend
 # (subsys/settings/src/settings_fcb.c) at both pinned Zephyr v3.7.0
-# (36940db938a8f4a1e919496793ed439850a221c2) and upstream Zephyr head
-# (06b50e7c66d27d519826a49e3c524ed762873cb6):
+# (36940db938a8f4a1e919496793ed439850a221c2) and the configured Zephyr head
+# revision (defaulting to 06b50e7c66d27d519826a49e3c524ed762873cb6):
 #   1. Raw FCB target (append, walk, rotate) on nRF52840 internal NVMC flash0
 #      (0x0000C000, 12 KiB = 3 x 4096 B sectors) and external JEDEC SPI NOR
 #      flash (jedec,spi-nor on spi2 @ 0x40023000, CS# P0.22).
@@ -33,9 +33,17 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 OUT_DIR="${SCRIPT_DIR}/build"
 BUILD_ROOT="${BUILD_ROOT:-/tmp/zf-zephyr-fcb-settings-build}"
 
-PINNED_ZEPHYR_COMMIT="36940db938a8f4a1e919496793ed439850a221c2"
-HEAD_ZEPHYR_COMMIT="06b50e7c66d27d519826a49e3c524ed762873cb6"
+PINNED_ZEPHYR_COMMIT="${PINNED_ZEPHYR_COMMIT:-36940db938a8f4a1e919496793ed439850a221c2}"
+HEAD_ZEPHYR_COMMIT="${HEAD_ZEPHYR_COMMIT:-06b50e7c66d27d519826a49e3c524ed762873cb6}"
 ZEPHYR_REPOSITORY="https://github.com/zephyrproject-rtos/zephyr"
+ZEPHYR_FCB_BUILD_SCOPE="${ZEPHYR_FCB_BUILD_SCOPE:-all}"
+case "${ZEPHYR_FCB_BUILD_SCOPE}" in
+    all|head-only) ;;
+    *)
+        echo "ERROR: ZEPHYR_FCB_BUILD_SCOPE must be 'all' or 'head-only'" >&2
+        exit 1
+        ;;
+esac
 
 ZEPHYR_WS="${ZEPHYR_WS:-${BUILD_ROOT}/zephyrproject}"
 HEAD_ZEPHYR_WS="${HEAD_ZEPHYR_WS:-${BUILD_ROOT}/zephyrproject-head}"
@@ -113,7 +121,9 @@ mkdir -p "${OUT_DIR}" "${BUILD_ROOT}"
 WEST_MANIFEST="${BUILD_ROOT}/west-manifest.freeze.yml"
 HEAD_WEST_MANIFEST="${BUILD_ROOT}/west-manifest-head.freeze.yml"
 
-prepare_zephyr_ws "${ZEPHYR_WS}" "${PINNED_ZEPHYR_COMMIT}" "${WEST_MANIFEST}"
+if [[ "${ZEPHYR_FCB_BUILD_SCOPE}" == "all" ]]; then
+    prepare_zephyr_ws "${ZEPHYR_WS}" "${PINNED_ZEPHYR_COMMIT}" "${WEST_MANIFEST}"
+fi
 prepare_zephyr_ws "${HEAD_ZEPHYR_WS}" "${HEAD_ZEPHYR_COMMIT}" "${HEAD_WEST_MANIFEST}"
 
 build_four_targets() {
@@ -197,11 +207,15 @@ build_four_targets() {
     "${STRIP_BIN}" -g "${OUT_DIR}/zephyr_settings_fcb_spi_nor${suffix}.elf"
 }
 
-build_four_targets "${ZEPHYR_WS}" ""
+if [[ "${ZEPHYR_FCB_BUILD_SCOPE}" == "all" ]]; then
+    build_four_targets "${ZEPHYR_WS}" ""
+fi
 build_four_targets "${HEAD_ZEPHYR_WS}" "_head"
 
 echo "[build] Generating deterministic pre-cut seed images and provenance manifest..."
-cp "${WEST_MANIFEST}" "${OUT_DIR}/west-manifest.freeze.yml"
+if [[ "${ZEPHYR_FCB_BUILD_SCOPE}" == "all" ]]; then
+    cp "${WEST_MANIFEST}" "${OUT_DIR}/west-manifest.freeze.yml"
+fi
 cp "${HEAD_WEST_MANIFEST}" "${OUT_DIR}/west-manifest-head.freeze.yml"
 "${PYTHON_BIN}" - "${OUT_DIR}" "${PINNED_ZEPHYR_COMMIT}" "${HEAD_ZEPHYR_COMMIT}" <<'PY'
 import hashlib
@@ -214,6 +228,8 @@ from pathlib import Path
 out_dir = Path(sys.argv[1])
 zephyr_commit = sys.argv[2]
 head_zephyr_commit = sys.argv[3]
+known_head_zephyr_commit = "06b50e7c66d27d519826a49e3c524ed762873cb6"
+known_head = head_zephyr_commit == known_head_zephyr_commit
 
 SECTOR_SIZE = 4096
 FCB_RAW_MAGIC = 0x46434231
@@ -475,11 +491,14 @@ elf_issues = {
     "zephyr_fcb_raw_spi_nor.elf": ["#121749"],
     "zephyr_settings_fcb_internal.elf": ["#121749"],
     "zephyr_settings_fcb_spi_nor.elf": ["#121749", "#122446"],
-    "zephyr_fcb_raw_internal_head.elf": ["#121749"],
-    "zephyr_fcb_raw_spi_nor_head.elf": ["#121749"],
-    "zephyr_settings_fcb_internal_head.elf": ["#121749"],
-    "zephyr_settings_fcb_spi_nor_head.elf": ["#121749", "#122446"],
 }
+if known_head:
+    elf_issues.update({
+        "zephyr_fcb_raw_internal_head.elf": ["#121749"],
+        "zephyr_fcb_raw_spi_nor_head.elf": ["#121749"],
+        "zephyr_settings_fcb_internal_head.elf": ["#121749"],
+        "zephyr_settings_fcb_spi_nor_head.elf": ["#121749", "#122446"],
+    })
 
 artifacts = {}
 for name in (*elf_commits.keys(), *seed_files.keys()):
@@ -490,8 +509,16 @@ for name in (*elf_commits.keys(), *seed_files.keys()):
     }
     if name in elf_commits:
         entry["zephyr_commit"] = elf_commits[name]
+    if name in elf_issues:
         entry["reproduces_upstream_issues"] = elf_issues[name]
     artifacts[name] = entry
+
+head_source = {
+    "repository": "https://github.com/zephyrproject-rtos/zephyr",
+    "commit": head_zephyr_commit,
+}
+if known_head:
+    head_source["version"] = "v4.5.99"
 
 provenance = {
     "board": "nrf52840dk/nrf52840",
@@ -501,11 +528,7 @@ provenance = {
             "commit": zephyr_commit,
             "version": "v3.7.0",
         },
-        "zephyr_head": {
-            "repository": "https://github.com/zephyrproject-rtos/zephyr",
-            "commit": head_zephyr_commit,
-            "version": "v4.5.99",
-        },
+        "zephyr_head": head_source,
     },
     "upstream_issues": {
         "#121749": {
@@ -539,11 +562,11 @@ provenance = {
             ),
         },
     },
-    "api_differences_at_head": [
+    "api_differences_at_head": ([
         "No application source changes were required between 36940db938a8 (v3.7.0) and 06b50e7c66d2 (v4.5.99 head); both fcb_raw/src/main.c and settings_fcb/src/main.c compile unchanged.",
         "In include/zephyr/fs/fcb.h, struct fcb field f_sector_cnt widened from uint8_t to uint16_t.",
         "In subsys/fs/fcb/fcb.c, commit f15889378791 (issue #111886) changed fcb_sector_hdr_init() to write a 16-byte WRITE_ALIGNMENT_BUFFER_SIZE union padded with f_erase_value (0xFF) instead of an 8-byte struct fcb_disk_area, adding two 4-byte 0xFFFFFFFF padding writes (+0x008 and +0x00C) per sector header initialization.",
-    ],
+    ] if known_head else []),
     "west_manifest": {
         "file": "west-manifest.freeze.yml",
         "sha256": hashlib.sha256((out_dir / "west-manifest.freeze.yml").read_bytes()).hexdigest(),
@@ -557,4 +580,4 @@ provenance = {
 (out_dir / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
 PY
 
-echo "[build] All Zephyr FCB and settings-on-FCB targets (v3.7.0 and head) built successfully in ${OUT_DIR}"
+echo "[build] Requested Zephyr FCB and settings-on-FCB targets built successfully in ${OUT_DIR}"

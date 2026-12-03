@@ -1,0 +1,63 @@
+base_profile: zephyr_settings_fcb_spi_nor_head_state_search.yaml
+name: zephyr_settings_fcb_spi_nor_head_write_site_hunt
+description: >
+  Exploratory current-head Zephyr settings-on-FCB recovery search on external
+  SPI NOR. The campaign covers every calibrated program and erase operation in
+  write-site order, carries useful two-cut chains across upstream revisions,
+  treats the documented #121749 active-sector-erasure and #122446 erased-CRC
+  failures as known, and leaves every other durability finding unclassified so
+  CI can fail on novel behavior.
+
+known_findings:
+  zephyr_121749_active_sector_erasure:
+    exactly_finding_codes:
+      - acknowledged_record_lost_or_stale
+      - deleted_key_reappeared
+      - post_recovery_write_failed
+    none_finding_codes: [torn_record_value]
+    cut_chain:
+      length: [1, 2]
+      positions:
+        0:
+          operation_kind: program
+          ranges: [{ start: 19, end: 19 }]
+  zephyr_122446_erased_crc_collision:
+    exactly_finding_codes:
+      - acknowledged_record_lost_or_stale
+      - torn_record_value
+    none_finding_codes: [deleted_key_reappeared, post_recovery_write_failed]
+    cut_chain:
+      length: [1, 2]
+      positions:
+        0:
+          operation_kind: program
+          ranges: [{ start: 61, end: 61 }]
+
+fault_sweep:
+  phase2_fault:
+    state_search:
+      order: write_site
+      shard_partition: call_context
+      first_cuts:
+        mode: all
+        ranges: []
+      address_ranges: []
+      max_cuts: 2
+      max_new_states: 64
+      max_wall_time_s: 1200
+      cross_check_every: 8
+      corpus:
+        path: results/zephyr-fcb-head-chains.yaml
+        seed_chains: ["w[19]", "w[61]"]
+        replay_shard: 0
+        replay_max_entries: 32
+        replay_max_wall_time_s: 300
+        retain_not_found_runs: 3
+        max_entries: 256
+        error_on_regression: true
+        error_on_different_failure: false
+
+expect:
+  mode: exploratory
+  control_outcome: success
+  should_find_issues: false

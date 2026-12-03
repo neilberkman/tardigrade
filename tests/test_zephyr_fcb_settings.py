@@ -22,6 +22,7 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from audit_report import summarize_known_findings  # noqa: E402
 from fault_inject import FaultResult  # noqa: E402
 from invariants import resolve_invariants, run_invariants  # noqa: E402
 from profile_loader import load_profile  # noqa: E402
@@ -118,6 +119,11 @@ class TestZephyrFcbSettingsTargetsAndSeeds(unittest.TestCase):
         self.assertIn('"${WEST}" init', script)
         self.assertIn('"${WEST}" manifest --freeze --active-only', script)
         self.assertIn("refusing unverifiable source provenance", script)
+        self.assertIn('HEAD_ZEPHYR_COMMIT="${HEAD_ZEPHYR_COMMIT:-', script)
+        self.assertIn('ZEPHYR_FCB_BUILD_SCOPE="${ZEPHYR_FCB_BUILD_SCOPE:-all}"', script)
+        self.assertIn('all|head-only)', script)
+        self.assertIn("if known_head:", script)
+        self.assertIn("if name in elf_issues:", script)
 
         provenance = json.loads((self.build_dir / "provenance.json").read_text(encoding="utf-8"))
         self.assertEqual(provenance["board"], "nrf52840dk/nrf52840")
@@ -270,6 +276,7 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
         "zephyr_settings_fcb_spi_nor_head_ordinary_sweep.yaml": ("spiNor", True, HEAD_ZEPHYR_COMMIT, ("#122446",)),
         "zephyr_settings_fcb_spi_nor_head_compaction_sweep.yaml": ("spiNor", True, HEAD_ZEPHYR_COMMIT, ("#121749", "#122446")),
         "zephyr_settings_fcb_spi_nor_head_state_search.yaml": ("spiNor", True, HEAD_ZEPHYR_COMMIT, ("#121749",)),
+        "zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml": ("spiNor", False, HEAD_ZEPHYR_COMMIT, ("#121749", "#122446")),
     }
 
     def test_all_fcb_and_settings_profiles_load_strict(self) -> None:
@@ -299,6 +306,105 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
                             f"{filename} boundary {seq_key}={val!r} should use kind-qualified w[N]",
                         )
                         self.assertEqual(parse_ack_boundary(val)[0], "program")
+
+    def test_head_write_site_hunt_classifies_known_issues_and_leaves_novel_findings(self) -> None:
+        profile = load_profile(
+            ROOT / "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml",
+            strict=True,
+        )
+        search = profile.fault_sweep.phase2_fault.state_search
+        self.assertEqual(profile.expect.mode, "exploratory")
+        self.assertFalse(profile.expect.should_find_issues)
+        self.assertEqual(search.order, "write_site")
+        self.assertEqual(search.shard_partition, "call_context")
+        self.assertEqual(search.first_cut_mode, "all")
+        self.assertEqual(search.max_cuts, 2)
+        self.assertEqual(search.corpus.replay_shard, 0)
+        self.assertEqual(search.corpus.seed_chains, ["w[19]", "w[61]"])
+        self.assertTrue(search.corpus.error_on_regression)
+
+        def finding(point: int, state: str, codes: list[str]) -> dict:
+            return {
+                "point_id": f"rs:{point}",
+                "state_identity": state,
+                "finding_codes": codes,
+                "recovery_state_search": {
+                    "chain": {
+                        "cuts": [
+                            {
+                                "operation": "program",
+                                "operation_index": point,
+                            }
+                        ]
+                    }
+                },
+            }
+
+        rows = [
+            finding(
+                19,
+                "state-121749",
+                [
+                    "acknowledged_record_lost_or_stale",
+                    "deleted_key_reappeared",
+                    "post_recovery_write_failed",
+                ],
+            ),
+            finding(
+                61,
+                "state-122446",
+                ["acknowledged_record_lost_or_stale", "torn_record_value"],
+            ),
+            finding(62, "state-novel", ["recovery_mount_failed"]),
+            {
+                "point_id": "rs:60",
+                "state_identity": "state-wrong-cut",
+                "finding_codes": ["acknowledged_record_lost_or_stale"],
+                "recovery_state_search": {
+                    "chain": {
+                        "cuts": [
+                            {"operation": "program", "operation_index": 60}
+                        ]
+                    }
+                },
+            },
+        ]
+        failures = [
+            {"point_id": row["point_id"], "state_identity": row["state_identity"]}
+            for row in rows
+        ]
+        summary = summarize_known_findings(rows, failures, profile.known_findings)
+        self.assertEqual(
+            summary["counts"],
+            {
+                "zephyr_121749_active_sector_erasure": 1,
+                "zephyr_122446_erased_crc_collision": 1,
+            },
+        )
+        self.assertEqual(summary["unclassified"], 2)
+        self.assertEqual(
+            {item["state"] for item in summary["unclassified_states"]},
+            {"state-novel", "state-wrong-cut"},
+        )
+
+    def test_head_hunt_workflow_builds_and_shards_current_revision(self) -> None:
+        workflow = (
+            ROOT / ".github/workflows/zephyr-fcb-head-hunt.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn('cron: "0 9 * * 3"', workflow)
+        self.assertIn("ZEPHYR_FCB_BUILD_SCOPE=head-only", workflow)
+        overlay_base = "../profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml"
+        self.assertIn(f'"base_profile": "{overlay_base}"', workflow)
+        self.assertTrue((ROOT / "results" / overlay_base).resolve().is_file())
+        self.assertIn("--target-revision", workflow)
+        self.assertIn("--fail-on-unclassified-findings", workflow)
+        self.assertIn("max-parallel: 1", workflow)
+        self.assertIn("shard: [0, 1, 2, 3]", workflow)
+        self.assertIn("corpus merge", workflow)
+        self.assertIn("--working results/corpus/zephyr-fcb-head-chains.yaml", workflow)
+        self.assertIn('--seed-chain "w[19]"', workflow)
+        self.assertIn('--seed-chain "w[61]"', workflow)
+        self.assertIn("zephyr-fcb-chain-corpus", workflow)
 
     def test_durability_oracle_accepts_clean_and_in_flight_states(self) -> None:
         # 1. Cut before Op 1 completes (Op 1 in flight -> absent at mount: K4 @ seq=12).
