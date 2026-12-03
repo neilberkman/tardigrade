@@ -349,6 +349,49 @@ class BootstrapMcubootMatrixAssetsScriptTests(unittest.TestCase):
                         asset,
                     )
 
+    def test_best_first_head_assets_retain_and_preflight_function_dwarf(self) -> None:
+        head_matrix = HEAD_MATRIX_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("move_nrf52|scratch_nrf52|offset_nrf52", head_matrix)
+        self.assertIn("debug_cmake=(-DCONFIG_DEBUG_INFO=y)", head_matrix)
+        self.assertIn(
+            'python3 "${SCRIPT_DIR}/chain_corpus_symbols.py" "${out_elf}" </dev/null',
+            head_matrix,
+        )
+        self.assertRegex(
+            head_matrix,
+            re.compile(
+                r'if \[\[ "\$\{chain_corpus_asset\}" == "true" \]\]; then[\s\S]*?'
+                r'chain_corpus_symbols\.py[\s\S]*?else[\s\S]*?'
+                r'"\$\{STRIP_BIN\}" -g "\$\{out_elf\}"'
+            ),
+        )
+
+        workflow = yaml.safe_load(
+            (ROOT / ".github" / "workflows" / "mcuboot-head-zero-day.yml").read_text(
+                encoding="utf-8"
+            )
+        )
+        steps = workflow["jobs"]["build"]["steps"]
+        preflight_index = next(
+            index
+            for index, step in enumerate(steps)
+            if step.get("name") == "Preflight deep-search DWARF assets"
+        )
+        upload_index = next(
+            index
+            for index, step in enumerate(steps)
+            if step.get("name") == "Upload current-head assets"
+        )
+        self.assertLess(preflight_index, upload_index)
+        preflight = steps[preflight_index]["run"]
+        for algorithm in ("move", "scratch", "offset"):
+            self.assertIn(
+                f"oss_mcuboot_head_{algorithm}_nrf52.elf",
+                preflight,
+            )
+        self.assertIn("scripts/chain_corpus_symbols.py", preflight)
+        self.assertIn("</dev/null", preflight)
+
     def test_upgrade_differential_profiles_hash_exec_slot(self) -> None:
         for relpath in PR_DIFFERENTIAL_PROFILES:
             with self.subTest(profile=relpath):

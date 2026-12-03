@@ -106,6 +106,17 @@ jobs:
           echo "mcuboot_commit=${mcuboot_commit}" >> "${GITHUB_OUTPUT}"
           echo "zephyr_commit=${zephyr_commit}" >> "${GITHUB_OUTPUT}"
 
+      - name: Preflight deep-search DWARF assets
+        run: |
+          set -euo pipefail
+          for elf in \
+            results/oss_validation/assets/oss_mcuboot_head_move_nrf52.elf \
+            results/oss_validation/assets/oss_mcuboot_head_scratch_nrf52.elf \
+            results/oss_validation/assets/oss_mcuboot_head_offset_nrf52.elf
+          do
+            python3 scripts/chain_corpus_symbols.py "${elf}" </dev/null
+          done
+
       - name: Upload current-head assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
