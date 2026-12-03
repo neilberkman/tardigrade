@@ -77,18 +77,39 @@ By default, `--quick` selects up to three representative points independently
 for each enabled fault family or selector, so mixed campaigns can run more
 than three points. If it passes, drop `--quick` for the full configured sweep.
 
+### Separate symbol and debug ELF
+
+`bootloader.elf` is always the only ELF loaded into the emulated machine. When
+the persistent application is linked separately from a first-stage loader, set
+top-level `symbols_elf` to the application ELF:
+
+```yaml
+bootloader:
+  elf: loader.elf
+  entry: 0x08000000
+symbols_elf: app.elf
+```
+
+Tardigrade then uses `app.elf` for chain-key naming, write-site naming,
+recovery-coverage symbols, DWARF and code bytes, and runtime symbol lookups.
+Runtime lookup checks `symbols_elf` first and then `bootloader.elf`. Recovery
+resets still reload only `bootloader.elf`, so interrupted slot contents are not
+overwritten. Omitting `symbols_elf` preserves the original behavior.
+
 ### Precise write-trace activation
 
 Backends that expose `TrackingStartAddress` can defer campaign tracking until a
 known instruction address, avoiding instrumentation of unrelated boot-time
 writes.
-Set `fault_sweep.tracking_start_address` to a 32-bit instruction address; the
-default `0` preserves tracing from reset. If a nonzero address is configured
+Set `fault_sweep.tracking_start_address` to a 32-bit instruction address, or
+set `tracking_start_symbol` to resolve a function from `symbols_elf` (falling
+back to `bootloader.elf`). The forms are mutually exclusive. The default `0`
+preserves tracing from reset. If a nonzero address is configured
 for a backend without this capability, the runtime fails clearly.
 
 ```yaml
 fault_sweep:
-  tracking_start_address: 0x08001000
+  tracking_start_symbol: operation_begin
 ```
 
 Before activation, reads and writes retain normal persistent-memory behavior,
@@ -101,7 +122,8 @@ boundary retain the prior always-active behavior.
 For recovery-state searches and explicit phase-two pairs or chains, set
 `fault_sweep.recovery_tracking_start_address` to `reset` (or `0`) to count
 from the first instruction after a cut, or to an instruction address to wait
-for a different recovery boundary.
+for a different recovery boundary. `recovery_tracking_start_symbol` is the
+mutually exclusive symbolic form.
 
 ```yaml
 fault_sweep:
@@ -1059,7 +1081,11 @@ fault_sweep:
     success_criteria: true
 ```
 
-`address` stops when that halfword-aligned CPU address is reached.
+`address` stops when that halfword-aligned CPU address is reached. Use `symbol`
+instead of `address` to resolve the boundary from the configured symbol source
+at profile load. Symbol values have their Thumb bit cleared; missing or
+duplicated definitions are refused. Reports preserve both the symbol and
+resolved address.
 `success_criteria: true` stops when the configured success checks are first
 observed at the runtime polling boundary. The completed operation that caused
 the observation remains in the count and trace, and the calibration result
@@ -3103,13 +3129,23 @@ rejected):
 | Key | Default | Description |
 | --- | --- | --- |
 | `enabled` | `false` when mapping is omitted; `true` when mapping is present | Enables static scope resolution and per-boot coverage recording. Requires `fault_sweep.mode: runtime` and effective `evaluation_mode: execute`. |
-| `functions` | `[]` | List of non-empty function symbol queries matched against `.symtab` `STT_FUNC` entries in `bootloader.elf`. |
-| `source_files` | `[]` | List of non-empty source-file queries matched against DWARF `.debug_line` entries in `bootloader.elf`. |
+| `functions` | `[]` | List of non-empty function queries matched against ordinary and inlined functions in the symbol source (`symbols_elf` when set, otherwise `bootloader.elf`). |
+| `function_match` | `"substring"` | Non-glob matching policy. `"substring"` preserves compatible contains matching; `"exact"` selects only the exact name or compiler clones with that clone-stripped base. |
+| `source_files` | `[]` | List of non-empty source-file queries matched against DWARF `.debug_line` entries in the symbol source. |
 | `address_ranges` | `[]` | List of `{start: <int>, end: <int>}` inclusive bus-address mappings (`0 <= start <= end <= 0xFFFFFFFF`). |
 | `mechanism` | `"auto"` | Collection mechanism: `"auto"`, `"oneshot_address_hooks"`, `"block_begin_hook"`, or `"execution_tracing"`. `"auto"` keeps the first of `block_begin_hook`, `oneshot_address_hooks`, `execution_tracing` whose recorded boot matches an unrecorded one; see the mechanism table below. |
 
 When `recovery_coverage` is enabled, at least one of `functions`,
 `source_files`, or `address_ranges` must be non-empty.
+
+Resolved coverage and state-search JSON stays in the compatible
+`RECOVERY_COVERAGE_B64` and `PHASE2_STATE_SEARCH_B64` Robot variables through
+64 KiB. Above that threshold the runner writes a versioned, length- and
+SHA-256-verified envelope inside the point's run directory and passes
+`RECOVERY_COVERAGE_FILE` or `PHASE2_STATE_SEARCH_FILE`. The runtime verifies
+the file before the first boot and fails with the file-variable name when it
+is missing, malformed, or truncated. This transport does not alter the JSON
+payload.
 
 Under `fault_sweep.phase2_fault.state_search`:
 
@@ -3124,7 +3160,7 @@ Under `fault_sweep.phase2_fault.state_search`:
 configured selectors into half-open Thumb code intervals, in-scope functions,
 basic blocks, and optional DWARF source lines at profile load time:
 
-- **Function queries (`functions`)**: Requires `bootloader.elf` with `STT_FUNC`
+- **Function queries (`functions`)**: Requires the symbol source with `STT_FUNC`
   symbols in `.symtab`. Each defined `STT_FUNC` symbol's entry address has bit 0
   cleared (`st_value & ~1`); if `st_size == 0`, the symbol's end address is
   inferred from the next higher function symbol's start address. Compiler clone
@@ -3137,6 +3173,12 @@ basic blocks, and optional DWARF source lines at profile load time:
   Whenever a symbol matches, all ELF functions sharing the same clone-stripped
   base name are included. Every query must match at least one symbol or profile
   loading fails and lists available function symbols.
+- **Inline functions**: `DW_TAG_inlined_subroutine` ranges are resolved through
+  their name or abstract origin and participate in the same query policy.
+- **Code bounds**: symbol, inline, and line-table spans outside executable
+  `PT_LOAD` segments are discarded. The scope reports discarded symbol and
+  line-span counts under `dropped_out_of_code`, preventing linker tombstones
+  from placing hooks in unrelated memory.
 - **Source-file queries (`source_files`)**: Requires `bootloader.elf` with DWARF
   `.debug_line` information (refused if `.debug_line` is absent). DWARF file
   paths are normalized with forward slashes relative to the repository root or

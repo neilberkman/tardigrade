@@ -6,9 +6,11 @@ invoking renode-test, running fault-point batches, and calibration logic.
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import datetime as dt
 import json
+import hashlib
 import math
 import os
 import signal
@@ -39,6 +41,43 @@ CALIBRATION_INCOMPLETE_PREFIXES = (
     "no_boot_stall(",
     "op_trace_limit",
 )
+
+LARGE_RUNTIME_PAYLOAD_THRESHOLD = 64 * 1024
+_FILE_TRANSPORT_PAYLOADS = {
+    "PHASE2_STATE_SEARCH_B64": "PHASE2_STATE_SEARCH_FILE",
+    "RECOVERY_COVERAGE_B64": "RECOVERY_COVERAGE_FILE",
+}
+
+
+def externalize_large_runtime_payloads(
+    robot_vars: List[str], run_dir: Path
+) -> List[str]:
+    """Move oversized JSON payloads out of argv and into verified files."""
+    output: List[str] = []
+    run_dir.mkdir(parents=True, exist_ok=True)
+    for raw in robot_vars:
+        key, separator, value = str(raw).partition(":")
+        file_key = _FILE_TRANSPORT_PAYLOADS.get(key)
+        if not separator or file_key is None or len(value) <= LARGE_RUNTIME_PAYLOAD_THRESHOLD:
+            output.append(raw)
+            continue
+        try:
+            decoded = base64.b64decode(value, validate=True)
+        except Exception as exc:
+            raise ValueError("{} is not valid base64: {}".format(key, exc)) from exc
+        envelope = {
+            "format": "tardigrade-runtime-payload-v1",
+            "payload_b64": value,
+            "payload_bytes": len(decoded),
+            "sha256": hashlib.sha256(decoded).hexdigest(),
+        }
+        payload_path = run_dir / (key.lower() + ".json")
+        payload_path.write_text(
+            json.dumps(envelope, sort_keys=True, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        output.append("{}:{}".format(file_key, payload_path))
+    return output
 
 
 def _progress(message: str) -> None:
@@ -1032,6 +1071,8 @@ def run_single_point(
     if robot_timeout_override_m is not None:
         single_point_timeout_m = max(single_point_timeout_m, robot_timeout_override_m)
 
+    robot_vars = externalize_large_runtime_payloads(robot_vars, point_dir)
+
     cmd = [
         renode_test,
         "--renode-config", str(renode_config),
@@ -1532,6 +1573,7 @@ def run_batch(
         if variables.get("STATE_SEARCH_PARTIAL_REPORT"):
             partial = Path(variables["STATE_SEARCH_PARTIAL_REPORT"])
         had_checkpoint = checkpoint is not None and checkpoint.exists()
+    robot_vars = externalize_large_runtime_payloads(robot_vars, batch_dir)
     cmd = [
         renode_test,
         "--renode-config", str(renode_config),

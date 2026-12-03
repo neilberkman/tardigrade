@@ -1558,19 +1558,62 @@ def _verify_recovery_marker_cleared():
 
 # Read monitor variables.
 result_file = str(monitor.GetVariable('result_file'))
-phase2_state_search_raw = get_optional_var('phase2_state_search_b64', '').strip()
-phase2_state_search = None
-if phase2_state_search_raw:
-    try:
-        phase2_state_search = json.loads(
-            base64.b64decode(phase2_state_search_raw).decode('utf-8')
-        )
-    except Exception as exc:
+
+def _load_runtime_json_payload(b64_variable, file_variable, label):
+    inline_value = get_optional_var(b64_variable, '').strip()
+    file_name = get_optional_var(file_variable, '').strip()
+    if inline_value and file_name:
         raise RuntimeError(
-            'phase2 state search configuration is malformed: {}'.format(exc)
+            '{}: {} and {} are mutually exclusive'.format(
+                label, b64_variable, file_variable
+            )
         )
-    if not isinstance(phase2_state_search, dict):
-        raise RuntimeError('phase2 state search configuration must be a mapping')
+    if not inline_value and not file_name:
+        return None
+    if file_name:
+        try:
+            with open(file_name, 'r') as stream:
+                envelope = json.load(stream)
+        except Exception as exc:
+            raise RuntimeError(
+                '{} is missing, truncated, or malformed: {}'.format(
+                    file_variable, exc
+                )
+            )
+        if not isinstance(envelope, dict) or envelope.get('format') != 'tardigrade-runtime-payload-v1':
+            raise RuntimeError(
+                '{} has an unsupported or missing format'.format(file_variable)
+            )
+        try:
+            inline_value = str(envelope['payload_b64'])
+            expected_size = int(envelope['payload_bytes'])
+            expected_digest = str(envelope['sha256']).lower()
+            decoded = base64.b64decode(inline_value)
+        except Exception as exc:
+            raise RuntimeError(
+                '{} is truncated or malformed: {}'.format(file_variable, exc)
+            )
+        if len(decoded) != expected_size or hashlib.sha256(decoded).hexdigest() != expected_digest:
+            raise RuntimeError(
+                '{} is truncated or failed its digest check'.format(file_variable)
+            )
+    else:
+        try:
+            decoded = base64.b64decode(inline_value)
+        except Exception as exc:
+            raise RuntimeError('{} is malformed: {}'.format(b64_variable, exc))
+    try:
+        payload = json.loads(decoded.decode('utf-8'))
+    except Exception as exc:
+        raise RuntimeError('{} configuration is malformed: {}'.format(label, exc))
+    if not isinstance(payload, dict):
+        raise RuntimeError('{} configuration must be a mapping'.format(label))
+    return payload
+
+
+phase2_state_search = _load_runtime_json_payload(
+    'phase2_state_search_b64', 'phase2_state_search_file', 'phase2 state search'
+)
 
 chain_corpus_file = get_optional_var('chain_corpus_file', '').strip()
 chain_corpus = None
@@ -1600,19 +1643,9 @@ if chain_corpus_symbol_command_raw:
         raise RuntimeError('chain corpus symbol command is malformed: {}'.format(exc))
     if not isinstance(chain_corpus_symbol_command, list) or len(chain_corpus_symbol_command) != 3:
         raise RuntimeError('chain corpus symbol command must contain Python, helper, and ELF paths')
-recovery_coverage_raw = get_optional_var('recovery_coverage_b64', '').strip()
-recovery_coverage_config = None
-if recovery_coverage_raw:
-    try:
-        recovery_coverage_config = json.loads(
-            base64.b64decode(recovery_coverage_raw).decode('utf-8')
-        )
-    except Exception as exc:
-        raise RuntimeError(
-            'recovery coverage configuration is malformed: {}'.format(exc)
-        )
-    if not isinstance(recovery_coverage_config, dict):
-        raise RuntimeError('recovery coverage configuration must be a mapping')
+recovery_coverage_config = _load_runtime_json_payload(
+    'recovery_coverage_b64', 'recovery_coverage_file', 'recovery coverage'
+)
 _control_recovery_coverage_pcs = set()
 _in_live_cross_check = False
 _recovery_coverage_suppressed = False
@@ -3577,16 +3610,21 @@ def disarm_vtor_watchpoint():
 # and is also applied defensively after restores that use another baseline.
 # ---------------------------------------------------------------------------
 _bootloader_elf_path = str(monitor.GetVariable('bootloader_elf')).strip()
+_symbols_elf_path = get_optional_var('symbols_elf', '').strip()
 _nm_lines = None
+_nm_source_lines = None
 _nm_symbol_ranges = None
 
-def _load_elf_nm_lines():
-    global _nm_lines
-    if _nm_lines is not None:
-        return _nm_lines
+def _load_elf_nm_sources():
+    global _nm_source_lines, _nm_lines
+    if _nm_source_lines is not None:
+        return _nm_source_lines
+    _nm_source_lines = []
     _nm_lines = []
-    if not _bootloader_elf_path:
-        return _nm_lines
+    source_paths = []
+    for source_path in (_symbols_elf_path, _bootloader_elf_path):
+        if source_path and source_path not in source_paths:
+            source_paths.append(source_path)
     try:
         import subprocess as _sp
         import shutil as _shutil
@@ -3602,26 +3640,36 @@ def _load_elf_nm_lines():
                     _nm_candidates.append(_resolved)
             if _name not in _nm_candidates:
                 _nm_candidates.append(_name)
-        for _nm_bin in _nm_candidates:
-            try:
-                _nm_proc = _sp.Popen([_nm_bin, _bootloader_elf_path], stdout=_sp.PIPE, stderr=_sp.PIPE)
-            except Exception as _launch_err:
-                log('elf_symbols: could not launch {} ({})'.format(_nm_bin, _launch_err))
-                continue
-            _nm_stdout, _ = _nm_proc.communicate()
-            _nm_proc.wait()
-            if hasattr(_nm_stdout, 'decode'):
-                _nm_stdout = _nm_stdout.decode('utf-8', errors='replace')
-            _nm_rc = _nm_proc.returncode
-            if _nm_rc is None:
-                _nm_rc = 0 if _nm_stdout else 1
-            if _nm_rc == 0:
-                _nm_lines = _nm_stdout.splitlines()
-                log('elf_symbols: parsed {} symbols from ELF via {}'.format(len(_nm_lines), _nm_bin))
-                break
-            log('elf_symbols: {} failed (rc={}), trying next symbol resolver'.format(_nm_bin, _nm_rc))
+        for _source_path in source_paths:
+            _source_lines = []
+            for _nm_bin in _nm_candidates:
+                try:
+                    _nm_proc = _sp.Popen([_nm_bin, _source_path], stdout=_sp.PIPE, stderr=_sp.PIPE)
+                except Exception as _launch_err:
+                    log('elf_symbols: could not launch {} ({})'.format(_nm_bin, _launch_err))
+                    continue
+                _nm_stdout, _ = _nm_proc.communicate()
+                _nm_proc.wait()
+                if hasattr(_nm_stdout, 'decode'):
+                    _nm_stdout = _nm_stdout.decode('utf-8', errors='replace')
+                _nm_rc = _nm_proc.returncode
+                if _nm_rc is None:
+                    _nm_rc = 0 if _nm_stdout else 1
+                if _nm_rc == 0:
+                    _source_lines = _nm_stdout.splitlines()
+                    log('elf_symbols: parsed {} symbols from {} via {}'.format(len(_source_lines), _source_path, _nm_bin))
+                    break
+                log('elf_symbols: {} failed (rc={}), trying next symbol resolver'.format(_nm_bin, _nm_rc))
+                log('elf_symbols: failed source was {}'.format(_source_path))
+            _nm_source_lines.append((_source_path, _source_lines))
+            _nm_lines.extend(_source_lines)
     except Exception as _e:
         log('elf_symbols: nm not available ({}), falling back to single-match symbol lookup'.format(_e))
+    return _nm_source_lines
+
+
+def _load_elf_nm_lines():
+    _load_elf_nm_sources()
     return _nm_lines
 
 
@@ -3710,47 +3758,43 @@ def _is_glob_pattern(query):
     return False
 
 def _resolve_elf_symbol_addresses(sym_name):
-    found_addrs = set()
-    nm_lines = _load_elf_nm_lines()
+    nm_sources = _load_elf_nm_sources()
     is_glob = _is_glob_pattern(sym_name)
-    if is_glob:
-        import fnmatch as _fnmatch
+    for source_path, nm_lines in nm_sources:
+        found_addrs = set()
+        if is_glob:
+            import fnmatch as _fnmatch
         for line in nm_lines:
             parts = line.strip().split()
-            if len(parts) >= 3 and _fnmatch.fnmatch(parts[2], sym_name):
+            if len(parts) < 3:
+                continue
+            if (is_glob and _fnmatch.fnmatch(parts[2], sym_name)) or (
+                not is_glob and parts[2] == sym_name
+            ):
                 try:
                     found_addrs.add(int(parts[0], 16) & ~1)
                 except ValueError:
                     continue
         if found_addrs:
-            log('elf_symbols: glob {!r} matched {} address(es)'.format(sym_name, len(found_addrs)))
-    else:
-        for line in nm_lines:
-            parts = line.strip().split()
-            if len(parts) >= 3 and parts[2] == sym_name:
-                try:
-                    found_addrs.add(int(parts[0], 16) & ~1)
-                except ValueError:
-                    continue
-        if not found_addrs:
+            log('elf_symbols: {!r} matched {} address(es) in {}'.format(sym_name, len(found_addrs), source_path))
+            return sorted(found_addrs)
+    found_addrs = set()
+    if not is_glob:
+        try:
+            addr = int(bus.GetSymbolAddress(sym_name))
+            found_addrs.add(addr & ~1)
+        except Exception as _sym_err:
             try:
-                addr = int(bus.GetSymbolAddress(sym_name))
-                found_addrs.add(addr & ~1)
-                if not nm_lines:
-                    log('elf_symbols: WARNING: nm unavailable, only single-match for {}'.format(sym_name))
-            except Exception as _sym_err:
-                # Try monitor command as last resort
-                try:
-                    _resp = monitor.Parse('sysbus FindSymbolAt "{}"'.format(sym_name))
-                    if _resp and '0x' in str(_resp):
-                        import re as _re
-                        _m = _re.search(r'0x([0-9a-fA-F]+)', str(_resp))
-                        if _m:
-                            found_addrs.add(int(_m.group(1), 16) & ~1)
-                except Exception:
-                    pass
-                if not found_addrs:
-                    log('elf_symbols: GetSymbolAddress({}) failed: {}'.format(sym_name, _sym_err))
+                _resp = monitor.Parse('sysbus FindSymbolAt "{}"'.format(sym_name))
+                if _resp and '0x' in str(_resp):
+                    import re as _re
+                    _m = _re.search(r'0x([0-9a-fA-F]+)', str(_resp))
+                    if _m:
+                        found_addrs.add(int(_m.group(1), 16) & ~1)
+            except Exception:
+                pass
+            if not found_addrs:
+                log('elf_symbols: GetSymbolAddress({}) failed: {}'.format(sym_name, _sym_err))
     return sorted(found_addrs)
 
 

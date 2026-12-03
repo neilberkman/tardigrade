@@ -476,6 +476,7 @@ def _calibration_stop_summary(
     configured_address = profile.fault_sweep.calibration_stop.address
     stop_reason = calibration.stop_reason if calibration is not None else None
     return {
+        "configured_symbol": profile.fault_sweep.calibration_stop.symbol,
         "configured_address": (
             "0x{:08X}".format(int(configured_address))
             if configured_address is not None
@@ -1472,6 +1473,10 @@ def _resolved_image_files(profile: ProfileConfig, repo_root: Path) -> Dict[str, 
     if profile.firmware_elf:
         resolved_images["firmware_elf"] = profile.resolve_path(
             repo_root, profile.firmware_elf
+        )
+    if profile.symbols_elf:
+        resolved_images["symbols_elf"] = profile.resolve_path(
+            repo_root, profile.symbols_elf
         )
     if profile.nvs_region is not None and profile.nvs_region.snapshot:
         resolved_images["nvs_region_snapshot"] = profile.resolve_path(
@@ -3989,6 +3994,23 @@ def _main_single() -> int:
                     not_requested_expected_points
                 ),
                 "require_expected_points": bool(args.require_expected_points),
+                "tracking_boundaries": {
+                    "tracking_start_symbol": profile.fault_sweep.tracking_start_symbol,
+                    "tracking_start_address": "0x{:08X}".format(
+                        int(profile.fault_sweep.tracking_start_address)
+                    ),
+                    "recovery_tracking_start_symbol": (
+                        profile.fault_sweep.recovery_tracking_start_symbol
+                    ),
+                    "recovery_tracking_start_address": (
+                        "0x{:08X}".format(
+                            int(profile.fault_sweep.recovery_tracking_start_address)
+                        )
+                        if profile.fault_sweep.recovery_tracking_start_address
+                        is not None
+                        else None
+                    ),
+                },
             },
             **_report_provenance(profile, repo_root),
         }

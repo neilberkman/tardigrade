@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 
 import pytest
@@ -90,6 +92,85 @@ def test_build_scope_refuses_source_files_when_elf_lacks_dwarf_line_info():
             MCUBOOT_PR3011_ELF,
             source_files=["swap_move.c"],
         )
+
+
+def test_exact_function_match_keeps_only_name_and_clone_base():
+    scope = build_recovery_coverage_scope(
+        ROOT / "examples/recovery_coverage_parity/firmware.elf",
+        functions=["settle"],
+        function_match="exact",
+    )
+    assert {item["name"] for item in scope["functions"]} == {
+        "settle.constprop.0.isra.0"
+    }
+    assert scope["function_match"] == "exact"
+
+
+def test_inline_ranges_and_tombstone_lines_are_bounded_to_code_segments(
+    tmp_path: Path,
+):
+    compiler = shutil.which("arm-none-eabi-gcc")
+    if compiler is None:
+        pytest.skip("arm-none-eabi-gcc is not installed")
+    source = tmp_path / "coverage_fixture.c"
+    source.write_text(
+        """
+        typedef void (*handler_t)(void);
+        static __attribute__((always_inline)) inline unsigned store_check(unsigned x) {
+            return (x ^ 0x55u) + 1u;
+        }
+        __attribute__((noinline)) unsigned boot_main(unsigned x) {
+            return store_check(x);
+        }
+        __attribute__((noinline)) unsigned discarded_store(unsigned x) {
+            return x + 9u;
+        }
+        volatile unsigned result_sink;
+        void Reset_Handler(void) { result_sink = boot_main(7); for (;;) {} }
+        __attribute__((section(".isr_vector"))) handler_t vector_table[] = {
+            (handler_t)0x20002000, Reset_Handler
+        };
+        """,
+        encoding="utf-8",
+    )
+    elf = tmp_path / "coverage_fixture.elf"
+    linker = ROOT / "examples/recovery_boot_path_parity/linker.ld"
+    subprocess.run(
+        [
+            compiler,
+            "-mcpu=cortex-m0plus",
+            "-mthumb",
+            "-O2",
+            "-g",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-nostdlib",
+            "-Wl,--gc-sections",
+            "-T",
+            str(linker),
+            "-o",
+            str(elf),
+            str(source),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    inline_scope = build_recovery_coverage_scope(
+        elf, functions=["store_check"], function_match="exact"
+    )
+    assert any(item["name"] == "store_check" for item in inline_scope["functions"])
+    assert inline_scope["inline_range_count"] > 0
+    code_start = min(item["start"] for item in inline_scope["code_intervals"])
+    assert min(item["start"] for item in inline_scope["active_intervals"]) >= code_start
+
+    file_scope = build_recovery_coverage_scope(
+        elf, source_files=[source.name]
+    )
+    assert min(item["start"] for item in file_scope["active_intervals"]) >= code_start
+    assert file_scope["dropped_out_of_code"]["total"] > 0
 
 
 def test_build_scope_refuses_unknown_function_and_empty_configuration():
@@ -492,6 +573,55 @@ def test_profile_loader_recovery_coverage_and_state_search_options(tmp_path: Pat
         match="requires fault_sweep.recovery_coverage",
     ):
         load_profile(missing_cov_path)
+
+
+def test_symbols_elf_drives_coverage_and_state_search_symbol_commands(
+    tmp_path: Path,
+) -> None:
+    import base64
+    import json
+    from profile_loader import load_profile
+
+    base = ROOT / "examples/phase2_mram_parity/profile_state_search.yaml"
+    symbol_elf = ROOT / "examples/recovery_coverage_parity/fault_loop.elf"
+    path = tmp_path / "symbols.yaml"
+    path.write_text(
+        "base_profile: {}\n"
+        "symbols_elf: {}\n"
+        "fault_sweep:\n"
+        "  recovery_coverage:\n"
+        "    functions: [HardFault_Handler]\n"
+        "  phase2_fault:\n"
+        "    state_search:\n"
+        "      order: write_site\n"
+        "      first_cuts:\n"
+        "        mode: keys\n"
+        "        ranges: []\n"
+        "        keys:\n"
+        "          - kind: write\n"
+        "            function: HardFault_Handler\n"
+        "            call_chain: [Reset_Handler]\n"
+        "            target: {{ range: exec, offset: 0 }}\n"
+        "            occurrence: 1\n"
+        "            index_hint: 0\n".format(base, symbol_elf),
+        encoding="utf-8",
+    )
+    profile = load_profile(path)
+    assert profile.symbols_elf == str(symbol_elf)
+    assert profile.fault_sweep.recovery_coverage.scope["elf_path"] == str(symbol_elf)
+    assert {
+        item["name"] for item in profile.fault_sweep.recovery_coverage.scope["functions"]
+    } == {"HardFault_Handler"}
+    variables = profile.robot_vars(ROOT)
+    encoded = next(
+        item.split(":", 1)[1]
+        for item in variables
+        if item.startswith("PHASE2_STATE_SEARCH_B64:")
+    )
+    runtime = json.loads(base64.b64decode(encoded))
+    assert Path(runtime["chain_key_symbol_command"][2]) == symbol_elf
+    assert Path(runtime["write_site_symbol_command"][2]) == symbol_elf
+    assert "SYMBOLS_ELF:{}".format(symbol_elf) in variables
 
 
 def test_recovery_coverage_requires_effective_execute_mode(tmp_path: Path) -> None:

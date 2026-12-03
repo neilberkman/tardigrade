@@ -55,7 +55,8 @@ SUPPORTED_STATE_SEARCH_ORDERS = (
 )
 
 _CLONE_SUFFIX_RE = re.compile(
-    r"\.(?:constprop|isra|part|cold|ipa|modref| artificial)(?:\.\d+)+$"
+    r"(?:\.(?:constprop|isra|part|ipa|modref)(?:\.\d+)+"
+    r"|\.cold(?:\.\d+)*|\.artificial(?:\.\d+)*)$"
 )
 
 try:
@@ -99,7 +100,7 @@ def _is_glob(pattern):
     return any(ch in pattern for ch in ("*", "?", "["))
 
 
-def _match_function_query(query, symbol_name):
+def _match_function_query(query, symbol_name, function_match="substring"):
     query = str(query).strip()
     symbol_name = str(symbol_name)
     if _is_glob(query):
@@ -108,6 +109,8 @@ def _match_function_query(query, symbol_name):
         )
     if symbol_name == query or _strip_clone_suffixes(symbol_name) == query:
         return True
+    if str(function_match or "substring") == "exact":
+        return False
     return query in symbol_name
 
 
@@ -268,10 +271,24 @@ def _extract_elf_functions_and_lines(elf_path, repo_root=None):
     functions = []
     line_spans = []
     has_debug_line = False
+    code_intervals = []
+    dropped_symbols = 0
+    dropped_line_spans = 0
+    inline_ranges = 0
 
     try:
         with open(elf_path_str, "rb") as stream:
             elf = ELFFile(stream)
+            code_intervals = _merge_half_open_intervals(
+                (
+                    int(segment["p_vaddr"]),
+                    int(segment["p_vaddr"]) + int(segment["p_memsz"]),
+                )
+                for segment in elf.iter_segments()
+                if segment["p_type"] == "PT_LOAD"
+                and (int(segment["p_flags"]) & 1)
+                and int(segment["p_memsz"]) > 0
+            )
             symtab = elf.get_section_by_name(".symtab")
             raw_funcs = []
             if symtab is not None:
@@ -294,22 +311,126 @@ def _extract_elf_functions_and_lines(elf_path, repo_root=None):
                             break
                 if end is None or end <= start:
                     continue
-                key = (name, start, end)
-                if key in seen_func_ranges:
+                clipped_ranges = _clip_to_intervals(start, end, code_intervals)
+                if not clipped_ranges:
+                    dropped_symbols += 1
                     continue
-                seen_func_ranges.add(key)
-                functions.append(
-                    {
-                        "name": name,
-                        "start": int(start),
-                        "end": int(end),
-                        "size": int(end - start),
-                    }
-                )
+                for clipped_start, clipped_end in clipped_ranges:
+                    key = (name, clipped_start, clipped_end)
+                    if key in seen_func_ranges:
+                        continue
+                    seen_func_ranges.add(key)
+                    functions.append(
+                        {
+                            "name": name,
+                            "start": int(clipped_start),
+                            "end": int(clipped_end),
+                            "size": int(clipped_end - clipped_start),
+                        }
+                    )
 
             if elf.has_dwarf_info() and elf.get_section_by_name(".debug_line") is not None:
                 dwarf = elf.get_dwarf_info()
                 for cu in dwarf.iter_CUs():
+                    def die_name(die, seen=None):
+                        seen = set() if seen is None else seen
+                        if die is None or die.offset in seen:
+                            return None
+                        seen.add(die.offset)
+                        attr = die.attributes.get("DW_AT_name")
+                        if attr is not None:
+                            return os.fsdecode(attr.value)
+                        for ref_name in ("DW_AT_abstract_origin", "DW_AT_specification"):
+                            if ref_name not in die.attributes:
+                                continue
+                            try:
+                                resolved = die.get_DIE_from_attribute(ref_name)
+                            except Exception:
+                                resolved = None
+                            name = die_name(resolved, seen)
+                            if name:
+                                return name
+                        return None
+
+                    def die_ranges(die):
+                        attrs = die.attributes
+                        low = attrs.get("DW_AT_low_pc")
+                        high = attrs.get("DW_AT_high_pc")
+                        if low is not None and high is not None:
+                            start = int(low.value) & ~1
+                            try:
+                                from elftools.dwarf.descriptions import describe_form_class
+                                high_class = describe_form_class(high.form)
+                            except Exception:
+                                high_class = "address"
+                            end = (
+                                int(high.value) & ~1
+                                if high_class == "address"
+                                else start + int(high.value)
+                            )
+                            return [(start, end)] if end > start else []
+                        ranges_attr = attrs.get("DW_AT_ranges")
+                        if ranges_attr is None:
+                            return []
+                        try:
+                            range_lists = dwarf.range_lists()
+                            try:
+                                entries = range_lists.get_range_list_at_offset(
+                                    ranges_attr.value, cu
+                                )
+                            except TypeError:
+                                entries = range_lists.get_range_list_at_offset(
+                                    ranges_attr.value
+                                )
+                        except Exception:
+                            return []
+                        top_low = cu.get_top_DIE().attributes.get("DW_AT_low_pc")
+                        base_address = int(top_low.value) if top_low is not None else 0
+                        resolved = []
+                        for item in entries:
+                            if hasattr(item, "base_address"):
+                                base_address = int(item.base_address)
+                                continue
+                            if not hasattr(item, "begin_offset"):
+                                continue
+                            begin = int(item.begin_offset)
+                            finish = int(item.end_offset)
+                            if not getattr(item, "is_absolute", False):
+                                begin += base_address
+                                finish += base_address
+                            if finish > begin:
+                                resolved.append((begin & ~1, finish & ~1))
+                        return resolved
+
+                    for die in cu.iter_DIEs():
+                        if die.tag != "DW_TAG_inlined_subroutine":
+                            continue
+                        name = die_name(die)
+                        if not name:
+                            continue
+                        for start, end in die_ranges(die):
+                            clipped_ranges = _clip_to_intervals(
+                                start, end, code_intervals
+                            )
+                            if not clipped_ranges:
+                                dropped_symbols += 1
+                                continue
+                            for clipped_start, clipped_end in clipped_ranges:
+                                key = (name, clipped_start, clipped_end)
+                                if key in seen_func_ranges:
+                                    continue
+                                seen_func_ranges.add(key)
+                                inline_ranges += 1
+                                functions.append(
+                                    {
+                                        "name": name,
+                                        "start": int(clipped_start),
+                                        "end": int(clipped_end),
+                                        "size": int(clipped_end - clipped_start),
+                                        "inline": True,
+                                    }
+                                )
+
                     program = dwarf.line_program_for_CU(cu)
                     if program is None:
                         continue
@@ -367,14 +488,20 @@ def _extract_elf_functions_and_lines(elf_path, repo_root=None):
                             span_start = int(previous.address) & ~1
                             span_end = int(state.address) & ~1
                             if span_end > span_start:
-                                line_spans.append(
-                                    {
-                                        "start": span_start,
-                                        "end": span_end,
-                                        "file": resolve_file(previous.file),
-                                        "line": int(previous.line),
-                                    }
+                                clipped_ranges = _clip_to_intervals(
+                                    span_start, span_end, code_intervals
                                 )
+                                if not clipped_ranges:
+                                    dropped_line_spans += 1
+                                for clipped_start, clipped_end in clipped_ranges:
+                                    line_spans.append(
+                                        {
+                                            "start": clipped_start,
+                                            "end": clipped_end,
+                                            "file": resolve_file(previous.file),
+                                            "line": int(previous.line),
+                                        }
+                                    )
                         previous = None if state.end_sequence else state
                 has_debug_line = len(line_spans) > 0
     except RecoveryCoverageError:
@@ -384,7 +511,16 @@ def _extract_elf_functions_and_lines(elf_path, repo_root=None):
             "failed to read ELF '{}': {}".format(elf_path_str, exc)
         )
 
-    return functions, line_spans, has_debug_line
+    functions.sort(key=lambda item: (item["start"], item["name"], item["end"]))
+    return (
+        functions,
+        line_spans,
+        has_debug_line,
+        code_intervals,
+        dropped_symbols,
+        dropped_line_spans,
+        inline_ranges,
+    )
 
 
 _THUMB_BRANCH_MNEMONICS = frozenset(
@@ -759,6 +895,7 @@ def build_recovery_coverage_scope(
     source_files=(),
     address_ranges=(),
     mechanism=AUTO_COVERAGE_MECHANISM,
+    function_match="substring",
     repo_root=None,
 ):
     """Resolve configured functions, source files, or address ranges into a coverage scope."""
@@ -768,6 +905,11 @@ def build_recovery_coverage_scope(
             "unsupported recovery_coverage mechanism {!r}; expected one of {}".format(
                 mechanism, list(COVERAGE_MECHANISM_CHOICES)
             )
+        )
+    function_match = str(function_match or "substring").strip().lower()
+    if function_match not in ("substring", "exact"):
+        raise RecoveryCoverageError(
+            "recovery_coverage.function_match must be 'substring' or 'exact'"
         )
 
     function_queries = []
@@ -805,10 +947,20 @@ def build_recovery_coverage_scope(
     elf_functions = []
     line_spans = []
     has_debug_line = False
+    code_intervals = []
+    dropped_symbols = 0
+    dropped_line_spans = 0
+    inline_ranges = 0
     if elf_path and os.path.isfile(str(elf_path)):
-        elf_functions, line_spans, has_debug_line = _extract_elf_functions_and_lines(
-            elf_path, repo_root=repo_root
-        )
+        (
+            elf_functions,
+            line_spans,
+            has_debug_line,
+            code_intervals,
+            dropped_symbols,
+            dropped_line_spans,
+            inline_ranges,
+        ) = _extract_elf_functions_and_lines(elf_path, repo_root=repo_root)
     elif function_queries or source_queries:
         raise RecoveryCoverageError(
             "bootloader ELF does not exist: {}".format(elf_path)
@@ -830,7 +982,9 @@ def build_recovery_coverage_scope(
 
     for query in function_queries:
         matches = [
-            fn for fn in elf_functions if _match_function_query(query, fn["name"])
+            fn
+            for fn in elf_functions
+            if _match_function_query(query, fn["name"], function_match)
         ]
         if not matches:
             available = sorted(set(fn["name"] for fn in elf_functions))
@@ -886,6 +1040,8 @@ def build_recovery_coverage_scope(
     seen_fn_keys = set()
     for fn in elf_functions:
         key = (fn["name"], fn["start"], fn["end"])
+        if fn.get("inline") and key not in matched_function_keys:
+            continue
         overlaps = any(
             _intervals_overlap(fn["start"], fn["end"], iv_start, iv_end)
             for iv_start, iv_end in active_intervals
@@ -1045,6 +1201,7 @@ def build_recovery_coverage_scope(
             "function_and_line" if line_info_available else "function_only"
         ),
         "configured_functions": function_queries,
+        "function_match": function_match,
         "configured_source_files": source_queries,
         "configured_address_ranges": [
             {"start": _fmt_u32(item["start"]), "end": _fmt_u32(item["end"])}
@@ -1054,6 +1211,16 @@ def build_recovery_coverage_scope(
             {"start": int(start), "end": int(end)}
             for start, end in active_intervals
         ],
+        "code_intervals": [
+            {"start": int(start), "end": int(end)}
+            for start, end in code_intervals
+        ],
+        "dropped_out_of_code": {
+            "symbols": int(dropped_symbols),
+            "line_spans": int(dropped_line_spans),
+            "total": int(dropped_symbols + dropped_line_spans),
+        },
+        "inline_range_count": int(inline_ranges),
         "probe_pcs": probe_pcs,
         "basic_blocks": basic_blocks,
         "functions": [

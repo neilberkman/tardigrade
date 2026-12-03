@@ -49,7 +49,7 @@ def _bind_artifacts(config, profile_path):
         raise ValueError("profile is missing images")
     for slot, image_path in list(images.items()):
         images[slot] = _resolve_build_export(image_path)
-    for key in ("firmware_elf", "residual_image"):
+    for key in ("firmware_elf", "symbols_elf", "residual_image"):
         if config.get(key):
             config[key] = _resolve_build_export(config[key])
     platform = config.get("platform")

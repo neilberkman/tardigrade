@@ -140,6 +140,7 @@ ${ENABLE_MACHINE_SNAPSHOTS}    false
 ${PHASE2_FAULT_ENABLED}        false
 ${PHASE2_FAULT_MAX_POINTS}     0
 ${PHASE2_STATE_SEARCH_B64}     ${EMPTY}
+${PHASE2_STATE_SEARCH_FILE}    ${EMPTY}
 ${CHAIN_CORPUS_FILE}           ${EMPTY}
 ${CHAIN_CORPUS_SYMBOL_COMMAND_B64}    ${EMPTY}
 ${STATE_SEARCH_CHECKPOINT}     ${EMPTY}
@@ -147,6 +148,8 @@ ${STATE_SEARCH_RESUME}         ${EMPTY}
 ${STATE_SEARCH_PARTIAL_REPORT}    ${EMPTY}
 ${STATE_SEARCH_GUARD_TIMEOUT_S}    0
 ${RECOVERY_COVERAGE_B64}       ${EMPTY}
+${RECOVERY_COVERAGE_FILE}      ${EMPTY}
+${SYMBOLS_ELF}                 ${EMPTY}
 ${SUCCESS_CRITERIA_OVERRIDES}    ${EMPTY}
 ${SUCCESS_CRITERIA_OVERRIDES_FILE}    ${EMPTY}
 ${OTP_PERIPHERAL}              ${EMPTY}
@@ -257,6 +260,7 @@ Run Runtime Fault Point
     Execute Command    $max_step_limit=${MAX_STEP_LIMIT}
     Execute Command    $max_writes_cap=${MAX_WRITES_CAP}
     Execute Command    $bootloader_elf="${BOOTLOADER_ELF}"
+    Execute Command    $symbols_elf="${SYMBOLS_ELF}"
     Execute Command    $bootloader_entry=${BOOTLOADER_ENTRY}
     Execute Command    $sram_start=${SRAM_START}
     Execute Command    $sram_end=${SRAM_END}
@@ -267,9 +271,11 @@ Run Runtime Fault Point
     Execute Command    $state_search_partial_report="${STATE_SEARCH_PARTIAL_REPORT}"
     Execute Command    $state_search_guard_timeout_s="${STATE_SEARCH_GUARD_TIMEOUT_S}"
     Execute Command    $phase2_state_search_b64="${PHASE2_STATE_SEARCH_B64}"
+    Execute Command    $phase2_state_search_file="${PHASE2_STATE_SEARCH_FILE}"
     Execute Command    $chain_corpus_file="${CHAIN_CORPUS_FILE}"
     Execute Command    $chain_corpus_symbol_command_b64="${CHAIN_CORPUS_SYMBOL_COMMAND_B64}"
     Execute Command    $recovery_coverage_b64="${RECOVERY_COVERAGE_B64}"
+    Execute Command    $recovery_coverage_file="${RECOVERY_COVERAGE_FILE}"
     Execute Command    $volatile_regions_b64="${VOLATILE_REGIONS_B64}"
     Run Keyword If    '${RETAINED_REGIONS_B64}' != ''    Execute Command    $retained_regions_b64="${RETAINED_REGIONS_B64}"
     Run Keyword If    '${VBAT_PRESENT}' != ''    Execute Command    $vbat_present="${VBAT_PRESENT}"

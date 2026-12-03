@@ -6,6 +6,8 @@ from __future__ import annotations
 import ast
 import base64
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -39,6 +41,43 @@ def _runtime_function(name: str):
         if isinstance(item, ast.FunctionDef) and item.name == name
     )
     return compile(ast.Module(body=[node], type_ignores=[]), str(RUNTIME_PATH), "exec")
+
+
+def test_runtime_symbol_lookup_prefers_symbols_elf() -> None:
+    tree = ast.parse(
+        RUNTIME_PATH.read_text(encoding="utf-8"), filename=str(RUNTIME_PATH)
+    )
+    wanted = {
+        "_load_elf_nm_sources",
+        "_load_elf_nm_lines",
+        "_is_glob_pattern",
+        "_resolve_elf_symbol_addresses",
+    }
+    nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    namespace = {
+        "_symbols_elf_path": str(
+            ROOT / "examples/recovery_coverage_parity/firmware.elf"
+        ),
+        "_bootloader_elf_path": str(
+            ROOT / "examples/vulnerable_ota/firmware.elf"
+        ),
+        "_nm_source_lines": None,
+        "_nm_lines": None,
+        "log": lambda _message: None,
+    }
+    exec(
+        compile(ast.Module(body=nodes, type_ignores=[]), str(RUNTIME_PATH), "exec"),
+        namespace,
+    )
+    # Reset_Handler exists at 0x10000028 in symbols_elf and 0x10000044 in the
+    # bootloader. Only the first source is returned.
+    assert namespace["_resolve_elf_symbol_addresses"]("Reset_Handler") == [
+        0x10000028
+    ]
 
 
 class AllowedImagesProfileTests(unittest.TestCase):
@@ -183,6 +222,137 @@ class AllowedImagesProfileTests(unittest.TestCase):
                 path = self._profile(Path(td), "vtor_in_slot: exec", fault_sweep)
                 with self.assertRaisesRegex(ProfileError, message):
                     load_profile(path, strict=True)
+
+    def test_symbolic_tracking_and_calibration_boundaries_use_symbols_elf(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = self._profile(
+                root,
+                "vtor_in_slot: exec",
+                """
+                tracking_start_symbol: Reset_Handler
+                recovery_tracking_start_symbol: Default_Handler
+                calibration_stop:
+                  symbol: HardFault_Handler
+                """,
+            )
+            symbol_elf = ROOT / "examples/recovery_coverage_parity/firmware.elf"
+            path.write_text(
+                path.read_text(encoding="utf-8").replace(
+                    "flash_backend: faultFlash",
+                    "symbols_elf: {}\nflash_backend: faultFlash".format(symbol_elf),
+                ),
+                encoding="utf-8",
+            )
+            profile = load_profile(path)
+            sweep = profile.fault_sweep
+            self.assertEqual(sweep.tracking_start_symbol, "Reset_Handler")
+            self.assertEqual(sweep.tracking_start_address, 0x10000028)
+            self.assertEqual(
+                sweep.recovery_tracking_start_address, 0x10000010
+            )
+            self.assertEqual(sweep.calibration_stop.symbol, "HardFault_Handler")
+            self.assertEqual(sweep.calibration_stop.address, 0x10000128)
+            variables = set(profile.robot_vars(ROOT))
+            self.assertIn("TRACKING_START_ADDRESS:0x10000028", variables)
+            self.assertIn("RECOVERY_TRACKING_START_ADDRESS:0x10000010", variables)
+            self.assertIn("CALIBRATION_STOP_ADDRESS:0x10000128", variables)
+            self.assertIn("SYMBOLS_ELF:{}".format(symbol_elf), variables)
+
+    def test_symbolic_boundary_rejects_both_forms(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = self._profile(
+                Path(td),
+                "vtor_in_slot: exec",
+                """
+                tracking_start_address: 0x10000020
+                tracking_start_symbol: Reset_Handler
+                """,
+            )
+            with self.assertRaisesRegex(ProfileError, "tracking_start_symbol"):
+                load_profile(path)
+
+    def test_symbolic_boundary_rejects_unknown_and_duplicated_symbols(self) -> None:
+        symbol_elf = ROOT / "examples/recovery_coverage_parity/firmware.elf"
+        with tempfile.TemporaryDirectory() as td:
+            path = self._profile(
+                Path(td),
+                "vtor_in_slot: exec",
+                "tracking_start_symbol: no_such_boundary",
+            )
+            path.write_text(
+                path.read_text(encoding="utf-8").replace(
+                    "flash_backend: faultFlash",
+                    "symbols_elf: {}\nflash_backend: faultFlash".format(symbol_elf),
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ProfileError, "tracking_start_symbol"):
+                load_profile(path)
+
+        compiler = shutil.which("arm-none-eabi-gcc")
+        if compiler is None:
+            self.skipTest("arm-none-eabi-gcc is not installed")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name, value in (("a", 1), ("b", 2)):
+                (root / (name + ".c")).write_text(
+                    "static __attribute__((used,noinline)) unsigned duplicate_boundary(void) "
+                    "{{ return {}; }}\n"
+                    "unsigned {}_wrapper(void) {{ return duplicate_boundary(); }}\n".format(
+                        value, name
+                    ),
+                    encoding="utf-8",
+                )
+            (root / "start.c").write_text(
+                "typedef void (*handler_t)(void);\n"
+                "extern unsigned a_wrapper(void), b_wrapper(void);\n"
+                "volatile unsigned sink;\n"
+                "void Reset_Handler(void) { sink = a_wrapper() + b_wrapper(); for (;;) {} }\n"
+                "__attribute__((section(\".isr_vector\"))) handler_t vector_table[] = "
+                "{ (handler_t)0x20002000, Reset_Handler };\n",
+                encoding="utf-8",
+            )
+            duplicate_elf = root / "duplicates.elf"
+            subprocess.run(
+                [
+                    compiler,
+                    "-mcpu=cortex-m0plus",
+                    "-mthumb",
+                    "-Os",
+                    "-g",
+                    "-ffreestanding",
+                    "-nostdlib",
+                    "-T",
+                    str(ROOT / "examples/recovery_boot_path_parity/linker.ld"),
+                    "-o",
+                    str(duplicate_elf),
+                    str(root / "a.c"),
+                    str(root / "b.c"),
+                    str(root / "start.c"),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            path = self._profile(
+                root,
+                "vtor_in_slot: exec",
+                "tracking_start_symbol: duplicate_boundary",
+            )
+            path.write_text(
+                path.read_text(encoding="utf-8").replace(
+                    "flash_backend: faultFlash",
+                    "symbols_elf: {}\nflash_backend: faultFlash".format(
+                        duplicate_elf
+                    ),
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(
+                ProfileError, "tracking_start_symbol.*duplicated"
+            ):
+                load_profile(path)
 
     def test_calibration_address_hook_only_records_first_boundary(self) -> None:
         class Machine:

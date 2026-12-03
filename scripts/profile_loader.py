@@ -1737,6 +1737,7 @@ class RecoveryCoverageConfig:
         "source_files",
         "address_ranges",
         "mechanism",
+        "function_match",
         "scope",
     )
 
@@ -1747,6 +1748,7 @@ class RecoveryCoverageConfig:
         source_files: Optional[List[str]] = None,
         address_ranges: Optional[List[Tuple[int, int]]] = None,
         mechanism: str = AUTO_COVERAGE_MECHANISM,
+        function_match: str = "substring",
         scope: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.enabled = bool(enabled)
@@ -1763,6 +1765,13 @@ class RecoveryCoverageConfig:
                 )
             )
         self.mechanism = normalized_mechanism
+        normalized_function_match = str(function_match or "substring").strip().lower()
+        if normalized_function_match not in ("substring", "exact"):
+            raise ProfileError(
+                "fault_sweep.recovery_coverage.function_match: expected "
+                "'substring' or 'exact', got {!r}".format(function_match)
+            )
+        self.function_match = normalized_function_match
         if self.enabled and not (
             self.functions or self.source_files or self.address_ranges
         ):
@@ -2297,6 +2306,7 @@ class ComponentConfig:
             fuzz_corpus=parent.fuzz_corpus,
             residual_image=parent.residual_image,
             firmware_elf=parent.firmware_elf,
+            symbols_elf=parent.symbols_elf,
             persistent_state_layout=getattr(parent, "persistent_state_layout", None),
             terminal_error_paths=getattr(parent, "terminal_error_paths", []),
             boundary_campaigns=getattr(parent, "boundary_campaigns", []),
@@ -2710,11 +2720,12 @@ ReturnCodeInjectionConfig = RcInjectionConfig
 class CalibrationStopConfig:
     """Optional operation boundary for execute-mode calibration."""
 
-    __slots__ = ("address", "success_criteria")
+    __slots__ = ("address", "symbol", "success_criteria")
 
     def __init__(
         self,
         address: Optional[int] = None,
+        symbol: Optional[str] = None,
         success_criteria: bool = False,
     ) -> None:
         if address is not None:
@@ -2728,6 +2739,7 @@ class CalibrationStopConfig:
                     "fault_sweep.calibration_stop.address must be halfword-aligned"
                 )
         self.address = address
+        self.symbol = str(symbol).strip() if symbol is not None else None
         self.success_criteria = bool(success_criteria)
 
     @property
@@ -2874,7 +2886,9 @@ class FaultSweepConfig:
         "_resolved_boot_cycle_hook",
         "vtor_settle_iters",
         "tracking_start_address",
+        "tracking_start_symbol",
         "recovery_tracking_start_address",
+        "recovery_tracking_start_symbol",
         "calibration_stop",
         "expected_rollback_at_cycle",
         "phase2_fault",
@@ -2947,6 +2961,7 @@ class FaultSweepConfig:
         setup_once_per_machine: bool = False,
         vtor_settle_iters: int = 0,
         tracking_start_address: int = 0,
+        tracking_start_symbol: Optional[str] = None,
         calibration_stop: Optional["CalibrationStopConfig"] = None,
         expected_rollback_at_cycle: Optional[int] = None,
         phase2_fault: Optional["Phase2FaultConfig"] = None,
@@ -2991,6 +3006,7 @@ class FaultSweepConfig:
         points: Optional[List[Tuple[int, str]]] = None,
         trace_replay_cross_check_every: int = 100,
         recovery_tracking_start_address: Optional[int] = None,
+        recovery_tracking_start_symbol: Optional[str] = None,
         driver_functions: Optional[List[str]] = None,
         recovery_coverage: Optional["RecoveryCoverageConfig"] = None,
         marginal_operations: Optional["MarginalOperationsConfig"] = None,
@@ -3055,6 +3071,7 @@ class FaultSweepConfig:
         self.run_duration = run_duration
         self.vtor_settle_iters = max(0, int(vtor_settle_iters))
         self.tracking_start_address = int(tracking_start_address)
+        self.tracking_start_symbol = tracking_start_symbol
         if self.tracking_start_address < 0 or self.tracking_start_address > 0xFFFFFFFF:
             raise ProfileError(
                 "fault_sweep.tracking_start_address must be a 32-bit address"
@@ -3067,6 +3084,7 @@ class FaultSweepConfig:
                 "fault_sweep.recovery_tracking_start_address must be reset or a 32-bit address"
             )
         self.recovery_tracking_start_address = recovery_tracking_start_address
+        self.recovery_tracking_start_symbol = recovery_tracking_start_symbol
         self.calibration_stop = calibration_stop or CalibrationStopConfig()
         self.calibration_time_slice = (
             str(calibration_time_slice).strip()
@@ -4312,6 +4330,7 @@ class ProfileConfig:
         residual_image: Optional["ResidualImageConfig"] = None,
 
         firmware_elf: Optional[str] = None,
+        symbols_elf: Optional[str] = None,
         persistent_state_layout: Optional[PersistentStateLayout] = None,
         terminal_error_paths: Optional[List[TerminalErrorPathConfig]] = None,
         boundary_campaigns: Optional[List[BoundaryCampaign]] = None,
@@ -4440,6 +4459,7 @@ class ProfileConfig:
         self.residual_image: Optional[ResidualImageConfig] = residual_image
 
         self.firmware_elf: Optional[str] = firmware_elf
+        self.symbols_elf: Optional[str] = symbols_elf
         self.persistent_state_layout: Optional[PersistentStateLayout] = persistent_state_layout
         self.terminal_error_paths: List[TerminalErrorPathConfig] = terminal_error_paths or []
         self.boundary_campaigns: List[BoundaryCampaign] = boundary_campaigns or []
@@ -4593,6 +4613,7 @@ class ProfileConfig:
             residual_image=self.residual_image,
 
             firmware_elf=self.firmware_elf,
+            symbols_elf=self.symbols_elf,
             persistent_state_layout=self.persistent_state_layout,
             terminal_error_paths=self.terminal_error_paths,
             boundary_campaigns=self.boundary_campaigns,
@@ -5356,6 +5377,12 @@ class ProfileConfig:
             ),
             "RUNTIME_MODE:true",
         ]
+        if self.symbols_elf:
+            vars_list.append(
+                "SYMBOLS_ELF:{}".format(
+                    self.resolve_path(repo_root, self.symbols_elf)
+                )
+            )
         if fs.recovery_tracking_start_address is not None:
             vars_list.append(
                 "RECOVERY_TRACKING_START_ADDRESS:0x{:08X}".format(
@@ -5511,7 +5538,9 @@ class ProfileConfig:
                                 "chain_corpus_symbols.py"
                             )
                         ),
-                        self.resolve_path(repo_root, self.bootloader_elf),
+                        self.resolve_path(
+                            repo_root, self.symbols_elf or self.bootloader_elf
+                        ),
                     ]
                     named_ranges = [
                         {
@@ -5549,14 +5578,16 @@ class ProfileConfig:
                     ]
                 if (
                     fs.phase2_fault.state_search.order == "write_site"
-                    and self.bootloader_elf
+                    and (self.symbols_elf or self.bootloader_elf)
                 ):
                     # Host command that names the function and caller of each
                     # traced operation; see scripts/write_sites.py.
                     state_search_runtime["write_site_symbol_command"] = [
                         sys.executable,
                         str(Path(__file__).resolve().with_name("write_sites.py")),
-                        self.resolve_path(repo_root, self.bootloader_elf),
+                        self.resolve_path(
+                            repo_root, self.symbols_elf or self.bootloader_elf
+                        ),
                         json.dumps(list(self.driver_functions or ())),
                     ]
                 state_search_payload = base64.b64encode(
@@ -7146,23 +7177,84 @@ def _warn_fault_backend_compat(
             )
 
 
-def _parse_calibration_stop(raw: Any) -> CalibrationStopConfig:
+def _resolve_boundary_symbol(
+    symbol: Any,
+    *,
+    symbol_elf: Optional[str],
+    profile_path: Optional[Path],
+    field: str,
+) -> Tuple[str, int]:
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise ProfileError("{}: expected a non-empty symbol name".format(field))
+    if not symbol_elf:
+        raise ProfileError("{}: symbol resolution requires bootloader.elf".format(field))
+    elf_path = _resolve_existing_profile_path(
+        symbol_elf, profile_path=profile_path, ctx=field
+    )
+    if ELFFile is None:
+        raise ProfileError("{}: symbol resolution requires pyelftools".format(field))
+    name = symbol.strip()
+    try:
+        with elf_path.open("rb") as handle:
+            symtab = ELFFile(handle).get_section_by_name(".symtab")
+            if symtab is None:
+                raise ProfileError("{}: ELF '{}' has no .symtab".format(field, elf_path))
+            matches = [
+                entry
+                for entry in symtab.iter_symbols()
+                if entry.name == name
+                and entry["st_shndx"] != "SHN_UNDEF"
+                and entry["st_info"]["type"] not in ("STT_SECTION", "STT_FILE")
+            ]
+    except ProfileError:
+        raise
+    except Exception as exc:
+        raise ProfileError(
+            "{}: failed to read symbols from '{}': {}".format(field, elf_path, exc)
+        ) from exc
+    if not matches:
+        raise ProfileError("{}: symbol {!r} not found in '{}'".format(field, name, elf_path))
+    if len(matches) != 1:
+        raise ProfileError(
+            "{}: symbol {!r} is duplicated in '{}'".format(field, name, elf_path)
+        )
+    return name, int(matches[0]["st_value"]) & ~1
+
+
+def _parse_calibration_stop(
+    raw: Any,
+    *,
+    symbol_elf: Optional[str] = None,
+    profile_path: Optional[Path] = None,
+) -> CalibrationStopConfig:
     if raw is None:
         return CalibrationStopConfig()
     if not isinstance(raw, dict):
         raise ProfileError("fault_sweep.calibration_stop: expected mapping")
-    unknown = sorted(set(raw) - {"address", "success_criteria"})
+    unknown = sorted(set(raw) - {"address", "symbol", "success_criteria"})
     if unknown:
         raise ProfileError(
             "fault_sweep.calibration_stop: unknown field(s): {}".format(
                 ", ".join(map(str, unknown))
             )
         )
+    if "address" in raw and "symbol" in raw:
+        raise ProfileError(
+            "fault_sweep.calibration_stop: use either address or symbol, not both"
+        )
     address = None
+    symbol = None
     if "address" in raw:
         address = _parse_int(
             raw.get("address"),
             "fault_sweep.calibration_stop.address",
+        )
+    elif "symbol" in raw:
+        symbol, address = _resolve_boundary_symbol(
+            raw.get("symbol"),
+            symbol_elf=symbol_elf,
+            profile_path=profile_path,
+            field="fault_sweep.calibration_stop.symbol",
         )
     success_criteria = _parse_bool(
         raw.get("success_criteria", False),
@@ -7170,6 +7262,7 @@ def _parse_calibration_stop(raw: Any) -> CalibrationStopConfig:
     )
     config = CalibrationStopConfig(
         address=address,
+        symbol=symbol,
         success_criteria=success_criteria,
     )
     if not config.enabled:
@@ -7183,6 +7276,7 @@ def _parse_fault_sweep(
     raw: Optional[Dict[str, Any]],
     *,
     bootloader_elf: Optional[str] = None,
+    symbols_elf: Optional[str] = None,
     profile_path: Optional[Path] = None,
 ) -> FaultSweepConfig:
     if raw is None:
@@ -7362,6 +7456,54 @@ def _parse_fault_sweep(
             ),
         )
 
+    symbol_source = symbols_elf or bootloader_elf
+    if "tracking_start_address" in raw and "tracking_start_symbol" in raw:
+        raise ProfileError(
+            "fault_sweep.tracking_start_symbol: use either tracking_start_address "
+            "or tracking_start_symbol, not both"
+        )
+    tracking_start_symbol = None
+    if "tracking_start_symbol" in raw:
+        tracking_start_symbol, tracking_start_address = _resolve_boundary_symbol(
+            raw.get("tracking_start_symbol"),
+            symbol_elf=symbol_source,
+            profile_path=profile_path,
+            field="fault_sweep.tracking_start_symbol",
+        )
+    else:
+        tracking_start_address = _parse_int(
+            raw.get("tracking_start_address", 0),
+            "fault_sweep.tracking_start_address",
+        )
+
+    if (
+        "recovery_tracking_start_address" in raw
+        and "recovery_tracking_start_symbol" in raw
+    ):
+        raise ProfileError(
+            "fault_sweep.recovery_tracking_start_symbol: use either "
+            "recovery_tracking_start_address or recovery_tracking_start_symbol, not both"
+        )
+    recovery_tracking_start_symbol = None
+    if "recovery_tracking_start_symbol" in raw:
+        recovery_tracking_start_symbol, recovery_tracking_start_address = (
+            _resolve_boundary_symbol(
+                raw.get("recovery_tracking_start_symbol"),
+                symbol_elf=symbol_source,
+                profile_path=profile_path,
+                field="fault_sweep.recovery_tracking_start_symbol",
+            )
+        )
+    elif "recovery_tracking_start_address" not in raw:
+        recovery_tracking_start_address = None
+    elif raw["recovery_tracking_start_address"] == "reset":
+        recovery_tracking_start_address = 0
+    else:
+        recovery_tracking_start_address = _parse_int(
+            raw["recovery_tracking_start_address"],
+            "fault_sweep.recovery_tracking_start_address",
+        )
+
     fs_cfg = FaultSweepConfig(
         mode=raw.get("mode", "runtime"),
         max_writes=raw.get("max_writes", "auto"),
@@ -7420,19 +7562,15 @@ def _parse_fault_sweep(
             "fault_sweep.setup_once_per_machine",
         ),
         vtor_settle_iters=int(raw.get("vtor_settle_iters", 0)),
-        tracking_start_address=_parse_int(
-            raw.get("tracking_start_address", 0),
-            "fault_sweep.tracking_start_address",
+        tracking_start_address=tracking_start_address,
+        tracking_start_symbol=tracking_start_symbol,
+        recovery_tracking_start_address=recovery_tracking_start_address,
+        recovery_tracking_start_symbol=recovery_tracking_start_symbol,
+        calibration_stop=_parse_calibration_stop(
+            raw.get("calibration_stop"),
+            symbol_elf=symbol_source,
+            profile_path=profile_path,
         ),
-        recovery_tracking_start_address=(
-            None if "recovery_tracking_start_address" not in raw
-            else 0 if raw["recovery_tracking_start_address"] == "reset"
-            else _parse_int(
-                raw["recovery_tracking_start_address"],
-                "fault_sweep.recovery_tracking_start_address",
-            )
-        ),
-        calibration_stop=_parse_calibration_stop(raw.get("calibration_stop")),
         expected_rollback_at_cycle=expected_rollback_at_cycle,
         phase2_fault=_parse_phase2_fault(raw.get("phase2_fault")),
         hook_fault=hook_fault,
@@ -7515,7 +7653,7 @@ def _parse_fault_sweep(
         ),
         recovery_coverage=_parse_fault_sweep_recovery_coverage(
             raw,
-            bootloader_elf=bootloader_elf,
+            bootloader_elf=symbol_source,
             profile_path=profile_path,
         ),
         marginal_operations=_parse_marginal_operations(
@@ -8111,6 +8249,7 @@ def _parse_recovery_coverage(
                 "source_files",
                 "address_ranges",
                 "mechanism",
+                "function_match",
             }
         ),
         context,
@@ -8130,12 +8269,14 @@ def _parse_recovery_coverage(
         0xFFFFFFFF,
     )
     mechanism = str(raw.get("mechanism", AUTO_COVERAGE_MECHANISM))
+    function_match = str(raw.get("function_match", "substring"))
     cfg = RecoveryCoverageConfig(
         enabled=enabled,
         functions=functions,
         source_files=source_files,
         address_ranges=address_ranges,
         mechanism=mechanism,
+        function_match=function_match,
     )
     if not cfg.enabled:
         return cfg
@@ -8173,6 +8314,7 @@ def _parse_recovery_coverage(
                 for start, end in cfg.address_ranges
             ],
             mechanism=cfg.mechanism,
+            function_match=cfg.function_match,
             repo_root=str(repo_root),
         )
     except RecoveryCoverageError as exc:
@@ -12093,7 +12235,7 @@ _STRICT_TOP_LEVEL_KEYS = frozenset(
         "state_probe", "success_criteria", "success_criteria_overrides",
         "fault_sweep", "update_sequence", "state_fuzzer", "security_policy",
         "update_protocol", "authorization_review",
-        "firmware_elf", "fuzz_corpus", "expect", "semantic_assertions",
+        "firmware_elf", "symbols_elf", "fuzz_corpus", "expect", "semantic_assertions",
         "invariants", "invariant_providers", "invariant_config", "initial_states",
         "metadata_fault_regions", "multi_component", "nvs_region",
         "bootloader_region", "boot_register_pre_writes", "boot_registers",
@@ -12135,7 +12277,9 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "firmware_reset_symbol", "stimulus_tick_counter_symbol",
         "stimulus_scheduler_state_symbol", "setup_once_per_machine",
         "vtor_settle_iters",
-        "tracking_start_address", "recovery_tracking_start_address", "calibration_stop",
+        "tracking_start_address", "tracking_start_symbol",
+        "recovery_tracking_start_address", "recovery_tracking_start_symbol",
+        "calibration_stop",
         "expected_rollback_at_cycle", "phase2_fault", "hook_fault",
         "confirm_cycle", "multi_fault", "read_fault_config",
         "instruction_skip_config", "timed_bit_corruption_config",
@@ -12472,7 +12616,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                 "severity_model",
             },
             "timed_bit_corruption_config": {"pairs"},
-            "calibration_stop": {"address", "success_criteria"},
+            "calibration_stop": {"address", "symbol", "success_criteria"},
             "verification_bypass_probe": {"enabled", "probe_functions"},
             "metadata_fault": {"enabled", "fault_types"},
             "metadata_delta": {"enabled", "fields"},
@@ -12507,7 +12651,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
             },
             "recovery_coverage": {
                 "enabled", "functions", "source_files", "address_ranges",
-                "mechanism",
+                "mechanism", "function_match",
             },
             "marginal_operations": {
                 "enabled", "window_us", "bit_fraction", "decay", "seed",
@@ -12558,6 +12702,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                             "source_files",
                             "address_ranges",
                             "mechanism",
+                            "function_match",
                         }
                     ),
                     "fault_sweep.phase2_fault.state_search.recovery_coverage",
@@ -12809,7 +12954,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
             image_path,
             "images.{}".format(slot_name),
         )
-    for field_name in ("setup_script", "firmware_elf", "fuzz_corpus"):
+    for field_name in ("setup_script", "firmware_elf", "symbols_elf", "fuzz_corpus"):
         if data.get(field_name):
             _validate_strict_relative_path(data.get(field_name), field_name)
     _validate_strict_path_list(data.get("extra_peripherals"), "extra_peripherals")
@@ -13318,9 +13463,16 @@ def _load_profile(
     success_criteria_overrides = _parse_success_criteria_overrides(
         data.get("success_criteria_overrides")
     )
+    symbols_elf_raw = data.get("symbols_elf")
+    symbols_elf: Optional[str] = (
+        str(symbols_elf_raw).strip() if symbols_elf_raw is not None else None
+    )
+    if symbols_elf_raw is not None and not symbols_elf:
+        raise ProfileError("symbols_elf: expected a non-empty path")
     fault_sweep = _parse_fault_sweep(
         data.get("fault_sweep"),
         bootloader_elf=bootloader_elf,
+        symbols_elf=symbols_elf,
         profile_path=path,
     )
     if (
@@ -13692,6 +13844,7 @@ def _load_profile(
         residual_image=residual_image,
 
         firmware_elf=firmware_elf,
+        symbols_elf=symbols_elf,
         persistent_state_layout=persistent_state_layout,
         terminal_error_paths=terminal_error_paths,
         boundary_campaigns=boundary_campaigns,
@@ -13808,6 +13961,7 @@ def main() -> int:
         "description": profile.description,
         "platform": profile.platform,
         "bootloader_elf": profile.bootloader_elf,
+        "symbols_elf": profile.symbols_elf,
         "bootloader_entry": "0x{:08X}".format(profile.bootloader_entry),
         "bootloader_algorithm": profile.bootloader_algorithm,
         "slots": {
@@ -13833,6 +13987,14 @@ def main() -> int:
             profile.fault_sweep.stimulus_scheduler_state_symbol
         ),
         "setup_once_per_machine": profile.fault_sweep.setup_once_per_machine,
+        "tracking_start_symbol": profile.fault_sweep.tracking_start_symbol,
+        "tracking_start_address": profile.fault_sweep.tracking_start_address,
+        "recovery_tracking_start_symbol": (
+            profile.fault_sweep.recovery_tracking_start_symbol
+        ),
+        "recovery_tracking_start_address": (
+            profile.fault_sweep.recovery_tracking_start_address
+        ),
         "calibration_time_slice": profile.fault_sweep.calibration_time_slice,
         "phase1_time_slice": profile.fault_sweep.phase1_time_slice,
         "phase2_time_slice": profile.fault_sweep.phase2_time_slice,
@@ -13893,6 +14055,7 @@ def main() -> int:
         ),
         "calibration_stop": {
             "address": profile.fault_sweep.calibration_stop.address,
+            "symbol": profile.fault_sweep.calibration_stop.symbol,
             "success_criteria": profile.fault_sweep.calibration_stop.success_criteria,
         },
         "otadata_expect": profile.success_criteria.otadata_expect,
