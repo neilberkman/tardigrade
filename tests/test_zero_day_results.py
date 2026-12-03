@@ -72,7 +72,7 @@ class TestCanonicalProfileSlug(unittest.TestCase):
                 self.assertEqual(search.first_cut_mode, "all")
                 self.assertEqual(search.max_cuts, 3)
                 self.assertEqual(search.max_new_states, 48)
-                self.assertEqual(search.max_wall_time_s, 180.0)
+                self.assertEqual(search.max_wall_time_s, 900.0)
                 self.assertEqual(search.shard_count, 1)
                 self.assertEqual(search.corpus.replay_max_entries, 128)
                 self.assertEqual(search.corpus.replay_max_wall_time_s, 900.0)

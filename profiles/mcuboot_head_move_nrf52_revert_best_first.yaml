@@ -3,13 +3,14 @@ name: mcuboot_head_move_nrf52_revert_best_first
 description: >
   Bounded current-HEAD swap-move revert search that ranks every calibrated
   first cut and its recovery descendants with the best-first scheduler. The
-  inherited campaign explores at most three cuts, 48 new states, and 180
-  seconds of recovery-search work.
+  campaign explores at most three cuts, 48 new states, and 900 seconds of
+  recovery-search work.
 
 fault_sweep:
   phase2_fault:
     state_search:
       order: best_first
+      max_wall_time_s: 900
       first_cuts:
         mode: all
       corpus:
