@@ -112,8 +112,12 @@ The search covers all calibrated program and erase operations in `write_site`
 order with four call-context shards. Each shard runs on its own GitHub runner,
 so all four explore concurrently with independent memory and search budgets.
 The workflow retains DWARF function data in its current-head ELF so
-call-context keys and write sites can be resolved before the search starts. A
-guarded chain-corpus merge publishes useful recovery paths as a
+call-context keys and write sites can be resolved before the search starts.
+Each shard intentionally stops after 192 new states. A dedicated policy gate
+accepts that incomplete verdict only when every distinct first-cut state was
+tested, all cross-checks and the clean control passed, no result or corpus
+evidence is missing, and every finding belongs to a reviewed class. A guarded
+chain-corpus merge publishes useful recovery paths as a
 90-day artifact; the next successful run restores the newest published corpus
 before exploring the new revision.
 

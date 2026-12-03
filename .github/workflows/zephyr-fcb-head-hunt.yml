@@ -230,7 +230,16 @@ jobs:
             --point-budget-s 300 \
             --target-revision "${ZEPHYR_COMMIT}" \
             --fail-on-unclassified-findings \
+            --no-assert-verdict \
             --output "results/shard-${SHARD_INDEX}.json"
+
+      - name: Require complete first-cut and clean bounded-search evidence
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+        run: |
+          python3 scripts/action_helpers.py require-bounded-state-search-report \
+            --report "results/shard-${SHARD_INDEX}.json" \
+            --max-new-states 192
 
       - name: Upload shard evidence
         if: always()

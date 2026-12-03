@@ -67,7 +67,7 @@ fault_sweep:
         ranges: []
       address_ranges: []
       max_cuts: 2
-      max_new_states: 128
+      max_new_states: 192
       max_wall_time_s: 1200
       cross_check_every: 8
       corpus:

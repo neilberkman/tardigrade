@@ -28,6 +28,7 @@ from action_helpers import (  # noqa: E402
     parse_positive_int,
     parse_workers,
     publish_report,
+    require_bounded_state_search_report,
     require_conclusive_runtime_report,
     resolve_workspace_path,
     select_github_release_asset,
@@ -36,6 +37,185 @@ from action_helpers import (  # noqa: E402
     validate_runner,
     validate_sha256,
 )
+
+
+def _bounded_report() -> dict:
+    zero_integrity = {
+        key: 0
+        for key in (
+            "incomplete missing_results extra_results protocol_errors runner_errors "
+            "malformed_results malformed_controls infrastructure_errors "
+            "control_infrastructure_errors timeouts control_timeouts skipped_results "
+            "control_skipped not_injected faulted_controls intentionally_skipped"
+        ).split()
+    }
+    zero_runtime = {
+        key: 0
+        for key in (
+            "infrastructure_error_points timeout_points protocol_error_points "
+            "runner_error_points malformed_result_points malformed_control_points "
+            "missing_result_points extra_result_points incomplete_fault_points "
+            "skipped_fault_points control_infrastructure_error_points "
+            "control_timeout_points control_skipped_points faulted_control_points "
+            "intentionally_skipped_fault_points discarded_no_fault_fired"
+        ).split()
+    }
+    kind_zero = {
+        "infrastructure_error": 0, "timeout": 0, "missing": 0,
+        "skipped": 0, "skip_reasons": {},
+    }
+    return {
+        "verdict": "FAIL — campaign result coverage is incomplete",
+        "state_search_shard": {"max_new_states": 192},
+        "summary": {
+            "runtime_sweep": {
+                **zero_runtime,
+                "campaign_complete": False,
+                "total_fault_points": 192,
+                "campaign_integrity": {
+                    **zero_integrity,
+                    "complete": False,
+                    "planner_count_supplied": True,
+                    "intentional_control_only": False,
+                    "requested": 192, "returned": 192, "injected": 192,
+                    "control_points": 1, "expected_control_points": 1,
+                },
+                "recovery_state_search": {
+                    "complete": False,
+                    "stopped_reason": "max_new_states",
+                    "states_booted": 192,
+                    "deeper_cut_states_booted": 127,
+                    "states_excluded_by_max_new_states": 9,
+                    "states_excluded_by_wall_time": 0,
+                    "states_excluded_by_coverage_plateau": 0,
+                    "unexpanded_states_at_wall_time": 0,
+                    "unexpanded_states_at_coverage_plateau": 0,
+                    "first_cuts_out_of_range": 0,
+                    "first_cut_programs_out_of_range": 0,
+                    "first_cut_erases_out_of_range": 0,
+                    "recovery_operations_excluded_by_address": 0,
+                    "recovery_operations_excluded_by_fault_type": 0,
+                    "recovery_operations_excluded_by_max_cuts": 0,
+                    "cross_checks_run": 127,
+                    "cross_checks_passed": 127,
+                    "corpus": {"entries_not_found": 0, "entries_deferred": 0},
+                },
+                "point_counts": {
+                    "first_cut_states": {
+                        "available": True,
+                        "tested_states": 67, "planned_states": 67,
+                        "distinct_states": 67, "capped_states": 0,
+                        "program": {
+                            "tested_states": 67, "planned_states": 67,
+                            "distinct_states": 67, "capped_states": 0,
+                        },
+                        "erase": {
+                            "tested_states": 0, "planned_states": 0,
+                            "distinct_states": 0, "capped_states": 0,
+                        },
+                    },
+                    "kinds": {
+                        "control": {
+                            **kind_zero, "requested": 1, "run": 1,
+                            "evaluated": 1, "issues": 0,
+                        },
+                        "state_search_single_cut": {**kind_zero},
+                        "two_cut_state_search": {
+                            **kind_zero, "skipped": 9,
+                            "skip_reasons": {"max_new_states": 9},
+                        },
+                    },
+                    "totals": {
+                        "skipped": 9, "infrastructure_error": 0,
+                        "timeout": 0, "missing": 0,
+                    },
+                },
+                "control": {
+                    "boot_outcome": "success", "effective_outcome": "success",
+                    "issue_count": 0, "signals": {"expectations_met": True},
+                },
+                "unclassified_findings": 0,
+                "known_findings": {
+                    "unclassified": 0, "unclassified_states": [],
+                },
+            },
+            "chain_corpus": {
+                "policy": {"error_on_regression": True},
+                "entries_deferred": 0, "entries_not_found": 0,
+                "summary": {"regressed": 0, "not_found": 0},
+            },
+        },
+    }
+
+
+class TestBoundedStateSearchPolicy(unittest.TestCase):
+    def _check(self, report: dict) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            require_bounded_state_search_report(path, expected_max_new_states=192)
+
+    def test_accepts_clean_max_new_states_stop(self):
+        self._check(_bounded_report())
+
+    def test_rejects_incomplete_coverage_and_failed_cross_check(self):
+        for name in ("coverage", "cross_check"):
+            report = _bounded_report()
+            runtime = report["summary"]["runtime_sweep"]
+            if name == "coverage":
+                runtime["point_counts"]["first_cut_states"]["tested_states"] = 66
+            else:
+                runtime["recovery_state_search"]["cross_checks_passed"] = 126
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self._check(report)
+
+    def test_rejects_wrong_types_errors_unclassified_and_regression(self):
+        for name in ("wrong_type", "infra", "unclassified", "regression"):
+            report = _bounded_report()
+            runtime = report["summary"]["runtime_sweep"]
+            if name == "wrong_type":
+                runtime["timeout_points"] = False
+            elif name == "infra":
+                runtime["infrastructure_error_points"] = 1
+            elif name == "unclassified":
+                runtime["known_findings"]["unclassified_states"] = [{"state": "x"}]
+            else:
+                report["summary"]["chain_corpus"]["summary"]["regressed"] = 1
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self._check(report)
+
+    def test_rejects_absent_required_evidence(self):
+        paths = (
+            ("verdict",),
+            ("state_search_shard", "max_new_states"),
+            ("summary", "runtime_sweep", "campaign_integrity"),
+            ("summary", "runtime_sweep", "recovery_state_search", "cross_checks_run"),
+            ("summary", "runtime_sweep", "point_counts", "first_cut_states", "tested_states"),
+            ("summary", "runtime_sweep", "control", "signals", "expectations_met"),
+            ("summary", "chain_corpus", "entries_not_found"),
+        )
+        for path in paths:
+            report = _bounded_report()
+            parent = report
+            for key in path[:-1]:
+                parent = parent[key]
+            parent.pop(path[-1])
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self._check(report)
+
+    def test_rejects_other_stop_skip_or_bad_control(self):
+        for name in ("wall_stop", "other_skip", "bad_control"):
+            report = _bounded_report()
+            runtime = report["summary"]["runtime_sweep"]
+            if name == "wall_stop":
+                runtime["recovery_state_search"]["stopped_reason"] = "max_wall_time_s"
+            elif name == "other_skip":
+                row = runtime["point_counts"]["kinds"]["two_cut_state_search"]
+                row["skip_reasons"] = {"max_wall_time_s": row["skipped"]}
+            else:
+                runtime["control"]["effective_outcome"] = "hard_fault"
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self._check(report)
 
 
 class _Response(io.BytesIO):
