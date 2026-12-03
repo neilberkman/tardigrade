@@ -9864,7 +9864,8 @@ def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
         "operation_kind", "operation", "kind", "cut_index_ranges",
         "cut_ranges", "ranges", "indices", "program", "write", "w",
         "erase", "e", "position", "index", "function",
-        "call_chain_contains",
+        "call_chain", "call_chain_contains", "cut_ids", "keys", "target",
+        "address",
     }
     unknown = sorted(set(value) - allowed)
     if unknown:
@@ -9877,6 +9878,16 @@ def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
     aliases = {"w": "program", "write": "program", "e": "erase"}
     operation = aliases.get(str(operation).strip().lower(), str(operation).strip().lower())
     evidence: Dict[str, Any] = {}
+    identity_values = [value[key] for key in ("cut_ids", "keys") if key in value]
+    if len(identity_values) > 1:
+        raise ProfileError(context + ": duplicate cut identity matcher")
+    if identity_values:
+        cut_ids = _known_finding_string_list(
+            identity_values[0], context + ".cut_ids"
+        )
+        if not cut_ids:
+            raise ProfileError(context + ".cut_ids: expected non-empty strings")
+        evidence["cut_ids"] = cut_ids
     if "function" in value:
         function = value["function"]
         if not isinstance(function, str) or not function.strip():
@@ -9891,6 +9902,61 @@ def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
                 context + ".call_chain_contains: expected non-empty strings"
             )
         evidence["call_chain_contains"] = members
+    if "call_chain" in value:
+        chain = value["call_chain"]
+        if not isinstance(chain, list) or not all(
+            isinstance(member, str) and member.strip() for member in chain
+        ):
+            raise ProfileError(context + ".call_chain: expected a list of strings")
+        evidence["call_chain"] = [member.strip() for member in chain]
+    if "target" in value and "address" in value:
+        raise ProfileError(context + ": specify target or address, not both")
+    if "address" in value:
+        address = value["address"]
+        if not isinstance(address, (int, str)) or isinstance(address, bool):
+            raise ProfileError(context + ".address: expected a non-negative integer")
+        try:
+            address = int(address, 0) if isinstance(address, str) else int(address)
+        except (TypeError, ValueError):
+            raise ProfileError(context + ".address: expected a non-negative integer")
+        if isinstance(value["address"], bool) or address < 0:
+            raise ProfileError(context + ".address: expected a non-negative integer")
+        evidence["target"] = {"address": address}
+    elif "target" in value:
+        target = value["target"]
+        if not isinstance(target, dict) or set(target) not in (
+            {"address"}, {"range", "offset"}
+        ):
+            raise ProfileError(
+                context + ".target: expected address or range and offset"
+            )
+        if "address" in target:
+            address = target["address"]
+            if not isinstance(address, (int, str)) or isinstance(address, bool):
+                raise ProfileError(
+                    context + ".target.address: expected a non-negative integer"
+                )
+            try:
+                address = int(address, 0) if isinstance(address, str) else int(address)
+            except (TypeError, ValueError):
+                raise ProfileError(
+                    context + ".target.address: expected a non-negative integer"
+                )
+            if isinstance(target["address"], bool) or address < 0:
+                raise ProfileError(
+                    context + ".target.address: expected a non-negative integer"
+                )
+            evidence["target"] = {"address": address}
+        else:
+            range_name = target.get("range")
+            offset = target.get("offset")
+            if not isinstance(range_name, str) or not range_name.strip():
+                raise ProfileError(context + ".target.range: expected non-empty string")
+            if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+                raise ProfileError(
+                    context + ".target.offset: expected a non-negative integer"
+                )
+            evidence["target"] = {"range": range_name.strip(), "offset": offset}
     if isinstance(range_value, dict) and range_value and all(
         aliases.get(str(key).strip().lower(), str(key).strip().lower())
         in {"program", "erase"}
@@ -9908,10 +9974,17 @@ def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
             "ranges": parsed_ranges[operation],
             **evidence,
         }
-    if operation not in {"program", "erase"}:
+    if operation not in {"program", "erase", "none"}:
         raise ProfileError(context + ": operation kind must be program or erase")
     if range_value is None:
-        raise ProfileError(context + ": requires cut-index ranges")
+        if not evidence:
+            raise ProfileError(
+                context + ": requires cut-index ranges or cut identity/site evidence"
+            )
+        return {
+            **({"operation_kind": operation} if operation != "none" else {}),
+            **evidence,
+        }
     ranges = _known_finding_cut_ranges(
         {operation: range_value}, context + ".cut_index_ranges"
     )

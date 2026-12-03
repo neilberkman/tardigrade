@@ -2828,6 +2828,11 @@ recorded prefix. Candidate snapshots are not retained. Resumed shards still
 require matching cumulative budgets.
 `summary.runtime_sweep.recovery_state_search` contains the search counts.
 The merged main runtime sweep includes one copy of the ordinary points.
+Known-finding classes and their named metadata ranges travel in each shard's
+report context. The merger recomputes `known_findings`,
+`known_finding_counts`, and `unclassified_findings` from the merged rows, with
+the same classification rules and named-address resolution as an unsharded
+run.
 The output records which shards hit a bound in
 `state_search_merge.stopped_shards`. Any such stop makes the merged search
 incomplete, even if another runner observed the same state. Wall limits apply
@@ -4252,7 +4257,12 @@ known_findings:
       length: [1, 2]
       positions:
         0:
-          program: [[2, 8], [12, 14]]
+          # A one-cut ID survives ordinal movement. `keys` is an alias.
+          cut_ids: [chain-61a93b79928c08c914725f77]
+          operation_kind: program
+          function: flash_write
+          call_chain: [fcb_append, boot_go]
+          target: {range: primary, offset: 256}
         1:
           operation_kind: erase
           ranges: [{start: 0, end: 1}]
@@ -4288,15 +4298,30 @@ searches. Its `length` is one positive integer or a list of accepted lengths.
 When a shorter accepted length has no listed position, that position is not
 tested; one class can cover a one-cut state while constraining the second cut
 of its two-cut states.
-Each `positions` entry specifies an operation kind and one or more inclusive,
+Each `positions` entry can specify an operation kind and one or more inclusive,
 possibly disjoint ranges. A position can use the compact
 `program: [[2, 8], [12, 14]]` form shown above or the explicit
 `operation_kind` plus `ranges` form. A position list is also accepted, where
-the list index is the cut position. Optional `function` requires an exact
-observed function, while `call_chain_contains` requires each listed function
-to be present and permits additional frames. These call-context constraints
-require complete canonical corpus keys for every cut in the chain; missing,
-partial, or malformed key evidence fails closed. `stable_chain_ids` matches
+the list index is the cut position. A position can instead, or additionally,
+identify the interrupted site from its observed corpus key:
+
+- `cut_ids` (alias `keys`) accepts canonical IDs computed for that position's
+  single observed key. It does not fall back to an ordinal when the cut is
+  unkeyed or has a different key.
+- `function` requires an exact observed function. `call_chain` requires the
+  exact ordered caller list; `call_chain_contains` requires each listed caller
+  and permits additional frames.
+- `target` accepts either `{address: ...}` or `{range: ..., offset: ...}`.
+  `address` is shorthand for the absolute-address form. Named targets are
+  resolved from profile metadata regions and slots, so an absolute and named
+  target can identify the same site.
+
+These constraints are conjunctive, and site-only positions do not need an
+ordinal range or operation kind. They require complete canonical corpus keys
+for every cut in the chain; an unkeyed cut and partial or malformed key
+evidence fail closed. Each observed key must contain the complete key fields,
+and its operation kind, ordinal hint, and target address must agree with the
+recorded cut. `stable_chain_ids` matches
 the canonical ID derived from the ordered observed corpus keys, not the
 requested replay ID. Every replay resolution must be exact, the observed key
 kind and target address must agree with its cut and the row's final fault
@@ -4309,6 +4334,23 @@ incomplete, or contradictory replay evidence is rejected. An explored row can
 carry newly observed keys whose ID is not yet listed by the class and still use
 the positional constraints as its fallback. Replay rows remain bound to exact
 accepted IDs, and an approximate replay never falls back to positions.
+
+`corpus_replay` itself is validated before a known class can match. It must be
+a mapping, and `final`, when present, must be boolean. A final row (including a
+legacy row with no `final`) requires any keyed `entry_id` and any supplied
+`prefix_entry_id` to equal the canonical observed chain ID. A `seed-*` source
+ID is provenance rather than a keyed chain ID and may remain on a final row.
+An intermediate row uses `final: false`, must be marked as a replay step, and
+must supply the canonical prefix ID; its full entry ID cannot masquerade as
+that prefix.
+
+When a class requires `uncorrectable_read_of_cut_word`, classification also
+validates the evidence that produced the code. The top-level finding and every
+executed boot cycle must identify the cut word, every executed cycle must be a
+hard fault carrying that finding class and address, and
+`uncorrectable_cut_word_cycles` must cover those cycles exactly. The row's
+fault address and final cut address must agree. Conflicting, missing, malformed,
+or duplicate evidence leaves the state unclassified.
 
 Path matchers are exact per disposition. A list such as
 `lost: ["record[0]"]` matches path names only. A mapping such as

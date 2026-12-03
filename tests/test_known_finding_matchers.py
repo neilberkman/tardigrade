@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import sys
 from pathlib import Path
 
@@ -103,6 +104,8 @@ def test_parser_accepts_positional_disjoint_cut_ranges_and_stable_ids() -> None:
         {"cut_chain": {"positions": {0: {"operation_kind": "read", "ranges": [1]}}}},
         {"cut_chain": {"length": 0}},
         {"cut_chain": {"positions": {-1: {"program": [1, 2]}}}},
+        {"cut_chain": {"positions": {0: {"address": 1.5}}}},
+        {"cut_chain": {"positions": {0: {"target": {"address": 1.5}}}}},
         {"written_path_values": {"after_cut": [17]}},
         {
             "finding_codes": {"exact": ["A"]},
@@ -216,6 +219,173 @@ def test_parser_and_matcher_require_exact_observed_cut_call_chain_evidence() -> 
     )
     assert summary["counts"] == {"header_init_followup": 1}
     assert summary["unclassified"] == 4
+
+
+def test_position_matcher_accepts_key_identity_and_site_without_ordinals() -> None:
+    key = {
+        "kind": "write",
+        "function": "flash_write",
+        "call_chain": ["journal_append", "save_record"],
+        "target": {"range": "journal", "offset": 16},
+        "occurrence": 2,
+        "index_hint": 7,
+    }
+    cut_id = entry_id([key])
+    classes = _parse_known_findings({
+        "journal_write": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {"positions": {0: {
+                "keys": [cut_id],
+                "function": "flash_write",
+                "call_chain": ["journal_append", "save_record"],
+                "call_chain_contains": ["save_record"],
+                "target": {"range": "journal", "offset": 16},
+            }}},
+        }
+    })
+    assert classes[0]["cut_chain"]["positions"]["0"] == {
+        "cut_ids": [cut_id],
+        "function": "flash_write",
+        "call_chain": ["journal_append", "save_record"],
+        "call_chain_contains": ["save_record"],
+        "target": {"range": "journal", "offset": 16},
+    }
+
+    def keyed_row(point: str, state: str, observed_key) -> dict:
+        row = _chain_row(point, state, 7)
+        row["recovery_state_search"]["chain"]["cuts"] = [{
+            "operation": "write",
+            "operation_index": 7,
+            "address": 0x2010,
+            **({"corpus_key": observed_key} if observed_key is not None else {}),
+        }]
+        return row
+
+    rows = [
+        keyed_row("shifted", "state-shifted", key),
+        keyed_row(
+            "wrong-site", "state-wrong-site",
+            {**key, "function": "unrelated_write"},
+        ),
+        keyed_row("unkeyed", "state-unkeyed", None),
+    ]
+    summary = summarize_known_findings(
+        rows,
+        [_failure(row["point_id"], row["state_identity"]) for row in rows],
+        classes,
+        named_ranges={"journal": 0x2000},
+    )
+    assert summary["counts"] == {"journal_write": 1}
+    assert summary["unclassified"] == 2
+
+
+@pytest.mark.parametrize(
+    "key_update",
+    [
+        {"remove": "call_chain"},
+        {"index_hint": 8},
+        {"target": {"range": "journal"}},
+        {"target": {"address": 1.5}},
+        {"unexpected": True},
+    ],
+)
+def test_observed_chain_keys_fail_closed_on_schema_or_index_errors(
+    key_update: dict,
+) -> None:
+    key = {
+        "kind": "write", "function": "flash_write",
+        "call_chain": ["journal_append"], "target": {"address": 0x2010},
+        "occurrence": 1, "index_hint": 7,
+    }
+    if "remove" in key_update:
+        key.pop(key_update["remove"])
+    else:
+        key.update(key_update)
+    row = _chain_row("malformed", "state-malformed", 7)
+    row["recovery_state_search"]["chain"]["cuts"] = [{
+        "operation": "write", "operation_index": 7, "corpus_key": key,
+    }]
+    classes = _parse_known_findings({
+        "ordinal": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {"positions": [{"program": [7, 7]}]},
+        }
+    })
+    summary = summarize_known_findings(
+        [row], [_failure("malformed", "state-malformed")], classes
+    )
+    assert summary["counts"] == {"ordinal": 0}
+    assert summary["unclassified"] == 1
+
+
+def test_replay_finality_and_ids_are_validated_against_observed_chain() -> None:
+    key = {
+        "kind": "write", "function": "flash_write",
+        "call_chain": ["journal_append"], "target": {"address": 0x2010},
+        "occurrence": 1, "index_hint": 7,
+    }
+    chain_id = entry_id([key])
+    base = _chain_row("replay", "state-replay", 7)
+    base["recovery_state_search"]["chain"]["cuts"] = [{
+        "operation": "write", "operation_index": 7, "address": 0x2010,
+        "corpus_key": key,
+    }]
+    resolution = [{"status": "exact", "observed_key": key}]
+    classes = _parse_known_findings({
+        "known": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {"stable_chain_ids": [chain_id]},
+        }
+    })
+
+    def replay_row(point: str, replay, *, step: bool = True) -> dict:
+        row = copy.deepcopy(base)
+        row["point_id"] = point
+        row["state_identity"] = "state-" + point
+        if step:
+            row["corpus_replay_step"] = True
+        row["corpus_replay"] = replay
+        return row
+
+    rows = [
+        replay_row("final", {
+            "entry_id": chain_id, "prefix_entry_id": chain_id, "final": True,
+            "resolutions": resolution,
+        }),
+        replay_row("seed-final", {
+            "entry_id": "seed-0123456789abcdef01234567",
+            "prefix_entry_id": chain_id,
+            "final": True,
+            "resolutions": resolution,
+        }),
+        replay_row("prefix", {
+            "entry_id": "chain-full-parent", "prefix_entry_id": chain_id,
+            "final": False, "resolutions": resolution,
+        }),
+        replay_row("non-mapping", "invalid"),
+        replay_row("non-boolean-final", {
+            "entry_id": chain_id, "final": "false", "resolutions": resolution,
+        }),
+        replay_row("wrong-final-id", {
+            "entry_id": "chain-wrong", "prefix_entry_id": chain_id,
+            "final": True, "resolutions": resolution,
+        }),
+        replay_row("false-full-length", {
+            "entry_id": chain_id, "prefix_entry_id": chain_id,
+            "final": False, "resolutions": resolution,
+        }),
+        replay_row("false-without-step", {
+            "entry_id": "chain-parent", "prefix_entry_id": chain_id,
+            "final": False, "resolutions": resolution,
+        }, step=False),
+    ]
+    summary = summarize_known_findings(
+        rows,
+        [_failure(row["point_id"], row["state_identity"]) for row in rows],
+        classes,
+    )
+    assert summary["counts"] == {"known": 3}
+    assert summary["unclassified"] == 5
 
 
 def test_positional_cut_chain_distinguishes_same_first_cut_and_supports_stable_id() -> None:
@@ -827,3 +997,104 @@ def test_every_row_for_state_must_agree_on_cut_chain_and_outcomes() -> None:
         )
         assert summary["counts"] == {"expected": 0}
         assert summary["unclassified_states"][0]["reason"] == "no_matching_class"
+
+
+def test_colliding_point_ids_make_every_involved_state_ambiguous() -> None:
+    rows = [
+        {
+            "point_id": "same-point", "state_identity": state,
+            "finding_codes": ["RECORD_LOSS"],
+        }
+        for state in ("state-a", "state-b")
+    ]
+    classes = _parse_known_findings({
+        "known": {"finding_codes": ["RECORD_LOSS"]}
+    })
+    summary = summarize_known_findings(
+        rows,
+        [{"point_id": "same-point"}],
+        classes,
+    )
+    assert summary["counts"] == {"known": 0}
+    assert summary["unclassified"] == 2
+    assert {
+        item["reason"] for item in summary["unclassified_states"]
+    } == {"ambiguous_point_state"}
+
+
+def test_uncorrectable_cut_word_class_requires_complete_cycle_address_evidence() -> None:
+    address = 0x2010
+    good = {
+        "point_id": "good",
+        "state_identity": "state-good",
+        "fault_address": address,
+        "finding_address": address,
+        "finding_class": "uncorrectable_read_of_cut_word",
+        "finding_codes": ["uncorrectable_read_of_cut_word"],
+        "uncorrectable_cut_word_cycles": [0, 1],
+        "recovery_state_search": {"chain": {"cuts": [
+            {"operation": "write", "operation_index": 7, "address": address}
+        ]}},
+        "boot_cycles": [
+            {
+                "cycle": cycle,
+                "boot_outcome": "hard_fault",
+                "finding_class": "uncorrectable_read_of_cut_word",
+                "finding_address": address,
+            }
+            for cycle in (0, 1)
+        ],
+    }
+    rows = [good]
+
+    def replace_cut_address_with_alias(row: dict) -> None:
+        cut = row["recovery_state_search"]["chain"]["cuts"][-1]
+        cut["fault_address"] = cut.pop("address")
+
+    mutations = [
+        lambda row: row.update(finding_address=address + 1),
+        lambda row: row["boot_cycles"][1].update(finding_address=address + 1),
+        lambda row: row["boot_cycles"][1].update(finding_class="other"),
+        lambda row: row.update(uncorrectable_cut_word_cycles=[0]),
+        lambda row: row.update(uncorrectable_cut_word_cycles=[0, 0, 1]),
+        lambda row: row["recovery_state_search"]["chain"]["cuts"][-1].update(
+            address=address + 1
+        ),
+        replace_cut_address_with_alias,
+        lambda row: row["boot_cycles"][1].update(boot_outcome="success"),
+        lambda row: row["boot_cycles"][1].update(cycle="1"),
+    ]
+    for index, mutate in enumerate(mutations):
+        row = copy.deepcopy(good)
+        row["point_id"] = "bad-{}".format(index)
+        row["state_identity"] = "state-bad-{}".format(index)
+        mutate(row)
+        rows.append(row)
+    classes = _parse_known_findings({
+        "known": {"finding_codes": ["uncorrectable_read_of_cut_word"]}
+    })
+    summary = summarize_known_findings(
+        rows,
+        [_failure(row["point_id"], row["state_identity"]) for row in rows],
+        classes,
+    )
+    assert summary["counts"] == {"known": 1}
+    assert summary["unclassified"] == len(mutations)
+
+
+def test_legacy_alternative_code_does_not_require_cut_word_evidence() -> None:
+    row = {
+        "point_id": "other",
+        "state_identity": "state-other",
+        "finding_codes": ["OTHER"],
+    }
+    classes = _parse_known_findings({
+        "known": {
+            "finding_codes": ["uncorrectable_read_of_cut_word", "OTHER"],
+        }
+    })
+    summary = summarize_known_findings(
+        [row], [_failure("other", "state-other")], classes
+    )
+    assert summary["counts"] == {"known": 1}
+    assert summary["unclassified"] == 0

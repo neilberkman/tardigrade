@@ -444,20 +444,34 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
         self.assertEqual(
             summary["counts"],
             {
-                "zephyr_121749_active_sector_erasure": 2,
+                "zephyr_121749_active_sector_erasure": 1,
                 "zephyr_121749_followup_header_init": 1,
-                "zephyr_122446_erased_crc_collision": 1,
+                "zephyr_122446_erased_crc_collision": 0,
             },
         )
-        self.assertEqual(summary["unclassified"], 4)
+        self.assertEqual(summary["unclassified"], 6)
         self.assertEqual(
             {item["state"] for item in summary["unclassified_states"]},
             {
                 "state-novel",
+                "state-121749",
+                "state-122446",
                 "state-old-121749-composite",
                 "state-old-122446-composite",
                 "state-wrong-cut",
             },
+        )
+        self.assertEqual(
+            {
+                item["reason"]
+                for item in summary["unclassified_states"]
+                if item["state"] in {
+                    "state-121749", "state-122446",
+                    "state-old-121749-composite",
+                    "state-old-122446-composite",
+                }
+            },
+            {"ambiguous_point_state"},
         )
 
     def test_head_hunt_workflow_builds_and_shards_current_revision(self) -> None:

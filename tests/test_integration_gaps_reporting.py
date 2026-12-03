@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import sys
 from pathlib import Path
 
@@ -307,6 +308,55 @@ def test_uncorrectable_cut_word_requires_every_executed_cycle() -> None:
     assert partial["uncorrectable_cut_word_cycles"] == [1]
     assert complete["finding_class"] == "uncorrectable_read_of_cut_word"
     assert complete["uncorrectable_cut_word_cycles"] == [0, 1]
+
+
+def test_uncorrectable_cut_word_rejects_conflicting_or_malformed_addresses() -> None:
+    address = 0x10100208
+    base = {
+        "fault_type": "w",
+        "fault_address": address,
+        "fault_injected": True,
+        "mram_fault_evidence": {"uncorrectable_word_address": address},
+        "recovery_state_search": {"chain": {"cuts": [
+            {"operation": "write", "operation_index": 3, "address": address}
+        ]}},
+        "signals": {"uncorrectable_words_at_fault": [address]},
+        "boot_outcome": "hard_fault",
+        "boot_cycles": [
+            {
+                "cycle": cycle,
+                "boot_outcome": "hard_fault",
+                "signals": {"uncorrectable_read": {
+                    "read_observed": True, "word_addresses": [address],
+                }},
+            }
+            for cycle in (0, 1)
+        ],
+    }
+    valid = copy.deepcopy(base)
+    _finalize_result_status(valid)
+    assert valid["finding_class"] == "uncorrectable_read_of_cut_word"
+
+    mutations = [
+        lambda row: row["mram_fault_evidence"].update(
+            uncorrectable_word_address=address + 16
+        ),
+        lambda row: row.update(fault_address=address + 16),
+        lambda row: row["recovery_state_search"]["chain"]["cuts"][-1].update(
+            address=address + 16
+        ),
+        lambda row: row.update(fault_address=1.5),
+        lambda row: row.update(mram_fault_evidence="invalid"),
+        lambda row: row.update(recovery_state_search="invalid"),
+        lambda row: row["recovery_state_search"].update(chain="invalid"),
+        lambda row: row["recovery_state_search"]["chain"].update(cuts="invalid"),
+        lambda row: row["recovery_state_search"]["chain"].update(cuts=["invalid"]),
+    ]
+    for mutate in mutations:
+        result = copy.deepcopy(base)
+        mutate(result)
+        _finalize_result_status(result)
+        assert "finding_class" not in result
 
 
 def test_invariant_finding_code_is_promoted_to_result_codes() -> None:

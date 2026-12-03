@@ -22,6 +22,7 @@ from fault_classification import (
     _effective_boot_result, result_is_infrastructure_error, result_is_skipped,
     result_is_timeout, result_issue_reasons,
 )
+from fault_inject import MetadataFaultRegion
 from profile_loader import ExpectConfig
 from recovery_search import RecoveryStateExplorer
 from recovery_search_shard import (
@@ -682,7 +683,28 @@ def merge_reports(reports):
     expect = ExpectConfig(**context["expect"])
     memory = SimpleNamespace(page_size=context["page_size"],
                              slots={k: SimpleNamespace(**v) for k, v in context["slots"].items()})
-    profile_ns = SimpleNamespace(memory=memory, expect=expect)
+    profile_ns = SimpleNamespace(
+        memory=memory,
+        expect=expect,
+        known_findings=copy.deepcopy(context.get("known_findings") or []),
+        metadata_fault_regions=[
+            MetadataFaultRegion(
+                name=str(region["name"]),
+                start=int(region["start"]),
+                end=int(region["end"]),
+                parent=(
+                    str(region["parent"])
+                    if region.get("parent") is not None
+                    else None
+                ),
+            )
+            for region in context.get("metadata_fault_regions") or ()
+            if isinstance(region, dict)
+            and region.get("name") is not None
+            and region.get("start") is not None
+            and region.get("end") is not None
+        ],
+    )
     if isinstance(context.get("recovery_coverage_scope"), dict):
         profile_ns.fault_sweep = SimpleNamespace(
             recovery_coverage=SimpleNamespace(

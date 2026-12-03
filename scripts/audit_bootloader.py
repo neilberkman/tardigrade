@@ -1655,6 +1655,24 @@ def _state_search_report_coverage_scope(profile: ProfileConfig) -> Optional[Dict
     return scope
 
 
+def _known_finding_report_context(profile: ProfileConfig) -> Dict[str, Any]:
+    """Serialize the profile evidence needed for offline shard classification."""
+    context: Dict[str, Any] = {}
+    if getattr(profile, "known_findings", None):
+        context["known_findings"] = profile.known_findings
+    if getattr(profile, "metadata_fault_regions", None):
+        context["metadata_fault_regions"] = [
+            {
+                "name": region.name,
+                "start": region.start,
+                "end": region.end,
+                "parent": region.parent,
+            }
+            for region in profile.metadata_fault_regions
+        ]
+    return context
+
+
 def _state_search_shard_inputs(profile, repo_root, robot_overrides=(), no_hash_bypass=False,
                                previous=None):
     raw = load_profile_raw(profile.profile_path)
@@ -3824,6 +3842,7 @@ def _main_single() -> int:
                         "planned_fault_types": planned_fault_types,
                         "calibration_point_coverage": calibration_point_coverage,
                         "total_writes": max_writes,
+                        **_known_finding_report_context(profile),
                         **(
                             {"recovery_coverage_scope": coverage_scope}
                             if (

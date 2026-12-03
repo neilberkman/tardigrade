@@ -236,6 +236,79 @@ def test_call_context_partition_survives_unrelated_executable_byte_changes():
     assert len(identities) == len(set(identities))
 
 
+def test_shard_merge_preserves_known_findings_and_named_region_matching():
+    from audit_report import summarize_known_findings
+    from merge_state_search import merge_reports
+    from profile_loader import _parse_known_findings
+
+    classes = _parse_known_findings({
+        "merged_failure": {
+            "finding_codes": ["MERGED_FAILURE"],
+            "cut_chain": {"positions": {0: {
+                "target": {"range": "metadata", "offset": 0},
+            }}},
+        }
+    })
+    reports = [
+        model(index, count=2, shard_partition="call_context")
+        for index in range(2)
+    ]
+    for report in reports:
+        context = report["state_search_shard"]["report_context"]
+        context["known_findings"] = classes
+        context["metadata_fault_regions"] = [
+            {"name": "metadata", "start": 0, "end": 16, "parent": "nvm"}
+        ]
+        for row in report["runtime_sweep_results"]:
+            if row.get("boot_outcome") == "no_boot":
+                row["finding_codes"] = ["MERGED_FAILURE"]
+
+    unsharded_rows, _summary = model(shard_partition="call_context")
+    for row in unsharded_rows:
+        if row.get("boot_outcome") == "no_boot":
+            row["finding_codes"] = ["MERGED_FAILURE"]
+    failures = [
+        row for row in unsharded_rows if row.get("boot_outcome") == "no_boot"
+    ]
+    expected = summarize_known_findings(
+        unsharded_rows,
+        failures,
+        classes,
+        named_ranges={"metadata": 0},
+    )
+    merged = merge_reports(reports)
+    sweep = merged["summary"]["runtime_sweep"]
+
+    assert sweep["known_findings"] == expected
+    assert sweep["known_finding_counts"] == {"merged_failure": 1}
+    assert sweep["unclassified_findings"] == 0
+
+
+def test_known_finding_report_context_is_portable_json():
+    from audit_bootloader import _known_finding_report_context
+    from fault_inject import MetadataFaultRegion
+    from profile_loader import _parse_known_findings
+
+    classes = _parse_known_findings({
+        "record_loss": {"finding_codes": ["RECORD_LOSS"]}
+    })
+    profile = SimpleNamespace(
+        known_findings=classes,
+        metadata_fault_regions=[
+            MetadataFaultRegion("journal", 0x1000, 0x1100, parent="update")
+        ],
+    )
+    context = _known_finding_report_context(profile)
+
+    assert json.loads(json.dumps(context)) == {
+        "known_findings": classes,
+        "metadata_fault_regions": [{
+            "name": "journal", "start": 0x1000, "end": 0x1100,
+            "parent": "update",
+        }],
+    }
+
+
 @pytest.mark.parametrize("limit", [3, 4, 5])
 def test_stopped_call_context_preview_keeps_durable_collapsed_state_owner(limit):
     from merge_state_search import merge_reports

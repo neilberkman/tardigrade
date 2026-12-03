@@ -501,6 +501,8 @@ def summarize_known_findings(
     rows_by_state: Dict[str, List[Dict[str, Any]]] = {}
     failure_states: set[str] = set()
     point_states: Dict[str, str] = {}
+    ambiguous_point_states: set[str] = set()
+    ambiguous_points: set[str] = set()
 
     def intrinsic_state_id(row: Dict[str, Any]) -> Optional[str]:
         search = row.get("recovery_state_search") or {}
@@ -520,13 +522,27 @@ def summarize_known_findings(
         intrinsic = intrinsic_state_id(row)
         point = str(row.get("point_id") or point_label(row))
         if intrinsic:
-            point_states[point] = intrinsic
+            previous = point_states.setdefault(point, intrinsic)
+            if previous != intrinsic:
+                ambiguous_points.add(point)
+                ambiguous_point_states.update((previous, intrinsic))
     for row in results:
         rows_by_state.setdefault(state_id(row), []).append(row)
     for row in failures:
-        failure_states.add(state_id(row))
+        point = str(row.get("point_id") or point_label(row))
+        if intrinsic_state_id(row) is None and point in ambiguous_points:
+            failure_states.update(
+                identity
+                for identity, rows in rows_by_state.items()
+                if any(
+                    str(result.get("point_id") or point_label(result)) == point
+                    for result in rows
+                )
+            )
+        else:
+            failure_states.add(state_id(row))
 
-    candidate_states = set(failure_states)
+    candidate_states = set(failure_states).union(ambiguous_point_states)
     for identity, rows in rows_by_state.items():
         if any(
             row.get("finding_codes")
@@ -971,13 +987,14 @@ def summarize_known_findings(
         identities: set[str] = set()
         replay = row.get("corpus_replay")
         if isinstance(replay, dict):
-            replay_identity = (
-                replay.get("prefix_entry_id")
-                if row.get("corpus_replay_step")
-                else None
-            ) or replay.get("entry_id")
-            if replay_identity:
-                identities.add(str(replay_identity))
+            fields = (
+                ("prefix_entry_id",)
+                if replay.get("final") is False
+                else ("entry_id", "prefix_entry_id")
+            )
+            for field in fields:
+                if replay.get(field):
+                    identities.add(str(replay[field]))
         search = row.get("recovery_state_search")
         chain = search.get("chain") if isinstance(search, dict) else None
         for container in (row, chain if isinstance(chain, dict) else {}):
@@ -988,12 +1005,78 @@ def summarize_known_findings(
                     identities.add(str(container[key]))
         return identities
 
+    def valid_observed_key(key: Any, cut: Dict[str, Any]) -> bool:
+        required = {
+            "kind", "function", "call_chain", "target", "occurrence",
+            "index_hint",
+        }
+        if not isinstance(key, dict) or set(key) != required:
+            return False
+        if key.get("kind") not in ("write", "erase"):
+            return False
+        if not isinstance(key.get("function"), str) or not key["function"].strip():
+            return False
+        call_chain = key.get("call_chain")
+        if not isinstance(call_chain, list) or not all(
+            isinstance(member, str) and member.strip() for member in call_chain
+        ):
+            return False
+        target = key.get("target")
+        if not isinstance(target, dict) or set(target) not in (
+            {"address"}, {"range", "offset"}
+        ):
+            return False
+        if "address" in target:
+            address = target["address"]
+            if not isinstance(address, (int, str)) or isinstance(address, bool):
+                return False
+            try:
+                if (int(address, 0) if isinstance(address, str) else int(address)) < 0:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        else:
+            if (
+                not isinstance(target.get("range"), str)
+                or not target["range"].strip()
+                or isinstance(target.get("offset"), bool)
+                or not isinstance(target.get("offset"), int)
+                or target["offset"] < 0
+            ):
+                return False
+        if (
+            isinstance(key.get("occurrence"), bool)
+            or not isinstance(key.get("occurrence"), int)
+            or key["occurrence"] < 1
+            or isinstance(key.get("index_hint"), bool)
+            or not isinstance(key.get("index_hint"), int)
+            or key["index_hint"] < 0
+        ):
+            return False
+        raw_cut_index = cut.get(
+            "operation_index",
+            cut.get("cut_index", cut.get("fault_at", cut.get("index"))),
+        )
+        if raw_cut_index is None:
+            return True
+        if type(raw_cut_index) is not int:
+            return False
+        return raw_cut_index >= 0 and key["index_hint"] == raw_cut_index
+
     def observed_chain_identity(
         row: Dict[str, Any], cuts: List[Dict[str, Any]]
     ) -> tuple[Optional[str], bool, bool]:
         """Return (canonical ID, invalid evidence, observation present)."""
-        replay = row.get("corpus_replay")
-        replay = replay if isinstance(replay, dict) else None
+        raw_replay = row.get("corpus_replay")
+        if raw_replay is not None and not isinstance(raw_replay, dict):
+            return None, True, True
+        replay = raw_replay
+        if (
+            replay is not None
+            and "final" in replay
+            and not isinstance(replay.get("final"), bool)
+        ):
+            return None, True, True
         resolution_keys: Optional[List[Dict[str, Any]]] = None
         observation_present = False
         if replay is not None and "resolutions" not in replay:
@@ -1036,6 +1119,22 @@ def summarize_known_findings(
         if len(keys) != len(cuts) or not keys:
             return None, True, True
 
+        if any(
+            not valid_observed_key(key, cut)
+            for cut, key in zip(cuts, keys)
+        ):
+            return None, True, True
+        if resolution_keys is not None and any(
+            not valid_observed_key(key, cut)
+            for cut, key in zip(cuts, resolution_keys)
+        ):
+            return None, True, True
+        if cut_keys is not None and any(
+            not valid_observed_key(key, cut)
+            for cut, key in zip(cuts, cut_keys)
+        ):
+            return None, True, True
+
         for cut_index, (cut, key) in enumerate(zip(cuts, keys)):
             kind, _index = cut_kind_and_index(cut)
             key_kind = operation_kind(key.get("kind"))
@@ -1066,6 +1165,11 @@ def summarize_known_findings(
                 if cut_index == len(cuts) - 1 and row.get("fault_address") is not None:
                     addresses.append(row["fault_address"])
                 for raw_address in addresses:
+                    if (
+                        not isinstance(raw_address, (int, str))
+                        or isinstance(raw_address, bool)
+                    ):
+                        return None, True, True
                     try:
                         cut_address = (
                             int(raw_address, 0)
@@ -1078,6 +1182,30 @@ def summarize_known_findings(
                         return None, True, True
 
         canonical_id = entry_id(keys)
+        if replay is not None:
+            final = replay.get("final", True)
+            entry_identity = replay.get("entry_id")
+            prefix_identity = replay.get("prefix_entry_id")
+            if final:
+                if (
+                    entry_identity is not None
+                    and str(entry_identity).startswith("chain-")
+                    and str(entry_identity) != canonical_id
+                ) or (
+                    prefix_identity is not None
+                    and str(prefix_identity) != canonical_id
+                ):
+                    return None, True, True
+            elif (
+                not row.get("corpus_replay_step")
+                or prefix_identity is None
+                or str(prefix_identity) != canonical_id
+                or (
+                    entry_identity is not None
+                    and str(entry_identity) == str(prefix_identity)
+                )
+            ):
+                return None, True, True
         keyed_ids = {
             value for value in declared_chain_ids(row) if value.startswith("chain-")
         }
@@ -1099,40 +1227,78 @@ def summarize_known_findings(
                     continue
                 return False
             kind, index = cut_kind_and_index(cuts[position])
-            if kind != str(expected["operation_kind"]) or index is None:
+            expected_kind = expected.get("operation_kind")
+            if expected_kind is not None and kind != str(expected_kind):
                 return False
-            if not any(
-                int(item["start"]) <= index <= int(item["end"])
-                for item in expected["ranges"]
+            ranges = expected.get("ranges") or ()
+            if ranges and (
+                index is None
+                or not any(
+                    int(item["start"]) <= index <= int(item["end"])
+                    for item in ranges
+                )
             ):
                 return False
             expected_function = expected.get("function")
+            expected_chain = expected.get("call_chain")
             expected_members = expected.get("call_chain_contains") or []
-            if expected_function is not None or expected_members:
+            expected_ids = {
+                str(value) for value in expected.get("cut_ids") or ()
+            }
+            expected_target = expected.get("target")
+            if (
+                expected_function is not None
+                or expected_chain is not None
+                or expected_members
+                or expected_ids
+                or expected_target is not None
+            ):
                 key = cuts[position].get("corpus_key")
-                if not isinstance(key, dict):
+                if not valid_observed_key(key, cuts[position]):
                     return False
                 actual_function = key.get("function")
                 actual_chain = key.get("call_chain")
-                if (
-                    not isinstance(actual_function, str)
-                    or not actual_function.strip()
-                    or not isinstance(actual_chain, list)
-                    or not actual_chain
-                    or not all(
-                        isinstance(member, str) and member.strip()
-                        for member in actual_chain
-                    )
-                ):
-                    return False
                 if (
                     expected_function is not None
                     and actual_function != expected_function
                 ):
                     return False
+                if expected_chain is not None and actual_chain != expected_chain:
+                    return False
                 actual_members = set(actual_chain)
                 if any(member not in actual_members for member in expected_members):
                     return False
+                if expected_ids and entry_id([key]) not in expected_ids:
+                    return False
+                if expected_target is not None:
+                    actual_target = key.get("target")
+                    if canonical(actual_target) != canonical(expected_target):
+                        def resolved_target_address(target: Dict[str, Any]) -> Optional[int]:
+                            if "address" in target:
+                                try:
+                                    return (
+                                        int(target["address"], 0)
+                                        if isinstance(target["address"], str)
+                                        else int(target["address"])
+                                    )
+                                except (TypeError, ValueError):
+                                    return None
+                            name = str(target.get("range") or "")
+                            if name not in named_range_bases:
+                                return None
+                            try:
+                                return named_range_bases[name] + int(target["offset"])
+                            except (KeyError, TypeError, ValueError):
+                                return None
+
+                        expected_address = resolved_target_address(expected_target)
+                        actual_address = resolved_target_address(actual_target)
+                        if (
+                            expected_address is None
+                            or actual_address is None
+                            or expected_address != actual_address
+                        ):
+                            return False
         return True
 
     def cut_chain_match(row: Dict[str, Any], matcher: Dict[str, Any]) -> bool:
@@ -1171,6 +1337,82 @@ def summarize_known_findings(
             )
         return positional_cut_chain_match(cuts, matcher)
 
+    def uncorrectable_cut_word_evidence_matches(row: Dict[str, Any]) -> bool:
+        def address(value: Any) -> Optional[int]:
+            if (
+                value is None
+                or isinstance(value, bool)
+                or not isinstance(value, (int, str))
+            ):
+                return None
+            try:
+                return int(value, 0) if isinstance(value, str) else int(value)
+            except (TypeError, ValueError):
+                return None
+
+        fault_address = address(row.get("fault_address"))
+        if (
+            fault_address is None
+            or address(row.get("finding_address")) != fault_address
+            or row.get("finding_class") != "uncorrectable_read_of_cut_word"
+        ):
+            return False
+        cuts = row_cut_chain(row)
+        search = row.get("recovery_state_search")
+        chain = search.get("chain") if isinstance(search, dict) else None
+        raw_cuts = chain.get("cuts") if isinstance(chain, dict) else None
+        if (
+            not isinstance(search, dict)
+            or not isinstance(chain, dict)
+            or not isinstance(raw_cuts, list)
+            or not raw_cuts
+            or any(not isinstance(cut, dict) for cut in raw_cuts)
+        ):
+            return False
+        if (
+            not cuts
+            or "address" not in cuts[-1]
+            or address(cuts[-1]["address"]) != fault_address
+        ):
+            return False
+        cycles = row.get("boot_cycles")
+        if "boot_cycles" in row and not isinstance(cycles, list):
+            return False
+        cycle_rows = cycles if isinstance(cycles, list) and cycles else [row]
+        executed: List[tuple[int, Dict[str, Any]]] = []
+        for index, cycle in enumerate(cycle_rows):
+            if not isinstance(cycle, dict):
+                return False
+            outcome = str(cycle.get("boot_outcome") or "").strip().lower()
+            if outcome in {"", "skipped", "unreached"}:
+                continue
+            if outcome != "hard_fault":
+                return False
+            raw_cycle = cycle.get("cycle", index)
+            if type(raw_cycle) is not int or raw_cycle < 0:
+                return False
+            executed.append((raw_cycle, cycle))
+        if not executed:
+            return False
+        claimed = row.get("uncorrectable_cut_word_cycles")
+        if not isinstance(claimed, list) or any(
+            type(value) is not int or value < 0
+            for value in claimed
+        ):
+            return False
+        executed_ids = [cycle_index for cycle_index, _cycle in executed]
+        if (
+            len(claimed) != len(set(claimed))
+            or len(executed_ids) != len(set(executed_ids))
+            or set(claimed) != set(executed_ids)
+        ):
+            return False
+        return all(
+            cycle.get("finding_class") == "uncorrectable_read_of_cut_word"
+            and address(cycle.get("finding_address")) == fault_address
+            for _cycle_index, cycle in executed
+        )
+
     def row_matches(item: Dict[str, Any], row: Dict[str, Any]) -> bool:
         codes: set[str] = set()
         checks: set[str] = set()
@@ -1186,6 +1428,16 @@ def summarize_known_findings(
             return False
         exact_codes = {str(value) for value in item.get("exactly_finding_codes") or ()}
         if "exactly_finding_codes" in item and codes != exact_codes:
+            return False
+        cut_word_code = "uncorrectable_read_of_cut_word"
+        requires_cut_word_evidence = (
+            cut_word_code in exact_codes
+            or (cut_word_code in legacy_codes and cut_word_code in loose_codes)
+        )
+        if (
+            requires_cut_word_evidence
+            and not uncorrectable_cut_word_evidence_matches(row)
+        ):
             return False
         forbidden_codes = {str(value) for value in item.get("none_finding_codes") or ()}
         if codes.intersection(forbidden_codes):
@@ -1277,7 +1529,9 @@ def summarize_known_findings(
             if class_matches(item, rows)
         ]
         reason = None
-        if not rows:
+        if identity in ambiguous_point_states:
+            reason = "ambiguous_point_state"
+        elif not rows:
             reason = "finding_without_result_row"
         elif identity not in failure_states:
             reason = "finding_without_failure"

@@ -23,6 +23,12 @@ The format follows [common-changelog](https://common-changelog.org/).
 - Known-finding cut-chain positions can require an exact observed function and
   named call-chain members. The matcher requires complete canonical corpus-key
   evidence for every cut and rejects partial or malformed evidence.
+- Known-finding cut-chain positions can bind each cut to a canonical one-cut
+  ID, exact ordered call chain, or absolute/named target without relying on an
+  ordinal. Replay metadata, observed keys, cut-word addresses, per-cycle
+  uncorrectable findings, and colliding point identities now fail closed when
+  malformed or contradictory. Offline shard merging carries the known classes
+  and named regions needed to reproduce unsharded classification totals.
 - The weekly MCUboot current-head workflow keeps its eight-profile quick
   matrix and adds one rotating, bounded `best_first` recovery-state search
   across swap-move, swap-scratch, and swap-offset revert. The deep lane covers
