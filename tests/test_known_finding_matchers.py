@@ -181,6 +181,23 @@ def test_parser_combines_positional_cut_ranges_with_chain_metadata() -> None:
     assert set(parsed["cut_chain"]["positions"]) == {"0", "1"}
 
 
+def test_parser_accepts_only_recorded_replay_positions_with_positions() -> None:
+    parsed = _parse_known_findings({
+        "recorded": {"cut_chain": {
+            "positions": [{"program": [1, 2]}],
+            "replay_positions": "recorded",
+        }}
+    })[0]
+    assert parsed["cut_chain"]["replay_positions"] == "recorded"
+
+    for cut_chain in (
+        {"positions": [{"program": [1, 2]}], "replay_positions": "current"},
+        {"length": 1, "replay_positions": "recorded"},
+    ):
+        with pytest.raises(ProfileError):
+            _parse_known_findings({"invalid": {"cut_chain": cut_chain}})
+
+
 def test_any_of_inherits_mapping_form_operation_without_cross_kind_fallback() -> None:
     parsed = _parse_known_findings({
         "mapped": {
@@ -930,6 +947,232 @@ def test_replay_identity_requires_resolution_records_even_with_cut_keys() -> Non
 
     assert summary["counts"] == {"known": 0}
     assert summary["unclassified"] == 1
+
+
+def test_recorded_replay_positions_survive_live_ordinal_drift_and_match_prefixes() -> None:
+    recorded = [
+        {
+            "kind": "write", "function": "append_record",
+            "call_chain": ["journal"],
+            "target": {"range": "store", "offset": 256},
+            "occurrence": 1, "index_hint": 3,
+        },
+        {
+            "kind": "write", "function": "flash_write",
+            "call_chain": ["write_page", "rebuild_store"],
+            "target": {"range": "store", "offset": 64},
+            "occurrence": 1, "index_hint": 15,
+        },
+    ]
+    full_id = entry_id(recorded)
+    first_id = entry_id(recorded[:1])
+
+    def make_row(point: str, live_indices, *, prefix=False, replay=True) -> dict:
+        live = [
+            dict(key, index_hint=index)
+            for key, index in zip(recorded, live_indices)
+        ]
+        selected = live[:1] if prefix else live
+        row = _chain_row(point, "state-" + point, selected[-1]["index_hint"])
+        row["recovery_state_search"]["chain"]["cuts"] = [
+            {
+                "operation": "write",
+                "operation_index": key["index_hint"],
+                "corpus_key": key,
+                "address": hex(0x1000 + key["target"]["offset"]),
+            }
+            for key in selected
+        ]
+        if replay:
+            row["corpus_replay_step"] = True
+            row["corpus_replay"] = {
+                "entry_id": full_id,
+                "prefix_entry_id": first_id if prefix else full_id,
+                "final": not prefix,
+                "resolutions": [
+                    {"status": "exact", "observed_key": key}
+                    for key in selected
+                ],
+                "recorded_keys": copy.deepcopy(
+                    recorded[:1] if prefix else recorded
+                ),
+            }
+        return row
+
+    classes = _parse_known_findings({
+        "rebuild_lost": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {
+                "length": [1, 2],
+                "positions": {
+                    0: {"program": [3], "cut_ids": [first_id]},
+                    1: {
+                        "operation_kind": "program",
+                        "function": "flash_write",
+                        "any_of": [{
+                            "ranges": [[10, 20]],
+                            "call_chains": [["write_page", "rebuild_store"]],
+                            "target_range": {
+                                "range": "store", "min_offset": 0,
+                                "max_offset": 128,
+                            },
+                        }],
+                    },
+                },
+                "replay_positions": "recorded",
+            },
+        }
+    })
+    rows = [
+        make_row("explored", [3, 15], replay=False),
+        make_row("replay-original", [3, 15]),
+        make_row("replay-drifted", [9, 40]),
+        make_row("replay-prefix", [9], prefix=True),
+    ]
+    summary = summarize_known_findings(
+        rows,
+        [_failure(row["point_id"], row["state_identity"]) for row in rows],
+        classes,
+        named_ranges={"store": 0x1000},
+    )
+    assert summary["counts"] == {"rebuild_lost": 4}
+    assert summary["unclassified"] == 0
+
+    without_opt_in = copy.deepcopy(classes)
+    without_opt_in[0]["cut_chain"].pop("replay_positions")
+    current = summarize_known_findings(
+        [rows[2]], [_failure("replay-drifted", "state-replay-drifted")],
+        without_opt_in, named_ranges={"store": 0x1000},
+    )
+    assert current["counts"] == {"rebuild_lost": 0}
+    assert current["unclassified"] == 1
+
+
+def test_recorded_replay_positions_reject_bad_recorded_or_current_evidence() -> None:
+    recorded = [
+        {
+            "kind": "write", "function": function, "call_chain": [function],
+            "target": {"address": 0x1000 + offset},
+            "occurrence": 1, "index_hint": index,
+        }
+        for function, offset, index in (
+            ("first", 0, 3), ("second", 4, 15)
+        )
+    ]
+    chain_id = entry_id(recorded)
+    live = [dict(key, index_hint=index) for key, index in zip(recorded, (9, 40))]
+
+    def replay_row(point: str) -> dict:
+        row = _chain_row(point, "state-" + point, 40)
+        row["recovery_state_search"]["chain"]["cuts"] = [
+            {
+                "operation": "write", "operation_index": key["index_hint"],
+                "corpus_key": key, "address": key["target"]["address"],
+            }
+            for key in live
+        ]
+        row["corpus_replay_step"] = True
+        row["corpus_replay"] = {
+            "entry_id": chain_id, "prefix_entry_id": chain_id, "final": True,
+            "resolutions": [
+                {"status": "exact", "observed_key": key} for key in live
+            ],
+            "recorded_keys": copy.deepcopy(recorded),
+        }
+        return row
+
+    classes = _parse_known_findings({
+        "known": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {
+                "positions": {
+                    0: {"program": [3], "cut_ids": [entry_id(recorded[:1])]},
+                    1: {"program": [[10, 20]], "function": "second"},
+                },
+                "replay_positions": "recorded",
+            },
+        }
+    })
+    invalid_rows = []
+    wrong_ordinal = replay_row("wrong-recorded-ordinal")
+    wrong_ordinal["corpus_replay"]["recorded_keys"][1]["index_hint"] = 5
+    invalid_rows.append(wrong_ordinal)
+    wrong_first = replay_row("wrong-first-key")
+    wrong_first["corpus_replay"]["recorded_keys"][0]["function"] = "other"
+    invalid_rows.append(wrong_first)
+    unlisted_first = replay_row("unlisted-first-key")
+    alternate_recorded = copy.deepcopy(recorded)
+    alternate_recorded[0]["function"] = "other"
+    alternate_live = copy.deepcopy(live)
+    alternate_live[0]["function"] = "other"
+    alternate_id = entry_id(alternate_recorded)
+    unlisted_first["recovery_state_search"]["chain"]["cuts"][0][
+        "corpus_key"
+    ] = alternate_live[0]
+    unlisted_first["corpus_replay"].update(
+        entry_id=alternate_id,
+        prefix_entry_id=alternate_id,
+        recorded_keys=alternate_recorded,
+        resolutions=[
+            {"status": "exact", "observed_key": key} for key in alternate_live
+        ],
+    )
+    invalid_rows.append(unlisted_first)
+    approximate = replay_row("approximate")
+    approximate["corpus_replay"]["resolutions"][0]["status"] = "approximate"
+    invalid_rows.append(approximate)
+    missing = replay_row("missing-resolutions")
+    missing["corpus_replay"].pop("resolutions")
+    invalid_rows.append(missing)
+    wrong_id = replay_row("wrong-id")
+    wrong_id["corpus_replay"]["entry_id"] = "chain-wrong"
+    invalid_rows.append(wrong_id)
+
+    summary = summarize_known_findings(
+        invalid_rows,
+        [_failure(row["point_id"], row["state_identity"]) for row in invalid_rows],
+        classes,
+    )
+    assert summary["counts"] == {"known": 0}
+    assert summary["unclassified"] == len(invalid_rows)
+
+
+def test_recorded_replay_positions_fall_back_after_unlisted_stable_id() -> None:
+    key = {
+        "kind": "write", "function": "save", "call_chain": ["owner"],
+        "target": {"address": 0x1000}, "occurrence": 1, "index_hint": 3,
+    }
+    current = dict(key, index_hint=30)
+    chain_id = entry_id([key])
+    row = _chain_row("fallback", "state-fallback", 30)
+    row["recovery_state_search"]["chain"]["cuts"] = [{
+        "operation": "write", "operation_index": 30,
+        "corpus_key": current, "address": 0x1000,
+    }]
+    row["corpus_replay_step"] = True
+    row["corpus_replay"] = {
+        "entry_id": chain_id, "prefix_entry_id": chain_id, "final": True,
+        "resolutions": [{"status": "exact", "observed_key": current}],
+        "recorded_keys": [key],
+    }
+    classes = _parse_known_findings({
+        "first": {"finding_codes": ["RECORD_LOSS"], "cut_chain": {
+            "positions": [{"program": [3]}],
+            "stable_chain_ids": ["chain-reviewed"],
+            "replay_positions": "recorded",
+        }},
+        "second": {"finding_codes": ["RECORD_LOSS"], "cut_chain": {
+            "positions": [{"program": [3]}],
+            "replay_positions": "recorded",
+        }},
+    })
+
+    summary = summarize_known_findings(
+        [row], [_failure("fallback", "state-fallback")], classes
+    )
+    assert summary["counts"] == {"first": 0, "second": 0}
+    assert summary["unclassified"] == 1
+    assert summary["unclassified_states"][0]["reason"] == "multiple_matching_classes"
 
 
 def test_accepted_short_chain_ignores_positions_it_does_not_have() -> None:

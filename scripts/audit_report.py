@@ -1005,7 +1005,7 @@ def summarize_known_findings(
                     identities.add(str(container[key]))
         return identities
 
-    def valid_observed_key(key: Any, cut: Dict[str, Any]) -> bool:
+    def valid_corpus_key(key: Any) -> bool:
         required = {
             "kind", "function", "call_chain", "target", "occurrence",
             "index_hint",
@@ -1053,6 +1053,11 @@ def summarize_known_findings(
             or key["index_hint"] < 0
         ):
             return False
+        return True
+
+    def valid_observed_key(key: Any, cut: Dict[str, Any]) -> bool:
+        if not valid_corpus_key(key):
+            return False
         raw_cut_index = cut.get(
             "operation_index",
             cut.get("cut_index", cut.get("fault_at", cut.get("index"))),
@@ -1062,6 +1067,48 @@ def summarize_known_findings(
         if type(raw_cut_index) is not int:
             return False
         return raw_cut_index >= 0 and key["index_hint"] == raw_cut_index
+
+    def recorded_replay_keys(
+        row: Dict[str, Any], cuts: List[Dict[str, Any]]
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Return independently verified configured keys for an exact replay."""
+        replay = row.get("corpus_replay")
+        if not isinstance(replay, dict):
+            return None
+        recorded = replay.get("recorded_keys")
+        if (
+            not isinstance(recorded, list)
+            or len(recorded) != len(cuts)
+            or not recorded
+            or any(not valid_corpus_key(key) for key in recorded)
+        ):
+            return None
+        resolutions = replay.get("resolutions")
+        if not isinstance(resolutions, list) or len(resolutions) != len(recorded):
+            return None
+        observed = []
+        for resolution in resolutions:
+            if (
+                not isinstance(resolution, dict)
+                or str(resolution.get("status") or "").lower() != "exact"
+                or not valid_corpus_key(resolution.get("observed_key"))
+            ):
+                return None
+            observed.append(resolution["observed_key"])
+        if [canonical(cut_identity(key)) for key in recorded] != [
+            canonical(cut_identity(key)) for key in observed
+        ]:
+            return None
+        recorded_id = entry_id(recorded)
+        if replay.get("final", True):
+            declared_id = replay.get("entry_id")
+            if not isinstance(declared_id, str) or declared_id != recorded_id:
+                return None
+        else:
+            prefix_id = replay.get("prefix_entry_id")
+            if not isinstance(prefix_id, str) or prefix_id != recorded_id:
+                return None
+        return recorded
 
     def observed_chain_identity(
         row: Dict[str, Any], cuts: List[Dict[str, Any]]
@@ -1368,7 +1415,8 @@ def summarize_known_findings(
         return True
 
     def positional_cut_chain_match(
-        cuts: List[Dict[str, Any]], matcher: Dict[str, Any]
+        cuts: List[Dict[str, Any]], matcher: Dict[str, Any],
+        recorded_keys: Optional[List[Dict[str, Any]]] = None,
     ) -> bool:
         positions = matcher.get("positions") or {}
         if not positions:
@@ -1380,13 +1428,22 @@ def summarize_known_findings(
                 if lengths and len(cuts) in {int(value) for value in lengths}:
                     continue
                 return False
+            logical_cut = cuts[position]
             key: Optional[Dict[str, Any]] = None
+            if recorded_keys is not None:
+                key = recorded_keys[position]
+                logical_cut = {
+                    "operation_kind": key["kind"],
+                    "operation_index": key["index_hint"],
+                    "corpus_key": key,
+                }
             if position_has_site_constraint(expected):
-                observed_key = cuts[position].get("corpus_key")
-                if not valid_observed_key(observed_key, cuts[position]):
-                    return False
-                key = observed_key
-            if not position_match(cuts[position], expected, key):
+                if recorded_keys is None:
+                    observed_key = cuts[position].get("corpus_key")
+                    if not valid_observed_key(observed_key, cuts[position]):
+                        return False
+                    key = observed_key
+            if not position_match(logical_cut, expected, key):
                 return False
         return True
 
@@ -1418,11 +1475,28 @@ def summarize_known_findings(
                     return bool(matcher.get("positions")) and positional_cut_chain_match(
                         cuts, matcher
                     )
+                if matcher.get("replay_positions") == "recorded":
+                    recorded = recorded_replay_keys(row, cuts)
+                    return recorded is not None and positional_cut_chain_match(
+                        cuts, matcher, recorded
+                    )
                 return False
             if observation_present or replay_step:
                 return False
             return bool(matcher.get("positions")) and positional_cut_chain_match(
                 cuts, matcher
+            )
+        if (
+            matcher.get("replay_positions") == "recorded"
+            and (bool(row.get("corpus_replay_step")) or isinstance(
+                row.get("corpus_replay"), dict
+            ))
+        ):
+            if observed_id is None:
+                return False
+            recorded = recorded_replay_keys(row, cuts)
+            return recorded is not None and positional_cut_chain_match(
+                cuts, matcher, recorded
             )
         return positional_cut_chain_match(cuts, matcher)
 

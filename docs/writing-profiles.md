@@ -4282,6 +4282,8 @@ known_findings:
               occurrence_range: {min: 4}
       # Optional exact-replay identity; entry IDs do not depend on ordinals.
       stable_chain_ids: [chain-9e4310]
+      # Optional replay fallback against the corpus entry's original keys.
+      replay_positions: recorded
     paths_after_cut:
       unchanged: {head: 4}
       lost: {"record[0]": null}
@@ -4365,8 +4367,15 @@ alone cannot substitute for it. The key identity excludes the ordinal hint, so
 an exact replay keeps matching when operation indices move. Approximate,
 incomplete, or contradictory replay evidence is rejected. An explored row can
 carry newly observed keys whose ID is not yet listed by the class and still use
-the positional constraints as its fallback. Replay rows remain bound to exact
-accepted IDs, and an approximate replay never falls back to positions.
+the positional constraints as its fallback. By default, replay rows remain
+bound to exact accepted IDs. Set `replay_positions: recorded` on a `cut_chain`
+that declares `positions` to let an exact replay whose ID is not listed test
+those positions against the corpus entry's original keys and ordinal hints.
+Intermediate rows use the original key prefix. The row must still prove its
+current replay with complete exact resolutions, and its recorded keys must
+agree with both the current key identities and its entry or prefix ID.
+Approximate, incomplete, or contradictory replay evidence never falls back to
+recorded positions. A listed stable ID remains authoritative.
 
 `corpus_replay` itself is validated before a known class can match. It must be
 a mapping with an `entry_id` string whose non-empty value begins with `chain-`

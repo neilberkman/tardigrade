@@ -637,12 +637,12 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         if resolved_keys:
             new_id = entry_id(resolved_keys)
             seeds = _entry_seed_ids(entry)
-            entry["keys"] = copy.deepcopy(resolved_keys)
-            entry.pop("point_ids", None)
-            entry["id"] = new_id
-            if seeds:
-                entry["seed_ids"] = sorted(seeds)
             if new_id != entry_id_value:
+                entry["keys"] = copy.deepcopy(resolved_keys)
+                entry.pop("point_ids", None)
+                entry["id"] = new_id
+                if seeds:
+                    entry["seed_ids"] = sorted(seeds)
                 del active[entry_id_value]
                 if new_id in active:
                     _merge_candidate(entry, active[new_id])
@@ -905,6 +905,113 @@ def merge_deltas(deltas: Sequence[Mapping[str, Any]], *, retain_not_found_runs: 
     )
 
 
+def _corpus_history_guard(
+    base: Mapping[str, Any], updated: Mapping[str, Any],
+    replay_records: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """Compare an update with committed corpus history."""
+    normalized_base = normalize_corpus(dict(base))
+    normalized_updated = normalize_corpus(dict(updated))
+    before = {entry["id"]: entry for entry in normalized_base["entries"]}
+    after = {entry["id"]: entry for entry in normalized_updated["entries"]}
+    refusals: List[Dict[str, Any]] = []
+    passed_history_ids = {
+        entry["id"]
+        for section in ("entries", "retired")
+        for entry in normalized_base[section]
+        if entry.get("ever_passed")
+    }
+    preserved_passed_ids = {
+        entry["id"]
+        for section in ("entries", "retired")
+        for entry in normalized_updated[section]
+        if entry.get("ever_passed")
+    }
+
+    rekeyed_entry_ids: Dict[str, str] = {}
+    rekeyed_seeds: Dict[str, str] = {}
+    for record in replay_records:
+        old_id = str(record.get("entry_id") or "")
+        resolved_keys = _completed_replay_keys(record)
+        old_entry = before.get(old_id)
+        if not resolved_keys or old_entry is None:
+            continue
+        resolved_id = entry_id(resolved_keys)
+        if resolved_id != old_id:
+            rekeyed_entry_ids[old_id] = resolved_id
+            # Only an unresolved ordinal seed may move to the canonical
+            # key-derived ID. A keyed entry is already established history,
+            # even when it retains the seed purpose.
+            if old_entry.get("point_ids"):
+                for seed_id in _entry_seed_ids(old_entry):
+                    rekeyed_seeds[seed_id] = resolved_id
+
+    for chain_id in sorted(passed_history_ids - preserved_passed_ids):
+        refusals.append({
+            "rule": "ever_passed_history",
+            "entry_id": chain_id,
+            "reason": "merge would drop or re-key a chain that passed before",
+        })
+
+    for chain_id, entry in before.items():
+        protected_purposes = sorted(
+            _SIZE_PROTECTED_PURPOSES.intersection(entry.get("purposes") or ())
+        )
+        if not protected_purposes or chain_id in after:
+            continue
+        resolved_id = rekeyed_entry_ids.get(chain_id)
+        resolved = after.get(resolved_id or "")
+        ordinal_seed_resolution = bool(
+            entry.get("point_ids")
+            and protected_purposes == ["seed"]
+            and resolved is not None
+            and "seed" in (resolved.get("purposes") or ())
+        )
+        if ordinal_seed_resolution:
+            continue
+        refusals.append({
+            "rule": "protected_purpose_history",
+            "entry_id": chain_id,
+            "purposes": protected_purposes,
+            "reason": "merge would retire or remove a protected corpus chain",
+        })
+
+    required_seed_ids: Dict[str, str] = {}
+    for record in replay_records:
+        old_id = str(record.get("entry_id") or "")
+        resolved_keys = _completed_replay_keys(record)
+        old_entry = before.get(old_id)
+        if not resolved_keys or old_entry is None:
+            continue
+        for seed_id in _entry_seed_ids(old_entry):
+            required_seed_ids[seed_id] = entry_id(resolved_keys)
+    for seed_id, resolved_id in sorted(required_seed_ids.items()):
+        resolved = after.get(resolved_id)
+        if resolved is None or seed_id not in _entry_seed_ids(resolved):
+            refusals.append({
+                "rule": "resolved_seed_identity",
+                "seed_id": seed_id,
+                "entry_id": resolved_id,
+                "reason": "resolved seed is absent under the chain ID produced by its keys",
+            })
+
+    return {
+        "refused": refusals,
+        "before": before,
+        "after": after,
+        "rekeyed_entry_ids": rekeyed_entry_ids,
+        "rekeyed_seeds": rekeyed_seeds,
+    }
+
+
+def corpus_history_refusals(
+    base: Mapping[str, Any], updated: Mapping[str, Any],
+    replay_records: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Return publication-equivalent history refusals for a corpus update."""
+    return _corpus_history_guard(base, updated, replay_records)["refused"]
+
+
 def publish_deltas(
     working: Mapping[str, Any],
     deltas: Sequence[Mapping[str, Any]],
@@ -985,87 +1092,12 @@ def publish_deltas(
         retain_not_found_runs=retain_not_found_runs,
         max_entries=max_entries,
     )
-    before = {entry["id"]: entry for entry in base["entries"]}
-    after = {entry["id"]: entry for entry in merged["entries"]}
-    passed_history_ids = {
-        entry["id"]
-        for section in ("entries", "retired")
-        for entry in base[section]
-        if entry.get("ever_passed")
-    }
-    preserved_passed_ids = {
-        entry["id"]
-        for section in ("entries", "retired")
-        for entry in merged[section]
-        if entry.get("ever_passed")
-    }
-
-    rekeyed_entry_ids: Dict[str, str] = {}
-    rekeyed_seeds: Dict[str, str] = {}
-    for record in selected_replay_records:
-        old_id = str(record.get("entry_id") or "")
-        resolved_keys = _completed_replay_keys(record)
-        old_entry = before.get(old_id)
-        if not resolved_keys or old_entry is None:
-            continue
-        resolved_id = entry_id(resolved_keys)
-        if resolved_id != old_id:
-            rekeyed_entry_ids[old_id] = resolved_id
-            # Only an unresolved ordinal seed may move to the canonical
-            # key-derived ID. A keyed entry is already established history,
-            # even when it retains the seed purpose.
-            if old_entry.get("point_ids"):
-                for seed_id in _entry_seed_ids(old_entry):
-                    rekeyed_seeds[seed_id] = resolved_id
-
-    for chain_id in sorted(passed_history_ids - preserved_passed_ids):
-        refusals.append({
-            "rule": "ever_passed_history",
-            "entry_id": chain_id,
-            "reason": "merge would drop or re-key a chain that passed before",
-        })
-
-    for chain_id, entry in before.items():
-        protected_purposes = sorted(
-            _SIZE_PROTECTED_PURPOSES.intersection(entry.get("purposes") or ())
-        )
-        if not protected_purposes or chain_id in after:
-            continue
-        resolved_id = rekeyed_entry_ids.get(chain_id)
-        resolved = after.get(resolved_id or "")
-        ordinal_seed_resolution = bool(
-            entry.get("point_ids")
-            and protected_purposes == ["seed"]
-            and resolved is not None
-            and "seed" in (resolved.get("purposes") or ())
-        )
-        if ordinal_seed_resolution:
-            continue
-        refusals.append({
-            "rule": "protected_purpose_history",
-            "entry_id": chain_id,
-            "purposes": protected_purposes,
-            "reason": "merge would retire or remove a protected corpus chain",
-        })
-
-    required_seed_ids: Dict[str, str] = {}
-    for record in selected_replay_records:
-        old_id = str(record.get("entry_id") or "")
-        resolved_keys = _completed_replay_keys(record)
-        old_entry = before.get(old_id)
-        if not resolved_keys or old_entry is None:
-            continue
-        for seed_id in _entry_seed_ids(old_entry):
-            required_seed_ids[seed_id] = entry_id(resolved_keys)
-    for seed_id, resolved_id in sorted(required_seed_ids.items()):
-        resolved = after.get(resolved_id)
-        if resolved is None or seed_id not in _entry_seed_ids(resolved):
-            refusals.append({
-                "rule": "resolved_seed_identity",
-                "seed_id": seed_id,
-                "entry_id": resolved_id,
-                "reason": "resolved seed is absent under the chain ID produced by its keys",
-            })
+    guard = _corpus_history_guard(base, merged, selected_replay_records)
+    refusals.extend(guard["refused"])
+    before = guard["before"]
+    after = guard["after"]
+    rekeyed_entry_ids = guard["rekeyed_entry_ids"]
+    rekeyed_seeds = guard["rekeyed_seeds"]
 
     rekeyed_source_ids = {
         source_id

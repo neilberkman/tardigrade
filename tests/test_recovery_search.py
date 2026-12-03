@@ -587,6 +587,12 @@ def test_each_corpus_replay_boot_carries_configured_prefix_identity() -> None:
         assert replay["prefix_entry_id"] == entry_id(keys[:index])
         assert replay["final"] is (index == len(replay_rows))
         assert len(replay["resolutions"]) == index
+        assert replay["recorded_keys"] == keys[:index]
+        assert replay["recorded_keys"] is not keys
+
+    replay_rows[0]["corpus_replay"]["recorded_keys"][0]["function"] = "mutated"
+    assert keys[0]["function"] != "mutated"
+    assert replay_rows[1]["corpus_replay"]["recorded_keys"][0] == keys[0]
 
 
 def test_plan_only_resolves_corpus_entry_without_booting_it():

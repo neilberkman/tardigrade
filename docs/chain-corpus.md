@@ -162,6 +162,11 @@ exception applies only to the first resolution of an unresolved ordinal seed
 that still has `point_ids`. Once an entry has canonical keys, its ID is
 established and cannot move merely because its purposes still include `seed`;
 an entry carrying both `seed` and `boundary` is likewise immutable.
+For an established keyed entry, a replay that resolves to the same canonical
+ID leaves the entry's original `keys[*].index_hint` values unchanged. The
+current ordinals remain available under `last_resolution[*].observed_key`, so
+known-finding profiles can distinguish the recorded cut positions from the
+latest firmware's positions.
 
 ## Shards and merge
 
@@ -197,6 +202,10 @@ duplicate contribution does not
 authorize removal of another protected ID. The `ever_passed` flag is protected
 in active and retired history, including when a retired chain is rediscovered.
 Any refusal leaves `--output` unchanged and records its rule in the summary.
+An unsharded audit applies these same protected-purpose, `ever_passed`, and
+resolved-seed identity checks before replacing its corpus. A refusal leaves the
+corpus byte-for-byte unchanged, fails the audit, and appears as a structured
+list in `summary.chain_corpus.refused`.
 
 The delta merge applies the same selection, deduplication, retention, and
 ordering as an unsharded run. If your profile overrides the limits, pass
@@ -219,7 +228,10 @@ Continue with `--resume-state-search` and the same corpus configuration. A check
 
 The audit report attaches the corpus entry ID to each replayed live result.
 Each intermediate replay boot also records `prefix_entry_id` for the configured
-key prefix and the accumulated resolution evidence observed so far.
+key prefix, the configured prefix under `recorded_keys`, and the accumulated
+resolution evidence observed so far. The final row carries the full configured
+key list. These recorded keys are copied before the corpus update, so a
+same-run resolution cannot replace the evidence used for classification.
 Known-finding matching therefore treats every prefix as replay evidence rather
 than allowing the positional fallback reserved for exploration, and accepts a
 stable ID only when that evidence is exact. The `corpus_replay.final` marker is

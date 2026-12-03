@@ -622,6 +622,35 @@ def test_configured_seed_is_not_reimported_after_resolving_or_moving(tmp_path):
     assert load_corpus(path, seeds) == updated
 
 
+def test_same_id_replay_preserves_recorded_ordinals_and_updates_last_resolution() -> None:
+    original_keys = key_chain(indices=(3, 15))
+    entry = corpus_entry(original_keys)
+    base = dict(empty_corpus(), entries=[entry])
+
+    current = base
+    for indices in ((9, 40), (12, 44)):
+        observed_keys = [
+            dict(key, index_hint=index)
+            for key, index in zip(original_keys, indices)
+        ]
+        replay = row(observed_keys, entry=entry["id"], outcome="success")
+        resolutions = [
+            {"status": "exact", "observed_key": key}
+            for key in observed_keys
+        ]
+        record = {
+            "entry_id": entry["id"], "status": "replayed",
+            "resolved_keys": observed_keys, "resolutions": resolutions,
+        }
+        current, _summary = update_corpus(current, [replay], [record])
+        stored = current["entries"][0]
+        assert [key["index_hint"] for key in stored["keys"]] == [3, 15]
+        assert [
+            item["observed_key"]["index_hint"]
+            for item in stored["last_resolution"]
+        ] == list(indices)
+
+
 def test_plan_resolves_only_the_first_cut_and_preserves_corpus_file(tmp_path):
     from audit_bootloader import _finish_chain_corpus
     from recovery_search import RecoveryStateExplorer
@@ -1493,3 +1522,123 @@ def test_unsharded_audit_refuses_corpus_update_and_leaves_file(tmp_path):
     assert report["refused"] == error
     assert "retired" not in report["summary"]
     assert path.read_bytes() == original
+
+
+def test_unsharded_audit_uses_publish_history_guard_for_boundary(tmp_path) -> None:
+    from audit_bootloader import _finish_chain_corpus
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    search = profile.fault_sweep.phase2_fault.state_search
+    search.corpus.retain_not_found_runs = 3
+    boundary = corpus_entry(
+        key_chain(function="boundary", indices=(3,)),
+        purposes=["boundary"],
+    )
+    boundary["not_found_runs"] = 3
+    base = dict(empty_corpus(), entries=[boundary])
+    records = [{"entry_id": boundary["id"], "status": "not_found"}]
+    rows = [{
+        "recovery_state_search_summary": {"corpus": {"records": records}}
+    }]
+    path = tmp_path / "boundary.yaml"
+    write_corpus_atomic(path, base)
+    original = path.read_bytes()
+    context = {
+        "path": path, "base": base, "config": search.corpus,
+        "file_sha256": hashlib.sha256(original).hexdigest(),
+    }
+
+    report, error = _finish_chain_corpus(context, profile, rows)
+    with pytest.raises(CorpusPublishRefused) as published:
+        publish_deltas(
+            base, [make_delta(base, rows, records)],
+            retain_not_found_runs=3,
+        )
+
+    assert error is not None
+    assert "corpus update refused" in error
+    assert path.read_bytes() == original
+    assert report["refused"] == published.value.report["refused"] == [{
+        "rule": "protected_purpose_history",
+        "entry_id": boundary["id"],
+        "purposes": ["boundary"],
+        "reason": "merge would retire or remove a protected corpus chain",
+    }]
+
+
+def test_unsharded_audit_uses_publish_history_guard_for_passing_chain(tmp_path) -> None:
+    from audit_bootloader import _finish_chain_corpus
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    search = profile.fault_sweep.phase2_fault.state_search
+    seed = seed_entry("w[3] -> w[15]")
+    keys = key_chain(function="resolved", indices=(3, 15))
+    passing = corpus_entry(keys, outcome="pass", ever_passed=True)
+    base = dict(empty_corpus(), entries=[seed, passing])
+    resolutions = [
+        {"status": "exact", "observed_key": key} for key in keys
+    ]
+    replay = row(keys, entry=seed["id"], outcome="wrong_image")
+    replay["corpus_replay_step"] = True
+    replay["corpus_replay"].update(final=True, resolutions=resolutions)
+    records = [{
+        "entry_id": seed["id"], "status": "replayed",
+        "resolved_keys": keys, "resolutions": resolutions,
+    }, {
+        "entry_id": passing["id"], "status": "deferred",
+        "reason": "replay_entry_limit",
+    }]
+    replay["recovery_state_search_summary"] = {"corpus": {"records": records}}
+    rows = [replay]
+    path = tmp_path / "passing.yaml"
+    write_corpus_atomic(path, base)
+    original = path.read_bytes()
+    context = {
+        "path": path, "base": base, "config": search.corpus,
+        "file_sha256": hashlib.sha256(original).hexdigest(),
+    }
+
+    report, error = _finish_chain_corpus(context, profile, rows)
+    with pytest.raises(CorpusPublishRefused) as published:
+        publish_deltas(base, [make_delta(base, rows, records)])
+
+    assert error is not None
+    assert path.read_bytes() == original
+    assert report["refused"] == published.value.report["refused"] == [{
+        "rule": "ever_passed_history",
+        "entry_id": passing["id"],
+        "reason": "merge would drop or re-key a chain that passed before",
+    }]
+
+
+def test_unsharded_audit_still_retires_unprotected_failure(tmp_path) -> None:
+    from audit_bootloader import _finish_chain_corpus
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    search = profile.fault_sweep.phase2_fault.state_search
+    search.corpus.retain_not_found_runs = 3
+    failure = corpus_entry(
+        key_chain(function="failure", indices=(3,)), purposes=["failure"]
+    )
+    failure["not_found_runs"] = 3
+    base = dict(empty_corpus(), entries=[failure])
+    records = [{"entry_id": failure["id"], "status": "not_found"}]
+    rows = [{
+        "recovery_state_search_summary": {"corpus": {"records": records}}
+    }]
+    path = tmp_path / "failure.yaml"
+    write_corpus_atomic(path, base)
+    original = path.read_bytes()
+    context = {
+        "path": path, "base": base, "config": search.corpus,
+        "file_sha256": hashlib.sha256(original).hexdigest(),
+    }
+
+    report, error = _finish_chain_corpus(context, profile, rows)
+
+    assert error is None
+    assert "refused" not in report
+    assert path.read_bytes() != original
+    updated = load_corpus(path)
+    assert updated["entries"] == []
+    assert updated["retired"][0]["id"] == failure["id"]

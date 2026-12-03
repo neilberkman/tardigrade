@@ -10145,7 +10145,7 @@ def _known_finding_cut_chain(value: Any, context: str) -> Dict[str, Any]:
     allowed = {
         "length", "lengths", "chain_length", "positions", "cuts",
         "stable_chain_ids", "chain_ids", "entry_ids", "stable_chain_keys",
-        "corpus_entry_ids",
+        "corpus_entry_ids", "replay_positions",
     }
     if value and all(str(key).isdigit() for key in value):
         value = {"positions": value}
@@ -10203,6 +10203,17 @@ def _known_finding_cut_chain(value: Any, context: str) -> Dict[str, Any]:
         parsed["stable_chain_ids"] = _known_finding_string_list(
             identity_values[0], context + ".stable_chain_ids"
         )
+    if "replay_positions" in value:
+        replay_positions = value["replay_positions"]
+        if replay_positions != "recorded":
+            raise ProfileError(
+                context + ".replay_positions: expected 'recorded'"
+            )
+        if not parsed.get("positions"):
+            raise ProfileError(
+                context + ".replay_positions: recorded requires positions"
+            )
+        parsed["replay_positions"] = "recorded"
     if not parsed:
         raise ProfileError(context + ": requires length, positions, or stable chain IDs")
     return parsed

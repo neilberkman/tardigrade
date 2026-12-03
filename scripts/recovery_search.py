@@ -1742,6 +1742,10 @@ class RecoveryStateExplorer(object):
                     "previous_signature": copy.deepcopy(entry.get("signature")),
                     "resolutions": prefix_resolutions,
                 }
+                if entry.get("keys"):
+                    final_result["corpus_replay"]["recorded_keys"] = (
+                        copy.deepcopy(list(configured_prefix))
+                    )
             if record["status"] == "replayed" and final_result is not None:
                 final_result["corpus_replay"] = {
                     "entry_id": record["entry_id"],
@@ -1753,6 +1757,10 @@ class RecoveryStateExplorer(object):
                     "previous_signature": copy.deepcopy(entry.get("signature")),
                     "resolutions": copy.deepcopy(record["resolutions"]),
                 }
+                if entry.get("keys"):
+                    final_result["corpus_replay"]["recorded_keys"] = copy.deepcopy(
+                        list(entry["keys"])
+                    )
                 self.summary["corpus"]["entries_replayed"] += 1
             records.append(record)
             if record["status"] == "budget_exhausted":

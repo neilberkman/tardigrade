@@ -35,6 +35,12 @@ The format follows [common-changelog](https://common-changelog.org/).
   key occurrences. Replay source IDs are now required and validated, hex
   target addresses use the same parsing as profile addresses, and valid
   cut-word evidence from ordinary non-state-search sweeps remains classifiable.
+- Known-finding cut chains can opt exact corpus replays into positional matching
+  against the entry's original keys and ordinal hints, including intermediate
+  prefixes, while approximate or contradictory replay evidence still fails
+  closed. Same-ID replays retain those original ordinals, and unsharded corpus
+  updates now enforce the same protected-purpose, passing-history, and resolved
+  seed identity rules as guarded shard publication.
 - The weekly MCUboot current-head workflow keeps its eight-profile quick
   matrix and adds one rotating, bounded `best_first` recovery-state search
   across swap-move, swap-scratch, and swap-offset revert. The deep lane covers

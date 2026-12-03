@@ -71,6 +71,7 @@ from audit_report import (
 from recovery_checkpoint import json_digest, validate_checkpoint
 from chain_corpus import (
     CorpusSizeLimitError,
+    corpus_history_refusals,
     corpus_policy_failure,
     corpus_summary,
     corpus_text,
@@ -2352,6 +2353,7 @@ def _finish_chain_corpus(context, profile, rows):
         "error_on_different_failure": config.error_on_different_failure,
     }
     refusal = None
+    structured_refusals = None
     if search.plan_only:
         summary = corpus_summary(base["entries"])
         summary["not_found"] = budget["entries_not_found"]
@@ -2397,11 +2399,17 @@ def _finish_chain_corpus(context, profile, rows):
             refusal = str(exc)
             summary = exc.summary
         else:
-            if "records" in budget:
+            structured_refusals = corpus_history_refusals(base, updated, records)
+            if structured_refusals:
+                refusal = "corpus update refused: " + "; ".join(
+                    str(item.get("reason") or item)
+                    for item in structured_refusals
+                )
+            elif "records" in budget:
                 _write_chain_corpus(context, updated, saved_checkpoint)
         report = {**budget, "file": context["path"].name, "summary": summary}
         if refusal:
-            report["refused"] = refusal
+            report["refused"] = structured_refusals or refusal
     details_by_id = {item["entry_id"]: item for item in summary["entries"]}
     for row in rows:
         replay = row.get("corpus_replay")
