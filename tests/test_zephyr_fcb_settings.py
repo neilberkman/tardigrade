@@ -325,6 +325,7 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
         self.assertEqual(search.shard_partition, "call_context")
         self.assertEqual(search.first_cut_mode, "all")
         self.assertEqual(search.max_cuts, 2)
+        self.assertEqual(search.max_new_states, 128)
         self.assertEqual(search.corpus.replay_shard, 0)
         self.assertEqual(search.corpus.seed_chains, ["w[19]", "w[61]"])
         self.assertTrue(search.corpus.error_on_regression)
@@ -350,6 +351,16 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
             finding(
                 19,
                 "state-121749",
+                ["acknowledged_record_lost_or_stale"],
+            ),
+            finding(
+                61,
+                "state-122446",
+                ["torn_record_value"],
+            ),
+            finding(
+                19,
+                "state-old-121749-composite",
                 [
                     "acknowledged_record_lost_or_stale",
                     "deleted_key_reappeared",
@@ -358,7 +369,7 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
             ),
             finding(
                 61,
-                "state-122446",
+                "state-old-122446-composite",
                 ["acknowledged_record_lost_or_stale", "torn_record_value"],
             ),
             finding(62, "state-novel", ["recovery_mount_failed"]),
@@ -387,10 +398,15 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
                 "zephyr_122446_erased_crc_collision": 1,
             },
         )
-        self.assertEqual(summary["unclassified"], 2)
+        self.assertEqual(summary["unclassified"], 4)
         self.assertEqual(
             {item["state"] for item in summary["unclassified_states"]},
-            {"state-novel", "state-wrong-cut"},
+            {
+                "state-novel",
+                "state-old-121749-composite",
+                "state-old-122446-composite",
+                "state-wrong-cut",
+            },
         )
 
     def test_head_hunt_workflow_builds_and_shards_current_revision(self) -> None:
@@ -406,6 +422,9 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
         )
         overlay_base = "../profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml"
         self.assertIn(f'"base_profile": "{overlay_base}"', workflow)
+        common_name = '"name": "zephyr_settings_fcb_spi_nor_head_write_site_hunt"'
+        self.assertIn(common_name, workflow)
+        self.assertNotIn('"name": f"zephyr_settings_fcb_spi_nor_head', workflow)
         self.assertTrue((ROOT / "results" / overlay_base).resolve().is_file())
         self.assertIn("--target-revision", workflow)
         self.assertIn("--fail-on-unclassified-findings", workflow)

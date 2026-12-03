@@ -120,11 +120,11 @@ before exploring the new revision.
 The profile uses exact primary finding-code sets and exact current calibration
 first-cut positions for the two documented failures:
 
-- The exact combination of `acknowledged_record_lost_or_stale`,
-  `deleted_key_reappeared`, and `post_recovery_write_failed` identifies the
-  `#121749` active-sector erasure observation in this settings workload.
-- The exact combination of `acknowledged_record_lost_or_stale` and
-  `torn_record_value` identifies the `#122446` erased-CRC collision.
+- `acknowledged_record_lost_or_stale` at the `fcb_sector_hdr_init()` cut
+  identifies the `#121749` active-sector erasure observation in this settings
+  workload.
+- `torn_record_value` at the seeded `settings_line_write()` cut identifies the
+  `#122446` erased-CRC collision.
 
 The position checks deliberately fail closed. If upstream moves either write,
 the observation is unclassified until its new trace and call-context evidence

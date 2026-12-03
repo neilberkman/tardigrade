@@ -195,7 +195,7 @@ jobs:
           revision = os.environ["ZEPHYR_COMMIT"]
           overlay = {
               "base_profile": "../profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml",
-              "name": f"zephyr_settings_fcb_spi_nor_head_write_site_hunt_shard_{shard}",
+              "name": "zephyr_settings_fcb_spi_nor_head_write_site_hunt",
               "target_source": {
                   "name": "zephyr",
                   "repository": "https://github.com/zephyrproject-rtos/zephyr",

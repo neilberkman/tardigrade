@@ -12,9 +12,10 @@ known_findings:
   zephyr_121749_active_sector_erasure:
     exactly_finding_codes:
       - acknowledged_record_lost_or_stale
+    none_finding_codes:
       - deleted_key_reappeared
       - post_recovery_write_failed
-    none_finding_codes: [torn_record_value]
+      - torn_record_value
     cut_chain:
       length: [1, 2]
       positions:
@@ -23,9 +24,11 @@ known_findings:
           ranges: [{ start: 19, end: 19 }]
   zephyr_122446_erased_crc_collision:
     exactly_finding_codes:
-      - acknowledged_record_lost_or_stale
       - torn_record_value
-    none_finding_codes: [deleted_key_reappeared, post_recovery_write_failed]
+    none_finding_codes:
+      - acknowledged_record_lost_or_stale
+      - deleted_key_reappeared
+      - post_recovery_write_failed
     cut_chain:
       length: [1, 2]
       positions:
@@ -43,7 +46,7 @@ fault_sweep:
         ranges: []
       address_ranges: []
       max_cuts: 2
-      max_new_states: 64
+      max_new_states: 128
       max_wall_time_s: 1200
       cross_check_every: 8
       corpus:
