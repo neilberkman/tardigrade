@@ -183,12 +183,17 @@ Set `replay_shard: all` when every independently scheduled shard must check the 
 tardigrade corpus merge \
   results/recovery-chains.yaml.shard-0.delta.yaml \
   results/recovery-chains.yaml.shard-1.delta.yaml \
-  --working results/recovery-chains.yaml \
-  --seed-chain "w[17] -> w[4]" \
-  --seed-chain "e[2], w[9]" \
-  --summary results/recovery-chains.publish.json \
-  --output results/recovery-chains.yaml
+  --profile profiles/my-campaign.yaml \
+  --summary results/recovery-chains.publish.json
 ```
+
+With `--profile`, the command reads the working/output corpus path,
+`max_entries`, `retain_not_found_runs`, `seed_chains`, and `replay_shard`
+from `fault_sweep.phase2_fault.state_search.corpus`. An explicitly supplied
+`--working`, `--output`, limit, or seed list must agree with the profile. The
+command also requires the selected replay shard's delta; `replay_shard: all`
+requires a delta from every configured shard. A missing delta is refused and
+names the missing shard.
 
 `--working` enables guarded publication: every delta must match the complete
 working corpus and list its replay entries. Pass each configured unresolved
@@ -211,11 +216,11 @@ corpus byte-for-byte unchanged, fails the audit, and appears as a structured
 list in `summary.chain_corpus.refused`.
 
 The delta merge applies the same selection, deduplication, retention, and
-ordering as an unsharded run. If your profile overrides the limits, pass
-the same values as `--max-entries` and `--retain-not-found-runs` to
-`corpus merge`. Their CLI defaults are 1,000 and 3. Merge and guarded
-publication select one replay record per entry before applying either update
-or history checks. A complete replay outranks `not_found`, deferred, and
+ordering as an unsharded run. Without `--profile`, pass `--working`, each
+`--seed-chain`, and any overridden `--max-entries` or
+`--retain-not-found-runs` values explicitly; the limit defaults remain 1,000
+and 3. Merge and guarded publication select one replay record per entry before
+applying either update or history checks. A complete replay outranks `not_found`, deferred, and
 budget-exhausted records regardless of delta order; contradictory complete
 key resolutions are rejected. Delta schema v2 records the explicit
 `corpus_replay.final` distinction. Version 1 deltas are rejected because a

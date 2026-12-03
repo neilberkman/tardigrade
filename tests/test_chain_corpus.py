@@ -1985,6 +1985,171 @@ def test_corpus_publish_command_accepts_repeatable_seed_chains(tmp_path):
     }
 
 
+def _corpus_merge_profile(
+    path, corpus_path, *, replay_shard=1, seed_chains=(), max_entries=7,
+    retain_not_found_runs=5,
+):
+    path.write_text(
+        yaml.safe_dump({
+            "base_profile": str(
+                ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml"
+            ),
+            "fault_sweep": {
+                "phase2_fault": {
+                    "state_search": {
+                        "shard_count": 3,
+                        "shard_index": 0,
+                        "corpus": {
+                            "path": str(corpus_path),
+                            "replay_shard": replay_shard,
+                            "seed_chains": list(seed_chains),
+                            "max_entries": max_entries,
+                            "retain_not_found_runs": retain_not_found_runs,
+                        },
+                    }
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_corpus_merge_profile_matches_explicit_publication_options(tmp_path):
+    from tardigrade import cli
+
+    seed_text = "w[4]"
+    seeded = dict(empty_corpus(), entries=[seed_entry(seed_text)])
+    record = {"entry_id": seeded["entries"][0]["id"], "status": "not_found"}
+    deltas = [
+        tmp_path / "chains.yaml.shard-0.delta.yaml",
+        tmp_path / "chains.yaml.shard-1.delta.yaml",
+    ]
+    write_delta_atomic(deltas[0], make_delta(seeded, [], []))
+    write_delta_atomic(deltas[1], make_delta(seeded, [], [record]))
+
+    profile_working = tmp_path / "profile-working.yaml"
+    explicit_working = tmp_path / "explicit-working.yaml"
+    explicit_output = tmp_path / "explicit-output.yaml"
+    write_corpus_atomic(profile_working, empty_corpus())
+    write_corpus_atomic(explicit_working, empty_corpus())
+    profile = _corpus_merge_profile(
+        tmp_path / "campaign.yaml",
+        profile_working,
+        seed_chains=[seed_text],
+    )
+
+    assert cli.main([
+        "corpus", "merge", *(str(path) for path in deltas),
+        "--profile", str(profile),
+    ]) == 0
+    assert cli.main([
+        "corpus", "merge", *(str(path) for path in deltas),
+        "--working", str(explicit_working),
+        "--seed-chain", seed_text,
+        "--retain-not-found-runs", "5",
+        "--max-entries", "7",
+        "--output", str(explicit_output),
+    ]) == 0
+
+    assert load_corpus(profile_working) == load_corpus(explicit_output)
+
+
+def test_corpus_merge_profile_places_new_relative_corpus_in_campaign_checkout(
+    tmp_path, monkeypatch
+):
+    from tardigrade import cli
+
+    checkout = tmp_path / "campaign"
+    profiles = checkout / "profiles"
+    profiles.mkdir(parents=True)
+    profile = _corpus_merge_profile(
+        profiles / "campaign.yaml",
+        Path("results/new-chains.yaml"),
+    )
+    delta = tmp_path / "new-chains.yaml.shard-1.delta.yaml"
+    write_delta_atomic(delta, make_delta(empty_corpus(), [], []))
+    monkeypatch.chdir(tmp_path)
+
+    assert not (checkout / "results/new-chains.yaml").exists()
+    assert cli.main([
+        "corpus", "merge", str(delta), "--profile", str(profile)
+    ]) == 0
+
+    assert load_corpus(checkout / "results/new-chains.yaml") == empty_corpus()
+    assert not (cli.RUNTIME / "results/new-chains.yaml").exists()
+
+
+def test_corpus_merge_profile_refuses_disagreeing_explicit_limit(tmp_path, capsys):
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    delta = tmp_path / "chains.yaml.shard-1.delta.yaml"
+    write_corpus_atomic(working, empty_corpus())
+    write_delta_atomic(delta, make_delta(empty_corpus(), [], []))
+    profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
+
+    with pytest.raises(SystemExit, match="2"):
+        cli.main([
+            "corpus", "merge", str(delta), "--profile", str(profile),
+            "--max-entries", "8",
+        ])
+    assert "--max-entries 8 disagrees with profile value 7" in capsys.readouterr().err
+
+
+def test_corpus_merge_profile_refuses_missing_replay_shard(tmp_path, capsys):
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    summary = tmp_path / "refusal.json"
+    write_corpus_atomic(working, empty_corpus())
+    deltas = [
+        tmp_path / "chains.yaml.shard-0.delta.yaml",
+        tmp_path / "chains.yaml.shard-2.delta.yaml",
+    ]
+    for delta in deltas:
+        write_delta_atomic(delta, make_delta(empty_corpus(), [], []))
+    profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
+    original = working.read_bytes()
+
+    assert cli.main([
+        "corpus", "merge", *(str(path) for path in deltas),
+        "--profile", str(profile), "--summary", str(summary),
+    ]) == 1
+
+    error = capsys.readouterr().err
+    assert "missing_replay_shard [shard-1]" in error
+    assert "missing corpus delta for replay shard 1" in error
+    assert json.loads(summary.read_text())["refused"][0]["shard"] == 1
+    assert working.read_bytes() == original
+
+
+def test_corpus_publish_refusal_prints_rule_entry_and_reason(tmp_path, capsys):
+    from tardigrade import cli
+
+    boundary = corpus_entry(
+        key_chain(function="boundary", indices=(3,)), purposes=["boundary"]
+    )
+    boundary["not_found_runs"] = 3
+    base = dict(empty_corpus(), entries=[boundary])
+    record = {"entry_id": boundary["id"], "status": "not_found"}
+    working = tmp_path / "working.yaml"
+    delta = tmp_path / "one.delta.yaml"
+    output = tmp_path / "output.yaml"
+    write_corpus_atomic(working, base)
+    write_delta_atomic(delta, make_delta(base, [], [record]))
+
+    assert cli.main([
+        "corpus", "merge", str(delta), "--working", str(working),
+        "--retain-not-found-runs", "3", "--output", str(output),
+    ]) == 1
+
+    error = capsys.readouterr().err
+    assert "protected_purpose_history" in error
+    assert boundary["id"] in error
+    assert "merge would retire or remove a protected corpus chain" in error
+
+
 def test_corpus_merge_command_reports_retired_entries_and_refusal(tmp_path, capsys):
     from tardigrade import cli
 

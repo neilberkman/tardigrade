@@ -66,6 +66,90 @@ def _audit_workdir(profile_path: Path) -> Path:
     return Path.cwd()
 
 
+def _corpus_refusal_identifiers(item):
+    identifiers = []
+    for key in ("entry_id", "seed_id"):
+        value = item.get(key)
+        if value:
+            identifiers.append(str(value))
+    identifiers.extend(str(value) for value in item.get("entry_ids") or () if value)
+    for record in item.get("records") or ():
+        if isinstance(record, dict) and record.get("entry_id"):
+            identifiers.append(str(record["entry_id"]))
+    if item.get("shard") is not None:
+        identifiers.append("shard-{}".format(item["shard"]))
+    return list(dict.fromkeys(identifiers))
+
+
+def _print_corpus_refusal(report):
+    """Print one actionable line for every corpus publication rule."""
+    for item in report.get("refused") or ():
+        if not isinstance(item, dict):
+            print("refused: {}".format(item), file=sys.stderr)
+            continue
+        rule = str(item.get("rule") or "unknown_rule")
+        identifiers = _corpus_refusal_identifiers(item)
+        identity = " [{}]".format(", ".join(identifiers)) if identifiers else ""
+        reason = str(item.get("reason") or "corpus publication rule failed")
+        print("refused {}{}: {}".format(rule, identity, reason), file=sys.stderr)
+
+
+def _corpus_profile_settings(profile_path: Path):
+    sys.path.insert(0, str(RUNTIME / "scripts"))
+    from profile_loader import load_profile
+
+    resolved_profile = profile_path.expanduser().resolve()
+    project_root = _audit_workdir(resolved_profile)
+    profile = load_profile(resolved_profile, repo_root=project_root)
+    search = profile.fault_sweep.phase2_fault.state_search
+    corpus = search.corpus
+    if not corpus.path:
+        raise ValueError(
+            "--profile requires fault_sweep.phase2_fault.state_search.corpus.path"
+        )
+    corpus_path = Path(
+        profile.resolve_path(project_root, corpus.path)
+    ).expanduser().resolve()
+    return {
+        "path": corpus_path,
+        "retain_not_found_runs": int(corpus.retain_not_found_runs),
+        "max_entries": int(corpus.max_entries),
+        "seed_chains": list(corpus.seed_chains),
+        "replay_shard": corpus.replay_shard,
+        "shard_count": int(search.shard_count),
+    }
+
+
+def _missing_replay_shard_report(paths, replay_shard, shard_count):
+    found = set()
+    for path in paths:
+        match = re.search(r"\.shard-(\d+)\.delta\.ya?ml$", Path(path).name)
+        if match:
+            found.add(int(match.group(1)))
+    required = (
+        set(range(int(shard_count)))
+        if replay_shard == "all"
+        else {int(replay_shard)}
+    )
+    missing = sorted(required - found)
+    if not missing:
+        return None
+    return {
+        "status": "refused",
+        "added": [],
+        "retired": [],
+        "kept": [],
+        "refused": [
+            {
+                "rule": "missing_replay_shard",
+                "shard": shard,
+                "reason": "missing corpus delta for replay shard {}".format(shard),
+            }
+            for shard in missing
+        ],
+    }
+
+
 def run_audit(profile: Path, output: Path, renode_test: str, timeout: int | None = None, extra_args=()):
     if timeout is not None and timeout <= 0:
         raise ValueError("--timeout must be positive")
@@ -181,6 +265,11 @@ def main(argv=None):
     corpus_merge = corpus_commands.add_parser("merge", help="merge shard corpus deltas")
     corpus_merge.add_argument("deltas", nargs="+", type=Path, metavar="DELTA.yaml")
     corpus_merge.add_argument(
+        "--profile",
+        type=Path,
+        help="derive the corpus path, retention limits, seeds, and replay shard",
+    )
+    corpus_merge.add_argument(
         "--working",
         type=Path,
         help="working corpus to validate and publish against",
@@ -188,12 +277,16 @@ def main(argv=None):
     corpus_merge.add_argument(
         "--seed-chain",
         action="append",
-        default=[],
+        default=None,
         help="configured point-ID seed chain; repeat for each chain",
     )
-    corpus_merge.add_argument("--output", required=True, type=Path)
-    corpus_merge.add_argument("--retain-not-found-runs", type=int, default=3)
-    corpus_merge.add_argument("--max-entries", type=int, default=1000)
+    corpus_merge.add_argument(
+        "--output",
+        type=Path,
+        help="published corpus path (defaults to the profile corpus path)",
+    )
+    corpus_merge.add_argument("--retain-not-found-runs", type=int)
+    corpus_merge.add_argument("--max-entries", type=int)
     corpus_merge.add_argument("--summary", "--report", dest="summary", type=Path,
                               help="write the merge summary, including retired entries, as JSON")
     debug = commands.add_parser("debug", help="open a failing point or state in a Renode GDB session")
@@ -351,12 +444,81 @@ def main(argv=None):
                 write_corpus_atomic,
             )
             if args.corpus_command == "merge":
+                profile_settings = (
+                    _corpus_profile_settings(args.profile)
+                    if args.profile is not None
+                    else None
+                )
+                if profile_settings is not None:
+                    configured_path = profile_settings["path"]
+                    for option, explicit in (
+                        ("--working", args.working),
+                        ("--output", args.output),
+                    ):
+                        if (
+                            explicit is not None
+                            and explicit.expanduser().resolve() != configured_path
+                        ):
+                            raise ValueError(
+                                "{} {!s} disagrees with profile corpus path {!s}".format(
+                                    option, explicit, configured_path
+                                )
+                            )
+                    for option, explicit, configured in (
+                        (
+                            "--retain-not-found-runs",
+                            args.retain_not_found_runs,
+                            profile_settings["retain_not_found_runs"],
+                        ),
+                        ("--max-entries", args.max_entries, profile_settings["max_entries"]),
+                    ):
+                        if explicit is not None and explicit != configured:
+                            raise ValueError(
+                                "{} {} disagrees with profile value {}".format(
+                                    option, explicit, configured
+                                )
+                            )
+                    configured_seeds = profile_settings["seed_chains"]
+                    if args.seed_chain is not None and args.seed_chain != configured_seeds:
+                        raise ValueError(
+                            "--seed-chain values disagree with profile seed_chains"
+                        )
+                    args.working = configured_path
+                    args.output = configured_path
+                    args.retain_not_found_runs = profile_settings[
+                        "retain_not_found_runs"
+                    ]
+                    args.max_entries = profile_settings["max_entries"]
+                    args.seed_chain = configured_seeds
+                else:
+                    if args.output is None:
+                        raise ValueError("--output is required without --profile")
+                    if args.retain_not_found_runs is None:
+                        args.retain_not_found_runs = 3
+                    if args.max_entries is None:
+                        args.max_entries = 1000
+                    if args.seed_chain is None:
+                        args.seed_chain = []
                 if args.retain_not_found_runs < 0:
                     raise ValueError("--retain-not-found-runs must be non-negative")
                 if args.max_entries < 1:
                     raise ValueError("--max-entries must be positive")
                 if args.summary and args.summary.resolve() == args.output.resolve():
                     raise ValueError("--summary and --output must use different paths")
+                if profile_settings is not None:
+                    missing_report = _missing_replay_shard_report(
+                        args.deltas,
+                        profile_settings["replay_shard"],
+                        profile_settings["shard_count"],
+                    )
+                    if missing_report is not None:
+                        if args.summary:
+                            args.summary.write_text(
+                                json.dumps(missing_report, indent=2, sort_keys=True) + "\n",
+                                encoding="utf-8",
+                            )
+                        _print_corpus_refusal(missing_report)
+                        return 1
                 deltas = [load_delta(path) for path in args.deltas]
                 try:
                     if args.working:
@@ -379,7 +541,7 @@ def main(argv=None):
                             json.dumps(exc.report, indent=2, sort_keys=True) + "\n",
                             encoding="utf-8",
                         )
-                    print(str(exc), file=sys.stderr)
+                    _print_corpus_refusal(exc.report)
                     return 1
                 write_corpus_atomic(args.output, merged)
                 if args.summary:
