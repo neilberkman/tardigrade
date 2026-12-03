@@ -764,11 +764,33 @@ class TestActionSourceBoundaries(unittest.TestCase):
             name: (workflows / name).read_text(encoding="utf-8")
             for name in names
         }
+        retained_upload_paths = {
+            "nuttx-nxboot-multi-fault-canary.yml": (
+                "results/nuttx_nxboot_${{ matrix.fault_type }}_artifacts/"
+            ),
+            "nuttx-nxboot-real-exploratory.yml": (
+                "results/nuttx_nxboot_real_exploratory_artifacts/"
+            ),
+            "nuttx-nxboot-revert-canary.yml": (
+                "results/nuttx_nxboot_revert_canary_artifacts/"
+            ),
+        }
         for name, source in sources.items():
             with self.subTest(workflow=name):
                 self.assertIn("--point-budget-s 900", source)
                 self.assertIn("--target-revision", source)
                 self.assertIn("--results-dir", source)
+                self.assertEqual(source.count("--keep-run-artifacts"), 1)
+                self.assertEqual(
+                    source.count("--keep-run-artifacts"),
+                    source.count("--results-dir"),
+                )
+                self.assertLess(
+                    source.index("--keep-run-artifacts"),
+                    source.index("--results-dir"),
+                )
+                upload_step = source.split("- name: Upload results", 1)[1]
+                self.assertIn(retained_upload_paths[name], upload_step)
                 self.assertNotIn("OTA_RENODE_POINT_TIMEOUT_S", source)
 
         for name in (

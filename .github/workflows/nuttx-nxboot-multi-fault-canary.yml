@@ -234,6 +234,7 @@ jobs:
             "${sampling_args[@]}" \
             --point-budget-s 900 \
             --target-revision "${target_revision}" \
+            --keep-run-artifacts \
             --results-dir "results/nuttx_nxboot_${FAULT_TYPE}_artifacts" \
             --output "results/nuttx_nxboot_${{ matrix.fault_type }}.json"
 

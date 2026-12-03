@@ -156,6 +156,7 @@ jobs:
             --max-cuts "${budget}" \
             --point-budget-s 900 \
             --target-revision "${NUTTX_SHA}" \
+            --keep-run-artifacts \
             --results-dir results/nuttx_nxboot_revert_canary_artifacts \
             --output results/nuttx_nxboot_revert_canary.json
 
