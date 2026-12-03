@@ -485,15 +485,14 @@ build_mcuboot() {
     shift 3
     local extra_cmake=("$@")
     local chain_corpus_asset=false
-    local debug_cmake=()
 
     # The rotating best-first campaigns derive stable corpus keys from DWARF
-    # function ranges.  Keep debugging information only in the three ELFs
-    # those campaigns consume; the remaining matrix assets stay compact.
+    # function ranges.  Keep the original build ELF only for the three assets
+    # those campaigns consume; the resolver below proves the required DWARF is
+    # present, while the remaining matrix assets stay compact.
     case "${name}" in
         move_nrf52|scratch_nrf52|offset_nrf52)
             chain_corpus_asset=true
-            debug_cmake=(-DCONFIG_DEBUG_INFO=y)
             ;;
     esac
 
@@ -523,13 +522,12 @@ build_mcuboot() {
           -DCMAKE_GDB:FILEPATH="${TOOLCHAIN_PATH}/bin/arm-none-eabi-gdb" \
           "-DPython3_EXECUTABLE:FILEPATH=${IMGTOOL_PYTHON}" \
           "${LEGACY_ZEPHYR_CMAKE[@]}" \
-          "${debug_cmake[@]}" \
           "${extra_cmake[@]}"
     )
 
     cp "${out_build}/zephyr/zephyr.elf" "${out_elf}"
     if [[ "${chain_corpus_asset}" == "true" ]]; then
-        python3 "${SCRIPT_DIR}/chain_corpus_symbols.py" "${out_elf}" </dev/null
+        "${IMGTOOL_PYTHON}" "${SCRIPT_DIR}/chain_corpus_symbols.py" "${out_elf}" </dev/null
     else
         "${STRIP_BIN}" -g "${out_elf}"
     fi

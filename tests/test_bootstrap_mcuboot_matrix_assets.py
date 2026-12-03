@@ -352,9 +352,10 @@ class BootstrapMcubootMatrixAssetsScriptTests(unittest.TestCase):
     def test_best_first_head_assets_retain_and_preflight_function_dwarf(self) -> None:
         head_matrix = HEAD_MATRIX_SCRIPT.read_text(encoding="utf-8")
         self.assertIn("move_nrf52|scratch_nrf52|offset_nrf52", head_matrix)
-        self.assertIn("debug_cmake=(-DCONFIG_DEBUG_INFO=y)", head_matrix)
+        self.assertNotIn("CONFIG_DEBUG_INFO", head_matrix)
         self.assertIn(
-            'python3 "${SCRIPT_DIR}/chain_corpus_symbols.py" "${out_elf}" </dev/null',
+            '"${IMGTOOL_PYTHON}" "${SCRIPT_DIR}/chain_corpus_symbols.py" '
+            '"${out_elf}" </dev/null',
             head_matrix,
         )
         self.assertRegex(
