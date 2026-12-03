@@ -681,6 +681,8 @@ def test_plan_resolves_only_the_first_cut_and_preserves_corpus_file(tmp_path):
 
     assert [record["status"] for record in report["records"]] == ["plan_requires_recovery_trace"]
     assert report["entries_not_found"] == report["replay_boots"] == 0
+    assert report["policy"]["error_on_regression"] is True
+    assert report["policy"]["error_on_different_failure"] is True
     assert path.read_bytes() == original
     assert error is None
 
@@ -1520,6 +1522,8 @@ def test_unsharded_audit_refuses_corpus_update_and_leaves_file(tmp_path):
     assert error is not None
     assert error.startswith("merge refused: 3 protected entries exceed max_entries 2")
     assert report["refused"] == error
+    assert report["policy"]["error_on_regression"] is True
+    assert report["policy"]["error_on_different_failure"] is True
     assert "retired" not in report["summary"]
     assert path.read_bytes() == original
 

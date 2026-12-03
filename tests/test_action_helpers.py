@@ -62,7 +62,7 @@ def _bounded_report() -> dict:
     }
     kind_zero = {
         "infrastructure_error": 0, "timeout": 0, "missing": 0,
-        "skipped": 0, "skip_reasons": {},
+        "issues": 0, "skipped": 0, "skip_reasons": {},
     }
     return {
         "verdict": "FAIL — campaign result coverage is incomplete",
@@ -96,6 +96,8 @@ def _bounded_report() -> dict:
                     "recovery_operations_excluded_by_address": 0,
                     "recovery_operations_excluded_by_fault_type": 0,
                     "recovery_operations_excluded_by_max_cuts": 0,
+                    "recovery_operations_seen": 10,
+                    "recovery_operations_considered": 10,
                     "cross_checks_run": 127,
                     "cross_checks_passed": 127,
                     "corpus": {
@@ -132,7 +134,7 @@ def _bounded_report() -> dict:
                     },
                     "totals": {
                         "skipped": 9, "infrastructure_error": 0,
-                        "timeout": 0, "missing": 0,
+                        "timeout": 0, "missing": 0, "issues": 0,
                     },
                 },
                 "control": {
@@ -165,8 +167,66 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
                 expected_replay_max_entries=32,
             )
 
+    def _check_best_first(self, report: dict) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            require_bounded_state_search_report(
+                path,
+                expected_max_new_states=192,
+                expected_replay_max_entries=32,
+                evidence_policy="best-first-zero-issue",
+            )
+
+    @staticmethod
+    def _best_first_report() -> dict:
+        report = _bounded_report()
+        report.pop("state_search_shard")
+        runtime = report["summary"]["runtime_sweep"]
+        search = runtime["recovery_state_search"]
+        search["order"] = "best_first"
+        first = runtime["point_counts"]["first_cut_states"]
+        first.update({"tested_states": 66, "planned_states": 100, "distinct_states": 100})
+        first["program"].update(
+            {"tested_states": 65, "planned_states": 99, "distinct_states": 99}
+        )
+        first["erase"].update(
+            {"tested_states": 1, "planned_states": 1, "distinct_states": 1}
+        )
+        kinds = runtime["point_counts"]["kinds"]
+        kinds["state_search_single_cut"].update(
+            {"skipped": 9, "skip_reasons": {"max_new_states": 9}}
+        )
+        kinds["two_cut_state_search"].update({"skipped": 0, "skip_reasons": {}})
+        runtime["point_counts"]["totals"]["skipped"] = 9
+        runtime.update({"issue_points": 0, "bricks": 0})
+        runtime.pop("unclassified_findings")
+        runtime.pop("known_findings")
+        return report
+
     def test_accepts_clean_max_new_states_stop(self):
         self._check(_bounded_report())
+
+    def test_accepts_clean_bounded_best_first_frontier(self):
+        self._check_best_first(self._best_first_report())
+
+    def test_rejects_bad_best_first_order_issue_or_skip_reason(self):
+        for name in ("order", "issue", "skip_reason", "operation_accounting"):
+            report = self._best_first_report()
+            runtime = report["summary"]["runtime_sweep"]
+            if name == "order":
+                runtime["recovery_state_search"]["order"] = "breadth_first"
+            elif name == "issue":
+                runtime["issue_points"] = 1
+            elif name == "skip_reason":
+                row = runtime["point_counts"]["kinds"]["state_search_single_cut"]
+                row["skip_reasons"] = {"max_wall_time_s": row["skipped"]}
+            else:
+                runtime["recovery_state_search"][
+                    "recovery_operations_excluded_by_address"
+                ] = 1
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self._check_best_first(report)
 
     def test_accepts_complete_replay_of_capped_corpus_subset(self):
         report = _bounded_report()

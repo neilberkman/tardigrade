@@ -2357,7 +2357,13 @@ def _finish_chain_corpus(context, profile, rows):
     if search.plan_only:
         summary = corpus_summary(base["entries"])
         summary["not_found"] = budget["entries_not_found"]
-        return {**budget, "file": context["path"].name, "plan_only": True, "summary": summary}, None
+        return {
+            **budget,
+            "file": context["path"].name,
+            "plan_only": True,
+            "policy": policy,
+            "summary": summary,
+        }, None
     if search.shard_count > 1:
         delta = make_delta(base, rows, records, expected)
         path = context["path"].with_name(
@@ -2407,7 +2413,12 @@ def _finish_chain_corpus(context, profile, rows):
                 )
             elif "records" in budget:
                 _write_chain_corpus(context, updated, saved_checkpoint)
-        report = {**budget, "file": context["path"].name, "summary": summary}
+        report = {
+            **budget,
+            "file": context["path"].name,
+            "policy": policy,
+            "summary": summary,
+        }
         if refusal:
             report["refused"] = structured_refusals or refusal
     details_by_id = {item["entry_id"]: item for item in summary["entries"]}

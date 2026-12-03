@@ -460,6 +460,7 @@ def require_bounded_state_search_report(
     *,
     expected_max_new_states: int,
     expected_replay_max_entries: int | None = None,
+    evidence_policy: str = "complete-first-cuts",
 ) -> None:
     """Accept only a clean search stopped solely by its new-state bound."""
     if (
@@ -477,16 +478,23 @@ def require_bounded_state_search_report(
         )
     ):
         raise ValueError("expected corpus replay cap must be a positive integer")
+    if evidence_policy not in ("complete-first-cuts", "best-first-zero-issue"):
+        raise ValueError("unsupported bounded state-search evidence policy")
     payload = json.loads(report_path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("report must contain a JSON object")
     if payload.get("verdict") != "FAIL — campaign result coverage is incomplete":
         raise ValueError("report must have the bounded incomplete-coverage verdict")
 
-    shard = _required_object(payload, "state_search_shard", "report")
-    shard_limit = _required_int(shard, "max_new_states", "state_search_shard", minimum=1)
-    if shard_limit != expected_max_new_states:
-        raise ValueError("state_search_shard.max_new_states does not match policy")
+    if evidence_policy == "complete-first-cuts":
+        shard = _required_object(payload, "state_search_shard", "report")
+        shard_limit = _required_int(
+            shard, "max_new_states", "state_search_shard", minimum=1
+        )
+        if shard_limit != expected_max_new_states:
+            raise ValueError("state_search_shard.max_new_states does not match policy")
+    else:
+        shard_limit = expected_max_new_states
 
     summary = _required_object(payload, "summary", "report")
     runtime = _required_object(summary, "runtime_sweep", "summary")
@@ -526,6 +534,8 @@ def require_bounded_state_search_report(
         _require_zero(runtime, field, "runtime_sweep")
 
     search = _required_object(runtime, "recovery_state_search", "runtime_sweep")
+    if evidence_policy == "best-first-zero-issue" and search.get("order") != "best_first":
+        raise ValueError("recovery_state_search.order must be best_first")
     if search.get("complete") is not False:
         raise ValueError("recovery_state_search.complete must be false")
     if search.get("stopped_reason") != "max_new_states":
@@ -541,11 +551,33 @@ def require_bounded_state_search_report(
         "unexpanded_states_at_wall_time", "unexpanded_states_at_coverage_plateau",
         "first_cuts_out_of_range", "first_cut_programs_out_of_range",
         "first_cut_erases_out_of_range",
-        "recovery_operations_excluded_by_address",
-        "recovery_operations_excluded_by_fault_type",
-        "recovery_operations_excluded_by_max_cuts",
     ):
         _require_zero(search, field, "recovery_state_search")
+    if evidence_policy == "complete-first-cuts":
+        for field in (
+            "recovery_operations_excluded_by_address",
+            "recovery_operations_excluded_by_fault_type",
+            "recovery_operations_excluded_by_max_cuts",
+        ):
+            _require_zero(search, field, "recovery_state_search")
+    else:
+        operations_seen = _required_int(
+            search, "recovery_operations_seen", "recovery_state_search", minimum=1
+        )
+        operations_considered = _required_int(
+            search, "recovery_operations_considered", "recovery_state_search", minimum=1
+        )
+        excluded_by_address = _required_int(
+            search, "recovery_operations_excluded_by_address", "recovery_state_search"
+        )
+        excluded_by_fault_type = _required_int(
+            search, "recovery_operations_excluded_by_fault_type", "recovery_state_search"
+        )
+        _required_int(
+            search, "recovery_operations_excluded_by_max_cuts", "recovery_state_search"
+        )
+        if operations_considered + excluded_by_address + excluded_by_fault_type != operations_seen:
+            raise ValueError("recovery operation filter accounting does not balance")
     if "cross_checks_skipped_by_budget" in search:
         _require_zero(search, "cross_checks_skipped_by_budget", "recovery_state_search")
     cross_checks = _required_int(
@@ -573,13 +605,18 @@ def require_bounded_state_search_report(
         planned = _required_int(counts, "planned_states", path)
         distinct = _required_int(counts, "distinct_states", path)
         _require_zero(counts, "capped_states", path)
-        if tested != planned or planned != distinct:
+        if planned != distinct:
+            raise ValueError("{} planned and distinct counts must match".format(path))
+        if evidence_policy == "complete-first-cuts" and tested != planned:
             raise ValueError("{} coverage must be complete".format(path))
+        if evidence_policy == "best-first-zero-issue" and tested > planned:
+            raise ValueError("{} tested states exceed the planned frontier".format(path))
         if name in (None, "program") and tested < 1:
             raise ValueError("{} must contain tested states".format(path))
 
     kinds = _required_object(point_counts, "kinds", "point_counts")
     two_cut_skipped = None
+    bounded_skipped = 0
     for name, raw_counts in kinds.items():
         if not isinstance(name, str) or not isinstance(raw_counts, dict):
             raise ValueError("point_counts.kinds entries must be objects")
@@ -588,7 +625,17 @@ def require_bounded_state_search_report(
             _require_zero(raw_counts, field, path)
         skipped = _required_int(raw_counts, "skipped", path)
         reasons = _required_object(raw_counts, "skip_reasons", path)
-        if name == "two_cut_state_search":
+        if evidence_policy == "best-first-zero-issue":
+            _require_zero(raw_counts, "issues", path)
+            if skipped:
+                if set(reasons) != {"max_new_states"}:
+                    raise ValueError("{} must skip only max_new_states".format(path))
+                if _required_int(reasons, "max_new_states", path + ".skip_reasons") != skipped:
+                    raise ValueError("{} max_new_states count must match skipped".format(path))
+            elif reasons:
+                raise ValueError("{} has skip reasons without skipped points".format(path))
+            bounded_skipped += skipped
+        elif name == "two_cut_state_search":
             if skipped < 1 or set(reasons) != {"max_new_states"}:
                 raise ValueError("two_cut_state_search must skip only max_new_states")
             if _required_int(reasons, "max_new_states", path + ".skip_reasons") != skipped:
@@ -596,10 +643,15 @@ def require_bounded_state_search_report(
             two_cut_skipped = skipped
         elif skipped != 0 or reasons:
             raise ValueError("{} must not contain skipped points".format(path))
-    if two_cut_skipped is None:
-        raise ValueError("point_counts.kinds.two_cut_state_search is required")
     totals = _required_object(point_counts, "totals", "point_counts")
-    if _required_int(totals, "skipped", "point_counts.totals") != two_cut_skipped:
+    if evidence_policy == "complete-first-cuts" and two_cut_skipped is None:
+        raise ValueError("point_counts.kinds.two_cut_state_search is required")
+    expected_skipped = (
+        two_cut_skipped
+        if evidence_policy == "complete-first-cuts"
+        else bounded_skipped
+    )
+    if _required_int(totals, "skipped", "point_counts.totals") != expected_skipped:
         raise ValueError("point_counts skipped totals do not match")
     for field in ("infrastructure_error", "timeout", "missing"):
         _require_zero(totals, field, "point_counts.totals")
@@ -619,12 +671,25 @@ def require_bounded_state_search_report(
     if control_signals.get("expectations_met") is not True:
         raise ValueError("runtime_sweep.control.signals.expectations_met must be true")
 
-    _require_zero(runtime, "unclassified_findings", "runtime_sweep")
-    known = _required_object(runtime, "known_findings", "runtime_sweep")
-    _require_zero(known, "unclassified", "runtime_sweep.known_findings")
-    states = known.get("unclassified_states")
-    if not isinstance(states, list) or states:
-        raise ValueError("known_findings.unclassified_states must be an empty list")
+    if evidence_policy == "best-first-zero-issue":
+        for field in ("issue_points", "bricks"):
+            _require_zero(runtime, field, "runtime_sweep")
+        _require_zero(totals, "issues", "point_counts.totals")
+        if "unclassified_findings" in runtime:
+            _require_zero(runtime, "unclassified_findings", "runtime_sweep")
+        if "known_findings" in runtime:
+            known = _required_object(runtime, "known_findings", "runtime_sweep")
+            _require_zero(known, "unclassified", "runtime_sweep.known_findings")
+            states = known.get("unclassified_states")
+            if not isinstance(states, list) or states:
+                raise ValueError("known_findings.unclassified_states must be an empty list")
+    else:
+        _require_zero(runtime, "unclassified_findings", "runtime_sweep")
+        known = _required_object(runtime, "known_findings", "runtime_sweep")
+        _require_zero(known, "unclassified", "runtime_sweep.known_findings")
+        states = known.get("unclassified_states")
+        if not isinstance(states, list) or states:
+            raise ValueError("known_findings.unclassified_states must be an empty list")
 
     corpus = _required_object(summary, "chain_corpus", "summary")
     policy = _required_object(corpus, "policy", "chain_corpus")
@@ -693,6 +758,11 @@ def _build_parser() -> argparse.ArgumentParser:
     bounded.add_argument("--report", required=True)
     bounded.add_argument("--max-new-states", required=True, type=int)
     bounded.add_argument("--corpus-replay-max-entries", type=int)
+    bounded.add_argument(
+        "--evidence-policy",
+        choices=("complete-first-cuts", "best-first-zero-issue"),
+        default="complete-first-cuts",
+    )
     return parser
 
 
@@ -738,6 +808,7 @@ def main() -> int:
                 Path(args.report),
                 expected_max_new_states=args.max_new_states,
                 expected_replay_max_entries=args.corpus_replay_max_entries,
+                evidence_policy=args.evidence_policy,
             )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print("ERROR: {}".format(exc), file=os.sys.stderr)
