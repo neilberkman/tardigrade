@@ -12,3 +12,10 @@ fault_sweep:
       order: best_first
       first_cuts:
         mode: all
+      corpus:
+        replay_max_entries: 128
+        replay_max_wall_time_s: 900
+        retain_not_found_runs: 3
+        max_entries: 128
+        error_on_regression: true
+        error_on_different_failure: false

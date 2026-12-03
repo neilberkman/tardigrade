@@ -725,7 +725,10 @@ class TestActionSourceBoundaries(unittest.TestCase):
         for path in workflows.glob("*.yml"):
             source = path.read_text(encoding="utf-8")
             with self.subTest(workflow=path.name):
-                self.assertRegex(source, r"(?m)^permissions:\n  contents: read$")
+                self.assertRegex(
+                    source,
+                    r"(?m)^permissions:\n(?:  actions: read\n)?  contents: read$",
+                )
                 checkout_count = source.count("uses: actions/checkout@")
                 self.assertGreater(checkout_count, 0)
                 self.assertEqual(

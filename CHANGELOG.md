@@ -46,6 +46,11 @@ The format follows [common-changelog](https://common-changelog.org/).
   across swap-move, swap-scratch, and swap-offset revert. The deep lane covers
   every first cut within a three-cut, 48-state, 180-second search budget and
   retains its report and run evidence with the exact MCUboot revision.
+- The rotating MCUboot deep lane now keeps a separate guarded recovery-chain
+  corpus for move, scratch, and offset. It restores the newest available
+  profile artifact even from a workflow run whose other jobs failed, and
+  publishes the updated corpus for the next rotation only after the bounded
+  search evidence and corpus regression policies pass.
 - Recovery-state search order `write_site`, which ranks first and later cuts
   by the function that issued the interrupted operation and its caller and
   takes the least-booted sequence of sites first. Sites are resolved from the

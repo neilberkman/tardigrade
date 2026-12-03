@@ -50,6 +50,7 @@ class TestCanonicalProfileSlug(unittest.TestCase):
         self.assertEqual(deep["needs"], "build")
         self.assertNotIn("strategy", deep)
         self.assertEqual(deep["timeout-minutes"], 60)
+        self.assertEqual(workflow["permissions"]["actions"], "read")
 
         select = next(
             step
@@ -73,6 +74,25 @@ class TestCanonicalProfileSlug(unittest.TestCase):
                 self.assertEqual(search.max_new_states, 48)
                 self.assertEqual(search.max_wall_time_s, 180.0)
                 self.assertEqual(search.shard_count, 1)
+                self.assertEqual(search.corpus.replay_max_entries, 128)
+                self.assertEqual(search.corpus.replay_max_wall_time_s, 900.0)
+                self.assertEqual(search.corpus.retain_not_found_runs, 3)
+                self.assertEqual(search.corpus.max_entries, 128)
+                self.assertTrue(search.corpus.error_on_regression)
+
+        restore = next(
+            step
+            for step in deep["steps"]
+            if step.get("name") == "Restore newest corpus for selected deep profile"
+        )["run"]
+        self.assertIn("gh run list", restore)
+        self.assertIn("gh api", restore)
+        self.assertIn("gh run download", restore)
+        self.assertIn("mcuboot-deep-corpus-${PROFILE_SLUG}", restore)
+        self.assertIn('if [ "${previous_run}" = "${GITHUB_RUN_ID}" ]', restore)
+        self.assertIn("--limit 100", restore)
+        self.assertNotIn("--status success", restore)
+        self.assertIn("empty_corpus()", restore)
 
         audit = next(
             step
@@ -81,9 +101,35 @@ class TestCanonicalProfileSlug(unittest.TestCase):
         )["run"]
         self.assertIn("--point-budget-s 300", audit)
         self.assertIn("--target-revision", audit)
+        self.assertIn('--corpus "results/deep-corpus/${PROFILE_SLUG}.yaml"', audit)
         self.assertIn("--results-dir", audit)
         self.assertIn("--keep-run-artifacts", audit)
         self.assertNotIn("--quick", audit)
+
+        steps = deep["steps"]
+        validate_index = next(
+            index for index, step in enumerate(steps)
+            if step.get("name") == "Validate bounded deep state search"
+        )
+        publish_index = next(
+            index for index, step in enumerate(steps)
+            if step.get("name") == "Publish validated corpus for next rotation"
+        )
+        self.assertLess(validate_index, publish_index)
+        validate = steps[validate_index]["run"]
+        self.assertIn("require-bounded-state-search-report", validate)
+        self.assertIn("--max-new-states 48", validate)
+        publish = steps[publish_index]
+        self.assertNotEqual(publish.get("if"), "always()")
+        self.assertEqual(publish["with"]["retention-days"], 90)
+        self.assertEqual(
+            publish["with"]["name"],
+            "mcuboot-deep-corpus-${{ steps.select.outputs.slug }}",
+        )
+        self.assertEqual(
+            publish["with"]["path"],
+            "results/deep-corpus/${{ steps.select.outputs.slug }}.yaml",
+        )
 
         upload = next(
             step

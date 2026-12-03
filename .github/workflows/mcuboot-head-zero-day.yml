@@ -1,6 +1,7 @@
 name: mcuboot-head-zero-day
 
 permissions:
+  actions: read
   contents: read
 
 on:
@@ -288,6 +289,61 @@ jobs:
           echo "slug=${slugs[index]}" >> "${GITHUB_OUTPUT}"
           echo "Selected ${profiles[index]} for ISO week ${week:-manual}"
 
+      - name: Restore newest corpus for selected deep profile
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROFILE_SLUG: ${{ steps.select.outputs.slug }}
+        run: |
+          set -euo pipefail
+          corpus_dir="results/deep-corpus"
+          corpus_file="${PROFILE_SLUG}.yaml"
+          artifact="mcuboot-deep-corpus-${PROFILE_SLUG}"
+          mkdir -p "${corpus_dir}"
+          previous_runs="$(gh run list \
+            --workflow mcuboot-head-zero-day.yml \
+            --branch "${GITHUB_REF_NAME}" \
+            --limit 100 \
+            --json databaseId \
+            --jq '.[].databaseId')"
+          while IFS= read -r previous_run; do
+            if [ -z "${previous_run}" ]; then
+              continue
+            fi
+            if [ "${previous_run}" = "${GITHUB_RUN_ID}" ]; then
+              continue
+            fi
+            artifact_id="$(gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${previous_run}/artifacts?per_page=100" \
+              --jq ".artifacts[] | select(.name == \"${artifact}\" and .expired == false) | .id")"
+            if [ -z "${artifact_id}" ]; then
+              continue
+            fi
+            candidate="${RUNNER_TEMP}/deep-corpus-${previous_run}-${PROFILE_SLUG}"
+            gh run download "${previous_run}" \
+              --name "${artifact}" --dir "${candidate}"
+            if [ ! -s "${candidate}/${corpus_file}" ]; then
+              echo "::error::${artifact} from run ${previous_run} has no corpus file"
+              exit 2
+            fi
+            cp "${candidate}/${corpus_file}" "${corpus_dir}/${corpus_file}"
+            echo "Restored ${artifact} from workflow run ${previous_run}"
+            break
+          done <<< "${previous_runs}"
+          if [ ! -s "${corpus_dir}/${corpus_file}" ]; then
+            PROFILE_SLUG="${PROFILE_SLUG}" python3 - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from chain_corpus import empty_corpus, write_corpus_atomic
+          write_corpus_atomic(
+              Path("results/deep-corpus") / (os.environ["PROFILE_SLUG"] + ".yaml"),
+              empty_corpus(),
+          )
+          PY
+            echo "Initialized empty corpus for ${PROFILE_SLUG}"
+          fi
+
       - name: Run bounded deep state search
         env:
           PROFILE_INPUT: ${{ steps.select.outputs.profile }}
@@ -304,10 +360,28 @@ jobs:
             --max-batch-points 4 \
             --point-budget-s 300 \
             --target-revision "${TARGET_REVISION}" \
+            --corpus "results/deep-corpus/${PROFILE_SLUG}.yaml" \
             --results-dir "${result_dir}/run-artifacts" \
             --keep-run-artifacts \
             --no-assert-verdict \
             --output "${result_dir}/report.json"
+
+      - name: Validate bounded deep state search
+        env:
+          PROFILE_SLUG: ${{ steps.select.outputs.slug }}
+        run: |
+          set -euo pipefail
+          python3 scripts/action_helpers.py require-bounded-state-search-report \
+            --report "results/deep/${PROFILE_SLUG}/report.json" \
+            --max-new-states 48
+
+      - name: Publish validated corpus for next rotation
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mcuboot-deep-corpus-${{ steps.select.outputs.slug }}
+          retention-days: 90
+          if-no-files-found: error
+          path: results/deep-corpus/${{ steps.select.outputs.slug }}.yaml
 
       - name: Print deep-search summary
         if: always()
