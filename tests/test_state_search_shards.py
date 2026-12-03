@@ -564,6 +564,77 @@ def test_budget_stopped_dynamic_merge_counts_only_recorded_cross_checks(
     assert summary.get("cross_checks_skipped_by_budget", 0) == checks_skipped
 
 
+def _remove_chain_cross_check_evidence(reports, target_key):
+    from recovery_search_shard import chain_key
+
+    for report in reports:
+        report["state_search_shard"]["cross_checks"] = [
+            item
+            for item in report["state_search_shard"]["cross_checks"]
+            if tuple(item[0]) != target_key
+        ]
+        for row in report["runtime_sweep_results"]:
+            metadata = row.get("recovery_state_search") or {}
+            for chain in [metadata, *metadata.get("equivalent_chains", [])]:
+                chain_data = chain.get("chain", chain)
+                cuts = chain_data.get("cuts") or []
+                if cuts and chain_key(cuts) == target_key:
+                    chain.pop("cross_check", None)
+
+
+def test_stopped_peer_does_not_excuse_completed_owner_cross_check():
+    from merge_state_search import merge_reports
+    from recovery_search_shard import chain_key
+
+    reports = [
+        model(index, count=2, limit=8, sample=1, executable_byte=1)
+        for index in range(2)
+    ]
+    assert [
+        report["summary"]["runtime_sweep"]["recovery_state_search"][
+            "stopped_reason"
+        ]
+        for report in reports
+    ] == ["complete", "max_new_states"]
+    completed_row = next(
+        row
+        for row in reports[0]["runtime_sweep_results"]
+        if row["recovery_state_search"]["generation"] == 2
+    )
+    target_key = chain_key(
+        completed_row["recovery_state_search"]["chain"]["cuts"]
+    )
+    _remove_chain_cross_check_evidence(reports, target_key)
+
+    with pytest.raises(ValueError, match="missing cross-check evidence"):
+        merge_reports(reports)
+
+
+def test_stopped_owner_may_skip_its_missing_cross_check():
+    from merge_state_search import merge_reports
+    from recovery_search_shard import chain_key
+
+    reports = [
+        model(index, count=2, limit=8, sample=1, executable_byte=1)
+        for index in range(2)
+    ]
+    stopped_row = next(
+        row
+        for row in reports[1]["runtime_sweep_results"]
+        if row["recovery_state_search"]["generation"] == 2
+    )
+    target_key = chain_key(stopped_row["recovery_state_search"]["chain"]["cuts"])
+    _remove_chain_cross_check_evidence(reports, target_key)
+
+    merged = merge_reports(reports)
+
+    summary = merged["summary"]["runtime_sweep"]["recovery_state_search"]
+    assert merged["state_search_merge"]["stopped_shards"] == {
+        1: "max_new_states"
+    }
+    assert summary["cross_checks_skipped_by_budget"] == 1
+
+
 def test_budget_stopped_chain_does_not_borrow_peer_at_same_state_and_position():
     from merge_state_search import RecordedSearch
     from recovery_search_shard import chain_key
@@ -579,6 +650,7 @@ def test_budget_stopped_chain_does_not_borrow_peer_at_same_state_and_position():
     search = object.__new__(RecordedSearch)
     search.order = "breadth_first"
     search.stops = {1: "max_new_states"}
+    search.chain_owners = {chain_key(chain): 1}
     search.cross_check_every = 1
     search.checks = {chain_key(peer): {"matched": True, "source": "peer"}}
     search.summary = {
@@ -630,6 +702,7 @@ def test_budget_stopped_orders_do_not_borrow_peer_cross_check_for_deeper_state(
         {"operation": "write", "operation_index": 1, "trace_sequence": 1},
         {"operation": "write", "operation_index": 1, "trace_sequence": 1},
     )
+    search.chain_owners = {chain_key(chain): 0}
 
     assert search._maybe_cross_check(
         "state", chain, 3, None, selection_ordinal=1

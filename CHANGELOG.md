@@ -234,8 +234,9 @@ The format follows [common-changelog](https://common-changelog.org/).
   surrounding-whitespace bypasses of the dynamic-order rejection.
 - Offline state-search merging keeps each live cross-check bound to its exact
   cut chain. A budget-stopped merge reports missing checks as
-  `cross_checks_skipped_by_budget`; a complete merge still rejects missing
-  evidence.
+  `cross_checks_skipped_by_budget` only when that chain belongs to a stopped
+  shard; a completed owning shard still rejects missing evidence even when a
+  peer stopped.
 - Calibration-stop filtering no longer creates or caches an empty binary erase
   trace when no erase survives the stop boundary. Header-only CSV exports stay
   reusable, and stale binary and call-context companions are removed.

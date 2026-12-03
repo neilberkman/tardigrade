@@ -146,6 +146,7 @@ class RecordedSearch(RecoveryStateExplorer):
         self.filters = {}
         self.terminal = {}
         self.checks = {}
+        self.chain_owners = {}
         self.stops = {}
         self.incomplete_frontier = {}
         self.generation_two_owner = {}
@@ -299,6 +300,14 @@ class RecordedSearch(RecoveryStateExplorer):
             raise ValueError(f"shard {index} has no positive cross-check evidence for {key}")
         self.checks[key] = check
 
+    def record_chain_owner(self, index, cuts):
+        key = chain_key(cuts)
+        previous = self.chain_owners.setdefault(key, index)
+        if previous != index:
+            raise ValueError(
+                "shards disagree on owner for chain {}".format(key)
+            )
+
     def record(self, row, part, expected):
         meta = row["recovery_state_search"]
         identity = meta["state_identity"]
@@ -315,9 +324,19 @@ class RecordedSearch(RecoveryStateExplorer):
             return m["generation"], chain_key(m["chain"]["cuts"])
         if previous is None or order(row) < order(previous):
             self.rows[identity] = row
+        if int(meta["generation"]) >= 2:
+            self.record_chain_owner(part["shard_index"], meta["chain"]["cuts"])
         for chain in [meta, *meta.get("equivalent_chains", [])]:
+            chain_data = chain.get("chain", chain)
+            cuts = chain_data.get("cuts")
+            if (
+                isinstance(cuts, list)
+                and len(cuts) >= 2
+                and int(chain_data.get("cut_count", len(cuts))) >= 2
+            ):
+                self.record_chain_owner(part["shard_index"], cuts)
             if "cross_check" in chain:
-                cuts = chain.get("chain", chain)["cuts"]
+                cuts = chain_data["cuts"]
                 self.record_check(part["shard_index"], chain_key(cuts), chain["cross_check"])
         if "shard_depth_excluded" in row:
             self.terminal[identity] = row["shard_depth_excluded"]
@@ -326,6 +345,7 @@ class RecordedSearch(RecoveryStateExplorer):
             if meta["generation"] == 1:
                 for field, owned in (("edges", True), ("peer_edges", False)):
                     for cut, child in expansion.get(field, ()):
+                        owner = state_owner(child, part["shard_count"])
                         if self.shard_partition == "call_context":
                             partition_key = cut.get("shard_partition_key")
                             partition_owner = cut.get("shard_partition_owner")
@@ -364,6 +384,7 @@ class RecordedSearch(RecoveryStateExplorer):
                                         child
                                     )
                                 )
+                            owner = partition_owner
                         if "write_site_partition_owner" in cut:
                             owner = cut.get("write_site_partition_owner")
                             rank = cut.get("write_site_partition_rank")
@@ -418,6 +439,9 @@ class RecordedSearch(RecoveryStateExplorer):
                                     part["shard_index"]
                                 )
                             )
+                        self.record_chain_owner(
+                            owner, [*meta["chain"]["cuts"], cut]
+                        )
             collect_edges(
                 self.edges[identity], expansion["edges"],
                 include_corpus_key=self.shard_partition == "call_context",
@@ -545,8 +569,23 @@ class RecordedSearch(RecoveryStateExplorer):
             return None
         check = self.checks.get(chain_key(chain))
         if check is None:
+            key = chain_key(chain)
             if not self.stops:
-                raise ValueError(f"missing cross-check evidence for {chain_key(chain)}")
+                raise ValueError(f"missing cross-check evidence for {key}")
+            owner = self.chain_owners.get(key)
+            if owner is None and generation > 2:
+                for prefix_length in range(len(chain) - 1, 1, -1):
+                    owner = self.chain_owners.get(
+                        chain_key(chain[:prefix_length])
+                    )
+                    if owner is not None:
+                        break
+            if owner is None and generation == 2:
+                owner = self.generation_two_owner.get(
+                    state, state_owner(state, self.count)
+                )
+            if owner not in self.stops:
+                raise ValueError(f"missing cross-check evidence for {key}")
             self.summary.setdefault("cross_checks_skipped_by_budget", 0)
             self.summary["cross_checks_skipped_by_budget"] += 1
             return None
