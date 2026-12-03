@@ -106,6 +106,50 @@ def test_parser_accepts_positional_disjoint_cut_ranges_and_stable_ids() -> None:
         {"cut_chain": {"positions": {-1: {"program": [1, 2]}}}},
         {"cut_chain": {"positions": {0: {"address": 1.5}}}},
         {"cut_chain": {"positions": {0: {"target": {"address": 1.5}}}}},
+        {"cut_chain": {"positions": {0: {
+            "target": {"range": "storage", "offset": "1"},
+        }}}},
+        {"cut_chain": {"positions": {0: {"ranges": [1]}}}},
+        {"cut_chain": {"positions": {0: {"any_of": []}}}},
+        {"cut_chain": {"positions": {0: {"call_chains": []}}}},
+        {"cut_chain": {"positions": {0: {
+            "call_chain": ["a"], "call_chains": [["a"]],
+        }}}},
+        {"cut_chain": {"positions": {0: {
+            "target_range": {"start": 1, "end": 2},
+            "target_ranges": [{"start": 1, "end": 2}],
+        }}}},
+        {"cut_chain": {"positions": {0: {"occurrence": 0}}}},
+        {"cut_chain": {"positions": {0: {"occurrence": "1"}}}},
+        {"cut_chain": {"positions": {0: {"occurrence": True}}}},
+        {"cut_chain": {"positions": {0: {
+            "occurrence": 1, "occurrence_range": {"min": 1},
+        }}}},
+        {"cut_chain": {"positions": {0: {
+            "occurrence_range": {"min": 2, "max": 1},
+        }}}},
+        {"cut_chain": {"positions": {0: {
+            "target_range": {"range": "storage", "min_offset": "0", "max_offset": 1},
+        }}}},
+        {"cut_chain": {"positions": {0: {
+            "target_range": {"range": "storage", "min_offset": 2, "max_offset": 1},
+        }}}},
+        {"cut_chain": {"positions": {0: {
+            "target_range": {"start": "0x2000", "end": 0x2100},
+        }}}},
+        {"cut_chain": {"positions": {0: {
+            "target_range": {"start": True, "end": 0x2100},
+        }}}},
+        {"cut_chain": {"positions": {0: {
+            "target_range": {
+                "range": "storage", "start_offset": 0, "end_offset": 1,
+                "start": 0, "end": 1,
+            },
+        }}}},
+        {"cut_chain": {"positions": {0: {
+            "operation_kind": "program",
+            "any_of": [{"operation_kind": "erase", "ranges": [1]}],
+        }}}},
         {"written_path_values": {"after_cut": [17]}},
         {
             "finding_codes": {"exact": ["A"]},
@@ -135,6 +179,32 @@ def test_parser_combines_positional_cut_ranges_with_chain_metadata() -> None:
     assert parsed["cut_chain"]["lengths"] == [2]
     assert parsed["cut_chain"]["stable_chain_ids"] == ["chain-stable"]
     assert set(parsed["cut_chain"]["positions"]) == {"0", "1"}
+
+
+def test_any_of_inherits_mapping_form_operation_without_cross_kind_fallback() -> None:
+    parsed = _parse_known_findings({
+        "mapped": {
+            "cut_chain": {"positions": {0: {
+                "ranges": {"program": [0, 9]},
+                "any_of": [{"ranges": [1, 2], "function": "flash_write"}],
+            }}},
+        }
+    })[0]["cut_chain"]["positions"]["0"]
+    assert parsed["operation_kind"] == "program"
+    assert parsed["any_of"][0]["ranges"] == [{"start": 1, "end": 2}]
+    assert "operation_kind" not in parsed["any_of"][0]
+
+    for matcher in (
+        {
+            "ranges": {"program": [0, 9]},
+            "any_of": [{"erase": [1, 2]}],
+        },
+        {"ranges": {"program": [0, 9], "erase": [0, 1]}},
+    ):
+        with pytest.raises(ProfileError):
+            _parse_known_findings({
+                "invalid": {"cut_chain": {"positions": {0: matcher}}}
+            })
 
 
 def test_parser_and_matcher_require_exact_observed_cut_call_chain_evidence() -> None:
@@ -279,6 +349,121 @@ def test_position_matcher_accepts_key_identity_and_site_without_ordinals() -> No
     assert summary["unclassified"] == 2
 
 
+def test_position_any_of_binds_each_ordinal_band_to_its_own_site() -> None:
+    first_key = {
+        "kind": "write", "function": "flash_write", "call_chain": ["seed"],
+        "target": {"range": "storage", "offset": 16},
+        "occurrence": 1, "index_hint": 3,
+    }
+    first_id = entry_id([first_key])
+    classes = _parse_known_findings({
+        "multi_band": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {
+                "length": 2,
+                "positions": {
+                    0: {"operation_kind": "program", "cut_ids": [first_id]},
+                    1: {
+                        "operation_kind": "program",
+                        "function": "flash_write",
+                        "any_of": [
+                            {
+                                "ranges": [[0, 9]],
+                                "call_chains": [
+                                    ["write_page", "delete_entry"],
+                                    ["write_page", "delete_index"],
+                                ],
+                                "target_range": {
+                                    "range": "storage", "min_offset": 512,
+                                    "max_offset": 1024,
+                                },
+                                "occurrence": 1,
+                            },
+                            {
+                                "ranges": [[11, 25]],
+                                "call_chains": [["rebuild_store"]],
+                                "target_range": {"start": 0x2000, "end": 0x2200},
+                                "occurrence_range": {"min": 1, "max": 1},
+                            },
+                            {
+                                "ranges": [[41, 80]],
+                                "call_chains": [["rebuild_store"]],
+                                "any_of": [{
+                                    "target_ranges": [{
+                                        "range": "storage", "start_offset": 0,
+                                        "end_offset": 64,
+                                    }, {"start": 0x2080, "end": 0x2100}],
+                                    "occurrence_range": {"min": 4},
+                                }],
+                            },
+                        ],
+                    },
+                },
+            },
+        }
+    })
+    second = classes[0]["cut_chain"]["positions"]["1"]
+    assert second["operation_kind"] == "program"
+    assert "operation_kind" not in second["any_of"][0]
+    assert second["any_of"][0]["target_ranges"] == [{
+        "range": "storage", "start_offset": 512, "end_offset": 1024,
+    }]
+    assert second["any_of"][2]["any_of"][0]["occurrence_range"] == {
+        "min": 4, "max": None,
+    }
+
+    def row(point: str, state: str, index: int, chain, target, occurrence) -> dict:
+        value = _chain_row(point, state, index)
+        second_key = {
+            "kind": "write", "function": "flash_write", "call_chain": chain,
+            "target": target, "occurrence": occurrence, "index_hint": index,
+        }
+        target_address = (
+            int(target["address"], 0)
+            if "address" in target and isinstance(target["address"], str)
+            else target["address"] if "address" in target
+            else 0x2000 + target["offset"]
+        )
+        value["recovery_state_search"]["chain"]["cuts"] = [
+            {
+                "operation": "write", "operation_index": 3,
+                "address": 0x2010, "corpus_key": first_key,
+            },
+            {
+                "operation": "write", "operation_index": index,
+                "address": target_address, "corpus_key": second_key,
+            },
+        ]
+        return value
+
+    rows = [
+        row("a", "state-a", 5, ["write_page", "delete_entry"], {"range": "storage", "offset": 600}, 1),
+        row("b", "state-b", 7, ["write_page", "delete_index"], {"address": "0x2200"}, 1),
+        row("c", "state-c", 12, ["rebuild_store"], {"range": "storage", "offset": 256}, 1),
+        row("d", "state-d", 50, ["rebuild_store"], {"address": 0x2080}, 4),
+        # These mix evidence from separate branches or violate one branch's bound.
+        row("cross-band", "state-cross", 5, ["rebuild_store"], {"range": "storage", "offset": 100}, 1),
+        row("bad-occurrence", "state-occ", 50, ["rebuild_store"], {"range": "storage", "offset": 100}, 3),
+        row("bad-target", "state-target", 12, ["rebuild_store"], {"range": "storage", "offset": 800}, 1),
+        row("wrong-chain", "state-chain", 5, ["unrelated"], {"range": "storage", "offset": 600}, 1),
+        row("reversed-chain", "state-reversed", 5, ["delete_entry", "write_page"], {"range": "storage", "offset": 600}, 1),
+    ]
+    unkeyed = row(
+        "unkeyed", "state-unkeyed", 5, ["write_page", "delete_entry"],
+        {"range": "storage", "offset": 600}, 1,
+    )
+    unkeyed["recovery_state_search"]["chain"]["cuts"][1].pop("corpus_key")
+    rows.append(unkeyed)
+    summary = summarize_known_findings(
+        rows,
+        [_failure(item["point_id"], item["state_identity"]) for item in rows],
+        classes,
+        named_ranges={"storage": 0x2000},
+    )
+    assert summary["counts"] == {"multi_band": 4}
+    assert summary["unclassified"] == 6
+
+
 @pytest.mark.parametrize(
     "key_update",
     [
@@ -378,6 +563,28 @@ def test_replay_finality_and_ids_are_validated_against_observed_chain() -> None:
             "entry_id": "chain-parent", "prefix_entry_id": chain_id,
             "final": False, "resolutions": resolution,
         }, step=False),
+        replay_row("missing-entry", {
+            "prefix_entry_id": chain_id, "final": True, "resolutions": resolution,
+        }),
+        replay_row("empty-entry", {
+            "entry_id": "", "final": True, "resolutions": resolution,
+        }),
+        replay_row("non-string-entry", {
+            "entry_id": 7, "final": True, "resolutions": resolution,
+        }),
+        replay_row("arbitrary-entry", {
+            "entry_id": "bogus", "final": True, "resolutions": resolution,
+        }),
+        replay_row("empty-chain-suffix", {
+            "entry_id": "chain-", "final": True, "resolutions": resolution,
+        }),
+        replay_row("empty-seed-suffix", {
+            "entry_id": "seed-", "final": True, "resolutions": resolution,
+        }),
+        replay_row("bad-prefix-source", {
+            "entry_id": "bogus", "prefix_entry_id": chain_id,
+            "final": False, "resolutions": resolution,
+        }),
     ]
     summary = summarize_known_findings(
         rows,
@@ -385,7 +592,7 @@ def test_replay_finality_and_ids_are_validated_against_observed_chain() -> None:
         classes,
     )
     assert summary["counts"] == {"known": 3}
-    assert summary["unclassified"] == 5
+    assert summary["unclassified"] == 12
 
 
 def test_positional_cut_chain_distinguishes_same_first_cut_and_supports_stable_id() -> None:
@@ -1045,11 +1252,18 @@ def test_uncorrectable_cut_word_class_requires_complete_cycle_address_evidence()
             for cycle in (0, 1)
         ],
     }
-    rows = [good]
-
     def replace_cut_address_with_alias(row: dict) -> None:
         cut = row["recovery_state_search"]["chain"]["cuts"][-1]
         cut["fault_address"] = cut.pop("address")
+
+    def remove_cut_address(row: dict) -> None:
+        row["recovery_state_search"]["chain"]["cuts"][-1].pop("address")
+
+    alias = copy.deepcopy(good)
+    alias["point_id"] = "alias"
+    alias["state_identity"] = "state-alias"
+    replace_cut_address_with_alias(alias)
+    rows = [good, alias]
 
     mutations = [
         lambda row: row.update(finding_address=address + 1),
@@ -1060,7 +1274,15 @@ def test_uncorrectable_cut_word_class_requires_complete_cycle_address_evidence()
         lambda row: row["recovery_state_search"]["chain"]["cuts"][-1].update(
             address=address + 1
         ),
-        replace_cut_address_with_alias,
+        lambda row: row["recovery_state_search"]["chain"]["cuts"][-1].update(
+            fault_address=address + 1
+        ),
+        remove_cut_address,
+        lambda row: row.update(recovery_state_search="invalid"),
+        lambda row: row["recovery_state_search"].update(chain="invalid"),
+        lambda row: row["recovery_state_search"]["chain"].update(cuts="invalid"),
+        lambda row: row["recovery_state_search"]["chain"].update(cuts=[]),
+        lambda row: row["recovery_state_search"]["chain"].update(cuts=["invalid"]),
         lambda row: row["boot_cycles"][1].update(boot_outcome="success"),
         lambda row: row["boot_cycles"][1].update(cycle="1"),
     ]
@@ -1078,8 +1300,39 @@ def test_uncorrectable_cut_word_class_requires_complete_cycle_address_evidence()
         [_failure(row["point_id"], row["state_identity"]) for row in rows],
         classes,
     )
-    assert summary["counts"] == {"known": 1}
+    assert summary["counts"] == {"known": 2}
     assert summary["unclassified"] == len(mutations)
+
+
+def test_uncorrectable_cut_word_class_accepts_ordinary_single_cut_sweep() -> None:
+    address = 0x2010
+    row = {
+        "point_id": "w[7]",
+        "fault_at": 7,
+        "operation_kind": "program",
+        "fault_address": address,
+        "finding_address": address,
+        "finding_class": "uncorrectable_read_of_cut_word",
+        "finding_codes": ["uncorrectable_read_of_cut_word"],
+        "uncorrectable_cut_word_cycles": [0, 1],
+        "boot_cycles": [
+            {
+                "cycle": cycle,
+                "boot_outcome": "hard_fault",
+                "finding_class": "uncorrectable_read_of_cut_word",
+                "finding_address": address,
+            }
+            for cycle in (0, 1)
+        ],
+    }
+    classes = _parse_known_findings({
+        "known": {"finding_codes": ["uncorrectable_read_of_cut_word"]}
+    })
+    summary = summarize_known_findings(
+        [row], [{"point_id": "w[7]"}], classes
+    )
+    assert summary["counts"] == {"known": 1}
+    assert summary["unclassified"] == 0
 
 
 def test_legacy_alternative_code_does_not_require_cut_word_evidence() -> None:

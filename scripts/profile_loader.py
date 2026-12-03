@@ -9851,9 +9851,66 @@ def _known_finding_chain_lengths(value: Any, context: str) -> List[int]:
     return sorted(set(parsed))
 
 
-def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
+def _known_finding_position_integer(
+    value: Any, context: str, allow_string: bool = False
+) -> int:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+    ) and not (allow_string and isinstance(value, str)):
+        raise ProfileError(context + ": expected a non-negative integer")
+    try:
+        parsed = int(value, 0) if isinstance(value, str) else value
+    except ValueError:
+        raise ProfileError(context + ": expected a non-negative integer")
+    if parsed < 0:
+        raise ProfileError(context + ": expected a non-negative integer")
+    return parsed
+
+
+def _known_finding_target_range(value: Any, context: str) -> Dict[str, Any]:
     if not isinstance(value, dict):
         raise ProfileError(context + ": expected mapping")
+    if "range" in value:
+        allowed = {"range", "start_offset", "end_offset", "min_offset", "max_offset"}
+        unknown = sorted(set(value) - allowed)
+        if unknown:
+            raise ProfileError(context + ": unknown field(s): " + ", ".join(unknown))
+        name = value.get("range")
+        if not isinstance(name, str) or not name.strip():
+            raise ProfileError(context + ".range: expected non-empty string")
+        starts = [value[key] for key in ("start_offset", "min_offset") if key in value]
+        ends = [value[key] for key in ("end_offset", "max_offset") if key in value]
+        if len(starts) != 1 or len(ends) != 1:
+            raise ProfileError(
+                context + ": requires exactly one start/min and one end/max offset"
+            )
+        start = _known_finding_position_integer(starts[0], context + ".start_offset")
+        end = _known_finding_position_integer(ends[0], context + ".end_offset")
+        if end < start:
+            raise ProfileError(context + ": offset range requires start <= end")
+        return {"range": name.strip(), "start_offset": start, "end_offset": end}
+    if set(value) != {"start", "end"}:
+        raise ProfileError(
+            context + ": expected range with offset bounds or absolute start/end"
+        )
+    start = _known_finding_position_integer(value["start"], context + ".start")
+    end = _known_finding_position_integer(value["end"], context + ".end")
+    if end < start:
+        raise ProfileError(context + ": address range requires start <= end")
+    return {"start": start, "end": end}
+
+
+def _known_finding_chain_position(
+    value: Any,
+    context: str,
+    _depth: int = 0,
+    _inherited_operation: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ProfileError(context + ": expected mapping")
+    if _depth > 16:
+        raise ProfileError(context + ": any_of nesting is too deep")
     operation = value.get("operation_kind", value.get("operation", value.get("kind")))
     range_value = value.get(
         "cut_index_ranges",
@@ -9864,8 +9921,9 @@ def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
         "operation_kind", "operation", "kind", "cut_index_ranges",
         "cut_ranges", "ranges", "indices", "program", "write", "w",
         "erase", "e", "position", "index", "function",
-        "call_chain", "call_chain_contains", "cut_ids", "keys", "target",
-        "address",
+        "call_chain", "call_chains", "call_chain_contains", "cut_ids", "keys",
+        "target", "address", "target_range", "target_ranges", "occurrence",
+        "occurrence_range", "any_of",
     }
     unknown = sorted(set(value) - allowed)
     if unknown:
@@ -9877,6 +9935,28 @@ def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
         range_value = value[operation]
     aliases = {"w": "program", "write": "program", "e": "erase"}
     operation = aliases.get(str(operation).strip().lower(), str(operation).strip().lower())
+    parsed_mapped_ranges: Optional[Dict[str, List[Dict[str, int]]]] = None
+    if isinstance(range_value, dict) and range_value and all(
+        aliases.get(str(key).strip().lower(), str(key).strip().lower())
+        in {"program", "erase"}
+        for key in range_value
+    ):
+        parsed_mapped_ranges = _known_finding_cut_ranges(
+            range_value, context + ".cut_index_ranges"
+        )
+        if operation == "none" and len(parsed_mapped_ranges) == 1:
+            operation = next(iter(parsed_mapped_ranges))
+        if set(parsed_mapped_ranges) != {operation}:
+            raise ProfileError(context + ": operation kind and ranges disagree")
+    if (
+        _inherited_operation is not None
+        and operation != "none"
+        and operation != _inherited_operation
+    ):
+        raise ProfileError(context + ": operation kind conflicts with parent matcher")
+    effective_operation = (
+        operation if operation != "none" else _inherited_operation
+    )
     evidence: Dict[str, Any] = {}
     identity_values = [value[key] for key in ("cut_ids", "keys") if key in value]
     if len(identity_values) > 1:
@@ -9902,6 +9982,8 @@ def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
                 context + ".call_chain_contains: expected non-empty strings"
             )
         evidence["call_chain_contains"] = members
+    if "call_chain" in value and "call_chains" in value:
+        raise ProfileError(context + ": specify call_chain or call_chains, not both")
     if "call_chain" in value:
         chain = value["call_chain"]
         if not isinstance(chain, list) or not all(
@@ -9909,69 +9991,125 @@ def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
         ):
             raise ProfileError(context + ".call_chain: expected a list of strings")
         evidence["call_chain"] = [member.strip() for member in chain]
-    if "target" in value and "address" in value:
-        raise ProfileError(context + ": specify target or address, not both")
+    if "call_chains" in value:
+        chains = value["call_chains"]
+        if not isinstance(chains, list) or not chains:
+            raise ProfileError(context + ".call_chains: expected non-empty list")
+        parsed_chains: List[List[str]] = []
+        for index, chain in enumerate(chains):
+            if not isinstance(chain, list) or not all(
+                isinstance(member, str) and member.strip() for member in chain
+            ):
+                raise ProfileError(
+                    context + ".call_chains[{}]: expected a list of strings".format(index)
+                )
+            parsed_chains.append([member.strip() for member in chain])
+        evidence["call_chains"] = parsed_chains
+    target_fields = [
+        key for key in ("target", "address", "target_range", "target_ranges")
+        if key in value
+    ]
+    if len(target_fields) > 1:
+        raise ProfileError(
+            context + ": specify only one target/address/range matcher"
+        )
     if "address" in value:
-        address = value["address"]
-        if not isinstance(address, (int, str)) or isinstance(address, bool):
-            raise ProfileError(context + ".address: expected a non-negative integer")
-        try:
-            address = int(address, 0) if isinstance(address, str) else int(address)
-        except (TypeError, ValueError):
-            raise ProfileError(context + ".address: expected a non-negative integer")
-        if isinstance(value["address"], bool) or address < 0:
-            raise ProfileError(context + ".address: expected a non-negative integer")
-        evidence["target"] = {"address": address}
+        evidence["target"] = {
+            "address": _known_finding_position_integer(
+                value["address"], context + ".address", allow_string=True
+            )
+        }
     elif "target" in value:
         target = value["target"]
-        if not isinstance(target, dict) or set(target) not in (
-            {"address"}, {"range", "offset"}
-        ):
-            raise ProfileError(
-                context + ".target: expected address or range and offset"
-            )
-        if "address" in target:
-            address = target["address"]
-            if not isinstance(address, (int, str)) or isinstance(address, bool):
-                raise ProfileError(
-                    context + ".target.address: expected a non-negative integer"
+        if not isinstance(target, dict):
+            raise ProfileError(context + ".target: expected mapping")
+        if set(target) == {"address"}:
+            evidence["target"] = {
+                "address": _known_finding_position_integer(
+                    target["address"], context + ".target.address", allow_string=True
                 )
-            try:
-                address = int(address, 0) if isinstance(address, str) else int(address)
-            except (TypeError, ValueError):
-                raise ProfileError(
-                    context + ".target.address: expected a non-negative integer"
-                )
-            if isinstance(target["address"], bool) or address < 0:
-                raise ProfileError(
-                    context + ".target.address: expected a non-negative integer"
-                )
-            evidence["target"] = {"address": address}
-        else:
+            }
+        elif set(target) == {"range", "offset"}:
             range_name = target.get("range")
             offset = target.get("offset")
             if not isinstance(range_name, str) or not range_name.strip():
                 raise ProfileError(context + ".target.range: expected non-empty string")
-            if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-                raise ProfileError(
-                    context + ".target.offset: expected a non-negative integer"
-                )
-            evidence["target"] = {"range": range_name.strip(), "offset": offset}
-    if isinstance(range_value, dict) and range_value and all(
-        aliases.get(str(key).strip().lower(), str(key).strip().lower())
-        in {"program", "erase"}
-        for key in range_value
-    ):
-        parsed_ranges = _known_finding_cut_ranges(
-            range_value, context + ".cut_index_ranges"
+            evidence["target"] = {
+                "range": range_name.strip(),
+                "offset": _known_finding_position_integer(
+                    offset, context + ".target.offset"
+                ),
+            }
+        else:
+            # Permit range bounds directly under target as a compact alias.
+            evidence["target_ranges"] = [
+                _known_finding_target_range(target, context + ".target")
+            ]
+    elif "target_range" in value or "target_ranges" in value:
+        raw_ranges = value.get("target_range", value.get("target_ranges"))
+        if "target_range" in value:
+            raw_ranges = [raw_ranges]
+        if not isinstance(raw_ranges, list) or not raw_ranges:
+            raise ProfileError(context + ".target_ranges: expected non-empty list")
+        evidence["target_ranges"] = [
+            _known_finding_target_range(
+                item, context + ".target_ranges[{}]".format(index)
+            )
+            for index, item in enumerate(raw_ranges)
+        ]
+    if "occurrence" in value and "occurrence_range" in value:
+        raise ProfileError(
+            context + ": specify occurrence or occurrence_range, not both"
         )
-        if operation == "none" and len(parsed_ranges) == 1:
-            operation = next(iter(parsed_ranges))
-        if set(parsed_ranges) != {operation}:
-            raise ProfileError(context + ": operation kind and ranges disagree")
+    if "occurrence" in value:
+        occurrence = _known_finding_position_integer(
+            value["occurrence"], context + ".occurrence"
+        )
+        if occurrence < 1:
+            raise ProfileError(context + ".occurrence: expected positive integer")
+        evidence["occurrence"] = occurrence
+    elif "occurrence_range" in value:
+        occurrence_range = value["occurrence_range"]
+        if not isinstance(occurrence_range, dict):
+            raise ProfileError(context + ".occurrence_range: expected mapping")
+        unknown = sorted(set(occurrence_range) - {"min", "max"})
+        if unknown or "min" not in occurrence_range:
+            raise ProfileError(
+                context + ".occurrence_range: requires min and optional max"
+            )
+        minimum = _known_finding_position_integer(
+            occurrence_range["min"], context + ".occurrence_range.min"
+        )
+        maximum_raw = occurrence_range.get("max")
+        maximum = (
+            None
+            if maximum_raw is None
+            else _known_finding_position_integer(
+                maximum_raw, context + ".occurrence_range.max"
+            )
+        )
+        if minimum < 1 or (maximum is not None and maximum < minimum):
+            raise ProfileError(
+                context + ".occurrence_range: expected 1 <= min <= max"
+            )
+        evidence["occurrence_range"] = {"min": minimum, "max": maximum}
+    if "any_of" in value:
+        branches = value["any_of"]
+        if not isinstance(branches, list) or not branches:
+            raise ProfileError(context + ".any_of: expected non-empty list")
+        evidence["any_of"] = [
+            _known_finding_chain_position(
+                branch,
+                context + ".any_of[{}]".format(index),
+                _depth + 1,
+                effective_operation,
+            )
+            for index, branch in enumerate(branches)
+        ]
+    if parsed_mapped_ranges is not None:
         return {
             "operation_kind": operation,
-            "ranges": parsed_ranges[operation],
+            "ranges": parsed_mapped_ranges[operation],
             **evidence,
         }
     if operation not in {"program", "erase", "none"}:
@@ -9985,12 +10123,15 @@ def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
             **({"operation_kind": operation} if operation != "none" else {}),
             **evidence,
         }
+    if effective_operation is None:
+        raise ProfileError(context + ": cut-index ranges require an operation kind")
+    range_kind = effective_operation
     ranges = _known_finding_cut_ranges(
-        {operation: range_value}, context + ".cut_index_ranges"
+        {range_kind: range_value}, context + ".cut_index_ranges"
     )
     return {
-        "operation_kind": operation,
-        "ranges": ranges[operation],
+        **({"operation_kind": operation} if operation != "none" else {}),
+        "ranges": ranges[range_kind],
         **evidence,
     }
 

@@ -4264,10 +4264,22 @@ known_findings:
           call_chain: [fcb_append, boot_go]
           target: {range: primary, offset: 256}
         1:
-          operation_kind: erase
-          ranges: [{start: 0, end: 1}]
+          operation_kind: program
           function: flash_write
-          call_chain_contains: [fcb_sector_hdr_init, fcb_append_to_scratch]
+          any_of:
+            - ranges: [[0, 9]]
+              call_chains:
+                - [write_page, delete_entry]
+                - [write_page, delete_index]
+              target_range: {range: primary, min_offset: 512, max_offset: 1024}
+            - ranges: [[11, 25]]
+              call_chains: [[write_page, rebuild_store]]
+              target_range: {range: primary, min_offset: 0, max_offset: 512}
+              occurrence: 1
+            - ranges: [[41, 80]]
+              call_chains: [[write_page, rebuild_store]]
+              target_range: {range: primary, min_offset: 0, max_offset: 256}
+              occurrence_range: {min: 4}
       # Optional exact-replay identity; entry IDs do not depend on ordinals.
       stable_chain_ids: [chain-9e4310]
     paths_after_cut:
@@ -4310,18 +4322,39 @@ identify the interrupted site from its observed corpus key:
   unkeyed or has a different key.
 - `function` requires an exact observed function. `call_chain` requires the
   exact ordered caller list; `call_chain_contains` requires each listed caller
-  and permits additional frames.
+  and permits additional frames. `call_chains` accepts a non-empty list of
+  exact ordered caller lists. Use either `call_chain` or `call_chains` on one
+  matcher.
 - `target` accepts either `{address: ...}` or `{range: ..., offset: ...}`.
   `address` is shorthand for the absolute-address form. Named targets are
   resolved from profile metadata regions and slots, so an absolute and named
-  target can identify the same site.
+  target can identify the same site. Integer addresses can also use base-0
+  strings such as `"0x20001000"`.
+- `target_range` accepts one inclusive interval, while `target_ranges` accepts
+  a non-empty list. A named interval uses `range` with
+  `start_offset`/`end_offset` or `min_offset`/`max_offset`; an absolute interval
+  uses `start`/`end`. Named and absolute forms are resolved to addresses before
+  comparison, so either form can match an observed target in the other form.
+  Use only one of `target`, `address`, `target_range`, or `target_ranges` on a
+  matcher.
+- `occurrence` requires one positive observed-key occurrence.
+  `occurrence_range` uses a positive inclusive `min` and an optional `max`;
+  an omitted or null `max` has no upper bound.
+
+`any_of` accepts a non-empty list of position matchers and succeeds when one
+whole branch matches. Constraints outside `any_of` apply to every branch, and
+branches can contain the same fields (including another `any_of`). A range-only
+branch inherits the surrounding `operation_kind`. The matcher never combines
+the ordinal range from one branch with the call chain, target, or occurrence
+from another branch.
 
 These constraints are conjunctive, and site-only positions do not need an
-ordinal range or operation kind. They require complete canonical corpus keys
-for every cut in the chain; an unkeyed cut and partial or malformed key
-evidence fail closed. Each observed key must contain the complete key fields,
-and its operation kind, ordinal hint, and target address must agree with the
-recorded cut. `stable_chain_ids` matches
+ordinal range or operation kind. If a position or any of its alternatives has
+a site constraint, it requires complete canonical corpus keys for every cut in
+the chain; an ordinal-only alternative does not permit an unkeyed or malformed
+cut to bypass that requirement. Each observed key must contain the complete
+key fields, and its operation kind, ordinal hint, and target address must agree
+with the recorded cut. `stable_chain_ids` matches
 the canonical ID derived from the ordered observed corpus keys, not the
 requested replay ID. Every replay resolution must be exact, the observed key
 kind and target address must agree with its cut and the row's final fault
@@ -4336,21 +4369,26 @@ the positional constraints as its fallback. Replay rows remain bound to exact
 accepted IDs, and an approximate replay never falls back to positions.
 
 `corpus_replay` itself is validated before a known class can match. It must be
-a mapping, and `final`, when present, must be boolean. A final row (including a
-legacy row with no `final`) requires any keyed `entry_id` and any supplied
+a mapping with an `entry_id` string whose non-empty value begins with `chain-`
+or `seed-`; `final`, when present, must be boolean. A final row (including a
+legacy row with no `final`) requires any `chain-*` source ID and any supplied
 `prefix_entry_id` to equal the canonical observed chain ID. A `seed-*` source
 ID is provenance rather than a keyed chain ID and may remain on a final row.
 An intermediate row uses `final: false`, must be marked as a replay step, and
 must supply the canonical prefix ID; its full entry ID cannot masquerade as
-that prefix.
+that prefix. Missing, empty, non-string, or differently prefixed source IDs
+fail closed.
 
 When a class requires `uncorrectable_read_of_cut_word`, classification also
 validates the evidence that produced the code. The top-level finding and every
 executed boot cycle must identify the cut word, every executed cycle must be a
 hard fault carrying that finding class and address, and
 `uncorrectable_cut_word_cycles` must cover those cycles exactly. The row's
-fault address and final cut address must agree. Conflicting, missing, malformed,
-or duplicate evidence leaves the state unclassified.
+fault address and final cut address fields must agree when recovery-state
+search metadata is present. An ordinary single-cut sweep has no recovery-state
+chain and is validated from its top-level and per-cycle evidence instead.
+Conflicting, missing, malformed, or duplicate evidence leaves the state
+unclassified.
 
 Path matchers are exact per disposition. A list such as
 `lost: ["record[0]"]` matches path names only. A mapping such as

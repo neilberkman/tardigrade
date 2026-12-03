@@ -29,6 +29,12 @@ The format follows [common-changelog](https://common-changelog.org/).
   uncorrectable findings, and colliding point identities now fail closed when
   malformed or contradictory. Offline shard merging carries the known classes
   and named regions needed to reproduce unsharded classification totals.
+- Known-finding cut-chain positions can bind disjoint ordinal bands to whole
+  site alternatives with `any_of`, accept one of several exact call chains,
+  constrain named or absolute target intervals, and match exact or bounded
+  key occurrences. Replay source IDs are now required and validated, hex
+  target addresses use the same parsing as profile addresses, and valid
+  cut-word evidence from ordinary non-state-search sweeps remains classifiable.
 - The weekly MCUboot current-head workflow keeps its eight-profile quick
   matrix and adds one rotating, bounded `best_first` recovery-state search
   across swap-move, swap-scratch, and swap-offset revert. The deep lane covers

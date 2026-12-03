@@ -1077,6 +1077,14 @@ def summarize_known_findings(
             and not isinstance(replay.get("final"), bool)
         ):
             return None, True, True
+        if replay is not None:
+            replay_entry_id = replay.get("entry_id")
+            if not isinstance(replay_entry_id, str) or not any(
+                replay_entry_id.startswith(prefix)
+                and len(replay_entry_id) > len(prefix)
+                for prefix in ("chain-", "seed-")
+            ):
+                return None, True, True
         resolution_keys: Optional[List[Dict[str, Any]]] = None
         observation_present = False
         if replay is not None and "resolutions" not in replay:
@@ -1144,7 +1152,11 @@ def summarize_known_findings(
             expected_address: Optional[int] = None
             if isinstance(target, dict) and "address" in target:
                 try:
-                    expected_address = int(target["address"])
+                    expected_address = (
+                        int(target["address"], 0)
+                        if isinstance(target["address"], str)
+                        else int(target["address"])
+                    )
                 except (TypeError, ValueError):
                     return None, True, True
             elif isinstance(target, dict) and "range" in target:
@@ -1213,6 +1225,148 @@ def summarize_known_findings(
             return None, True, True
         return canonical_id, False, True
 
+    def resolved_target_address(target: Dict[str, Any]) -> Optional[int]:
+        if "address" in target:
+            try:
+                return (
+                    int(target["address"], 0)
+                    if isinstance(target["address"], str)
+                    else int(target["address"])
+                )
+            except (TypeError, ValueError):
+                return None
+        name = str(target.get("range") or "")
+        if name not in named_range_bases:
+            return None
+        try:
+            return named_range_bases[name] + int(target["offset"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def position_has_site_constraint(expected: Dict[str, Any]) -> bool:
+        if any(
+            field in expected
+            for field in (
+                "function", "call_chain", "call_chains", "call_chain_contains",
+                "cut_ids", "target", "target_ranges", "occurrence",
+                "occurrence_range",
+            )
+        ):
+            return True
+        return any(
+            position_has_site_constraint(branch)
+            for branch in expected.get("any_of") or ()
+            if isinstance(branch, dict)
+        )
+
+    def target_range_contains(bounds: Dict[str, Any], address: int) -> bool:
+        if not isinstance(bounds, dict):
+            return False
+        try:
+            if "range" in bounds:
+                base = named_range_bases.get(str(bounds.get("range") or ""))
+                if base is None:
+                    return False
+                start = base + int(bounds["start_offset"])
+                end = base + int(bounds["end_offset"])
+            else:
+                start = int(bounds["start"])
+                end = int(bounds["end"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        return start <= address <= end
+
+    def position_match(
+        cut: Dict[str, Any], expected: Dict[str, Any], key: Optional[Dict[str, Any]]
+    ) -> bool:
+        kind, index = cut_kind_and_index(cut)
+        expected_kind = expected.get("operation_kind")
+        if expected_kind is not None and kind != str(expected_kind):
+            return False
+        ranges = expected.get("ranges") or ()
+        if ranges and (
+            index is None
+            or not any(
+                int(item["start"]) <= index <= int(item["end"])
+                for item in ranges
+            )
+        ):
+            return False
+
+        direct_site = any(
+            field in expected
+            for field in (
+                "function", "call_chain", "call_chains", "call_chain_contains",
+                "cut_ids", "target", "target_ranges", "occurrence",
+                "occurrence_range",
+            )
+        )
+        if direct_site and key is None:
+            return False
+        if key is not None:
+            expected_function = expected.get("function")
+            if (
+                expected_function is not None
+                and key.get("function") != expected_function
+            ):
+                return False
+            actual_chain = key.get("call_chain")
+            expected_chain = expected.get("call_chain")
+            if expected_chain is not None and actual_chain != expected_chain:
+                return False
+            expected_chains = expected.get("call_chains") or ()
+            if expected_chains and actual_chain not in expected_chains:
+                return False
+            actual_members = set(actual_chain or ())
+            if any(
+                member not in actual_members
+                for member in expected.get("call_chain_contains") or ()
+            ):
+                return False
+            expected_ids = {str(value) for value in expected.get("cut_ids") or ()}
+            if expected_ids and entry_id([key]) not in expected_ids:
+                return False
+            expected_target = expected.get("target")
+            if expected_target is not None:
+                actual_target = key.get("target")
+                if canonical(actual_target) != canonical(expected_target):
+                    expected_address = resolved_target_address(expected_target)
+                    actual_address = resolved_target_address(actual_target)
+                    if (
+                        expected_address is None
+                        or actual_address is None
+                        or expected_address != actual_address
+                    ):
+                        return False
+            expected_target_ranges = expected.get("target_ranges") or ()
+            if expected_target_ranges:
+                actual_address = resolved_target_address(key.get("target") or {})
+                if actual_address is None or not any(
+                    target_range_contains(bounds, actual_address)
+                    for bounds in expected_target_ranges
+                ):
+                    return False
+            expected_occurrence = expected.get("occurrence")
+            if (
+                expected_occurrence is not None
+                and key.get("occurrence") != expected_occurrence
+            ):
+                return False
+            occurrence_range = expected.get("occurrence_range")
+            if occurrence_range is not None:
+                occurrence = key.get("occurrence")
+                maximum = occurrence_range.get("max")
+                if (
+                    occurrence < int(occurrence_range["min"])
+                    or (maximum is not None and occurrence > int(maximum))
+                ):
+                    return False
+
+        branches = expected.get("any_of") or ()
+        if branches and not any(position_match(cut, branch, key) for branch in branches):
+            return False
+        return True
+
     def positional_cut_chain_match(
         cuts: List[Dict[str, Any]], matcher: Dict[str, Any]
     ) -> bool:
@@ -1226,79 +1380,14 @@ def summarize_known_findings(
                 if lengths and len(cuts) in {int(value) for value in lengths}:
                     continue
                 return False
-            kind, index = cut_kind_and_index(cuts[position])
-            expected_kind = expected.get("operation_kind")
-            if expected_kind is not None and kind != str(expected_kind):
+            key: Optional[Dict[str, Any]] = None
+            if position_has_site_constraint(expected):
+                observed_key = cuts[position].get("corpus_key")
+                if not valid_observed_key(observed_key, cuts[position]):
+                    return False
+                key = observed_key
+            if not position_match(cuts[position], expected, key):
                 return False
-            ranges = expected.get("ranges") or ()
-            if ranges and (
-                index is None
-                or not any(
-                    int(item["start"]) <= index <= int(item["end"])
-                    for item in ranges
-                )
-            ):
-                return False
-            expected_function = expected.get("function")
-            expected_chain = expected.get("call_chain")
-            expected_members = expected.get("call_chain_contains") or []
-            expected_ids = {
-                str(value) for value in expected.get("cut_ids") or ()
-            }
-            expected_target = expected.get("target")
-            if (
-                expected_function is not None
-                or expected_chain is not None
-                or expected_members
-                or expected_ids
-                or expected_target is not None
-            ):
-                key = cuts[position].get("corpus_key")
-                if not valid_observed_key(key, cuts[position]):
-                    return False
-                actual_function = key.get("function")
-                actual_chain = key.get("call_chain")
-                if (
-                    expected_function is not None
-                    and actual_function != expected_function
-                ):
-                    return False
-                if expected_chain is not None and actual_chain != expected_chain:
-                    return False
-                actual_members = set(actual_chain)
-                if any(member not in actual_members for member in expected_members):
-                    return False
-                if expected_ids and entry_id([key]) not in expected_ids:
-                    return False
-                if expected_target is not None:
-                    actual_target = key.get("target")
-                    if canonical(actual_target) != canonical(expected_target):
-                        def resolved_target_address(target: Dict[str, Any]) -> Optional[int]:
-                            if "address" in target:
-                                try:
-                                    return (
-                                        int(target["address"], 0)
-                                        if isinstance(target["address"], str)
-                                        else int(target["address"])
-                                    )
-                                except (TypeError, ValueError):
-                                    return None
-                            name = str(target.get("range") or "")
-                            if name not in named_range_bases:
-                                return None
-                            try:
-                                return named_range_bases[name] + int(target["offset"])
-                            except (KeyError, TypeError, ValueError):
-                                return None
-
-                        expected_address = resolved_target_address(expected_target)
-                        actual_address = resolved_target_address(actual_target)
-                        if (
-                            expected_address is None
-                            or actual_address is None
-                            or expected_address != actual_address
-                        ):
-                            return False
         return True
 
     def cut_chain_match(row: Dict[str, Any], matcher: Dict[str, Any]) -> bool:
@@ -1357,24 +1446,33 @@ def summarize_known_findings(
             or row.get("finding_class") != "uncorrectable_read_of_cut_word"
         ):
             return False
-        cuts = row_cut_chain(row)
-        search = row.get("recovery_state_search")
-        chain = search.get("chain") if isinstance(search, dict) else None
-        raw_cuts = chain.get("cuts") if isinstance(chain, dict) else None
-        if (
-            not isinstance(search, dict)
-            or not isinstance(chain, dict)
-            or not isinstance(raw_cuts, list)
-            or not raw_cuts
-            or any(not isinstance(cut, dict) for cut in raw_cuts)
-        ):
-            return False
-        if (
-            not cuts
-            or "address" not in cuts[-1]
-            or address(cuts[-1]["address"]) != fault_address
-        ):
-            return False
+        if "recovery_state_search" in row:
+            search = row.get("recovery_state_search")
+            chain = search.get("chain") if isinstance(search, dict) else None
+            raw_cuts = chain.get("cuts") if isinstance(chain, dict) else None
+            if (
+                not isinstance(search, dict)
+                or not isinstance(chain, dict)
+                or not isinstance(raw_cuts, list)
+                or not raw_cuts
+                or any(not isinstance(cut, dict) for cut in raw_cuts)
+            ):
+                return False
+            final_cut = raw_cuts[-1]
+            final_addresses = []
+            for field in ("address", "fault_address"):
+                if field not in final_cut:
+                    continue
+                parsed = address(final_cut[field])
+                if parsed is None:
+                    return False
+                final_addresses.append(parsed)
+            if (
+                not final_addresses
+                or len(set(final_addresses)) != 1
+                or final_addresses[0] != fault_address
+            ):
+                return False
         cycles = row.get("boot_cycles")
         if "boot_cycles" in row and not isinstance(cycles, list):
             return False
