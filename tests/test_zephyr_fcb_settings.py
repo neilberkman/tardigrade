@@ -330,148 +330,167 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
         self.assertEqual(search.corpus.replay_shard, 0)
         self.assertEqual(search.corpus.seed_chains, ["w[19]", "w[61]"])
         self.assertTrue(search.corpus.error_on_regression)
+        self.assertTrue(
+            all(
+                item["cut_chain"].get("replay_positions") == "recorded"
+                for item in profile.known_findings
+            )
+        )
 
-        def finding(point: int, state: str, codes: list[str]) -> dict:
+        spi_prefix = [
+            "gpio_nrfx_port_set_bits_raw",
+            "spi_context_cs_control",
+            "_spi_context_cs_control",
+            "transceive",
+            "spi_nrfx_transceive",
+            "spi_transceive_dt",
+            "spi_transceive",
+            "z_impl_spi_transceive",
+            "spi_nor_access",
+            "spi_nor_write",
+        ]
+        settings_chain = spi_prefix + ["settings_line_write"]
+        header_chain = spi_prefix + [
+            "fcb_flash_write",
+            "fcb_sector_hdr_init",
+            "fcb_append_to_scratch",
+        ]
+
+        def cut(point: int, chain: list[str], offset: int) -> dict:
+            return {
+                "operation": "program",
+                "operation_index": point,
+                "address": 0x60000000 + offset,
+                "corpus_key": {
+                    "kind": "write",
+                    "function": "nrf_gpio_port_out_set",
+                    "call_chain": chain,
+                    "target": {"range": "staging", "offset": offset},
+                    "occurrence": 1,
+                    "index_hint": point,
+                },
+            }
+
+        def finding(
+            point: str, state: str, codes: list[str], cuts: list[dict]
+        ) -> dict:
             return {
                 "point_id": f"rs:{point}",
                 "state_identity": state,
                 "finding_codes": codes,
                 "recovery_state_search": {
-                    "chain": {
-                        "cuts": [
-                            {
-                                "operation": "program",
-                                "operation_index": point,
-                            }
-                        ]
-                    }
+                    "chain": {"cuts": cuts}
                 },
             }
 
+        active_cut = cut(19, header_chain, 8196)
+        crc_cut = cut(61, settings_chain, 8320)
+        followup_cuts = [
+            cut(9, settings_chain, 8176),
+            cut(1, header_chain, 8196),
+        ]
         rows = [
             finding(
-                19,
+                "19",
                 "state-121749",
                 ["acknowledged_record_lost_or_stale"],
+                [active_cut],
             ),
             finding(
-                61,
+                "61",
                 "state-122446",
                 ["torn_record_value"],
+                [crc_cut],
             ),
-            {
-                "point_id": "rs:9:1",
-                "state_identity": "state-121749-followup",
-                "finding_codes": ["acknowledged_record_lost_or_stale"],
-                "recovery_state_search": {
-                    "chain": {
-                        "cuts": [
-                            {
-                                "operation": "program",
-                                "operation_index": 9,
-                                "corpus_key": {
-                                    "kind": "write",
-                                    "function": "nrf_gpio_port_out_set",
-                                    "call_chain": ["spi_nor_write", "fcb_append"],
-                                    "target": {"address": 0x60002000},
-                                    "occurrence": 1,
-                                    "index_hint": 9,
-                                },
-                            },
-                            {
-                                "operation": "program",
-                                "operation_index": 1,
-                                "corpus_key": {
-                                    "kind": "write",
-                                    "function": "nrf_gpio_port_out_set",
-                                    "call_chain": [
-                                        "spi_nor_write",
-                                        "fcb_sector_hdr_init",
-                                        "fcb_append_to_scratch",
-                                    ],
-                                    "target": {"address": 0x60002020},
-                                    "occurrence": 1,
-                                    "index_hint": 1,
-                                },
-                            },
-                        ]
-                    }
-                },
-            },
             finding(
-                19,
+                "9:1",
+                "state-121749-followup",
+                ["acknowledged_record_lost_or_stale"],
+                followup_cuts,
+            ),
+            finding(
+                "old-19",
                 "state-old-121749-composite",
                 [
                     "acknowledged_record_lost_or_stale",
                     "deleted_key_reappeared",
                     "post_recovery_write_failed",
                 ],
+                [active_cut],
             ),
             finding(
-                61,
+                "old-61",
                 "state-old-122446-composite",
                 ["acknowledged_record_lost_or_stale", "torn_record_value"],
+                [crc_cut],
             ),
-            finding(62, "state-novel", ["recovery_mount_failed"]),
+            finding(
+                "62",
+                "state-novel",
+                ["recovery_mount_failed"],
+                [cut(62, settings_chain, 8324)],
+            ),
             {
-                "point_id": "rs:60",
-                "state_identity": "state-wrong-cut",
+                "point_id": "rs:unkeyed-19",
+                "state_identity": "state-unkeyed-known-ordinal",
                 "finding_codes": ["acknowledged_record_lost_or_stale"],
                 "recovery_state_search": {
                     "chain": {
                         "cuts": [
-                            {"operation": "program", "operation_index": 60}
+                            {"operation": "program", "operation_index": 19}
                         ]
                     }
                 },
             },
+            finding(
+                "wrong-site",
+                "state-wrong-site",
+                ["acknowledged_record_lost_or_stale"],
+                [cut(19, settings_chain, 8176)],
+            ),
+            finding(
+                "19:unrelated",
+                "state-active-unrelated-second-cut",
+                ["acknowledged_record_lost_or_stale"],
+                [active_cut, cut(3, settings_chain, 7000)],
+            ),
+            finding(
+                "61:unrelated",
+                "state-crc-unrelated-second-cut",
+                ["torn_record_value"],
+                [crc_cut, cut(3, settings_chain, 7000)],
+            ),
         ]
-        overlap = json.loads(json.dumps(rows[2]))
-        overlap["point_id"] = "rs:19:1"
-        overlap["state_identity"] = "state-121749-overlap-guard"
-        overlap["recovery_state_search"]["chain"]["cuts"][0][
-            "operation_index"
-        ] = 19
-        overlap["recovery_state_search"]["chain"]["cuts"][0]["corpus_key"][
-            "index_hint"
-        ] = 19
-        rows.insert(3, overlap)
         failures = [
             {"point_id": row["point_id"], "state_identity": row["state_identity"]}
             for row in rows
         ]
-        summary = summarize_known_findings(rows, failures, profile.known_findings)
+        summary = summarize_known_findings(
+            rows,
+            failures,
+            profile.known_findings,
+            named_ranges={"staging": 0x60000000},
+        )
         self.assertEqual(
             summary["counts"],
             {
                 "zephyr_121749_active_sector_erasure": 1,
                 "zephyr_121749_followup_header_init": 1,
-                "zephyr_122446_erased_crc_collision": 0,
+                "zephyr_122446_erased_crc_collision": 1,
             },
         )
-        self.assertEqual(summary["unclassified"], 6)
+        self.assertEqual(summary["unclassified"], 7)
         self.assertEqual(
             {item["state"] for item in summary["unclassified_states"]},
             {
                 "state-novel",
-                "state-121749",
-                "state-122446",
                 "state-old-121749-composite",
                 "state-old-122446-composite",
-                "state-wrong-cut",
+                "state-unkeyed-known-ordinal",
+                "state-wrong-site",
+                "state-active-unrelated-second-cut",
+                "state-crc-unrelated-second-cut",
             },
-        )
-        self.assertEqual(
-            {
-                item["reason"]
-                for item in summary["unclassified_states"]
-                if item["state"] in {
-                    "state-121749", "state-122446",
-                    "state-old-121749-composite",
-                    "state-old-122446-composite",
-                }
-            },
-            {"ambiguous_point_state"},
         )
 
     def test_head_hunt_workflow_builds_and_shards_current_revision(self) -> None:

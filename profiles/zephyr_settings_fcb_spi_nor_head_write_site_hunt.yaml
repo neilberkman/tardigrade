@@ -18,10 +18,79 @@ known_findings:
       - torn_record_value
     cut_chain:
       length: [1, 2]
+      replay_positions: recorded
       positions:
         0:
           operation_kind: program
           ranges: [{ start: 19, end: 19 }]
+          cut_ids: [chain-3bf2d3036663d77bbc479cf8]
+          function: nrf_gpio_port_out_set
+          call_chains:
+            - [gpio_nrfx_port_set_bits_raw, spi_context_cs_control,
+               _spi_context_cs_control, transceive, spi_nrfx_transceive,
+               spi_transceive_dt, spi_transceive, z_impl_spi_transceive,
+               spi_nor_access, spi_nor_write, fcb_flash_write,
+               fcb_sector_hdr_init, fcb_append_to_scratch]
+          target_range:
+            { range: staging, min_offset: 8196, max_offset: 8196 }
+          occurrence: 1
+        1:
+          function: nrf_gpio_port_out_set
+          occurrence: 1
+          any_of:
+            - operation_kind: program
+              ranges: [{ start: 0, end: 2 }]
+              call_chains:
+                - [gpio_nrfx_port_set_bits_raw, spi_context_cs_control,
+                   _spi_context_cs_control, transceive,
+                   spi_nrfx_transceive, spi_transceive_dt, spi_transceive,
+                   z_impl_spi_transceive, spi_nor_access, spi_nor_write,
+                   fcb_flash_write, fcb_sector_hdr_init,
+                   fcb_append_to_scratch]
+              target_ranges:
+                - { range: staging, min_offset: 4096, max_offset: 4096 }
+                - { range: staging, min_offset: 4100, max_offset: 4100 }
+                - { range: staging, min_offset: 4104, max_offset: 4104 }
+            - operation_kind: program
+              ranges: [{ start: 5, end: 13 }]
+              call_chains:
+                - [gpio_nrfx_port_set_bits_raw, spi_context_cs_control,
+                   _spi_context_cs_control, transceive,
+                   spi_nrfx_transceive, spi_transceive_dt, spi_transceive,
+                   z_impl_spi_transceive, spi_nor_access, spi_nor_write,
+                   settings_line_write]
+              target_ranges:
+                - { range: staging, min_offset: 4105, max_offset: 4105 }
+                - { range: staging, min_offset: 4109, max_offset: 4109 }
+                - { range: staging, min_offset: 4111, max_offset: 4111 }
+                - { range: staging, min_offset: 4112, max_offset: 4112 }
+                - { range: staging, min_offset: 4116, max_offset: 4116 }
+                - { range: staging, min_offset: 4120, max_offset: 4120 }
+                - { range: staging, min_offset: 4124, max_offset: 4124 }
+                - { range: staging, min_offset: 4128, max_offset: 4128 }
+                - { range: staging, min_offset: 4132, max_offset: 4132 }
+            - operation_kind: erase
+              ranges: [{ start: 0, end: 0 }]
+              call_chains:
+                - [gpio_nrfx_port_set_bits_raw, spi_context_cs_control,
+                   _spi_context_cs_control, transceive,
+                   spi_nrfx_transceive, spi_transceive_dt, spi_transceive,
+                   z_impl_spi_transceive, spi_nor_access, spi_nor_erase,
+                   settings_fcb_src, settings_backend_init,
+                   settings_subsys_init, main]
+              target_range:
+                { range: staging, min_offset: 4096, max_offset: 4096 }
+            - operation_kind: erase
+              ranges: [{ start: 1, end: 1 }]
+              call_chains:
+                - [gpio_nrfx_port_set_bits_raw, spi_context_cs_control,
+                   _spi_context_cs_control, transceive,
+                   spi_nrfx_transceive, spi_transceive_dt, spi_transceive,
+                   z_impl_spi_transceive, spi_nor_access, spi_nor_erase,
+                   fcb_erase_sector, fcb_rotate, settings_fcb_compress,
+                   settings_fcb_save_priv, settings_fcb_save]
+              target_range:
+                { range: staging, min_offset: 8192, max_offset: 8192 }
   zephyr_121749_followup_header_init:
     exactly_finding_codes:
       - acknowledged_record_lost_or_stale
@@ -31,18 +100,62 @@ known_findings:
       - torn_record_value
     cut_chain:
       length: 2
+      replay_positions: recorded
       positions:
         0:
           operation_kind: program
-          ranges:
-            - { start: 0, end: 18 }
-            - { start: 20, end: 1000000 }
+          function: nrf_gpio_port_out_set
+          occurrence: 1
+          any_of:
+            - ranges:
+                - { start: 1, end: 10 }
+                - { start: 13, end: 16 }
+              call_chains:
+                - [gpio_nrfx_port_set_bits_raw, spi_context_cs_control,
+                   _spi_context_cs_control, transceive, spi_nrfx_transceive,
+                   spi_transceive_dt, spi_transceive,
+                   z_impl_spi_transceive, spi_nor_access, spi_nor_write,
+                   settings_line_write]
+              target_ranges:
+                - { range: staging, min_offset: 8149, max_offset: 8149 }
+                - { range: staging, min_offset: 8153, max_offset: 8153 }
+                - { range: staging, min_offset: 8155, max_offset: 8155 }
+                - { range: staging, min_offset: 8156, max_offset: 8156 }
+                - { range: staging, min_offset: 8160, max_offset: 8160 }
+                - { range: staging, min_offset: 8164, max_offset: 8164 }
+                - { range: staging, min_offset: 8168, max_offset: 8168 }
+                - { range: staging, min_offset: 8172, max_offset: 8172 }
+                - { range: staging, min_offset: 8176, max_offset: 8176 }
+                - { range: staging, min_offset: 8180, max_offset: 8180 }
+                - { range: staging, min_offset: 8183, max_offset: 8183 }
+                - { range: staging, min_offset: 8187, max_offset: 8187 }
+                - { range: staging, min_offset: 8189, max_offset: 8189 }
+                - { range: staging, min_offset: 8190, max_offset: 8190 }
+            - ranges:
+                - { start: 11, end: 11 }
+                - { start: 17, end: 17 }
+              call_chains:
+                - [gpio_nrfx_port_set_bits_raw, spi_context_cs_control,
+                   _spi_context_cs_control, transceive, spi_nrfx_transceive,
+                   spi_transceive_dt, spi_transceive,
+                   z_impl_spi_transceive, spi_nor_access, spi_nor_write,
+                   fcb_flash_write, fcb_append_finish]
+              target_ranges:
+                - { range: staging, min_offset: 8181, max_offset: 8181 }
+                - { range: staging, min_offset: 8191, max_offset: 8191 }
         1:
           operation_kind: program
           ranges: [{ start: 1, end: 1 }]
-          call_chain_contains:
-            - fcb_sector_hdr_init
-            - fcb_append_to_scratch
+          function: nrf_gpio_port_out_set
+          call_chains:
+            - [gpio_nrfx_port_set_bits_raw, spi_context_cs_control,
+               _spi_context_cs_control, transceive, spi_nrfx_transceive,
+               spi_transceive_dt, spi_transceive, z_impl_spi_transceive,
+               spi_nor_access, spi_nor_write, fcb_flash_write,
+               fcb_sector_hdr_init, fcb_append_to_scratch]
+          target_range:
+            { range: staging, min_offset: 8196, max_offset: 8196 }
+          occurrence: 1
   zephyr_122446_erased_crc_collision:
     exactly_finding_codes:
       - torn_record_value
@@ -52,10 +165,53 @@ known_findings:
       - post_recovery_write_failed
     cut_chain:
       length: [1, 2]
+      replay_positions: recorded
       positions:
         0:
           operation_kind: program
           ranges: [{ start: 61, end: 61 }]
+          cut_ids: [chain-fd44ecb66728dcb4f8e6320a]
+          function: nrf_gpio_port_out_set
+          call_chains:
+            - [gpio_nrfx_port_set_bits_raw, spi_context_cs_control,
+               _spi_context_cs_control, transceive, spi_nrfx_transceive,
+               spi_transceive_dt, spi_transceive, z_impl_spi_transceive,
+               spi_nor_access, spi_nor_write, settings_line_write]
+          target_range:
+            { range: staging, min_offset: 8320, max_offset: 8320 }
+          occurrence: 1
+        1:
+          operation_kind: program
+          function: nrf_gpio_port_out_set
+          occurrence: 1
+          any_of:
+            - ranges: [{ start: 1, end: 10 }]
+              call_chains:
+                - [gpio_nrfx_port_set_bits_raw, spi_context_cs_control,
+                   _spi_context_cs_control, transceive,
+                   spi_nrfx_transceive, spi_transceive_dt, spi_transceive,
+                   z_impl_spi_transceive, spi_nor_access, spi_nor_write,
+                   settings_line_write]
+              target_ranges:
+                - { range: staging, min_offset: 8337, max_offset: 8337 }
+                - { range: staging, min_offset: 8341, max_offset: 8341 }
+                - { range: staging, min_offset: 8343, max_offset: 8343 }
+                - { range: staging, min_offset: 8344, max_offset: 8344 }
+                - { range: staging, min_offset: 8348, max_offset: 8348 }
+                - { range: staging, min_offset: 8352, max_offset: 8352 }
+                - { range: staging, min_offset: 8356, max_offset: 8356 }
+                - { range: staging, min_offset: 8360, max_offset: 8360 }
+                - { range: staging, min_offset: 8364, max_offset: 8364 }
+                - { range: staging, min_offset: 8368, max_offset: 8368 }
+            - ranges: [{ start: 11, end: 11 }]
+              call_chains:
+                - [gpio_nrfx_port_set_bits_raw, spi_context_cs_control,
+                   _spi_context_cs_control, transceive,
+                   spi_nrfx_transceive, spi_transceive_dt, spi_transceive,
+                   z_impl_spi_transceive, spi_nor_access, spi_nor_write,
+                   fcb_flash_write, fcb_append_finish]
+              target_range:
+                { range: staging, min_offset: 8369, max_offset: 8369 }
 
 fault_sweep:
   phase2_fault:
