@@ -8,6 +8,11 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- The weekly MCUboot current-head workflow keeps its eight-profile quick
+  matrix and adds one rotating, bounded `best_first` recovery-state search
+  across swap-move, swap-scratch, and swap-offset revert. The deep lane covers
+  every first cut within a three-cut, 48-state, 180-second search budget and
+  retains its report and run evidence with the exact MCUboot revision.
 - Recovery-state search order `write_site`, which ranks first and later cuts
   by the function that issued the interrupted operation and its caller and
   takes the least-booted sequence of sites first. Sites are resolved from the

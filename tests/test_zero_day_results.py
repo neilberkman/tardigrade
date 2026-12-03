@@ -38,6 +38,62 @@ class TestCanonicalProfileSlug(unittest.TestCase):
             with self.subTest(profile=entry["profile"]):
                 self.assertTrue((ROOT / entry["profile"]).is_file())
 
+    def test_workflow_rotates_one_bounded_best_first_search(self) -> None:
+        from profile_loader import load_profile
+
+        workflow = yaml.safe_load(
+            (ROOT / ".github" / "workflows" / "mcuboot-head-zero-day.yml").read_text(
+                encoding="utf-8"
+            )
+        )
+        deep = workflow["jobs"]["deep-state-search"]
+        self.assertEqual(deep["needs"], "build")
+        self.assertNotIn("strategy", deep)
+        self.assertEqual(deep["timeout-minutes"], 60)
+
+        select = next(
+            step
+            for step in deep["steps"]
+            if step.get("name") == "Select rotating deep-search profile"
+        )
+        run = select["run"]
+        profiles = (
+            "profiles/mcuboot_head_move_nrf52_revert_best_first.yaml",
+            "profiles/mcuboot_head_scratch_nrf52_revert_best_first.yaml",
+            "profiles/mcuboot_head_offset_nrf52_revert_best_first.yaml",
+        )
+        for profile in profiles:
+            with self.subTest(profile=profile):
+                self.assertIn(profile, run)
+                loaded = load_profile(ROOT / profile, strict=True)
+                search = loaded.fault_sweep.phase2_fault.state_search
+                self.assertEqual(search.order, "best_first")
+                self.assertEqual(search.first_cut_mode, "all")
+                self.assertEqual(search.max_cuts, 3)
+                self.assertEqual(search.max_new_states, 48)
+                self.assertEqual(search.max_wall_time_s, 180.0)
+                self.assertEqual(search.shard_count, 1)
+
+        audit = next(
+            step
+            for step in deep["steps"]
+            if step.get("name") == "Run bounded deep state search"
+        )["run"]
+        self.assertIn("--point-budget-s 300", audit)
+        self.assertIn("--target-revision", audit)
+        self.assertIn("--results-dir", audit)
+        self.assertIn("--keep-run-artifacts", audit)
+        self.assertNotIn("--quick", audit)
+
+        upload = next(
+            step
+            for step in deep["steps"]
+            if step.get("name") == "Upload deep-search evidence"
+        )
+        self.assertEqual(upload.get("if"), "always()")
+        self.assertEqual(upload["with"]["retention-days"], 30)
+        self.assertIn("results/deep/", upload["with"]["path"])
+
     def test_renamed_bypass_canary_keeps_its_column(self) -> None:
         for name in (
             "mcuboot_head_move_nrf52_revert_full_fault_coverage",

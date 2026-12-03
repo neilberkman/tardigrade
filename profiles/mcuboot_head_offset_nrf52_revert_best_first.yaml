@@ -1,0 +1,14 @@
+base_profile: mcuboot_head_offset_nrf52_revert_state_search.yaml
+name: mcuboot_head_offset_nrf52_revert_best_first
+description: >
+  Bounded current-HEAD swap-offset revert search that ranks every calibrated
+  first cut and its recovery descendants with the best-first scheduler. The
+  inherited campaign explores at most three cuts, 48 new states, and 180
+  seconds of recovery-search work.
+
+fault_sweep:
+  phase2_fault:
+    state_search:
+      order: best_first
+      first_cuts:
+        mode: all

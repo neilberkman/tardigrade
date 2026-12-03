@@ -16,6 +16,16 @@ on:
         description: Public Zephyr ref to build against
         required: true
         default: main
+      deep_profile:
+        description: Bounded deep-search profile (auto rotates weekly)
+        required: true
+        type: choice
+        default: auto
+        options:
+          - auto
+          - move
+          - scratch
+          - offset
       renode_url:
         description: Renode archive URL
         required: true
@@ -206,6 +216,124 @@ jobs:
           path: |
             results/*.json
             results/*.jsonl
+            results/oss_validation/assets/mcuboot_head_commit.txt
+            results/oss_validation/assets/zephyr_head_commit.txt
+
+  deep-state-search:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      RENODE_URL: ${{ inputs.renode_url || 'https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux.tar.gz' }}
+      RENODE_SHA256: ${{ inputs.renode_sha256 || 'd47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe' }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download current-head assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mcuboot-current-head-assets
+          path: results/oss_validation/assets
+
+      - name: Install .NET for Renode
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install Renode
+        run: |
+          set -euxo pipefail
+          tarball="${RUNNER_TEMP}/renode.tar.gz"
+          python3 scripts/action_helpers.py download-renode \
+            --url "${RENODE_URL}" --sha256 "${RENODE_SHA256}" --output "${tarball}"
+          mkdir -p "${RUNNER_TEMP}/renode"
+          tar -xzf "${tarball}" -C "${RUNNER_TEMP}/renode" --strip-components=1
+          python3 -m pip install --user \
+            -c requirements-renode-constraints.txt \
+            -r "${RUNNER_TEMP}/renode/tests/requirements.txt"
+          echo "${RUNNER_TEMP}/renode" >> "${GITHUB_PATH}"
+
+      - name: Install Python dependencies
+        run: python3 -m pip install --user -r requirements.txt
+
+      - name: Select rotating deep-search profile
+        id: select
+        env:
+          DEEP_PROFILE_INPUT: ${{ inputs.deep_profile || 'auto' }}
+        run: |
+          set -euo pipefail
+          profiles=(
+            profiles/mcuboot_head_move_nrf52_revert_best_first.yaml
+            profiles/mcuboot_head_scratch_nrf52_revert_best_first.yaml
+            profiles/mcuboot_head_offset_nrf52_revert_best_first.yaml
+          )
+          slugs=(move-nrf52-revert scratch-nrf52-revert offset-nrf52-revert)
+          case "${DEEP_PROFILE_INPUT}" in
+            auto)
+              week="$(date -u +%V)"
+              index=$((10#${week} % ${#profiles[@]}))
+              ;;
+            move) index=0 ;;
+            scratch) index=1 ;;
+            offset) index=2 ;;
+            *)
+              echo "::error::unsupported deep_profile ${DEEP_PROFILE_INPUT}"
+              exit 2
+              ;;
+          esac
+          echo "profile=${profiles[index]}" >> "${GITHUB_OUTPUT}"
+          echo "slug=${slugs[index]}" >> "${GITHUB_OUTPUT}"
+          echo "Selected ${profiles[index]} for ISO week ${week:-manual}"
+
+      - name: Run bounded deep state search
+        env:
+          PROFILE_INPUT: ${{ steps.select.outputs.profile }}
+          PROFILE_SLUG: ${{ steps.select.outputs.slug }}
+          TARGET_REVISION: ${{ needs.build.outputs.mcuboot_commit }}
+        run: |
+          set -euo pipefail
+          result_dir="results/deep/${PROFILE_SLUG}"
+          mkdir -p "${result_dir}"
+          python3 scripts/audit_bootloader.py \
+            --profile "${PROFILE_INPUT}" \
+            --renode-test "${RUNNER_TEMP}/renode/renode-test" \
+            --workers 1 \
+            --max-batch-points 4 \
+            --point-budget-s 300 \
+            --target-revision "${TARGET_REVISION}" \
+            --results-dir "${result_dir}/run-artifacts" \
+            --keep-run-artifacts \
+            --no-assert-verdict \
+            --output "${result_dir}/report.json"
+
+      - name: Print deep-search summary
+        if: always()
+        env:
+          PROFILE_INPUT: ${{ steps.select.outputs.profile }}
+          PROFILE_SLUG: ${{ steps.select.outputs.slug }}
+        run: |
+          set -euo pipefail
+          report="results/deep/${PROFILE_SLUG}/report.json"
+          if [ -f "${report}" ]; then
+            python3 scripts/zero_day_summary.py \
+              --report "${report}" \
+              --profile "${PROFILE_INPUT}" \
+              --mcuboot-commit-file results/oss_validation/assets/mcuboot_head_commit.txt \
+              --zephyr-commit-file results/oss_validation/assets/zephyr_head_commit.txt \
+              --jsonl "results/deep/${PROFILE_SLUG}/summary.jsonl"
+          fi
+
+      - name: Upload deep-search evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mcuboot-deep-${{ steps.select.outputs.slug }}-${{ needs.build.outputs.mcuboot_commit }}
+          retention-days: 30
+          path: |
+            results/deep/
             results/oss_validation/assets/mcuboot_head_commit.txt
             results/oss_validation/assets/zephyr_head_commit.txt
 
