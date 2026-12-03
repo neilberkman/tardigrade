@@ -223,6 +223,129 @@ def apply_complete_state_search_policy(
     return "FAIL -- {} (prior verdict: {})".format(detail, normalized or "unavailable")
 
 
+def summarize_expected_points(
+    results: List[Dict[str, Any]],
+    expectations: Dict[str, Dict[str, Any]],
+    *,
+    not_requested: Optional[List[str]] = None,
+    require_not_requested: bool = False,
+) -> Dict[str, Any]:
+    """Compare exact-cut expectations with finalized runtime result fields."""
+    by_id: Dict[str, List[Dict[str, Any]]] = {}
+    for result in results:
+        if result.get("is_control"):
+            continue
+        point_id = str(result.get("point_id") or point_label(result))
+        by_id.setdefault(point_id, []).append(result)
+    excluded = set(not_requested or ())
+    records = []
+    failures = []
+
+    for point_id, required in expectations.items():
+        matching = by_id.get(point_id) or []
+        if not matching:
+            status = "not_requested" if point_id in excluded else "missing"
+            record = {
+                "point_id": point_id,
+                "status": status,
+                "required": dict(required),
+                "observed": {},
+                "mismatches": [],
+            }
+            if status == "missing":
+                record["mismatches"].append(
+                    {"field": "result", "expected": "present", "actual": "missing"}
+                )
+                failures.append("{} field result is missing".format(point_id))
+            elif require_not_requested:
+                record["mismatches"].append(
+                    {
+                        "field": "request_range",
+                        "expected": "requested",
+                        "actual": "not_requested",
+                    }
+                )
+                failures.append(
+                    "{} field request_range is not_requested".format(point_id)
+                )
+            records.append(record)
+            continue
+
+        result = matching[0]
+        signals = _effective_boot_signals(result)
+        effective_outcome, _effective_slot = _effective_boot_result(result)
+        observed_status = str(result.get("status") or "").strip()
+        if not observed_status:
+            if result_is_infrastructure_error(result) or result_has_initial_timeout(result):
+                observed_status = "infrastructure_failure"
+            elif result_is_skipped(result):
+                observed_status = "skipped"
+            elif result.get("fault_injected") is True:
+                observed_status = "cut_and_judged"
+            else:
+                observed_status = "not_cut"
+        success_checks = signals.get("success_checks")
+        success_checks = success_checks if isinstance(success_checks, dict) else {}
+        observed = {
+            "status": observed_status,
+            "effective_outcome": result.get("effective_outcome") or effective_outcome,
+            "matched_allowed_image": (
+                signals.get("matched_allowed_image")
+                if signals.get("matched_allowed_image") is not None
+                else result.get("matched_allowed_image")
+            ),
+            "memory_checks_ok": (
+                signals.get("memory_checks_ok")
+                if signals.get("memory_checks_ok") is not None
+                else success_checks.get("memory_checks_ok")
+            ),
+        }
+        mismatches = []
+        for field, expected in required.items():
+            actual = observed.get(field)
+            if actual != expected:
+                mismatches.append(
+                    {"field": field, "expected": expected, "actual": actual}
+                )
+                failures.append(
+                    "{} field {} expected {!r}, got {!r}".format(
+                        point_id, field, expected, actual
+                    )
+                )
+        if len(matching) > 1:
+            mismatches.append(
+                {
+                    "field": "result_count",
+                    "expected": 1,
+                    "actual": len(matching),
+                }
+            )
+            failures.append(
+                "{} field result_count expected 1, got {}".format(
+                    point_id, len(matching)
+                )
+            )
+        records.append(
+            {
+                "point_id": point_id,
+                "status": "matched" if not mismatches else "mismatch",
+                "required": dict(required),
+                "observed": observed,
+                "mismatches": mismatches,
+            }
+        )
+    return {
+        "configured": len(expectations),
+        "matched": sum(record["status"] == "matched" for record in records),
+        "not_requested": sum(
+            record["status"] == "not_requested" for record in records
+        ),
+        "failed": len(failures),
+        "records": records,
+        "failures": failures,
+    }
+
+
 def ownership_assessment(plan: Any) -> Tuple[bool, str]:
     """Return whether whole-device ownership was assessed, including components."""
     if not isinstance(plan, dict):
@@ -2017,6 +2140,8 @@ def summarize_runtime_sweep(
     calibration_point_coverage: Optional[Dict[str, Dict[str, Any]]] = None,
     recovery_coverage_scope: Optional[Dict[str, Any]] = None,
     repo_root: Optional[Path] = None,
+    not_requested_expected_points: Optional[List[str]] = None,
+    require_expected_points: bool = False,
 ) -> Dict[str, Any]:
     """Compute summary statistics from runtime sweep results."""
     annotate_point_ids(results)
@@ -3089,6 +3214,24 @@ def summarize_runtime_sweep(
                 )
             )
 
+    expected_points = (
+        getattr(getattr(profile, "expect", None), "points", {})
+        if profile is not None
+        else {}
+    )
+    if expected_points:
+        expected_summary = summarize_expected_points(
+            results,
+            expected_points,
+            not_requested=not_requested_expected_points,
+            require_not_requested=require_expected_points,
+        )
+        summary["expected_points"] = expected_summary
+        if expected_summary["failures"]:
+            summary["expected_points_error"] = "; ".join(
+                expected_summary["failures"]
+            )
+
     resolved_cov_scope = recovery_coverage_scope
     if resolved_cov_scope is None and profile is not None:
         cov_cfg = getattr(
@@ -3469,7 +3612,9 @@ def compute_verdict(
         return out
 
     verdict = "PASS"
-    if campaign_integrity_reason:
+    if sweep_summary.get("expected_points_error"):
+        verdict = "FAIL \u2014 {}".format(sweep_summary["expected_points_error"])
+    elif campaign_integrity_reason:
         verdict = "FAIL \u2014 {}".format(campaign_integrity_reason)
     elif multi_fault_integrity_reason:
         verdict = "FAIL \u2014 multi-fault {}".format(

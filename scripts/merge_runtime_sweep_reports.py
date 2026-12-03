@@ -10,9 +10,9 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from audit_report import summarize_runtime_sweep
+from audit_report import compute_verdict, summarize_expected_points, summarize_runtime_sweep
 from report_formats import add_report_options, requested, saved_run, validate_report_paths, write_formats
-from profile_loader import ProfileConfig, load_profile
+from profile_loader import ExpectConfig, ProfileConfig, load_profile
 
 
 def _load_payload(path: Path) -> Dict[str, Any]:
@@ -103,6 +103,22 @@ def _load_profile_if_present(profile_path: Optional[str]) -> Optional[ProfileCon
     return load_profile(path)
 
 
+def _embedded_expect_config(raw: Any) -> ExpectConfig:
+    values = raw if isinstance(raw, dict) else {}
+    supported = {
+        "should_find_issues",
+        "control_outcome",
+        "allow_semantic_only_issues",
+        "allow_control_only_issues",
+        "required_issue_reasons",
+        "ignored_issue_fault_types",
+        "findings_per_mode",
+        "points",
+        "mode",
+    }
+    return ExpectConfig(**{key: value for key, value in values.items() if key in supported})
+
+
 def merge_runtime_sweep_payloads(
     payloads: Sequence[Dict[str, Any]],
     source_paths: Optional[Sequence[Path]] = None,
@@ -115,6 +131,27 @@ def merge_runtime_sweep_payloads(
     first_target_source = first.get("target_source")
     first_rc_injection_config = first.get("rc_injection_config")
     first_expect = first.get("expect")
+    request_flags = {
+        bool((payload.get("execution") or {}).get("require_expected_points", False))
+        for payload in payloads
+    }
+    if len(request_flags) > 1:
+        raise ValueError(
+            "cannot merge reports with different require-expected-points policies"
+        )
+    require_expected_points = request_flags.pop() if request_flags else False
+    not_requested_sets = [
+        set(
+            (payload.get("execution") or {}).get(
+                "not_requested_expected_points", ()
+            )
+            or ()
+        )
+        for payload in payloads
+    ]
+    not_requested_expected_points = sorted(
+        set.intersection(*not_requested_sets) if not_requested_sets else set()
+    )
     for payload in payloads[1:]:
         if payload.get("profile") != first.get("profile"):
             raise ValueError("cannot merge reports from different profiles")
@@ -200,6 +237,28 @@ def merge_runtime_sweep_payloads(
             if isinstance(first_rc_injection_config, dict)
             else None
         ),
+        not_requested_expected_points=not_requested_expected_points,
+        require_expected_points=require_expected_points,
+    )
+    expect_config = profile.expect if profile is not None else _embedded_expect_config(
+        first_expect
+    )
+    if profile is None and expect_config.points:
+        expected_summary = summarize_expected_points(
+            ordered_results,
+            expect_config.points,
+            not_requested=not_requested_expected_points,
+            require_not_requested=require_expected_points,
+        )
+        summary["expected_points"] = expected_summary
+        if expected_summary["failures"]:
+            summary["expected_points_error"] = "; ".join(
+                expected_summary["failures"]
+            )
+    merged_verdict = (
+        compute_verdict(summary, expect_config)
+        if expect_config.points
+        else first.get("verdict")
     )
 
     merged_payload: Dict[str, Any] = {
@@ -219,7 +278,7 @@ def merge_runtime_sweep_payloads(
         "heuristic": first.get("heuristic"),
         "heuristic_config": first.get("heuristic_config"),
         "multi_fault": first.get("multi_fault"),
-        "verdict": first.get("verdict"),
+        "verdict": merged_verdict,
         "summary": {"runtime_sweep": summary},
         "expect": first_expect,
         "security_policy": first.get("security_policy"),
@@ -233,6 +292,8 @@ def merge_runtime_sweep_payloads(
             .replace("+00:00", "Z"),
             "merged_reports": [str(path) for path in source_paths or []],
             "slice_count": len(payloads),
+            "not_requested_expected_points": not_requested_expected_points,
+            "require_expected_points": require_expected_points,
         },
         "git": first.get("git"),
     }

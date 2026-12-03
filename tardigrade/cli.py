@@ -155,6 +155,11 @@ def main(argv=None):
         action="store_true",
         help="fail unless the recovery state search and its evidence are complete",
     )
+    audit.add_argument(
+        "--require-expected-points",
+        action="store_true",
+        help="fail when an expect.points cut is outside the requested range",
+    )
     audit.add_argument("--timeout", type=int, default=None, help="optional wall-clock budget in seconds")
     demo = commands.add_parser("demo", help="run the two-profile power-loss demo")
     demo.add_argument("--renode-test", default=runner)
@@ -436,6 +441,8 @@ def main(argv=None):
             unknown.append("--fail-on-unclassified-findings")
         if args.require_complete_state_search:
             unknown.append("--require-complete-state-search")
+        if args.require_expected_points:
+            unknown.append("--require-expected-points")
         return run_audit(
             args.profile,
             args.output,

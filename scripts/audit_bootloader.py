@@ -26,6 +26,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -648,8 +649,16 @@ def _multi_component_verdict(
             return "INCONCLUSIVE -- component '{}' result was malformed".format(
                 name
             )
-        summary = data.get("summary") or {}
-        if not isinstance(summary, dict) or summary.get("campaign_complete") is not True:
+        summary = data.get("summary")
+        if not isinstance(summary, dict):
+            return "INCONCLUSIVE -- component '{}' summary was malformed".format(
+                name
+            )
+        if summary.get("expected_points_error"):
+            return "FAIL -- component '{}' {}".format(
+                name, summary["expected_points_error"]
+            )
+        if summary.get("campaign_complete") is not True:
             return "INCONCLUSIVE -- component '{}' campaign was incomplete".format(
                 name
             )
@@ -948,6 +957,44 @@ def _requested_zero_fault_points(args: argparse.Namespace) -> bool:
     start = 0 if args.fault_start is None else int(args.fault_start)
     end = int(args.fault_end)
     return end <= start
+
+
+def _expected_points_outside_requested_range(
+    profile: Any,
+    fault_start: Optional[int],
+    fault_end: Optional[int],
+    planned_point_ids: Optional[set[str]] = None,
+) -> List[str]:
+    """Return configured exact cuts excluded solely by CLI range bounds."""
+    expectations = getattr(getattr(profile, "expect", None), "points", {}) or {}
+    if not expectations or (fault_start is None and fault_end is None):
+        return []
+    start = 0 if fault_start is None else int(fault_start)
+    end = None if fault_end is None else int(fault_end)
+    excluded = []
+    for point_id in expectations:
+        if planned_point_ids is not None and str(point_id) not in planned_point_ids:
+            continue
+        match = re.fullmatch(r"[we]\[([0-9]+)\]", str(point_id))
+        if match is None:
+            continue
+        index = int(match.group(1))
+        if index < start or (end is not None and index >= end):
+            excluded.append(str(point_id))
+    return sorted(excluded)
+
+
+def _fault_plan_exact_point_ids(plan: Any) -> set[str]:
+    fault_points = list(getattr(plan, "fault_points", ()) or ())
+    fault_types = getattr(plan, "fault_types_list", None)
+    if fault_types is None:
+        fault_types = ["w"] * len(fault_points)
+    result = set()
+    for point, fault_type in zip(fault_points, fault_types):
+        operation = operation_kind_for_fault_type(fault_type) or "program"
+        if operation in ("program", "erase"):
+            result.add("{}[{}]".format("e" if operation == "erase" else "w", int(point)))
+    return result
 
 
 def _profile_requests_zero_fault_points(max_writes: object) -> bool:
@@ -1249,6 +1296,11 @@ def parse_args() -> argparse.Namespace:
         "--require-complete-state-search",
         action="store_true",
         help="Fail unless the recovery state search completed with all evidence checked.",
+    )
+    parser.add_argument(
+        "--require-expected-points",
+        action="store_true",
+        help="Fail when an expect.points cut is outside the requested CLI range.",
     )
     parser.add_argument("--keep-run-artifacts", action="store_true")
     parser.add_argument(
@@ -2633,6 +2685,9 @@ def _main_single() -> int:
                     resume = None
                 return _state_search_checkpoint_vars(component, repo_root, args, variables, resume, index)
 
+            not_requested_expected_points = _expected_points_outside_requested_range(
+                profile, args.fault_start, args.fault_end
+            )
             mc_result = run_multi_component_sweep(
                 checkpoint_vars=component_checkpoint,
                 repo_root=repo_root,
@@ -2665,6 +2720,8 @@ def _main_single() -> int:
                 allow_state_evaluator=args.allow_mcuboot_state_evaluator,
                 profile_strict=args.strict_profile,
                 profile_strict_root=strict_root,
+                not_requested_expected_points=not_requested_expected_points,
+                require_expected_points=bool(args.require_expected_points),
             )
 
             # Determine a verdict from all per-component controls, fault
@@ -2741,12 +2798,17 @@ def _main_single() -> int:
                 "expect": {
                     "should_find_issues": profile.expect.should_find_issues,
                     "mode": profile.expect.mode,
+                    "points": profile.expect.points,
                 },
                 "execution": {
                     "run_utc": dt.datetime.now(dt.timezone.utc).replace(
                         microsecond=0
                     ).isoformat().replace("+00:00", "Z"),
                     "workers": args.workers,
+                    "not_requested_expected_points": list(
+                        not_requested_expected_points
+                    ),
+                    "require_expected_points": bool(args.require_expected_points),
                 },
                 **_report_provenance(profile, repo_root),
             }
@@ -3198,29 +3260,51 @@ def _main_single() -> int:
         if zero_point_execute_request:
             fault_start = 0
             fault_end = 0
-
         # -------------------------------------------------------------------
         # Build fault point list
         # -------------------------------------------------------------------
+        calibration_inputs = CalibrationInputs(
+            max_writes=max_writes,
+            total_erases=total_erases,
+            total_i2c_transactions=total_i2c_transactions,
+            total_otp_blows=total_otp_blows,
+            setup_writes=setup_writes,
+            trace_file=trace_file,
+            erase_trace_file=erase_trace_file,
+            program_trace_file=program_trace_file,
+            backend_name=profile.flash_backend,
+        )
         plan = build_fault_plan(
             profile=profile,
-            calibration=CalibrationInputs(
-                max_writes=max_writes,
-                total_erases=total_erases,
-                total_i2c_transactions=total_i2c_transactions,
-                total_otp_blows=total_otp_blows,
-                setup_writes=setup_writes,
-                trace_file=trace_file,
-                erase_trace_file=erase_trace_file,
-                program_trace_file=program_trace_file,
-                backend_name=profile.flash_backend,
-            ),
+            calibration=calibration_inputs,
             quick=args.quick,
             fault_step=args.fault_step,
             fault_start=fault_start,
             fault_end=fault_end,
             max_cuts=args.max_cuts,
             repo_root=repo_root,
+        )
+        unbounded_point_ids: Optional[set[str]] = None
+        if (
+            profile.expect.points
+            and (fault_start is not None or fault_end is not None)
+        ):
+            unbounded_plan = build_fault_plan(
+                profile=profile,
+                calibration=calibration_inputs,
+                quick=args.quick,
+                fault_step=args.fault_step,
+                fault_start=None,
+                fault_end=None,
+                max_cuts=args.max_cuts,
+                repo_root=repo_root,
+            )
+            unbounded_point_ids = _fault_plan_exact_point_ids(unbounded_plan)
+        not_requested_expected_points = _expected_points_outside_requested_range(
+            profile,
+            fault_start,
+            fault_end,
+            planned_point_ids=unbounded_point_ids,
         )
         fault_points = plan.fault_points
         fault_types_list = plan.fault_types_list
@@ -3571,6 +3655,8 @@ def _main_single() -> int:
             planned_torn_word_modes=planned_torn_word_modes,
             calibration_point_coverage=calibration_point_coverage,
             repo_root=repo_root,
+            not_requested_expected_points=not_requested_expected_points,
+            require_expected_points=bool(args.require_expected_points),
         )
         sweep_summary["wall_time_s"] = round(sweep_wall_s, 1)
 
@@ -3851,6 +3937,7 @@ def _main_single() -> int:
                 "mode": profile.expect.mode,
                 "control_outcome": profile.expect.control_outcome,
                 "findings_per_mode": profile.expect.findings_per_mode,
+                "points": profile.expect.points,
             },
             "boundary_campaign": (
                 {
@@ -3898,6 +3985,10 @@ def _main_single() -> int:
                 "campaign_command": " ".join(shlex.quote(a) for a in command_parts),
                 "artifacts_dir": report_artifacts_dir,
                 "workers": args.workers,
+                "not_requested_expected_points": list(
+                    not_requested_expected_points
+                ),
+                "require_expected_points": bool(args.require_expected_points),
             },
             **_report_provenance(profile, repo_root),
         }
@@ -3923,6 +4014,10 @@ def _main_single() -> int:
                         "require_judged_points_per_mode": bool(
                             profile.fault_sweep.require_judged_points_per_mode
                         ),
+                        "not_requested_expected_points": list(
+                            not_requested_expected_points
+                        ),
+                        "require_expected_points": bool(args.require_expected_points),
                         "page_size": profile.memory.page_size,
                         "slots": {name: {"base": slot.base, "size": slot.size}
                                   for name, slot in profile.memory.slots.items()},

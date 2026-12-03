@@ -195,6 +195,20 @@ def test_multi_component_incomplete_campaign_is_inconclusive() -> None:
     assert verdict == "INCONCLUSIVE -- component 'app' campaign was incomplete"
 
 
+@pytest.mark.parametrize("malformed", [["not", "a", "mapping"], "broken"])
+def test_multi_component_malformed_summary_is_inconclusive(malformed) -> None:
+    result = {
+        "per_component": {
+            "app": {"fault_points_tested": 1, "summary": malformed},
+            "radio": _component_data(),
+        },
+        "combined_summary": {},
+    }
+
+    verdict = _multi_component_verdict(result, _profile())
+    assert verdict == "INCONCLUSIVE -- component 'app' summary was malformed"
+
+
 def test_multi_component_missing_configured_component_is_inconclusive() -> None:
     result = {
         "per_component": {"app": _component_data()},

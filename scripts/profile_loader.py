@@ -3463,6 +3463,7 @@ class ExpectConfig:
         "required_issue_reasons",
         "ignored_issue_fault_types",
         "findings_per_mode",
+        "points",
     )
 
     def __init__(
@@ -3474,6 +3475,7 @@ class ExpectConfig:
         required_issue_reasons: Optional[List[str]] = None,
         ignored_issue_fault_types: Optional[List[str]] = None,
         findings_per_mode: Any = False,
+        points: Optional[Dict[str, Dict[str, Any]]] = None,
         mode: str = "regression",
     ) -> None:
         if not isinstance(mode, str) or mode.strip().lower() not in EXPECTATION_MODES:
@@ -3522,6 +3524,10 @@ class ExpectConfig:
             self.findings_per_mode = normalized_modes
         else:
             raise ProfileError("expect.findings_per_mode: expected boolean or list")
+        self.points = {
+            str(point_id): dict(requirements)
+            for point_id, requirements in (points or {}).items()
+        }
 
 
 class PreBootWrite:
@@ -4551,6 +4557,7 @@ class ProfileConfig:
                 findings_per_mode=eo.get(
                     "findings_per_mode", self.expect.findings_per_mode
                 ),
+                points=eo.get("points", self.expect.points),
             )
         resolved = ProfileConfig(
             schema_version=self.schema_version, name="{}/{}".format(self.name, state.name),
@@ -10696,7 +10703,7 @@ _EXPECT_KEYS = frozenset(
     set(_EXPECT_BOOLEAN_FIELDS)
     | set(_EXPECT_LIST_FIELDS)
     | set(_EXPECT_STRING_FIELDS)
-    | {"control_outcome", "findings_per_mode"}
+    | {"control_outcome", "findings_per_mode", "points"}
 )
 
 
@@ -10807,6 +10814,60 @@ def _parse_expect_values(
             )
     elif not partial:
         parsed["findings_per_mode"] = False
+
+    if "points" in raw:
+        point_expectations = raw["points"]
+        if not isinstance(point_expectations, dict) or not point_expectations:
+            raise ProfileError("{}.points: expected non-empty mapping".format(context))
+        parsed_points: Dict[str, Dict[str, Any]] = {}
+        allowed_fields = {
+            "status",
+            "effective_outcome",
+            "matched_allowed_image",
+            "memory_checks_ok",
+        }
+        for point_id, requirements in point_expectations.items():
+            point_text = str(point_id).strip().lower()
+            if not re.fullmatch(r"[we]\[(?:0|[1-9][0-9]*)\]", point_text):
+                raise ProfileError(
+                    "{}.points: invalid exact cut {!r}; expected w[index] or e[index]".format(
+                        context, point_id
+                    )
+                )
+            if not isinstance(requirements, dict) or not requirements:
+                raise ProfileError(
+                    "{}.points.{}: expected non-empty field mapping".format(
+                        context, point_text
+                    )
+                )
+            unknown = sorted(set(requirements) - allowed_fields)
+            if unknown:
+                raise ProfileError(
+                    "{}.points.{}: unknown field(s): {}".format(
+                        context, point_text, ", ".join(unknown)
+                    )
+                )
+            normalized: Dict[str, Any] = {}
+            for field_name, expected in requirements.items():
+                field_context = "{}.points.{}.{}".format(
+                    context, point_text, field_name
+                )
+                if field_name == "memory_checks_ok":
+                    if type(expected) is not bool:
+                        raise ProfileError(
+                            "{}: expected boolean".format(field_context)
+                        )
+                elif not isinstance(expected, str) or not expected.strip():
+                    raise ProfileError(
+                        "{}: expected non-empty string".format(field_context)
+                    )
+                normalized[str(field_name)] = (
+                    expected.strip() if isinstance(expected, str) else expected
+                )
+            parsed_points[point_text] = normalized
+        parsed["points"] = parsed_points
+    elif not partial:
+        parsed["points"] = {}
 
     return parsed
 

@@ -1096,6 +1096,27 @@ def test_shard_merge_preserves_planned_torn_word_modes():
     assert row["modes"]["programmed"]["planned"] == 1
 
 
+def test_incomplete_shard_merge_preserves_exact_cut_failure():
+    from merge_state_search import merge_reports
+
+    reports = [model(i, expire_after=1 if i == 2 else None) for i in range(4)]
+    points = {
+        "e[0]": {
+            "status": "cut_and_judged",
+            "matched_allowed_image": "exec",
+        }
+    }
+    for report in reports:
+        report["expect"]["points"] = points
+        report["state_search_shard"]["report_context"]["expect"]["points"] = points
+
+    merged = merge_reports(reports)
+
+    assert merged["verdict"].startswith("FAIL")
+    assert "e[0] field result is missing" in merged["verdict"]
+    assert merged["summary"]["runtime_sweep"]["campaign_complete"] is False
+
+
 def test_complete_search_policy_is_reapplied_to_merged_shards():
     from merge_state_search import merge_reports
 

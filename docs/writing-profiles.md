@@ -1789,6 +1789,30 @@ expect:
 - A `phase2_fault` point draws independently for its first and second cut, using each cut's own fault index. The first draw remains the top-level `mram_torn_word` for compatibility, and `phase2_fault.p1_mram_torn_word` plus `phase2_fault.p2_mram_torn_word` record both draws. Other compound points (`multi_fault` and cascading write/erase) continue to use the point's one drawn mode for all their cuts.
 - The profile loader passes the list to the sweep as the Robot variable `MRAM_TORN_WORD_CHOICES` (`mode:weight,...`), alongside `MRAM_TORN_WORD` (set to the first listed mode) and `MRAM_TORN_WORD_SEED`. Leaving `MRAM_TORN_WORD_CHOICES` empty runs single-mode.
 
+#### Exact-cut expectations
+
+Use `expect.points` when a particular program or erase cut must retain a known
+result even though the rest of the campaign has aggregate expectations:
+
+```yaml
+expect:
+  points:
+    e[0]:
+      status: cut_and_judged
+      effective_outcome: success
+      matched_allowed_image: exec
+      memory_checks_ok: true
+```
+
+Each entry may require any subset of `status`, `effective_outcome`,
+`matched_allowed_image`, and `memory_checks_ok`. A missing result or a field
+mismatch fails the audit and names the exact cut and field. If CLI
+`--fault-start` / `--fault-end` bounds exclude a configured cut, the report
+records it as `not_requested` without changing the verdict. Add
+`--require-expected-points` when every configured exact cut must be inside the
+requested range. Profiles without `expect.points` retain their existing
+verdicts and reports.
+
 Backends that take a per-cut MRAM mode are the ones that honor `mram_torn_word`, since the sweep sets `MramTornWordMode` on the backend before each point:
 
 - Program (write) cuts: `MappedMRAMTracker`, `NVMemory` (directly or through `NVMemoryController` / `GenericNvmController`), and MRAM Python trace replay.

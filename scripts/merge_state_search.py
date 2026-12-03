@@ -768,6 +768,10 @@ def merge_reports(reports):
         calibration_coverage=first_sweep.get("calibration_coverage"),
         calibration_point_coverage=context["calibration_point_coverage"],
         rc_injection_config_override=first.get("rc_injection_config"),
+        not_requested_expected_points=list(
+            context.get("not_requested_expected_points") or ()
+        ),
+        require_expected_points=bool(context.get("require_expected_points", False)),
     )
     for key in ("configured_fault_types", "allowed_images", "compatibility_field_scopes"):
         if key in first_sweep:
@@ -781,11 +785,19 @@ def merge_reports(reports):
         summary["corpus"] = merged_search_corpus(corpus)
     sweep["recovery_state_search"] = summary
     verdict = compute_verdict(sweep, expect)
-    if summary["stopped_reason"] != "complete":
+    if (
+        summary["stopped_reason"] != "complete"
+        and not sweep.get("expected_points_error")
+    ):
         sweep["campaign_complete"] = sweep["campaign_integrity"]["complete"] = False
         verdict = f"INCONCLUSIVE -- state search stopped on {summary['stopped_reason']}"
+    elif summary["stopped_reason"] != "complete":
+        sweep["campaign_complete"] = sweep["campaign_integrity"]["complete"] = False
     if corpus_error:
-        verdict = "FAIL -- chain corpus " + corpus_error
+        if sweep.get("expected_points_error"):
+            verdict += " (chain corpus: {})".format(corpus_error)
+        else:
+            verdict = "FAIL -- chain corpus " + corpus_error
     if context.get("require_complete_state_search") is True:
         verdict = apply_complete_state_search_policy(verdict, sweep)
     report = {k: first[k] for k in ("profile", "schema_version", "expect", "git", "calibrated_writes",

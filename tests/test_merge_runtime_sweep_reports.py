@@ -269,3 +269,58 @@ def test_merge_runtime_sweep_payloads_rejects_mismatched_expectations() -> None:
 
     with pytest.raises(ValueError, match="different expectations"):
         merge_runtime_sweep_payloads([payload_a, payload_b])
+
+
+def test_merge_recomputes_exact_cut_expectation_without_profile_file() -> None:
+    expected = {
+        "e[0]": {
+            "status": "cut_and_judged",
+            "matched_allowed_image": "exec",
+        }
+    }
+    payload_a = _base_payload()
+    payload_a["profile_path"] = "/moved/profile.yaml"
+    payload_a["verdict"] = "PASS"
+    payload_a["expect"] = {
+        "should_find_issues": False,
+        "control_outcome": "success",
+        "points": expected,
+    }
+    payload_a["execution"] = {
+        "not_requested_expected_points": ["e[0]"],
+        "require_expected_points": False,
+    }
+    payload_a["runtime_sweep_results"] = [
+        {"is_control": True, "boot_outcome": "success", "boot_slot": "exec"},
+        {
+            "fault_at": 1,
+            "fault_type": "w",
+            "fault_injected": True,
+            "status": "cut_and_judged",
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+        },
+    ]
+
+    payload_b = json.loads(json.dumps(payload_a))
+    payload_b["execution"]["not_requested_expected_points"] = []
+    payload_b["runtime_sweep_results"] = [
+        {
+            "fault_at": 0,
+            "fault_type": "e",
+            "operation_kind": "erase",
+            "fault_injected": True,
+            "status": "cut_and_judged",
+            "boot_outcome": "success",
+            "boot_slot": "staging",
+            "signals": {"matched_allowed_image": "staging"},
+        }
+    ]
+
+    merged = merge_runtime_sweep_payloads([payload_a, payload_b])
+
+    assert merged["verdict"].startswith("FAIL")
+    assert "e[0]" in merged["verdict"]
+    assert "matched_allowed_image" in merged["verdict"]
+    assert merged["summary"]["runtime_sweep"]["expected_points_error"]
+    assert merged["execution"]["not_requested_expected_points"] == []

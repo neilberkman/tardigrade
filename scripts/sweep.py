@@ -2208,6 +2208,8 @@ def run_multi_component_sweep(
     checkpoint_vars=None,
     profile_strict: bool = False,
     profile_strict_root: Optional[Path] = None,
+    not_requested_expected_points: Optional[List[str]] = None,
+    require_expected_points: bool = False,
 ) -> Dict[str, Any]:
     """Orchestrate fault injection across multiple components.
 
@@ -2368,6 +2370,57 @@ def run_multi_component_sweep(
             max_cuts=max_cuts,
             repo_root=repo_root,
         )
+        component_not_requested_expected_points = list(
+            not_requested_expected_points or ()
+        )
+        if (
+            comp_profile.expect.points
+            and (fault_start is not None or fault_end is not None)
+        ):
+            unbounded_component_plan = build_fault_plan(
+                comp_profile,
+                CalibrationInputs(
+                    max_writes=int(comp_max_writes),
+                    total_erases=total_erases,
+                    total_i2c_transactions=total_i2c_transactions,
+                    total_otp_blows=total_otp_blows,
+                    setup_writes=setup_writes,
+                    trace_file=trace_file,
+                    erase_trace_file=erase_trace_file,
+                    program_trace_file=program_trace_file,
+                    backend_name=comp_profile.flash_backend,
+                ),
+                quick=quick,
+                fault_step=max(1, fault_step),
+                fault_start=None,
+                fault_end=None,
+                max_cuts=max_cuts,
+                repo_root=repo_root,
+            )
+            unbounded_points = list(unbounded_component_plan.fault_points)
+            unbounded_types = unbounded_component_plan.fault_types_list
+            if unbounded_types is None:
+                unbounded_types = ["w"] * len(unbounded_points)
+            available_ids = {
+                "{}[{}]".format(
+                    "e"
+                    if operation_kind_for_fault_type(fault_type) == "erase"
+                    else "w",
+                    int(point),
+                )
+                for point, fault_type in zip(unbounded_points, unbounded_types)
+                if (operation_kind_for_fault_type(fault_type) or "program")
+                in ("program", "erase")
+            }
+            start = 0 if fault_start is None else int(fault_start)
+            end = None if fault_end is None else int(fault_end)
+            component_not_requested_expected_points = []
+            for point_id in comp_profile.expect.points:
+                if point_id not in available_ids:
+                    continue
+                index = int(point_id[2:-1])
+                if index < start or (end is not None and index >= end):
+                    component_not_requested_expected_points.append(point_id)
         fault_points = component_plan.fault_points
         fault_types_list = component_plan.fault_types_list
         point_mode_map: Dict[str, str] = {}
@@ -2508,6 +2561,8 @@ def run_multi_component_sweep(
                 else ["w"] * len(fault_points)
             ),
             planned_torn_word_modes=component_plan.torn_word_modes,
+            not_requested_expected_points=component_not_requested_expected_points,
+            require_expected_points=require_expected_points,
         )
         per_component_data[comp_name] = {
             "calibrated_writes": comp_max_writes,

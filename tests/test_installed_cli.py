@@ -76,6 +76,7 @@ def test_dispatch_audit_uses_existing_audit_runtime_and_forwards_flags(cli, tmp_
         "--corpus", str(corpus),
         "--quick",
         "--workers", "1",
+        "--require-expected-points",
     ]) == 0
     assert recorded["command"] == [
         sys.executable,
@@ -86,6 +87,7 @@ def test_dispatch_audit_uses_existing_audit_runtime_and_forwards_flags(cli, tmp_
         "--quick",
         "--workers", "1",
         "--corpus", str(corpus.resolve()),
+        "--require-expected-points",
     ]
     assert recorded["cwd"] == str(ROOT)
     assert recorded["timeout"] == 180
