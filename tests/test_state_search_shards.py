@@ -29,7 +29,8 @@ def operations(values):
 
 def model(index=None, limit=100, expire_after=None, sample=1, *, count=4,
           explorer_only=False, plan_only=False, order="breadth_first", corpus_entries=(),
-          shard_partition="state_identity", executable_byte=None):
+          shard_partition="state_identity", executable_byte=None,
+          vary_convergent_trace_sequence=None):
     boots = []
     def traced_operations(values):
         trace = operations(values)
@@ -51,7 +52,15 @@ def model(index=None, limit=100, expire_after=None, sample=1, *, count=4,
             values = (20, 21, 1)
         else:
             values = (42,)
-        ops = traced_operations([(1, 0xff), *((0, v) for v in values)])
+        traced_values = [(1, 0xff), *((0, v) for v in values)]
+        varied_parent = (
+            3
+            if vary_convergent_trace_sequence is True
+            else vary_convergent_trace_sequence
+        )
+        if varied_parent is not None and value == varied_parent:
+            traced_values = [traced_values[1], traced_values[0], *traced_values[2:]]
+        ops = traced_operations(traced_values)
         return ({"fault_injected": True, "boot_outcome": "no_boot" if value == 20 else "success",
                  "boot_slot": "exec", "signals": {}}, ops)
 
@@ -324,6 +333,58 @@ def test_call_context_partition_rejects_dynamic_orders(order):
         merge_reports(reports)
 
 
+@pytest.mark.parametrize(
+    "reported_order",
+    ["BEST_FIRST", "Coverage_Guided", " best_first ", " coverage_guided "],
+)
+def test_merge_normalizes_dynamic_order_before_call_context_rejection(
+    reported_order,
+):
+    from merge_state_search import merge_reports
+
+    reports = json.loads(json.dumps([
+        model(
+            index,
+            count=2,
+            shard_partition="call_context",
+            executable_byte=0x11,
+        )
+        for index in range(2)
+    ]))
+    for report in reports:
+        report["summary"]["runtime_sweep"]["recovery_state_search"][
+            "order"
+        ] = reported_order
+
+    with pytest.raises(ValueError, match="requires breadth_first or write_site"):
+        merge_reports(reports)
+
+
+def test_merge_compares_normalized_static_orders_across_shards():
+    from merge_state_search import merge_reports
+
+    reports = json.loads(json.dumps([
+        model(
+            index,
+            count=2,
+            shard_partition="call_context",
+            executable_byte=0x11,
+        )
+        for index in range(2)
+    ]))
+    for report, reported_order in zip(
+        reports, (" BREADTH_FIRST ", "Breadth_First"), strict=True
+    ):
+        report["summary"]["runtime_sweep"]["recovery_state_search"][
+            "order"
+        ] = reported_order
+
+    merged = merge_reports(reports)
+    assert merged["summary"]["runtime_sweep"]["recovery_state_search"][
+        "order"
+    ] == "breadth_first"
+
+
 def test_call_context_partition_keeps_first_chain_key_for_collapsed_state():
     from chain_keys import cut_keys, entry_id
 
@@ -466,6 +527,150 @@ def test_budget_stopped_write_site_merge_reuses_peer_cross_checks(
     assert summary["states_booted"] == 6
     assert summary["cross_checks_run"] == 6
     assert summary["cross_checks_passed"] == 6
+
+
+@pytest.mark.parametrize("order", ["best_first", "write_site"])
+def test_budget_stopped_dynamic_merge_reuses_peer_state_cross_check(order):
+    from merge_state_search import merge_reports
+
+    reports = [
+        model(
+            index,
+            limit=6,
+            count=2,
+            sample=1,
+            order=order,
+            vary_convergent_trace_sequence=6,
+        )
+        for index in range(2)
+    ]
+
+    merged = merge_reports(reports)
+    summary = merged["summary"]["runtime_sweep"]["recovery_state_search"]
+    assert merged["state_search_merge"]["stopped_shards"] == {
+        0: "max_new_states",
+        1: "max_new_states",
+    }
+    assert summary["stopped_reason"] == "max_new_states"
+    assert summary["states_booted"] == 6
+    assert summary["cross_checks_run"] >= 6
+    assert summary["cross_checks_passed"] == summary["cross_checks_run"]
+
+
+@pytest.mark.parametrize(
+    "order,stopped_reason",
+    [
+        ("breadth_first", "coverage_plateau"),
+        ("coverage_guided", "max_new_states"),
+        ("best_first", "max_new_states"),
+        ("write_site", "max_new_states"),
+    ],
+)
+def test_budget_stopped_merge_reuses_peer_state_cross_check_for_deeper_state(
+    order, stopped_reason
+):
+    from merge_state_search import RecordedSearch
+
+    check = {"matched": True, "source": "peer"}
+    search = object.__new__(RecordedSearch)
+    search.order = order
+    search.stops = {0: stopped_reason}
+    search.cross_check_every = 1
+    search.checks = {}
+    search.checks_by_state_cut = {}
+    search.checks_by_state = {"state": check}
+    search.summary = {
+        "states_booted": 2,
+        "cross_checks_run": 0,
+        "cross_checks_passed": 0,
+    }
+    chain = (
+        {"operation": "write", "operation_index": 0, "trace_sequence": 0},
+        {"operation": "write", "operation_index": 1, "trace_sequence": 1},
+        {"operation": "write", "operation_index": 1, "trace_sequence": 1},
+    )
+
+    assert search._maybe_cross_check(
+        "state", chain, 3, None, selection_ordinal=1
+    ) == check
+    assert search.summary["cross_checks_run"] == 1
+    assert search.summary["cross_checks_passed"] == 1
+
+
+@pytest.mark.parametrize(
+    "order,stopped_reason",
+    [
+        ("breadth_first", "coverage_plateau"),
+        ("coverage_guided", "max_new_states"),
+    ],
+)
+def test_budget_stopped_static_merge_reuses_peer_state_cut_cross_check(
+    order, stopped_reason
+):
+    from merge_state_search import RecordedSearch
+
+    check = {"matched": True, "source": "peer"}
+    search = object.__new__(RecordedSearch)
+    search.order = order
+    search.stops = {0: stopped_reason}
+    search.cross_check_every = 1
+    search.checks = {}
+    search.checks_by_state_cut = {("state", 1): check}
+    search.checks_by_state = {}
+    search.summary = {
+        "states_booted": 2,
+        "cross_checks_run": 0,
+        "cross_checks_passed": 0,
+    }
+    chain = (
+        {"operation": "write", "operation_index": 0, "trace_sequence": 0},
+        {"operation": "write", "operation_index": 1, "trace_sequence": 1},
+        {"operation": "write", "operation_index": 1, "trace_sequence": 1},
+    )
+
+    assert search._maybe_cross_check(
+        "state", chain, 3, None, selection_ordinal=1
+    ) == check
+
+
+@pytest.mark.parametrize(
+    "generation,stops,checks_by_state_cut",
+    [
+        (3, {}, {}),
+        (3, {}, {("state", 2): {"matched": True}}),
+        (2, {0: "max_new_states"}, {}),
+    ],
+)
+def test_peer_state_cross_check_fallback_preserves_strict_boundaries(
+    generation, stops, checks_by_state_cut
+):
+    from merge_state_search import RecordedSearch
+
+    search = object.__new__(RecordedSearch)
+    search.order = "breadth_first"
+    search.stops = stops
+    search.cross_check_every = 1
+    search.checks = {}
+    search.checks_by_state_cut = checks_by_state_cut
+    search.checks_by_state = {"state": {"matched": True}}
+    search.summary = {
+        "states_booted": 2,
+        "cross_checks_run": 0,
+        "cross_checks_passed": 0,
+    }
+    chain = tuple(
+        {
+            "operation": "write",
+            "operation_index": index,
+            "trace_sequence": index,
+        }
+        for index in range(generation)
+    )
+
+    with pytest.raises(ValueError, match="missing cross-check evidence"):
+        search._maybe_cross_check(
+            "state", chain, generation, None, selection_ordinal=1
+        )
 
 
 @pytest.mark.parametrize("count", [2, 4])

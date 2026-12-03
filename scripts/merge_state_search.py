@@ -146,6 +146,7 @@ class RecordedSearch(RecoveryStateExplorer):
         self.filters = {}
         self.terminal = {}
         self.checks = {}
+        self.checks_by_state = {}
         self.checks_by_state_cut = {}
         self.stops = {}
         self.incomplete_frontier = {}
@@ -156,7 +157,9 @@ class RecordedSearch(RecoveryStateExplorer):
         first_search_summary = reports[0]["summary"]["runtime_sweep"][
             "recovery_state_search"
         ]
-        order = first_search_summary.get("order", "breadth_first")
+        order = str(
+            first_search_summary.get("order") or "breadth_first"
+        ).strip().lower()
         if (
             self.shard_partition == "call_context"
             and order in ("coverage_guided", "best_first")
@@ -171,7 +174,10 @@ class RecordedSearch(RecoveryStateExplorer):
             other_summary = report["summary"]["runtime_sweep"][
                 "recovery_state_search"
             ]
-            if other_summary.get("order", "breadth_first") != order:
+            other_order = str(
+                other_summary.get("order") or "breadth_first"
+            ).strip().lower()
+            if other_order != order:
                 raise ValueError("shards disagree on order")
             if (
                 other_summary.get("max_boots_without_new_coverage")
@@ -316,6 +322,7 @@ class RecordedSearch(RecoveryStateExplorer):
                 cuts = chain.get("chain", chain)["cuts"]
                 self.record_check(part["shard_index"], chain_key(cuts), chain["cross_check"])
                 if cuts:
+                    self.checks_by_state.setdefault(identity, chain["cross_check"])
                     self.checks_by_state_cut[(identity, cuts[-1]["trace_sequence"])] = chain["cross_check"]
         if "shard_depth_excluded" in row:
             self.terminal[identity] = row["shard_depth_excluded"]
@@ -542,8 +549,12 @@ class RecordedSearch(RecoveryStateExplorer):
         ):
             return None
         check = self.checks.get(chain_key(chain))
-        if check is None and self.order in ("best_first", "write_site") and chain:
+        if check is None and chain and (
+            self.order in ("best_first", "write_site") or self.stops
+        ):
             check = self.checks_by_state_cut.get((state, chain[-1]["trace_sequence"]))
+        if check is None and generation > 2 and self.stops:
+            check = self.checks_by_state.get(state)
         if check is None:
             if "max_wall_time_s" not in self.stops.values():
                 raise ValueError(f"missing cross-check evidence for {chain_key(chain)}")
