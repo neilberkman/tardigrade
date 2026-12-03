@@ -326,6 +326,7 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
         self.assertEqual(search.first_cut_mode, "all")
         self.assertEqual(search.max_cuts, 2)
         self.assertEqual(search.max_new_states, 192)
+        self.assertEqual(search.max_wall_time_s, 1500)
         self.assertEqual(search.corpus.replay_shard, 0)
         self.assertEqual(search.corpus.seed_chains, ["w[19]", "w[61]"])
         self.assertTrue(search.corpus.error_on_regression)

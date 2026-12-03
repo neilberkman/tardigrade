@@ -16,9 +16,10 @@ The format follows [common-changelog](https://common-changelog.org/).
   #121749 and #122446 observations, including the header-initialization
   follow-up identified by its observed call chain; new, ambiguous, or moved
   findings fail the novelty policy and retain merged evidence. Each shard runs
-  to a 192-state bound, then a strict gate accepts the intentional incomplete
-  verdict only with complete first-cut coverage, clean cross-check and control
-  evidence, no corpus regressions, and no unclassified findings.
+  to a 192-state bound with a 25-minute wall ceiling, then a strict gate accepts
+  the intentional incomplete verdict only with complete first-cut coverage,
+  clean cross-check and control evidence, no corpus regressions, and no
+  unclassified findings.
 - Known-finding cut-chain positions can require an exact observed function and
   named call-chain members. The matcher requires complete canonical corpus-key
   evidence for every cut and rejects partial or malformed evidence.
