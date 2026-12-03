@@ -1773,6 +1773,9 @@ fault_sweep:
   mram_torn_word_overrides: # optional exact assignments; modes must be in the list
     e[0]: untouched
     program[17]: corrupted
+  require_judged_points_per_mode: true # optional fail-closed coverage gate
+expect:
+  findings_per_mode: true # or a list such as [untouched, corrupted]
 ```
 
 - A concrete campaign plan distributes each operation kind's selected cuts across the listed modes according to their weights. When enough cuts exist, every mode receives at least one program cut and one erase cut; assignments are interleaved rather than clustered. The complete kind-qualified plan is passed unchanged to every batch and worker, so sharding does not rebalance it.
@@ -1782,6 +1785,7 @@ fault_sweep:
 - The string form (`mram_torn_word: untouched`) keeps its existing meaning: one mode for every cut, no per-point draw, and no new result fields.
 - Every listed mode is validated as if it were set alone: `uncorrectable` anywhere in the list is rejected under `evaluation_mode: state`, `durability_model: writeback`, or a backend without uncorrectable read-fault support.
 - The drawn mode is recorded on every non-control fault point result as `mram_torn_word`, and carried into each categorized failure (`failures[]`) and `fault_evidence[]` entry of the sweep summary, so an issue point names the outcome that produced it. Points whose fault type does not use torn words (for example `bit_corruption`) still record the mode the backend held for that point.
+- `point_counts.kinds.<kind>.modes.<mode>` reports `planned`, `evaluated`, `judged`, and `findings` for list-form campaigns. `require_judged_points_per_mode: true` requires every listed mode to have a judged point for every requested point kind. `expect.findings_per_mode: true` requires a judged finding from every listed mode; a list restricts that requirement to the named modes. Failures name the missing mode and kind. These keys are opt-in, and the string form retains its prior counts and verdicts.
 - A `phase2_fault` point draws independently for its first and second cut, using each cut's own fault index. The first draw remains the top-level `mram_torn_word` for compatibility, and `phase2_fault.p1_mram_torn_word` plus `phase2_fault.p2_mram_torn_word` record both draws. Other compound points (`multi_fault` and cascading write/erase) continue to use the point's one drawn mode for all their cuts.
 - The profile loader passes the list to the sweep as the Robot variable `MRAM_TORN_WORD_CHOICES` (`mode:weight,...`), alongside `MRAM_TORN_WORD` (set to the first listed mode) and `MRAM_TORN_WORD_SEED`. Leaving `MRAM_TORN_WORD_CHOICES` empty runs single-mode.
 

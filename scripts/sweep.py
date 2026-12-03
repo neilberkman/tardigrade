@@ -2507,6 +2507,7 @@ def run_multi_component_sweep(
                 if fault_types_list is not None
                 else ["w"] * len(fault_points)
             ),
+            planned_torn_word_modes=component_plan.torn_word_modes,
         )
         per_component_data[comp_name] = {
             "calibrated_writes": comp_max_writes,

@@ -2902,6 +2902,7 @@ class FaultSweepConfig:
         "torn_word_overrides",
         "include_erase_fault_points",
         "require_planned_points_per_kind",
+        "require_judged_points_per_mode",
         "points",
         "trace_replay_cross_check_every",
         "_driver_functions",
@@ -2974,6 +2975,7 @@ class FaultSweepConfig:
         torn_word_overrides: Any = None,
         include_erase_fault_points: bool = False,
         require_planned_points_per_kind: bool = False,
+        require_judged_points_per_mode: bool = False,
         points: Optional[List[Tuple[int, str]]] = None,
         trace_replay_cross_check_every: int = 100,
         recovery_tracking_start_address: Optional[int] = None,
@@ -3325,6 +3327,7 @@ class FaultSweepConfig:
             )
         self.include_erase_fault_points = bool(include_erase_fault_points)
         self.require_planned_points_per_kind = bool(require_planned_points_per_kind)
+        self.require_judged_points_per_mode = bool(require_judged_points_per_mode)
         self.points = list(points) if points is not None else None
         if self.points and any(ft in ("interrupted_erase", "multi_sector_atomicity", "e", "a") for _, ft in self.points):
             self.include_erase_fault_points = True
@@ -3447,6 +3450,7 @@ class ExpectConfig:
         "allow_control_only_issues",
         "required_issue_reasons",
         "ignored_issue_fault_types",
+        "findings_per_mode",
     )
 
     def __init__(
@@ -3457,6 +3461,7 @@ class ExpectConfig:
         allow_control_only_issues: bool = False,
         required_issue_reasons: Optional[List[str]] = None,
         ignored_issue_fault_types: Optional[List[str]] = None,
+        findings_per_mode: Any = False,
         mode: str = "regression",
     ) -> None:
         if not isinstance(mode, str) or mode.strip().lower() not in EXPECTATION_MODES:
@@ -3483,6 +3488,28 @@ class ExpectConfig:
         self.allow_control_only_issues = allow_control_only_issues
         self.required_issue_reasons = required_issue_reasons or []
         self.ignored_issue_fault_types = ignored_issue_fault_types or []
+        if type(findings_per_mode) is bool:
+            self.findings_per_mode = findings_per_mode
+        elif isinstance(findings_per_mode, list):
+            normalized_modes: List[str] = []
+            for index, value in enumerate(findings_per_mode):
+                if not isinstance(value, str) or not value.strip():
+                    raise ProfileError(
+                        "expect.findings_per_mode[{}]: expected non-empty string".format(
+                            index
+                        )
+                    )
+                mode_name = value.strip().lower()
+                if mode_name in normalized_modes:
+                    raise ProfileError(
+                        "expect.findings_per_mode lists {!r} more than once".format(
+                            mode_name
+                        )
+                    )
+                normalized_modes.append(mode_name)
+            self.findings_per_mode = normalized_modes
+        else:
+            raise ProfileError("expect.findings_per_mode: expected boolean or list")
 
 
 class PreBootWrite:
@@ -4315,6 +4342,29 @@ class ProfileConfig:
             raise ProfileError("memory.flash_wear requires a runtime execute profile")
         self.state_fuzzer = state_fuzzer
         self.expect = expect
+        configured_torn_modes = [
+            mode
+            for mode, _weight in (
+                self.fault_sweep.mram_torn_word_choices
+                or self.fault_sweep.torn_word_choices
+            )
+        ]
+        requested_finding_modes = self.expect.findings_per_mode
+        if requested_finding_modes is True and not configured_torn_modes:
+            raise ProfileError(
+                "expect.findings_per_mode requires list-form mram_torn_word or torn_word"
+            )
+        if isinstance(requested_finding_modes, list):
+            unavailable_modes = sorted(
+                set(requested_finding_modes) - set(configured_torn_modes)
+            )
+            if unavailable_modes:
+                raise ProfileError(
+                    "expect.findings_per_mode names mode(s) not configured by the "
+                    "list-form torn-word campaign: {}".format(
+                        ", ".join(unavailable_modes)
+                    )
+                )
         self.profile_path = profile_path
         self.scenario = scenario
         self.update_trigger = update_trigger
@@ -4485,6 +4535,9 @@ class ProfileConfig:
                 ignored_issue_fault_types=eo.get(
                     "ignored_issue_fault_types",
                     self.expect.ignored_issue_fault_types,
+                ),
+                findings_per_mode=eo.get(
+                    "findings_per_mode", self.expect.findings_per_mode
                 ),
             )
         resolved = ProfileConfig(
@@ -7425,6 +7478,10 @@ def _parse_fault_sweep(
         require_planned_points_per_kind=_parse_bool(
             raw.get("require_planned_points_per_kind", False),
             "fault_sweep.require_planned_points_per_kind",
+        ),
+        require_judged_points_per_mode=_parse_bool(
+            raw.get("require_judged_points_per_mode", False),
+            "fault_sweep.require_judged_points_per_mode",
         ),
         points=_parse_fault_sweep_points(
             raw.get("points"),
@@ -10615,7 +10672,7 @@ _EXPECT_KEYS = frozenset(
     set(_EXPECT_BOOLEAN_FIELDS)
     | set(_EXPECT_LIST_FIELDS)
     | set(_EXPECT_STRING_FIELDS)
-    | {"control_outcome"}
+    | {"control_outcome", "findings_per_mode"}
 )
 
 
@@ -10697,6 +10754,35 @@ def _parse_expect_values(
                 )
             normalized.append(value.strip())
         parsed[field_name] = normalized
+
+    if "findings_per_mode" in raw:
+        value = raw["findings_per_mode"]
+        if type(value) is bool:
+            parsed["findings_per_mode"] = value
+        elif isinstance(value, list):
+            modes: List[str] = []
+            for index, mode in enumerate(value):
+                if not isinstance(mode, str) or not mode.strip():
+                    raise ProfileError(
+                        "{}.findings_per_mode[{}]: expected non-empty string".format(
+                            context, index
+                        )
+                    )
+                normalized_mode = mode.strip().lower()
+                if normalized_mode in modes:
+                    raise ProfileError(
+                        "{}.findings_per_mode lists {!r} more than once".format(
+                            context, normalized_mode
+                        )
+                    )
+                modes.append(normalized_mode)
+            parsed["findings_per_mode"] = modes
+        else:
+            raise ProfileError(
+                "{}.findings_per_mode: expected boolean or list".format(context)
+            )
+    elif not partial:
+        parsed["findings_per_mode"] = False
 
     return parsed
 
@@ -11904,6 +11990,7 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "torn_word_overrides",
         "include_erase_fault_points",
         "require_planned_points_per_kind",
+        "require_judged_points_per_mode",
         "points",
         "trace_replay_cross_check_every",
         "driver_functions",

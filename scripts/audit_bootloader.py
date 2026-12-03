@@ -3562,6 +3562,7 @@ def _main_single() -> int:
             expected_fault_points=len(fault_points),
             expected_control_points=0 if args.no_control else 1,
             planned_fault_types=planned_fault_types,
+            planned_torn_word_modes=planned_torn_word_modes,
             calibration_point_coverage=calibration_point_coverage,
             repo_root=repo_root,
         )
@@ -3843,6 +3844,7 @@ def _main_single() -> int:
                 "should_find_issues": profile.expect.should_find_issues,
                 "mode": profile.expect.mode,
                 "control_outcome": profile.expect.control_outcome,
+                "findings_per_mode": profile.expect.findings_per_mode,
             },
             "boundary_campaign": (
                 {
@@ -3870,6 +3872,20 @@ def _main_single() -> int:
             },
             "authorization_review_analysis": authorization_review_analysis,
             "image_loads": _observed_image_loads(sweep_results),
+            "runtime_sweep_plan": [
+                {
+                    "fault_at": int(point),
+                    "fault_type": str(fault_type),
+                    "torn_word_mode": (
+                        planned_torn_word_modes[index]
+                        if planned_torn_word_modes is not None
+                        else None
+                    ),
+                }
+                for index, (point, fault_type) in enumerate(
+                    zip(fault_points, planned_fault_types)
+                )
+            ],
             "runtime_sweep_results": sweep_results,
             "execution": {
                 "run_utc": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
@@ -3891,10 +3907,23 @@ def _main_single() -> int:
                         "require_complete_state_search": bool(
                             args.require_complete_state_search
                         ),
+                        "mram_torn_word_choices": [
+                            list(item)
+                            for item in profile.fault_sweep.mram_torn_word_choices
+                        ],
+                        "torn_word_choices": [
+                            list(item) for item in profile.fault_sweep.torn_word_choices
+                        ],
+                        "require_judged_points_per_mode": bool(
+                            profile.fault_sweep.require_judged_points_per_mode
+                        ),
                         "page_size": profile.memory.page_size,
                         "slots": {name: {"base": slot.base, "size": slot.size}
                                   for name, slot in profile.memory.slots.items()},
                         "planned_fault_types": planned_fault_types,
+                        "planned_torn_word_modes": list(
+                            planned_torn_word_modes or ()
+                        ),
                         "calibration_point_coverage": calibration_point_coverage,
                         "total_writes": max_writes,
                         **_known_finding_report_context(profile),

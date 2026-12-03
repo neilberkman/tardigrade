@@ -45,6 +45,55 @@ def _result_identity(row: Dict[str, Any]) -> Tuple[Any, ...]:
     return ("row", json.dumps(row, sort_keys=True, separators=(",", ":")))
 
 
+def _result_torn_word_mode(row: Dict[str, Any]) -> Optional[str]:
+    value = row.get("mram_torn_word")
+    if value is None:
+        value = row.get("torn_word")
+    if value is None and isinstance(row.get("signals"), dict):
+        signals = row["signals"]
+        value = signals.get("mram_torn_word_mode", signals.get("torn_word_mode"))
+    text = str(value or "").strip().lower()
+    return text or None
+
+
+def _runtime_sweep_plan(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    raw_plan = payload.get("runtime_sweep_plan")
+    if raw_plan is None:
+        return [
+            {
+                "fault_at": int(row.get("fault_at", row.get("fault_point"))),
+                "fault_type": str(
+                    row.get("fault_requested_type") or row.get("fault_type") or "w"
+                ),
+                "torn_word_mode": _result_torn_word_mode(row),
+            }
+            for row in payload.get("runtime_sweep_results", [])
+            if isinstance(row, dict) and not row.get("is_control", False)
+        ]
+    if not isinstance(raw_plan, list):
+        raise ValueError("runtime_sweep_plan must be a list")
+    plan: List[Dict[str, Any]] = []
+    for entry in raw_plan:
+        if not isinstance(entry, dict):
+            raise ValueError("runtime_sweep_plan entries must be mappings")
+        point = entry.get("fault_at", entry.get("fault_point"))
+        if point is None or entry.get("fault_type") is None:
+            raise ValueError(
+                "runtime_sweep_plan entries require fault_at and fault_type"
+            )
+        mode = entry.get("torn_word_mode")
+        plan.append(
+            {
+                "fault_at": int(point),
+                "fault_type": str(entry["fault_type"]),
+                "torn_word_mode": (
+                    str(mode).strip().lower() if mode is not None else None
+                ),
+            }
+        )
+    return plan
+
+
 def _load_profile_if_present(profile_path: Optional[str]) -> Optional[ProfileConfig]:
     if not profile_path:
         return None
@@ -97,6 +146,18 @@ def merge_runtime_sweep_payloads(
                 continue
             merged_results.append(row)
 
+    merged_plan_by_identity: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+    for payload in payloads:
+        for entry in _runtime_sweep_plan(payload):
+            identity = _result_identity(entry)
+            previous = merged_plan_by_identity.get(identity)
+            if previous is not None and previous != entry:
+                raise ValueError(
+                    "conflicting runtime_sweep_plan entries for {}".format(identity)
+                )
+            merged_plan_by_identity[identity] = entry
+    merged_plan = sorted(merged_plan_by_identity.values(), key=_result_sort_key)
+
     merged_results.sort(key=_result_sort_key)
     ordered_results = ([control_row] if control_row is not None else []) + merged_results
 
@@ -120,10 +181,13 @@ def merge_runtime_sweep_payloads(
         ordered_results,
         total_writes=calibrated_writes,
         profile=profile,
-        expected_fault_points=len(merged_results),
+        expected_fault_points=len(merged_plan),
         planned_fault_types=[
-            str(result.get("fault_requested_type") or result.get("fault_type") or "w")
-            for result in merged_results
+            str(entry["fault_type"])
+            for entry in merged_plan
+        ],
+        planned_torn_word_modes=[
+            entry.get("torn_word_mode") for entry in merged_plan
         ],
         calibration_point_coverage=calibration_cov,
         expected_outcome_override=(
@@ -146,9 +210,9 @@ def merge_runtime_sweep_payloads(
         "calibrated_writes": calibrated_writes,
         "calibrated_erases": calibrated_erases,
         "setup_writes": max(int(payload.get("setup_writes") or 0) for payload in payloads),
-        "fault_points_tested": len(merged_results),
+        "fault_points_tested": len(merged_plan),
         "fault_points_tested_scope": (
-            "returned main-runtime fault records merged across slices; excludes "
+            "requested main-runtime plan entries merged across slices; excludes "
             "the clean control and follow-on campaigns"
         ),
         "quick": any(bool(payload.get("quick")) for payload in payloads),
@@ -160,6 +224,7 @@ def merge_runtime_sweep_payloads(
         "expect": first_expect,
         "security_policy": first.get("security_policy"),
         "rc_injection_config": first_rc_injection_config,
+        "runtime_sweep_plan": merged_plan,
         "runtime_sweep_results": ordered_results,
         "execution": {
             "run_utc": dt.datetime.now(dt.timezone.utc)

@@ -89,6 +89,63 @@ def test_merge_runtime_sweep_payloads_dedupes_duplicate_fault_rows() -> None:
     assert non_control == [row]
 
 
+def test_merge_preserves_planned_mode_for_missing_slice_result() -> None:
+    profile = (
+        Path(__file__).resolve().parent
+        / "fixtures/mram_tracker_plain_name/profile_modes.yaml"
+    )
+    payload_a = _base_payload()
+    payload_a["profile_path"] = str(profile)
+    payload_a["runtime_sweep_plan"] = [
+        {"fault_at": 0, "fault_type": "w", "torn_word_mode": "untouched"},
+        {"fault_at": 1, "fault_type": "w", "torn_word_mode": "programmed"},
+    ]
+    payload_a["runtime_sweep_results"] = [
+        {
+            "fault_at": 0,
+            "fault_type": "w",
+            "fault_injected": True,
+            "status": "cut_and_judged",
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "mram_torn_word": "untouched",
+        }
+    ]
+    payload_b = _base_payload()
+    payload_b["profile_path"] = str(profile)
+    payload_b["runtime_sweep_plan"] = [
+        {"fault_at": 2, "fault_type": "w", "torn_word_mode": "uncorrectable"}
+    ]
+    payload_b["runtime_sweep_results"] = [
+        {
+            "fault_at": 2,
+            "fault_type": "w",
+            "fault_injected": True,
+            "status": "cut_and_judged",
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "mram_torn_word": "uncorrectable",
+        }
+    ]
+
+    merged = merge_runtime_sweep_payloads([payload_a, payload_b])
+
+    row = merged["summary"]["runtime_sweep"]["point_counts"]["kinds"][
+        "single_cut_program"
+    ]
+    assert merged["fault_points_tested"] == 3
+    assert sum(mode["planned"] for mode in row["modes"].values()) == 3
+    assert row["modes"]["programmed"] == {
+        "planned": 1,
+        "evaluated": 0,
+        "judged": 0,
+        "findings": 0,
+    }
+    assert not merged["summary"]["runtime_sweep"]["campaign_integrity"][
+        "complete"
+    ]
+
+
 def test_merge_runtime_sweep_payloads_preserves_explicit_target_source() -> None:
     payload_a = _base_payload()
     payload_b = _base_payload()

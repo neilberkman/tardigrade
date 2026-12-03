@@ -734,6 +734,35 @@ def render_point_counts_panel(payload: Dict[str, Any]) -> str:
     if not rows:
         rows.append("<tr><td colspan='11'>No requested or returned points.</td></tr>")
 
+    mode_rows = []
+    for row in point_count_rows(block):
+        for mode, mode_counts in (row.get("modes") or {}).items():
+            if not any(
+                _as_int(mode_counts.get(field))
+                for field in ("planned", "evaluated", "judged", "findings")
+            ):
+                continue
+            mode_rows.append(
+                "<tr>"
+                f"<td>{html.escape(str(row['label']))}</td>"
+                f"<td>{html.escape(str(mode))}</td>"
+                f"<td>{_as_int(mode_counts.get('planned'))}</td>"
+                f"<td>{_as_int(mode_counts.get('evaluated'))}</td>"
+                f"<td>{_as_int(mode_counts.get('judged'))}</td>"
+                f"<td>{_as_int(mode_counts.get('findings'))}</td>"
+                "</tr>"
+            )
+    mode_table = ""
+    if mode_rows:
+        mode_table = (
+            "<div class='telemetry-heading'><span>point counts by torn-word mode</span>"
+            "<code>planned / evaluated / judged / findings</code></div>"
+            "<div class='table-wrap'><table><thead><tr>"
+            "<th>Kind</th><th>Mode</th><th>Planned</th><th>Evaluated</th>"
+            "<th>Judged</th><th>Findings</th>"
+            "</tr></thead><tbody>" + "".join(mode_rows) + "</tbody></table></div>"
+        )
+
     cross_checks = block.get("trace_replay_cross_checks") or {}
     cross_check_row = (
         "<tr>"
@@ -802,6 +831,7 @@ def render_point_counts_panel(payload: Dict[str, Any]) -> str:
         "<th>Skipped</th><th>Infrastructure error</th><th>Timeout</th>"
         "<th>Reused</th><th>Missing</th><th>Issues</th><th>Skip reasons</th>"
         "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
+        f"{mode_table}"
         "<div class='telemetry-heading'><span>trace replay cross-checks</span>"
         "<code>separate from fault-point counts</code></div>"
         "<div class='table-wrap'><table><thead><tr>"

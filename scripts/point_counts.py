@@ -64,6 +64,7 @@ _COUNT_FIELDS = (
     "issues",
 )
 _TRACE_REPLAY_CROSS_CHECK_FIELDS = ("run", "passed", "failed")
+_MODE_COUNT_FIELDS = ("planned", "evaluated", "judged", "findings")
 
 
 def _base_code(value: Any) -> str:
@@ -77,6 +78,30 @@ def _new_kind(kind: str) -> Dict[str, Any]:
         "skip_reasons": {},
     }
     return row
+
+
+def _new_mode_row() -> Dict[str, int]:
+    return {field: 0 for field in _MODE_COUNT_FIELDS}
+
+
+def _configured_torn_word_modes(profile: Any) -> List[str]:
+    fault_sweep = getattr(profile, "fault_sweep", None)
+    choices = (
+        getattr(fault_sweep, "mram_torn_word_choices", ())
+        or getattr(fault_sweep, "torn_word_choices", ())
+    )
+    return [str(mode) for mode, _weight in choices]
+
+
+def _result_torn_word_mode(result: Mapping[str, Any]) -> Optional[str]:
+    value = result.get("mram_torn_word")
+    if value is None:
+        value = result.get("torn_word")
+    if value is None and isinstance(result.get("signals"), Mapping):
+        signals = result["signals"]
+        value = signals.get("mram_torn_word_mode", signals.get("torn_word_mode"))
+    text = str(value or "").strip().lower()
+    return text or None
 
 
 def _new_counts() -> Dict[str, Any]:
@@ -1113,6 +1138,7 @@ def build_point_counts(
     results: Iterable[Mapping[str, Any]],
     *,
     planned_fault_types: Optional[Sequence[Any]] = None,
+    planned_torn_word_modes: Optional[Sequence[Optional[str]]] = None,
     expected_fault_points: Optional[int] = None,
     expected_control_points: int = 1,
     profile: Any = None,
@@ -1124,6 +1150,13 @@ def build_point_counts(
     result_list: List[Mapping[str, Any]] = list(results)
     counts = _new_counts()
     counts["kinds"]["control"]["requested"] = max(0, int(expected_control_points))
+    configured_modes = _configured_torn_word_modes(profile)
+    if configured_modes:
+        counts["configured_modes"] = list(configured_modes)
+        for row in counts["kinds"].values():
+            row["modes"] = {
+                mode: _new_mode_row() for mode in configured_modes
+            }
 
     state_search_wire_request = False
     observed_phase2_selections = {
@@ -1138,7 +1171,14 @@ def build_point_counts(
         else None
     )
     if planned_fault_types is not None:
-        for fault_type in planned_fault_types:
+        if (
+            planned_torn_word_modes is not None
+            and len(planned_torn_word_modes) != len(planned_fault_types)
+        ):
+            raise ValueError(
+                "planned_torn_word_modes must align with planned_fault_types"
+            )
+        for plan_index, fault_type in enumerate(planned_fault_types):
             if _base_code(fault_type) == "rs":
                 state_search_wire_request = True
                 continue
@@ -1148,6 +1188,23 @@ def build_point_counts(
                 phase2_selection=planned_phase2_selection,
             )
             counts["kinds"][kind]["requested"] += 1
+            if planned_torn_word_modes is not None:
+                planned_mode = planned_torn_word_modes[plan_index]
+                mode_row = (counts["kinds"][kind].get("modes") or {}).get(
+                    planned_mode
+                )
+                if (
+                    planned_mode is not None
+                    and configured_modes
+                    and mode_row is None
+                ):
+                    raise ValueError(
+                        "planned torn-word mode {!r} is not configured".format(
+                            planned_mode
+                        )
+                    )
+                if mode_row is not None:
+                    mode_row["planned"] += 1
     elif expected_fault_points is not None:
         # Result-derived kinds preserve exact accounting for returned records.
         # Any missing planner records remain explicit under ``other``.
@@ -1173,6 +1230,14 @@ def build_point_counts(
         kind = classify_point_kind(result, profile)
         row = counts["kinds"][kind]
         row["run"] += 1
+        mode = (
+            _result_torn_word_mode(result)
+            if not result.get("is_control")
+            else None
+        )
+        mode_row = (row.get("modes") or {}).get(mode) if mode is not None else None
+        if mode_row is not None and planned_torn_word_modes is None:
+            mode_row["planned"] += 1
         infra = result_is_infrastructure_error(result)
         timeout = result_is_timeout(result)
         skipped = _is_skipped(result)
@@ -1193,8 +1258,23 @@ def build_point_counts(
             if bool(result.get("is_control")) or result.get("fault_injected") is True:
                 row["evaluated"] += 1
                 evaluated = True
-        if evaluated and issue_predicate is not None and issue_predicate(result):
+        judged = bool(
+            evaluated
+            and str(result.get("status") or "cut_and_judged").strip().lower()
+            == "cut_and_judged"
+        )
+        if mode_row is not None and evaluated:
+            mode_row["evaluated"] += 1
+        if mode_row is not None and judged:
+            mode_row["judged"] += 1
+        has_issue = bool(
+            evaluated and issue_predicate is not None and issue_predicate(result)
+        )
+        finding = bool(judged and has_issue)
+        if has_issue:
             row["issues"] += 1
+        if mode_row is not None and finding:
+            mode_row["findings"] += 1
 
     state_results = [
         result
@@ -1289,6 +1369,18 @@ def merge_point_counts(*blocks: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
                     target["skip_reasons"][str(reason)] = (
                         target["skip_reasons"].get(str(reason), 0) + int(value or 0)
                     )
+                for mode, mode_counts in (source.get("modes") or {}).items():
+                    if not isinstance(mode_counts, Mapping):
+                        continue
+                    mode_target = target.setdefault("modes", {}).setdefault(
+                        str(mode), _new_mode_row()
+                    )
+                    for field in _MODE_COUNT_FIELDS:
+                        mode_target[field] += int(mode_counts.get(field, 0) or 0)
+        for mode in block.get("configured_modes") or ():
+            mode_name = str(mode)
+            if mode_name not in merged.setdefault("configured_modes", []):
+                merged["configured_modes"].append(mode_name)
         calibration = block.get("calibration")
         if not calibration_set and isinstance(calibration, Mapping):
             if any(
@@ -1411,6 +1503,21 @@ def render_point_counts_text(block: Mapping[str, Any]) -> str:
                 for reason, count in sorted(row["skip_reasons"].items())
             )
             lines.append("    skipped by reason: {}".format(reasons))
+        for mode, mode_counts in (row.get("modes") or {}).items():
+            if any(
+                int(mode_counts.get(field, 0) or 0)
+                for field in _MODE_COUNT_FIELDS
+            ):
+                lines.append(
+                    "    mode {} (planned / evaluated / judged / findings): "
+                    "{} / {} / {} / {}".format(
+                        mode,
+                        *[
+                            int(mode_counts.get(field, 0) or 0)
+                            for field in _MODE_COUNT_FIELDS
+                        ],
+                    )
+                )
     cross_checks = block.get("trace_replay_cross_checks") or {}
     lines.append(
         "Trace replay cross-checks (run / passed / failed): "
@@ -1531,6 +1638,35 @@ def render_point_counts_markdown(block: Mapping[str, Any]) -> str:
             lines.append(
                 "| ↳ zero planned points for requested kind |  |  |  |  |  |  |  |  |  |"
             )
+    mode_rows = []
+    for row in rows:
+        for mode, mode_counts in (row.get("modes") or {}).items():
+            if not any(
+                int(mode_counts.get(field, 0) or 0)
+                for field in _MODE_COUNT_FIELDS
+            ):
+                continue
+            mode_rows.append(
+                "| {} | {} | {} | {} | {} | {} |".format(
+                    str(row["label"]).replace("|", "\\|"),
+                    str(mode).replace("|", "\\|"),
+                    *[
+                        int(mode_counts.get(field, 0) or 0)
+                        for field in _MODE_COUNT_FIELDS
+                    ],
+                )
+            )
+    if mode_rows:
+        lines.extend(
+            [
+                "",
+                "### Point counts by torn-word mode",
+                "",
+                "| Kind | Mode | Planned | Evaluated | Judged | Findings |",
+                "| --- | --- | ---: | ---: | ---: | ---: |",
+                *mode_rows,
+            ]
+        )
     cross_checks = block.get("trace_replay_cross_checks") or {}
     lines.extend(
         [

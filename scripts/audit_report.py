@@ -55,7 +55,7 @@ from fault_types import (
     operation_kind_for_fault_type,
 )
 from profile_loader import ProfileConfig
-from point_counts import build_point_counts
+from point_counts import build_point_counts, requested_point_kinds_for_profile
 from read_fault_translation import (
     ReadFaultStats,
     cpu_path_capability_warning,
@@ -2013,6 +2013,7 @@ def summarize_runtime_sweep(
     expected_outcome_override: Optional[str] = None,
     rc_injection_config_override: Optional[Dict[str, Any]] = None,
     planned_fault_types: Optional[List[str]] = None,
+    planned_torn_word_modes: Optional[List[Optional[str]]] = None,
     calibration_point_coverage: Optional[Dict[str, Dict[str, Any]]] = None,
     recovery_coverage_scope: Optional[Dict[str, Any]] = None,
     repo_root: Optional[Path] = None,
@@ -2989,6 +2990,7 @@ def summarize_runtime_sweep(
     summary["point_counts"] = build_point_counts(
         results,
         planned_fault_types=planned_fault_types,
+        planned_torn_word_modes=planned_torn_word_modes,
         expected_fault_points=planned_fault_points,
         expected_control_points=expected_control_points,
         profile=profile,
@@ -3023,6 +3025,69 @@ def summarize_runtime_sweep(
             summary["campaign_complete"] = False
             summary["campaign_integrity"]["complete"] = False
             summary["campaign_integrity"]["zero_point_fault_kinds"] = zero_point_kinds
+
+    configured_modes = list(summary["point_counts"].get("configured_modes") or [])
+    if configured_modes and profile is not None:
+        requested_kinds = requested_point_kinds_for_profile(profile)["kinds"]
+        coverage_failures = []
+        if bool(
+            getattr(
+                getattr(profile, "fault_sweep", None),
+                "require_judged_points_per_mode",
+                False,
+            )
+        ):
+            for mode in configured_modes:
+                for kind in requested_kinds:
+                    kind_row = summary["point_counts"]["kinds"].get(kind) or {}
+                    mode_row = (kind_row.get("modes") or {}).get(mode) or {}
+                    if int(mode_row.get("judged", 0) or 0) == 0:
+                        coverage_failures.append(
+                            {
+                                "mode": mode,
+                                "kind": kind,
+                                "label": kind_row.get("label", kind),
+                            }
+                        )
+        if coverage_failures:
+            detail = ", ".join(
+                "{} / {}".format(item["mode"], item["label"])
+                for item in coverage_failures
+            )
+            summary["per_mode_coverage_failures"] = coverage_failures
+            summary["per_mode_coverage_error"] = (
+                "torn-word mode(s) have no judged point for a requested kind: "
+                + detail
+            )
+            summary["campaign_complete"] = False
+            summary["campaign_integrity"]["complete"] = False
+
+        findings_policy = getattr(profile.expect, "findings_per_mode", False)
+        finding_modes = (
+            configured_modes
+            if findings_policy is True
+            else list(findings_policy or [])
+        )
+        finding_failures = []
+        for mode in finding_modes:
+            findings = sum(
+                int(
+                    ((row.get("modes") or {}).get(mode) or {}).get(
+                        "findings", 0
+                    )
+                    or 0
+                )
+                for row in summary["point_counts"]["kinds"].values()
+            )
+            if findings == 0:
+                finding_failures.append(mode)
+        if finding_failures:
+            summary["per_mode_finding_failures"] = finding_failures
+            summary["per_mode_findings_error"] = (
+                "expected judged findings for torn-word mode(s): {}".format(
+                    ", ".join(finding_failures)
+                )
+            )
 
     resolved_cov_scope = recovery_coverage_scope
     if resolved_cov_scope is None and profile is not None:
@@ -3154,6 +3219,9 @@ def _campaign_integrity_gate_reason(
     zero_kind_error = sweep_summary.get("zero_point_fault_kind_error")
     if isinstance(zero_kind_error, str) and zero_kind_error.strip():
         return zero_kind_error.strip()
+    per_mode_error = sweep_summary.get("per_mode_coverage_error")
+    if isinstance(per_mode_error, str) and per_mode_error.strip():
+        return per_mode_error.strip()
 
     requested = int(integrity.get("requested", 0) or 0)
     returned = int(integrity.get("returned", requested) or 0)
@@ -3409,6 +3477,8 @@ def compute_verdict(
         )
     elif partial_staging_integrity_reason:
         verdict = "FAIL \u2014 {}".format(partial_staging_integrity_reason)
+    elif sweep_summary.get("per_mode_findings_error"):
+        verdict = "FAIL \u2014 {}".format(sweep_summary["per_mode_findings_error"])
     elif control_only_issue and not found_issues:
         verdict = "PASS \u2014 control exhibits expected {}".format(control_outcome)
     elif control_issue_count:

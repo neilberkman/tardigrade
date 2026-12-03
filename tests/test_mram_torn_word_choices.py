@@ -16,8 +16,14 @@ RUNTIME = SCRIPTS / "run_runtime_fault_sweep.py"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from audit_report import summarize_runtime_sweep  # noqa: E402
+from audit_report import compute_verdict, summarize_runtime_sweep  # noqa: E402
+from point_counts import (  # noqa: E402
+    merge_point_counts,
+    render_point_counts_markdown,
+    render_point_counts_text,
+)
 from profile_loader import ProfileError, load_profile  # noqa: E402
+from render_results_html import render_point_counts_panel  # noqa: E402
 
 
 def _runtime_functions(*names: str, globals_dict=None):
@@ -400,3 +406,157 @@ def test_single_mode_issue_points_have_no_torn_word_field(tmp_path: Path) -> Non
         expected_control_points=0,
     )
     assert "mram_torn_word" not in summary["failures"][0]
+
+
+def _mode_policy_profile(
+    tmp_path: Path,
+    *,
+    require_judged: bool = False,
+    findings_per_mode: str | None = None,
+):
+    path = _write_profile(
+        tmp_path,
+        "  evaluation_mode: execute\n"
+        "  fault_types: [power_loss, interrupted_erase]\n"
+        "  include_erase_fault_points: true\n"
+        "  require_judged_points_per_mode: {}\n".format(
+            "true" if require_judged else "false"
+        )
+        + "  mram_torn_word: [untouched, programmed, uncorrectable]\n",
+    )
+    if findings_per_mode is not None:
+        path.write_text(
+            path.read_text(encoding="utf-8")
+            + "expect:\n  findings_per_mode: {}\n".format(findings_per_mode),
+            encoding="utf-8",
+        )
+    return load_profile(path, strict=True)
+
+
+def _mode_result(mode: str, operation: str, outcome: str = "success", **extra):
+    return {
+        "fault_at": extra.pop("fault_at", 0),
+        "fault_type": "e" if operation == "erase" else "w",
+        "operation_kind": operation,
+        "fault_injected": True,
+        "boot_outcome": outcome,
+        "boot_slot": "exec" if outcome == "success" else None,
+        "status": "cut_and_judged",
+        "mram_torn_word": mode,
+        "signals": {},
+        **extra,
+    }
+
+
+def test_per_mode_counts_and_judged_coverage_fail_closed(tmp_path: Path) -> None:
+    profile = _mode_policy_profile(tmp_path, require_judged=True)
+    results = []
+    planned = []
+    for operation in ("program", "erase"):
+        for index, mode in enumerate(("untouched", "programmed", "uncorrectable")):
+            row = _mode_result(mode, operation, fault_at=index)
+            if operation == "erase" and mode == "uncorrectable":
+                row.update(
+                    status="infrastructure_failure",
+                    infrastructure_error=True,
+                    error_kind="invariant_evaluation_error",
+                    boot_outcome="infra_error",
+                )
+            results.append(row)
+            planned.append("e" if operation == "erase" else "w")
+
+    summary = summarize_runtime_sweep(
+        results,
+        profile=profile,
+        expected_fault_points=len(results),
+        expected_control_points=0,
+        planned_fault_types=planned,
+    )
+
+    assert "uncorrectable / single-cut erase" in summary["per_mode_coverage_error"]
+    assert "programmed / single-cut erase" not in summary["per_mode_coverage_error"]
+    assert "uncorrectable" in compute_verdict(summary, profile.expect)
+    for kind in ("single_cut_program", "single_cut_erase"):
+        row = summary["point_counts"]["kinds"][kind]
+        assert sum(
+            item["planned"] for item in row["modes"].values()
+        ) == row["requested"]
+        assert sum(
+            item["evaluated"] for item in row["modes"].values()
+        ) == row["evaluated"]
+        assert sum(
+            item["findings"] for item in row["modes"].values()
+        ) == row["issues"]
+
+    merged = merge_point_counts(summary["point_counts"])
+    assert merged["kinds"]["single_cut_erase"]["modes"]["uncorrectable"][
+        "planned"
+    ] == 1
+    assert "mode uncorrectable" in render_point_counts_text(merged)
+    assert "Point counts by torn-word mode" in render_point_counts_markdown(merged)
+    assert "point counts by torn-word mode" in render_point_counts_panel(
+        {"summary": {"runtime_sweep": {"point_counts": merged}}}
+    )
+
+
+def test_findings_can_be_required_for_every_or_selected_mode(tmp_path: Path) -> None:
+    all_profile = _mode_policy_profile(tmp_path, findings_per_mode="true")
+    results = [
+        _mode_result("untouched", "program", "hard_fault", fault_at=0),
+        _mode_result("programmed", "program", fault_at=1),
+        _mode_result("uncorrectable", "program", fault_at=2),
+    ]
+    summary = summarize_runtime_sweep(
+        results,
+        profile=all_profile,
+        expected_fault_points=3,
+        expected_control_points=0,
+        planned_fault_types=["w", "w", "w"],
+    )
+    verdict = compute_verdict(summary, all_profile.expect)
+    assert "programmed" in verdict and "uncorrectable" in verdict
+
+    selected_profile = _mode_policy_profile(
+        tmp_path, findings_per_mode="[untouched]"
+    )
+    selected_summary = summarize_runtime_sweep(
+        results,
+        profile=selected_profile,
+        expected_fault_points=3,
+        expected_control_points=0,
+        planned_fault_types=["w", "w", "w"],
+    )
+    assert "per_mode_findings_error" not in selected_summary
+
+
+def test_missing_result_keeps_planned_mode_accounting(tmp_path: Path) -> None:
+    profile = _mode_policy_profile(tmp_path)
+    profile.fault_sweep.require_judged_points_per_mode = True
+    results = [
+        _mode_result("untouched", "program", fault_at=0),
+        _mode_result("uncorrectable", "program", fault_at=2),
+    ]
+
+    summary = summarize_runtime_sweep(
+        results,
+        profile=profile,
+        expected_fault_points=3,
+        expected_control_points=0,
+        planned_fault_types=["w", "w", "w"],
+        planned_torn_word_modes=[
+            "untouched",
+            "programmed",
+            "uncorrectable",
+        ],
+    )
+
+    row = summary["point_counts"]["kinds"]["single_cut_program"]
+    assert row["requested"] == 3
+    assert sum(item["planned"] for item in row["modes"].values()) == 3
+    assert row["modes"]["programmed"] == {
+        "planned": 1,
+        "evaluated": 0,
+        "judged": 0,
+        "findings": 0,
+    }
+    assert "programmed / single-cut program" in summary["per_mode_coverage_error"]

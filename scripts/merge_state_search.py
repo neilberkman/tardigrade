@@ -706,16 +706,29 @@ def merge_reports(reports):
             and region.get("end") is not None
         ],
     )
+    fault_sweep_fields = {
+        "mram_torn_word_choices": tuple(
+            tuple(item) for item in context.get("mram_torn_word_choices") or ()
+        ),
+        "torn_word_choices": tuple(
+            tuple(item) for item in context.get("torn_word_choices") or ()
+        ),
+        "require_judged_points_per_mode": bool(
+            context.get("require_judged_points_per_mode", False)
+        ),
+    }
     if isinstance(context.get("recovery_coverage_scope"), dict):
-        profile_ns.fault_sweep = SimpleNamespace(
-            recovery_coverage=SimpleNamespace(
-                enabled=True,
-                scope=context["recovery_coverage_scope"],
-            )
+        fault_sweep_fields["recovery_coverage"] = SimpleNamespace(
+            enabled=True,
+            scope=context["recovery_coverage_scope"],
         )
+    profile_ns.fault_sweep = SimpleNamespace(**fault_sweep_fields)
     sweep = summarize_runtime_sweep(
         rows, total_writes=context["total_writes"], profile=profile_ns,
         planned_fault_types=context["planned_fault_types"],
+        planned_torn_word_modes=(
+            list(context.get("planned_torn_word_modes") or ()) or None
+        ),
         expected_fault_points=first["fault_points_tested"],
         expected_control_points=first_sweep["campaign_integrity"]["expected_control_points"],
         expected_outcome_override=expect.control_outcome,

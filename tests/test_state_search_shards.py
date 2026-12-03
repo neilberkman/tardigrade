@@ -1073,6 +1073,29 @@ def test_one_runner_wall_limit_makes_union_incomplete():
     assert sweep["recovery_state_search"]["states_excluded_by_wall_time"] == 3
 
 
+def test_shard_merge_preserves_planned_torn_word_modes():
+    from merge_state_search import merge_reports
+
+    reports = [model(i) for i in range(4)]
+    for report in reports:
+        context = report["state_search_shard"]["report_context"]
+        context["mram_torn_word_choices"] = [
+            ["untouched", 1],
+            ["programmed", 1],
+        ]
+        context["planned_fault_types"] = ["w", "w"]
+        context["planned_torn_word_modes"] = ["untouched", "programmed"]
+
+    merged = merge_reports(reports)
+
+    row = merged["summary"]["runtime_sweep"]["point_counts"]["kinds"][
+        "single_cut_program"
+    ]
+    assert row["requested"] == 2
+    assert row["modes"]["untouched"]["planned"] == 1
+    assert row["modes"]["programmed"]["planned"] == 1
+
+
 def test_complete_search_policy_is_reapplied_to_merged_shards():
     from merge_state_search import merge_reports
 
