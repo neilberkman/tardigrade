@@ -125,6 +125,12 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Changed
 
+- NuttX nxboot power-loss campaigns now sample the calibrated program and
+  erase plan with `--max-cuts` instead of deriving a stride from a fixed write
+  estimate. All NuttX canaries record the tested revision, retain isolated run
+  artifacts, and enforce their existing 900-second point budget through the
+  runner; bit-corruption and instruction-skip legs retain their selector-specific
+  stride behavior.
 - Report mapping validation requires `fastjsonschema==2.21.2`. Update existing
   environments with `python -m pip install -r requirements.txt`.
 - Remove the license-certification CI check and its per-file source inventory.

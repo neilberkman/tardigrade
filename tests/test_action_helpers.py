@@ -570,6 +570,40 @@ class TestActionSourceBoundaries(unittest.TestCase):
                 self.assertNotIn("pip install kconfiglib", source)
                 self.assertNotIn("git clone --depth 1 --branch", source)
 
+    def test_nuttx_workflows_bound_calibrated_operations_and_retain_evidence(self):
+        workflows = ROOT / ".github" / "workflows"
+        names = (
+            "nuttx-nxboot-multi-fault-canary.yml",
+            "nuttx-nxboot-real-exploratory.yml",
+            "nuttx-nxboot-revert-canary.yml",
+        )
+        sources = {
+            name: (workflows / name).read_text(encoding="utf-8")
+            for name in names
+        }
+        for name, source in sources.items():
+            with self.subTest(workflow=name):
+                self.assertIn("--point-budget-s 900", source)
+                self.assertIn("--target-revision", source)
+                self.assertIn("--results-dir", source)
+                self.assertNotIn("OTA_RENODE_POINT_TIMEOUT_S", source)
+
+        for name in (
+            "nuttx-nxboot-real-exploratory.yml",
+            "nuttx-nxboot-revert-canary.yml",
+        ):
+            with self.subTest(operation_campaign=name):
+                source = sources[name]
+                self.assertIn('--max-cuts "${budget}"', source)
+                self.assertNotIn("estimated_writes=196608", source)
+                self.assertNotIn("--fault-step", source)
+
+        multi = sources["nuttx-nxboot-multi-fault-canary.yml"]
+        self.assertIn('case "${FAULT_TYPE}" in', multi)
+        self.assertIn("bit_corruption|instruction_skip)", multi)
+        self.assertIn('sampling_args+=(--max-cuts "${budget}")', multi)
+        self.assertIn('sampling_args+=(--fault-step "${step}")', multi)
+
     def test_nuttx_exploratory_workflow_wires_all_real_campaigns(self):
         source = (
             ROOT / ".github" / "workflows" / "nuttx-nxboot-real-exploratory.yml"
