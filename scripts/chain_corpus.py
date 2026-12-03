@@ -181,10 +181,11 @@ def _normalize_entry(raw: Any, context: str) -> Dict[str, Any]:
         seed = seed_entry(points)
         entry["id"] = seed["id"]
         entry["point_ids"] = seed["point_ids"]
-        entry.setdefault("purposes", seed["purposes"])
     purposes = entry.get("purposes") or []
     if not isinstance(purposes, list) or not all(isinstance(item, str) for item in purposes):
         raise ChainCorpusError(context + ".purposes must be a list of strings")
+    if points:
+        purposes = [*purposes, "seed"]
     entry["purposes"] = sorted(set(purposes))
     if "seed_ids" in entry:
         aliases = entry["seed_ids"]
@@ -582,6 +583,10 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     """
     updated = normalize_corpus(dict(corpus))
     active = {entry["id"]: copy.deepcopy(entry) for entry in updated["entries"]}
+    input_active_ids = set(active)
+    retired_history = {
+        entry["id"]: copy.deepcopy(entry) for entry in updated["retired"]
+    }
     for entry in active.values():
         if _SIZE_PROTECTED_PURPOSES.intersection(entry["purposes"]) or entry.get("ever_passed"):
             entry[_SIZE_PROTECTED] = True
@@ -625,27 +630,43 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             continue
         outcome = result_outcome(row, expected_outcome)
         signature = result_signature(row, expected_outcome)
-        classification = replay_classification(entry, outcome, signature)
+        resolved_keys = _completed_replay_keys(record)
+        recorded_entry = None
+        if resolved_keys:
+            new_id = entry_id(resolved_keys)
+            if new_id != entry_id_value:
+                recorded_entry = active.get(new_id) or retired_history.get(new_id)
+        history = recorded_entry or entry
+        classification = replay_classification(history, outcome, signature)
+        if recorded_entry is not None:
+            resolved = copy.deepcopy(recorded_entry)
+            resolved.pop("retired_reason", None)
+            _merge_candidate(resolved, entry)
+            entry = resolved
+        entry["last_resolution"] = resolutions
         entry["signature"] = signature
         entry["last_outcome"] = outcome
         entry["last_classification"] = classification
         entry["not_found_runs"] = 0
-        entry["ever_passed"] = bool(entry.get("ever_passed")) or outcome == "pass"
-        entry["pass_streak"] = int(entry.get("pass_streak", 0)) + 1 if outcome == "pass" else 0
-        entry["failure_streak"] = int(entry.get("failure_streak", 0)) + 1 if outcome == "fail" else 0
-        resolved_keys = _completed_replay_keys(record)
+        entry["ever_passed"] = bool(history.get("ever_passed")) or outcome == "pass"
+        entry["pass_streak"] = int(history.get("pass_streak", 0)) + 1 if outcome == "pass" else 0
+        entry["failure_streak"] = int(history.get("failure_streak", 0)) + 1 if outcome == "fail" else 0
+        if (
+            _SIZE_PROTECTED_PURPOSES.intersection(entry.get("purposes") or ())
+            or entry["ever_passed"]
+        ):
+            entry[_SIZE_PROTECTED] = True
         if resolved_keys:
             new_id = entry_id(resolved_keys)
             seeds = _entry_seed_ids(entry)
             if new_id != entry_id_value:
-                entry["keys"] = copy.deepcopy(resolved_keys)
+                if recorded_entry is None:
+                    entry["keys"] = copy.deepcopy(resolved_keys)
+                    entry["id"] = new_id
                 entry.pop("point_ids", None)
-                entry["id"] = new_id
                 if seeds:
                     entry["seed_ids"] = sorted(seeds)
                 del active[entry_id_value]
-                if new_id in active:
-                    _merge_candidate(entry, active[new_id])
                 active[new_id] = entry
                 entry_id_value = new_id
         classifications[classification] = classifications.get(classification, 0) + 1
@@ -678,7 +699,10 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     if refuse_protected_overflow and len(protected_ids) > max_entries:
         raise CorpusSizeLimitError(
             len(protected_ids), max_entries,
-            corpus_summary(updated["entries"], classifications, details),
+            corpus_summary(
+                updated["entries"], classifications, details,
+                new_ids={entry["id"] for entry in values} - input_active_ids,
+            ),
         )
     keep = []
     ordered_values = replay_order(values)
@@ -703,7 +727,10 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         "entries": sorted(keep, key=lambda item: item["id"]),
         "retired": [retired[chain_id] for chain_id in sorted(retired.keys() - kept_ids)],
     }
-    summary = corpus_summary(result["entries"], classifications, details)
+    summary = corpus_summary(
+        result["entries"], classifications, details,
+        new_ids=kept_ids - input_active_ids,
+    )
     retirement_ids = sorted(newly_retired.keys() - kept_ids)
     if retirement_ids:
         summary["retired"] = [
@@ -717,13 +744,13 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     return result, summary
 
 
-def corpus_summary(entries, classifications=None, details=()):
+def corpus_summary(entries, classifications=None, details=(), *, new_ids=()):
     classifications = classifications or {}
     return {
         "known_failing": sum(1 for entry in entries if entry.get("last_outcome") == "fail"),
         "fixed": classifications.get("now_passes", 0),
         "regressed": classifications.get("fails_again_after_passing", 0),
-        "new": sum(1 for entry in entries if entry.get("last_classification") == "new"),
+        "new": len(set(new_ids)),
         "not_found": classifications.get("not_found", 0) + classifications.get("retired_not_found", 0),
         "classifications": dict(sorted(classifications.items())),
         "entries": list(details),
@@ -914,6 +941,18 @@ def _corpus_history_guard(
     normalized_updated = normalize_corpus(dict(updated))
     before = {entry["id"]: entry for entry in normalized_base["entries"]}
     after = {entry["id"]: entry for entry in normalized_updated["entries"]}
+    recorded_before = {
+        entry["id"]: entry
+        for section in ("retired", "entries")
+        for entry in normalized_base[section]
+        if entry.get("keys")
+    }
+    recorded_after = {
+        entry["id"]: entry
+        for section in ("retired", "entries")
+        for entry in normalized_updated[section]
+        if entry.get("keys")
+    }
     refusals: List[Dict[str, Any]] = []
     passed_history_ids = {
         entry["id"]
@@ -952,6 +991,16 @@ def _corpus_history_guard(
             "entry_id": chain_id,
             "reason": "merge would drop or re-key a chain that passed before",
         })
+
+    for chain_id in sorted(set(recorded_before) & set(recorded_after)):
+        if canonical(recorded_before[chain_id]["keys"]) != canonical(
+            recorded_after[chain_id]["keys"]
+        ):
+            refusals.append({
+                "rule": "recorded_key_history",
+                "entry_id": chain_id,
+                "reason": "merge would replace a chain's recorded keys",
+            })
 
     for chain_id, entry in before.items():
         protected_purposes = sorted(

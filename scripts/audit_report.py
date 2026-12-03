@@ -48,7 +48,7 @@ from bypass_probe import (
     build_defense_in_depth_layers,
     classify_probe_result,
 )
-from chain_keys import cut_identity, entry_id
+from chain_keys import cut_identity, digest, entry_id
 from fault_types import (
     TRACE_COVERAGE_FAULT_TYPES,
     _fault_type_label,
@@ -1076,15 +1076,9 @@ def summarize_known_findings(
         if not isinstance(replay, dict):
             return None
         recorded = replay.get("recorded_keys")
-        if (
-            not isinstance(recorded, list)
-            or len(recorded) != len(cuts)
-            or not recorded
-            or any(not valid_corpus_key(key) for key in recorded)
-        ):
-            return None
+        seed_replay = str(replay.get("entry_id") or "").startswith("seed-")
         resolutions = replay.get("resolutions")
-        if not isinstance(resolutions, list) or len(resolutions) != len(recorded):
+        if not isinstance(resolutions, list) or len(resolutions) != len(cuts):
             return None
         observed = []
         for resolution in resolutions:
@@ -1095,14 +1089,70 @@ def summarize_known_findings(
             ):
                 return None
             observed.append(resolution["observed_key"])
+
+        if seed_replay:
+            raw_points = replay.get("recorded_point_ids")
+            if not isinstance(raw_points, list) or not raw_points:
+                return None
+            point_ids = []
+            points = []
+            for raw_point in raw_points:
+                if (
+                    not isinstance(raw_point, str)
+                    or len(raw_point) < 4
+                    or raw_point[0] not in "we"
+                    or raw_point[1] != "["
+                    or raw_point[-1] != "]"
+                    or not raw_point[2:-1].isdigit()
+                ):
+                    return None
+                index = int(raw_point[2:-1])
+                kind = "write" if raw_point[0] == "w" else "erase"
+                normalized_point = (
+                    "w" if kind == "write" else "e"
+                ) + "[{}]".format(index)
+                if raw_point != normalized_point:
+                    return None
+                point_ids.append(raw_point)
+                points.append({"kind": kind, "index": index})
+            if replay.get("entry_id") != "seed-" + digest(points)[:24]:
+                return None
+            if replay.get("final", True):
+                if len(point_ids) != len(cuts):
+                    return None
+            elif len(cuts) >= len(point_ids):
+                return None
+            derived = []
+            for position, (resolution, key) in enumerate(zip(resolutions, observed)):
+                imported = resolution.get("imported_from")
+                if imported != point_ids[position]:
+                    return None
+                point = points[position]
+                if key.get("kind") != point["kind"]:
+                    return None
+                derived.append(dict(key, index_hint=point["index"]))
+            if recorded is not None and recorded != derived:
+                return None
+            recorded = derived
+        if (
+            not isinstance(recorded, list)
+            or len(recorded) != len(cuts)
+            or not recorded
+            or any(not valid_corpus_key(key) for key in recorded)
+        ):
+            return None
         if [canonical(cut_identity(key)) for key in recorded] != [
             canonical(cut_identity(key)) for key in observed
         ]:
             return None
         recorded_id = entry_id(recorded)
         if replay.get("final", True):
-            declared_id = replay.get("entry_id")
-            if not isinstance(declared_id, str) or declared_id != recorded_id:
+            if not seed_replay:
+                declared_id = replay.get("entry_id")
+                if not isinstance(declared_id, str) or declared_id != recorded_id:
+                    return None
+            prefix_id = replay.get("prefix_entry_id")
+            if prefix_id is not None and prefix_id != recorded_id:
                 return None
         else:
             prefix_id = replay.get("prefix_entry_id")
@@ -1447,7 +1497,10 @@ def summarize_known_findings(
                 return False
         return True
 
-    def cut_chain_match(row: Dict[str, Any], matcher: Dict[str, Any]) -> bool:
+    def cut_chain_match(
+        row: Dict[str, Any], matcher: Dict[str, Any],
+        authorized_recorded_keys: Optional[List[Dict[str, Any]]] = None,
+    ) -> bool:
         cuts = row_cut_chain(row)
         lengths = matcher.get("lengths")
         accepted_lengths = {int(value) for value in (lengths or ())}
@@ -1497,6 +1550,13 @@ def summarize_known_findings(
             recorded = recorded_replay_keys(row, cuts)
             return recorded is not None and positional_cut_chain_match(
                 cuts, matcher, recorded
+            )
+        if (
+            matcher.get("replay_positions") == "recorded"
+            and authorized_recorded_keys is not None
+        ):
+            return positional_cut_chain_match(
+                cuts, matcher, authorized_recorded_keys
             )
         return positional_cut_chain_match(cuts, matcher)
 
@@ -1585,7 +1645,10 @@ def summarize_known_findings(
             for _cycle_index, cycle in executed
         )
 
-    def row_matches(item: Dict[str, Any], row: Dict[str, Any]) -> bool:
+    def row_matches(
+        item: Dict[str, Any], row: Dict[str, Any],
+        authorized_recorded_keys: Optional[List[Dict[str, Any]]] = None,
+    ) -> bool:
         codes: set[str] = set()
         checks: set[str] = set()
         add_codes_and_checks(row, codes, checks)
@@ -1632,7 +1695,9 @@ def summarize_known_findings(
         if ranges and not row_cut_range_match(row, ranges):
             return False
         chain_matcher = item.get("cut_chain") or {}
-        if chain_matcher and not cut_chain_match(row, chain_matcher):
+        if chain_matcher and not cut_chain_match(
+            row, chain_matcher, authorized_recorded_keys
+        ):
             return False
         for stage in ("after_cut", "after_repeat"):
             expected = item.get("paths_" + stage) or {}
@@ -1685,8 +1750,75 @@ def summarize_known_findings(
                     return False
         return True
 
+    def equivalent_non_position_evidence(
+        first: Dict[str, Any], second: Dict[str, Any]
+    ) -> bool:
+        def evidence(row: Dict[str, Any]) -> Dict[str, Any]:
+            codes: set[str] = set()
+            checks: set[str] = set()
+            add_codes_and_checks(row, codes, checks)
+            return {
+                "codes": codes,
+                "checks": checks,
+                "finding_class": row.get("finding_class"),
+                "fault_class": row.get("fault_class"),
+                "boot_outcomes": cycle_outcomes(row),
+                "after_cut": stage_evidence(row, "after_cut"),
+                "after_repeat": stage_evidence(row, "after_repeat"),
+                "legacy_written_values": legacy_written_values(row),
+                "after_cut_values": stage_written_values(row, "after_cut"),
+                "after_repeat_values": stage_written_values(row, "after_repeat"),
+            }
+
+        return evidence(first) == evidence(second)
+
     def class_matches(item: Dict[str, Any], rows: List[Dict[str, Any]]) -> bool:
-        return bool(rows) and all(row_matches(item, row) for row in rows)
+        if not rows:
+            return False
+        verified_replays = []
+        for row in rows:
+            replay = row.get("corpus_replay")
+            if not isinstance(replay, dict) or replay.get("final") is not True:
+                continue
+            cuts = row_cut_chain(row)
+            recorded = recorded_replay_keys(row, cuts)
+            observed_id, invalid_identity, _present = observed_chain_identity(
+                row, cuts
+            )
+            if recorded is None or observed_id is None or invalid_identity:
+                continue
+            verified_replays.append((row, observed_id, recorded))
+
+        def authorization(row: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+            if bool(row.get("corpus_replay_step")) or isinstance(
+                row.get("corpus_replay"), dict
+            ):
+                return None
+            cuts = row_cut_chain(row)
+            observed_id, invalid_identity, _present = observed_chain_identity(
+                row, cuts
+            )
+            if observed_id is None or invalid_identity:
+                return None
+            candidates = [
+                (replay_row, recorded)
+                for replay_row, replay_id, recorded in verified_replays
+                if replay_id == observed_id
+            ]
+            if not candidates or any(
+                not equivalent_non_position_evidence(replay_row, row)
+                for replay_row, _recorded in candidates
+            ):
+                return None
+            identities = {
+                canonical(recorded)
+                for _replay_row, recorded in candidates
+            }
+            if len(identities) != 1:
+                return None
+            return candidates[0][1]
+
+        return all(row_matches(item, row, authorization(row)) for row in rows)
 
     unclassified: List[Dict[str, Any]] = []
     for identity in sorted(candidate_states):

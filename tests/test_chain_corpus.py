@@ -17,6 +17,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from chain_corpus import (  # noqa: E402
     ChainCorpusError,
     CorpusPublishRefused,
+    CorpusSizeLimitError,
+    corpus_history_refusals,
+    corpus_summary,
     corpus_text,
     discovery_candidates,
     empty_corpus,
@@ -24,6 +27,7 @@ from chain_corpus import (  # noqa: E402
     load_delta,
     make_delta,
     merge_deltas,
+    normalize_corpus,
     parse_point_chain,
     publish_deltas,
     replay_classification,
@@ -168,6 +172,66 @@ def test_point_id_seed_import_is_one_step_and_deterministic(tmp_path):
     assert "/" not in path.read_text()
 
 
+@pytest.mark.parametrize(
+    ("purposes", "expected"),
+    [(None, ["seed"]), ([], ["seed"]), (["manual"], ["manual", "seed"])],
+)
+def test_point_id_entries_always_normalize_with_seed_purpose(purposes, expected):
+    entry = {"point_ids": ["w[3]"], "not_found_runs": 0}
+    if purposes is not None:
+        entry["purposes"] = purposes
+
+    normalized = normalize_corpus(dict(empty_corpus(), entries=[entry]))
+
+    assert normalized["entries"][0]["purposes"] == expected
+
+
+def test_empty_purpose_point_seed_cannot_age_out_of_published_history():
+    raw = {
+        "point_ids": ["w[3]"], "purposes": [], "not_found_runs": 0,
+    }
+    corpus = normalize_corpus(dict(empty_corpus(), entries=[raw]))
+    seed_id = corpus["entries"][0]["id"]
+    record = {"entry_id": seed_id, "status": "not_found"}
+
+    for _ in range(3):
+        corpus, _ = publish_deltas(
+            corpus, [make_delta(corpus, [], [record])],
+            retain_not_found_runs=3,
+        )
+    before = corpus_text(corpus)
+
+    with pytest.raises(CorpusPublishRefused) as refused:
+        publish_deltas(
+            corpus, [make_delta(corpus, [], [record])],
+            retain_not_found_runs=3,
+        )
+
+    assert corpus_text(corpus) == before
+    assert refused.value.report["refused"] == [{
+        "rule": "protected_purpose_history",
+        "entry_id": seed_id,
+        "purposes": ["seed"],
+        "reason": "merge would retire or remove a protected corpus chain",
+    }]
+
+
+def test_empty_purpose_keyed_entry_still_retires_after_not_found_limit():
+    keyed = corpus_entry(key_chain(function="ordinary", indices=(3,)))
+    keyed["purposes"] = []
+    corpus = normalize_corpus(dict(empty_corpus(), entries=[keyed]))
+    record = {"entry_id": keyed["id"], "status": "not_found"}
+
+    for _ in range(4):
+        corpus, _ = update_corpus(
+            corpus, [], [record], retain_not_found_runs=3,
+        )
+
+    assert corpus["entries"] == []
+    assert corpus["retired"][0]["id"] == keyed["id"]
+    assert corpus["retired"][0]["not_found_runs"] == 4
+
+
 @pytest.mark.parametrize("outcome", ["success", "wrong_image"])
 def test_first_seed_outcome_is_neither_fixed_nor_regressed(tmp_path, outcome):
     base = load_corpus(tmp_path / "absent.yaml", seeds=["w[0] -> w[1]"])
@@ -289,6 +353,137 @@ def test_publish_reports_rekeyed_seed_apart_from_new_chains():
     }]
     assert report["added"] == [new_id]
     assert report["retired"] == []
+
+
+def _seed_collision_fixture(*, retired=False):
+    recorded_keys = key_chain(function="same_chain", indices=(196,))
+    observed_keys = [dict(recorded_keys[0], index_hint=197)]
+    existing = corpus_entry(recorded_keys, purposes=["failure"])
+    existing["coverage_signature"] = "committed-coverage"
+    seed = seed_entry("w[197]")
+    base = dict(
+        empty_corpus(),
+        entries=[seed] if retired else [seed, existing],
+        retired=[dict(existing, retired_reason="corpus_size_limit")] if retired else [],
+    )
+    replay = row(observed_keys, entry=seed["id"], outcome="wrong_image")
+    replay["corpus_replay_step"] = True
+    replay["corpus_replay"].update(
+        final=True,
+        resolutions=[{"status": "exact", "observed_key": observed_keys[0]}],
+    )
+    record = {
+        "entry_id": seed["id"], "status": "replayed",
+        "resolved_keys": observed_keys,
+        "resolutions": replay["corpus_replay"]["resolutions"],
+    }
+    return base, existing, seed, replay, record, recorded_keys, observed_keys
+
+
+def test_seed_collision_keeps_active_chain_recorded_keys():
+    base, existing, seed, replay, record, recorded, observed = _seed_collision_fixture()
+
+    updated, _ = update_corpus(base, [replay], [record])
+
+    assert [entry["id"] for entry in updated["entries"]] == [existing["id"]]
+    surviving = updated["entries"][0]
+    assert surviving["keys"] == recorded
+    assert surviving["last_resolution"] == [{
+        "status": "exact", "observed_key": observed[0],
+    }]
+    assert seed["id"] in surviving["seed_ids"]
+    assert surviving["purposes"] == ["failure", "seed"]
+    assert corpus_history_refusals(base, updated, [record]) == []
+
+
+def test_seed_collision_keeps_recorded_keys_through_delta_publication():
+    base, existing, seed, replay, record, recorded, observed = _seed_collision_fixture()
+    records = [record, {
+        "entry_id": existing["id"], "status": "deferred",
+        "reason": "replay_entry_limit",
+    }]
+    delta = make_delta(base, [replay], records)
+
+    merged, _ = merge_deltas([delta])
+    published, report = publish_deltas(base, [delta])
+
+    assert published == merged
+    assert published["entries"][0]["keys"] == recorded
+    assert published["entries"][0]["last_resolution"][0]["observed_key"] == observed[0]
+    assert report["rekeyed_seeds"] == [{
+        "seed_id": seed["id"], "entry_id": existing["id"],
+    }]
+    assert report["added"] == []
+
+
+def test_seed_collision_revives_retired_chain_with_recorded_history():
+    base, existing, seed, replay, record, recorded, observed = _seed_collision_fixture(
+        retired=True
+    )
+    base["retired"][0]["ever_passed"] = True
+    base["retired"][0]["pass_streak"] = 2
+
+    updated, _ = update_corpus(base, [replay], [record])
+
+    assert updated["retired"] == []
+    surviving = updated["entries"][0]
+    assert surviving["id"] == existing["id"]
+    assert surviving["keys"] == recorded
+    assert surviving["last_resolution"][0]["observed_key"] == observed[0]
+    assert surviving["coverage_signature"] == "committed-coverage"
+    assert surviving["ever_passed"] is True
+    assert "retired_reason" not in surviving
+    assert seed["id"] in surviving["seed_ids"]
+
+
+def test_seed_resolution_to_new_chain_records_observed_keys():
+    seed = seed_entry("w[197]")
+    observed = key_chain(function="new_chain", indices=(197,))
+    replay = row(observed, entry=seed["id"])
+    record = {
+        "entry_id": seed["id"], "status": "replayed",
+        "resolved_keys": observed,
+        "resolutions": [{"status": "exact", "observed_key": observed[0]}],
+    }
+
+    updated, _ = update_corpus(
+        dict(empty_corpus(), entries=[seed]), [replay], [record]
+    )
+
+    assert updated["entries"][0]["keys"] == observed
+
+
+def test_keyed_replay_at_shifted_ordinal_keeps_recorded_keys():
+    recorded = key_chain(function="stable_chain", indices=(196,))
+    observed = [dict(recorded[0], index_hint=197)]
+    existing = corpus_entry(recorded)
+    replay = row(observed, entry=existing["id"])
+    record = {
+        "entry_id": existing["id"], "status": "replayed",
+        "resolved_keys": observed,
+        "resolutions": [{"status": "exact", "observed_key": observed[0]}],
+    }
+
+    updated, _ = update_corpus(
+        dict(empty_corpus(), entries=[existing]), [replay], [record]
+    )
+
+    assert updated["entries"][0]["keys"] == recorded
+    assert updated["entries"][0]["last_resolution"][0]["observed_key"] == observed[0]
+
+
+def test_history_guard_rejects_replacing_recorded_ordinals():
+    recorded = key_chain(function="stable_chain", indices=(196,))
+    existing = corpus_entry(recorded)
+    base = dict(empty_corpus(), entries=[existing])
+    changed = normalize_corpus(base)
+    changed["entries"][0]["keys"][0]["index_hint"] = 197
+
+    assert corpus_history_refusals(base, changed, []) == [{
+        "rule": "recorded_key_history",
+        "entry_id": existing["id"],
+        "reason": "merge would replace a chain's recorded keys",
+    }]
 
 
 @pytest.mark.parametrize("purposes", [["seed"], ["seed", "boundary"]])
@@ -953,6 +1148,78 @@ def test_shard_deltas_merge_to_same_corpus_as_unsharded_rows():
     assert merged == whole
 
 
+def test_summary_new_counts_only_ids_added_by_current_run():
+    retained = corpus_entry(key_chain(function="retained", indices=(0,)))
+    retained["last_classification"] = "new"
+    base = dict(empty_corpus(), entries=[retained])
+    added = row(
+        key_chain(function="added", indices=(1,)),
+        state="b" * 64,
+    )
+
+    _, added_summary = update_corpus(base, [added], [])
+    _, retained_summary = update_corpus(base, [], [])
+
+    assert added_summary["new"] == 1
+    assert retained_summary["new"] == 0
+    assert corpus_summary(base["entries"])["new"] == 0
+
+
+def test_summary_new_counts_each_new_id_once():
+    rows = [
+        row(key_chain(function="new_{}".format(index), indices=(index,)),
+            state=str(index) * 64)
+        for index in (1, 2)
+    ]
+
+    _, summary = update_corpus(empty_corpus(), rows, [])
+
+    assert summary["new"] == 2
+
+
+def test_summary_new_distinguishes_existing_and_new_seed_resolutions():
+    existing_base, _, _, replay, record, _, _ = _seed_collision_fixture()
+    _, existing_summary = update_corpus(existing_base, [replay], [record])
+
+    seed = seed_entry("w[9]")
+    observed = key_chain(function="new_seed_resolution", indices=(9,))
+    new_replay = row(observed, entry=seed["id"])
+    new_record = {
+        "entry_id": seed["id"], "status": "replayed",
+        "resolved_keys": observed,
+        "resolutions": [{"status": "exact", "observed_key": observed[0]}],
+    }
+    _, new_summary = update_corpus(
+        dict(empty_corpus(), entries=[seed]), [new_replay], [new_record]
+    )
+
+    assert existing_summary["new"] == 0
+    assert new_summary["new"] == 1
+
+
+def test_unsharded_delta_and_published_summaries_agree_on_run_local_new_count():
+    retained = corpus_entry(key_chain(function="retained", indices=(0,)))
+    retained["last_classification"] = "new"
+    base = dict(empty_corpus(), entries=[retained])
+    added = row(
+        key_chain(function="added", indices=(1,)),
+        state="b" * 64,
+    )
+    records = [{
+        "entry_id": retained["id"], "status": "deferred",
+        "reason": "replay_entry_limit",
+    }]
+    delta = make_delta(base, [added], records)
+
+    _, unsharded_summary = update_corpus(base, [added], records)
+    merged, merged_summary = merge_deltas([delta])
+    published, report = publish_deltas(base, [delta])
+
+    assert published == merged
+    assert unsharded_summary["new"] == merged_summary["new"] == 1
+    assert report["merge_summary"]["new"] == 1
+
+
 def test_shard_merge_deduplicates_replay_records_and_live_rows():
     keys = key_chain()
     entry = corpus_entry(keys)
@@ -1296,12 +1563,13 @@ def test_merge_refuses_when_protected_entries_exceed_limit():
     )
     delta = make_delta(base, rows, [])
 
-    with pytest.raises(ChainCorpusError) as refused:
+    with pytest.raises(CorpusSizeLimitError) as refused:
         merge_deltas([delta], max_entries=2)
     message = str(refused.value)
     assert "merge refused" in message
     # The lowest-ID candidate owns the passing signature and is protected too.
     assert "4 protected entries exceed max_entries 2" in message
+    assert refused.value.summary["new"] == len(discovery_candidates(rows))
     assert base["retired"] == []
 
 
@@ -1570,7 +1838,42 @@ def test_unsharded_audit_uses_publish_history_guard_for_boundary(tmp_path) -> No
     }]
 
 
-def test_unsharded_audit_uses_publish_history_guard_for_passing_chain(tmp_path) -> None:
+def test_unsharded_audit_preserves_empty_purpose_point_seed(tmp_path) -> None:
+    from audit_bootloader import _finish_chain_corpus
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    search = profile.fault_sweep.phase2_fault.state_search
+    search.corpus.retain_not_found_runs = 3
+    base = normalize_corpus(dict(empty_corpus(), entries=[{
+        "point_ids": ["w[3]"], "purposes": [], "not_found_runs": 3,
+    }]))
+    seed = base["entries"][0]
+    records = [{"entry_id": seed["id"], "status": "not_found"}]
+    rows = [{
+        "recovery_state_search_summary": {"corpus": {"records": records}}
+    }]
+    path = tmp_path / "seed.yaml"
+    write_corpus_atomic(path, base)
+    original = path.read_bytes()
+    context = {
+        "path": path, "base": base, "config": search.corpus,
+        "file_sha256": hashlib.sha256(original).hexdigest(),
+    }
+
+    report, error = _finish_chain_corpus(context, profile, rows)
+
+    assert error is not None
+    assert "corpus update refused" in error
+    assert path.read_bytes() == original
+    assert report["refused"] == [{
+        "rule": "protected_purpose_history",
+        "entry_id": seed["id"],
+        "purposes": ["seed"],
+        "reason": "merge would retire or remove a protected corpus chain",
+    }]
+
+
+def test_unsharded_audit_preserves_passing_history_on_seed_collision(tmp_path) -> None:
     from audit_bootloader import _finish_chain_corpus
 
     profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
@@ -1603,16 +1906,18 @@ def test_unsharded_audit_uses_publish_history_guard_for_passing_chain(tmp_path) 
     }
 
     report, error = _finish_chain_corpus(context, profile, rows)
-    with pytest.raises(CorpusPublishRefused) as published:
-        publish_deltas(base, [make_delta(base, rows, records)])
+    published, publication = publish_deltas(
+        base, [make_delta(base, rows, records)]
+    )
 
-    assert error is not None
-    assert path.read_bytes() == original
-    assert report["refused"] == published.value.report["refused"] == [{
-        "rule": "ever_passed_history",
-        "entry_id": passing["id"],
-        "reason": "merge would drop or re-key a chain that passed before",
-    }]
+    assert error == "fails again after passing"
+    assert "refused" not in report
+    assert path.read_bytes() != original
+    assert load_corpus(path) == published
+    assert publication["refused"] == []
+    assert published["entries"][0]["keys"] == keys
+    assert published["entries"][0]["ever_passed"] is True
+    assert report["summary"]["regressed"] == 1
 
 
 def test_unsharded_audit_still_retires_unprotected_failure(tmp_path) -> None:

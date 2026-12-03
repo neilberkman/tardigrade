@@ -1746,6 +1746,10 @@ class RecoveryStateExplorer(object):
                     final_result["corpus_replay"]["recorded_keys"] = (
                         copy.deepcopy(list(configured_prefix))
                     )
+                elif entry.get("point_ids"):
+                    final_result["corpus_replay"]["recorded_point_ids"] = (
+                        copy.deepcopy(list(entry["point_ids"]))
+                    )
             if record["status"] == "replayed" and final_result is not None:
                 final_result["corpus_replay"] = {
                     "entry_id": record["entry_id"],
@@ -1760,6 +1764,10 @@ class RecoveryStateExplorer(object):
                 if entry.get("keys"):
                     final_result["corpus_replay"]["recorded_keys"] = copy.deepcopy(
                         list(entry["keys"])
+                    )
+                elif entry.get("point_ids"):
+                    final_result["corpus_replay"]["recorded_point_ids"] = (
+                        copy.deepcopy(list(entry["point_ids"]))
                     )
                 self.summary["corpus"]["entries_replayed"] += 1
             records.append(record)

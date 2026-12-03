@@ -16,7 +16,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from audit_report import summarize_known_findings  # noqa: E402
-from chain_keys import entry_id  # noqa: E402
+from chain_keys import digest, entry_id  # noqa: E402
 from profile_loader import ProfileError, _parse_known_findings  # noqa: E402
 
 
@@ -1173,6 +1173,337 @@ def test_recorded_replay_positions_fall_back_after_unlisted_stable_id() -> None:
     assert summary["counts"] == {"first": 0, "second": 0}
     assert summary["unclassified"] == 1
     assert summary["unclassified_states"][0]["reason"] == "multiple_matching_classes"
+
+
+def _seed_id(point_ids: list[str]) -> str:
+    points = [
+        {
+            "kind": "write" if point[0] == "w" else "erase",
+            "index": int(point[2:-1]),
+        }
+        for point in point_ids
+    ]
+    return "seed-" + digest(points)[:24]
+
+
+def _seed_replay_row(
+    point: str,
+    state: str,
+    point_ids: list[str],
+    live_indices: list[int],
+    *,
+    prefix: int | None = None,
+) -> dict:
+    count = len(point_ids) if prefix is None else prefix
+    observed = []
+    cuts = []
+    for ordinal, (point_id, live_index) in enumerate(
+        zip(point_ids[:count], live_indices[:count])
+    ):
+        kind = "write" if point_id[0] == "w" else "erase"
+        key = {
+            "kind": kind,
+            "function": "site_{}".format(ordinal),
+            "call_chain": ["caller_{}".format(ordinal)],
+            "target": {"address": 0x1000 + ordinal * 4},
+            "occurrence": 1,
+            "index_hint": live_index,
+        }
+        observed.append(key)
+        cuts.append({
+            "operation": kind,
+            "operation_index": live_index,
+            "address": key["target"]["address"],
+            "corpus_key": key,
+        })
+    row = _chain_row(point, state, live_indices[count - 1])
+    row["recovery_state_search"]["chain"]["cuts"] = cuts
+    row["corpus_replay_step"] = True
+    row["corpus_replay"] = {
+        "entry_id": _seed_id(point_ids),
+        "prefix_entry_id": entry_id(observed),
+        "final": count == len(point_ids),
+        "recorded_point_ids": copy.deepcopy(point_ids),
+        "resolutions": [
+            {
+                "status": "exact",
+                "observed_key": key,
+                "imported_from": point_id,
+            }
+            for key, point_id in zip(observed, point_ids)
+        ],
+    }
+    return row
+
+
+def test_point_seed_first_exact_replay_uses_imported_recorded_position() -> None:
+    row = _seed_replay_row("seed", "state-seed", ["w[0]"], [12])
+    classes = _parse_known_findings({
+        "known": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {
+                "positions": {0: {"program": [0]}},
+                "replay_positions": "recorded",
+            },
+        }
+    })
+
+    summary = summarize_known_findings(
+        [row], [_failure("seed", "state-seed")], classes
+    )
+
+    assert summary["counts"] == {"known": 1}
+    assert summary["unclassified"] == 0
+
+
+def test_point_seed_prefixes_use_each_exact_imported_position() -> None:
+    points = ["w[7]", "w[196]"]
+    prefix = _seed_replay_row("prefix", "state-prefix", points, [8, 197], prefix=1)
+    final = _seed_replay_row("final", "state-final", points, [8, 197])
+    classes = _parse_known_findings({
+        "known": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {
+                "length": [1, 2],
+                "positions": {
+                    0: {"program": [7]},
+                    1: {"program": [196]},
+                },
+                "replay_positions": "recorded",
+            },
+        }
+    })
+
+    summary = summarize_known_findings(
+        [prefix, final],
+        [
+            _failure("prefix", "state-prefix"),
+            _failure("final", "state-final"),
+        ],
+        classes,
+    )
+
+    assert summary["counts"] == {"known": 2}
+    assert summary["unclassified"] == 0
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda row: row["corpus_replay"]["resolutions"][0].update(
+            imported_from="w[1]"
+        ),
+        lambda row: row["corpus_replay"]["resolutions"][0].update(
+            imported_from="e[0]"
+        ),
+        lambda row: row["corpus_replay"]["resolutions"][0].pop("observed_key"),
+        lambda row: row["corpus_replay"]["resolutions"][0].update(
+            status="approximate"
+        ),
+        lambda row: row["corpus_replay"].pop("recorded_point_ids"),
+        lambda row: row["corpus_replay"].update(recorded_point_ids=["w[00]"]),
+        lambda row: row["corpus_replay"]["resolutions"][0][
+            "observed_key"
+        ].update(kind="erase"),
+    ],
+    ids=(
+        "seed-disagreement", "wrong-kind", "missing-key", "approximate",
+        "missing-point-chain", "noncanonical-point", "observed-kind-conflict",
+    ),
+)
+def test_point_seed_recorded_positions_reject_unverified_evidence(mutate) -> None:
+    row = _seed_replay_row("bad", "state-bad", ["w[0]"], [12])
+    mutate(row)
+    classes = _parse_known_findings({
+        "known": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {
+                "positions": {0: {"program": [0]}},
+                "replay_positions": "recorded",
+            },
+        }
+    })
+
+    summary = summarize_known_findings(
+        [row], [_failure("bad", "state-bad")], classes
+    )
+
+    assert summary["counts"] == {"known": 0}
+    assert summary["unclassified"] == 1
+
+
+def test_point_seed_imported_position_outside_class_is_unclassified() -> None:
+    row = _seed_replay_row("outside", "state-outside", ["w[1]"], [12])
+    classes = _parse_known_findings({
+        "known": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {
+                "positions": {0: {"program": [0]}},
+                "replay_positions": "recorded",
+            },
+        }
+    })
+
+    summary = summarize_known_findings(
+        [row], [_failure("outside", "state-outside")], classes
+    )
+
+    assert summary["counts"] == {"known": 0}
+    assert summary["unclassified"] == 1
+
+
+def _same_state_recorded_and_explored_rows() -> tuple[dict, dict, list[dict]]:
+    recorded = [
+        {
+            "kind": "write",
+            "function": function,
+            "call_chain": ["owner"],
+            "target": {"address": address},
+            "occurrence": 1,
+            "index_hint": index,
+        }
+        for function, address, index in (
+            ("first", 0x1000, 7),
+            ("second", 0x1004, 196),
+        )
+    ]
+    live = [dict(key, index_hint=index) for key, index in zip(recorded, (7, 197))]
+
+    def row(point: str) -> dict:
+        value = _chain_row(point, "shared-state", 197)
+        value["recovery_state_search"]["chain"]["cuts"] = [
+            {
+                "operation": "write",
+                "operation_index": key["index_hint"],
+                "address": key["target"]["address"],
+                "corpus_key": key,
+            }
+            for key in live
+        ]
+        value["signals"] = {
+            "semantic_state": {
+                "after_cut": {"changed": {"records": ["a"]}},
+            }
+        }
+        return value
+
+    replay = row("replay")
+    chain_id = entry_id(recorded)
+    replay["corpus_replay_step"] = True
+    replay["corpus_replay"] = {
+        "entry_id": chain_id,
+        "prefix_entry_id": chain_id,
+        "final": True,
+        "resolutions": [
+            {"status": "exact", "observed_key": key} for key in live
+        ],
+        "recorded_keys": copy.deepcopy(recorded),
+    }
+    return replay, row("explored"), recorded
+
+
+def _same_state_recorded_class() -> list[dict]:
+    return _parse_known_findings({
+        "known": {
+            "finding_codes": ["RECORD_LOSS"],
+            "cut_chain": {
+                "positions": {
+                    0: {"program": [7]},
+                    1: {"program": [196]},
+                },
+                "replay_positions": "recorded",
+            },
+        }
+    })
+
+
+def test_exact_replay_authorizes_same_state_exploration_recorded_positions() -> None:
+    replay, explored, _recorded = _same_state_recorded_and_explored_rows()
+
+    summary = summarize_known_findings(
+        [replay, explored],
+        [_failure("replay", "shared-state")],
+        _same_state_recorded_class(),
+    )
+
+    assert summary["counts"] == {"known": 1}
+    assert summary["unclassified"] == 0
+
+
+@pytest.mark.parametrize("difference", ["outcome", "code", "check", "path"])
+def test_same_state_recorded_authorization_requires_equal_non_position_evidence(
+    difference: str,
+) -> None:
+    replay, explored, _recorded = _same_state_recorded_and_explored_rows()
+    if difference == "outcome":
+        explored["boot_cycles"][-1]["boot_outcome"] = "hard_fault"
+    elif difference == "code":
+        explored["finding_codes"] = ["HEADER_LOSS"]
+    elif difference == "check":
+        explored["effective_failed_checks"] = [{"name": "header_survives"}]
+    else:
+        explored["signals"]["semantic_state"]["after_cut"]["changed"][
+            "records"
+        ] = ["b"]
+
+    summary = summarize_known_findings(
+        [replay, explored],
+        [_failure("replay", "shared-state")],
+        _same_state_recorded_class(),
+    )
+
+    assert summary["counts"] == {"known": 0}
+    assert summary["unclassified"] == 1
+
+
+def test_recorded_authorization_does_not_cross_state_identities() -> None:
+    replay, explored, _recorded = _same_state_recorded_and_explored_rows()
+    explored["state_identity"] = "other-state"
+
+    summary = summarize_known_findings(
+        [replay, explored],
+        [
+            _failure("replay", "shared-state"),
+            _failure("explored", "other-state"),
+        ],
+        _same_state_recorded_class(),
+    )
+
+    assert summary["counts"] == {"known": 1}
+    assert summary["unclassified"] == 1
+
+
+@pytest.mark.parametrize("incomplete", ["approximate", "prefix"])
+def test_inexact_or_incomplete_replay_does_not_authorize_exploration(
+    incomplete: str,
+) -> None:
+    replay, explored, _recorded = _same_state_recorded_and_explored_rows()
+    if incomplete == "approximate":
+        replay["corpus_replay"]["resolutions"][0]["status"] = "approximate"
+    else:
+        replay["corpus_replay"]["final"] = False
+
+    summary = summarize_known_findings(
+        [replay, explored],
+        [_failure("replay", "shared-state")],
+        _same_state_recorded_class(),
+    )
+
+    assert summary["counts"] == {"known": 0}
+    assert summary["unclassified"] == 1
+
+
+def test_exploration_only_state_keeps_current_position_matching() -> None:
+    _replay, explored, _recorded = _same_state_recorded_and_explored_rows()
+
+    summary = summarize_known_findings(
+        [explored],
+        [_failure("explored", "shared-state")],
+        _same_state_recorded_class(),
+    )
+
+    assert summary["counts"] == {"known": 0}
+    assert summary["unclassified"] == 1
 
 
 def test_accepted_short_chain_ignores_positions_it_does_not_have() -> None:

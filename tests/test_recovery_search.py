@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import recovery_search  # noqa: E402
-from chain_keys import entry_id  # noqa: E402
+from chain_keys import digest, entry_id  # noqa: E402
 from recovery_search import (  # noqa: E402
     RecoverySearchError,
     RecoveryStateExplorer,
@@ -593,6 +593,63 @@ def test_each_corpus_replay_boot_carries_configured_prefix_identity() -> None:
     replay_rows[0]["corpus_replay"]["recorded_keys"][0]["function"] = "mutated"
     assert keys[0]["function"] != "mutated"
     assert replay_rows[1]["corpus_replay"]["recorded_keys"][0] == keys[0]
+
+
+def test_each_point_seed_replay_boot_carries_complete_configured_chain() -> None:
+    calibration, _calibration_keys = _key_trace(
+        merge_operation_traces([_write(1, 0, 0x10)], []), ["first"]
+    )
+    recovery, _recovery_keys = _key_trace(
+        merge_operation_traces([_write(2, 1, 0x20)], []), ["second"]
+    )
+    point_ids = ["w[0]", "w[1]"]
+    seed_id = "seed-" + digest([
+        {"kind": "write", "index": 0},
+        {"kind": "write", "index": 1},
+    ])[:24]
+    corpus_entry = {"id": seed_id, "point_ids": point_ids}
+
+    def boot(_state, _chain, generation):
+        return (
+            {"boot_outcome": "success", "signals": {}},
+            recovery if generation == 1 else (),
+        )
+
+    explorer = RecoveryStateExplorer(
+        PersistentState.from_bytes(b"\xff\xff", base_address=0x1000),
+        calibration,
+        first_cuts=(("write", 0),),
+        max_cuts=2,
+        max_new_states=1,
+        max_wall_time_s=30,
+        clock=lambda: 1.0,
+        boot_state=boot,
+        flash_base=0x1000,
+        corpus_entries=[corpus_entry],
+        corpus_replay_max_entries=1,
+    )
+
+    results, _summary = explorer.run()
+    replay_rows = [row for row in results if row.get("corpus_replay_step")]
+
+    assert len(replay_rows) == 2
+    for index, row in enumerate(replay_rows, 1):
+        replay = row["corpus_replay"]
+        assert replay["entry_id"] == seed_id
+        assert replay["final"] is (index == len(replay_rows))
+        assert replay["recorded_point_ids"] == point_ids
+        assert replay["recorded_point_ids"] is not point_ids
+        assert [
+            resolution["imported_from"] for resolution in replay["resolutions"]
+        ] == point_ids[:index]
+        assert "recorded_keys" not in replay
+
+    assert replay_rows[0]["corpus_replay"]["recorded_point_ids"] is not (
+        replay_rows[1]["corpus_replay"]["recorded_point_ids"]
+    )
+    replay_rows[0]["corpus_replay"]["recorded_point_ids"][0] = "w[9]"
+    assert replay_rows[1]["corpus_replay"]["recorded_point_ids"] == point_ids
+    assert corpus_entry["point_ids"] == point_ids == ["w[0]", "w[1]"]
 
 
 def test_plan_only_resolves_corpus_entry_without_booting_it():
