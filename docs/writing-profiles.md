@@ -4256,6 +4256,8 @@ known_findings:
         1:
           operation_kind: erase
           ranges: [{start: 0, end: 1}]
+          function: flash_write
+          call_chain_contains: [fcb_sector_hdr_init, fcb_append_to_scratch]
       # Optional exact-replay identity; entry IDs do not depend on ordinals.
       stable_chain_ids: [chain-9e4310]
     paths_after_cut:
@@ -4290,7 +4292,11 @@ Each `positions` entry specifies an operation kind and one or more inclusive,
 possibly disjoint ranges. A position can use the compact
 `program: [[2, 8], [12, 14]]` form shown above or the explicit
 `operation_kind` plus `ranges` form. A position list is also accepted, where
-the list index is the cut position. `stable_chain_ids` matches
+the list index is the cut position. Optional `function` requires an exact
+observed function, while `call_chain_contains` requires each listed function
+to be present and permits additional frames. These call-context constraints
+require complete canonical corpus keys for every cut in the chain; missing,
+partial, or malformed key evidence fails closed. `stable_chain_ids` matches
 the canonical ID derived from the ordered observed corpus keys, not the
 requested replay ID. Every replay resolution must be exact, the observed key
 kind and target address must agree with its cut and the row's final fault

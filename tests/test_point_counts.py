@@ -542,6 +542,136 @@ def test_state_search_budget_exclusions_are_skipped_not_missing() -> None:
     assert counts["kinds"]["two_cut_state_search"]["requested"] == 0
 
 
+def test_equivalent_generation_one_roots_count_as_tested_first_cuts() -> None:
+    counts = build_point_counts(
+        [
+            {
+                "fault_type": "rs",
+                "fault_injected": True,
+                "boot_outcome": "success",
+                "recovery_state_search": {
+                    "generation": 1,
+                    "chain": {
+                        "cut_count": 1,
+                        "cuts": [{"operation": "write", "operation_index": 20}],
+                    },
+                    "equivalent_chains": [
+                        {
+                            "cut_count": 1,
+                            "cuts": [
+                                {"operation": "write", "operation_index": 21}
+                            ],
+                        },
+                        {
+                            "cut_count": 1,
+                            "cuts": [
+                                {"operation": "write", "operation_index": 22}
+                            ],
+                        },
+                        # Duplicate roots and longer chains must not inflate
+                        # first-cut coverage.
+                        {
+                            "cut_count": 1,
+                            "cuts": [
+                                {"operation": "write", "operation_index": 21}
+                            ],
+                        },
+                        {
+                            "cut_count": 2,
+                            "cuts": [
+                                {"operation": "write", "operation_index": 99},
+                                {"operation": "write", "operation_index": 1},
+                            ],
+                        },
+                    ],
+                },
+                "recovery_state_search_summary": {
+                    "first_cut_states_computed": 3,
+                    "first_cut_program_states_computed": 3,
+                    "states_computed": 5,
+                    "states_reused": 4,
+                    "stopped_reason": "max_new_states",
+                },
+            }
+        ],
+        planned_fault_types=["rs"],
+        expected_control_points=0,
+    )
+
+    first = counts["first_cut_states"]
+    assert first["program"]["tested_states"] == 3
+    assert first["program"]["distinct_states"] == 3
+    assert first["tested_states"] == first["distinct_states"] == 3
+
+
+@pytest.mark.parametrize("fault_injected", [False, None])
+def test_unevaluated_equivalent_roots_do_not_count_as_tested_first_cuts(
+    fault_injected,
+) -> None:
+    result = {
+        "fault_type": "rs",
+        "boot_outcome": "success",
+        "recovery_state_search": {
+            "generation": 1,
+            "chain": {
+                "cut_count": 1,
+                "cuts": [{"operation": "write", "operation_index": 20}],
+            },
+            "equivalent_chains": [
+                {
+                    "cut_count": 1,
+                    "cuts": [{"operation": "write", "operation_index": 21}],
+                }
+            ],
+        },
+        "recovery_state_search_summary": {
+            "first_cut_states_computed": 2,
+            "first_cut_program_states_computed": 2,
+            "states_computed": 2,
+        },
+    }
+    if fault_injected is not None:
+        result["fault_injected"] = fault_injected
+
+    counts = build_point_counts(
+        [result],
+        planned_fault_types=["rs"],
+        expected_control_points=0,
+    )
+
+    assert counts["first_cut_states"]["tested_states"] == 0
+
+
+def test_duplicate_generation_one_rows_do_not_complete_first_cut_coverage() -> None:
+    row = {
+        "fault_type": "rs",
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "recovery_state_search": {
+            "generation": 1,
+            "chain": {
+                "cut_count": 1,
+                "cuts": [{"operation": "write", "operation_index": 20}],
+            },
+        },
+        "recovery_state_search_summary": {
+            "first_cut_states_computed": 2,
+            "first_cut_program_states_computed": 2,
+            "states_computed": 2,
+        },
+    }
+    duplicate = dict(row)
+
+    counts = build_point_counts(
+        [row, duplicate],
+        planned_fault_types=["rs"],
+        expected_control_points=0,
+    )
+
+    assert counts["first_cut_states"]["distinct_states"] == 2
+    assert counts["first_cut_states"]["tested_states"] == 1
+
+
 def test_erase_first_state_search_accounting_is_separate_including_reuse() -> None:
     counts = build_point_counts(
         [

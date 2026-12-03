@@ -560,6 +560,73 @@ def _evaluated_calibration_cuts(
     return _direct_calibration_cuts(evaluated)
 
 
+def _evaluated_state_search_first_cuts(
+    results: Sequence[Mapping[str, Any]],
+) -> Dict[str, Set[int]]:
+    """Return first cuts covered by evaluated generation-one states.
+
+    A single recovery boot can represent several one-cut chains that converge
+    on the same persistent state.  Those equivalent roots are tested by the
+    representative boot.  Longer equivalent chains do not establish first-cut
+    coverage and are deliberately excluded.
+    """
+    covered: Dict[str, Set[int]] = {"program": set(), "erase": set()}
+    for result in results:
+        if (
+            result.get("fault_injected") is not True
+            or result_is_infrastructure_error(result)
+            or result_has_initial_timeout(result)
+            or _is_skipped(result)
+        ):
+            continue
+        metadata = result.get("recovery_state_search")
+        generation = metadata.get("generation") if isinstance(metadata, Mapping) else None
+        if (
+            not isinstance(generation, int)
+            or isinstance(generation, bool)
+            or generation != 1
+        ):
+            continue
+        chains = [metadata.get("chain")]
+        equivalent_chains = metadata.get("equivalent_chains")
+        if isinstance(equivalent_chains, Sequence) and not isinstance(
+            equivalent_chains, (str, bytes)
+        ):
+            chains.extend(equivalent_chains)
+        for chain in chains:
+            if not isinstance(chain, Mapping):
+                continue
+            cuts = chain.get("cuts")
+            if (
+                not isinstance(cuts, Sequence)
+                or isinstance(cuts, (str, bytes))
+                or len(cuts) != 1
+                or not isinstance(cuts[0], Mapping)
+            ):
+                continue
+            cut_count = chain.get("cut_count", len(cuts))
+            index = cuts[0].get("operation_index")
+            if (
+                not isinstance(cut_count, int)
+                or isinstance(cut_count, bool)
+                or not isinstance(index, int)
+                or isinstance(index, bool)
+                or index < 0
+            ):
+                continue
+            if cut_count != 1:
+                continue
+            raw_operation = str(cuts[0].get("operation") or "").strip().lower()
+            if raw_operation in {"program", "write"}:
+                operation = "program"
+            elif raw_operation == "erase":
+                operation = "erase"
+            else:
+                continue
+            covered[operation].add(index)
+    return covered
+
+
 def _populate_first_cut_states(
     counts: Dict[str, Any],
     results: Sequence[Mapping[str, Any]],
@@ -781,6 +848,7 @@ def _populate_first_cut_states(
     elif state_results:
         summary = _state_search_summary(state_results)
         if summary:
+            covered_first_cuts = _evaluated_state_search_first_cuts(state_results)
             block["available"] = True
             block["strategy"] = (
                 summary.get("first_cut_strategy") or strategy or "state_search"
@@ -816,9 +884,9 @@ def _populate_first_cut_states(
                 0,
                 int(summary.get("first_cut_erase_states_reused", 0) or 0),
             )
-            for domain, computed, reused, kind in (
-                ("program", p_comp, p_dups, "state_search_single_cut"),
-                ("erase", e_comp, e_dups, "state_search_single_cut_erase"),
+            for domain, computed, reused in (
+                ("program", p_comp, p_dups),
+                ("erase", e_comp, e_dups),
             ):
                 candidate_cuts = max(
                     0,
@@ -872,7 +940,7 @@ def _populate_first_cut_states(
                 )
                 tested_states = min(
                     distinct_states,
-                    int(counts["kinds"][kind]["evaluated"]),
+                    len(covered_first_cuts[domain]),
                 )
                 block[domain].update(
                     {

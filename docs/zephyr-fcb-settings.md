@@ -122,7 +122,10 @@ first-cut positions for the two documented failures:
 
 - `acknowledged_record_lost_or_stale` at the `fcb_sector_hdr_init()` cut
   identifies the `#121749` active-sector erasure observation in this settings
-  workload.
+  workload. A separate non-overlapping two-cut class covers follow-up program
+  cut 1 after any first cut except program cut 19, and only when its observed
+  call chain contains both `fcb_sector_hdr_init()` and
+  `fcb_append_to_scratch()`.
 - `torn_record_value` at the seeded `settings_line_write()` cut identifies the
   `#122446` erased-CRC collision.
 

@@ -358,6 +358,45 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
                 "state-122446",
                 ["torn_record_value"],
             ),
+            {
+                "point_id": "rs:9:1",
+                "state_identity": "state-121749-followup",
+                "finding_codes": ["acknowledged_record_lost_or_stale"],
+                "recovery_state_search": {
+                    "chain": {
+                        "cuts": [
+                            {
+                                "operation": "program",
+                                "operation_index": 9,
+                                "corpus_key": {
+                                    "kind": "write",
+                                    "function": "nrf_gpio_port_out_set",
+                                    "call_chain": ["spi_nor_write", "fcb_append"],
+                                    "target": {"address": 0x60002000},
+                                    "occurrence": 1,
+                                    "index_hint": 9,
+                                },
+                            },
+                            {
+                                "operation": "program",
+                                "operation_index": 1,
+                                "corpus_key": {
+                                    "kind": "write",
+                                    "function": "nrf_gpio_port_out_set",
+                                    "call_chain": [
+                                        "spi_nor_write",
+                                        "fcb_sector_hdr_init",
+                                        "fcb_append_to_scratch",
+                                    ],
+                                    "target": {"address": 0x60002020},
+                                    "occurrence": 1,
+                                    "index_hint": 1,
+                                },
+                            },
+                        ]
+                    }
+                },
+            },
             finding(
                 19,
                 "state-old-121749-composite",
@@ -386,6 +425,16 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
                 },
             },
         ]
+        overlap = json.loads(json.dumps(rows[2]))
+        overlap["point_id"] = "rs:19:1"
+        overlap["state_identity"] = "state-121749-overlap-guard"
+        overlap["recovery_state_search"]["chain"]["cuts"][0][
+            "operation_index"
+        ] = 19
+        overlap["recovery_state_search"]["chain"]["cuts"][0]["corpus_key"][
+            "index_hint"
+        ] = 19
+        rows.insert(3, overlap)
         failures = [
             {"point_id": row["point_id"], "state_identity": row["state_identity"]}
             for row in rows
@@ -394,7 +443,8 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
         self.assertEqual(
             summary["counts"],
             {
-                "zephyr_121749_active_sector_erasure": 1,
+                "zephyr_121749_active_sector_erasure": 2,
+                "zephyr_121749_followup_header_init": 1,
                 "zephyr_122446_erased_crc_collision": 1,
             },
         )

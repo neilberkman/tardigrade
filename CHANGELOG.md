@@ -13,8 +13,12 @@ The format follows [common-changelog](https://common-changelog.org/).
   low-concurrency call-context shards, and carries a guarded recovery-chain
   corpus between successful runs. Its ELF retains DWARF function data required
   to resolve call-context keys. Exact known classes cover the documented
-  #121749 and #122446 observations; new, ambiguous, or moved findings fail the
-  novelty policy and retain merged evidence.
+  #121749 and #122446 observations, including the header-initialization
+  follow-up identified by its observed call chain; new, ambiguous, or moved
+  findings fail the novelty policy and retain merged evidence.
+- Known-finding cut-chain positions can require an exact observed function and
+  named call-chain members. The matcher requires complete canonical corpus-key
+  evidence for every cut and rejects partial or malformed evidence.
 - The weekly MCUboot current-head workflow keeps its eight-profile quick
   matrix and adds one rotating, bounded `best_first` recovery-state search
   across swap-move, swap-scratch, and swap-offset revert. The deep lane covers
@@ -229,6 +233,9 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- First-cut coverage accounting credits unique equivalent one-cut chains from
+  an evaluated generation-one boot without letting duplicate replay rows
+  inflate coverage.
 - Offline state-search merging normalizes reported search orders before shard
   agreement and call-context compatibility checks, closing mixed-case and
   surrounding-whitespace bypasses of the dynamic-order rejection.

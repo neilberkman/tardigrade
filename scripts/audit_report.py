@@ -1106,6 +1106,33 @@ def summarize_known_findings(
                 for item in expected["ranges"]
             ):
                 return False
+            expected_function = expected.get("function")
+            expected_members = expected.get("call_chain_contains") or []
+            if expected_function is not None or expected_members:
+                key = cuts[position].get("corpus_key")
+                if not isinstance(key, dict):
+                    return False
+                actual_function = key.get("function")
+                actual_chain = key.get("call_chain")
+                if (
+                    not isinstance(actual_function, str)
+                    or not actual_function.strip()
+                    or not isinstance(actual_chain, list)
+                    or not actual_chain
+                    or not all(
+                        isinstance(member, str) and member.strip()
+                        for member in actual_chain
+                    )
+                ):
+                    return False
+                if (
+                    expected_function is not None
+                    and actual_function != expected_function
+                ):
+                    return False
+                actual_members = set(actual_chain)
+                if any(member not in actual_members for member in expected_members):
+                    return False
         return True
 
     def cut_chain_match(row: Dict[str, Any], matcher: Dict[str, Any]) -> bool:

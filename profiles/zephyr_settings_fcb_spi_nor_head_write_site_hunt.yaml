@@ -22,6 +22,27 @@ known_findings:
         0:
           operation_kind: program
           ranges: [{ start: 19, end: 19 }]
+  zephyr_121749_followup_header_init:
+    exactly_finding_codes:
+      - acknowledged_record_lost_or_stale
+    none_finding_codes:
+      - deleted_key_reappeared
+      - post_recovery_write_failed
+      - torn_record_value
+    cut_chain:
+      length: 2
+      positions:
+        0:
+          operation_kind: program
+          ranges:
+            - { start: 0, end: 18 }
+            - { start: 20, end: 1000000 }
+        1:
+          operation_kind: program
+          ranges: [{ start: 1, end: 1 }]
+          call_chain_contains:
+            - fcb_sector_hdr_init
+            - fcb_append_to_scratch
   zephyr_122446_erased_crc_collision:
     exactly_finding_codes:
       - torn_record_value

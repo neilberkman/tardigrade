@@ -134,6 +134,90 @@ def test_parser_combines_positional_cut_ranges_with_chain_metadata() -> None:
     assert set(parsed["cut_chain"]["positions"]) == {"0", "1"}
 
 
+def test_parser_and_matcher_require_exact_observed_cut_call_chain_evidence() -> None:
+    classes = _parse_known_findings(
+        {
+            "header_init_followup": {
+                "exactly_finding_codes": ["RECORD_LOSS"],
+                "cut_chain": {
+                    "length": 2,
+                    "positions": {
+                        1: {
+                            "program": [1, 1],
+                            "function": "flash_write",
+                            "call_chain_contains": [
+                                "fcb_sector_hdr_init",
+                                "fcb_append_to_scratch",
+                            ],
+                        }
+                    },
+                },
+            }
+        }
+    )
+    position = classes[0]["cut_chain"]["positions"]["1"]
+    assert position["function"] == "flash_write"
+    assert position["call_chain_contains"] == [
+        "fcb_append_to_scratch",
+        "fcb_sector_hdr_init",
+    ]
+
+    def row(point: str, state: str, key) -> dict:
+        value = _chain_row(point, state, 1)
+        value["recovery_state_search"]["chain"]["cuts"][0]["corpus_key"] = {
+            "kind": "write",
+            "function": "flash_write",
+            "call_chain": ["fcb_append"],
+            "target": {"address": 4096},
+            "occurrence": 1,
+            "index_hint": 3,
+        }
+        value["recovery_state_search"]["chain"]["cuts"][1].update(
+            operation="write",
+            corpus_key=key,
+        )
+        return value
+
+    exact_key = {
+        "kind": "write",
+        "function": "flash_write",
+        "call_chain": [
+            "spi_nor_write",
+            "fcb_sector_hdr_init",
+            "fcb_append_to_scratch",
+        ],
+        "target": {"address": 8192},
+        "occurrence": 1,
+        "index_hint": 1,
+    }
+    rows = [
+        row("exact", "state-exact", exact_key),
+        row("missing", "state-missing", None),
+        row(
+            "wrong-function",
+            "state-wrong-function",
+            {**exact_key, "function": "other_write"},
+        ),
+        row(
+            "wrong-chain",
+            "state-wrong-chain",
+            {**exact_key, "call_chain": ["fcb_append"]},
+        ),
+        row(
+            "malformed",
+            "state-malformed",
+            {**exact_key, "call_chain": ["fcb_sector_hdr_init", 3]},
+        ),
+    ]
+    summary = summarize_known_findings(
+        rows,
+        [_failure(item["point_id"], item["state_identity"]) for item in rows],
+        classes,
+    )
+    assert summary["counts"] == {"header_init_followup": 1}
+    assert summary["unclassified"] == 4
+
+
 def test_positional_cut_chain_distinguishes_same_first_cut_and_supports_stable_id() -> None:
     late_keys = [
         {

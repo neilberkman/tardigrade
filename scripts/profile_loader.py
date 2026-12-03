@@ -9863,7 +9863,8 @@ def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
     allowed = {
         "operation_kind", "operation", "kind", "cut_index_ranges",
         "cut_ranges", "ranges", "indices", "program", "write", "w",
-        "erase", "e", "position", "index",
+        "erase", "e", "position", "index", "function",
+        "call_chain_contains",
     }
     unknown = sorted(set(value) - allowed)
     if unknown:
@@ -9875,6 +9876,21 @@ def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
         range_value = value[operation]
     aliases = {"w": "program", "write": "program", "e": "erase"}
     operation = aliases.get(str(operation).strip().lower(), str(operation).strip().lower())
+    evidence: Dict[str, Any] = {}
+    if "function" in value:
+        function = value["function"]
+        if not isinstance(function, str) or not function.strip():
+            raise ProfileError(context + ".function: expected non-empty string")
+        evidence["function"] = function.strip()
+    if "call_chain_contains" in value:
+        members = _known_finding_string_list(
+            value["call_chain_contains"], context + ".call_chain_contains"
+        )
+        if not members:
+            raise ProfileError(
+                context + ".call_chain_contains: expected non-empty strings"
+            )
+        evidence["call_chain_contains"] = members
     if isinstance(range_value, dict) and range_value and all(
         aliases.get(str(key).strip().lower(), str(key).strip().lower())
         in {"program", "erase"}
@@ -9887,7 +9903,11 @@ def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
             operation = next(iter(parsed_ranges))
         if set(parsed_ranges) != {operation}:
             raise ProfileError(context + ": operation kind and ranges disagree")
-        return {"operation_kind": operation, "ranges": parsed_ranges[operation]}
+        return {
+            "operation_kind": operation,
+            "ranges": parsed_ranges[operation],
+            **evidence,
+        }
     if operation not in {"program", "erase"}:
         raise ProfileError(context + ": operation kind must be program or erase")
     if range_value is None:
@@ -9895,7 +9915,11 @@ def _known_finding_chain_position(value: Any, context: str) -> Dict[str, Any]:
     ranges = _known_finding_cut_ranges(
         {operation: range_value}, context + ".cut_index_ranges"
     )
-    return {"operation_kind": operation, "ranges": ranges[operation]}
+    return {
+        "operation_kind": operation,
+        "ranges": ranges[operation],
+        **evidence,
+    }
 
 
 def _known_finding_cut_chain(value: Any, context: str) -> Dict[str, Any]:
