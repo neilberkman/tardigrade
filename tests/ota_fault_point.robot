@@ -87,6 +87,7 @@ ${PHASE2_WALL_TIMEOUT_S}       30
 ${RUNFOR_WATCHDOG_TIMEOUT_S}   300
 ${TEST_RUNFOR_ERROR_LABEL}     ${EMPTY}
 ${VOLATILE_REGIONS_B64}        ${EMPTY}
+${VOLATILE_REGIONS_AUTO}       false
 ${RETAINED_REGIONS_B64}        ${EMPTY}
 ${VBAT_PRESENT}                ${EMPTY}
 ${ZERO_POINT_EXECUTE_CONTROL}  false
@@ -277,6 +278,7 @@ Run Runtime Fault Point
     Execute Command    $recovery_coverage_b64="${RECOVERY_COVERAGE_B64}"
     Execute Command    $recovery_coverage_file="${RECOVERY_COVERAGE_FILE}"
     Execute Command    $volatile_regions_b64="${VOLATILE_REGIONS_B64}"
+    Execute Command    $volatile_regions_auto="${VOLATILE_REGIONS_AUTO}"
     Run Keyword If    '${RETAINED_REGIONS_B64}' != ''    Execute Command    $retained_regions_b64="${RETAINED_REGIONS_B64}"
     Run Keyword If    '${VBAT_PRESENT}' != ''    Execute Command    $vbat_present="${VBAT_PRESENT}"
     Execute Command    $slot_exec_base=${SLOT_EXEC_BASE}

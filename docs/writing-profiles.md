@@ -192,7 +192,7 @@ sequence of reset, state restoration, script, and hook invocations:
    CPU so that every released CPU runs from the exact reset instant without a
    1-quantum lag, even when the preceding run halted the CPU mid-quantum from a
    memory hook, watchpoint, interrupt-begin hook, or peripheral fault.
-3. **Clear volatile state**: Zero `memory.sram` and declared
+3. **Clear volatile state**: Zero `memory.sram` and resolved
    `memory.volatile_regions` (preserving `memory.retained_regions`), verify
    that any volatile `success_criteria.marker_address` was cleared, reload the
    bootloader ELF segments, and restore platform hardware-init registers.
@@ -615,8 +615,8 @@ success_criteria:
 ```
 
 Before every recovery boot, tardigrade fills `memory.sram` with zero so this
-criterion can pass only when the recovered firmware writes the marker. Declare
-additional volatile ranges when a platform has retained RAM outside that main
+criterion can pass only when the recovered firmware writes the marker. An
+explicit list can declare additional volatile ranges outside that main
 interval:
 
 ```yaml
@@ -625,6 +625,30 @@ memory:
   volatile_regions:
     - { name: retained_ram, base: 0x21000000, size: 0x1000 }
 ```
+
+Use `volatile_regions: auto` to discover every `Memory.MappedMemory`
+registration on the live Renode system bus. An `auto` entry can also be mixed
+with explicit entries:
+
+```yaml
+memory:
+  sram: { start: 0x20000000, end: 0x20020000 }
+  volatile_regions:
+    - auto
+    - { name: external_scratch, base: 0x60000000, size: 0x10000 }
+```
+
+Auto discovery excludes the persistent-memory backend, the VMA and distinct
+LMA ranges of every nonempty bootloader ELF `PT_LOAD`, and all retained
+regions. Retained subranges are subtracted from larger discovered windows.
+Each result row and `summary.runtime_sweep` record the exact list as
+`resolved_volatile_regions`, including each region's `base`, `size`, `name`,
+and whether its `source` was `auto`, `explicit`, or `memory.sram`. This
+resolution happens against the loaded machine, so it also includes memory
+added by platform includes. Explicit entries remain authoritative when mixed
+with `auto`; only retained subranges are removed from them. A profile that uses
+only an explicit list keeps the previous clearing, reporting, and
+Robot-variable behavior.
 
 At the first recovery boundary for each point, tardigrade verifies that clearing
 removed any preexisting matching value from a marker inside one of these

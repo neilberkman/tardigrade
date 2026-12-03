@@ -957,6 +957,7 @@ class MemoryConfig:
         "erase_regions",
         "postmortem_partitions",
         "volatile_regions",
+        "volatile_regions_auto",
         "retained_regions",
         "vbat_present",
     )
@@ -973,6 +974,7 @@ class MemoryConfig:
         erase_regions: Optional[List[MemoryRegionConfig]] = None,
         postmortem_partitions: Optional[List[MemoryRegionConfig]] = None,
         volatile_regions: Optional[List[MemoryRegionConfig]] = None,
+        volatile_regions_auto: bool = False,
         page_size_explicit: Optional[bool] = None,
         erase_fill: Optional[int] = None,
         retained_regions: Optional[List[MemoryRegionConfig]] = None,
@@ -1005,6 +1007,7 @@ class MemoryConfig:
         self.erase_regions = erase_regions or []
         self.postmortem_partitions = postmortem_partitions or []
         self.volatile_regions = volatile_regions or []
+        self.volatile_regions_auto = bool(volatile_regions_auto)
         self.retained_regions = retained_regions or []
         self.vbat_present = vbat_present
 
@@ -5443,6 +5446,8 @@ class ProfileConfig:
                 ).encode("utf-8")
             ).decode("ascii")
             vars_list.append("VOLATILE_REGIONS_B64:{}".format(encoded_volatile))
+        if mem.volatile_regions_auto:
+            vars_list.append("VOLATILE_REGIONS_AUTO:true")
         if mem.retained_regions:
             retained_payload = [
                 {
@@ -6426,6 +6431,32 @@ def _parse_memory_regions(
     return regions
 
 
+def _parse_volatile_regions(raw: Optional[Any]) -> Tuple[List[MemoryRegionConfig], bool]:
+    """Parse explicit volatile regions and the optional runtime auto marker."""
+    if raw == "auto":
+        return [], True
+    if raw is None:
+        return [], False
+    if not isinstance(raw, list):
+        raise ProfileError("memory.volatile_regions: expected list or auto")
+    auto = False
+    explicit = []
+    for index, entry in enumerate(raw):
+        if entry == "auto":
+            if auto:
+                raise ProfileError(
+                    "memory.volatile_regions[{}]: duplicate auto entry".format(index)
+                )
+            auto = True
+            continue
+        if isinstance(entry, str):
+            raise ProfileError(
+                "memory.volatile_regions[{}]: expected mapping or auto".format(index)
+            )
+        explicit.append(entry)
+    return _parse_memory_regions(explicit, "memory.volatile_regions"), auto
+
+
 def _parse_flash_timing(raw: Any) -> Optional[str | Dict[str, int]]:
     # PyYAML also decodes unquoted 'off' as False.
     if raw is None or raw is False or raw == "off":
@@ -6511,8 +6542,8 @@ def _parse_memory(raw: Dict[str, Any]) -> MemoryConfig:
     postmortem_partitions = _parse_memory_regions(
         raw.get("postmortem_partitions"), "memory.postmortem_partitions"
     )
-    volatile_regions = _parse_memory_regions(
-        raw.get("volatile_regions"), "memory.volatile_regions"
+    volatile_regions, volatile_regions_auto = _parse_volatile_regions(
+        raw.get("volatile_regions")
     )
     if any(region.sector_size is not None for region in volatile_regions):
         raise ProfileError("memory.volatile_regions does not accept sector_size")
@@ -6581,6 +6612,7 @@ def _parse_memory(raw: Dict[str, Any]) -> MemoryConfig:
         erase_regions=erase_regions,
         postmortem_partitions=postmortem_partitions,
         volatile_regions=volatile_regions,
+        volatile_regions_auto=volatile_regions_auto,
         retained_regions=_parse_memory_regions(raw.get("retained_regions"), "memory.retained_regions"),
         vbat_present=_parse_bool(raw["vbat_present"], "memory.vbat_present") if "vbat_present" in raw else None,
         page_size_explicit=("page_size" in raw),
@@ -12384,9 +12416,20 @@ def _validate_strict_memory(raw: Any, context: str) -> None:
         regions = raw.get(field_name)
         if regions is None:
             continue
+        if field_name == "volatile_regions" and regions == "auto":
+            continue
         if not isinstance(regions, list):
-            raise ProfileError("{}.{}: expected list".format(context, field_name))
+            expected = "list or auto" if field_name == "volatile_regions" else "list"
+            raise ProfileError("{}.{}: expected {}".format(context, field_name, expected))
         for index, region in enumerate(regions):
+            if field_name == "volatile_regions" and region == "auto":
+                continue
+            if field_name == "volatile_regions" and not isinstance(region, dict):
+                raise ProfileError(
+                    "{}.{}[{}]: expected mapping or auto".format(
+                        context, field_name, index
+                    )
+                )
             region_keys = {"base", "size", "name"}
             if field_name == "retained_regions":
                 region_keys.add("fill")

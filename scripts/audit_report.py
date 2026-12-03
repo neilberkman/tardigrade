@@ -2705,6 +2705,20 @@ def summarize_runtime_sweep(
             ),
         },
     }
+    resolved_volatile_regions = next(
+        (
+            result.get("resolved_volatile_regions")
+            for result in results
+            if isinstance(result.get("resolved_volatile_regions"), list)
+        ),
+        None,
+    )
+    if resolved_volatile_regions is not None:
+        summary["resolved_volatile_regions"] = [
+            dict(region)
+            for region in resolved_volatile_regions
+            if isinstance(region, dict)
+        ]
     known_finding_classes = list(
         getattr(profile, "known_findings", []) or []
     ) if profile is not None else []

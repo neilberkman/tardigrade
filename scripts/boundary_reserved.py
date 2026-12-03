@@ -2,6 +2,7 @@
 
 BOUNDARY_RESERVED_VARIABLES = frozenset((
     "VOLATILE_REGIONS_B64",
+    "VOLATILE_REGIONS_AUTO",
     "RETAINED_REGIONS_B64",
     "VBAT_PRESENT",
     # Every variable declared by the shared Robot suite or consumed by the

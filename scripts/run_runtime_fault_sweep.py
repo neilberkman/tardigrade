@@ -1430,8 +1430,257 @@ def _machine_reset(apply_tracking_gate=True):
     reset_sticky_handoff_state()
 
 
+def _subtract_address_ranges(base, size, exclusions):
+    """Return half-open pieces of ``base,size`` outside every exclusion."""
+    start = int(base)
+    end = start + int(size)
+    pieces = [(start, end)] if end > start else []
+    normalized = sorted(
+        (int(item[0]), int(item[0]) + int(item[1]))
+        for item in exclusions
+        if int(item[1]) > 0
+    )
+    for excluded_start, excluded_end in normalized:
+        next_pieces = []
+        for piece_start, piece_end in pieces:
+            if excluded_end <= piece_start or piece_end <= excluded_start:
+                next_pieces.append((piece_start, piece_end))
+                continue
+            if piece_start < excluded_start:
+                next_pieces.append((piece_start, excluded_start))
+            if excluded_end < piece_end:
+                next_pieces.append((excluded_end, piece_end))
+        pieces = next_pieces
+        if not pieces:
+            break
+    return [(piece_start, piece_end - piece_start) for piece_start, piece_end in pieces]
+
+
+def _bootloader_elf_load_regions(path):
+    """Read the VMA and distinct LMA ranges of every nonempty PT_LOAD."""
+    with open(str(path), 'rb') as elf_file:
+        image = elf_file.read()
+    if len(image) < 16 or image[:4] != b'\x7fELF':
+        raise RuntimeError('invalid bootloader ELF for volatile discovery: {}'.format(path))
+
+    def byte_at(offset):
+        value = image[offset]
+        return ord(value) if isinstance(value, str) else int(value)
+
+    elf_class = byte_at(4)
+    elf_data = byte_at(5)
+    if elf_data == 1:
+        endian = '<'
+    elif elf_data == 2:
+        endian = '>'
+    else:
+        raise RuntimeError('unsupported bootloader ELF byte order for volatile discovery')
+    if elf_class == 1:
+        header_size = 52
+        phoff_offset, phoff_format = 28, 'I'
+        phentsize_offset, phnum_offset = 42, 44
+        vaddr_offset, address_format = 8, 'I'
+        paddr_offset, memsz_offset = 12, 20
+    elif elf_class == 2:
+        header_size = 64
+        phoff_offset, phoff_format = 32, 'Q'
+        phentsize_offset, phnum_offset = 54, 56
+        vaddr_offset, address_format = 16, 'Q'
+        paddr_offset, memsz_offset = 24, 40
+    else:
+        raise RuntimeError('unsupported bootloader ELF class for volatile discovery')
+    if len(image) < header_size:
+        raise RuntimeError('truncated bootloader ELF header for volatile discovery')
+    phoff = struct.unpack_from(endian + phoff_format, image, phoff_offset)[0]
+    phentsize = struct.unpack_from(endian + 'H', image, phentsize_offset)[0]
+    phnum = struct.unpack_from(endian + 'H', image, phnum_offset)[0]
+    minimum_entry = 32 if elf_class == 1 else 56
+    if phentsize < minimum_entry or phoff + phentsize * phnum > len(image):
+        raise RuntimeError('invalid bootloader ELF program headers for volatile discovery')
+    regions = []
+    for index in range(phnum):
+        offset = phoff + index * phentsize
+        p_type = struct.unpack_from(endian + 'I', image, offset)[0]
+        if p_type != 1:
+            continue
+        vaddr = struct.unpack_from(endian + address_format, image, offset + vaddr_offset)[0]
+        paddr = struct.unpack_from(endian + address_format, image, offset + paddr_offset)[0]
+        memsz = struct.unpack_from(endian + address_format, image, offset + memsz_offset)[0]
+        if memsz <= 0:
+            continue
+        regions.append((int(vaddr), int(memsz)))
+        if paddr != vaddr:
+            regions.append((int(paddr), int(memsz)))
+    if not regions:
+        raise RuntimeError('bootloader ELF has no nonempty PT_LOAD ranges for volatile discovery')
+    return regions
+
+
+def _same_peripheral(left, right):
+    if left is right:
+        return True
+    try:
+        return bool(left.Equals(right))
+    except Exception:
+        return False
+
+
+def _discover_mapped_memory_regions(machine=None, mapped_memories=None):
+    """Enumerate each system-bus registration of every MappedMemory."""
+    active_machine = machine if machine is not None else monitor.Machine
+    if mapped_memories is None:
+        import clr
+        from Antmicro.Renode.Peripherals.Memory import MappedMemory
+        mapped_memories = active_machine.GetPeripheralsOfType(
+            clr.GetClrType(MappedMemory)
+        )
+    regions = []
+    for peripheral in mapped_memories:
+        try:
+            local_name = str(active_machine.GetLocalName(peripheral))
+        except Exception:
+            local_name = 'mapped_memory'
+        try:
+            registrations = active_machine.SystemBus.GetRegistrationPoints(peripheral)
+        except Exception as exc:
+            raise RuntimeError(
+                'could not inspect MappedMemory {} registrations: {}'.format(
+                    local_name, exc
+                )
+            )
+        for registration in registrations:
+            address_range = getattr(registration, 'Range', None)
+            if address_range is None:
+                continue
+            start = int(address_range.StartAddress)
+            end = int(address_range.EndAddress) + 1
+            if end <= start:
+                continue
+            regions.append({
+                'name': local_name,
+                'base': start,
+                'size': end - start,
+                'peripheral': peripheral,
+            })
+    regions.sort(key=lambda item: (int(item['base']), int(item['size']), item['name']))
+    return regions
+
+
+def _persistent_mapped_memory_objects(active_backend):
+    data = active_backend.get('data') if isinstance(active_backend, dict) else None
+    objects = []
+    if data is not None:
+        objects.append(data)
+        for attr in ('Flash', 'BackingMemory', 'Nvm'):
+            try:
+                candidate = getattr(data, attr)
+            except Exception:
+                candidate = None
+            if candidate is not None:
+                objects.append(candidate)
+    return objects
+
+
+def _resolve_auto_volatile_regions(
+    declared_regions,
+    active_retained,
+    bootloader_path,
+    active_backend,
+    discovered_regions=None,
+):
+    """Combine declared memory with safe auto-discovered MappedMemory spans."""
+    retained_ranges = [
+        (int(region['base']), int(region['size']))
+        for region in active_retained or ()
+    ]
+    declared_ranges = [
+        (int(region['base']), int(region['size']))
+        for region in declared_regions
+    ]
+    persistent_objects = _persistent_mapped_memory_objects(active_backend)
+    backend_ranges = []
+    backend_base = active_backend.get('bus_base') if isinstance(active_backend, dict) else None
+    backend_size = active_backend.get('bus_size') if isinstance(active_backend, dict) else None
+    if backend_base is not None and backend_size is not None and int(backend_size) > 0:
+        backend_ranges.append((int(backend_base), int(backend_size)))
+    elf_ranges = _bootloader_elf_load_regions(bootloader_path)
+    auto_regions = (
+        _discover_mapped_memory_regions()
+        if discovered_regions is None
+        else list(discovered_regions)
+    )
+    persistent_registration_ranges = [
+        (int(region['base']), int(region['size']))
+        for region in auto_regions
+        if any(
+            _same_peripheral(region.get('peripheral'), persistent)
+            for persistent in persistent_objects
+        )
+    ]
+    protected_backend_ranges = backend_ranges + persistent_registration_ranges
+    resolved = []
+    for region in declared_regions:
+        pieces = _subtract_address_ranges(
+            region['base'],
+            region['size'],
+            retained_ranges,
+        )
+        for piece_base, piece_size in pieces:
+            name = str(region.get('name') or 'volatile')
+            if len(pieces) > 1:
+                name = '{}@0x{:X}'.format(name, piece_base)
+            resolved.append({
+                'name': name,
+                'base': piece_base,
+                'size': piece_size,
+                'source': str(region.get('source') or 'explicit'),
+            })
+
+    accepted_auto_ranges = []
+    for region in auto_regions:
+        if any(
+            _same_peripheral(region.get('peripheral'), persistent)
+            for persistent in persistent_objects
+        ):
+            continue
+        exclusions = (
+            declared_ranges
+            + retained_ranges
+            + protected_backend_ranges
+            + elf_ranges
+            + accepted_auto_ranges
+        )
+        pieces = _subtract_address_ranges(
+            region['base'], region['size'], exclusions
+        )
+        for piece_base, piece_size in pieces:
+            accepted_auto_ranges.append((piece_base, piece_size))
+            resolved.append({
+                'name': 'auto:{}@0x{:X}'.format(
+                    str(region.get('name') or 'mapped_memory'), piece_base
+                ),
+                'base': piece_base,
+                'size': piece_size,
+                'source': 'auto',
+            })
+    resolved.sort(key=lambda item: (int(item['base']), int(item['size']), item['name']))
+    return resolved
+
+
+def _volatile_regions_report():
+    return [
+        {
+            'name': str(region.get('name') or 'volatile'),
+            'base': int(region['base']),
+            'size': int(region['size']),
+            'source': str(region.get('source') or 'explicit'),
+        }
+        for region in globals().get('volatile_regions') or ()
+    ]
+
+
 def _clear_volatile_memory():
-    """Clear every profile-declared volatile range before a recovery boot."""
+    """Clear every resolved volatile range before a recovery boot."""
     import System
     chunk_limit = 65536
     active_retained = list(globals().get('retained_regions') or ())
@@ -1491,11 +1740,11 @@ def _clear_volatile_memory():
                 r_fill = int(r_item.get('fill', 0)) & 0xFF
                 if active_reset_kind == 'power_on':
                     r_fill = 0
+                fill_buf = System.Array.CreateInstance(System.Byte, r_size)
                 if r_fill != 0:
-                    fill_buf = System.Array.CreateInstance(System.Byte, r_size)
                     for i in range(r_size):
                         fill_buf[i] = r_fill
-                    bus.WriteBytes(fill_buf, r_base)
+                bus.WriteBytes(fill_buf, r_base)
 
 
 def _capture_recovery_marker_precondition():
@@ -1887,7 +2136,14 @@ volatile_regions = [{
     'name': 'sram',
     'base': sram_start,
     'size': sram_end - sram_start,
+    'source': 'memory.sram',
 }]
+volatile_regions_auto_raw = get_optional_var(
+    'volatile_regions_auto', 'false'
+).strip().lower()
+if volatile_regions_auto_raw not in ('0', '1', 'false', 'true', 'no', 'yes'):
+    raise RuntimeError('volatile_regions_auto must be true or false')
+volatile_regions_auto_enabled = volatile_regions_auto_raw in ('1', 'true', 'yes')
 volatile_regions_b64 = get_optional_var('volatile_regions_b64', '')
 if volatile_regions_b64:
     try:
@@ -1909,6 +2165,7 @@ if volatile_regions_b64:
             'name': str(region.get('name') or 'volatile_{}'.format(index)),
             'base': base,
             'size': size,
+            'source': 'explicit',
         })
 retained_regions = []
 retained_regions_b64 = get_optional_var('retained_regions_b64', '')
@@ -2103,6 +2360,18 @@ backend['bus_base'] = backend_bus_base
 backend['bus_size'] = backend_bus_size
 if backend['kind'] == 'mram' and hasattr(backend['data'], 'ProgramAddressBase'):
     backend['data'].ProgramAddressBase = int(backend_bus_base or 0)
+if volatile_regions_auto_enabled:
+    volatile_regions = _resolve_auto_volatile_regions(
+        volatile_regions,
+        retained_regions,
+        bootloader_elf,
+        backend,
+    )
+    log(
+        'resolved {} volatile regions from system-bus MappedMemory'.format(
+            len(volatile_regions)
+        )
+    )
 
 _RESET_DOMAIN_FAMILIES = {
     'cortex_m4_flash_fast': 'nrf52840',
@@ -3352,6 +3621,10 @@ def annotate_update_sequence_result(result):
 def annotate_boot_span_result(result):
     if not isinstance(result, dict):
         return result
+    if globals().get('volatile_regions_auto_enabled', False):
+        report_fn = globals().get('_volatile_regions_report')
+        if callable(report_fn):
+            result['resolved_volatile_regions'] = report_fn()
     if (
         'boot_outcome' not in result
         and 'boot_cycles' not in result
@@ -28903,6 +29176,13 @@ else:
             f.write(_json_dump_text(_read_fault_payload))
     except Exception as _sidecar_exc:
         log('WARNING: could not write read-fault sidecar: {}'.format(_sidecar_exc))
+
+    if volatile_regions_auto_enabled:
+        _resolved_volatile_report = _volatile_regions_report()
+        for _result_row in results:
+            _result_row['resolved_volatile_regions'] = [
+                dict(_region) for _region in _resolved_volatile_report
+            ]
 
     # Record session-wide provenance once per batch.
     if results:

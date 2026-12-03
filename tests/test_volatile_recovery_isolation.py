@@ -17,7 +17,8 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from profile_loader import load_profile
+from profile_loader import ProfileError, load_profile
+from audit_report import summarize_runtime_sweep
 
 
 def _load_runtime_functions(names: tuple[str, ...], namespace: dict) -> dict:
@@ -308,6 +309,342 @@ def test_profile_serializes_additional_volatile_regions(tmp_path):
     assert json.loads(base64.b64decode(encoded)) == [
         {"base": 0x21000000, "name": "retained", "size": 0x1000}
     ]
+
+
+@pytest.mark.parametrize(
+    ("declaration", "explicit"),
+    [
+        ("auto", []),
+        (
+            "\n    - auto\n    - { name: scratch, base: 0x21000000, size: 0x1000 }",
+            [{"base": 0x21000000, "name": "scratch", "size": 0x1000}],
+        ),
+    ],
+)
+def test_profile_accepts_auto_and_mixed_volatile_regions(
+    tmp_path, declaration, explicit
+):
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(
+        (FIXTURE / "profile.yaml")
+        .read_text(encoding="utf-8")
+        .replace(
+            "  write_granularity: 4",
+            "  volatile_regions: {}\n  write_granularity: 4".format(declaration),
+        ),
+        encoding="utf-8",
+    )
+
+    profile = load_profile(profile_path, strict=True)
+    variables = profile.robot_vars(ROOT)
+
+    assert profile.memory.volatile_regions_auto is True
+    assert "VOLATILE_REGIONS_AUTO:true" in variables
+    encoded = [
+        item.split(":", 1)[1]
+        for item in variables
+        if item.startswith("VOLATILE_REGIONS_B64:")
+    ]
+    assert (
+        json.loads(base64.b64decode(encoded[0])) if encoded else []
+    ) == explicit
+
+
+@pytest.mark.parametrize(
+    ("declaration", "message"),
+    [
+        ("[auto, auto]", "duplicate auto"),
+        ("sometimes", "expected list or auto"),
+        ("[sometimes]", "expected mapping or auto"),
+    ],
+)
+def test_profile_rejects_invalid_auto_volatile_regions(
+    tmp_path, declaration, message
+):
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(
+        (FIXTURE / "profile.yaml")
+        .read_text(encoding="utf-8")
+        .replace(
+            "  write_granularity: 4",
+            "  volatile_regions: {}\n  write_granularity: 4".format(declaration),
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ProfileError, match=message):
+        load_profile(profile_path, strict=True)
+
+
+def test_mapped_memory_discovery_reports_every_sysbus_registration():
+    first = object()
+    second = object()
+    registrations = {
+        first: [
+            SimpleNamespace(
+                Range=SimpleNamespace(StartAddress=0x20000000, EndAddress=0x20000FFF)
+            ),
+            SimpleNamespace(
+                Range=SimpleNamespace(StartAddress=0x30000000, EndAddress=0x30000FFF)
+            ),
+        ],
+        second: [
+            SimpleNamespace(
+                Range=SimpleNamespace(StartAddress=0x21000000, EndAddress=0x210001FF)
+            )
+        ],
+    }
+    machine = SimpleNamespace(
+        GetLocalName=lambda peripheral: "bank_a" if peripheral is first else "bank_b",
+        SystemBus=SimpleNamespace(
+            GetRegistrationPoints=lambda peripheral: registrations[peripheral]
+        ),
+    )
+    functions = _load_runtime_functions(
+        ("_discover_mapped_memory_regions",), {}
+    )
+
+    found = functions["_discover_mapped_memory_regions"](
+        machine=machine, mapped_memories=[first, second]
+    )
+
+    assert [
+        (item["name"], item["base"], item["size"])
+        for item in found
+    ] == [
+        ("bank_a", 0x20000000, 0x1000),
+        ("bank_b", 0x21000000, 0x200),
+        ("bank_a", 0x30000000, 0x1000),
+    ]
+
+
+def test_auto_resolution_clears_unlisted_memory_but_protects_exclusions(
+    monkeypatch,
+):
+    backend_memory = object()
+    loader_memory = object()
+    extra_memory = object()
+    explicit_memory = object()
+    declared = [
+        {
+            "name": "sram",
+            "base": 0x20000000,
+            "size": 0x100,
+            "source": "memory.sram",
+        },
+        {
+            "name": "explicit",
+            "base": 0x22000000,
+            "size": 0x20,
+            "source": "explicit",
+        },
+        {
+            "name": "persistent_alias_declared",
+            "base": 0x10200000,
+            "size": 0x20,
+            "source": "explicit",
+        },
+    ]
+    retained = [
+        {"name": "noinit", "base": 0x21000040, "size": 0x20, "fill": 0}
+    ]
+    discovered = [
+        {
+            "name": "loader",
+            "base": 0x10000000,
+            "size": 0x1000,
+            "peripheral": loader_memory,
+        },
+        {
+            "name": "persistent",
+            "base": 0x10200000,
+            "size": 0x1000,
+            "peripheral": backend_memory,
+        },
+        {
+            "name": "extra",
+            "base": 0x21000000,
+            "size": 0x100,
+            "peripheral": extra_memory,
+        },
+        {
+            "name": "explicit_bank",
+            "base": 0x22000000,
+            "size": 0x100,
+            "peripheral": explicit_memory,
+        },
+    ]
+    namespace = {"struct": __import__("struct")}
+    functions = _load_runtime_functions(
+        (
+            "_subtract_address_ranges",
+            "_bootloader_elf_load_regions",
+            "_same_peripheral",
+            "_persistent_mapped_memory_objects",
+            "_resolve_auto_volatile_regions",
+            "_volatile_regions_report",
+            "_clear_volatile_memory",
+            "annotate_boot_span_result",
+        ),
+        namespace,
+    )
+    resolved = functions["_resolve_auto_volatile_regions"](
+        declared,
+        retained,
+        FIXTURE / "firmware.elf",
+        {
+            "data": SimpleNamespace(Flash=backend_memory),
+            "bus_base": 0x10100000,
+            "bus_size": 0x1000,
+        },
+        discovered_regions=discovered,
+    )
+
+    intervals = {(item["base"], item["size"]) for item in resolved}
+    # The extra bank is split around the retained bytes.
+    assert (0x21000000, 0x40) in intervals
+    assert (0x21000060, 0xA0) in intervals
+    # Explicit bytes remain explicit and auto discovery adds only its tail.
+    assert (0x22000000, 0x20) in intervals
+    assert (0x22000020, 0xE0) in intervals
+    # The backend is excluded by peripheral identity and bus range.
+    assert not any(base < 0x10101000 and 0x10100000 < base + size for base, size in intervals)
+    # A deliberate explicit entry remains authoritative even when it names a
+    # registration of the persistent backing peripheral.
+    assert (0x10200000, 0x20) in intervals
+    # Auto-discovered portions of both VMA and distinct LMA ranges are excluded.
+    elf_ranges = functions["_bootloader_elf_load_regions"](
+        FIXTURE / "firmware.elf"
+    )
+    for elf_base, elf_size in elf_ranges:
+        declared_overlap = any(
+            region["base"] < elf_base + elf_size
+            and elf_base < region["base"] + region["size"]
+            for region in declared
+        )
+        if not declared_overlap:
+            assert not any(
+                base < elf_base + elf_size and elf_base < base + size
+                for base, size in intervals
+            )
+
+    class _Array:
+        @staticmethod
+        def CreateInstance(_byte_type, size):
+            return bytearray(size)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "System",
+        SimpleNamespace(Array=_Array, Byte=object()),
+    )
+    memory = {}
+    for base in (
+        0x10000000,
+        0x10100000,
+        0x10200000,
+        0x20000000,
+        0x21000000,
+        0x22000000,
+    ):
+        memory.update((base + offset, 0xA5) for offset in range(0x1000))
+
+    def write_bytes(data, address):
+        memory.update(
+            (address + offset, value) for offset, value in enumerate(bytes(data))
+        )
+
+    def read_bytes(address, size):
+        return bytes(memory.get(address + offset, 0) for offset in range(size))
+
+    namespace.update(
+        {
+            "bus": SimpleNamespace(WriteBytes=write_bytes, ReadBytes=read_bytes),
+            "fmt_u32": lambda value: "0x{:08X}".format(value),
+            "log": lambda message: None,
+            "to_py_bytes": bytes,
+            "volatile_regions": resolved,
+            "retained_regions": retained,
+            "_current_boot_reset_kind": "warm",
+            "volatile_regions_auto_enabled": True,
+        }
+    )
+    functions["_clear_volatile_memory"]()
+
+    assert memory[0x21000000] == 0
+    assert memory[0x2100003F] == 0
+    assert memory[0x21000040] == 0xA5
+    assert memory[0x2100005F] == 0xA5
+    assert memory[0x21000060] == 0
+    assert memory[0x10100000] == 0xA5
+    assert memory[0x10200000] == 0
+    for elf_base, elf_size in elf_ranges:
+        if 0x20000000 <= elf_base < 0x20000100:
+            assert memory[elf_base] == 0
+        else:
+            assert memory[elf_base] == 0xA5
+            assert memory[elf_base + elf_size - 1] == 0xA5
+
+    report_row = functions["annotate_boot_span_result"]({"skipped": True})
+    assert report_row["resolved_volatile_regions"] == functions[
+        "_volatile_regions_report"
+    ]()
+    assert any(
+        item["source"] == "auto" and item["base"] == 0x21000000
+        for item in report_row["resolved_volatile_regions"]
+    )
+    summary = summarize_runtime_sweep(
+        [
+            {
+                "is_control": True,
+                "fault_injected": False,
+                "boot_outcome": "success",
+                "resolved_volatile_regions": report_row[
+                    "resolved_volatile_regions"
+                ],
+            }
+        ],
+        expected_fault_points=0,
+        expected_control_points=1,
+    )
+    assert summary["resolved_volatile_regions"] == report_row[
+        "resolved_volatile_regions"
+    ]
+
+
+def test_explicit_only_profile_keeps_legacy_runtime_contract(tmp_path):
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(
+        (FIXTURE / "profile.yaml")
+        .read_text(encoding="utf-8")
+        .replace(
+            "  write_granularity: 4",
+            "  volatile_regions:\n"
+            "    - { name: scratch, base: 0x21000000, size: 0x1000 }\n"
+            "  write_granularity: 4",
+        ),
+        encoding="utf-8",
+    )
+
+    variables = load_profile(profile_path, strict=True).robot_vars(ROOT)
+
+    assert not any(item.startswith("VOLATILE_REGIONS_AUTO:") for item in variables)
+    assert len(
+        [item for item in variables if item.startswith("VOLATILE_REGIONS_B64:")]
+    ) == 1
+
+    namespace = {
+        "volatile_regions_auto_enabled": False,
+        "volatile_regions": [
+            {"name": "sram", "base": 0x20000000, "size": 0x2000}
+        ],
+    }
+    functions = _load_runtime_functions(
+        ("_volatile_regions_report", "annotate_boot_span_result"), namespace
+    )
+    assert functions["annotate_boot_span_result"]({"skipped": True}) == {
+        "skipped": True
+    }
 
 
 def test_recovery_clear_wiring_and_fixture_contract():
