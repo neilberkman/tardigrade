@@ -12014,7 +12014,7 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
     unknown = sorted(
         set(raw) - {
             "must_change", "tolerated", "tolerated_states", "ignore",
-            "finding_code", "repeat",
+            "finding_code", "finding_codes", "repeat", "accept",
         }
     )
     if unknown:
@@ -12039,6 +12039,37 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
         not isinstance(finding_code, str) or not finding_code.strip()
     ):
         raise ProfileError("{}.finding_code: expected non-empty string".format(context))
+    finding_codes = raw.get("finding_codes", {})
+    if not isinstance(finding_codes, dict):
+        raise ProfileError("{}.finding_codes: expected mapping".format(context))
+    unknown_categories = [
+        category for category in finding_codes
+        if not isinstance(category, str)
+        or category not in {"rewritten", "untouched"}
+    ]
+    if unknown_categories:
+        raise ProfileError(
+            "{}.finding_codes: unknown category or categories: {}".format(
+                context, ", ".join(sorted(map(str, unknown_categories)))
+            )
+        )
+    for category, code in finding_codes.items():
+        if not isinstance(code, str) or not code.strip():
+            raise ProfileError(
+                "{}.finding_codes.{}: expected non-empty string".format(
+                    context, category
+                )
+            )
+    accept = raw.get("accept", {})
+    if not isinstance(accept, dict):
+        raise ProfileError("{}.accept: expected mapping".format(context))
+    for path, rule in accept.items():
+        if not isinstance(path, str) or not path.strip():
+            raise ProfileError("{}.accept: paths must be non-empty strings".format(context))
+        if not isinstance(rule, str) or rule.strip().lower() != "written":
+            raise ProfileError(
+                "{}.accept.{}: expected written".format(context, path)
+            )
     repeat = raw.get("repeat", {})
     if not isinstance(repeat, dict):
         raise ProfileError("{}.repeat: expected mapping".format(context))

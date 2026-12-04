@@ -2307,6 +2307,11 @@ invariant_config:
         records.generation: $before
         records.checksum: $before
     finding_code: RECORD_LOSS
+    finding_codes:
+      rewritten: REWRITTEN_RECORD_INVALID
+      untouched: UNTOUCHED_RECORD_LOST
+    accept:
+      records.generation: written
     repeat:
       log.entries: append_only
       faults.last: any
@@ -2331,6 +2336,21 @@ code used by known-finding classification. Under `repeat`, `exact` keeps the
 default comparison, `append_only` accepts a list with the reference list as
 its prefix, and `any` records but does not judge repeat values. Rules apply to
 the named path and its descendants and never weaken the first cut judgment.
+
+`finding_codes` can classify violations according to whether the clean
+control rewrote the path or left it untouched. Its optional `rewritten` and
+`untouched` values override `finding_code` for the applicable violation, and
+all applied codes are exposed to known-finding matching. Each violation also
+records the code selected for its path.
+
+For a rewritten leaf whose value varies from run to run, `accept` may set the
+path to `written`. The invariant then reads that path from the faulted run's
+own update-sequence phase record and accepts it as the run-specific new value,
+alongside the observed `before` and clean-control `after` values. Cut and
+repeat observations record both `accept: written` and the compared `written`
+value. The path must be a tracked leaf changed by the clean control, and the
+faulted phase record must contain it; missing evidence is an invariant
+evaluation error.
 
 For numeric policy state such as a policy epoch or credential epoch, require
 the value to remain nondecreasing across a fault/recovery boundary. Configure

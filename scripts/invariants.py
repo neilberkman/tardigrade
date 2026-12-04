@@ -1529,6 +1529,16 @@ def _reference_atomicity_observation(
     }
 
 
+def _reference_atomicity_path_finding_code(
+    path: str,
+    changed_paths: Sequence[str],
+    finding_code: str,
+    finding_codes: Dict[str, str],
+) -> str:
+    category = "rewritten" if path in changed_paths else "untouched"
+    return finding_codes.get(category, finding_code)
+
+
 def check_reference_state_atomicity(
     result: FaultResult,
     invariant_config: Optional[Dict[str, Any]] = None,
@@ -1603,6 +1613,47 @@ def check_reference_state_atomicity(
             "reference_state_atomicity finding_code must be a non-empty string"
         )
     finding_code = finding_code.strip()
+    raw_finding_codes = raw_config.get("finding_codes", {}) or {}
+    if not isinstance(raw_finding_codes, dict):
+        raise ValueError("reference_state_atomicity finding_codes must be a mapping")
+    finding_codes: Dict[str, str] = {}
+    for raw_category, raw_code in raw_finding_codes.items():
+        if not isinstance(raw_category, str):
+            raise ValueError(
+                "reference_state_atomicity finding_codes has unknown category {!r}".format(
+                    raw_category
+                )
+            )
+        category = raw_category.strip().lower()
+        if category not in {"rewritten", "untouched"}:
+            raise ValueError(
+                "reference_state_atomicity finding_codes has unknown category {!r}".format(
+                    raw_category
+                )
+            )
+        if not isinstance(raw_code, str) or not raw_code.strip():
+            raise ValueError(
+                "reference_state_atomicity finding_codes.{} must be a non-empty string".format(
+                    category
+                )
+            )
+        finding_codes[category] = raw_code.strip()
+    raw_accept = raw_config.get("accept", {}) or {}
+    if not isinstance(raw_accept, dict):
+        raise ValueError("reference_state_atomicity accept must be a mapping")
+    accept_rules: Dict[str, str] = {}
+    for raw_path, raw_rule in raw_accept.items():
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("reference_state_atomicity accept paths must be non-empty")
+        path = raw_path.strip()
+        rule = raw_rule.strip().lower() if isinstance(raw_rule, str) else ""
+        if rule != "written":
+            raise ValueError(
+                "reference_state_atomicity accept path {!r} has unknown rule {!r}".format(
+                    path, raw_rule
+                )
+            )
+        accept_rules[path] = rule
     raw_repeat = raw_config.get("repeat", {}) or {}
     if not isinstance(raw_repeat, dict):
         raise ValueError("reference_state_atomicity repeat must be a mapping")
@@ -1686,6 +1737,37 @@ def check_reference_state_atomicity(
     unchanged_paths = [
         path for path in tracked_paths if before_flat[path] == after_flat[path]
     ]
+    written_flat: Dict[str, Any] = {}
+    if accept_rules:
+        fault_records = [
+            record for record in phase_records if record["fault_injection"] is True
+        ]
+        if not fault_records:
+            raise ValueError(
+                "reference_state_atomicity accept requires a faulted phase record"
+            )
+        written_flat = _reference_atomicity_flatten(
+            _reference_atomicity_record_state(
+                fault_records[-1], "last faulted phase"
+            )
+        )
+        for path in accept_rules:
+            if path not in tracked_paths:
+                raise ValueError(
+                    "reference_state_atomicity accept path {!r} is not a tracked leaf path".format(
+                        path
+                    )
+                )
+            if path not in changed_paths:
+                raise ValueError(
+                    "reference_state_atomicity accept path {!r} was not "
+                    "rewritten by the control".format(path)
+                )
+            if path not in written_flat:
+                raise ValueError(
+                    "reference_state_atomicity accept path {!r} is missing "
+                    "from the faulted phase record".format(path)
+                )
     for index, state in enumerate(tolerated_states):
         if set(state) != set(changed_paths):
             raise ValueError(
@@ -1720,6 +1802,8 @@ def check_reference_state_atomicity(
             phase = "before"
         elif actual == after_flat[path]:
             phase = "after"
+        elif accept_rules.get(path) == "written" and actual == written_flat[path]:
+            phase = "written"
         elif actual in tolerated.get(path, []):
             phase = "tolerated"
         else:
@@ -1727,6 +1811,9 @@ def check_reference_state_atomicity(
         observation = _reference_atomicity_observation(
             path, before_flat[path], after_flat[path], actual, "cut", phase
         )
+        if path in accept_rules:
+            observation["accept"] = accept_rules[path]
+            observation["written"] = written_flat[path]
         cut_observations.append(observation)
         cut_by_path[path] = observation
 
@@ -1753,7 +1840,12 @@ def check_reference_state_atomicity(
     ]
     violations.extend(unchanged_failures)
     changed_phases = {
-        cut_by_path[path]["phase"] for path in changed_paths
+        (
+            "after"
+            if cut_by_path[path]["phase"] == "written"
+            else cut_by_path[path]["phase"]
+        )
+        for path in changed_paths
         if cut_by_path[path]["phase"] != "tolerated"
     }
     atomic_cut_ok = (
@@ -1776,6 +1868,8 @@ def check_reference_state_atomicity(
             if repeat_rule == "any":
                 phase = "any"
             elif repeat_rule == "append_only":
+                if path in accept_rules:
+                    expected = written_flat[path]
                 append_ok = (
                     isinstance(expected, list)
                     and isinstance(actual, list)
@@ -1783,12 +1877,20 @@ def check_reference_state_atomicity(
                 )
                 phase = "append_only" if append_ok else "unexpected"
             else:
-                phase = "after" if actual == expected else "unexpected"
+                if actual == expected:
+                    phase = "after"
+                elif accept_rules.get(path) == "written" and actual == written_flat[path]:
+                    phase = "written"
+                else:
+                    phase = "unexpected"
             observation = _reference_atomicity_observation(
                 path, before_flat[path], after_flat[path], actual,
                 "repeat", phase,
             )
             observation["cycle"] = cycle_index
+            if path in accept_rules:
+                observation["accept"] = accept_rules[path]
+                observation["written"] = written_flat[path]
             if any(
                 path == prefix or path.startswith(prefix + ".")
                 for prefix in repeat_rules
@@ -1809,6 +1911,31 @@ def check_reference_state_atomicity(
         if key not in seen:
             seen.add(key)
             unique_violations.append(violation)
+    applied_finding_codes: List[str] = []
+    if finding_codes:
+        for violation in unique_violations:
+            applied = _reference_atomicity_path_finding_code(
+                violation["path"], changed_paths, finding_code, finding_codes
+            )
+            violation["finding_code"] = applied
+            if applied not in applied_finding_codes:
+                applied_finding_codes.append(applied)
+    details = {
+        "violations": unique_violations,
+        "cut_observations": cut_observations,
+        "repeat_observations": repeat_observations,
+        "changed_paths": changed_paths,
+        "unchanged_paths": unchanged_paths,
+        "before_phase": clean_records[-1].get("phase_name"),
+        "tolerated_state": tolerated_state_index,
+        "fault_at": result.fault_at,
+    }
+    if finding_codes:
+        details["finding_codes"] = applied_finding_codes
+        if len(applied_finding_codes) == 1:
+            details["finding_code"] = applied_finding_codes[0]
+    else:
+        details["finding_code"] = finding_code
     raise InvariantViolation(
         invariant_name="reference_state_atomicity",
         description=(
@@ -1820,17 +1947,7 @@ def check_reference_state_atomicity(
             )
         ),
         result=result,
-        details={
-            "finding_code": finding_code,
-            "violations": unique_violations,
-            "cut_observations": cut_observations,
-            "repeat_observations": repeat_observations,
-            "changed_paths": changed_paths,
-            "unchanged_paths": unchanged_paths,
-            "before_phase": clean_records[-1].get("phase_name"),
-            "tolerated_state": tolerated_state_index,
-            "fault_at": result.fault_at,
-        },
+        details=details,
     )
 
 

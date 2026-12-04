@@ -21,7 +21,10 @@ from invariants import (  # noqa: E402
     run_invariants,
 )
 from profile_loader import ProfileError, _parse_invariant_config  # noqa: E402
-from result_checks import annotate_result_checks  # noqa: E402
+from result_checks import (  # noqa: E402
+    _invariant_finding_codes,
+    annotate_result_checks,
+)
 from repro_bundle_export import _row_inputs  # noqa: E402
 
 
@@ -267,6 +270,123 @@ def test_finding_code_and_repeat_append_only_rules() -> None:
     assert classified["unclassified"] == 0
 
 
+def test_finding_codes_separate_rewritten_and_untouched_paths() -> None:
+    config = {
+        "reference_state_atomicity": {
+            "ignore": ["diagnostic"],
+            "finding_codes": {
+                "rewritten": "REWRITTEN_RECORD_INVALID",
+                "untouched": "UNTOUCHED_RECORD_LOST",
+            },
+        }
+    }
+    rewritten_cut = {
+        **BEFORE,
+        "commit": {"a": 99, "b": 0, "c": 0},
+    }
+    with pytest.raises(InvariantViolation) as rewritten:
+        _check(rewritten_cut, config=config)
+    rewritten_details = rewritten.value.details
+    assert rewritten_details["finding_codes"] == ["REWRITTEN_RECORD_INVALID"]
+    assert rewritten_details["finding_code"] == "REWRITTEN_RECORD_INVALID"
+    assert {
+        item["finding_code"] for item in rewritten_details["violations"]
+    } == {"REWRITTEN_RECORD_INVALID"}
+
+    untouched_cut = {
+        **BEFORE,
+        "untouched": {"value": 8},
+    }
+    with pytest.raises(InvariantViolation) as untouched:
+        _check(untouched_cut, config=config)
+    untouched_details = untouched.value.details
+    assert untouched_details["finding_codes"] == ["UNTOUCHED_RECORD_LOST"]
+    assert untouched_details["violations"][0]["finding_code"] == (
+        "UNTOUCHED_RECORD_LOST"
+    )
+
+    row = {
+        "point_id": "w[4]",
+        "fault_at": 4,
+        "fault_type": "w",
+        "invariant_violations": [{"details": untouched_details}],
+    }
+    row["finding_codes"] = _invariant_finding_codes(row)
+    known = [{
+        "name": "untouched_loss",
+        "exactly_finding_codes": ["UNTOUCHED_RECORD_LOST"],
+    }]
+    classified = summarize_known_findings([row], [row], known)
+    assert classified["counts"] == {"untouched_loss": 1}
+    assert classified["unclassified"] == 0
+
+    combined_cut = {
+        **rewritten_cut,
+        "untouched": {"value": 8},
+    }
+    with pytest.raises(InvariantViolation) as combined:
+        _check(combined_cut, config=config)
+    combined_row = {
+        "invariant_violations": [{"details": combined.value.details}],
+    }
+    assert set(_invariant_finding_codes(combined_row)) == {
+        "REWRITTEN_RECORD_INVALID",
+        "UNTOUCHED_RECORD_LOST",
+    }
+
+
+def test_accept_written_uses_the_faulted_phase_value() -> None:
+    config = {
+        "reference_state_atomicity": {
+            "must_change": ["commit.a", "commit.b", "commit.c"],
+            "ignore": ["diagnostic"],
+            "accept": {"commit.a": "written"},
+        }
+    }
+    written = {
+        **AFTER,
+        "commit": {"a": 42, "b": 1, "c": 1},
+    }
+    cycles = [{"semantic_state": written}]
+    result_dict = _result_dict(written, cycles)
+    check_reference_state_atomicity(
+        _fault_result(written),
+        invariant_config=config,
+        result_dict=result_dict,
+        boot_cycles=cycles,
+        control_state=AFTER,
+    )
+
+    bad_cut = {
+        **written,
+        "commit": {"a": 41, "b": 1, "c": 1},
+    }
+    bad_cycles = [{"semantic_state": bad_cut}]
+    bad_result_dict = _result_dict(written, bad_cycles)
+    with pytest.raises(InvariantViolation) as raised:
+        check_reference_state_atomicity(
+            _fault_result(bad_cut),
+            invariant_config=config,
+            result_dict=bad_result_dict,
+            boot_cycles=bad_cycles,
+            control_state=AFTER,
+        )
+    commit_a = next(
+        item for item in raised.value.details["violations"]
+        if item["path"] == "commit.a"
+    )
+    assert commit_a == {
+        "path": "commit.a",
+        "before": 0,
+        "after": 1,
+        "actual": 41,
+        "stage": "cut",
+        "phase": "unexpected",
+        "accept": "written",
+        "written": 42,
+    }
+
+
 def test_repeat_any_does_not_disable_cut_judgment() -> None:
     config = {
         "reference_state_atomicity": {
@@ -298,6 +418,16 @@ def test_absent_configuration_is_a_noop_and_config_is_validated() -> None:
         _fault_result({"anything": "goes"}), invariant_config={}, result_dict={}
     )
     assert _parse_invariant_config(CONFIG) == CONFIG
+    extended = {
+        "reference_state_atomicity": {
+            "finding_codes": {
+                "rewritten": "REWRITTEN",
+                "untouched": "UNTOUCHED",
+            },
+            "accept": {"commit.a": "written"},
+        }
+    }
+    assert _parse_invariant_config(extended) == extended
     with pytest.raises(ProfileError, match="unknown field"):
         _parse_invariant_config({
             "reference_state_atomicity": {"must_change": ["x"], "typo": True}
@@ -306,6 +436,18 @@ def test_absent_configuration_is_a_noop_and_config_is_validated() -> None:
         _parse_invariant_config({
             "reference_state_atomicity": {
                 "tolerated_states": [{"x": "$old"}]
+            }
+        })
+    with pytest.raises(ProfileError, match="unknown category"):
+        _parse_invariant_config({
+            "reference_state_atomicity": {
+                "finding_codes": {"other": "OTHER"},
+            }
+        })
+    with pytest.raises(ProfileError, match="expected written"):
+        _parse_invariant_config({
+            "reference_state_atomicity": {
+                "accept": {"commit.a": "after"},
             }
         })
 

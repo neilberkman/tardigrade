@@ -207,6 +207,11 @@ def _invariant_finding_codes(result: Dict[str, Any]) -> List[str]:
         if not isinstance(violation, dict):
             continue
         details = violation.get("details")
+        if isinstance(details, dict):
+            for item in details.get("finding_codes") or ():
+                code = str(item)
+                if code not in codes:
+                    codes.append(code)
         value = (
             details.get("finding_code")
             if isinstance(details, dict)
