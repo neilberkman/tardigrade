@@ -199,6 +199,21 @@ hooks. Phase entries inherit the profile mapping and override keys they set.
 The resolved profile section of the audit report records both the profile
 mapping and each phase's merged mapping.
 
+Standalone reproducer export follows local Python imports from the active
+setup script and boot-cycle hook. Declare helpers that are loaded dynamically
+or after a custom `sys.path` change with the optional top-level list:
+
+```yaml
+bundle_support_files:
+  - targets/store/support
+  - targets/store/generated_codec.py
+```
+
+Each entry must be an existing file or directory and follows the same profile
+path resolution rules. Directories are copied recursively under `hooks/`.
+Strict profile validation rejects non-string entries, and export rejects
+missing paths or staged-path collisions.
+
 Wherever the engine controls execution, a computed-source recovery boot
 (`state_search` and trace replay) and a live recovery boot (`run_execute_fault`,
 `run_phase2_fault`, and `run_phase2_fault_chain`) execute the identical
@@ -271,7 +286,13 @@ expect:
 
 This inherits everything from `mcuboot_head_upgrade.yaml` (platform, memory layout, images, fault_sweep, etc.) and overrides only the fields specified. Chains are supported -- a base can itself declare a `base_profile`. Cycles are detected and rejected. Maximum chain depth is 10.
 
-`load_profile` and `ProfileConfig` resolve relative input paths such as slot images, setup scripts, `state_probe.script`, `invariant_providers`, `fuzz_corpus`, and `boot_cycle_hook` against the repository root first, then the current working directory, and finally the profile directory. If a configured `boot_cycle_hook` file does not exist at any of those locations, `load_profile` raises `ProfileError` and lists every candidate path it checked.
+`load_profile` and `ProfileConfig` resolve relative input paths such as slot
+images, setup scripts, `state_probe.script`, `invariant_providers`,
+`fuzz_corpus`, `boot_cycle_hook`, and `bundle_support_files` against the
+repository root first, then the current working directory, and finally the
+profile directory. If a configured `boot_cycle_hook` file does not exist at
+any of those locations, `load_profile` raises `ProfileError` and lists every
+candidate path it checked.
 
 ## Choosing a platform
 

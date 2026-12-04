@@ -353,9 +353,12 @@ Each bundle contains:
 - `reproduce.resc` and `reproduce_recovery.py` to load the platform, ELF, and
   reconstructed persistent state and boot the recovery in Renode.
 - `hooks/`, when configured, containing the recovery setup script and
-  boot-cycle hook. The standalone run supplies the same `stimulus`,
+  boot-cycle hook, their local Python imports, Python named by `.resc`
+  `include` or `python "import ..."` lines, and any declared
+  `bundle_support_files`. The standalone run supplies the same `stimulus`,
   `boot_role`, and probe-memory helpers, and executes every judged boot cycle
-  recorded by the row.
+  recorded by the row. `state/persistent_state.json` lists every staged path
+  under `bundle_manifest.runtime_files`.
 - `run.sh` and `Dockerfile` so `./run.sh` (or `./run.sh --native`) runs the
   recovery and prints `Observed outcome: <outcome>` and
   `Expected outcome: <outcome>`.
@@ -380,6 +383,14 @@ results, semantic state, and delivered stimulus events. Probe contexts expose
 `probe_memory`, `read_range`, `raw_read_range`, `bus_read_range`,
 `uncorrectable_words`, and `torn_words` (plus the `raw_` aliases), backed by
 the restored persistent-memory peripheral rather than CPU reads.
+
+For `memory.volatile_regions: auto`, the exporter first uses the exact
+`resolved_volatile_regions` recorded by the audit row or runtime summary. The
+standalone reset clears that list and records it in `result.json`. If an older
+report has no resolved list, the bundle retains the auto flag and discovers
+mapped memory at run time, excluding persistent memory, retained ranges, and
+bootloader ELF load ranges. Explicit volatile-region lists are exported
+unchanged.
 
 At export, the row's recorded failures go into `state/persistent_state.json`
 as `expected_failures`:

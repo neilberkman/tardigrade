@@ -64,6 +64,7 @@ from repro_bundle_export import (  # noqa: E402
     BundleChecks,
     BundleChecksError,
     prepare_bundle_checks,
+    stage_runtime_sources,
 )
 from renode_runner import (  # noqa: E402
     DOCKER_RENODE_PREFIX,
@@ -2151,6 +2152,130 @@ def _slot_scrub_extent(
     return extent, "image_extent"
 
 
+def _reproducer_runtime_script_values(
+    profile: Any,
+) -> tuple[str | None, str | None]:
+    phase = profile.faulted_update_phase
+    setup_script = (
+        getattr(phase, "setup_script", None) if phase is not None else None
+    ) or profile.setup_script
+    boot_cycle_hook = (
+        getattr(phase, "boot_cycle_hook", None) if phase is not None else None
+    ) or profile.fault_sweep.boot_cycle_hook
+    return (
+        str(setup_script) if setup_script else None,
+        str(boot_cycle_hook) if boot_cycle_hook else None,
+    )
+
+
+def _reported_volatile_regions(target: DebugTarget) -> list[dict[str, Any]] | None:
+    """Return the runtime-resolved volatile map recorded by an auto profile."""
+    if not getattr(target.profile.memory, "volatile_regions_auto", False):
+        return None
+    candidates: list[Any] = []
+    if isinstance(target.row, dict):
+        candidates.append(target.row.get("resolved_volatile_regions"))
+    report = target._report_data
+    if isinstance(report, dict):
+        summary = report.get("summary")
+        runtime = summary.get("runtime_sweep") if isinstance(summary, dict) else None
+        if isinstance(runtime, dict):
+            candidates.append(runtime.get("resolved_volatile_regions"))
+    for candidate in candidates:
+        if not isinstance(candidate, list):
+            continue
+        resolved: list[dict[str, Any]] = []
+        try:
+            for index, region in enumerate(candidate):
+                if not isinstance(region, dict):
+                    raise ValueError
+                base = int(str(region["base"]), 0) if isinstance(region["base"], str) else int(region["base"])
+                size = int(str(region["size"]), 0) if isinstance(region["size"], str) else int(region["size"])
+                if base < 0 or size <= 0 or base + size > 0x100000000:
+                    raise ValueError
+                resolved.append({
+                    "name": str(region.get("name") or "volatile_{}".format(index)),
+                    "base": "0x{:08X}".format(base),
+                    "size": size,
+                    "source": str(region.get("source") or "auto"),
+                })
+        except (KeyError, TypeError, ValueError):
+            continue
+        return resolved
+    return None
+
+
+def _volatile_auto_exclusions(profile: Any, repo_root: Path) -> list[dict[str, Any]]:
+    """Ranges an auto-discovering bundle must retain rather than clear."""
+    exclusions = [
+        {
+            "name": str(region.name or "retained_{}".format(index)),
+            "base": "0x{:08X}".format(int(region.base)),
+            "size": int(region.size),
+        }
+        for index, region in enumerate(profile.memory.retained_regions or ())
+    ]
+    from layout_validation import parse_elf_load_intervals
+
+    elf_path = Path(profile.resolve_path(repo_root, profile.bootloader_elf)).resolve()
+    for interval in parse_elf_load_intervals(str(elf_path)):
+        exclusions.append({
+            "name": str(interval["name"]),
+            "base": "0x{:08X}".format(int(interval["start"])),
+            "size": int(interval["end"]) - int(interval["start"]),
+        })
+    return exclusions
+
+
+def _fallback_auto_volatile_regions(memory: Any) -> list[dict[str, Any]]:
+    """Serialize declared volatile spans as runtime auto discovery would."""
+    declared = [
+        {
+            "name": "sram",
+            "base": int(memory.sram_start),
+            "size": int(memory.sram_end) - int(memory.sram_start),
+            "source": "memory.sram",
+        }
+    ] + [
+        {
+            "name": region.name or "volatile_{}".format(index),
+            "base": int(region.base),
+            "size": int(region.size),
+            "source": "explicit",
+        }
+        for index, region in enumerate(memory.volatile_regions or ())
+    ]
+    retained = [
+        (int(region.base), int(region.base) + int(region.size))
+        for region in memory.retained_regions or ()
+    ]
+    resolved: list[dict[str, Any]] = []
+    for region in declared:
+        pieces = [(int(region["base"]), int(region["base"]) + int(region["size"]))]
+        for excluded_start, excluded_end in retained:
+            remaining = []
+            for start, end in pieces:
+                if excluded_end <= start or end <= excluded_start:
+                    remaining.append((start, end))
+                    continue
+                if start < excluded_start:
+                    remaining.append((start, excluded_start))
+                if excluded_end < end:
+                    remaining.append((excluded_end, end))
+            pieces = remaining
+        for start, end in pieces:
+            name = str(region["name"])
+            if len(pieces) > 1:
+                name += "@0x{:X}".format(start)
+            resolved.append({
+                "name": name,
+                "base": "0x{:08X}".format(start),
+                "size": end - start,
+                "source": str(region["source"]),
+            })
+    return resolved
+
+
 def _build_recovery_config_dict(
     target: DebugTarget,
     state: ReconstructedState,
@@ -2239,12 +2364,7 @@ def _build_recovery_config_dict(
     if phase is not None:
         setup_args.update(getattr(phase, "setup_args", None) or {})
         stimulus_frames.extend(getattr(phase, "stimulus_frames", None) or ())
-    setup_script = (
-        getattr(phase, "setup_script", None) if phase is not None else None
-    ) or prof.setup_script
-    boot_cycle_hook = (
-        getattr(phase, "boot_cycle_hook", None) if phase is not None else None
-    ) or fs.boot_cycle_hook
+    setup_script, boot_cycle_hook = _reproducer_runtime_script_values(prof)
     boot_cycles = int(
         (getattr(phase, "boot_cycles", None) if phase is not None else None)
         or fs.boot_cycles
@@ -2316,6 +2436,20 @@ def _build_recovery_config_dict(
     ):
         raise DebugError("image-scoped checks require distinct digests for all allowed images")
 
+    resolved_volatile_regions = _reported_volatile_regions(target)
+    if resolved_volatile_regions is not None:
+        exported_volatile_regions = resolved_volatile_regions
+    elif getattr(mem, "volatile_regions_auto", False):
+        exported_volatile_regions = _fallback_auto_volatile_regions(mem)
+    else:
+        exported_volatile_regions = [
+            {
+                "name": region.name or f"volatile_{index}",
+                "base": f"0x{int(region.base):08X}",
+                "size": int(region.size),
+            }
+            for index, region in enumerate(mem.volatile_regions or ())
+        ]
     recovery_cfg: dict[str, Any] = {
         "bootloader_elf": elf_rel,
         "bootloader_entry": f"0x{int(prof.bootloader_entry):08X}",
@@ -2332,14 +2466,17 @@ def _build_recovery_config_dict(
             }
             for r in (mem.erase_regions or ())
         ],
-        "volatile_regions": [
-            {
-                "name": r.name or f"volatile_{idx}",
-                "base": f"0x{int(r.base):08X}",
-                "size": int(r.size),
-            }
-            for idx, r in enumerate(mem.volatile_regions or ())
-        ],
+        "volatile_regions": exported_volatile_regions,
+        "volatile_regions_auto": bool(
+            getattr(mem, "volatile_regions_auto", False)
+            and resolved_volatile_regions is None
+        ),
+        "volatile_auto_exclusions": (
+            _volatile_auto_exclusions(prof, repo_root)
+            if getattr(mem, "volatile_regions_auto", False)
+            and resolved_volatile_regions is None
+            else []
+        ),
         "boot_register_pre_writes": [
             {
                 "address": f"0x{int(pw.address):08X}",
@@ -2502,6 +2639,7 @@ import hashlib
 import json
 import os
 import struct
+import sys
 import time as _time
 
 from Antmicro.Renode.Peripherals.CPU import RegisterValue
@@ -2538,6 +2676,71 @@ def _resolve_peripheral(m_ref, name):
         except Exception:
             pass
     return None
+
+
+def _subtract_bundle_ranges(base, size, exclusions):
+    pieces = [(int(base), int(base) + int(size))]
+    for ex_base, ex_size in exclusions:
+        ex_start = int(ex_base)
+        ex_end = ex_start + int(ex_size)
+        next_pieces = []
+        for start, end in pieces:
+            if ex_end <= start or end <= ex_start:
+                next_pieces.append((start, end))
+                continue
+            if start < ex_start:
+                next_pieces.append((start, ex_start))
+            if ex_end < end:
+                next_pieces.append((ex_end, end))
+        pieces = next_pieces
+    return [(start, end - start) for start, end in pieces if end > start]
+
+
+def _discover_bundle_volatile_regions(machine, rcfg, backend_dev, nvm_base, nvm_size):
+    if not rcfg.get('volatile_regions_auto'):
+        return []
+    try:
+        import clr
+        from Antmicro.Renode.Peripherals.Memory import MappedMemory
+        mapped = machine.GetPeripheralsOfType(clr.GetClrType(MappedMemory))
+    except Exception as exc:
+        raise RuntimeError('could not discover volatile mapped memory: {}'.format(exc))
+    exclusions = [(int(nvm_base), int(nvm_size))]
+    for region in rcfg.get('volatile_regions') or ():
+        exclusions.append((int(str(region['base']), 0), int(region['size'])))
+    for region in rcfg.get('volatile_auto_exclusions') or ():
+        exclusions.append((int(str(region['base']), 0), int(region['size'])))
+    discovered = []
+    for peripheral in mapped:
+        same_backend = peripheral is backend_dev
+        if not same_backend:
+            try:
+                same_backend = bool(peripheral.Equals(backend_dev))
+            except Exception:
+                same_backend = False
+        if same_backend:
+            continue
+        try:
+            name = str(machine.GetLocalName(peripheral))
+            registrations = machine.SystemBus.GetRegistrationPoints(peripheral)
+        except Exception as exc:
+            raise RuntimeError('could not inspect mapped memory registrations: {}'.format(exc))
+        for registration in registrations:
+            address_range = getattr(registration, 'Range', None)
+            if address_range is None:
+                continue
+            base = int(address_range.StartAddress)
+            size = int(address_range.EndAddress) + 1 - base
+            for piece_base, piece_size in _subtract_bundle_ranges(base, size, exclusions):
+                exclusions.append((piece_base, piece_size))
+                discovered.append({
+                    'name': 'auto:{}@0x{:X}'.format(name, piece_base),
+                    'base': piece_base,
+                    'size': piece_size,
+                    'source': 'auto',
+                })
+    discovered.sort(key=lambda item: (int(item['base']), int(item['size']), item['name']))
+    return discovered
 
 
 def _read_machine_virtual_s(m_ref):
@@ -2872,6 +3075,9 @@ def _collect_probe_state(meta, cwd, bus, stage, boot_outcome, boot_slot, signals
 
 def run_standalone_reproducer():
     cwd = os.environ.get('REPRO_BUNDLE_DIR') or os.getcwd()
+    hooks_path = os.path.join(cwd, 'hooks')
+    if os.path.isdir(hooks_path) and hooks_path not in sys.path:
+        sys.path.insert(0, hooks_path)
     meta_path = os.path.join(cwd, 'state', 'persistent_state.json')
     with open(meta_path, 'r') as f:
         meta = json.loads(f.read())
@@ -2901,13 +3107,6 @@ def run_standalone_reproducer():
     cpu_ref = m_ref['sysbus.cpu']
     monitor.Parse('machine Pause')
 
-    # Clear volatile memory regions
-    for vreg in rcfg.get('volatile_regions') or ():
-        v_base = int(str(vreg['base']), 0)
-        v_size = int(vreg['size'])
-        if v_size > 0:
-            bus.WriteBytes(Array.CreateInstance(Byte, v_size), v_base)
-
     sram_start = int(str(rcfg.get('sram_start', '0x20000000')), 0)
     sram_end = int(str(rcfg.get('sram_end', '0x20040000')), 0)
     marker_addr = int(str(sc.get('marker_address', '0')), 0)
@@ -2920,6 +3119,15 @@ def run_standalone_reproducer():
     backend_kind = str(pstate.get('backend_kind') or 'fast')
     flash_backend = str(pstate.get('flash_backend') or 'faultFlash')
     backend_dev = _resolve_peripheral(m_ref, flash_backend)
+    volatile_regions = [dict(region) for region in rcfg.get('volatile_regions') or ()]
+    volatile_regions.extend(_discover_bundle_volatile_regions(
+        m_ref, rcfg, backend_dev, nvm_base, nvm_size
+    ))
+    for vreg in volatile_regions:
+        v_base = int(str(vreg['base']), 0)
+        v_size = int(vreg['size'])
+        if v_size > 0:
+            bus.WriteBytes(Array.CreateInstance(Byte, v_size), v_base)
     boot_role = {
         'phase': 'recovery',
         'generation': 1,
@@ -3587,6 +3795,7 @@ def run_standalone_reproducer():
         'specified_bytes_verified': specified_bytes_verified,
         'unspecified_bytes': unspecified_bytes_count,
         'uncorrectable_words': pstate.get('uncorrectable_words') or [],
+        'resolved_volatile_regions': volatile_regions,
         'matched_image': matched_image,
         'matched_allowed_image': matched_image,
         'image_hash_actual': hash_evidence.get('image_hash_actual'),
@@ -3690,7 +3899,7 @@ def run_standalone_reproducer():
         try:
             monitor.Parse('machine Reset')
             monitor.Parse('machine Pause')
-            for vreg in rcfg.get('volatile_regions') or ():
+            for vreg in volatile_regions:
                 v_base = int(str(vreg['base']), 0)
                 v_size = int(vreg['size'])
                 if v_size > 0:
@@ -4560,34 +4769,27 @@ def _export_resolved_reproducer(
         )
         hooks_dir = bundle_dir / "hooks"
         runtime_script_values = [
-            getattr(target.profile, "setup_script", None),
-            getattr(target.profile.fault_sweep, "boot_cycle_hook", None),
+            value
+            for value in _reproducer_runtime_script_values(target.profile)
+            if value
         ]
-        faulted_phase = target.profile.faulted_update_phase
-        if faulted_phase is not None:
-            runtime_script_values.extend([
-                getattr(faulted_phase, "setup_script", None),
-                getattr(faulted_phase, "boot_cycle_hook", None),
-            ])
-        for script_value in runtime_script_values:
-            if not script_value:
-                continue
-            source = Path(
-                target.profile.resolve_path(repo_root, str(script_value))
-            ).resolve()
-            if not source.is_file():
-                raise ExportReproError(
-                    "reproducer runtime script was not found: {}".format(source)
-                )
-            hooks_dir.mkdir(parents=True, exist_ok=True)
-            destination = hooks_dir / source.name
-            if destination.exists() and destination.read_bytes() != source.read_bytes():
-                raise ExportReproError(
-                    "reproducer runtime scripts have the same basename: {}".format(
-                        source.name
-                    )
-                )
-            shutil.copy2(source, destination)
+        runtime_scripts = [
+            Path(target.profile.resolve_path(repo_root, value)).resolve()
+            for value in runtime_script_values
+        ]
+        support_paths = [
+            Path(target.profile.resolve_path(repo_root, value)).resolve()
+            for value in getattr(target.profile, "bundle_support_files", ()) or ()
+        ]
+        try:
+            runtime_manifest_files = stage_runtime_sources(
+                scripts=runtime_scripts,
+                support_paths=support_paths,
+                stage_dir=hooks_dir,
+                repo_root=repo_root,
+            )
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            raise ExportReproError(str(exc)) from exc
         final_state_sha256 = hashlib.sha256(final_state_bytes).hexdigest().lower()
 
         total_len = len(final_state_bytes)
@@ -4705,6 +4907,9 @@ def _export_resolved_reproducer(
             "expected_failures": bundle_checks.expected_failures,
             "unchecked_failures": bundle_checks.unchecked_failures,
             "result_checks": bundle_checks.config,
+            "bundle_manifest": {
+                "runtime_files": runtime_manifest_files,
+            },
         }
         state_json_path = state_dir / "persistent_state.json"
         state_json_path.write_text(

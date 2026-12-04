@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -143,6 +144,151 @@ def stage_check_sources(
         for name in _imports_outside_type_checking(tree):
             pending.extend(_local_module_files(name, repo_root))
     return placed
+
+
+def _runtime_module_files(name: str, roots: List[Path]) -> List[Tuple[Path, str]]:
+    """Return local files and bundle-relative names that provide ``name``."""
+    parts = [part for part in name.split(".") if part]
+    if not parts:
+        return []
+    found: List[Tuple[Path, str]] = []
+    for root in roots:
+        module = root.joinpath(*parts).with_suffix(".py")
+        package = root.joinpath(*parts) / "__init__.py"
+        provider = module if module.is_file() else package if package.is_file() else None
+        if provider is None:
+            continue
+        found.append((
+            provider.resolve(),
+            "/".join(parts) + (
+                "/__init__.py" if provider == package else ".py"
+            ),
+        ))
+        package_depth = len(parts) if provider == package else len(parts) - 1
+        for depth in range(1, package_depth + 1):
+            initializer = root.joinpath(*parts[:depth]) / "__init__.py"
+            if initializer.is_file() and initializer.resolve() != provider.resolve():
+                found.append((
+                    initializer.resolve(),
+                    "/".join(parts[:depth]) + "/__init__.py",
+                ))
+        break
+    return found
+
+
+def _resc_references(source: Path) -> Tuple[List[Tuple[Path, str]], List[str]]:
+    """Return included files and Python imports named by a Renode script."""
+    includes: List[Tuple[Path, str]] = []
+    imports: List[str] = []
+    for raw_line in source.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        include = re.match(r"^include\s+@?(?:\"([^\"]+)\"|'([^']+)'|(\S+))", line)
+        if include:
+            token = next(value for value in include.groups() if value is not None)
+            relative = Path(token)
+            candidate = (
+                relative if relative.is_absolute() else source.parent / relative
+            ).resolve()
+            if not candidate.is_file():
+                raise FileNotFoundError(
+                    "runtime script {} includes missing file {}".format(source, token)
+                )
+            safe = Path(*[part for part in relative.parts if part not in (".", "..")])
+            includes.append((candidate, safe.as_posix() or candidate.name))
+        if not line.startswith("python "):
+            continue
+        literal = line[len("python "):].strip()
+        try:
+            code = ast.literal_eval(literal)
+            tree = ast.parse(code) if isinstance(code, str) else None
+        except (SyntaxError, ValueError):
+            tree = None
+        if tree is not None:
+            imports.extend(_imports_outside_type_checking(tree))
+    return includes, imports
+
+
+def stage_runtime_sources(
+    *,
+    scripts: List[Path],
+    support_paths: List[Path],
+    stage_dir: Path,
+    repo_root: Path,
+) -> List[str]:
+    """Stage runtime scripts, their local imports, and explicit support files."""
+    resolved_scripts = [Path(path).resolve() for path in scripts]
+    resolved_support = [Path(path).resolve() for path in support_paths]
+    for path in resolved_scripts:
+        if not path.is_file():
+            raise FileNotFoundError("reproducer runtime script was not found: {}".format(path))
+    for path in resolved_support:
+        if not path.exists():
+            raise FileNotFoundError("bundle support path was not found: {}".format(path))
+        if not path.is_file() and not path.is_dir():
+            raise ValueError("bundle support path is not a file or directory: {}".format(path))
+
+    roots: List[Path] = []
+    support_roots = []
+    for path in resolved_support:
+        support_roots.append(path.parent)
+        if path.is_dir():
+            support_roots.append(path)
+    for root in (
+        [path.parent for path in resolved_scripts]
+        + support_roots
+        + [Path(repo_root).resolve()]
+    ):
+        if root not in roots:
+            roots.append(root)
+
+    pending: List[Tuple[Path, str]] = [
+        (path, path.name) for path in resolved_scripts
+    ]
+    for path in resolved_support:
+        if path.is_file():
+            pending.append((path, path.name))
+            continue
+        for child in sorted(candidate for candidate in path.rglob("*") if candidate.is_file()):
+            pending.append((child.resolve(), (Path(path.name) / child.relative_to(path)).as_posix()))
+
+    placed: Dict[Path, str] = {}
+    destinations: Dict[str, Path] = {}
+    while pending:
+        source, relative = pending.pop(0)
+        source = source.resolve()
+        if source in placed:
+            continue
+        destination_key = Path(relative).as_posix().lstrip("/")
+        if not destination_key or ".." in Path(destination_key).parts:
+            raise ValueError("unsafe runtime bundle destination: {}".format(relative))
+        prior = destinations.get(destination_key)
+        if prior is not None and prior.read_bytes() != source.read_bytes():
+            raise ValueError(
+                "runtime bundle files have the same destination {}: {} and {}".format(
+                    destination_key, prior, source
+                )
+            )
+        destinations[destination_key] = source
+        placed[source] = destination_key
+        destination = stage_dir / destination_key
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+
+        imports: List[str] = []
+        if source.suffix.lower() == ".py":
+            try:
+                imports = _imports_outside_type_checking(
+                    ast.parse(source.read_text(encoding="utf-8"))
+                )
+            except SyntaxError:
+                imports = []
+        elif source.suffix.lower() == ".resc":
+            includes, imports = _resc_references(source)
+            pending.extend(includes)
+        for name in imports:
+            pending.extend(_runtime_module_files(name, roots))
+
+    return ["hooks/" + relative for relative in sorted(destinations)]
 
 
 def _json_safe(value: Any) -> Any:
