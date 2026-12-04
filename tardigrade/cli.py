@@ -320,6 +320,20 @@ def main(argv=None):
     corpus_merge.add_argument("--max-entries", type=int)
     corpus_merge.add_argument("--summary", "--report", dest="summary", type=Path,
                               help="write the merge summary, including retired entries, as JSON")
+    corpus_supersede = corpus_commands.add_parser(
+        "supersede", help="retire a protected keyed chain in favor of new keys"
+    )
+    corpus_supersede.add_argument("--working", required=True, type=Path)
+    corpus_supersede.add_argument("--entry", required=True)
+    corpus_supersede.add_argument(
+        "--by-keys",
+        required=True,
+        help="inline YAML/JSON keys or a YAML/JSON file containing the successor keys",
+    )
+    corpus_supersede.add_argument("--reason", required=True)
+    corpus_supersede.add_argument("--force", action="store_true")
+    corpus_supersede.add_argument("--output", type=Path)
+    corpus_supersede.add_argument("--summary", "--report", dest="summary", type=Path)
     debug = commands.add_parser("debug", help="open a failing point or state in a Renode GDB session")
     debug.add_argument("--report", "--input", "--sarif", dest="report", type=Path)
     debug.add_argument("--point")
@@ -470,10 +484,49 @@ def main(argv=None):
                 CorpusSizeLimitError,
                 load_corpus,
                 load_delta,
+                load_key_chain_spec,
                 merge_deltas,
                 publish_deltas,
+                supersede_corpus_entry,
                 write_corpus_atomic,
             )
+            if args.corpus_command == "supersede":
+                working = args.working.expanduser().resolve()
+                output = (
+                    args.output.expanduser().resolve()
+                    if args.output is not None
+                    else working
+                )
+                if args.summary is not None:
+                    summary_path = args.summary.expanduser().resolve()
+                    if summary_path in {working, output}:
+                        raise ValueError(
+                            "--summary must use a different path from --working and --output"
+                        )
+                keys = load_key_chain_spec(args.by_keys)
+                try:
+                    updated, summary = supersede_corpus_entry(
+                        load_corpus(working),
+                        args.entry,
+                        keys,
+                        reason=args.reason,
+                        force=args.force,
+                    )
+                except CorpusPublishRefused as exc:
+                    if args.summary:
+                        _write_json_atomic(args.summary, exc.report)
+                    _print_corpus_refusal(exc.report)
+                    return 1
+                write_corpus_atomic(output, updated)
+                if args.summary:
+                    _write_json_atomic(args.summary, summary)
+                item = summary["superseded"][0]
+                print(
+                    "superseded {} by {}: {}".format(
+                        item["entry_id"], item["successor_id"], item["reason"]
+                    )
+                )
+                return 0
             if args.corpus_command == "merge":
                 profile_settings = (
                     _corpus_profile_settings(args.profile)

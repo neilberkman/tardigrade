@@ -1356,7 +1356,12 @@ def summarize_known_findings(
             "kind", "function", "call_chain", "target", "occurrence",
             "index_hint",
         }
-        if not isinstance(key, dict) or set(key) != required:
+        optional = {"group_size_hint", "call_chain_occurrence_hint"}
+        if (
+            not isinstance(key, dict)
+            or not required.issubset(key)
+            or not set(key).issubset(required | optional)
+        ):
             return False
         if key.get("kind") not in ("write", "erase"):
             return False
@@ -1399,6 +1404,13 @@ def summarize_known_findings(
             or key["index_hint"] < 0
         ):
             return False
+        for field in optional:
+            if field in key and (
+                isinstance(key[field], bool)
+                or not isinstance(key[field], int)
+                or key[field] < 1
+            ):
+                return False
         return True
 
     def valid_observed_key(key: Any, cut: Dict[str, Any]) -> bool:

@@ -69,17 +69,28 @@ limits still apply. The search contributes discoveries to the same file.
 
 ## Keys and resolution
 
-Each cut stores the operation kind, DWARF function and call chain, named memory range plus offset when available, occurrence within that function and target, and the old operation index as a hint. Program counters are not stored.
+Each cut stores the operation kind, DWARF function and call chain, named memory
+range plus offset when available, occurrence within that function and target,
+and the old operation index as a hint. New keys also record the number of
+operations in that kind/function/target group and the occurrence within the
+same call chain. These stability hints and the operation-index hint do not
+contribute to the stable entry ID. Program counters are not stored.
 
 Replay reports one resolution for each cut:
 
 | Resolution | Meaning |
 | --- | --- |
-| `exact` | Kind, function, call chain, target, and occurrence all match. The operation index may have changed. |
-| `approximate` | The unique kind, function, target, and occurrence match, but the call chain differs. The report names `call_chain` as the difference. |
-| `not_found` | No unique keyed operation exists in the current trace. The entry and key remain for the configured retention count and are then moved to `retired` with a reason. |
+| `exact` | Kind, function, call chain, target, and occurrence all match, and the operation group has the recorded size. The operation index may have changed. |
+| `approximate` | The same call chain and per-chain occurrence still exist after another caller's write changed the global occurrence (`differences: [occurrence]`), or the group size is unchanged and the unique operation at the recorded occurrence has another call chain (`differences: [call_chain]`). |
+| `not_found` | No safe keyed operation exists in the current trace. The entry and key remain for the configured retention count and are then moved to `retired` with a reason. |
 
-A removed program operation is reported as: `The write this cut landed on no longer happens`. A removed erase uses the corresponding erase wording. Neither case is silently discarded.
+A removed program operation is reported as: `The write this cut landed on no
+longer happens`. A removed erase uses the corresponding erase wording. When
+the operation group changed, the reason includes the old and new group sizes.
+Tardigrade does not move a cut to a different caller merely because that
+operation inherited the old global occurrence. Older keys without the two
+stability hints keep their prior resolution behavior. An exact replay may add
+missing stability hints, while preserving the recorded operation-index hint.
 
 `plan_only: true` reads the corpus without writing it or any shard delta. It resolves first cuts against the calibration trace and skips corpus recovery boots. A multi-cut entry with a resolved first cut is marked `plan_requires_recovery_trace`. A single-cut entry can be fully resolved, and a missing first cut is reported as `not_found`. Checkpoint resume requires a live search.
 
@@ -110,10 +121,19 @@ entries are protected from eviction:
 
 Candidates discovered by the current run are not protected for their `boundary` purpose until they are part of the corpus. Protected entries are kept first. The remaining entries, including new candidates, fill only the slots left, in replay order: passing entries, then failing entries, then the rest, each by ID. Everything else is moved to `retired` with `retired_reason: corpus_size_limit`. When no protected entry would fall outside the limit, the selection is the same as without seed and boundary protection.
 
-If the protected entries together exceed `max_entries`, the update is refused and nothing is retired.
+When a newly discovered failure-signature owner would exceed the limit only
+because passing boundaries already fill it, that failure displaces the
+lowest-priority passing boundary. The boundary moves to `retired` with
+`retired_reason: displaced_by_failure` and `displaced_by` naming the failure
+entry. Its history remains intact, and publication history accepts only this
+fully recorded transition.
+
+If the protected entries still exceed `max_entries`, the update is refused and
+nothing is retired. The error and structured refusal break the protected count
+down into boundaries, seeds, and failure-signature owners.
 
 ```text
-tardigrade corpus: merge refused: 6 protected entries exceed max_entries 4; raise max_entries to at least 6
+tardigrade corpus: merge refused: 6 protected entries exceed max_entries 4; raise max_entries to at least 6; protected breakdown: boundaries 3, seeds 1, failure owners 2
 ```
 
 `tardigrade corpus merge` exits with status 1 and leaves the corpus output
@@ -125,6 +145,34 @@ corpus merge refused: ...`. A shard audit writes its delta even when its
 replay-only summary exceeds the limit. The combined merge applies the limit.
 
 Protection grows with the number of seed and boundary entries kept in the corpus, not with the number of states one run explores. Each run's own boundary candidates compete for the free slots.
+
+## Superseding a protected keyed entry
+
+When firmware removes or renumbers the write identified by a protected keyed
+entry, replace it explicitly instead of editing or deleting its history:
+
+```sh
+tardigrade corpus supersede \
+  --working results/recovery-chains.yaml \
+  --entry chain-0123456789abcdef01234567 \
+  --by-keys replacement-keys.yaml \
+  --reason "redundant metadata write was removed" \
+  --summary results/supersession.json \
+  --output results/recovery-chains.yaml
+```
+
+`--by-keys` accepts an inline YAML/JSON key list, a file containing that list,
+or a mapping with a `keys` list. By default the source's latest replay must be
+`not_found` or an approximate occurrence change. `--force` permits another
+case and records that decision along with the required reason.
+
+The command moves the source to `retired` with `retired_reason: superseded`,
+`superseded_by`, and the reason. The successor receives every seed alias and
+protected purpose but no replay or outcome history. The publication-history
+guard verifies the source keys and outcome history are unchanged and refuses a
+successor missing any protected purpose or seed alias. Summaries list the
+transition under `superseded`, separately from additions and ordinary
+retirements.
 
 ## Retired entries in the result
 

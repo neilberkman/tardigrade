@@ -40,6 +40,14 @@ def _key(*, call_chain=None, target=None, index_hint=99):
     }
 
 
+def _captured_key(*, index_hint):
+    return dict(
+        _key(index_hint=index_hint),
+        group_size_hint=1,
+        call_chain_occurrence_hint=1,
+    )
+
+
 def _enrich_without_corpus(
     operations, state_search=None, flash_base=0x1000, *,
     symbol_start=None, corpus=None,
@@ -96,7 +104,7 @@ def test_no_corpus_enrichment_resolves_exact_key_after_ordinal_shift() -> None:
     }]
     enriched = _enrich_without_corpus(operations)
 
-    assert enriched[0]["corpus_key"] == _key(index_hint=7)
+    assert enriched[0]["corpus_key"] == _captured_key(index_hint=7)
     selected, excluded = select_first_cut_operations(
         enriched,
         {
@@ -175,7 +183,7 @@ def test_profile_provisions_key_resolution_without_a_corpus(tmp_path: Path) -> N
         state_search=runtime,
         flash_base=0x10100000,
     )
-    assert enriched[0]["corpus_key"] == _key(index_hint=7)
+    assert enriched[0]["corpus_key"] == _captured_key(index_hint=7)
 
 
 def _known_site_class(function="persist_record"):
@@ -364,7 +372,7 @@ def test_existing_chain_key_triggers_still_enrich_operations(trigger) -> None:
         corpus={} if trigger == "corpus" else None,
     )
 
-    assert enriched[0]["corpus_key"] == _key(index_hint=7)
+    assert enriched[0]["corpus_key"] == _captured_key(index_hint=7)
 
 
 def test_profile_rejects_keys_outside_key_mode() -> None:
