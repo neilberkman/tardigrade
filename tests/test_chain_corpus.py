@@ -35,6 +35,7 @@ from chain_corpus import (  # noqa: E402
     replay_classification,
     replay_order,
     seed_entry,
+    supersede_corpus_entry,
     update_corpus,
     write_corpus_atomic,
     write_delta_atomic,
@@ -1885,6 +1886,237 @@ def test_cut_key_uses_named_range_and_reports_call_chain_approximation():
     assert resolution["observed"]["index_hint"] == 19
 
 
+def _same_target_keys(callers):
+    operations = [operation(index, offset=0xF40) for index, _caller in enumerate(callers)]
+    frames = [("fill", caller) for caller in callers]
+    return cut_keys(operations, frames, 0x1000, (("store", 0x1000, 0x3000),))
+
+
+def test_cut_key_does_not_move_to_another_caller_when_a_write_disappears():
+    recorded = _same_target_keys(["make_entry", "append_tail"])[0]
+    current = _same_target_keys(["append_tail"])
+
+    resolution = TraceKeys(current).resolve(recorded)
+
+    assert resolution["status"] == "not_found"
+    assert "operation group changed from 2 to 1" in resolution["reason"]
+
+
+def test_cut_key_follows_its_call_chain_when_earlier_writes_disappear():
+    recorded = _same_target_keys(["append_tail", "make_entry"])[1]
+    current = _same_target_keys(["make_entry"])
+
+    resolution = TraceKeys(current).resolve(recorded)
+
+    assert resolution["status"] == "approximate"
+    assert resolution["differences"] == ["occurrence"]
+    assert resolution["observed"] == current[0]
+
+    recorded = _same_target_keys(
+        ["open_entry", "make_entry", "append_tail", "close_entry"]
+    )[2]
+    current = _same_target_keys(["open_entry", "append_tail", "close_entry"])
+    resolution = TraceKeys(current).resolve(recorded)
+    assert resolution["status"] == "approximate"
+    assert resolution["differences"] == ["occurrence"]
+    assert resolution["observed"] == current[1]
+
+
+def test_cut_key_uses_per_call_chain_occurrence_after_renumbering():
+    recorded = _same_target_keys(
+        ["append_tail", "make_entry", "make_entry", "make_entry"]
+    )[2]
+    current = _same_target_keys(["make_entry", "make_entry", "make_entry"])
+
+    resolution = TraceKeys(current).resolve(recorded)
+
+    assert resolution["status"] == "approximate"
+    assert resolution["differences"] == ["occurrence"]
+    assert resolution["observed"] == current[1]
+    assert resolution["observed"] != current[2]
+
+
+def test_cut_key_stability_hints_do_not_change_ids_or_legacy_resolution():
+    current = _same_target_keys(["append_tail"])
+    hinted_trace = _same_target_keys(["make_entry", "append_tail"])
+    hinted = hinted_trace[0]
+    legacy = {
+        key: value
+        for key, value in hinted.items()
+        if key not in {"group_size_hint", "call_chain_occurrence_hint"}
+    }
+
+    assert entry_id([hinted]) == entry_id([legacy])
+    assert TraceKeys(hinted_trace).resolve(hinted)["status"] == "exact"
+    legacy_resolution = TraceKeys(current).resolve(legacy)
+    assert legacy_resolution["status"] == "approximate"
+    assert legacy_resolution["differences"] == ["call_chain"]
+
+
+def test_exact_replay_adds_stability_hints_without_replacing_recorded_index():
+    observed = key_chain(function="stable", indices=(19,))
+    legacy = [{
+        field: value
+        for field, value in observed[0].items()
+        if field not in {"group_size_hint", "call_chain_occurrence_hint"}
+    }]
+    legacy[0]["index_hint"] = 7
+    existing = corpus_entry(legacy)
+    base = dict(empty_corpus(), entries=[existing])
+    replay = row(observed, outcome="success", entry=existing["id"])
+    record = {
+        "entry_id": existing["id"],
+        "status": "replayed",
+        "resolved_keys": observed,
+        "resolutions": [{"status": "exact", "observed_key": observed[0]}],
+    }
+
+    updated, _summary = update_corpus(base, [replay], [record])
+
+    stored = updated["entries"][0]["keys"][0]
+    assert stored["index_hint"] == 7
+    assert stored["group_size_hint"] == observed[0]["group_size_hint"]
+    assert stored["call_chain_occurrence_hint"] == observed[0][
+        "call_chain_occurrence_hint"
+    ]
+    assert corpus_history_refusals(base, updated, [record]) == []
+
+
+def test_protected_keyed_entry_can_be_superseded_with_history_preserved():
+    source = corpus_entry(
+        key_chain(function="fill", indices=(2,)),
+        outcome="pass",
+        ever_passed=True,
+        purposes=["seed", "boundary"],
+    )
+    seed_alias = seed_entry("w[2]")["id"]
+    source["seed_ids"] = [seed_alias]
+    source["last_resolution"] = [{
+        "status": "approximate", "differences": ["occurrence"],
+    }]
+    base = dict(empty_corpus(), entries=[source])
+    successor_keys = key_chain(function="fill_next", indices=(3,))
+
+    updated, summary = supersede_corpus_entry(
+        base,
+        source["id"],
+        successor_keys,
+        reason="the original write was removed",
+    )
+
+    successor = updated["entries"][0]
+    retired = updated["retired"][0]
+    assert successor["id"] == entry_id(successor_keys)
+    assert successor["purposes"] == ["boundary", "seed"]
+    assert successor["seed_ids"] == [seed_alias]
+    assert successor["ever_passed"] is False
+    assert "last_outcome" not in successor
+    assert retired["id"] == source["id"]
+    assert retired["keys"] == source["keys"]
+    assert retired["ever_passed"] is True
+    assert retired["last_outcome"] == source["last_outcome"]
+    assert retired["retired_reason"] == "superseded"
+    assert retired["superseded_by"] == successor["id"]
+    assert summary["superseded"] == [{
+        "entry_id": source["id"],
+        "successor_id": successor["id"],
+        "reason": "the original write was removed",
+        "forced": False,
+    }]
+    assert corpus_history_refusals(base, updated, []) == []
+
+
+def test_corpus_supersede_command_writes_successor_and_audit_summary(
+    tmp_path, capsys
+):
+    from tardigrade import cli
+
+    source = corpus_entry(
+        key_chain(function="old", indices=(2,)), purposes=["seed"]
+    )
+    source["last_resolution"] = [{"status": "not_found"}]
+    seed_alias = seed_entry("w[2]")["id"]
+    source["seed_ids"] = [seed_alias]
+    working = tmp_path / "working.yaml"
+    output = tmp_path / "published.yaml"
+    summary_path = tmp_path / "summary.json"
+    successor_path = tmp_path / "successor.yaml"
+    successor_keys = key_chain(function="replacement", indices=(3,))
+    write_corpus_atomic(working, dict(empty_corpus(), entries=[source]))
+    successor_path.write_text(yaml.safe_dump(successor_keys), encoding="utf-8")
+
+    assert cli.main([
+        "corpus", "supersede",
+        "--working", str(working),
+        "--entry", source["id"],
+        "--by-keys", str(successor_path),
+        "--reason", "the original write no longer exists",
+        "--output", str(output),
+        "--summary", str(summary_path),
+    ]) == 0
+
+    successor_id = entry_id(successor_keys)
+    assert capsys.readouterr().out.strip() == (
+        "superseded {} by {}: the original write no longer exists".format(
+            source["id"], successor_id
+        )
+    )
+    published = load_corpus(output)
+    assert published["entries"][0]["id"] == successor_id
+    assert published["entries"][0]["seed_ids"] == [seed_alias]
+    assert published["retired"][0]["superseded_by"] == successor_id
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["superseded"][0]["reason"] == (
+        "the original write no longer exists"
+    )
+
+
+def test_supersession_guard_names_missing_aliases_and_protected_purposes():
+    source = corpus_entry(
+        key_chain(function="old", indices=(2,)),
+        purposes=["seed", "boundary"],
+    )
+    seed_alias = seed_entry("w[2]")["id"]
+    source["seed_ids"] = [seed_alias]
+    successor = corpus_entry(
+        key_chain(function="new", indices=(3,)), purposes=["failure"]
+    )
+    retired = dict(
+        source,
+        retired_reason="superseded",
+        superseded_by=successor["id"],
+        supersession_reason="manual transition",
+    )
+    base = dict(empty_corpus(), entries=[source])
+    invalid = dict(empty_corpus(), entries=[successor], retired=[retired])
+
+    refusals = corpus_history_refusals(base, invalid, [])
+
+    assert refusals[0]["rule"] == "protected_purpose_history"
+    assert refusals[0]["missing_purposes"] == ["boundary", "seed"]
+    assert refusals[0]["missing_seed_ids"] == [seed_alias]
+    assert "missing purposes boundary, seed" in refusals[0]["reason"]
+    assert "missing seed aliases {}".format(seed_alias) in refusals[0]["reason"]
+
+
+def test_protected_retirement_without_superseded_by_is_still_refused():
+    source = corpus_entry(
+        key_chain(function="old", indices=(2,)), purposes=["seed"]
+    )
+    retired = dict(source, retired_reason="superseded")
+    base = dict(empty_corpus(), entries=[source])
+    invalid = dict(empty_corpus(), retired=[retired])
+
+    refusals = corpus_history_refusals(base, invalid, [])
+
+    assert refusals == [{
+        "rule": "protected_purpose_history",
+        "entry_id": source["id"],
+        "purposes": ["seed"],
+        "reason": "merge would retire or remove a protected corpus chain",
+    }]
+
+
 def test_dwarf_symbol_resolver_returns_function_names_without_persisting_pcs():
     names = OperationNames(ROOT / "examples/phase2_mram_parity/firmware.elf")
     frames = names.resolve("0x10000024", None)
@@ -1972,6 +2204,60 @@ def test_new_candidates_fill_only_slots_left_after_protected_entries():
     assert {entry["id"] for entry in updated["retired"]} == {
         item["id"] for item in candidates[3:]
     }
+
+
+def test_new_failure_displaces_a_passing_boundary_when_corpus_is_full():
+    boundaries = [
+        passing_entry(
+            key_chain(function="boundary_{}".format(index), indices=(index,)),
+            ["boundary"],
+            "{:064x}".format(index + 1),
+        )
+        for index in range(8)
+    ]
+    base = dict(empty_corpus(), entries=boundaries)
+    failure_keys = key_chain(function="new_failure", indices=(20,))
+    failure_row = row(failure_keys, outcome="wrong_image", state="f" * 64)
+
+    updated, summary = update_corpus(
+        base, [failure_row], [], max_entries=8
+    )
+
+    assert len(updated["entries"]) == 8
+    failure_id = entry_id(failure_keys)
+    assert failure_id in {entry["id"] for entry in updated["entries"]}
+    displaced = [
+        entry
+        for entry in updated["retired"]
+        if entry.get("retired_reason") == "displaced_by_failure"
+    ]
+    assert len(displaced) == 1
+    assert displaced[0]["displaced_by"] == failure_id
+    assert displaced[0]["last_outcome"] == "pass"
+    assert summary["displaced_by_failure"] == [{
+        "entry_id": displaced[0]["id"],
+        "failure_entry_id": failure_id,
+    }]
+    assert corpus_history_refusals(base, updated, []) == []
+
+
+def test_protected_overflow_reports_boundary_seed_and_failure_counts():
+    base, rows = size_limit_fixture(
+        protected_purposes=(["seed"], ["boundary"], ["failure"]),
+        candidates=1,
+    )
+    base["entries"][2] = corpus_entry(
+        base["entries"][2]["keys"], purposes=["failure"]
+    )
+
+    with pytest.raises(CorpusSizeLimitError) as refused:
+        update_corpus(base, rows, [], max_entries=2)
+
+    breakdown = refused.value.report["refused"][0]["protected_breakdown"]
+    assert breakdown["seeds"] == 1
+    assert breakdown["boundaries"] == 2
+    assert breakdown["failure_owners"] >= 1
+    assert "protected breakdown" in str(refused.value)
 
 
 def test_shard_deltas_keep_protected_entries_like_unsharded_update():
@@ -2456,9 +2742,15 @@ def test_corpus_merge_command_reports_retired_entries_and_refusal(tmp_path, caps
         "rule": "protected_entries_exceed_max_entries",
         "protected_count": 3,
         "max_entries": 1,
+        "protected_breakdown": {
+            "boundaries": 2,
+            "failure_owners": 0,
+            "seeds": 1,
+        },
         "reason": (
             "merge refused: 3 protected entries exceed max_entries 1; "
-            "raise max_entries to at least 3"
+            "raise max_entries to at least 3; protected breakdown: "
+            "boundaries 2, seeds 1, failure owners 0"
         ),
     }]
 

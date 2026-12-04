@@ -16,7 +16,8 @@ def digest(value):
 
 
 def cut_identity(key):
-    return {field: value for field, value in key.items() if field != "index_hint"}
+    hints = {"index_hint", "group_size_hint", "call_chain_occurrence_hint"}
+    return {field: value for field, value in key.items() if field not in hints}
 
 
 def entry_id(keys):
@@ -26,10 +27,14 @@ def entry_id(keys):
 def cut_keys(operations, frames, flash_base, ranges):
     """Count occurrences in the entire boot trace, before search filters."""
     occurrences = {}
+    chain_occurrences = {}
+    group_sizes = {}
+    groups = []
     keys = []
     for operation, names in zip(operations, frames):
         if not names:
             keys.append(None)
+            groups.append(None)
             continue
         address = flash_base + int(operation["offset"])
         target = {"address": address}
@@ -42,11 +47,21 @@ def cut_keys(operations, frames, flash_base, ranges):
         group = (kind, function, canonical(target))
         occurrence = occurrences.get(group, 0) + 1
         occurrences[group] = occurrence
+        call_chain = list(names[1:])
+        chain_group = group + (canonical(call_chain),)
+        chain_occurrence = chain_occurrences.get(chain_group, 0) + 1
+        chain_occurrences[chain_group] = chain_occurrence
+        group_sizes[group] = group_sizes.get(group, 0) + 1
+        groups.append(group)
         keys.append({
-            "kind": kind, "function": function, "call_chain": list(names[1:]),
+            "kind": kind, "function": function, "call_chain": call_chain,
             "target": target, "occurrence": occurrence,
+            "call_chain_occurrence_hint": chain_occurrence,
             "index_hint": int(operation["operation_index"]),
         })
+    for key, group in zip(keys, groups):
+        if key is not None:
+            key["group_size_hint"] = group_sizes[group]
     return keys
 
 
@@ -55,27 +70,96 @@ class TraceKeys(object):
         self.by_index = {}
         self.by_identity = {}
         self.by_target_occurrence = {}
+        self.by_chain_occurrence = {}
+        self.group_sizes = {}
         for key in keys:
             if key is None:
                 continue
             self.by_index[key["kind"], key["index_hint"]] = key
             identity = cut_identity(key)
             self.by_identity[canonical(identity)] = key
-            identity.pop("call_chain")
-            self.by_target_occurrence.setdefault(canonical(identity), []).append(key)
+            target_occurrence = dict(identity)
+            target_occurrence.pop("call_chain")
+            self.by_target_occurrence.setdefault(
+                canonical(target_occurrence), []
+            ).append(key)
+            group = dict(target_occurrence)
+            group.pop("occurrence")
+            group_key = canonical(group)
+            self.group_sizes[group_key] = self.group_sizes.get(group_key, 0) + 1
+            chain_occurrence = key.get("call_chain_occurrence_hint")
+            if isinstance(chain_occurrence, int) and not isinstance(
+                chain_occurrence, bool
+            ):
+                chain_key = dict(group, call_chain=identity["call_chain"])
+                chain_key["call_chain_occurrence_hint"] = chain_occurrence
+                self.by_chain_occurrence.setdefault(
+                    canonical(chain_key), []
+                ).append(key)
 
     def resolve(self, key):
         identity = cut_identity(key)
         observed = self.by_identity.get(canonical(identity))
-        if observed is not None:
+        recorded_size = key.get("group_size_hint")
+        recorded_chain_occurrence = key.get("call_chain_occurrence_hint")
+        has_stability_hints = (
+            isinstance(recorded_size, int)
+            and not isinstance(recorded_size, bool)
+            and recorded_size > 0
+            and isinstance(recorded_chain_occurrence, int)
+            and not isinstance(recorded_chain_occurrence, bool)
+            and recorded_chain_occurrence > 0
+        )
+        target_occurrence = dict(identity)
+        call_chain = target_occurrence.pop("call_chain")
+        group = dict(target_occurrence)
+        group.pop("occurrence")
+        current_size = self.group_sizes.get(canonical(group), 0)
+        if not has_stability_hints:
+            if observed is not None:
+                return {"status": "exact", "observed": observed}
+            matches = self.by_target_occurrence.get(canonical(target_occurrence), ())
+            if len(matches) == 1:
+                return {"status": "approximate", "observed": matches[0],
+                        "differences": ["call_chain"]}
+            if matches:
+                return {"status": "not_found", "reason": "ambiguous matching operations"}
+            operation = "write" if key["kind"] == "write" else "erase"
+            return {"status": "not_found", "reason":
+                    "The {} this cut landed on no longer happens".format(operation)}
+
+        if (
+            observed is not None
+            and current_size == recorded_size
+            and observed.get("call_chain_occurrence_hint")
+            == recorded_chain_occurrence
+        ):
             return {"status": "exact", "observed": observed}
-        identity.pop("call_chain")
-        matches = self.by_target_occurrence.get(canonical(identity), ())
-        if len(matches) == 1:
+
+        chain_key = dict(group, call_chain=call_chain)
+        chain_key["call_chain_occurrence_hint"] = recorded_chain_occurrence
+        chain_matches = self.by_chain_occurrence.get(canonical(chain_key), ())
+        if len(chain_matches) == 1:
+            return {
+                "status": "approximate",
+                "observed": chain_matches[0],
+                "differences": ["occurrence"],
+            }
+        if len(chain_matches) > 1:
+            return {"status": "not_found", "reason": "ambiguous matching operations"}
+
+        matches = self.by_target_occurrence.get(canonical(target_occurrence), ())
+        if current_size == recorded_size and len(matches) == 1:
             return {"status": "approximate", "observed": matches[0],
                     "differences": ["call_chain"]}
-        if matches:
+        if len(matches) == 1:
+            matches = ()
+        if len(matches) > 1:
             return {"status": "not_found", "reason": "ambiguous matching operations"}
         operation = "write" if key["kind"] == "write" else "erase"
-        return {"status": "not_found", "reason":
-                "The {} this cut landed on no longer happens".format(operation)}
+        reason = "The {} this cut landed on no longer happens".format(operation)
+        if current_size and current_size != recorded_size:
+            reason += " (operation group changed from {} to {})".format(
+                recorded_size, current_size
+            )
+        return {"status": "not_found", "reason": reason}
