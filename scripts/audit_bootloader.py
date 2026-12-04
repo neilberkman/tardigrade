@@ -32,7 +32,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from fault_inject import (
     MultiFaultPlan,
@@ -1013,11 +1013,23 @@ def _expected_points_outside_requested_range(
     fault_start: Optional[int],
     fault_end: Optional[int],
     planned_point_ids: Optional[set[str]] = None,
+    requested_point_ids: Optional[set[str]] = None,
+    request_narrowed: Optional[bool] = None,
 ) -> List[str]:
-    """Return configured exact cuts excluded solely by CLI range bounds."""
+    """Return configured exact cuts omitted by an explicitly narrowed request."""
     expectations = getattr(getattr(profile, "expect", None), "points", {}) or {}
-    if not expectations or (fault_start is None and fault_end is None):
+    if request_narrowed is None:
+        request_narrowed = fault_start is not None or fault_end is not None
+    if not expectations or not request_narrowed:
         return []
+    if requested_point_ids is not None:
+        universe = set(planned_point_ids or ())
+        requested = set(requested_point_ids)
+        return sorted(
+            str(point_id)
+            for point_id in expectations
+            if str(point_id) in universe and str(point_id) not in requested
+        )
     start = 0 if fault_start is None else int(fault_start)
     end = None if fault_end is None else int(fault_end)
     excluded = []
@@ -1031,6 +1043,19 @@ def _expected_points_outside_requested_range(
         if index < start or (end is not None and index >= end):
             excluded.append(str(point_id))
     return sorted(excluded)
+
+
+def _assert_expected_points_failed(
+    args: argparse.Namespace, summaries: Iterable[Dict[str, Any]]
+) -> bool:
+    """Return whether exact-cut failures must force an assertion exit."""
+    if not bool(vars(args).get("assert_expected_points", False)):
+        return False
+    return any(
+        isinstance(summary, dict)
+        and bool(summary.get("expected_points_error"))
+        for summary in summaries
+    )
 
 
 def _fault_plan_exact_point_ids(plan: Any) -> set[str]:
@@ -1349,7 +1374,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--require-expected-points",
         action="store_true",
-        help="Fail when an expect.points cut is outside the requested CLI range.",
+        help="Fail when an expect.points cut is outside the requested plan.",
+    )
+    parser.add_argument(
+        "--assert-expected-points",
+        action="store_true",
+        help=(
+            "Return assertion failure when expect.points fails, even with "
+            "--no-assert-verdict."
+        ),
     )
     parser.add_argument("--keep-run-artifacts", action="store_true")
     parser.add_argument(
@@ -2864,6 +2897,7 @@ def _main_single() -> int:
                         not_requested_expected_points
                     ),
                     "require_expected_points": bool(args.require_expected_points),
+                    "assert_expected_points": bool(args.assert_expected_points),
                 },
                 **_report_provenance(profile, repo_root),
             }
@@ -2892,6 +2926,14 @@ def _main_single() -> int:
                 "summary": payload["summary"],
             }, indent=2, sort_keys=True))
 
+            if _assert_expected_points_failed(
+                args,
+                (
+                    data["summary"]
+                    for data in mc_result["per_component"].values()
+                ),
+            ):
+                return EXIT_ASSERTION_FAILURE
             if not is_pass_verdict(mc_verdict) and not args.no_assert_verdict:
                 return EXIT_ASSERTION_FAILURE
             return 0
@@ -3343,26 +3385,36 @@ def _main_single() -> int:
             repo_root=repo_root,
         )
         unbounded_point_ids: Optional[set[str]] = None
-        if (
-            profile.expect.points
-            and (fault_start is not None or fault_end is not None)
-        ):
+        request_narrowed = bool(
+            fault_start is not None
+            or fault_end is not None
+            or args.quick
+            or int(args.fault_step) != 1
+            or args.max_cuts is not None
+            or getattr(profile.fault_sweep, "points", None)
+        )
+        if profile.expect.points and request_narrowed:
+            unbounded_profile = copy.deepcopy(profile)
+            unbounded_profile.fault_sweep.points = None
             unbounded_plan = build_fault_plan(
-                profile=profile,
+                profile=unbounded_profile,
                 calibration=calibration_inputs,
-                quick=args.quick,
-                fault_step=args.fault_step,
+                quick=False,
+                fault_step=1,
                 fault_start=None,
                 fault_end=None,
-                max_cuts=args.max_cuts,
+                max_cuts=None,
                 repo_root=repo_root,
             )
             unbounded_point_ids = _fault_plan_exact_point_ids(unbounded_plan)
+        requested_point_ids = _fault_plan_exact_point_ids(plan)
         not_requested_expected_points = _expected_points_outside_requested_range(
             profile,
             fault_start,
             fault_end,
             planned_point_ids=unbounded_point_ids,
+            requested_point_ids=requested_point_ids,
+            request_narrowed=request_narrowed,
         )
         fault_points = plan.fault_points
         fault_types_list = plan.fault_types_list
@@ -4047,6 +4099,7 @@ def _main_single() -> int:
                     not_requested_expected_points
                 ),
                 "require_expected_points": bool(args.require_expected_points),
+                "assert_expected_points": bool(args.assert_expected_points),
                 "tracking_boundaries": {
                     "tracking_start_symbol": profile.fault_sweep.tracking_start_symbol,
                     "tracking_start_address": "0x{:08X}".format(
@@ -4326,6 +4379,8 @@ def _main_single() -> int:
                     )
                     return EXIT_ASSERTION_FAILURE
 
+        if _assert_expected_points_failed(args, [sweep_summary]):
+            return EXIT_ASSERTION_FAILURE
         if not is_pass_verdict(verdict) and not args.no_assert_verdict:
             return EXIT_ASSERTION_FAILURE
 
@@ -4370,6 +4425,9 @@ def _initial_state_child_command(
     replaced = {"--output", "--initial-state", *("--" + name for name in FORMATS)}
     while index < len(argv):
         token = argv[index]
+        if token == "--assert-expected-points":
+            index += 1
+            continue
         if token in replaced:
             index += 2
             continue
@@ -4666,6 +4724,15 @@ def _run_initial_state_matrix(
             and not _is_pass_verdict(entry["verdict"])
         )
     ]
+    expected_point_summaries = []
+    for entry in entries:
+        summary = entry.get("summary")
+        if not isinstance(summary, dict):
+            continue
+        runtime_summary = summary.get("runtime_sweep")
+        expected_point_summaries.append(
+            runtime_summary if isinstance(runtime_summary, dict) else summary
+        )
     if missing_or_infra:
         verdict = "INCONCLUSIVE -- {}/{} initial-state runs failed infrastructure checks".format(
             len(missing_or_infra), len(entries)
@@ -4765,6 +4832,8 @@ def _run_initial_state_matrix(
     )
     if missing_or_infra or boundary_infra:
         return EXIT_INFRA_FAILURE
+    if _assert_expected_points_failed(args, expected_point_summaries):
+        return EXIT_ASSERTION_FAILURE
     # --no-assert-verdict suppresses assertion failures, including boundary
     # FAIL verdicts. Infrastructure remains a hard exit because it means the
     # campaign did not produce trustworthy observations.

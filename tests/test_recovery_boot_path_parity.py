@@ -865,6 +865,7 @@ def test_recovery_explanation_passes_boot_role_to_state_probe_describe_ranges() 
         root=ROOT,
         flash_base=0x10000000,
         state_probe=ProbeWithBootRole(),
+        state_probe_config={"layout": {"header_base": 0x10000000}},
     )
 
     assert len(seen_contexts) == 1
@@ -877,7 +878,34 @@ def test_recovery_explanation_passes_boot_role_to_state_probe_describe_ranges() 
     assert role["is_live_injection"] is False
     assert role["reset_kind"] == "power_loss"
     assert len(role["preceding_cuts"]) == 2
+    assert ctx["config"] == {"layout": {"header_base": 0x10000000}}
     assert role["preceding_cut"]["operation_index"] == 1
     assert rows[0]["failure_explanation"]["state_comparison"]["ranges"][0]["field"] == (
         "recovery_g2_computed_source"
     )
+
+
+def test_recovery_explanation_records_describe_ranges_error() -> None:
+    class BrokenProbe:
+        @staticmethod
+        def describe_ranges(context: dict):
+            raise KeyError(context["config"]["missing"])
+
+    rows = [
+        {
+            "fault_at": 0, "fault_requested": 0, "fault_type": "w",
+            "fault_injected": True, "boot_outcome": "no_boot",
+            "fault_class": "unrecoverable", "signals": {},
+            "fault_snapshot": {"sha256": "11" * 32},
+        },
+        {
+            "fault_at": 1, "fault_requested": 1, "fault_type": "w",
+            "fault_injected": True, "boot_outcome": "success",
+            "signals": {}, "fault_snapshot": {"sha256": "22" * 32},
+        },
+    ]
+    explain_recovery_failures(
+        rows, expected="success", elf=None, root=ROOT,
+        state_probe=BrokenProbe(), state_probe_config={},
+    )
+    assert "KeyError" in rows[0]["failure_explanation"]["probe_ranges_error"]

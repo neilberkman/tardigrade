@@ -187,10 +187,13 @@ tardigrade corpus merge \
   --summary results/recovery-chains.publish.json
 ```
 
-With `--profile`, the command reads the working/output corpus path,
+With `--profile`, the command reads the working corpus path,
 `max_entries`, `retain_not_found_runs`, `seed_chains`, and `replay_shard`
 from `fault_sweep.phase2_fault.state_search.corpus`. An explicitly supplied
-`--working`, `--output`, limit, or seed list must agree with the profile. The
+`--working`, limit, or seed list must agree with the profile. `--output` may
+name a staging path; when it differs from the working path, the working corpus
+is left byte-for-byte unchanged. The summary is atomically published before
+the corpus output is replaced, so a summary failure cannot modify the corpus. The
 command also requires the selected replay shard's delta; `replay_shard: all`
 requires a delta from every configured shard. A missing delta is refused and
 names the missing shard.

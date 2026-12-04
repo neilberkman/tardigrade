@@ -190,13 +190,27 @@ def explain_saved_run(run, root, *, raw_profile=None, selected=None):
                 if isinstance(item, str) and item.strip() and item.strip() not in driver_functions:
                     driver_functions.append(item.strip())
     raw_probe = raw_profile.get("state_probe")
+    resolved_probe = (
+        (data.get("resolved_profile") or {}).get("state_probe")
+        if isinstance(data.get("resolved_profile"), dict)
+        else None
+    )
+    probe_config = (
+        dict(resolved_probe.get("config") or {})
+        if isinstance(resolved_probe, dict)
+        else {}
+    )
     if isinstance(raw_probe, dict):
+        if not probe_config:
+            probe_config = dict(raw_probe.get("config") or {})
         raw_probe = raw_probe.get("script")
     if not raw_probe:
         contracts = data.get("contracts") if isinstance(data.get("contracts"), dict) else {}
         contract_probe = contracts.get("state_probe")
         if isinstance(contract_probe, dict):
             raw_probe = contract_probe.get("script")
+            if not probe_config:
+                probe_config = dict(contract_probe.get("config") or {})
     probe_path = None
     if isinstance(raw_probe, str) and raw_probe.strip():
         from profile_loader import _resolve_profile_input_path
@@ -215,6 +229,7 @@ def explain_saved_run(run, root, *, raw_profile=None, selected=None):
         page_size=page_size,
         driver_functions=driver_functions,
         state_probe=probe_path,
+        state_probe_config=probe_config,
         slots=raw_slots,
         selected=selected,
     )

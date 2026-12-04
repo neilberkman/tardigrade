@@ -7,6 +7,7 @@ the CLI entry point.
 from __future__ import annotations
 
 import base64
+import copy
 import os
 import sys
 import importlib.util
@@ -2175,6 +2176,42 @@ def _configured_torn_word_point_modes(profile: ProfileConfig) -> Dict[str, str]:
     }
 
 
+def _fault_plan_exact_point_ids(plan: Any) -> set[str]:
+    points = list(getattr(plan, "fault_points", ()) or ())
+    fault_types = getattr(plan, "fault_types_list", None)
+    if fault_types is None:
+        fault_types = ["w"] * len(points)
+    return {
+        "{}[{}]".format(
+            "e" if operation_kind_for_fault_type(fault_type) == "erase" else "w",
+            int(point),
+        )
+        for point, fault_type in zip(points, fault_types)
+        if (operation_kind_for_fault_type(fault_type) or "program")
+        in ("program", "erase")
+    }
+
+
+def _not_requested_expected_points_for_plans(
+    profile: ProfileConfig,
+    available_plan: Any,
+    requested_plan: Any,
+    *,
+    request_narrowed: bool,
+) -> List[str]:
+    """Return expected cuts omitted by a component's requested fault plan."""
+    expectations = getattr(getattr(profile, "expect", None), "points", {}) or {}
+    if not expectations or not request_narrowed:
+        return []
+    available_ids = _fault_plan_exact_point_ids(available_plan)
+    requested_ids = _fault_plan_exact_point_ids(requested_plan)
+    return sorted(
+        point_id
+        for point_id in expectations
+        if point_id in available_ids and point_id not in requested_ids
+    )
+
+
 def _torn_word_point_modes_robot_var(point_modes: Dict[str, str]) -> str:
     encoded = base64.b64encode(
         json.dumps(
@@ -2350,19 +2387,20 @@ def run_multi_component_sweep(
         # Use the canonical planner so component-local erase, OTP, I2C,
         # instruction, metadata, and other declared fault types retain their
         # runtime wire encodings.
+        component_calibration = CalibrationInputs(
+            max_writes=int(comp_max_writes),
+            total_erases=total_erases,
+            total_i2c_transactions=total_i2c_transactions,
+            total_otp_blows=total_otp_blows,
+            setup_writes=setup_writes,
+            trace_file=trace_file,
+            erase_trace_file=erase_trace_file,
+            program_trace_file=program_trace_file,
+            backend_name=comp_profile.flash_backend,
+        )
         component_plan = build_fault_plan(
             comp_profile,
-            CalibrationInputs(
-                max_writes=int(comp_max_writes),
-                total_erases=total_erases,
-                total_i2c_transactions=total_i2c_transactions,
-                total_otp_blows=total_otp_blows,
-                setup_writes=setup_writes,
-                trace_file=trace_file,
-                erase_trace_file=erase_trace_file,
-                program_trace_file=program_trace_file,
-                backend_name=comp_profile.flash_backend,
-            ),
+            component_calibration,
             quick=quick,
             fault_step=max(1, fault_step),
             fault_start=fault_start,
@@ -2373,54 +2411,35 @@ def run_multi_component_sweep(
         component_not_requested_expected_points = list(
             not_requested_expected_points or ()
         )
-        if (
-            comp_profile.expect.points
-            and (fault_start is not None or fault_end is not None)
-        ):
+        request_narrowed = bool(
+            fault_start is not None
+            or fault_end is not None
+            or quick
+            or int(fault_step) != 1
+            or max_cuts is not None
+            or getattr(comp_profile.fault_sweep, "points", None)
+        )
+        if comp_profile.expect.points and request_narrowed:
+            unbounded_profile = copy.deepcopy(comp_profile)
+            unbounded_profile.fault_sweep.points = None
             unbounded_component_plan = build_fault_plan(
-                comp_profile,
-                CalibrationInputs(
-                    max_writes=int(comp_max_writes),
-                    total_erases=total_erases,
-                    total_i2c_transactions=total_i2c_transactions,
-                    total_otp_blows=total_otp_blows,
-                    setup_writes=setup_writes,
-                    trace_file=trace_file,
-                    erase_trace_file=erase_trace_file,
-                    program_trace_file=program_trace_file,
-                    backend_name=comp_profile.flash_backend,
-                ),
-                quick=quick,
-                fault_step=max(1, fault_step),
+                unbounded_profile,
+                component_calibration,
+                quick=False,
+                fault_step=1,
                 fault_start=None,
                 fault_end=None,
-                max_cuts=max_cuts,
+                max_cuts=None,
                 repo_root=repo_root,
             )
-            unbounded_points = list(unbounded_component_plan.fault_points)
-            unbounded_types = unbounded_component_plan.fault_types_list
-            if unbounded_types is None:
-                unbounded_types = ["w"] * len(unbounded_points)
-            available_ids = {
-                "{}[{}]".format(
-                    "e"
-                    if operation_kind_for_fault_type(fault_type) == "erase"
-                    else "w",
-                    int(point),
+            component_not_requested_expected_points = (
+                _not_requested_expected_points_for_plans(
+                    comp_profile,
+                    unbounded_component_plan,
+                    component_plan,
+                    request_narrowed=request_narrowed,
                 )
-                for point, fault_type in zip(unbounded_points, unbounded_types)
-                if (operation_kind_for_fault_type(fault_type) or "program")
-                in ("program", "erase")
-            }
-            start = 0 if fault_start is None else int(fault_start)
-            end = None if fault_end is None else int(fault_end)
-            component_not_requested_expected_points = []
-            for point_id in comp_profile.expect.points:
-                if point_id not in available_ids:
-                    continue
-                index = int(point_id[2:-1])
-                if index < start or (end is not None and index >= end):
-                    component_not_requested_expected_points.append(point_id)
+            )
         fault_points = component_plan.fault_points
         fault_types_list = component_plan.fault_types_list
         point_mode_map: Dict[str, str] = {}

@@ -11204,6 +11204,9 @@ def _parse_expect_values(
         allowed_fields = {
             "status",
             "effective_outcome",
+            "initial_boot_outcome",
+            "fault_injected",
+            "torn_word_mode",
             "matched_allowed_image",
             "memory_checks_ok",
         }
@@ -11233,7 +11236,7 @@ def _parse_expect_values(
                 field_context = "{}.points.{}.{}".format(
                     context, point_text, field_name
                 )
-                if field_name == "memory_checks_ok":
+                if field_name in ("memory_checks_ok", "fault_injected"):
                     if type(expected) is not bool:
                         raise ProfileError(
                             "{}: expected boolean".format(field_context)
@@ -12000,7 +12003,10 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
     if not isinstance(raw, dict):
         raise ProfileError("{}: expected mapping".format(context))
     unknown = sorted(
-        set(raw) - {"must_change", "tolerated", "tolerated_states", "ignore"}
+        set(raw) - {
+            "must_change", "tolerated", "tolerated_states", "ignore",
+            "finding_code", "repeat",
+        }
     )
     if unknown:
         raise ProfileError(
@@ -12019,6 +12025,25 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                 context, ", ".join(overlap)
             )
         )
+    finding_code = raw.get("finding_code")
+    if finding_code is not None and (
+        not isinstance(finding_code, str) or not finding_code.strip()
+    ):
+        raise ProfileError("{}.finding_code: expected non-empty string".format(context))
+    repeat = raw.get("repeat", {})
+    if not isinstance(repeat, dict):
+        raise ProfileError("{}.repeat: expected mapping".format(context))
+    for path, rule in repeat.items():
+        if not isinstance(path, str) or not path.strip():
+            raise ProfileError("{}.repeat: paths must be non-empty strings".format(context))
+        if not isinstance(rule, str) or rule.strip().lower() not in {
+            "exact", "append_only", "any",
+        }:
+            raise ProfileError(
+                "{}.repeat.{}: expected exact, append_only, or any".format(
+                    context, path
+                )
+            )
     tolerated = raw.get("tolerated", {})
     if not isinstance(tolerated, dict):
         raise ProfileError("{}.tolerated: expected mapping".format(context))

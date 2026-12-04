@@ -1481,6 +1481,19 @@ def _reference_atomicity_ignored(path: str, ignored: Sequence[str]) -> bool:
     return any(path == item or path.startswith(item + ".") for item in ignored)
 
 
+def _reference_atomicity_repeat_rule(
+    path: str, repeat_rules: Dict[str, str]
+) -> str:
+    matches = [
+        (prefix, rule)
+        for prefix, rule in repeat_rules.items()
+        if path == prefix or path.startswith(prefix + ".")
+    ]
+    if not matches:
+        return "exact"
+    return max(matches, key=lambda item: len(item[0]))[1]
+
+
 def _reference_atomicity_record_state(record: Any, label: str) -> Dict[str, Any]:
     if not isinstance(record, dict):
         raise ValueError("reference_state_atomicity {} record is missing".format(label))
@@ -1582,6 +1595,30 @@ def check_reference_state_atomicity(
 
     raw_ignored = raw_config.get("ignore", [])
     raw_must_change = raw_config.get("must_change", [])
+    finding_code = raw_config.get(
+        "finding_code", "REFERENCE_STATE_ATOMICITY_VIOLATION"
+    )
+    if not isinstance(finding_code, str) or not finding_code.strip():
+        raise ValueError(
+            "reference_state_atomicity finding_code must be a non-empty string"
+        )
+    finding_code = finding_code.strip()
+    raw_repeat = raw_config.get("repeat", {}) or {}
+    if not isinstance(raw_repeat, dict):
+        raise ValueError("reference_state_atomicity repeat must be a mapping")
+    repeat_rules: Dict[str, str] = {}
+    for raw_path, raw_rule in raw_repeat.items():
+        path = str(raw_path).strip()
+        rule = str(raw_rule).strip().lower()
+        if not path:
+            raise ValueError("reference_state_atomicity repeat paths must be non-empty")
+        if rule not in {"exact", "append_only", "any"}:
+            raise ValueError(
+                "reference_state_atomicity repeat path {!r} has unknown rule {!r}".format(
+                    path, raw_rule
+                )
+            )
+        repeat_rules[path] = rule
     if not isinstance(raw_ignored, list) or not all(
         isinstance(path, str) and path.strip() for path in raw_ignored
     ):
@@ -1605,6 +1642,16 @@ def check_reference_state_atomicity(
     before_flat = _reference_atomicity_flatten(before_state)
     after_flat = _reference_atomicity_flatten(after_state)
     reference_paths = set(before_flat) | set(after_flat)
+    for path in repeat_rules:
+        if not any(
+            candidate == path or candidate.startswith(path + ".")
+            for candidate in reference_paths
+        ):
+            raise ValueError(
+                "reference_state_atomicity repeat path {!r} is missing from both references".format(
+                    path
+                )
+            )
     tracked_paths = sorted(
         path for path in reference_paths
         if not _reference_atomicity_ignored(path, ignored)
@@ -1725,12 +1772,28 @@ def check_reference_state_atomicity(
                 state, path, "reference_state_atomicity repeat"
             )
             expected = after_flat[path] if path in changed_paths else before_flat[path]
-            phase = "after" if actual == expected else "unexpected"
+            repeat_rule = _reference_atomicity_repeat_rule(path, repeat_rules)
+            if repeat_rule == "any":
+                phase = "any"
+            elif repeat_rule == "append_only":
+                append_ok = (
+                    isinstance(expected, list)
+                    and isinstance(actual, list)
+                    and actual[:len(expected)] == expected
+                )
+                phase = "append_only" if append_ok else "unexpected"
+            else:
+                phase = "after" if actual == expected else "unexpected"
             observation = _reference_atomicity_observation(
                 path, before_flat[path], after_flat[path], actual,
                 "repeat", phase,
             )
             observation["cycle"] = cycle_index
+            if any(
+                path == prefix or path.startswith(prefix + ".")
+                for prefix in repeat_rules
+            ):
+                observation["repeat_rule"] = repeat_rule
             repeat_observations.append(observation)
             if phase == "unexpected":
                 violations.append(observation)
@@ -1758,7 +1821,7 @@ def check_reference_state_atomicity(
         ),
         result=result,
         details={
-            "finding_code": "REFERENCE_STATE_ATOMICITY_VIOLATION",
+            "finding_code": finding_code,
             "violations": unique_violations,
             "cut_observations": cut_observations,
             "repeat_observations": repeat_observations,

@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from point_counts import POINT_KIND_LABELS, build_point_counts
 from render_results_html import write_html
-from report_formats import saved_run, write_audit_report
+from report_formats import explain_saved_run, saved_run, write_audit_report
 from report_junit import junit_report
 from report_points import ReportRun
 from report_sarif import sarif_report
@@ -501,3 +501,83 @@ def test_raw_batch_respects_supplied_profile_outcome_and_pair_selection(tmp_path
     assert report.counts["totals"]["issues"] == 0
     assert ET.fromstring(junit_report([report]))[0].get("failures") == "0"
     assert sarif_report([report], tmp_path)["runs"][0]["results"] == []
+
+
+def test_saved_explanation_prefers_embedded_probe_config(monkeypatch, tmp_path):
+    import recovery_explanation
+
+    captured = {}
+
+    def explain(*_args, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(recovery_explanation, "explain_recovery_failures", explain)
+    report = ReportRun(
+        {
+            "runtime_sweep_results": [],
+            "resolved_profile": {
+                "state_probe": {"config": {"layout": "recorded"}}
+            },
+        },
+        "saved",
+        tmp_path / "campaign.yaml",
+    )
+    explain_saved_run(
+        report,
+        tmp_path,
+        raw_profile={
+            "state_probe": {
+                "script": "probe.py",
+                "config": {"layout": "changed"},
+            }
+        },
+    )
+    assert captured["state_probe_config"] == {"layout": "recorded"}
+
+
+def test_initial_state_matrix_asserts_expected_points_despite_no_assert_verdict(
+    tmp_path, monkeypatch
+):
+    import audit_bootloader as audit
+    from types import SimpleNamespace
+
+    profile = SimpleNamespace(
+        name="matrix",
+        schema_version=1,
+        profile_path=None,
+        initial_states=[SimpleNamespace(name="first", description="first")],
+        boundary_campaigns=[],
+        ownership_plan=None,
+        expect=SimpleNamespace(mode="regression", should_find_issues=False),
+    )
+
+    def child(command, **_kwargs):
+        assert "--assert-expected-points" not in command
+        output = Path(command[command.index("--output") + 1])
+        output.write_text(json.dumps({
+            "profile": "matrix",
+            "verdict": "FAIL -- exact point mismatch",
+            "summary": {
+                "runtime_sweep": {"expected_points_error": "e[0] mismatch"}
+            },
+        }))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    args = argparse.Namespace(
+        output=tmp_path / "report.json",
+        profile=tmp_path / "campaign.yaml",
+        repo_root=str(tmp_path),
+        no_assert_verdict=True,
+        assert_expected_points=True,
+        junit=None,
+        sarif=None,
+        html=None,
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["audit", "--assert-expected-points", "--no-assert-verdict"],
+    )
+    monkeypatch.setattr(audit.subprocess, "run", child)
+    monkeypatch.setattr(audit, "git_metadata", lambda _root: {})
+    assert audit._run_initial_state_matrix(args, profile) == audit.EXIT_ASSERTION_FAILURE

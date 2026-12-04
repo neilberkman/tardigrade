@@ -55,7 +55,11 @@ from fault_types import (
     operation_kind_for_fault_type,
 )
 from profile_loader import ProfileConfig
-from point_counts import build_point_counts, requested_point_kinds_for_profile
+from point_counts import (
+    _result_torn_word_mode,
+    build_point_counts,
+    requested_point_kinds_for_profile,
+)
 from read_fault_translation import (
     ReadFaultStats,
     cpu_path_capability_warning,
@@ -286,9 +290,15 @@ def summarize_expected_points(
                 observed_status = "not_cut"
         success_checks = signals.get("success_checks")
         success_checks = success_checks if isinstance(success_checks, dict) else {}
+        initial_boot_outcome = result.get("initial_boot_outcome")
+        if initial_boot_outcome is None:
+            initial_boot_outcome = result.get("boot_outcome")
         observed = {
             "status": observed_status,
             "effective_outcome": result.get("effective_outcome") or effective_outcome,
+            "initial_boot_outcome": initial_boot_outcome,
+            "fault_injected": result.get("fault_injected") is True,
+            "torn_word_mode": _result_torn_word_mode(result),
             "matched_allowed_image": (
                 signals.get("matched_allowed_image")
                 if signals.get("matched_allowed_image") is not None

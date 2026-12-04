@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from fault_inject import FaultResult  # noqa: E402
+from audit_report import summarize_known_findings  # noqa: E402
 from invariants import (  # noqa: E402
     InvariantViolation,
     check_reference_state_atomicity,
@@ -209,6 +210,87 @@ def test_repeat_requires_every_changed_path_to_reach_after() -> None:
         "phase": "unexpected",
         "cycle": 1,
     }]
+
+
+def test_finding_code_and_repeat_append_only_rules() -> None:
+    before = {
+        **BEFORE,
+        "log": {"entries": ["a"]},
+    }
+    after = {
+        **AFTER,
+        "log": {"entries": ["a", "b"]},
+    }
+    config = {
+        "reference_state_atomicity": {
+            "finding_code": "RECORD_LOSS",
+            "repeat": {"log": "append_only"},
+        }
+    }
+    cut = before
+    cycles = [
+        {"semantic_state": cut},
+        {"semantic_state": {**after, "log": {"entries": ["a", "b", "c"]}}},
+    ]
+    result_dict = _result_dict(cut, cycles)
+    result_dict["update_sequence"]["phase_records"][-2]["semantic_state"] = before
+    check_reference_state_atomicity(
+        _fault_result(cut), invariant_config=config, result_dict=result_dict,
+        boot_cycles=cycles, control_state=after,
+    )
+
+    for entries in (["a"], ["a", "x", "c"]):
+        bad_cycles = [
+            {"semantic_state": cut},
+            {"semantic_state": {**after, "log": {"entries": entries}}},
+        ]
+        bad_result_dict = _result_dict(cut, bad_cycles)
+        bad_result_dict["update_sequence"]["phase_records"][-2]["semantic_state"] = before
+        with pytest.raises(InvariantViolation) as raised:
+            check_reference_state_atomicity(
+                _fault_result(cut), invariant_config=config,
+                result_dict=bad_result_dict, boot_cycles=bad_cycles,
+                control_state=after,
+            )
+        assert raised.value.details["finding_code"] == "RECORD_LOSS"
+        assert raised.value.details["violations"][0]["path"] == "log.entries"
+
+    row = {
+        "point_id": "w[4]",
+        "fault_at": 4,
+        "fault_type": "w",
+        "finding_codes": [raised.value.details["finding_code"]],
+    }
+    known = [{"name": "record_loss", "exactly_finding_codes": ["RECORD_LOSS"]}]
+    classified = summarize_known_findings([row], [row], known)
+    assert classified["counts"] == {"record_loss": 1}
+    assert classified["unclassified"] == 0
+
+
+def test_repeat_any_does_not_disable_cut_judgment() -> None:
+    config = {
+        "reference_state_atomicity": {
+            "repeat": {"untouched": "any"},
+        }
+    }
+    cut = {**BEFORE, "untouched": {"value": 8}}
+    repeat = {**AFTER, "untouched": {"value": 99}}
+    cycles = [{"semantic_state": cut}, {"semantic_state": repeat}]
+    with pytest.raises(InvariantViolation) as raised:
+        _check(cut, config=config, cycles=cycles)
+    violations = raised.value.details["violations"]
+    assert any(item["stage"] == "cut" and item["path"] == "untouched.value" for item in violations)
+    assert not any(item["stage"] == "repeat" and item["path"] == "untouched.value" for item in violations)
+
+
+def test_repeat_rule_for_unknown_path_is_evaluation_error() -> None:
+    violations = run_invariants(
+        _fault_result(BEFORE), [check_reference_state_atomicity],
+        invariant_config={"reference_state_atomicity": {"repeat": {"missing": "any"}}},
+        result_dict=_result_dict(BEFORE), control_state=AFTER,
+    )
+    assert violations[0].invariant_name == "invariant_evaluation_error"
+    assert "repeat path 'missing'" in violations[0].description
 
 
 def test_absent_configuration_is_a_noop_and_config_is_validated() -> None:

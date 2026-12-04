@@ -731,7 +731,7 @@ def _build_probe_boot_role(row, cuts=None):
     }
 
 
-def _resolve_probe_ranges(row, other, comparison, source, elf, root, state_probe=None, slots=None, page_size=4096, trailer_align=8, cuts=None):
+def _resolve_probe_ranges(row, other, comparison, source, elf, root, state_probe=None, state_probe_config=None, slots=None, page_size=4096, trailer_align=8, cuts=None):
     effective_slots = _collect_effective_slots(row, other, comparison, slots)
     align = trailer_align
     for candidate_row in (row, other):
@@ -759,17 +759,27 @@ def _resolve_probe_ranges(row, other, comparison, source, elf, root, state_probe
         "preceding_cuts": boot_role["preceding_cuts"],
         "cut": boot_role["cut"],
         "reset_kind": boot_role["reset_kind"],
+        "config": dict(state_probe_config or {}),
     }
     raw_ranges = None
+    probe_ranges_error = None
     if isinstance(state_probe, (list, tuple)):
         raw_ranges = state_probe
     elif callable(state_probe):
         try:
             raw_ranges = state_probe(context)
         except TypeError:
-            raw_ranges = state_probe()
+            try:
+                raw_ranges = state_probe()
+            except Exception as exc:
+                probe_ranges_error = "{}: {}".format(type(exc).__name__, exc)
+        except Exception as exc:
+            probe_ranges_error = "{}: {}".format(type(exc).__name__, exc)
     elif hasattr(state_probe, "describe_ranges") and callable(state_probe.describe_ranges):
-        raw_ranges = state_probe.describe_ranges(context)
+        try:
+            raw_ranges = state_probe.describe_ranges(context)
+        except Exception as exc:
+            probe_ranges_error = "{}: {}".format(type(exc).__name__, exc)
     else:
         script_path = None
         if isinstance(state_probe, dict):
@@ -792,8 +802,8 @@ def _resolve_probe_ranges(row, other, comparison, source, elf, root, state_probe
             if module is not None and hasattr(module, "describe_ranges"):
                 try:
                     raw_ranges = module.describe_ranges(context)
-                except Exception:
-                    raw_ranges = None
+                except Exception as exc:
+                    probe_ranges_error = "{}: {}".format(type(exc).__name__, exc)
     normalized = []
     for item in raw_ranges or ():
         if not isinstance(item, dict) or not item.get("name"):
@@ -811,7 +821,7 @@ def _resolve_probe_ranges(row, other, comparison, source, elf, root, state_probe
             if item.get("slot"):
                 entry["slot"] = str(item["slot"])
             normalized.append(entry)
-    return normalized
+    return normalized, probe_ranges_error
 
 
 def _match_probe_ranges(start, end, probe_ranges):
@@ -1188,6 +1198,7 @@ def explain_profile_recovery_failures(rows, profile, elf, root, **evidence):
         trace_address_map=memory.trace_address_map,
         driver_functions=profile.driver_functions,
         state_probe=profile.resolve_path(root, probe.script) if probe and probe.script else None,
+        state_probe_config=dict(probe.config or {}) if probe else {},
         slots={
             name: {"base": int(slot.base), "size": int(slot.size)}
             for name, slot in memory.slots.items()
@@ -1210,6 +1221,7 @@ def explain_recovery_failures(
     trace_address_map=None,
     driver_functions=(),
     state_probe=None,
+    state_probe_config=None,
     slots=None,
     trailer_align=8,
     selected=None,
@@ -1402,7 +1414,7 @@ def explain_recovery_failures(
             driver_functions=driver_functions,
         )
         if other is not None:
-            probe_ranges = _resolve_probe_ranges(
+            probe_ranges, probe_ranges_error = _resolve_probe_ranges(
                 row,
                 other,
                 comparison,
@@ -1410,6 +1422,7 @@ def explain_recovery_failures(
                 elf,
                 root,
                 state_probe=state_probe,
+                state_probe_config=state_probe_config,
                 slots=slots,
                 page_size=page_size,
                 trailer_align=trailer_align,
@@ -1428,6 +1441,8 @@ def explain_recovery_failures(
             "state_comparison": comparison,
             "recovery": endpoint,
         }
+        if other is not None and probe_ranges_error:
+            explanation["probe_ranges_error"] = probe_ranges_error
         if reference is not None:
             failed = [
                 {"rule": finding.rule, "subject": finding.subject, "message": finding.message}

@@ -2103,6 +2103,90 @@ def test_corpus_merge_profile_matches_explicit_publication_options(tmp_path):
     assert load_corpus(profile_working) == load_corpus(explicit_output)
 
 
+def test_corpus_merge_profile_can_stage_output_without_touching_working(tmp_path):
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    staged = tmp_path / "staged" / "chains.yaml"
+    summary = tmp_path / "staged" / "publish.json"
+    delta = tmp_path / "chains.yaml.shard-1.delta.yaml"
+    base = dict(empty_corpus(), entries=[corpus_entry(key_chain(function="old"))])
+    write_corpus_atomic(working, base)
+    write_delta_atomic(delta, make_delta(base, [], [{
+        "entry_id": base["entries"][0]["id"],
+        "status": "replayed",
+        "resolutions": [{"status": "exact"}],
+    }]))
+    profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
+    original = working.read_bytes()
+
+    assert cli.main([
+        "corpus", "merge", str(delta), "--profile", str(profile),
+        "--output", str(staged), "--summary", str(summary),
+    ]) == 0
+
+    in_place = tmp_path / "in-place.yaml"
+    write_corpus_atomic(in_place, base)
+    in_place_profile = _corpus_merge_profile(
+        tmp_path / "campaign-in-place.yaml", in_place
+    )
+    assert cli.main([
+        "corpus", "merge", str(delta), "--profile", str(in_place_profile),
+    ]) == 0
+
+    assert working.read_bytes() == original
+    assert load_corpus(staged) == load_corpus(in_place)
+    assert json.loads(summary.read_text())["status"] == "published"
+
+
+def test_corpus_merge_writes_summary_before_replacing_corpus(
+    tmp_path, monkeypatch
+):
+    from tardigrade import cli
+    import chain_corpus
+
+    working = tmp_path / "working.yaml"
+    summary = tmp_path / "summary.json"
+    delta = tmp_path / "chains.yaml.shard-1.delta.yaml"
+    write_corpus_atomic(working, empty_corpus())
+    write_delta_atomic(delta, make_delta(empty_corpus(), [], []))
+    profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
+    original = working.read_bytes()
+
+    def fail_write(_path, _corpus):
+        raise OSError("injected corpus replace failure")
+
+    monkeypatch.setattr(chain_corpus, "write_corpus_atomic", fail_write)
+    with pytest.raises(SystemExit, match="2"):
+        cli.main([
+            "corpus", "merge", str(delta), "--profile", str(profile),
+            "--summary", str(summary),
+        ])
+
+    assert working.read_bytes() == original
+    assert json.loads(summary.read_text())["status"] == "published"
+
+
+def test_corpus_merge_summary_failure_leaves_corpus_unchanged(tmp_path):
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    delta = tmp_path / "chains.yaml.shard-1.delta.yaml"
+    summary_dir = tmp_path / "summary-directory"
+    summary_dir.mkdir()
+    write_corpus_atomic(working, empty_corpus())
+    write_delta_atomic(delta, make_delta(empty_corpus(), [], []))
+    profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
+    original = working.read_bytes()
+
+    with pytest.raises(SystemExit, match="2"):
+        cli.main([
+            "corpus", "merge", str(delta), "--profile", str(profile),
+            "--summary", str(summary_dir),
+        ])
+    assert working.read_bytes() == original
+
+
 def test_corpus_merge_profile_places_new_relative_corpus_in_campaign_checkout(
     tmp_path, monkeypatch
 ):

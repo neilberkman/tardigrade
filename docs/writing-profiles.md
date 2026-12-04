@@ -1878,18 +1878,26 @@ expect:
     e[0]:
       status: cut_and_judged
       effective_outcome: success
+      initial_boot_outcome: success
+      fault_injected: true
+      torn_word_mode: programmed
       matched_allowed_image: exec
       memory_checks_ok: true
 ```
 
 Each entry may require any subset of `status`, `effective_outcome`,
-`matched_allowed_image`, and `memory_checks_ok`. A missing result or a field
+`initial_boot_outcome`, `fault_injected`, `torn_word_mode`,
+`matched_allowed_image`, and `memory_checks_ok`. `initial_boot_outcome` does
+not promote a successful later recovery boot, and `torn_word_mode` is the
+mode actually drawn for that cut. A missing result or a field
 mismatch fails the audit and names the exact cut and field. If CLI
-`--fault-start` / `--fault-end` bounds exclude a configured cut, the report
-records it as `not_requested` without changing the verdict. Add
+range bounds, `--fault-step`, `--quick`, `--max-cuts`, or an explicit
+`fault_sweep.points` list exclude an otherwise available configured cut, the
+report records it as `not_requested` without changing the verdict. Add
 `--require-expected-points` when every configured exact cut must be inside the
-requested range. Profiles without `expect.points` retain their existing
-verdicts and reports.
+requested plan. `--assert-expected-points` makes a mismatch return assertion
+status even when `--no-assert-verdict` is set. Profiles without
+`expect.points` retain their existing verdicts and reports.
 
 Backends that take a per-cut MRAM mode are the ones that honor `mram_torn_word`, since the sweep sets `MramTornWordMode` on the backend before each point:
 
@@ -2182,7 +2190,11 @@ The probe script must define `collect_state(bus, context) -> dict` or `probe(mon
 
 `state_probe.config` is an optional JSON-compatible mapping. `collect_state`
 receives it as `context["config"]` in both a normal sweep and a standalone
-reproduction bundle, and the audit report records the resolved mapping.
+reproduction bundle, and `describe_ranges` receives the same mapping during
+live, debug, and saved-report explanations. The audit report records the
+resolved mapping so later report rendering does not depend on a changed
+profile. A `describe_ranges` exception is retained as `probe_ranges_error` in
+the failure explanation.
 
 `describe_ranges` entries name persistent address ranges with `name`, `start`, and `size` or `end`. Ranges may overlap; a differing span is reported with every range that contains it. See [Failure explanations](failure-explanations.md).
 
@@ -2281,6 +2293,10 @@ invariant_config:
       - records.index: $after
         records.generation: $before
         records.checksum: $before
+    finding_code: RECORD_LOSS
+    repeat:
+      log.entries: append_only
+      faults.last: any
 ```
 
 On the first judged boot after the cut, paths unchanged by the control must
@@ -2296,6 +2312,12 @@ path that did not change in the clean control is an invariant evaluation
 error, as are missing phase records, probe states, or paths. Violations report
 the path plus its `before`, `after`, and actual values. Profiles that do not
 configure this invariant retain their existing behavior.
+
+`finding_code` replaces the default `REFERENCE_STATE_ATOMICITY_VIOLATION`
+code used by known-finding classification. Under `repeat`, `exact` keeps the
+default comparison, `append_only` accepts a list with the reference list as
+its prefix, and `any` records but does not judge repeat values. Rules apply to
+the named path and its descendants and never weaken the first cut judgment.
 
 For numeric policy state such as a policy epoch or credential epoch, require
 the value to remain nondecreasing across a fault/recovery boundary. Configure

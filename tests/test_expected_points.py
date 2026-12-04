@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,11 +12,15 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from audit_bootloader import (  # noqa: E402
+    _assert_expected_points_failed,
     _expected_points_outside_requested_range,
+    _fault_plan_exact_point_ids,
     _multi_component_verdict,
 )
 from audit_report import compute_verdict, summarize_runtime_sweep  # noqa: E402
+from fault_plan import CalibrationInputs, build_fault_plan  # noqa: E402
 from profile_loader import ExpectConfig, ProfileError, _parse_expect, load_profile  # noqa: E402
+from sweep import _not_requested_expected_points_for_plans  # noqa: E402
 
 
 EXPECTED = {
@@ -24,6 +29,15 @@ EXPECTED = {
         "effective_outcome": "success",
         "matched_allowed_image": "exec",
         "memory_checks_ok": True,
+    }
+}
+
+EXTENDED = {
+    "e[0]": {
+        **EXPECTED["e[0]"],
+        "initial_boot_outcome": "success",
+        "fault_injected": True,
+        "torn_word_mode": "programmed",
     }
 }
 
@@ -81,6 +95,7 @@ def test_expect_points_parser_normalizes_and_rejects_bad_fields() -> None:
         ({"program[0]": {"status": "cut_and_judged"}}, "invalid exact cut"),
         ({"e[0]": {"unknown": True}}, "unknown field"),
         ({"e[0]": {"memory_checks_ok": "true"}}, "expected boolean"),
+        ({"e[0]": {"fault_injected": "true"}}, "expected boolean"),
     ):
         try:
             _parse_expect({"points": value})
@@ -88,6 +103,31 @@ def test_expect_points_parser_normalizes_and_rejects_bad_fields() -> None:
             assert message in str(exc)
         else:
             raise AssertionError("invalid expect.points value was accepted")
+
+
+def test_extended_exact_cut_fields_use_initial_boot_and_drawn_mode() -> None:
+    profile = _profile()
+    profile.expect = ExpectConfig(points=EXTENDED)
+    result = _result(
+        initial_boot_outcome="hard_fault",
+        effective_outcome="success",
+        mram_torn_word="untouched",
+    )
+    summary = _summary(profile, [result])
+
+    failures = summary["expected_points"]["failures"]
+    assert any("initial_boot_outcome" in item for item in failures)
+    assert any("torn_word_mode" in item for item in failures)
+    assert not any("effective_outcome" in item for item in failures)
+
+
+def test_fault_injected_exact_cut_field_is_boolean() -> None:
+    profile = _profile()
+    profile.expect = ExpectConfig(points={"e[0]": {"fault_injected": True}})
+    summary = _summary(profile, [_result(fault_injected=False)])
+    assert "fault_injected expected True, got False" in " ".join(
+        summary["expected_points"]["failures"]
+    )
 
 
 def test_exact_cut_field_mismatch_names_cut_and_field() -> None:
@@ -175,6 +215,109 @@ def test_unplanned_cut_is_missing_even_when_numeric_index_is_outside_range() -> 
     )
     verdict = compute_verdict(summary, profile.expect)
     assert "e[0] field result is missing" in verdict
+
+
+def test_narrowed_request_marks_only_plannable_omissions_not_requested() -> None:
+    profile = _profile()
+    excluded = _expected_points_outside_requested_range(
+        profile,
+        None,
+        None,
+        planned_point_ids={"e[0]", "w[1]"},
+        requested_point_ids={"w[1]"},
+        request_narrowed=True,
+    )
+    assert excluded == ["e[0]"]
+
+    impossible = _expected_points_outside_requested_range(
+        profile,
+        None,
+        None,
+        planned_point_ids={"w[1]"},
+        requested_point_ids={"w[1]"},
+        request_narrowed=True,
+    )
+    assert impossible == []
+
+
+def test_explicit_point_plan_marks_available_omissions_not_requested() -> None:
+    profile = _profile()
+    profile.expect = ExpectConfig(points={
+        "w[1]": {"status": "cut_and_judged"},
+        "w[3]": {"status": "cut_and_judged"},
+        "w[99]": {"status": "cut_and_judged"},
+    })
+    calibration = CalibrationInputs(max_writes=6)
+    available_profile = copy.deepcopy(profile)
+    available_profile.fault_sweep.points = None
+    available = build_fault_plan(available_profile, calibration)
+    requested_profile = copy.deepcopy(profile)
+    requested_profile.fault_sweep.points = [
+        (0, "power_loss"),
+        (4, "power_loss"),
+    ]
+    requested = build_fault_plan(requested_profile, calibration)
+
+    excluded = _expected_points_outside_requested_range(
+        profile,
+        None,
+        None,
+        planned_point_ids=_fault_plan_exact_point_ids(available),
+        requested_point_ids=_fault_plan_exact_point_ids(requested),
+        request_narrowed=True,
+    )
+    assert excluded == ["w[1]", "w[3]"]
+
+    summary = _summary(
+        profile,
+        [_result(index=0, fault_type="w"), _result(index=4, fault_type="w")],
+        not_requested_expected_points=excluded,
+    )
+    statuses = {
+        record["point_id"]: record["status"]
+        for record in summary["expected_points"]["records"]
+    }
+    assert statuses == {
+        "w[1]": "not_requested",
+        "w[3]": "not_requested",
+        "w[99]": "missing",
+    }
+
+
+def test_step_plan_omissions_use_multi_component_plan_classifier() -> None:
+    profile = _profile()
+    profile.expect = ExpectConfig(points={
+        "w[1]": {"status": "cut_and_judged"},
+        "w[4]": {"status": "cut_and_judged"},
+        "w[99]": {"status": "cut_and_judged"},
+    })
+    calibration = CalibrationInputs(max_writes=6)
+    available = build_fault_plan(profile, calibration, fault_step=1)
+    requested = build_fault_plan(profile, calibration, fault_step=2)
+
+    assert _fault_plan_exact_point_ids(requested) == {
+        "w[0]", "w[2]", "w[4]", "w[5]"
+    }
+    assert _not_requested_expected_points_for_plans(
+        profile,
+        available,
+        requested,
+        request_narrowed=True,
+    ) == ["w[1]"]
+
+
+def test_assert_expected_points_applies_to_single_and_component_summaries() -> None:
+    args = SimpleNamespace(
+        assert_expected_points=True,
+        no_assert_verdict=True,
+    )
+    passing = {"expected_points": {"matched": 1}}
+    failing = {"expected_points_error": "w[1] field status is missing"}
+
+    assert _assert_expected_points_failed(args, [failing])
+    assert _assert_expected_points_failed(args, [passing, failing])
+    args.assert_expected_points = False
+    assert not _assert_expected_points_failed(args, [failing])
 
 
 def test_allowed_image_expectation_does_not_accept_disallowed_configured_image() -> None:

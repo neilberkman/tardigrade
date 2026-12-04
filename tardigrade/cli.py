@@ -10,11 +10,32 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 
 PACKAGE = Path(__file__).resolve().parent
 # Checkout scripts and Renode includes use the same relative layout as the wheel.
 RUNTIME = PACKAGE / "runtime" if (PACKAGE / "runtime").is_dir() else PACKAGE.parent
 SUPPORTED_RENODE_VERSION = "1.17.1"
+
+
+def _write_json_atomic(path: Path, payload) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix="." + target.name + ".", suffix=".tmp", dir=str(target.parent)
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_name, target)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
 
 
 def probe(command):
@@ -242,7 +263,12 @@ def main(argv=None):
     audit.add_argument(
         "--require-expected-points",
         action="store_true",
-        help="fail when an expect.points cut is outside the requested range",
+        help="fail when an expect.points cut is outside the requested plan",
+    )
+    audit.add_argument(
+        "--assert-expected-points",
+        action="store_true",
+        help="assert expect.points failures even when verdict assertion is disabled",
     )
     audit.add_argument("--timeout", type=int, default=None, help="optional wall-clock budget in seconds")
     demo = commands.add_parser("demo", help="run the two-profile power-loss demo")
@@ -451,19 +477,15 @@ def main(argv=None):
                 )
                 if profile_settings is not None:
                     configured_path = profile_settings["path"]
-                    for option, explicit in (
-                        ("--working", args.working),
-                        ("--output", args.output),
+                    if (
+                        args.working is not None
+                        and args.working.expanduser().resolve() != configured_path
                     ):
-                        if (
-                            explicit is not None
-                            and explicit.expanduser().resolve() != configured_path
-                        ):
-                            raise ValueError(
-                                "{} {!s} disagrees with profile corpus path {!s}".format(
-                                    option, explicit, configured_path
-                                )
+                        raise ValueError(
+                            "--working {!s} disagrees with profile corpus path {!s}".format(
+                                args.working, configured_path
                             )
+                        )
                     for option, explicit, configured in (
                         (
                             "--retain-not-found-runs",
@@ -484,7 +506,11 @@ def main(argv=None):
                             "--seed-chain values disagree with profile seed_chains"
                         )
                     args.working = configured_path
-                    args.output = configured_path
+                    args.output = (
+                        args.output.expanduser().resolve()
+                        if args.output is not None
+                        else configured_path
+                    )
                     args.retain_not_found_runs = profile_settings[
                         "retain_not_found_runs"
                     ]
@@ -503,8 +529,12 @@ def main(argv=None):
                     raise ValueError("--retain-not-found-runs must be non-negative")
                 if args.max_entries < 1:
                     raise ValueError("--max-entries must be positive")
-                if args.summary and args.summary.resolve() == args.output.resolve():
-                    raise ValueError("--summary and --output must use different paths")
+                if args.summary:
+                    summary_path = args.summary.resolve()
+                    if summary_path == args.output.resolve():
+                        raise ValueError("--summary and --output must use different paths")
+                    if args.working and summary_path == args.working.resolve():
+                        raise ValueError("--summary and --working must use different paths")
                 if profile_settings is not None:
                     missing_report = _missing_replay_shard_report(
                         args.deltas,
@@ -513,10 +543,7 @@ def main(argv=None):
                     )
                     if missing_report is not None:
                         if args.summary:
-                            args.summary.write_text(
-                                json.dumps(missing_report, indent=2, sort_keys=True) + "\n",
-                                encoding="utf-8",
-                            )
+                            _write_json_atomic(args.summary, missing_report)
                         _print_corpus_refusal(missing_report)
                         return 1
                 deltas = [load_delta(path) for path in args.deltas]
@@ -537,17 +564,12 @@ def main(argv=None):
                         )
                 except (CorpusPublishRefused, CorpusSizeLimitError) as exc:
                     if args.summary:
-                        args.summary.write_text(
-                            json.dumps(exc.report, indent=2, sort_keys=True) + "\n",
-                            encoding="utf-8",
-                        )
+                        _write_json_atomic(args.summary, exc.report)
                     _print_corpus_refusal(exc.report)
                     return 1
-                write_corpus_atomic(args.output, merged)
                 if args.summary:
-                    args.summary.write_text(
-                        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-                    )
+                    _write_json_atomic(args.summary, summary)
+                write_corpus_atomic(args.output, merged)
                 retired = summary.get("retired", ())
                 if retired and not isinstance(retired[0], dict):
                     details = {
@@ -605,6 +627,8 @@ def main(argv=None):
             unknown.append("--require-complete-state-search")
         if args.require_expected_points:
             unknown.append("--require-expected-points")
+        if args.assert_expected_points:
+            unknown.append("--assert-expected-points")
         return run_audit(
             args.profile,
             args.output,
