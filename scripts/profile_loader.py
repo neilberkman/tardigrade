@@ -1510,6 +1510,7 @@ class RecoveryStateSearchConfig:
     __slots__ = (
         "enabled",
         "plan_only",
+        "replay_only",
         "first_cut_mode",
         "first_cut_mode_explicit",
         "use_distinct_first_cuts",
@@ -1545,6 +1546,7 @@ class RecoveryStateSearchConfig:
         address_ranges: Optional[List[Tuple[int, int]]] = None,
         cross_check_every: int = 100,
         plan_only: bool = False,
+        replay_only: bool = False,
         shard_count: int = 1,
         shard_index: int = 0,
         shard_partition: str = "state_identity",
@@ -1555,9 +1557,18 @@ class RecoveryStateSearchConfig:
     ) -> None:
         self.enabled = bool(enabled)
         self.plan_only = bool(plan_only)
+        self.replay_only = bool(replay_only)
         if self.plan_only and not self.enabled:
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.plan_only requires state_search.enabled"
+            )
+        if self.replay_only and not self.enabled:
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.replay_only requires state_search.enabled"
+            )
+        if self.plan_only and self.replay_only:
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search cannot enable both plan_only and replay_only"
             )
         if type(determinism_preflight) is not int or not 0 <= determinism_preflight <= MAX_PROFILE_FAULT_POINTS:
             raise ProfileError("state_search.determinism_preflight must be a non-negative first-cut count")
@@ -1683,6 +1694,10 @@ class RecoveryStateSearchConfig:
         else:
             self.max_boots_without_new_coverage = None
         self.corpus = corpus or ChainCorpusConfig()
+        if self.replay_only and self.shard_count != 1:
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.replay_only requires shard_count 1"
+            )
         if self.corpus.replay_shard != "all" and self.corpus.replay_shard >= self.shard_count:
             raise ProfileError(
                 "state_search.corpus.replay_shard must be 'all' or an integer in "
@@ -1710,6 +1725,7 @@ class RecoveryStateSearchConfig:
         payload: Dict[str, Any] = {
             "enabled": self.enabled,
             **({"plan_only": True} if self.plan_only else {}),
+            **({"replay_only": True} if self.replay_only else {}),
             "first_cuts": first_cuts_payload,
             "max_cuts": self.max_cuts,
             "max_new_states": self.max_new_states,
@@ -8356,6 +8372,10 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
             raw.get("plan_only", False),
             "fault_sweep.phase2_fault.state_search.plan_only",
         ),
+        replay_only=_parse_bool(
+            raw.get("replay_only", False),
+            "fault_sweep.phase2_fault.state_search.replay_only",
+        ),
         first_cut_mode=str(first_cuts.get("mode", "quick")),
         first_cut_mode_explicit="mode" in first_cuts,
         first_cut_ranges=first_ranges,
@@ -13002,7 +13022,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                 state_search,
                 frozenset(
                     {
-                        "enabled", "plan_only", "first_cuts", "max_cuts", "max_new_states",
+                        "enabled", "plan_only", "replay_only", "first_cuts", "max_cuts", "max_new_states",
                         "max_wall_time_s", "address_ranges", "cross_check_every", "determinism_preflight",
                         "shard_count", "shard_index", "shard_partition",
                         "order", "max_boots_without_new_coverage",

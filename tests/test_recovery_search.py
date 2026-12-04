@@ -680,6 +680,69 @@ def test_plan_only_resolves_corpus_entry_without_booting_it():
     assert not any(row.get("corpus_replay") for row in _results)
 
 
+def test_replay_only_boots_every_corpus_cut_without_exploration():
+    calibration, first_keys = _key_trace(
+        merge_operation_traces([_write(1, 0, 0x10)], []), ["first"]
+    )
+    recovery_one, second_keys = _key_trace(
+        merge_operation_traces([_write(2, 1, 0x20)], []), ["second"]
+    )
+    recovery_two, third_keys = _key_trace(
+        merge_operation_traces([_write(3, 2, 0x30)], []), ["third"]
+    )
+    keys = first_keys + second_keys + third_keys
+    legacy_keys = [
+        {
+            field: value
+            for field, value in key.items()
+            if field not in {
+                "group_size_hint", "call_chain_occurrence_hint"
+            }
+        }
+        for key in keys
+    ]
+    booted = []
+
+    def boot(_state, chain, generation):
+        booted.append(tuple(cut["operation_index"] for cut in chain))
+        trace = (
+            recovery_one
+            if generation == 1
+            else recovery_two if generation == 2 else ()
+        )
+        return {"boot_outcome": "success", "signals": {}}, trace
+
+    explorer = RecoveryStateExplorer(
+        PersistentState.from_bytes(b"\xff\xff\xff", base_address=0x1000),
+        calibration,
+        first_cuts=(("write", 0),),
+        max_cuts=3,
+        max_new_states=20,
+        max_wall_time_s=30,
+        clock=lambda: 1.0,
+        boot_state=boot,
+        flash_base=0x1000,
+        replay_only=True,
+        corpus_entries=[{"id": entry_id(legacy_keys), "keys": legacy_keys}],
+        corpus_replay_max_entries=1,
+    )
+
+    results, summary = explorer.run()
+
+    assert booted == [(0,), (0, 1), (0, 1, 2)]
+    assert len(results) == 3
+    assert all(row.get("corpus_replay_step") for row in results)
+    assert summary["replay_only"] is True
+    assert summary["complete"] is True
+    assert summary["stopped_reason"] == "replay_complete"
+    assert summary["corpus"]["entries_replayed"] == 1
+    assert summary["corpus"]["replay_boots"] == 3
+    assert summary["corpus"]["replay_boots_counted_in_states_booted"] is False
+    assert summary["corpus"]["exploration_boots"] == 0
+    assert summary["states_booted"] == 0
+    assert summary["first_cut_traces"] == []
+
+
 def test_checkpoint_resume_does_not_replay_saved_corpus_boots():
     import json
 

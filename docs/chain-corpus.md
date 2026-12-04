@@ -94,6 +94,44 @@ missing stability hints, while preserving the recorded operation-index hint.
 
 `plan_only: true` reads the corpus without writing it or any shard delta. It resolves first cuts against the calibration trace and skips corpus recovery boots. A multi-cut entry with a resolved first cut is marked `plan_requires_recovery_trace`. A single-cut entry can be fully resolved, and a missing first cut is reported as `not_found`. Checkpoint resume requires a live search.
 
+### Refreshing keys recorded before stability hints
+
+Refresh an older committed corpus against the exact firmware revision that
+recorded it, before changing that firmware:
+
+```yaml
+fault_sweep:
+  phase2_fault:
+    enabled: true
+    state_search:
+      enabled: true
+      replay_only: true
+      corpus:
+        path: results/recovery-chains.yaml
+```
+
+`replay_only: true` runs every active entry through its complete live recovery
+chain, including later cuts, but does not explore the first-cut frontier or add
+discovery entries. It is unsharded and cannot be combined with `plan_only`.
+The entry-count replay cap is ignored so every active entry is selected; a
+configured replay wall-time limit can still defer unfinished entries. The
+report uses `stopped_reason: replay_complete`, records ordinary replay outcomes
+and classifications, and reports zero `exploration_boots`. It does not satisfy
+the opt-in complete-search gate.
+
+An entry receives `group_size_hint` and `call_chain_occurrence_hint` only when
+every cut resolves `exact`. These fields do not change its ID or its recorded
+operation-index hints. An approximate or incomplete replay keeps the committed
+keys unchanged and reports the resolution for review. Replaying an entry that
+already has both hints does not replace its keys.
+
+Without this refresh, a legacy key keeps the pre-hint resolution behavior and
+can resolve a removed caller's write onto another caller at the same global
+occurrence. After refresh, that removal resolves `not_found`, allowing
+`tardigrade corpus supersede` without `--force`. When supersession encounters
+legacy keys without an eligible replay, its error names this replay-only
+refresh; `--force` remains available with an auditable reason.
+
 ## Outcomes and policy
 
 The corpus keeps an outcome signature rather than raw memory bytes. A signature includes the outcome, fault class, finding codes, and failed check or invariant names that the run supplied. Replay classification is:

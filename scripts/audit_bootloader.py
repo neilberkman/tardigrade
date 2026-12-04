@@ -1855,9 +1855,18 @@ def _state_search_checkpoint_vars(
     prefix = "PHASE2_STATE_SEARCH_B64:"
     payload = next(v[len(prefix):] for v in robot_vars if v.startswith(prefix))
     config = json.loads(base64.b64decode(payload))
-    if config.get("plan_only"):
+    non_resumable_mode = (
+        "plan_only" if config.get("plan_only")
+        else "replay_only" if config.get("replay_only")
+        else None
+    )
+    if non_resumable_mode is not None:
         if previous is not None:
-            raise ValueError("plan_only cannot resume a state search checkpoint")
+            raise ValueError(
+                "{} cannot resume a state search checkpoint".format(
+                    non_resumable_mode
+                )
+            )
         return robot_vars
     settings = _cache_robot_var_material(
         [v for v in robot_vars if not v.startswith(prefix)], checkout_root=repo_root,
@@ -2573,6 +2582,7 @@ def _finish_chain_corpus(context, profile, rows):
             updated, summary = update_corpus(
                 base, rows, records, expected_outcome=expected,
                 retain_not_found_runs=config.retain_not_found_runs, max_entries=config.max_entries,
+                exact_replay_keys_only=search.replay_only,
             )
         except CorpusSizeLimitError as exc:
             refusal = str(exc)
@@ -2589,6 +2599,7 @@ def _finish_chain_corpus(context, profile, rows):
         report = {
             **budget,
             "file": context["path"].name,
+            "replay_only": bool(search.replay_only),
             "policy": policy,
             "summary": summary,
             "entry_cut_counts": {
@@ -2737,6 +2748,13 @@ def _main_single() -> int:
             if profile.is_multi_component
             else _chain_corpus_context(args, profile, repo_root, robot_vars, previous)
         )
+        if (
+            profile.fault_sweep.phase2_fault.state_search.replay_only
+            and chain_corpus_context is None
+        ):
+            raise ValueError(
+                "state_search.replay_only requires corpus.path or --corpus"
+            )
         # Follow-up children intentionally reuse the candidate initial-state
         # profile while overriding only the fixed transport value.  Echo the
         # effective value in the report, rather than the profile's original N,
