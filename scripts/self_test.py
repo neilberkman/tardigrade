@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 import datetime as dt
 from typing import Any, Dict, List, Optional, Tuple
@@ -401,6 +402,7 @@ def build_detailed_result(
     reason: str,
     exit_code: Optional[int],
     report: Optional[Dict[str, Any]] = None,
+    elapsed_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Build a normalized self-test result entry.
 
@@ -420,6 +422,8 @@ def build_detailed_result(
         "brick_rate": sweep.get("brick_rate"),
         "point_counts": sweep.get("point_counts"),
     }
+    if elapsed_s is not None:
+        result["elapsed_s"] = round(max(0.0, elapsed_s), 3)
     # Self-test summaries wrap audit reports. Preserve explicit target source
     # provenance when present, without deriving it from the profile path.
     if report.get("target_source") is not None:
@@ -760,6 +764,7 @@ def main() -> int:
         tmp_path = Path(tmp)
         current_profile_path = tmp_path / "current_profile.txt"
         for profile_path in profiles:
+            profile_started = time.monotonic()
             name = profile_path.stem
             output_path = tmp_path / "{}_result.json".format(name)
             current_profile_path.write_text(str(profile_path), encoding="utf-8")
@@ -777,6 +782,7 @@ def main() -> int:
                     passed=False,
                     reason="profile load error: {}".format(exc),
                     exit_code=None,
+                    elapsed_s=time.monotonic() - profile_started,
                 ))
                 write_summary(args.output, len(profiles), detailed_results)
                 continue
@@ -806,6 +812,7 @@ def main() -> int:
                     passed=False,
                     reason="audit crash: {}".format(exc),
                     exit_code=None,
+                    elapsed_s=time.monotonic() - profile_started,
                 ))
                 write_summary(args.output, len(profiles), detailed_results)
                 continue
@@ -821,6 +828,7 @@ def main() -> int:
                     passed=False,
                     reason="no report (exit={})".format(exit_code),
                     exit_code=exit_code,
+                    elapsed_s=time.monotonic() - profile_started,
                 ))
                 write_summary(args.output, len(profiles), detailed_results)
                 continue
@@ -835,6 +843,7 @@ def main() -> int:
                 reason=reason,
                 exit_code=exit_code,
                 report=report,
+                elapsed_s=time.monotonic() - profile_started,
             ))
             write_summary(args.output, len(profiles), detailed_results)
 
