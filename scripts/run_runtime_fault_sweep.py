@@ -4244,6 +4244,7 @@ def _queue_declarative_stimulus_frames(phase_key='profile'):
             'idle_symbol': group.get('idle_symbol'),
             'quiet_gap': int(group.get('quiet_gap', 1)),
             'not_before_tick': group.get('not_before_tick'),
+            'handoff': group.get('handoff'),
             'label': 'profile:{}:{}'.format(phase_key, group_index),
         }
         queued.extend(
@@ -25901,6 +25902,7 @@ def run_recovery_state_search():
         metadata_regions=_ss_metadata_regions,
         bootloader_region=_ss_bootloader_region,
         corpus_entries=(chain_corpus or {}).get('entries') or (),
+        corpus_configured=chain_corpus is not None,
         corpus_replay_max_entries=int(
             ((chain_corpus or {}).get('config') or {}).get(
                 'replay_max_entries', 0

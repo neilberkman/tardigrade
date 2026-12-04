@@ -1372,6 +1372,14 @@ def parse_args() -> argparse.Namespace:
         help="Fail unless the recovery state search completed with all evidence checked.",
     )
     parser.add_argument(
+        "--allow-empty-corpus",
+        action="store_true",
+        help=(
+            "Allow a configured zero-entry corpus under the complete "
+            "state-search policy."
+        ),
+    )
+    parser.add_argument(
         "--require-expected-points",
         action="store_true",
         help="Fail when an expect.points cut is outside the requested plan.",
@@ -2494,6 +2502,17 @@ def _finish_chain_corpus(context, profile, rows):
     expected = getattr(profile.expect, "control_outcome", "success") or "success"
     search = profile.fault_sweep.phase2_fault.state_search
     base = context["base"]
+    # The runtime sees only the entries assigned to this shard. Preserve the
+    # configured corpus and committed-entry count in every shard report so
+    # its complete-search gate can distinguish an empty corpus from a shard
+    # that intentionally did not replay it.
+    budget["configured"] = True
+    budget["entries_available"] = len(base.get("entries") or ())
+    budget["replayed_here"] = bool(
+        search.shard_count <= 1
+        or config.replay_shard == "all"
+        or search.shard_index == config.replay_shard
+    )
     policy = {
         "error_on_regression": config.error_on_regression,
         "error_on_different_failure": config.error_on_different_failure,
@@ -2543,6 +2562,11 @@ def _finish_chain_corpus(context, profile, rows):
             "base_sha256": json_digest(base),
             "policy": policy,
             "summary": summary,
+            "entry_cut_counts": {
+                str(entry["id"]): len(entry.get("keys") or entry.get("point_ids") or ())
+                for entry in base.get("entries") or ()
+                if entry.get("id")
+            },
         }
     else:
         try:
@@ -2567,6 +2591,11 @@ def _finish_chain_corpus(context, profile, rows):
             "file": context["path"].name,
             "policy": policy,
             "summary": summary,
+            "entry_cut_counts": {
+                str(entry["id"]): len(entry.get("keys") or entry.get("point_ids") or ())
+                for entry in base.get("entries") or ()
+                if entry.get("id")
+            },
         }
         if refusal:
             report["refused"] = structured_refusals or refusal
@@ -2582,7 +2611,9 @@ def _finish_chain_corpus(context, profile, rows):
             replay.update(copy.deepcopy(detail))
     policy_error = None
     if report.get("replayed_here", True):
-        policy_error = corpus_policy_failure(summary, policy, records)
+        policy_error = corpus_policy_failure(
+            summary, policy, records, entries=base.get("entries") or ()
+        )
     return report, refusal or policy_error
 
 
@@ -2833,7 +2864,8 @@ def _main_single() -> int:
             if args.require_complete_state_search:
                 for component_name, data in sorted(mc_result["per_component"].items()):
                     gated = apply_complete_state_search_policy(
-                        "PASS", data["summary"]
+                        "PASS", data["summary"],
+                        allow_empty_corpus=bool(args.allow_empty_corpus),
                     )
                     if not gated.startswith("PASS"):
                         if mc_verdict.startswith("PASS"):
@@ -3939,7 +3971,10 @@ def _main_single() -> int:
                 verdict, unclassified
             )
         if args.require_complete_state_search:
-            verdict = apply_complete_state_search_policy(verdict, sweep_summary)
+            verdict = apply_complete_state_search_policy(
+                verdict, sweep_summary,
+                allow_empty_corpus=bool(args.allow_empty_corpus),
+            )
         verdict = _aggregate_auxiliary_verdict(
             verdict,
             profile,
@@ -4100,6 +4135,7 @@ def _main_single() -> int:
                 ),
                 "require_expected_points": bool(args.require_expected_points),
                 "assert_expected_points": bool(args.assert_expected_points),
+                "allow_empty_corpus": bool(args.allow_empty_corpus),
                 "tracking_boundaries": {
                     "tracking_start_symbol": profile.fault_sweep.tracking_start_symbol,
                     "tracking_start_address": "0x{:08X}".format(
@@ -4132,6 +4168,7 @@ def _main_single() -> int:
                         "require_complete_state_search": bool(
                             args.require_complete_state_search
                         ),
+                        "allow_empty_corpus": bool(args.allow_empty_corpus),
                         "mram_torn_word_choices": [
                             list(item)
                             for item in profile.fault_sweep.mram_torn_word_choices

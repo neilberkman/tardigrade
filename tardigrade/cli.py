@@ -261,6 +261,11 @@ def main(argv=None):
         help="fail unless the recovery state search and its evidence are complete",
     )
     audit.add_argument(
+        "--allow-empty-corpus",
+        action="store_true",
+        help="allow a configured empty corpus under the complete-search policy",
+    )
+    audit.add_argument(
         "--require-expected-points",
         action="store_true",
         help="fail when an expect.points cut is outside the requested plan",
@@ -625,6 +630,8 @@ def main(argv=None):
             unknown.append("--fail-on-unclassified-findings")
         if args.require_complete_state_search:
             unknown.append("--require-complete-state-search")
+        if args.allow_empty_corpus:
+            unknown.append("--allow-empty-corpus")
         if args.require_expected_points:
             unknown.append("--require-expected-points")
         if args.assert_expected_points:

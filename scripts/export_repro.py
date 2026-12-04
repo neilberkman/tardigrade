@@ -3118,6 +3118,7 @@ def run_standalone_reproducer():
                 idle_symbol=group.get('idle_symbol'),
                 quiet_gap=int(group.get('quiet_gap', 1)),
                 not_before_tick=group.get('not_before_tick'),
+                handoff=group.get('handoff'),
                 label='profile:recovery:{}'.format(group_index),
             )
         if setup_rel:

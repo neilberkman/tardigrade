@@ -10051,7 +10051,7 @@ def _parse_stimulus_frames(raw: Any, context: str) -> List[Dict[str, Any]]:
         raise ProfileError("{}: expected non-empty list".format(context))
     allowed = {
         "peripheral", "boot_index", "frames", "idle_symbol", "quiet_gap",
-        "not_before_tick",
+        "not_before_tick", "handoff",
     }
     parsed: List[Dict[str, Any]] = []
     for index, entry in enumerate(entries):
@@ -10099,14 +10099,22 @@ def _parse_stimulus_frames(raw: Any, context: str) -> List[Dict[str, Any]]:
                 raise ProfileError(
                     "{}.not_before_tick requires idle_symbol".format(item_context)
                 )
-        parsed.append({
+        handoff = str(entry.get("handoff") or "").strip().lower() or None
+        if handoff not in (None, "response"):
+            raise ProfileError(
+                "{}.handoff: expected 'response'".format(item_context)
+            )
+        parsed_item = {
             "peripheral": peripheral.strip(),
             "boot_index": boot_index,
             "frames": normalized_frames,
             "idle_symbol": idle_symbol,
             "quiet_gap": quiet_gap,
             "not_before_tick": not_before_tick,
-        })
+        }
+        if handoff is not None:
+            parsed_item["handoff"] = handoff
+        parsed.append(parsed_item)
     return parsed
 
 

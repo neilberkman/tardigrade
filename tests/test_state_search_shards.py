@@ -83,7 +83,8 @@ def model(index=None, limit=100, expire_after=None, sample=1, *, count=4,
         keys = cut_keys(cal, [("write_image",)] * len(cal), 0, ())
         options.update(
             calibration_operations=[dict(op, corpus_key=key) for op, key in zip(cal, keys)],
-            corpus_entries=corpus_entries, corpus_replay_max_entries=4,
+            corpus_entries=corpus_entries, corpus_configured=True,
+            corpus_replay_max_entries=4,
         )
     if index is None:
         explorer = RecoveryStateExplorer(**options)
@@ -140,6 +141,17 @@ def corpus_shard_reports(tmp_path, replay_shard, order="breadth_first"):
                 row["boot_outcome"] = "no_boot"
         corpus, error = _finish_chain_corpus(context, profile, report["runtime_sweep_results"])
         report["summary"]["chain_corpus"] = corpus
+        # `_main_single` finishes the corpus before rebuilding the runtime
+        # summary. Mirror that ordering in this fixture so per-shard policy
+        # checks see the committed-entry count and replay assignment.
+        refreshed = next(
+            row["recovery_state_search_summary"]["corpus"]
+            for row in report["runtime_sweep_results"]
+            if isinstance(row.get("recovery_state_search_summary"), dict)
+        )
+        report["summary"]["runtime_sweep"]["recovery_state_search"][
+            "corpus"
+        ] = json.loads(json.dumps(refreshed))
         reports.append(report)
         errors.append(error)
         deltas.append(load_delta(path.with_name(corpus["delta"])))
@@ -1132,6 +1144,31 @@ def test_complete_search_policy_is_reapplied_to_merged_shards():
     assert "recovery_state_search.stopped_reason" in merged["verdict"]
 
 
+def test_complete_policy_accepts_unsharded_nonempty_corpus_accounting():
+    from audit_report import complete_state_search_policy_reason
+
+    rows, _summary = model(
+        corpus_entries=[{"id": "seed", "point_ids": ["w[0]"]}],
+        limit=100,
+    )
+    sweep = summarize_runtime_sweep(
+        rows, expected_fault_points=1, expected_control_points=0
+    )
+    search = sweep["recovery_state_search"]
+    for field in (
+        "first_cuts_out_of_range",
+        "first_cut_programs_out_of_range",
+        "first_cut_erases_out_of_range",
+    ):
+        search[field] = 0
+    sweep["unclassified_findings"] = 0
+
+    assert search["corpus"]["configured"] is True
+    assert search["corpus"]["entries_available"] == 1
+    assert search["corpus"]["replay_boots_counted_in_states_booted"] is True
+    assert complete_state_search_policy_reason(sweep) is None
+
+
 @pytest.mark.parametrize("field,value", [("firmware_sha256", "a"*64), ("profile_sha256", "b"*64),
                                          ("tardigrade_revision", "c"*40), ("renode_version", "1.16.1"),
                                          ("shard_count", 5)])
@@ -1346,6 +1383,60 @@ def test_complete_search_policy_uses_merged_corpus_replay_accounting(tmp_path):
     ]
     assert corpus["entries_available"] == 1
     assert corpus["entries_replayed"] == 0
+
+
+def test_complete_policy_accepts_nonempty_corpus_per_shard_and_after_merge(
+    tmp_path,
+):
+    from audit_report import complete_state_search_policy_reason
+    from merge_state_search import merge_reports
+    from profile_loader import _parse_known_findings
+
+    reports, _errors, _deltas, _entries = corpus_shard_reports(tmp_path, 1)
+    classes = _parse_known_findings({
+        "merged_failure": {"finding_codes": ["MERGED_FAILURE"]},
+    })
+    policy = {
+        "error_on_regression": False,
+        "error_on_different_failure": False,
+        "error_on_not_found": False,
+        "error_on_deferred": False,
+        "error_on_approximate": False,
+    }
+    for report in reports:
+        context = report["state_search_shard"]["report_context"]
+        context["require_complete_state_search"] = True
+        context["known_findings"] = classes
+        sweep = report["summary"]["runtime_sweep"]
+        search = sweep["recovery_state_search"]
+        for field in (
+            "first_cuts_out_of_range",
+            "first_cut_programs_out_of_range",
+            "first_cut_erases_out_of_range",
+        ):
+            search[field] = 0
+        sweep["unclassified_findings"] = 0
+        report["summary"]["chain_corpus"]["policy"] = policy
+        for row in report["runtime_sweep_results"]:
+            if row.get("boot_outcome") == "no_boot":
+                row["finding_codes"] = ["MERGED_FAILURE"]
+
+        assert search["corpus"]["configured"] is True
+        assert search["corpus"]["entries_available"] == 1
+        assert search["corpus"][
+            "replay_boots_counted_in_states_booted"
+        ] is False
+        assert complete_state_search_policy_reason(sweep) is None
+
+    merged = merge_reports(reports)
+    merged_search = merged["summary"]["runtime_sweep"][
+        "recovery_state_search"
+    ]
+    assert merged["verdict"].startswith("PASS")
+    assert merged_search["corpus"]["configured"] is True
+    assert merged_search["corpus"][
+        "replay_boots_counted_in_states_booted"
+    ] is False
 
 
 def test_write_site_selected_replay_shard_merges_with_exploration(tmp_path):

@@ -1283,7 +1283,12 @@ def test_partial_search_can_resume_from_the_corpus_it_wrote(tmp_path):
     result = row(keys, entry=seed_id, outcome="success")
     result["recovery_state_search_summary"] = {
         "checkpoint": checkpoint.name,
-        "corpus": {"records": [{"entry_id": seed_id, "status": "replayed", "resolved_keys": keys}]},
+        "corpus": {"records": [{
+            "entry_id": seed_id,
+            "status": "replayed",
+            "resolved_keys": keys,
+            "resolutions": [{"status": "exact"} for _key in keys],
+        }]},
     }
 
     _finish_chain_corpus(context, profile, [result])
@@ -1715,6 +1720,92 @@ def test_corpus_replay_completeness_policies_name_entry_ids() -> None:
     assert corpus_policy_failure(summary, {}, records) is None
 
 
+@pytest.mark.parametrize(
+    ("resolutions", "resolved_count"),
+    [
+        (None, 0),
+        ([], 0),
+        (({"status": "exact"},) * 3, 0),
+        ([{"status": "exact"}], 1),
+        ([{"status": "exact"}, "invalid", {"status": "exact"}], 2),
+    ],
+)
+def test_approximate_policy_requires_complete_resolution_evidence(
+    resolutions, resolved_count
+) -> None:
+    entry = {
+        "id": "K",
+        "keys": [{"function": name} for name in ("a", "b", "c")],
+    }
+    record = {"entry_id": "K", "status": "replayed"}
+    if resolutions is not None:
+        record["resolutions"] = resolutions
+
+    failure = corpus_policy_failure(
+        corpus_summary([]),
+        {"error_on_approximate": True},
+        [record],
+        entries=[entry],
+    )
+
+    assert failure == (
+        "incomplete resolution: K ({} of 3 cuts resolved)".format(
+            resolved_count
+        )
+    )
+    assert corpus_policy_failure(corpus_summary([]), {}, [record], entries=[entry]) is None
+
+
+def test_approximate_policy_accepts_only_all_exact_resolutions() -> None:
+    entry = {
+        "id": "K",
+        "point_ids": ["w[1]", "w[2]", "e[0]"],
+    }
+    exact = {
+        "entry_id": "K",
+        "status": "replayed",
+        "resolutions": [{"status": "exact"}] * 3,
+    }
+    approximate = dict(
+        exact,
+        resolutions=[
+            {"status": "exact"},
+            {"status": "approximate"},
+            {"status": "exact"},
+        ],
+    )
+
+    assert corpus_policy_failure(
+        corpus_summary([]), {"error_on_approximate": True}, [exact], entries=[entry]
+    ) is None
+    assert corpus_policy_failure(
+        corpus_summary([]),
+        {"error_on_approximate": True},
+        [approximate],
+        entries=[entry],
+    ) == "approximate resolution: K"
+
+
+def test_point_seed_without_resolutions_is_not_rekeyed() -> None:
+    seed = seed_entry("w[4]")
+    keys = key_chain(function="missing_evidence", indices=(4,))
+    result = row(keys, entry=seed["id"], outcome="success")
+    record = {
+        "entry_id": seed["id"],
+        "status": "replayed",
+        "resolved_keys": keys,
+    }
+
+    updated, _summary = update_corpus(
+        dict(empty_corpus(), entries=[seed]), [result], [record]
+    )
+
+    by_id = {entry["id"]: entry for entry in updated["entries"]}
+    assert seed["id"] in by_id
+    assert by_id[seed["id"]].get("point_ids") == ["w[4]"]
+    assert seed["id"] not in by_id[entry_id(keys)].get("seed_ids", [])
+
+
 def test_profile_loads_selected_corpus_replay_shard(tmp_path):
     profile_path = tmp_path / "profile.yaml"
     profile_path.write_text(
@@ -1869,7 +1960,12 @@ def test_size_protection_follows_rekeyed_and_deduplicated_entries():
     replay = row(resolved_keys, outcome="success", entry=old_seed_id)
     replay["corpus_replay_step"] = True
     replay["corpus_replay"]["final"] = True
-    record = {"entry_id": old_seed_id, "status": "replayed", "resolved_keys": resolved_keys}
+    record = {
+        "entry_id": old_seed_id,
+        "status": "replayed",
+        "resolved_keys": resolved_keys,
+        "resolutions": [{"status": "exact"} for _key in resolved_keys],
+    }
 
     updated, _ = merge_deltas([make_delta(base, [*rows, replay], [record])], max_entries=3)
 

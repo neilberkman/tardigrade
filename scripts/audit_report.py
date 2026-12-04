@@ -87,6 +87,8 @@ def apply_unclassified_finding_policy(verdict: str, unclassified: int) -> str:
 
 def complete_state_search_policy_reason(
     sweep_summary: Dict[str, Any],
+    *,
+    allow_empty_corpus: bool = False,
 ) -> Optional[str]:
     """Return the first failed complete-state-search requirement.
 
@@ -126,6 +128,26 @@ def complete_state_search_policy_reason(
             "recovery_state_search.first_cut_states_computed must equal "
             "first_cuts_selected ({} != {})"
         ).format(computed, selected)
+    if selected == 0:
+        return "recovery_state_search.first_cuts_selected must be nonzero"
+
+    states_computed, error = _count(
+        search, "states_computed", "recovery_state_search"
+    )
+    if error:
+        return error
+    states_booted, error = _count(
+        search, "states_booted", "recovery_state_search"
+    )
+    if error:
+        return error
+    if states_booted == 0:
+        return "recovery_state_search.states_booted must be nonzero"
+    states_reused, error = _count(
+        search, "states_reused", "recovery_state_search"
+    )
+    if error:
+        return error
 
     for field in (
         "first_cuts_out_of_range",
@@ -162,6 +184,14 @@ def complete_state_search_policy_reason(
     )
     if error:
         return error
+    configured = corpus.get("configured", False)
+    if not isinstance(configured, bool):
+        return "recovery_state_search.corpus.configured must be a boolean"
+    if configured and available == 0 and not allow_empty_corpus:
+        return (
+            "recovery_state_search.corpus.entries_available must be nonzero "
+            "when corpus.configured is true"
+        )
     replayed, error = _count(
         corpus, "entries_replayed", "recovery_state_search.corpus"
     )
@@ -185,6 +215,33 @@ def complete_state_search_policy_reason(
             "recovery_state_search.corpus replay accounting must balance "
             "entries_available ({} + {} + {} != {})"
         ).format(replayed, not_found, deferred, available)
+
+    replay_boots, error = _count(
+        corpus, "replay_boots", "recovery_state_search.corpus"
+    )
+    if error:
+        return error
+    replay_boots_counted = corpus.get(
+        "replay_boots_counted_in_states_booted"
+    )
+    if not isinstance(replay_boots_counted, bool):
+        return (
+            "recovery_state_search.corpus."
+            "replay_boots_counted_in_states_booted must be a boolean"
+        )
+    exploration_boots = states_booted - (
+        replay_boots if replay_boots_counted else 0
+    )
+    if exploration_boots < 0:
+        return (
+            "recovery_state_search.states_booted minus corpus.replay_boots "
+            "must be non-negative ({} - {})"
+        ).format(states_booted, replay_boots)
+    if states_computed != exploration_boots + states_reused:
+        return (
+            "recovery_state_search.states_computed must equal exploration "
+            "states_booted plus states_reused ({} != {} + {})"
+        ).format(states_computed, exploration_boots, states_reused)
 
     integrity = sweep_summary.get("campaign_integrity")
     if not isinstance(integrity, dict):
@@ -212,10 +269,15 @@ def complete_state_search_policy_reason(
 
 
 def apply_complete_state_search_policy(
-    verdict: str, sweep_summary: Dict[str, Any]
+    verdict: str,
+    sweep_summary: Dict[str, Any],
+    *,
+    allow_empty_corpus: bool = False,
 ) -> str:
     """Apply the opt-in complete-search gate without hiding prior failures."""
-    reason = complete_state_search_policy_reason(sweep_summary)
+    reason = complete_state_search_policy_reason(
+        sweep_summary, allow_empty_corpus=allow_empty_corpus
+    )
     if reason is None:
         return verdict
     detail = "complete state-search policy: {}".format(reason)

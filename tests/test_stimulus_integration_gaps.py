@@ -1136,6 +1136,119 @@ def test_on_boot_is_once_per_physical_boot_and_not_snapshot_restore() -> None:
     assert observed == [(0, "power_on"), (1, "firmware_requested")]
 
 
+def test_on_reset_runs_at_entry_before_next_boot_even_while_held() -> None:
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: None,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    observed: list[tuple[str, int, str]] = []
+    api.on_reset(
+        lambda index, kind: observed.append(("reset", index, kind))
+    )
+    api.on_boot(lambda index, kind: observed.append(("boot", index, kind)))
+
+    api.hold_delivery()
+    api.observe_reset("firmware_requested")
+    assert observed == [
+        ("boot", 0, "power_on"),
+        ("reset", 0, "firmware_requested"),
+    ]
+    api.after_machine_reset()
+    assert len(observed) == 2
+    api.release_delivery()
+    api.after_machine_reset()
+    assert observed[-1] == ("boot", 1, "firmware_requested")
+
+    api.before_machine_reset()
+    api.after_machine_reset()  # Snapshot restore of boot 1.
+    assert observed.count(("reset", 0, "firmware_requested")) == 1
+    assert len(observed) == 3
+
+    api.observe_reset("warm")
+    assert observed[-1] == ("reset", 1, "warm")
+
+
+def test_response_handoff_delivers_tickless_fifo_without_another_idle_hit() -> None:
+    delivered: list[bytes] = []
+    hooks: dict[str, object] = {}
+
+    def install(symbol, callback):
+        hooks[symbol] = callback
+        return callback
+
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=install,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    for index, frame in enumerate((b"one", b"two", b"three")):
+        api.queue_frame(
+            "uart",
+            frame,
+            idle_symbol="line_idle",
+            quiet_gap=0,
+            response_predicate=lambda value, expected=index: value == expected,
+            handoff="response" if index else None,
+        )
+
+    hooks["line_idle"]()
+    assert delivered == [b"one"]
+    assert api.observe_response(0) == [1]
+    assert delivered == [b"one", b"two"]
+    assert api.observe_response(1) == [2]
+    assert delivered == [b"one", b"two", b"three"]
+    assert api.observe_response(2) == [3]
+    assert [
+        event.get("handoff")
+        for event in api.report()
+        if event["status"] == "delivered"
+    ] == [None, "response", "response"]
+
+
+def test_response_handoff_waits_for_not_before_tick_then_uses_idle_hook() -> None:
+    values = {"ticks": 20}
+    delivered: list[bytes] = []
+    hooks: dict[str, object] = {}
+
+    def install(symbol, callback):
+        hooks[symbol] = callback
+        return callback
+
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=install,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+        symbol_value_reader=values.__getitem__,
+    )
+    api.queue_frame(
+        "uart", b"one", idle_symbol="idle", quiet_gap=0,
+        response_predicate=lambda value: value == b"ok",
+    )
+    api.queue_frame(
+        "uart", b"two", idle_symbol="idle", quiet_gap=0,
+        tick_counter="ticks", not_before_tick=50, handoff="response",
+    )
+
+    hooks["idle"]()
+    api.observe_response(b"ok")
+    assert delivered == [b"one"]
+    values["ticks"] = 50
+    hooks["idle"]()
+    assert delivered == [b"one", b"two"]
+    delivered_event = next(
+        event for event in api.report()
+        if event["id"] == 2 and event["status"] == "delivered"
+    )
+    assert "handoff" not in delivered_event
+
+
 def test_callable_frames_use_delivery_state_and_rejection_cancels_fifo() -> None:
     values = {"value": "one"}
     delivered: list[bytes] = []

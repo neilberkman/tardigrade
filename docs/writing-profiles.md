@@ -2054,6 +2054,7 @@ stimulus_frames:
     idle_symbol: line_idle
     quiet_gap: 3
     not_before_tick: 20
+    handoff: response
 ```
 
 `peripheral` and a non-empty `frames` list are required. `boot_index` defaults
@@ -2075,6 +2076,12 @@ The scheduler-state symbol gates delivery until its value is nonzero. Either
 default can be overridden per frame with `tick_counter` or `scheduler_gate`;
 `scheduler_running_value` selects a value other than nonzero.
 
+Set `handoff="response"` on a frame when completion of the preceding frame's
+response should deliver it directly, without another idle-hook hit or quiet
+gap. The scheduler and `not_before_tick` gates still apply; if either blocks
+the handoff, normal idle-hook pacing resumes. The delivery event records
+`handoff: response` when this path is used.
+
 Frame data may be a callable; it is evaluated immediately before delivery, so
 the frame can use state learned from earlier responses. Set
 `require_previous_reset_kind="firmware_requested"` (or another reset kind) to
@@ -2088,6 +2095,12 @@ snapshot of the same boot does not invoke it again. If a response predicate
 returns false, the API records `response_rejected` and cancels later frames for
 the same boot and idle symbol, allowing a refused sequence to terminate
 without leaving its FIFO blocked.
+
+`stimulus.on_reset(callback)` invokes `callback(boot_index, reset_kind)` at
+reset entry for the retiring boot, including firmware-requested, unsolicited,
+and runtime-started between-cycle resets. It runs even while delivery is held,
+before the next boot's frames or `on_boot` callback. Snapshot restoration does
+not invoke it.
 
 The configured firmware-reset symbol advances `stimulus.boot_index` even when
 the firmware requests a reset from inside `RunFor`, and sets
@@ -3136,12 +3149,16 @@ point accounting uses `state_search_single_cut` for program-first states and
 
 Pass `--require-complete-state-search` when an audit must exhaust the search
 rather than merely report the configured stopping bound. The gate requires a
-`complete` stop, every selected first-cut state to be computed, zero
-out-of-range first cuts, all live cross-checks to pass, balanced corpus replay
-accounting, complete campaign integrity, and zero unclassified findings.
+`complete` stop, at least one selected first cut and booted state, every
+selected first-cut state to be computed, zero out-of-range first cuts, all live
+cross-checks to pass, balanced corpus replay accounting, balanced computed,
+booted, and reused state counts, complete campaign integrity, and zero
+unclassified findings. A configured corpus must contain at least one entry;
+pass `--allow-empty-corpus` for the intentional first run of a new corpus.
 Classified findings do not fail this gate. Composite-action callers can apply
 the same check to a saved report with
-`scripts/action_helpers.py require-bounded-state-search-report --policy complete`;
+`scripts/action_helpers.py require-bounded-state-search-report --policy complete`.
+That helper accepts the same `--allow-empty-corpus` exception;
 `--max-new-states` is not required for that policy. A sharded audit records the
 policy in each shard and reapplies it after offline merging.
 

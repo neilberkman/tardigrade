@@ -774,10 +774,13 @@ def test_corpus_replay_cap_preserves_independent_exploration_budget_and_split():
         boot_state=lambda *_: ({"boot_outcome": "success", "signals": {}}, ()),
         flash_base=0x1000,
         corpus_entries=entries,
+        corpus_configured=True,
         corpus_replay_max_entries=1,
     )
     _results, summary = explorer.run()
     assert summary["corpus"]["entries_replayed"] == 1
+    assert summary["corpus"]["configured"] is True
+    assert summary["corpus"]["replay_boots_counted_in_states_booted"] is True
     assert summary["corpus"]["entries_deferred"] == 1
     assert summary["corpus"]["replay_boots"] == 1
     assert summary["corpus"]["exploration_boots"] == 1

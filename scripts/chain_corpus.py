@@ -555,17 +555,48 @@ def _deduplicate_contributions(values: Sequence[Mapping[str, Any]]) -> List[Dict
     return [entry for entry in groups if entry]
 
 
-def _completed_replay_keys(record: Mapping[str, Any]) -> Any:
+def _entry_cut_count(entry: Mapping[str, Any]) -> Optional[int]:
+    for field in ("keys", "point_ids"):
+        cuts = entry.get(field)
+        if isinstance(cuts, (list, tuple)):
+            return len(cuts)
+    return None
+
+
+def _entry_cut_counts(entries: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    counts: Dict[str, int] = {}
+    for entry in entries or ():
+        if not isinstance(entry, Mapping) or not entry.get("id"):
+            continue
+        count = _entry_cut_count(entry)
+        if count is not None:
+            counts[str(entry["id"])] = count
+    return counts
+
+
+def _completed_replay_keys(
+    record: Mapping[str, Any], expected_cut_count: Optional[int] = None
+) -> Any:
     """Return re-keying evidence only for a complete, successful replay."""
     if record.get("status") != "replayed":
         return None
     resolved_keys = record.get("resolved_keys")
     if not resolved_keys:
         return None
-    if "resolutions" in record:
-        resolutions = record.get("resolutions")
-        if not isinstance(resolutions, (list, tuple)) or len(resolved_keys) != len(resolutions):
+    resolutions = record.get("resolutions")
+    if expected_cut_count is not None:
+        if (
+            not isinstance(resolutions, list)
+            or len(resolutions) != expected_cut_count
+            or len(resolved_keys) != expected_cut_count
+            or any(not isinstance(item, Mapping) for item in resolutions)
+        ):
             return None
+    elif "resolutions" in record and (
+        not isinstance(resolutions, (list, tuple))
+        or len(resolved_keys) != len(resolutions)
+    ):
+        return None
     return resolved_keys
 
 
@@ -636,7 +667,9 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             continue
         outcome = result_outcome(row, expected_outcome)
         signature = result_signature(row, expected_outcome)
-        resolved_keys = _completed_replay_keys(record)
+        resolved_keys = _completed_replay_keys(
+            record, _entry_cut_count(committed_entry)
+        )
         target_id = entry_id(resolved_keys) if resolved_keys else entry_id_value
         recorded_entry = (
             committed_active.get(target_id) or retired_history.get(target_id)
@@ -785,7 +818,9 @@ def corpus_summary(entries, classifications=None, details=(), *, new_ids=()):
     }
 
 
-def corpus_policy_failure(summary, policy, records=()):
+def corpus_policy_failure(
+    summary, policy, records=(), entries=(), entry_cut_counts=None
+):
     classifications = summary["classifications"]
     errors = []
     if policy.get("error_on_regression") and classifications.get("fails_again_after_passing"):
@@ -808,18 +843,49 @@ def corpus_policy_failure(summary, policy, records=()):
         if entry_ids:
             errors.append("deferred: " + ", ".join(entry_ids))
     if policy.get("error_on_approximate"):
-        entry_ids = sorted({
-            str(record.get("entry_id")) for record in records
-            if record.get("status") == "replayed"
-            and record.get("entry_id")
-            and any(
-                resolution.get("status") != "exact"
-                for resolution in (record.get("resolutions") or ())
-                if isinstance(resolution, Mapping)
+        expected_counts = dict(entry_cut_counts or {})
+        expected_counts.update(_entry_cut_counts(entries))
+        approximate_ids = []
+        incomplete = []
+        for record in records:
+            entry_id_value = str(record.get("entry_id") or "")
+            if (
+                record.get("status") != "replayed"
+                or not entry_id_value
+                or record.get("replayed_here") is False
+            ):
+                continue
+            resolutions = record.get("resolutions")
+            expected = expected_counts.get(entry_id_value)
+            if expected is not None:
+                resolved_count = (
+                    sum(isinstance(item, Mapping) for item in resolutions)
+                    if isinstance(resolutions, list)
+                    else 0
+                )
+                if (
+                    not isinstance(resolutions, list)
+                    or len(resolutions) != expected
+                    or resolved_count != expected
+                ):
+                    incomplete.append(
+                        "{} ({} of {} cuts resolved)".format(
+                            entry_id_value, resolved_count, expected
+                        )
+                    )
+                    continue
+            if any(
+                not isinstance(resolution, Mapping)
+                or resolution.get("status") != "exact"
+                for resolution in (resolutions or ())
+            ):
+                approximate_ids.append(entry_id_value)
+        if incomplete:
+            errors.append("incomplete resolution: " + ", ".join(sorted(incomplete)))
+        if approximate_ids:
+            errors.append(
+                "approximate resolution: " + ", ".join(sorted(set(approximate_ids)))
             )
-        })
-        if entry_ids:
-            errors.append("approximate resolution: " + ", ".join(entry_ids))
     return ", ".join(errors) or None
 
 
@@ -888,7 +954,10 @@ def _selected_replay_records(
 ) -> List[Mapping[str, Any]]:
     """Choose one deterministic replay result for each corpus entry."""
     grouped: Dict[str, List[Mapping[str, Any]]] = {}
+    cut_counts: Dict[str, int] = {}
     for delta in deltas:
+        base = normalize_corpus(dict(delta.get("base") or {}))
+        cut_counts.update(_entry_cut_counts(base.get("entries") or ()))
         for record in delta.get("replay_records") or ():
             if not isinstance(record, Mapping):
                 continue
@@ -899,7 +968,8 @@ def _selected_replay_records(
     }
 
     def priority(record: Mapping[str, Any]) -> int:
-        if _completed_replay_keys(record):
+        count = cut_counts.get(str(record.get("entry_id") or ""))
+        if _completed_replay_keys(record, count):
             return 2
         if str(record.get("status") or "") in incomplete:
             return 0
@@ -909,9 +979,11 @@ def _selected_replay_records(
     for entry_key in sorted(grouped):
         records = grouped[entry_key]
         completed = {
-            canonical(_completed_replay_keys(record))
+            canonical(
+                _completed_replay_keys(record, cut_counts.get(entry_key))
+            )
             for record in records
-            if _completed_replay_keys(record)
+            if _completed_replay_keys(record, cut_counts.get(entry_key))
         }
         if len(completed) > 1:
             raise ChainCorpusError(
@@ -1027,8 +1099,10 @@ def _corpus_history_guard(
     rekeyed_seeds: Dict[str, str] = {}
     for record in replay_records:
         old_id = str(record.get("entry_id") or "")
-        resolved_keys = _completed_replay_keys(record)
         old_entry = before.get(old_id)
+        resolved_keys = _completed_replay_keys(
+            record, _entry_cut_count(old_entry or {})
+        )
         if not resolved_keys or old_entry is None:
             continue
         resolved_id = entry_id(resolved_keys)
@@ -1086,8 +1160,10 @@ def _corpus_history_guard(
     required_seed_ids: Dict[str, str] = {}
     for record in replay_records:
         old_id = str(record.get("entry_id") or "")
-        resolved_keys = _completed_replay_keys(record)
         old_entry = before.get(old_id)
+        resolved_keys = _completed_replay_keys(
+            record, _entry_cut_count(old_entry or {})
+        )
         if not resolved_keys or old_entry is None:
             continue
         for seed_id in _entry_seed_ids(old_entry):

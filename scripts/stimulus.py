@@ -55,6 +55,7 @@ class StimulusAPI:
         self._hook_callbacks = {}
         self._once_keys = set()
         self._boot_callbacks = []
+        self._reset_callbacks = []
         self._notified_boots = set()
         self._next_id = 1
         self._observed_boot_index = None
@@ -127,6 +128,19 @@ class StimulusAPI:
             self._notify_boot()
         return callback
 
+    def on_reset(self, callback):
+        """Run ``callback`` once when each physical reset begins.
+
+        The callback receives the retiring ``(boot_index, reset_kind)``. It
+        runs before the next boot can deliver frames or invoke ``on_boot``.
+        Snapshot restoration does not begin a reset and therefore does not
+        invoke these callbacks.
+        """
+        if not callable(callback):
+            raise StimulusError("on_reset callback must be callable")
+        self._reset_callbacks.append(callback)
+        return callback
+
     def queue_frame(
         self,
         peripheral,
@@ -142,6 +156,7 @@ class StimulusAPI:
         scheduler_gate=None,
         scheduler_running_value=None,
         require_previous_reset_kind=None,
+        handoff=None,
     ):
         target_boot = self.boot_index if boot_index is None else int(boot_index)
         if target_boot < 0:
@@ -157,6 +172,9 @@ class StimulusAPI:
         required_reset = (
             str(require_previous_reset_kind or "").strip() or None
         )
+        normalized_handoff = str(handoff or "").strip().lower() or None
+        if normalized_handoff not in (None, "response"):
+            raise StimulusError("handoff must be 'response' when set")
         counter = (
             self._default_tick_counter
             if symbol and tick_counter is None
@@ -197,6 +215,7 @@ class StimulusAPI:
             "response_matched": False,
             "response_rejected": False,
             "require_previous_reset_kind": required_reset,
+            "handoff": normalized_handoff,
         }
         self._queued.append(item)
         if not symbol and target_boot == self.boot_index:
@@ -456,7 +475,7 @@ class StimulusAPI:
         self._refresh_idle_hooks()
         return int(item["id"])
 
-    def _deliver(self, item):
+    def _deliver(self, item, handoff=None):
         peripheral = self._resolve_peripheral(item["peripheral"])
         source = item["frame"]
         frame = _frame_bytes(source() if callable(source) else source)
@@ -481,30 +500,64 @@ class StimulusAPI:
             for value in bytearray(frame):
                 writer(value)
         item["delivered"] = True
-        self._events.append(
-            {
-                "id": int(item["id"]),
-                "label": item.get("label"),
-                "status": "delivered",
-                "boot_index": int(item["boot_index"]),
-                "previous_reset_kind": self.previous_reset_kind,
-                "idle_symbol": item.get("idle_symbol"),
-                "quiet_gap": int(item["quiet_gap"]),
-                "tick_counter": (
-                    str(item.get("tick_counter"))
-                    if item.get("tick_counter") is not None
-                    else None
-                ),
-                "delivered_at_tick": item.get("last_tick"),
-                "frame_hex": "".join(
-                    "{:02x}".format(value) for value in bytearray(frame)
-                ),
-            }
+        event = {
+            "id": int(item["id"]),
+            "label": item.get("label"),
+            "status": "delivered",
+            "boot_index": int(item["boot_index"]),
+            "previous_reset_kind": self.previous_reset_kind,
+            "idle_symbol": item.get("idle_symbol"),
+            "quiet_gap": int(item["quiet_gap"]),
+            "tick_counter": (
+                str(item.get("tick_counter"))
+                if item.get("tick_counter") is not None
+                else None
+            ),
+            "delivered_at_tick": item.get("last_tick"),
+            "frame_hex": "".join(
+                "{:02x}".format(value) for value in bytearray(frame)
+            ),
+        }
+        if handoff is not None:
+            event["handoff"] = str(handoff)
+        self._events.append(event)
+
+    def _response_handoff(self, completed_item):
+        """Deliver the next eligible response-handoff frame in this FIFO."""
+        item = self._first_pending_item(
+            int(completed_item["boot_index"]), completed_item.get("idle_symbol")
         )
+        if (
+            item is None
+            or item.get("delivered")
+            or item.get("handoff") != "response"
+        ):
+            return None
+        scheduler_gate = item.get("scheduler_gate")
+        if scheduler_gate is not None:
+            scheduler_value = self._read_value(scheduler_gate)
+            running_value = item.get("scheduler_running_value")
+            scheduler_running = (
+                bool(scheduler_value)
+                if running_value is None
+                else scheduler_value == running_value
+            )
+            if not scheduler_running:
+                return None
+        not_before = item.get("not_before_tick")
+        if not_before is not None:
+            current_tick = int(self._read_value(item.get("tick_counter")))
+            if current_tick < int(not_before):
+                return None
+            item["last_tick"] = current_tick
+        self._deliver(item, handoff="response")
+        self._reset_next_frame_tracking(item)
+        return int(item["id"])
 
     def observe_response(self, response):
         """Record every delivered frame whose caller predicate accepts a response."""
         matched = []
+        completed = []
         current_boot = self.boot_index
         for item in self._queued:
             predicate = item.get("response_predicate")
@@ -528,6 +581,7 @@ class StimulusAPI:
                         "response": str(response),
                     }
                 )
+                completed.append(item)
             else:
                 item["response_rejected"] = True
                 frame_id = int(item["id"])
@@ -546,6 +600,8 @@ class StimulusAPI:
                         and candidate.get("idle_symbol") == item.get("idle_symbol")
                     ):
                         self._cancel_item(candidate, "response rejected")
+        for item in completed:
+            self._response_handoff(item)
         while self.pump(None) is not None:
             pass
         self._refresh_idle_hooks()
@@ -573,11 +629,19 @@ class StimulusAPI:
         self._refresh_idle_hooks()
         return True
 
-    def begin_machine_reset(self):
+    def begin_machine_reset(self, reset_kind=None):
         """Hold newly queued frames until the pending machine reset completes."""
         current = self.boot_index
+        kind = str(reset_kind or "warm")
+        if not self._reset_pending:
+            for callback in list(self._reset_callbacks):
+                callback(current, kind)
         self.before_machine_reset()
-        self._pending_reset_kind = None
+        # Preserve the historical late provider lookup for callers that do
+        # not know the reset kind until the machine-reset event completes.
+        self._pending_reset_kind = (
+            str(reset_kind) if reset_kind is not None else None
+        )
         if not self._reset_pending:
             self._observed_boot_index = current + 1
         self._pending_reset_generation = self._reset_generation_value()
@@ -585,8 +649,7 @@ class StimulusAPI:
 
     def observe_reset(self, reset_kind="firmware_requested"):
         """Advance the boot index when firmware resets inside an active run."""
-        self.begin_machine_reset()
-        self._pending_reset_kind = str(reset_kind or "warm")
+        self.begin_machine_reset(str(reset_kind or "warm"))
         self._observed_reset_kind = self._pending_reset_kind
         # Hook installation waits for after_machine_reset so cached tokens can
         # never refer to the outgoing CPU or a machine replaced by a snapshot.
@@ -601,6 +664,7 @@ class StimulusAPI:
         self._hook_callbacks = {}
         self._once_keys = set()
         self._boot_callbacks = []
+        self._reset_callbacks = []
         self._notified_boots = set()
         self._next_id = 1
         self._observed_boot_index = None

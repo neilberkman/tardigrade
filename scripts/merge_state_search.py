@@ -645,7 +645,8 @@ def merge_corpus_reports(reports, exploration_boots):
         if part.get("replayed_here") is not True:
             continue
         failure = corpus_policy_failure(
-            part["summary"], part["policy"], part.get("records") or ()
+            part["summary"], part["policy"], part.get("records") or (),
+            entry_cut_counts=part.get("entry_cut_counts") or {},
         )
         if failure:
             policy_errors.append(
@@ -663,6 +664,8 @@ def merged_search_corpus(corpus):
     """Return the replay accounting block consumed by complete-search policy."""
     fields = (
         "entries_available",
+        "configured",
+        "replay_boots_counted_in_states_booted",
         "entries_replayed",
         "entries_not_found",
         "entries_deferred",
@@ -783,6 +786,10 @@ def merge_reports(reports):
     corpus, corpus_error = merge_corpus_reports(reports, summary["states_booted"])
     if corpus is not None:
         summary["corpus"] = merged_search_corpus(corpus)
+        if states:
+            states[0]["recovery_state_search_summary"]["corpus"] = copy.deepcopy(
+                summary["corpus"]
+            )
     sweep["recovery_state_search"] = summary
     verdict = compute_verdict(sweep, expect)
     if (
@@ -799,7 +806,11 @@ def merge_reports(reports):
         else:
             verdict = "FAIL -- chain corpus " + corpus_error
     if context.get("require_complete_state_search") is True:
-        verdict = apply_complete_state_search_policy(verdict, sweep)
+        verdict = apply_complete_state_search_policy(
+            verdict,
+            sweep,
+            allow_empty_corpus=bool(context.get("allow_empty_corpus", False)),
+        )
     report = {k: first[k] for k in ("profile", "schema_version", "expect", "git", "calibrated_writes",
                                      "calibrated_erases", "fault_points_tested", "fault_points_tested_scope",
                                      "calibration", "target_source", "security_policy", "contracts") if k in first}

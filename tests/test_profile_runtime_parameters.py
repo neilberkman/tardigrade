@@ -73,6 +73,7 @@ update_sequence:
         idle_symbol: line_idle
         quiet_gap: 2
         not_before_tick: 7
+        handoff: response
   - name: install
     setup_script: shared.resc
     setup_args:
@@ -193,6 +194,7 @@ def test_phase_values_are_merged_and_reported(tmp_path: Path) -> None:
         "idle_symbol": "line_idle",
         "quiet_gap": 2,
         "not_before_tick": 7,
+        "handoff": "response",
     }
     assert install["setup_args"] == {"frames": [4], "request": "install"}
 

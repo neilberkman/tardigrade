@@ -178,7 +178,9 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
                 evidence_policy="best-first-zero-issue",
             )
 
-    def _check_complete(self, report: dict) -> None:
+    def _check_complete(
+        self, report: dict, *, allow_empty_corpus: bool = False
+    ) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "report.json"
             path.write_text(json.dumps(report), encoding="utf-8")
@@ -186,6 +188,7 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
                 path,
                 expected_max_new_states=None,
                 evidence_policy="complete",
+                allow_empty_corpus=allow_empty_corpus,
             )
 
     @staticmethod
@@ -205,7 +208,14 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
             "stopped_reason": "complete",
             "first_cuts_selected": 67,
             "first_cut_states_computed": 67,
+            "states_computed": 192,
+            "states_reused": 0,
             "states_excluded_by_max_new_states": 0,
+        })
+        search["corpus"].update({
+            "configured": False,
+            "replay_boots": 0,
+            "replay_boots_counted_in_states_booted": False,
         })
         return report
 
@@ -253,6 +263,9 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
             ("corpus", "replay accounting"),
             ("integrity", "campaign_integrity.complete"),
             ("unclassified", "unclassified_findings"),
+            ("empty_search", "first_cuts_selected must be nonzero"),
+            ("zero_boots", "states_booted must be nonzero"),
+            ("state_balance", "states_computed must equal"),
         )
         for name, expected in cases:
             report = self._complete_report()
@@ -273,10 +286,48 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
                 })
             elif name == "integrity":
                 runtime["campaign_integrity"]["complete"] = False
+            elif name == "empty_search":
+                search["first_cuts_selected"] = 0
+                search["first_cut_states_computed"] = 0
+            elif name == "zero_boots":
+                search["states_booted"] = 0
+                search["states_computed"] = 0
+            elif name == "state_balance":
+                search["states_computed"] -= 1
             else:
                 runtime["unclassified_findings"] = 1
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, expected):
                 self._check_complete(report)
+
+    def test_complete_policy_requires_nonempty_configured_corpus_unless_allowed(self):
+        report = self._complete_report()
+        corpus = report["summary"]["runtime_sweep"]["recovery_state_search"][
+            "corpus"
+        ]
+        corpus["configured"] = True
+
+        with self.assertRaisesRegex(ValueError, "entries_available must be nonzero"):
+            self._check_complete(report)
+        self._check_complete(report, allow_empty_corpus=True)
+
+    def test_complete_policy_subtracts_only_recorded_included_replay_boots(self):
+        report = self._complete_report()
+        search = report["summary"]["runtime_sweep"]["recovery_state_search"]
+        search["states_booted"] = 34
+        search["states_reused"] = 10
+        search["states_computed"] = 40
+        search["corpus"].update({
+            "configured": True,
+            "entries_available": 1,
+            "entries_replayed": 1,
+            "replay_boots": 4,
+            "replay_boots_counted_in_states_booted": True,
+        })
+
+        self._check_complete(report)
+        search["states_computed"] = 39
+        with self.assertRaisesRegex(ValueError, "40|states_computed"):
+            self._check_complete(report)
 
     def test_rejects_bad_best_first_order_issue_or_skip_reason(self):
         for name in ("order", "issue", "skip_reason", "operation_accounting"):

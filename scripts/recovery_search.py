@@ -1330,6 +1330,7 @@ class RecoveryStateExplorer(object):
         boundary_regions=(),
         starvation_guard_interval=4,
         corpus_entries=(),
+        corpus_configured=False,
         corpus_replay_max_entries=0,
         corpus_replay_max_wall_time_s=None,
     ):
@@ -1442,6 +1443,7 @@ class RecoveryStateExplorer(object):
         self._last_expanded_index = None
         self._site_reset()
         self.corpus_entries = tuple(corpus_entries or ())
+        self.corpus_configured = bool(corpus_configured)
         self.corpus_replay_max_entries = max(0, int(corpus_replay_max_entries or 0))
         self.corpus_replay_max_wall_time_s = (
             None
@@ -1493,6 +1495,10 @@ class RecoveryStateExplorer(object):
             "coverage_by_boot": [],
             "stopped_reason": None,
             "corpus": {
+                "configured": self.corpus_configured,
+                "replay_boots_counted_in_states_booted": bool(
+                    self._reuse_corpus_states
+                ),
                 "entries_available": len(self.corpus_entries),
                 "entries_replayed": 0,
                 "entries_not_found": 0,
@@ -1633,6 +1639,10 @@ class RecoveryStateExplorer(object):
         self._corpus_replayed = True
         self._corpus_prior_states_booted = int(self.summary.get("states_booted", 0))
         self.summary["corpus"] = {
+            "configured": self.corpus_configured,
+            "replay_boots_counted_in_states_booted": bool(
+                self._reuse_corpus_states
+            ),
             "entries_available": len(self.corpus_entries),
             "entries_replayed": 0,
             "entries_not_found": 0,
