@@ -5,6 +5,7 @@ from pathlib import Path
 import base64
 import hashlib
 import json
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -41,6 +42,10 @@ from chain_corpus import (  # noqa: E402
 from chain_keys import cut_keys, entry_id  # noqa: E402
 from chain_keys import TraceKeys  # noqa: E402
 from chain_corpus_symbols import DwarfFunctions, OperationNames  # noqa: E402
+from chain_corpus_command import (  # noqa: E402
+    build_chain_corpus_symbol_command,
+    validate_chain_corpus_symbol_command,
+)
 from profile_loader import (  # noqa: E402
     ChainCorpusConfig, ProfileError, RecoveryStateSearchConfig, load_profile,
 )
@@ -91,6 +96,24 @@ def test_corpus_resolver_uses_symbols_elf_and_names_it_on_dwarf_refusal(tmp_path
             if value.startswith("PHASE2_STATE_SEARCH_B64:")
         )))
         assert state_search["chain_key_symbol_command"] == command
+
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert process.stdout is not None
+        assert process.stdin is not None
+        assert json.loads(process.stdout.readline()) == {"ready": True}
+        process.stdin.write(json.dumps([[0x1000, ""]]) + "\n")
+        process.stdin.flush()
+        response = json.loads(process.stdout.readline())
+        assert response.keys() == {"frames"}
+        assert len(response["frames"]) == 1
+        process.stdin.close()
+        assert process.wait(timeout=5) == 0
     finally:
         Path(encoded["CHAIN_CORPUS_FILE"]).unlink(missing_ok=True)
 
@@ -99,6 +122,21 @@ def test_corpus_resolver_uses_symbols_elf_and_names_it_on_dwarf_refusal(tmp_path
             ROOT / "examples/nxboot_style/bootloader_nxboot_none.elf",
             source_label="symbols_elf",
         )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [None, "python helper elf", [], ["python", "helper"], ["a"] * 5],
+)
+def test_corpus_symbol_command_rejects_invalid_element_counts(command):
+    with pytest.raises(ValueError, match="3 or 4 elements"):
+        validate_chain_corpus_symbol_command(command)
+
+
+def test_corpus_symbol_command_keeps_three_element_fallback():
+    assert build_chain_corpus_symbol_command("python", "helper", "firmware.elf") == [
+        "python", "helper", "firmware.elf",
+    ]
 
 
 def test_profile_symbol_source_falls_back_to_bootloader(tmp_path):

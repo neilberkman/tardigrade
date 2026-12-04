@@ -86,6 +86,7 @@ from recovery_coverage import (
     SUPPORTED_STATE_SEARCH_ORDERS,
     build_recovery_coverage_scope,
 )
+from chain_corpus_command import build_chain_corpus_symbol_command
 
 try:
     import yaml
@@ -5629,21 +5630,21 @@ class ProfileConfig:
                     or fs.phase2_fault.state_search.shard_partition == "call_context"
                     or key_position_classes
                 ):
-                    state_search_runtime["chain_key_symbol_command"] = [
-                        sys.executable,
-                        str(
-                            Path(__file__).resolve().with_name(
-                                "chain_corpus_symbols.py"
-                            )
-                        ),
-                        self.resolve_path(
-                            repo_root, self.symbols_elf or self.bootloader_elf
-                        ),
-                    ]
-                    if self.symbols_elf:
-                        state_search_runtime["chain_key_symbol_command"].append(
-                            "symbols_elf"
+                    state_search_runtime["chain_key_symbol_command"] = (
+                        build_chain_corpus_symbol_command(
+                            sys.executable,
+                            str(
+                                Path(__file__).resolve().with_name(
+                                    "chain_corpus_symbols.py"
+                                )
+                            ),
+                            self.resolve_path(
+                                repo_root,
+                                self.symbols_elf or self.bootloader_elf,
+                            ),
+                            "symbols_elf" if self.symbols_elf else None,
                         )
+                    )
                     named_ranges = [
                         {
                             "name": str(region.name),
