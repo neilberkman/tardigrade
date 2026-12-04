@@ -84,6 +84,7 @@ from chain_corpus import (
     write_corpus_atomic,
     write_delta_atomic,
 )
+from chain_corpus_command import build_chain_corpus_symbol_command
 from result_checks import annotate_result_checks
 from state_fuzz import (
     derive_default_metadata_base,
@@ -2428,13 +2429,12 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
     ) as stream:
         envelope_path = Path(stream.name)
         json.dump(envelope, stream, sort_keys=True, separators=(",", ":"))
-    command = [
+    command = build_chain_corpus_symbol_command(
         sys.executable,
         str(Path(__file__).resolve().with_name("chain_corpus_symbols.py")),
         str(Path(profile.symbol_source_path(repo_root)).resolve()),
-    ]
-    if profile.symbols_elf:
-        command.append("symbols_elf")
+        "symbols_elf" if profile.symbols_elf else None,
+    )
     encoded_command = base64.b64encode(
         json.dumps(command, separators=(",", ":")).encode("utf-8")
     ).decode("ascii")

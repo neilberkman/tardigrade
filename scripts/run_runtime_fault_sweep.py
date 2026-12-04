@@ -83,6 +83,7 @@ from replay_cross_check import (
     replay_cross_check_selected,
 )
 from stimulus import StimulusAPI
+from chain_corpus_command import validate_chain_corpus_symbol_command
 
 
 def _try_disable_backend_fast_path(periph):
@@ -1890,8 +1891,12 @@ if chain_corpus_symbol_command_raw:
         )
     except Exception as exc:
         raise RuntimeError('chain corpus symbol command is malformed: {}'.format(exc))
-    if not isinstance(chain_corpus_symbol_command, list) or len(chain_corpus_symbol_command) != 3:
-        raise RuntimeError('chain corpus symbol command must contain Python, helper, and ELF paths')
+    try:
+        chain_corpus_symbol_command = validate_chain_corpus_symbol_command(
+            chain_corpus_symbol_command
+        )
+    except ValueError as exc:
+        raise RuntimeError(str(exc))
 recovery_coverage_config = _load_runtime_json_payload(
     'recovery_coverage_b64', 'recovery_coverage_file', 'recovery coverage'
 )
@@ -24224,6 +24229,10 @@ def _chain_corpus_start_symbols():
         raise RuntimeError(
             'chain-key resolution requires the host DWARF symbol resolver command'
         )
+    try:
+        symbol_command = validate_chain_corpus_symbol_command(symbol_command)
+    except ValueError as exc:
+        raise RuntimeError(str(exc))
     from System.Diagnostics import Process, ProcessStartInfo
     info = ProcessStartInfo()
     info.FileName = str(symbol_command[0])
