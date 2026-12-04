@@ -254,6 +254,21 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
     def test_complete_policy_accepts_classified_findings(self):
         self._check_complete(self._complete_report())
 
+    def test_complete_policy_uses_issue_count_without_known_finding_classes(self):
+        report = self._complete_report()
+        runtime = report["summary"]["runtime_sweep"]
+        runtime.pop("unclassified_findings")
+        runtime.pop("known_findings")
+        runtime["issue_points"] = 0
+
+        self._check_complete(report)
+
+        runtime["issue_points"] = 2
+        with self.assertRaisesRegex(
+            ValueError, "unclassified_findings must be zero, got 2"
+        ):
+            self._check_complete(report)
+
     def test_complete_policy_names_each_failed_requirement(self):
         cases = (
             ("stopped_reason", "recovery_state_search.stopped_reason"),

@@ -261,6 +261,15 @@ def complete_state_search_policy_reason(
         not isinstance(unclassified, int)
         or isinstance(unclassified, bool)
         or unclassified < 0
+    ) and "known_findings" not in sweep_summary:
+        # Profiles without finding classes intentionally omit the classified
+        # summary.  In that case every issue is unclassified, including the
+        # clean zero-issue case used by scheduled complete-search gates.
+        unclassified = sweep_summary.get("issue_points")
+    if (
+        not isinstance(unclassified, int)
+        or isinstance(unclassified, bool)
+        or unclassified < 0
     ):
         return "unclassified_findings must be a non-negative integer"
     if unclassified:
