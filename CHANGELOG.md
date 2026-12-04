@@ -189,6 +189,10 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Changed
 
+- Self-test CI uses fresh per-profile timings to keep five shards within one
+  default profile cost of each other, records elapsed seconds in each result,
+  and avoids running CI and action validation twice for pull-request branch
+  pushes.
 - NuttX nxboot power-loss campaigns now sample the calibrated program and
   erase plan with `--max-cuts` instead of deriving a stride from a fixed write
   estimate. All NuttX canaries record the tested revision, retain isolated run

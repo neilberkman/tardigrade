@@ -240,6 +240,22 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
             max(round_robin_costs) - min(round_robin_costs),
         )
 
+    def test_weighted_ci_shards_stay_within_one_default_profile_cost(self):
+        profiles = discover_profiles(ROOT)
+        default_cost_s, profile_costs = load_runtime_manifest(ROOT)
+        weighted = partition_profiles_by_estimated_cost(
+            profiles,
+            5,
+            profile_costs,
+            default_cost_s,
+        )
+        weighted_costs = shard_costs_s(weighted, profile_costs, default_cost_s)
+
+        self.assertLessEqual(
+            max(weighted_costs) - min(weighted_costs),
+            default_cost_s,
+        )
+
     def test_weighted_ci_shards_leave_headroom_for_timeout(self):
         profiles = discover_profiles(ROOT)
         default_cost_s, profile_costs = load_runtime_manifest(ROOT)
@@ -752,12 +768,14 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
                 },
                 "summary": {"runtime_sweep": {"bricks": 1042, "brick_rate": 0.97}},
             },
+            elapsed_s=12.3456,
         )
         self.assertTrue(result["passed"])
         self.assertEqual(result["verdict"], "PASS")
         self.assertEqual(result["audit_verdict"], "FAIL — found 1042 issue points")
         self.assertEqual(result["bricks"], 1042)
         self.assertEqual(result["brick_rate"], 0.97)
+        self.assertEqual(result["elapsed_s"], 12.346)
         self.assertEqual(
             result["target_source"]["revision"],
             "4f8c0d3e2a1b9876543210fedcba0123456789ab",
