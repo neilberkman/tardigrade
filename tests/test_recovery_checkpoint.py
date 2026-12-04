@@ -291,19 +291,22 @@ def test_cli_names_host_input_mismatch_before_calibration(tmp_path, monkeypatch,
     assert "state search checkpoint mismatch: " + key in capsys.readouterr().err
 
 
-def test_plan_only_omits_checkpoint_destination_and_refuses_resume(tmp_path):
+@pytest.mark.parametrize("mode", ["plan_only", "replay_only"])
+def test_non_resumable_mode_omits_checkpoint_destination_and_refuses_resume(
+    tmp_path, mode
+):
     from audit_bootloader import _state_search_checkpoint_vars
     from profile_loader import load_profile
 
-    path = tmp_path / "plan.yaml"
+    path = tmp_path / (mode + ".yaml")
     base = ROOT / "examples/phase2_mram_parity/profile_state_search.yaml"
     path.write_text(f"base_profile: {base}\nfault_sweep:\n  phase2_fault:\n"
-                    "    state_search: {plan_only: true}\n")
+                    "    state_search: {{{}: true}}\n".format(mode))
     profile = load_profile(path, repo_root=ROOT)
     variables = profile.robot_vars(ROOT)
     args = SimpleNamespace(output=tmp_path / "report.json", resume_state_search=None)
     assert _state_search_checkpoint_vars(profile, ROOT, args, variables) == variables
-    with pytest.raises(ValueError, match="plan_only cannot resume"):
+    with pytest.raises(ValueError, match=mode + " cannot resume"):
         _state_search_checkpoint_vars(profile, ROOT, args, variables, previous={"version": 1})
 
 

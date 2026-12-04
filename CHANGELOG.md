@@ -8,6 +8,12 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Recovery-state searches can set `replay_only: true` to boot every active
+  corpus chain without exploring or adding entries. Exact legacy keys gain
+  group-size and per-call-chain occurrence hints without changing their IDs;
+  approximate keys remain unchanged and are reported. The mode is unsharded,
+  skips checkpoint and determinism preflight work, and supersession errors now
+  direct hint-less entries to the refresh step.
 - A weekly Zephyr settings-on-FCB current-head hunt builds the resolved
   upstream revision, explores all first cuts in `write_site` order across four
   low-concurrency call-context shards, and carries a guarded recovery-chain

@@ -1202,6 +1202,75 @@ def test_plan_resolves_only_the_first_cut_and_preserves_corpus_file(tmp_path):
     assert error is None
 
 
+def test_finish_replay_only_refreshes_exact_legacy_keys_without_discovery(
+    tmp_path,
+):
+    from audit_bootloader import _finish_chain_corpus
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    search = profile.fault_sweep.phase2_fault.state_search
+    search.replay_only = True
+    observed = key_chain(function="stable", indices=(4, 9, 15))
+    legacy = [
+        {
+            field: value
+            for field, value in key.items()
+            if field not in {
+                "group_size_hint", "call_chain_occurrence_hint"
+            }
+        }
+        for key in observed
+    ]
+    source = corpus_entry(legacy)
+    base = dict(empty_corpus(), entries=[source])
+    path = tmp_path / "corpus.yaml"
+    write_corpus_atomic(path, base)
+    result = row(observed, entry=source["id"], outcome="success")
+    result["corpus_replay_step"] = True
+    result["corpus_replay"]["final"] = True
+    resolutions = [
+        {"status": "exact", "observed_key": key} for key in observed
+    ]
+    result["corpus_replay"]["resolutions"] = resolutions
+    record = {
+        "entry_id": source["id"],
+        "status": "replayed",
+        "resolved_keys": observed,
+        "resolutions": resolutions,
+    }
+    result["recovery_state_search_summary"] = {
+        "corpus": {
+            "entries_available": 1,
+            "entries_replayed": 1,
+            "entries_not_found": 0,
+            "entries_deferred": 0,
+            "replay_boots": 3,
+            "exploration_boots": 0,
+            "replay_elapsed_s": 1.0,
+            "records": [record],
+        }
+    }
+    context = {
+        "path": path,
+        "base": base,
+        "config": search.corpus,
+        "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+
+    report, error = _finish_chain_corpus(context, profile, [result])
+
+    refreshed = load_corpus(path)
+    assert error is None
+    assert report["replay_only"] is True
+    assert report["exploration_boots"] == 0
+    assert len(refreshed["entries"]) == 1
+    assert refreshed["entries"][0]["id"] == source["id"]
+    assert all(
+        "group_size_hint" in key and "call_chain_occurrence_hint" in key
+        for key in refreshed["entries"][0]["keys"]
+    )
+
+
 @pytest.mark.parametrize("shard_count", [1, 2])
 @pytest.mark.parametrize("match_by_position", [False, True])
 def test_finish_preserves_failing_replay_prefix_for_known_findings(
@@ -1724,6 +1793,33 @@ def test_profile_corpus_policy_validates_budgets_strict_modes_and_seeds():
         )
 
 
+def test_replay_only_profile_requires_an_unsharded_corpus():
+    config = RecoveryStateSearchConfig(
+        enabled=True,
+        replay_only=True,
+        corpus=ChainCorpusConfig(path="results/nightly-chains.yaml"),
+    )
+    assert config.to_runtime_dict()["replay_only"] is True
+
+    assert RecoveryStateSearchConfig(
+        enabled=True, replay_only=True
+    ).to_runtime_dict()["replay_only"] is True
+    with pytest.raises(ProfileError, match="cannot enable both"):
+        RecoveryStateSearchConfig(
+            enabled=True,
+            plan_only=True,
+            replay_only=True,
+            corpus=ChainCorpusConfig(path="records.yaml"),
+        )
+    with pytest.raises(ProfileError, match="requires shard_count 1"):
+        RecoveryStateSearchConfig(
+            enabled=True,
+            replay_only=True,
+            shard_count=2,
+            corpus=ChainCorpusConfig(path="records.yaml"),
+        )
+
+
 def test_corpus_replay_completeness_policies_name_entry_ids() -> None:
     summary = corpus_summary([])
     records = [
@@ -1980,6 +2076,147 @@ def test_exact_replay_adds_stability_hints_without_replacing_recorded_index():
         "call_chain_occurrence_hint"
     ]
     assert corpus_history_refusals(base, updated, [record]) == []
+
+
+def test_replay_only_refreshes_all_exact_keys_without_changing_entry_id():
+    observed = key_chain(function="stable", indices=(4, 9, 15))
+    legacy = [
+        {
+            field: value
+            for field, value in key.items()
+            if field not in {
+                "group_size_hint", "call_chain_occurrence_hint"
+            }
+        }
+        for key in observed
+    ]
+    existing = corpus_entry(legacy)
+    base = dict(empty_corpus(), entries=[existing])
+    replay = row(observed, outcome="success", entry=existing["id"])
+    record = {
+        "entry_id": existing["id"],
+        "status": "replayed",
+        "resolved_keys": observed,
+        "resolutions": [
+            {"status": "exact", "observed_key": key} for key in observed
+        ],
+    }
+
+    updated, summary = update_corpus(
+        base, [replay], [record], exact_replay_keys_only=True
+    )
+
+    assert [entry["id"] for entry in updated["entries"]] == [existing["id"]]
+    assert len(updated["entries"]) == len(base["entries"])
+    for recorded, current in zip(updated["entries"][0]["keys"], observed):
+        assert recorded["group_size_hint"] == current["group_size_hint"]
+        assert recorded["call_chain_occurrence_hint"] == current[
+            "call_chain_occurrence_hint"
+        ]
+    assert summary["entries"][0]["entry_id"] == existing["id"]
+    assert corpus_history_refusals(base, updated, [record]) == []
+
+    replay_again = row(
+        observed, outcome="success", entry=updated["entries"][0]["id"]
+    )
+    updated_again, _ = update_corpus(
+        updated,
+        [replay_again],
+        [record],
+        exact_replay_keys_only=True,
+    )
+    assert updated_again["entries"][0]["keys"] == updated["entries"][0]["keys"]
+
+
+def test_replay_only_keeps_non_exact_keys_and_reports_resolution():
+    original = key_chain(function="old_caller", indices=(2,))
+    observed = key_chain(function="new_caller", indices=(2,))
+    existing = corpus_entry(original)
+    base = dict(empty_corpus(), entries=[existing])
+    replay = row(observed, outcome="success", entry=existing["id"])
+    resolutions = [{
+        "status": "approximate",
+        "differences": ["call_chain"],
+        "observed_key": observed[0],
+    }]
+    record = {
+        "entry_id": existing["id"],
+        "status": "replayed",
+        "resolved_keys": observed,
+        "resolutions": resolutions,
+    }
+
+    updated, summary = update_corpus(
+        base, [replay], [record], exact_replay_keys_only=True
+    )
+
+    assert updated["entries"][0]["id"] == existing["id"]
+    assert updated["entries"][0]["keys"] == original
+    assert updated["entries"][0]["last_resolution"] == resolutions
+    assert summary["entries"][0]["resolutions"] == resolutions
+
+
+def test_refreshed_key_reports_removed_caller_not_found_and_can_be_superseded():
+    recorded_trace = _same_target_keys(["removed_caller", "other_caller"])
+    legacy_key = {
+        field: value
+        for field, value in recorded_trace[0].items()
+        if field not in {"group_size_hint", "call_chain_occurrence_hint"}
+    }
+    source = corpus_entry([legacy_key], purposes=["seed"])
+    base = dict(empty_corpus(), entries=[source])
+    replay = row(recorded_trace[:1], outcome="success", entry=source["id"])
+    exact_record = {
+        "entry_id": source["id"],
+        "status": "replayed",
+        "resolved_keys": recorded_trace[:1],
+        "resolutions": [{
+            "status": "exact", "observed_key": recorded_trace[0]
+        }],
+    }
+    refreshed, _ = update_corpus(
+        base, [replay], [exact_record], exact_replay_keys_only=True
+    )
+    refreshed_key = refreshed["entries"][0]["keys"][0]
+
+    current_trace = _same_target_keys(["other_caller"])
+    resolution = TraceKeys(current_trace).resolve(refreshed_key)
+    assert resolution["status"] == "not_found"
+    missing_record = {
+        "entry_id": source["id"],
+        "status": "not_found",
+        "key": refreshed_key,
+        "resolutions": [{
+            key: value for key, value in resolution.items() if key != "observed"
+        }],
+    }
+    missing, _ = update_corpus(refreshed, [], [missing_record])
+    replacement = key_chain(function="replacement", indices=(3,))
+
+    superseded, _ = supersede_corpus_entry(
+        missing,
+        source["id"],
+        replacement,
+        reason="the recorded caller was removed",
+    )
+
+    assert superseded["entries"][0]["id"] == entry_id(replacement)
+    assert superseded["retired"][0]["superseded_by"] == entry_id(replacement)
+
+
+def test_supersede_without_hints_names_replay_only_refresh():
+    legacy = key_chain(function="old", indices=(2,))
+    for field in ("group_size_hint", "call_chain_occurrence_hint"):
+        legacy[0].pop(field)
+    source = corpus_entry(legacy, purposes=["seed"])
+
+    with pytest.raises(ChainCorpusError, match=r"state_search\.replay_only: true"):
+        supersede_corpus_entry(
+            dict(empty_corpus(), entries=[source]),
+            source["id"],
+            key_chain(function="new", indices=(3,)),
+            reason="manual replacement",
+        )
 
 
 def test_protected_keyed_entry_can_be_superseded_with_history_preserved():

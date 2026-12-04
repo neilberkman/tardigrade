@@ -25898,6 +25898,7 @@ def run_recovery_state_search():
         cross_check_every=int(phase2_state_search.get('cross_check_every', 100)),
         cross_check=cross_check,
         plan_only=phase2_state_search.get('plan_only', False),
+        replay_only=phase2_state_search.get('replay_only', False),
         order=str(
             phase2_state_search.get('order', 'breadth_first')
             or 'breadth_first'
@@ -25912,10 +25913,12 @@ def run_recovery_state_search():
         bootloader_region=_ss_bootloader_region,
         corpus_entries=(chain_corpus or {}).get('entries') or (),
         corpus_configured=chain_corpus is not None,
-        corpus_replay_max_entries=int(
-            ((chain_corpus or {}).get('config') or {}).get(
+        corpus_replay_max_entries=(
+            len((chain_corpus or {}).get('entries') or ())
+            if phase2_state_search.get('replay_only', False)
+            else int(((chain_corpus or {}).get('config') or {}).get(
                 'replay_max_entries', 0
-            )
+            ))
         ),
         corpus_replay_max_wall_time_s=(
             ((chain_corpus or {}).get('config') or {}).get(
@@ -25949,7 +25952,7 @@ def run_recovery_state_search():
         cadence.saved(started, clock(), booted if recurring else None)
 
     def save_progress(elapsed_s):
-        if not checkpoint_path or explorer.plan_only:
+        if not checkpoint_path or explorer.plan_only or explorer.replay_only:
             return
         now = clock()
         if not cadence.due(now, len(explorer.results)):
@@ -25959,7 +25962,7 @@ def run_recovery_state_search():
         if checkpoint is not None:
             write_snapshot(checkpoint, elapsed_s, now)
 
-    if checkpoint_path and not explorer.plan_only:
+    if checkpoint_path and not explorer.plan_only and not explorer.replay_only:
         from System.Reflection import Assembly, AssemblyInformationalVersionAttribute
         inputs = dict(phase2_state_search['checkpoint_inputs'])
         assembly = Assembly.GetEntryAssembly()
@@ -25994,7 +25997,10 @@ def run_recovery_state_search():
     coverage_parity_required = bool(
         isinstance(coverage_cfg, dict) and coverage_cfg.get('enabled')
     )
-    if coverage_parity_required:
+    if explorer.replay_only:
+        samples = 0
+        coverage_parity_required = False
+    elif coverage_parity_required:
         samples = max(1, samples)
     if explorer.plan_only:
         samples = max(1, samples)
@@ -26049,7 +26055,7 @@ def run_recovery_state_search():
         summary['recovery_coverage_mechanism_selection'] = coverage_selection
     checkpoint = None
     assemble_s = 0.0
-    if checkpoint_path and not explorer.plan_only:
+    if checkpoint_path and not explorer.plan_only and not explorer.replay_only:
         begin_work('checkpoint')
         assemble_started = clock()
         checkpoint = explorer.checkpoint(inputs, compact_traces=True)
@@ -26058,7 +26064,7 @@ def run_recovery_state_search():
         assemble_s = clock() - assemble_started
     begin_work('report')
     explorer.compare_boot_snapshots()
-    if checkpoint_path and not explorer.plan_only:
+    if checkpoint_path and not explorer.plan_only and not explorer.replay_only:
         if checkpoint is not None:
             begin_work('checkpoint')
             write_started = clock() - assemble_s
@@ -26086,6 +26092,20 @@ def run_recovery_state_search():
             # Reusing the report path replaces an old continuation atomically.
             _write_state_search_json(checkpoint_path, {'version': 1, 'final': True})
         summary['checkpoint_saves'] = cadence.report()
+    if not results and explorer.replay_only:
+        # Carry a replay report even when every entry missed its first cut.
+        # The marker is excluded from corpus discovery and makes the absence
+        # visible to ordinary campaign completeness accounting.
+        results.append({
+            'fault_at': 0,
+            'fault_requested': 0,
+            'fault_type': 'rs',
+            'fault_injected': False,
+            'boot_outcome': 'skipped',
+            'skip_reason': 'corpus_replay_only_no_boots',
+            'corpus_replay_step': True,
+            'signals': {},
+        })
     if not results and summary['stopped_reason'] == 'max_wall_time_s':
         # Preserve a zero-boot stop through the dynamic batch protocol.
         results.append({'fault_at': 0, 'fault_requested': 0, 'fault_type': 'rs',

@@ -1317,6 +1317,7 @@ class RecoveryStateExplorer(object):
         cross_check_every=0,
         cross_check=None,
         plan_only=False,
+        replay_only=False,
         order="breadth_first",
         max_boots_without_new_coverage=None,
         coverage_for_result=None,
@@ -1390,7 +1391,17 @@ class RecoveryStateExplorer(object):
         self.cross_check_every = int(cross_check_every)
         self.cross_check = cross_check
         self._boot_times = []
-        self.plan_only = plan_only
+        self.plan_only = bool(plan_only)
+        self.replay_only = bool(replay_only)
+        if self.plan_only and self.replay_only:
+            raise RecoverySearchError(
+                "plan_only and replay_only cannot both be enabled"
+            )
+        # A replay-only run will never explore replayed states. Do not retain
+        # their snapshots or enqueue their traces in the frontier caches.
+        self._reuse_corpus_states = bool(
+            self._reuse_corpus_states and not self.replay_only
+        )
         self.budget = SearchBudget(max_new_states, max_wall_time_s, clock)
         self._seen = {}
         self._booted_states = {}
@@ -1456,6 +1467,7 @@ class RecoveryStateExplorer(object):
         self.results = []
         self.summary = {
             "order": self.order,
+            "replay_only": self.replay_only,
             "max_boots_without_new_coverage": self.max_boots_without_new_coverage,
             "first_cuts_selected": len(self.first_cuts),
             "first_cut_programs_selected": sum(
@@ -3663,7 +3675,7 @@ class RecoveryStateExplorer(object):
         which case they stay ``CompactTrace`` objects for a writer that
         expands one trace at a time.
         """
-        if self.plan_only or (not self._pending and not self._frames):
+        if self.plan_only or self.replay_only or (not self._pending and not self._frames):
             return None
         snapshots = SnapshotWriter()
         visits = [[parent, index, snapshots.reference(state)]
@@ -3707,8 +3719,11 @@ class RecoveryStateExplorer(object):
         return data
 
     def restore(self, checkpoint, inputs):
-        if self.plan_only:
-            raise RecoverySearchError("plan_only cannot resume a state search checkpoint")
+        if self.plan_only or self.replay_only:
+            mode = "plan_only" if self.plan_only else "replay_only"
+            raise RecoverySearchError(
+                "{} cannot resume a state search checkpoint".format(mode)
+            )
         partition = checkpoint.get("shard", {})
         for field, default in (("shard_index", 0), ("shard_count", 1)):
             if partition.get(field, default) != getattr(self, field, default):
@@ -3985,8 +4000,8 @@ class RecoveryStateExplorer(object):
         if not preflight_exhausted:
             self._replay_corpus()
         selected = set(self.first_cuts)
-        reason = "complete"
-        while self._pending or self._frames:
+        reason = "replay_complete" if self.replay_only else "complete"
+        while not self.replay_only and (self._pending or self._frames):
             if preflight_exhausted or self.budget.wall_expired():
                 reason = "max_wall_time_s"
                 break
@@ -4056,9 +4071,20 @@ class RecoveryStateExplorer(object):
             - int(self._corpus_prior_states_booted)
             - (int(summary["corpus"].get("replay_boots", 0)) if self._reuse_corpus_states else 0),
         )
-        results, omitted_count = self._project_omitted_frontier(reason, selected, summary)
-        summary["first_cut_traces"] = rows if self.plan_only else self._first_cut_traces(results)
-        summary["complete"] = reason in ("complete", "plan_complete")
+        if self.replay_only:
+            results, omitted_count = list(self.results), 0
+        else:
+            results, omitted_count = self._project_omitted_frontier(
+                reason, selected, summary
+            )
+        summary["first_cut_traces"] = (
+            rows
+            if self.plan_only
+            else ([] if self.replay_only else self._first_cut_traces(results))
+        )
+        summary["complete"] = reason in (
+            "complete", "plan_complete", "replay_complete"
+        )
         if reason == "max_wall_time_s":
             summary["states_excluded_by_wall_time"] = omitted_count
             summary["unexpanded_states_at_wall_time"] = len(self._frames)

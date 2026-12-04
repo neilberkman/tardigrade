@@ -294,6 +294,18 @@ def supersede_corpus_entry(
     )
     eligible = bool(source.get("not_found_runs")) or eligible_resolution
     if not eligible and not force:
+        missing_stability_hints = any(
+            "group_size_hint" not in key
+            or "call_chain_occurrence_hint" not in key
+            for key in source["keys"]
+        )
+        if missing_stability_hints:
+            raise ChainCorpusError(
+                "entry {} has keys without stability hints and no eligible latest "
+                "replay; set state_search.replay_only: true and replay the corpus "
+                "on its recorded firmware before changing that firmware, or use "
+                "--force with an auditable reason".format(source_id)
+            )
         raise ChainCorpusError(
             "entry {} has no latest not-found or occurrence-change replay; "
             "use --force with an auditable reason".format(source_id)
@@ -763,7 +775,8 @@ def _completed_replay_keys(
 def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                   replay_records: Sequence[Mapping[str, Any]], *, expected_outcome: str = "success",
                   retain_not_found_runs: int = 3, max_entries: int = 1000,
-                  refuse_protected_overflow: bool = True) -> tuple[Dict[str, Any], Dict[str, Any]]:
+                  refuse_protected_overflow: bool = True,
+                  exact_replay_keys_only: bool = False) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """Apply replay results and discoveries to a corpus.
 
     Base entries whose purposes include ``seed`` or ``boundary`` are kept
@@ -830,6 +843,15 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         resolved_keys = _completed_replay_keys(
             record, _entry_cut_count(committed_entry)
         )
+        if exact_replay_keys_only and resolved_keys and any(
+            not isinstance(resolution, Mapping)
+            or resolution.get("status") != "exact"
+            for resolution in resolutions
+        ):
+            # Replay-only refreshes may record approximate outcomes, but they
+            # must never move a committed cut while trying to add stability
+            # hints. A later ordinary search can still re-key that evidence.
+            resolved_keys = None
         target_id = entry_id(resolved_keys) if resolved_keys else entry_id_value
         recorded_entry = (
             committed_active.get(target_id) or retired_history.get(target_id)
