@@ -3261,14 +3261,17 @@ basic blocks, and optional DWARF source lines at profile load time:
   `PT_LOAD` segments are discarded. The scope reports discarded symbol and
   line-span counts under `dropped_out_of_code`, preventing linker tombstones
   from placing hooks in unrelated memory.
-- **Source-file queries (`source_files`)**: Requires `bootloader.elf` with DWARF
+- **Source-file queries (`source_files`)**: Requires the symbol source with DWARF
   `.debug_line` information (refused if `.debug_line` is absent). DWARF file
   paths are normalized with forward slashes relative to the repository root or
-  ELF directory when inside them (or basename for external absolute paths).
+  ELF directory when inside them (or basename for external absolute paths), and
+  each line span also retains its full path from the DWARF compilation and
+  include directories.
   Queries containing `*`, `?`, or `[` match via `fnmatchcase` against the
-  normalized path or its basename; literal queries match the exact normalized
-  path, exact basename, or a `/<query>` path suffix. Every query must match at
-  least one DWARF line span.
+  normalized path, full path, or basename; literal queries match the exact
+  normalized path, exact basename, or a boundary-aligned suffix of the full
+  path. Every query must match at least one DWARF line span. The resolved scope
+  records the full paths selected by each query under `matched_source_files`.
 - **Address ranges (`address_ranges`)**: Each `{start, end}` mapping (inclusive)
   is aligned to Thumb halfwords as the half-open interval
   `[start & ~1, max((start & ~1) + 2, (end + 2) & ~1))`. `bootloader.elf` is

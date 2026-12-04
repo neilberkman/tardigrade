@@ -173,6 +173,85 @@ def test_inline_ranges_and_tombstone_lines_are_bounded_to_code_segments(
     assert file_scope["dropped_out_of_code"]["total"] > 0
 
 
+def test_source_queries_distinguish_same_basename_by_full_dwarf_path(tmp_path: Path):
+    compiler = shutil.which("arm-none-eabi-gcc")
+    if compiler is None:
+        pytest.skip("arm-none-eabi-gcc is not installed")
+    (tmp_path / "net").mkdir()
+    (tmp_path / "store").mkdir()
+    (tmp_path / "net/util.c").write_text(
+        "__attribute__((noinline)) unsigned net_util(unsigned x) { return x + 1; }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "store/util.c").write_text(
+        "__attribute__((noinline)) unsigned store_util(unsigned x) { return x + 2; }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "main.c").write_text(
+        "typedef void (*handler_t)(void);\n"
+        "unsigned net_util(unsigned); unsigned store_util(unsigned);\n"
+        "volatile unsigned sink;\n"
+        "void Reset_Handler(void) { sink = net_util(1) + store_util(2); for (;;) {} }\n"
+        "__attribute__((section(\".isr_vector\"))) handler_t vector_table[] = {\n"
+        "  (handler_t)0x20002000, Reset_Handler\n};\n",
+        encoding="utf-8",
+    )
+    elf = tmp_path / "duplicate_sources.elf"
+    subprocess.run(
+        [
+            compiler,
+            "-mcpu=cortex-m0plus",
+            "-mthumb",
+            "-O0",
+            "-g",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-nostdlib",
+            "-fdebug-prefix-map={}=/build/src".format(tmp_path),
+            "-T",
+            str(ROOT / "examples/recovery_boot_path_parity/linker.ld"),
+            "-o",
+            str(elf),
+            "net/util.c",
+            "store/util.c",
+            "main.c",
+        ],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    # Exercise the ELF-directory sibling substitution without losing the
+    # distinct directory recorded in each line-table entry.
+    (tmp_path / "util.c").write_text("/* local source cache */\n", encoding="utf-8")
+
+    store_scope = build_recovery_coverage_scope(
+        elf, source_files=["store/util.c"]
+    )
+    net_scope = build_recovery_coverage_scope(elf, source_files=["net/util.c"])
+    all_scope = build_recovery_coverage_scope(elf, source_files=["util.c"])
+    suffix_scope = build_recovery_coverage_scope(
+        elf, source_files=["src/store/util.c"]
+    )
+
+    assert store_scope["matched_source_files"] == {
+        "store/util.c": ["/build/src/store/util.c"]
+    }
+    assert net_scope["matched_source_files"] == {
+        "net/util.c": ["/build/src/net/util.c"]
+    }
+    assert all_scope["matched_source_files"] == {
+        "util.c": ["/build/src/net/util.c", "/build/src/store/util.c"]
+    }
+    assert suffix_scope["matched_source_files"] == {
+        "src/store/util.c": ["/build/src/store/util.c"]
+    }
+    assert store_scope["active_intervals"] != net_scope["active_intervals"]
+    assert all("full_file" in line for line in all_scope["lines"])
+    with pytest.raises(RecoveryCoverageError, match="no DWARF line table entries"):
+        build_recovery_coverage_scope(elf, source_files=["tore/util.c"])
+
+
 def test_build_scope_refuses_unknown_function_and_empty_configuration():
     with pytest.raises(
         RecoveryCoverageError,

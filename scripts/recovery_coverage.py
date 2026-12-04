@@ -137,7 +137,7 @@ def _normalize_source_path(path_text, repo_root=None, elf_dir=None):
     return raw
 
 
-def _match_source_file_query(query, candidate_path):
+def _match_source_file_query(query, candidate_path, full_path=None):
     query_norm = str(query).replace("\\", "/").strip()
     while query_norm.startswith("./"):
         query_norm = query_norm[2:]
@@ -145,13 +145,20 @@ def _match_source_file_query(query, candidate_path):
     while cand_norm.startswith("./"):
         cand_norm = cand_norm[2:]
     cand_base = os.path.basename(cand_norm)
+    full_norm = str(full_path or "").replace("\\", "/").strip()
+    while full_norm.startswith("./"):
+        full_norm = full_norm[2:]
     if _is_glob(query_norm):
-        return fnmatch.fnmatchcase(cand_norm, query_norm) or fnmatch.fnmatchcase(
-            cand_base, query_norm
+        return (
+            fnmatch.fnmatchcase(cand_norm, query_norm)
+            or fnmatch.fnmatchcase(cand_base, query_norm)
+            or bool(full_norm and fnmatch.fnmatchcase(full_norm, query_norm))
         )
     if cand_norm == query_norm or cand_base == query_norm:
         return True
     if cand_norm.endswith("/" + query_norm):
+        return True
+    if full_norm == query_norm or full_norm.endswith("/" + query_norm):
         return True
     return False
 
@@ -464,15 +471,20 @@ def _extract_elf_functions_and_lines(elf_path, repo_root=None):
                             if folder and not os.path.isabs(name_text)
                             else name_text
                         )
-                        if not os.path.isfile(combined):
+                        dwarf_path = os.path.normpath(combined).replace("\\", "/")
+                        normalized_source = combined
+                        if not os.path.isfile(normalized_source):
                             sibling = os.path.join(elf_dir, os.path.basename(name_text))
                             if os.path.isfile(sibling):
-                                combined = sibling
+                                normalized_source = sibling
                         normalized = _normalize_source_path(
-                            combined, repo_root=repo_root, elf_dir=elf_dir
+                            normalized_source, repo_root=repo_root, elf_dir=elf_dir
                         )
-                        file_cache[file_id] = normalized
-                        return normalized
+                        file_cache[file_id] = {
+                            "file": normalized,
+                            "full_file": dwarf_path,
+                        }
+                        return file_cache[file_id]
 
                     previous = None
                     for entry in program.get_entries():
@@ -494,11 +506,13 @@ def _extract_elf_functions_and_lines(elf_path, repo_root=None):
                                 if not clipped_ranges:
                                     dropped_line_spans += 1
                                 for clipped_start, clipped_end in clipped_ranges:
+                                    source_file = resolve_file(previous.file)
                                     line_spans.append(
                                         {
                                             "start": clipped_start,
                                             "end": clipped_end,
-                                            "file": resolve_file(previous.file),
+                                            "file": source_file["file"],
+                                            "full_file": source_file["full_file"],
                                             "line": int(previous.line),
                                         }
                                     )
@@ -1003,14 +1017,19 @@ def build_recovery_coverage_scope(
                 selected_intervals.append((fn["start"], fn["end"]))
 
     matched_source_files = set()
+    source_file_matches = {}
     for query in source_queries:
         matched_spans = [
             span
             for span in line_spans
-            if _match_source_file_query(query, span["file"])
+            if _match_source_file_query(
+                query, span["file"], span.get("full_file")
+            )
         ]
         if not matched_spans:
-            available_files = sorted(set(span["file"] for span in line_spans))
+            available_files = sorted(
+                set(span.get("full_file") or span["file"] for span in line_spans)
+            )
             raise RecoveryCoverageError(
                 "recovery_coverage.source_files: no DWARF line table entries matching {!r} in {}. "
                 "Available source files: {}".format(
@@ -1020,8 +1039,13 @@ def build_recovery_coverage_scope(
                 )
             )
         for span in matched_spans:
-            matched_source_files.add(span["file"])
+            matched_source_files.add(
+                (span["file"], span.get("full_file") or span["file"])
+            )
             selected_intervals.append((span["start"], span["end"]))
+        source_file_matches[query] = sorted(
+            set(span.get("full_file") or span["file"] for span in matched_spans)
+        )
 
     for item in normalized_ranges:
         start = int(item["start"]) & ~1
@@ -1129,18 +1153,26 @@ def build_recovery_coverage_scope(
         line_map = {}
         for span in line_spans:
             if source_queries and not (function_queries or normalized_ranges):
-                if span["file"] not in matched_source_files:
+                if (
+                    span["file"],
+                    span.get("full_file") or span["file"],
+                ) not in matched_source_files:
                     continue
             clipped = _clip_to_intervals(
                 span["start"], span["end"], active_intervals
             )
             if not clipped:
                 continue
-            key = (span["file"], int(span["line"]))
+            key = (
+                span["file"],
+                span.get("full_file") or span["file"],
+                int(span["line"]),
+            )
             entry = line_map.get(key)
             if entry is None:
                 entry = {
                     "file": span["file"],
+                    "full_file": span.get("full_file") or span["file"],
                     "line": int(span["line"]),
                     "spans": [],
                     "probe_pcs": set(),
@@ -1155,7 +1187,10 @@ def build_recovery_coverage_scope(
                         for fn_id in bb.get("functions") or ():
                             entry["functions"].add(fn_id)
 
-        for (file_name, line_no), entry in sorted(line_map.items()):
+        source_id_counts = {}
+        for file_name, full_file, _line_no in line_map:
+            source_id_counts.setdefault(file_name, set()).add(full_file)
+        for (file_name, full_file, line_no), entry in sorted(line_map.items()):
             pcs = sorted(entry["probe_pcs"])
             if not pcs:
                 continue
@@ -1164,8 +1199,16 @@ def build_recovery_coverage_scope(
             max_addr = max(e for _s, e in entry["spans"])
             scope_lines.append(
                 {
-                    "id": "{}:{}".format(file_name, line_no),
+                    "id": "{}:{}".format(
+                        (
+                            full_file
+                            if len(source_id_counts.get(file_name, ())) > 1
+                            else file_name
+                        ),
+                        line_no,
+                    ),
                     "file": file_name,
+                    "full_file": full_file,
                     "line": int(line_no),
                     "function": fn_names[0] if fn_names else None,
                     "functions": fn_names,
@@ -1203,6 +1246,7 @@ def build_recovery_coverage_scope(
         "configured_functions": function_queries,
         "function_match": function_match,
         "configured_source_files": source_queries,
+        "matched_source_files": source_file_matches,
         "configured_address_ranges": [
             {"start": _fmt_u32(item["start"]), "end": _fmt_u32(item["end"])}
             for item in normalized_ranges
