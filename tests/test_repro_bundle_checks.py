@@ -437,6 +437,176 @@ def test_bundle_carries_recovery_setup_and_boot_cycle_hook(tmp_path):
     ) == [0x10000014]
 
 
+def test_bundle_uses_the_audits_resolved_auto_volatile_regions(tmp_path):
+    profile = _write_profile(
+        tmp_path,
+        "memory:\n"
+        "  volatile_regions: auto\n",
+    )
+    resolved = [
+        {
+            "name": "sram",
+            "base": 0x20000000,
+            "size": 0x1000,
+            "source": "memory.sram",
+        },
+        {
+            "name": "auto:scratch@0x21000000",
+            "base": 0x21000000,
+            "size": 0x80,
+            "source": "auto",
+        },
+    ]
+    report, state_id = _write_report(
+        tmp_path,
+        profile,
+        row_overrides={"resolved_volatile_regions": resolved},
+    )
+    bundle = tmp_path / "bundle"
+
+    export_reproducer(
+        report=report, state=state_id[:12], output=bundle, repo_root=ROOT
+    )
+
+    recovery = json.loads(
+        (bundle / "state/persistent_state.json").read_text(encoding="utf-8")
+    )["recovery_config"]
+    assert recovery["volatile_regions_auto"] is False
+    assert recovery["volatile_regions"] == [
+        {**region, "base": "0x{:08X}".format(region["base"])}
+        for region in resolved
+    ]
+
+
+def test_bundle_falls_back_to_runtime_auto_volatile_discovery(tmp_path):
+    profile_path = _write_profile(
+        tmp_path,
+        "memory:\n"
+        "  volatile_regions: auto\n",
+    )
+    report, state_id = _write_report(tmp_path, profile_path)
+    bundle = tmp_path / "bundle"
+
+    export_reproducer(
+        report=report, state=state_id[:12], output=bundle, repo_root=ROOT
+    )
+
+    recovery = json.loads(
+        (bundle / "state/persistent_state.json").read_text(encoding="utf-8")
+    )["recovery_config"]
+    profile = load_profile(profile_path)
+    assert recovery["volatile_regions_auto"] is True
+    assert recovery["volatile_regions"][0] == {
+        "name": "sram",
+        "base": "0x{:08X}".format(profile.memory.sram_start),
+        "size": profile.memory.sram_end - profile.memory.sram_start,
+        "source": "memory.sram",
+    }
+    assert recovery["volatile_auto_exclusions"]
+
+
+def test_bundle_stages_runtime_imports_and_explicit_support_tree(tmp_path):
+    (tmp_path / "framing.py").write_text("FRAME = 'aa'\n", encoding="utf-8")
+    (tmp_path / "pacer.py").write_text(
+        "import framing\n"
+        "def queue(*args): return framing.FRAME\n"
+        "def queue_repeat(*args): return framing.FRAME\n",
+        encoding="utf-8",
+    )
+    support = tmp_path / "support"
+    support.mkdir()
+    (support / "extra.py").write_text("VALUE = 7\n", encoding="utf-8")
+    (tmp_path / "recovery_setup.resc").write_text(
+        'python "import pacer; pacer.queue(stimulus, setup_args)"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "next_boot.py").write_text(
+        "from pacer import queue_repeat\n"
+        "import os, sys\n"
+        "sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'support'))\n"
+        "import extra\n"
+        "assert queue_repeat() == 'aa' and extra.VALUE == 7\n",
+        encoding="utf-8",
+    )
+    profile = _write_profile(
+        tmp_path,
+        "setup_script: recovery_setup.resc\n"
+        "bundle_support_files: [support]\n"
+        "fault_sweep:\n"
+        "  boot_cycles: 2\n"
+        "  boot_cycle_hook: next_boot.py\n",
+    )
+    report, state_id = _write_report(tmp_path, profile)
+    bundle = tmp_path / "bundle"
+
+    export_reproducer(
+        report=report, state=state_id[:12], output=bundle, repo_root=ROOT
+    )
+
+    meta = json.loads(
+        (bundle / "state/persistent_state.json").read_text(encoding="utf-8")
+    )
+    expected = [
+        "hooks/framing.py",
+        "hooks/next_boot.py",
+        "hooks/pacer.py",
+        "hooks/recovery_setup.resc",
+        "hooks/support/extra.py",
+    ]
+    assert meta["bundle_manifest"]["runtime_files"] == expected
+    assert all((bundle / relative).is_file() for relative in expected)
+    run = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import runpy,sys; sys.path.insert(0, {!r}); runpy.run_path({!r})".format(
+                str(bundle / "hooks"), str(bundle / "hooks/next_boot.py")
+            ),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stdout
+
+
+def test_bundle_without_declared_dynamic_import_reports_the_missing_module(tmp_path):
+    support = tmp_path / "support"
+    support.mkdir()
+    (support / "extra.py").write_text("VALUE = 7\n", encoding="utf-8")
+    (tmp_path / "next_boot.py").write_text(
+        "import os, sys\n"
+        "sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'support'))\n"
+        "import extra\n",
+        encoding="utf-8",
+    )
+    profile = _write_profile(
+        tmp_path,
+        "fault_sweep:\n"
+        "  boot_cycles: 2\n"
+        "  boot_cycle_hook: next_boot.py\n",
+    )
+    report, state_id = _write_report(tmp_path, profile)
+    bundle = tmp_path / "bundle"
+    export_reproducer(
+        report=report, state=state_id[:12], output=bundle, repo_root=ROOT
+    )
+
+    run = subprocess.run(
+        [sys.executable, "-I", str(bundle / "hooks/next_boot.py")],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode != 0
+    assert "No module named 'extra'" in run.stdout
+
+
 def test_a_row_whose_boot_cycles_all_left_the_same_state_is_checked(tmp_path):
     profile = _write_profile(tmp_path)
     cycles = [{"cycle": index, "boot_outcome": "success", "boot_slot": "exec",

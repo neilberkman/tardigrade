@@ -2326,6 +2326,7 @@ class ComponentConfig:
             ),
             setup_args=parent.setup_args,
             stimulus_frames=parent.stimulus_frames,
+            bundle_support_files=parent.bundle_support_files,
         )
         resolved.auto_update_trigger = bool(
             getattr(parent, "auto_update_trigger", False)
@@ -4421,6 +4422,7 @@ class ProfileConfig:
         driver_functions: Optional[List[str]] = None,
         setup_args: Optional[Dict[str, Any]] = None,
         stimulus_frames: Optional[List[Dict[str, Any]]] = None,
+        bundle_support_files: Optional[List[str]] = None,
 
     ) -> None:
         self.schema_version = schema_version
@@ -4447,6 +4449,7 @@ class ProfileConfig:
         self.stimulus_frames: List[Dict[str, Any]] = [
             dict(item) for item in (stimulus_frames or [])
         ]
+        self.bundle_support_files: List[str] = list(bundle_support_files or [])
         self.extra_peripherals = extra_peripherals or []
         self.success_criteria = success_criteria
         self.fault_sweep = fault_sweep
@@ -4714,6 +4717,7 @@ class ProfileConfig:
             driver_functions=list(getattr(self, "driver_functions", ()) or ()),
             setup_args=self.setup_args,
             stimulus_frames=self.stimulus_frames,
+            bundle_support_files=self.bundle_support_files,
 
         )
         if state.update_trigger is not None and state.pre_boot_state is None:
@@ -12541,7 +12545,7 @@ _STRICT_TOP_LEVEL_KEYS = frozenset(
     {
         "schema_version", "name", "description", "platform", "bootloader",
         "memory", "images", "pre_boot_state", "update_trigger", "setup_script",
-        "setup_args", "stimulus_frames",
+        "setup_args", "stimulus_frames", "bundle_support_files",
         "flash_backend", "nvm_controller", "otp_peripheral", "extra_peripherals",
         "state_probe", "success_criteria", "success_criteria_overrides",
         "fault_sweep", "update_sequence", "state_fuzzer", "security_policy",
@@ -13282,6 +13286,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
             _validate_strict_relative_path(data.get(field_name), field_name)
     _validate_strict_path_list(data.get("extra_peripherals"), "extra_peripherals")
     _validate_strict_path_list(data.get("invariant_providers"), "invariant_providers")
+    _validate_strict_path_list(data.get("bundle_support_files"), "bundle_support_files")
     if "invariant_config" in data and isinstance(data.get("invariant_config"), dict):
         if "success_implies_effect" in data["invariant_config"]:
             _validate_success_implies_effect_config(
@@ -13744,6 +13749,9 @@ def _load_profile(
     stimulus_frames = _parse_stimulus_frames(
         data.get("stimulus_frames"), "stimulus_frames"
     )
+    bundle_support_files = _parse_string_list_field(
+        data.get("bundle_support_files"), "bundle_support_files"
+    )
     flash_backend_raw = data.get("flash_backend")
     flash_backend: Optional[str] = str(flash_backend_raw) if flash_backend_raw is not None else None
 
@@ -14195,6 +14203,7 @@ def _load_profile(
         driver_functions=driver_functions,
         setup_args=setup_args,
         stimulus_frames=stimulus_frames,
+        bundle_support_files=bundle_support_files,
 
     )
     profile.auto_update_trigger = auto_update_trigger
