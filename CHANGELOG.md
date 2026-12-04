@@ -14,6 +14,21 @@ The format follows [common-changelog](https://common-changelog.org/).
   approximate keys remain unchanged and are reported. The mode is unsharded,
   skips checkpoint and determinism preflight work, and supersession errors now
   direct hint-less entries to the refresh step.
+- Setup scripts and state probes accept named profile parameters, so one
+  campaign can pass explicit runtime inputs through both stimulus and
+  persistent-state inspection without generated wrapper scripts.
+- Campaign expectations can validate exact point evidence, while guarded
+  corpus publication derives its limits and seeds from the profile, audits
+  history transitions, and publishes summaries before replacing a corpus.
+- Host stimulus supports boot-indexed handoffs across resets, and strict
+  completion evidence checks campaign accounting, corpus replay, and
+  unclassified findings before accepting a search.
+- Reference atomicity policies can select evidence independently for each
+  persistent path and report the exact path whose accepted state transition
+  was violated.
+- Recovery-chain keys carry group-size and per-call-chain occurrence hints;
+  protected entries can be superseded with audited history, and a newly found
+  failure can displace the lowest-priority passing boundary in a full corpus.
 - A weekly Zephyr settings-on-FCB current-head hunt builds the resolved
   upstream revision, explores all first cuts in `write_site` order across four
   low-concurrency call-context shards, and carries a guarded recovery-chain
@@ -266,6 +281,22 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Reproducer bundles preserve their analysis ELF, reset identity, and
+  selected state across relocation instead of silently falling back to the
+  boot image or a fresh reset context.
+- Corpus resolution and emitted checks honor the configured symbol source,
+  including a separate analysis ELF, rather than always consulting the
+  bootloader image.
+- Recovery-coverage source scopes preserve full DWARF paths, preventing files
+  with the same basename from being conflated.
+- Corpus symbol resolver commands accept and validate a source label, so
+  `symbols_elf` failures identify the artifact that actually supplied DWARF.
+- The complete-state-search gate falls back to `issue_points` when a profile
+  intentionally has no known-finding classes, while retaining strict
+  unclassified-finding checks when classified evidence exists.
+- Standalone reproducers stage active setup scripts, boot hooks, support files,
+  and resolved automatic volatile-memory regions, so their runtime setup
+  matches the original campaign after export.
 - First-cut coverage accounting credits unique equivalent one-cut chains from
   an evaluated generation-one boot without letting duplicate replay rows
   inflate coverage.
