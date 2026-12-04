@@ -90,8 +90,9 @@ bootloader:
 symbols_elf: app.elf
 ```
 
-Tardigrade then uses `app.elf` for chain-key naming, write-site naming,
-recovery-coverage symbols, DWARF and code bytes, and runtime symbol lookups.
+Tardigrade then uses `app.elf` for chain-key and corpus-replay naming,
+write-site naming, recovery-coverage symbols, DWARF and code bytes, failure
+explanations, flash-wear issuer attribution, and runtime symbol lookups.
 Runtime lookup checks `symbols_elf` first and then `bootloader.elf`. Recovery
 resets still reload only `bootloader.elf`, so interrupted slot contents are not
 overwritten. Omitting `symbols_elf` preserves the original behavior.
@@ -773,11 +774,13 @@ By default the comparison uses all bits in the selected width.
 #### Image-specific addresses and symbols
 
 Add `image` to a memory or config check when its address or expected value
-belongs to one build, or use `symbol` instead of `address` to resolve the
-address from the `.symtab` of the sibling `.elf` for each image in
-`allowed_images`. The digest of the booted slot selects the matched image, and
-Tardigrade evaluates only that image's checks alongside any unscoped fixed-address
-checks.
+belongs to one build. Without `allowed_images`, `symbol` resolves once from
+`symbols_elf` (falling back to `bootloader.elf`) and then behaves exactly like
+the equivalent fixed-address check: it needs neither image hashing nor execute
+mode. With `allowed_images`, symbol resolution keeps the per-image behavior:
+the address comes from each image's sibling `.elf`, the booted-slot digest
+selects the matched image, and Tardigrade evaluates only that image's checks
+alongside unscoped fixed-address checks.
 
 ```yaml
 success_criteria:
@@ -796,9 +799,9 @@ success_criteria:
 Which form to prefer:
 
 - **Prefer `symbol` without `image`** (`- {symbol: alive, op: nonzero}`) when
-  all allowed images define the same symbol with the same pass condition and
-  keep an unstripped `.elf` next to the binary (`old.elf` alongside `old.bin`),
-  so one line covers both builds and survives relinking.
+  a single symbol source defines the address, or when all allowed images define
+  the same symbol with the same pass condition and keep an unstripped `.elf`
+  next to the binary (`old.elf` alongside `old.bin`).
 - **Prefer per-image `image` checks** (`image` with `address` or `symbol`) when
   the expected value, width, mask, or operator differs per build (for example,
   version `1` in `exec` vs version `2` in `staging`), when only one build
@@ -806,10 +809,12 @@ Which form to prefer:
 - **Prefer an unscoped `address` check** only for a fixed register or a fixed
   shared-RAM ABI address that is identical in every allowed build.
 
-Scoping and symbol resolution require execute mode and distinct digests for the
-allowed images. Declare scoped or symbol checks in `success_criteria` or in an
-update phase's `success_criteria`. A fault-type override must keep image hashing
-enabled. If a boot lacks an allowed digest match, the image-specific checks are
+Image scoping and per-image symbol resolution require execute mode and distinct
+digests for the allowed images. A fault-type override must keep image hashing
+enabled only when the base criteria contain image-scoped checks. Unscoped
+symbol checks are resolved to an address while loading the profile, may also be
+used in fault-type overrides, and retain both the symbol and resolved address in
+the report. If a boot lacks an allowed digest match, image-specific checks are
 skipped and the boot cannot pass the content criteria.
 
 With scoped checks, observing slot execution starts polling the applicable

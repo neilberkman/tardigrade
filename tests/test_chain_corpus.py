@@ -40,7 +40,7 @@ from chain_corpus import (  # noqa: E402
 )
 from chain_keys import cut_keys, entry_id  # noqa: E402
 from chain_keys import TraceKeys  # noqa: E402
-from chain_corpus_symbols import OperationNames  # noqa: E402
+from chain_corpus_symbols import DwarfFunctions, OperationNames  # noqa: E402
 from profile_loader import (  # noqa: E402
     ChainCorpusConfig, ProfileError, RecoveryStateSearchConfig, load_profile,
 )
@@ -60,6 +60,54 @@ def test_corpus_uses_tool_helper_with_external_asset_root(tmp_path):
         assert Path(command[2]) == Path(profile.resolve_path(tmp_path, profile.bootloader_elf))
     finally:
         Path(encoded["CHAIN_CORPUS_FILE"]).unlink(missing_ok=True)
+
+
+def test_corpus_resolver_uses_symbols_elf_and_names_it_on_dwarf_refusal(tmp_path):
+    from audit_bootloader import _chain_corpus_context
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    symbols_elf = ROOT / "examples/recovery_coverage_parity/firmware.elf"
+    profile.symbols_elf = str(symbols_elf)
+    profile.fault_sweep.phase2_fault.state_search.shard_partition = "call_context"
+    variables = []
+    _chain_corpus_context(
+        SimpleNamespace(corpus=tmp_path / "corpus.yaml"),
+        profile,
+        ROOT,
+        variables,
+    )
+    encoded = dict(item.split(":", 1) for item in variables)
+    command = json.loads(base64.b64decode(encoded["CHAIN_CORPUS_SYMBOL_COMMAND_B64"]))
+    try:
+        assert command == [
+            sys.executable,
+            str(ROOT / "scripts/chain_corpus_symbols.py"),
+            str(symbols_elf),
+            "symbols_elf",
+        ]
+        state_search = json.loads(base64.b64decode(next(
+            value.split(":", 1)[1]
+            for value in profile.robot_vars(ROOT)
+            if value.startswith("PHASE2_STATE_SEARCH_B64:")
+        )))
+        assert state_search["chain_key_symbol_command"] == command
+    finally:
+        Path(encoded["CHAIN_CORPUS_FILE"]).unlink(missing_ok=True)
+
+    with pytest.raises(ValueError, match="symbols_elf"):
+        DwarfFunctions(
+            ROOT / "examples/nxboot_style/bootloader_nxboot_none.elf",
+            source_label="symbols_elf",
+        )
+
+
+def test_profile_symbol_source_falls_back_to_bootloader(tmp_path):
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    assert profile.symbol_source_path(tmp_path) == profile.resolve_path(
+        tmp_path, profile.bootloader_elf
+    )
+    profile.symbols_elf = str(ROOT / "examples/recovery_coverage_parity/firmware.elf")
+    assert profile.symbol_source_path(tmp_path) == profile.symbols_elf
 
 
 def test_large_corpus_is_passed_by_file_and_mounted_for_docker(tmp_path):

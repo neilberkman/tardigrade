@@ -1697,7 +1697,11 @@ def _resolve_target_from_checkpoint(
             explain_profile_recovery_failures(
                 booted_rows,
                 loaded_profile,
-                elf_path,
+                (
+                    Path(loaded_profile.symbol_source_path(repo_root))
+                    if loaded_profile.symbol_source_path(repo_root)
+                    else elf_path
+                ),
                 repo_root,
                 selected=row,
                 snapshot_for_row=snapshot_for_row,

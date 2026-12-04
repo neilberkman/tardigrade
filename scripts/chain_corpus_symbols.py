@@ -46,12 +46,20 @@ def _ranges(die, dwarf, cu_base):
 
 
 class DwarfFunctions:
-    def __init__(self, elf_path):
+    def __init__(self, elf_path, source_label="bootloader ELF"):
         changes = defaultdict(lambda: ([], []))
         with elf_path.open("rb") as stream:
             elf = ELFFile(stream)
             if not elf.has_dwarf_info(strict=True):
-                raise ValueError("chain corpus requires DWARF function information in the bootloader ELF")
+                if source_label == "bootloader ELF":
+                    raise ValueError(
+                        "chain corpus requires DWARF function information in the bootloader ELF"
+                    )
+                raise ValueError(
+                    "chain corpus requires DWARF function information in {} '{}'".format(
+                        source_label, elf_path
+                    )
+                )
             dwarf = elf.get_dwarf_info()
             for unit in dwarf.iter_CUs():
                 base = unit.get_top_DIE().attributes.get("DW_AT_low_pc")
@@ -68,7 +76,15 @@ class DwarfFunctions:
                             changes[start][1].append(record)
                             changes[end][0].append(record)
         if not changes:
-            raise ValueError("chain corpus requires DWARF function ranges in the bootloader ELF")
+            if source_label == "bootloader ELF":
+                raise ValueError(
+                    "chain corpus requires DWARF function ranges in the bootloader ELF"
+                )
+            raise ValueError(
+                "chain corpus requires DWARF function ranges in {} '{}'".format(
+                    source_label, elf_path
+                )
+            )
         self.starts = sorted(changes)
         self.names = []
         active = defaultdict(int)
@@ -88,8 +104,8 @@ class DwarfFunctions:
 
 
 class OperationNames:
-    def __init__(self, elf):
-        self.functions = DwarfFunctions(elf)
+    def __init__(self, elf, source_label="bootloader ELF"):
+        self.functions = DwarfFunctions(elf, source_label=source_label)
         self.locations = SourceLocations(elf, elf.parent)
 
     @lru_cache(maxsize=16384)
@@ -105,7 +121,10 @@ class OperationNames:
 
 def main():
     try:
-        source = OperationNames(Path(sys.argv[1]))
+        source = OperationNames(
+            Path(sys.argv[1]),
+            source_label=(sys.argv[2] if len(sys.argv) > 2 else "bootloader ELF"),
+        )
         print(json.dumps({"ready": True}), flush=True)
         for line in sys.stdin:
             operations = json.loads(line)

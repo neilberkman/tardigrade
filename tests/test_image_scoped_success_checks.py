@@ -249,6 +249,123 @@ def test_symbol_checks_resolve_per_allowed_image_and_evaluate(tmp_path):
     ]
 
 
+def _unscoped_symbol_profile(tmp_path: Path, *, symbols_elf=True, overrides=None):
+    (tmp_path / "old.bin").write_bytes(b"old")
+    (tmp_path / "new.bin").write_bytes(b"new")
+    raw = {
+        "schema_version": 1,
+        "name": "unscoped_symbol_checks",
+        "platform": "platforms/cortex_m0_self_update.repl",
+        "bootloader": {"elf": "boot.elf", "entry": 0},
+        "memory": {
+            "sram": {"start": 0x20000000, "end": 0x20008000},
+            "write_granularity": 4,
+            "slots": {
+                "exec": {"base": 0x10100000, "size": 0x1000},
+                "staging": {"base": 0x10101000, "size": 0x1000},
+            },
+        },
+        "images": {"exec": "old.bin", "staging": "new.bin"},
+        "success_criteria": {
+            "image_hash": False,
+            "memory_checks": [{"symbol": "alive", "op": "nonzero"}],
+            "config_checks": [{"symbol": "cfg_word", "nonzero": True}],
+        },
+        "fault_sweep": {"mode": "runtime", "evaluation_mode": "state"},
+    }
+    if symbols_elf:
+        raw["symbols_elf"] = "app.elf"
+    if overrides is not None:
+        raw["success_criteria_overrides"] = overrides
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return path
+
+
+def test_unscoped_symbol_checks_use_symbol_source_without_image_hashing(tmp_path):
+    _write_test_elf(tmp_path / "boot.elf", {"alive": 0x20001000, "cfg_word": 0x20001004})
+    _write_test_elf(tmp_path / "app.elf", {"alive": 0x20004000, "cfg_word": 0x20004004})
+
+    profile = load_profile(_unscoped_symbol_profile(tmp_path))
+
+    memory_check, = profile.success_criteria.memory_checks
+    config_check, = profile.success_criteria.config_checks
+    assert memory_check.address == 0x20004000
+    assert config_check.address == 0x20004004
+    assert memory_check.is_image_scoped is False
+    assert profile.success_criteria.has_image_scoped_checks is False
+    payload = json.loads(base64.b64decode(dict(
+        value.split(":", 1) for value in profile.robot_vars(ROOT)
+    )["SUCCESS_CHECKS_B64"]))
+    assert payload["memory_checks"][0] == {
+        "address": 0x20004000,
+        "symbol": "alive",
+        "expected_value": None,
+        "mask": 0xFFFFFFFF,
+        "op": "nonzero",
+    }
+    from success_checks import evaluate_success_checks, has_image_scoped_checks
+    assert has_image_scoped_checks(payload) is False
+
+    class Bus:
+        def ReadDoubleWord(self, address):
+            return {0x20004000: 1, 0x20004004: 1}[address]
+
+    symbol_result = evaluate_success_checks(payload, Bus(), int, hex)
+    fixed_payload = json.loads(json.dumps(payload))
+    for checks in (fixed_payload["memory_checks"], fixed_payload["config_checks"]):
+        for check in checks:
+            check.pop("symbol", None)
+    fixed_result = evaluate_success_checks(fixed_payload, Bus(), int, hex)
+    assert symbol_result["all_ok"] == fixed_result["all_ok"] is True
+    assert symbol_result["memory_checks"][0]["actual"] == (
+        fixed_result["memory_checks"][0]["actual"]
+    )
+    assert symbol_result["config_checks"][0]["actual"] == (
+        fixed_result["config_checks"][0]["actual"]
+    )
+
+
+def test_unscoped_symbol_check_falls_back_to_bootloader_and_resolves_overrides(tmp_path):
+    _write_test_elf(tmp_path / "boot.elf", {"alive": 0x20002000, "cfg_word": 0x20002004})
+    profile = load_profile(_unscoped_symbol_profile(
+        tmp_path,
+        symbols_elf=False,
+        overrides={
+            "power_loss": {
+                "memory_checks": [{"symbol": "alive", "op": "nonzero"}],
+            }
+        },
+    ))
+
+    assert profile.success_criteria.memory_checks[0].address == 0x20002000
+    override = profile.success_criteria_overrides["power_loss"]["memory_checks"][0]
+    assert override == {
+        "symbol": "alive", "op": "nonzero", "address": 0x20002000,
+    }
+    robot_vars = dict(value.split(":", 1) for value in profile.robot_vars(ROOT))
+    decoded = base64.b64decode(
+        robot_vars["SUCCESS_CRITERIA_OVERRIDES"] + "=="
+    )
+    assert json.loads(decoded)["power_loss"]["memory_checks"][0] == override
+
+
+@pytest.mark.parametrize("symbols", [{}, [("alive", 0x20001000), ("alive", 0x20002000)]])
+def test_unscoped_symbol_check_refuses_missing_or_ambiguous_symbol(tmp_path, symbols):
+    _write_test_elf(tmp_path / "boot.elf", {})
+
+    class SymbolEntries:
+        def items(self):
+            return list(symbols) if isinstance(symbols, list) else list(symbols.items())
+
+    _write_test_elf(tmp_path / "app.elf", SymbolEntries())
+    with pytest.raises(
+        ProfileError,
+        match=r"success_criteria\.memory_checks\[0\]\.symbol",
+    ):
+        load_profile(_unscoped_symbol_profile(tmp_path))
+
+
 def test_two_workers_reload_detached_per_image_profile_from_target_root(
     tmp_path, monkeypatch
 ):
@@ -401,7 +518,6 @@ def test_partial_staging_worker_reuses_profile_loader_context(tmp_path, monkeypa
     [
         (["exec", "staging"], {"address": 0x20000200, "symbol": "alive", "op": "nonzero"}, None, "either address or symbol"),
         (["exec", "staging"], {"symbol": " ", "op": "nonzero"}, None, "non-empty symbol name"),
-        (None, {"symbol": "alive", "op": "nonzero"}, None, "requires success_criteria.allowed_images"),
         (["exec", "staging"], {"symbol": "missing_sym", "op": "nonzero"}, None, "not found"),
         (
             ["exec", "staging"],

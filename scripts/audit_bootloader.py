@@ -2390,8 +2390,10 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
     command = [
         sys.executable,
         str(Path(__file__).resolve().with_name("chain_corpus_symbols.py")),
-        str(Path(profile.resolve_path(repo_root, profile.bootloader_elf)).resolve()),
+        str(Path(profile.symbol_source_path(repo_root)).resolve()),
     ]
+    if profile.symbols_elf:
+        command.append("symbols_elf")
     encoded_command = base64.b64encode(
         json.dumps(command, separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
@@ -3498,7 +3500,7 @@ def _main_single() -> int:
             from flash_wear import resolve_wear_issuers
             from source_locations import SourceLocations
 
-            elf = Path(profile.resolve_path(repo_root, profile.bootloader_elf))
+            elf = Path(profile.symbol_source_path(repo_root))
             resolve_wear_issuers(wear_evidence, SourceLocations(elf, repo_root).resolve_pc)
 
         sweep_wall_s = _time_mod.time() - sweep_wall_t0
@@ -3625,7 +3627,7 @@ def _main_single() -> int:
         from recovery_explanation import explain_profile_recovery_failures
         explain_profile_recovery_failures(
             sweep_results, profile,
-            Path(profile.resolve_path(repo_root, profile.bootloader_elf)) if profile.bootloader_elf else None,
+            Path(profile.symbol_source_path(repo_root)) if profile.symbol_source_path(repo_root) else None,
             repo_root,
             trace_file=trace_file,
             erase_trace_file=erase_trace_file,

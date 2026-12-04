@@ -1093,7 +1093,6 @@ class MemoryCheck:
     def is_image_scoped(self) -> bool:
         return (
             self.image is not None
-            or self.symbol is not None
             or bool(self.image_addresses)
         )
 
@@ -2404,7 +2403,6 @@ class ConfigCheck:
     def is_image_scoped(self) -> bool:
         return (
             self.image is not None
-            or self.symbol is not None
             or bool(self.image_addresses)
         )
 
@@ -3843,8 +3841,9 @@ def resolve_image_check_symbols(
     *,
     profile_path: Optional[Path],
     ctx: str,
+    symbol_source: Optional[str] = None,
 ) -> None:
-    """Resolve symbol-based memory_checks and config_checks against each allowed image's ELF."""
+    """Resolve symbol checks from the profile source or each allowed image ELF."""
     for kind, checks in (
         ("memory_checks", criteria.memory_checks),
         ("config_checks", criteria.config_checks),
@@ -3853,6 +3852,23 @@ def resolve_image_check_symbols(
             if check.symbol is None:
                 continue
             field = "{}.{}[{}].symbol".format(ctx, kind, index)
+            if not criteria.allowed_images and check.image is None:
+                if not symbol_source:
+                    raise ProfileError(
+                        "{}: no symbols_elf or bootloader.elf is configured".format(
+                            field
+                        )
+                    )
+                elf_path = _resolve_existing_profile_path(
+                    symbol_source,
+                    profile_path=profile_path,
+                    ctx=field,
+                )
+                check.address = _resolve_elf_symbol_address(
+                    elf_path, check.symbol, ctx=field
+                )
+                check.image_addresses = None
+                continue
             target_images = (
                 [check.image]
                 if check.image is not None
@@ -3888,6 +3904,53 @@ def resolve_image_check_symbols(
             check.image_addresses = resolved_by_image
             if check.image is not None:
                 check.address = resolved_by_image[check.image]
+
+
+def resolve_override_check_symbols(
+    overrides: Dict[str, Dict[str, Any]],
+    *,
+    symbol_source: Optional[str],
+    profile_path: Optional[Path],
+    allowed_images: bool = False,
+) -> None:
+    """Resolve unscoped symbol checks embedded in per-fault overrides."""
+    for fault_type, values in overrides.items():
+        for kind in ("memory_checks", "config_checks"):
+            checks = values.get(kind)
+            if not isinstance(checks, list):
+                continue
+            for index, check in enumerate(checks):
+                if not isinstance(check, dict) or "symbol" not in check:
+                    continue
+                field = "success_criteria_overrides.{}.{}[{}].symbol".format(
+                    fault_type, kind, index
+                )
+                if allowed_images:
+                    raise ProfileError(
+                        "success_criteria_overrides.{}.{}: declare image-scoped "
+                        "checks in success_criteria".format(fault_type, kind)
+                    )
+                if "address" in check:
+                    raise ProfileError(
+                        "{}: use either address or symbol, not both".format(field)
+                    )
+                symbol = check.get("symbol")
+                if not isinstance(symbol, str) or not symbol.strip():
+                    raise ProfileError("{}: expected a non-empty symbol name".format(field))
+                if not symbol_source:
+                    raise ProfileError(
+                        "{}: no symbols_elf or bootloader.elf is configured".format(
+                            field
+                        )
+                    )
+                elf_path = _resolve_existing_profile_path(
+                    symbol_source,
+                    profile_path=profile_path,
+                    ctx=field,
+                )
+                check["address"] = _resolve_elf_symbol_address(
+                    elf_path, symbol.strip(), ctx=field
+                )
 
 
 def mcuboot_validated_image_extent(blob: bytes, slot_size: int = 0) -> Optional[int]:
@@ -4707,6 +4770,11 @@ class ProfileConfig:
     def resolve_path(self, repo_root: Path, value: str) -> str:
         """Resolve a path relative to repo_root, cwd, or the profile directory."""
         return self.resolve_input_path(repo_root, value)
+
+    def symbol_source_path(self, repo_root: Path) -> Optional[str]:
+        """Resolve the ELF used for symbols and DWARF without changing load input."""
+        source = self.symbols_elf or self.bootloader_elf
+        return self.resolve_path(repo_root, source) if source else None
 
     def generate_pre_boot_bin(self) -> Optional[str]:
         """Write pre_boot_state entries to a temp .bin file.
@@ -5572,6 +5640,10 @@ class ProfileConfig:
                             repo_root, self.symbols_elf or self.bootloader_elf
                         ),
                     ]
+                    if self.symbols_elf:
+                        state_search_runtime["chain_key_symbol_command"].append(
+                            "symbols_elf"
+                        )
                     named_ranges = [
                         {
                             "name": str(region.name),
@@ -6773,11 +6845,6 @@ def _parse_success_criteria(raw: Optional[Dict[str, Any]]) -> SuccessCriteria:
                     "success_criteria.{}[{}].image={!r} must name a member of "
                     "success_criteria.allowed_images".format(kind, index, check.image)
                 )
-            if check.symbol is not None and not allowed_images:
-                raise ProfileError(
-                    "success_criteria.{}[{}].symbol={!r} requires "
-                    "success_criteria.allowed_images".format(kind, index, check.symbol)
-                )
     previous_image = raw.get("previous_image")
     if previous_image is not None:
         if not isinstance(previous_image, str) or not previous_image.strip():
@@ -7025,7 +7092,7 @@ def _parse_success_criteria_overrides(
         for kind in ("memory_checks", "config_checks"):
             checks = overrides.get(kind)
             if isinstance(checks, list) and any(
-                isinstance(check, dict) and ("image" in check or "symbol" in check)
+                isinstance(check, dict) and "image" in check
                 for check in checks
             ):
                 raise ProfileError(
@@ -13634,6 +13701,14 @@ def _load_profile(
         )
     state_probe = _parse_state_probe(data.get("state_probe"))
 
+    symbols_elf_raw = data.get("symbols_elf")
+    symbols_elf: Optional[str] = (
+        str(symbols_elf_raw).strip() if symbols_elf_raw is not None else None
+    )
+    if symbols_elf_raw is not None and not symbols_elf:
+        raise ProfileError("symbols_elf: expected a non-empty path")
+    symbol_source = symbols_elf or bootloader_elf
+
     success_criteria = _parse_success_criteria(data.get("success_criteria"))
     # Preserve scalar expected_image compatibility for update sequences that
     # introduce the named image in a later phase. The new allowed_images list
@@ -13658,12 +13733,12 @@ def _load_profile(
     success_criteria_overrides = _parse_success_criteria_overrides(
         data.get("success_criteria_overrides")
     )
-    symbols_elf_raw = data.get("symbols_elf")
-    symbols_elf: Optional[str] = (
-        str(symbols_elf_raw).strip() if symbols_elf_raw is not None else None
+    resolve_override_check_symbols(
+        success_criteria_overrides,
+        symbol_source=symbol_source,
+        profile_path=path,
+        allowed_images=bool(success_criteria.allowed_images),
     )
-    if symbols_elf_raw is not None and not symbols_elf:
-        raise ProfileError("symbols_elf: expected a non-empty path")
     fault_sweep = _parse_fault_sweep(
         data.get("fault_sweep"),
         bootloader_elf=bootloader_elf,
@@ -13745,23 +13820,28 @@ def _load_profile(
         fault_sweep=fault_sweep,
         profile_path=path,
     )
+    resolve_image_check_symbols(
+        success_criteria,
+        images,
+        profile_path=path,
+        ctx="success_criteria",
+        symbol_source=symbol_source,
+    )
     _validate_image_scoped_checks(
         success_criteria, memory.slots, fault_sweep, success_criteria_overrides,
         "success_criteria",
     )
-    resolve_image_check_symbols(
-        success_criteria, images, profile_path=path, ctx="success_criteria"
-    )
     for index, phase in enumerate(update_sequence):
-        _validate_image_scoped_checks(
-            phase.success_criteria, memory.slots, fault_sweep, success_criteria_overrides,
-            "update_sequence[{}].success_criteria".format(index),
-        )
         resolve_image_check_symbols(
             phase.success_criteria,
             phase.start_images,
             profile_path=path,
             ctx="update_sequence[{}].success_criteria".format(index),
+            symbol_source=symbol_source,
+        )
+        _validate_image_scoped_checks(
+            phase.success_criteria, memory.slots, fault_sweep, success_criteria_overrides,
+            "update_sequence[{}].success_criteria".format(index),
         )
     if (
         any(
@@ -13915,16 +13995,17 @@ def _load_profile(
     )
     if multi_component is not None:
         for component in multi_component.components:
-            _validate_image_scoped_checks(
-                component.success_criteria, component.memory.slots,
-                component.fault_sweep or fault_sweep, success_criteria_overrides,
-                "multi_component.{}.success_criteria".format(component.name),
-            )
             resolve_image_check_symbols(
                 component.success_criteria,
                 component.images,
                 profile_path=path,
                 ctx="multi_component.{}.success_criteria".format(component.name),
+                symbol_source=symbol_source,
+            )
+            _validate_image_scoped_checks(
+                component.success_criteria, component.memory.slots,
+                component.fault_sweep or fault_sweep, success_criteria_overrides,
+                "multi_component.{}.success_criteria".format(component.name),
             )
     if boundary_campaigns and multi_component is not None:
         raise ProfileError(

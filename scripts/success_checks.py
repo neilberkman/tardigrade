@@ -11,8 +11,11 @@ def has_image_scoped_checks(config):
     return any(
         isinstance(check, dict) and (
             check.get('image') is not None
-            or check.get('symbol') is not None
             or bool(check.get('addresses'))
+            or (
+                check.get('symbol') is not None
+                and check.get('address') is None
+            )
         )
         for kind in ('memory_checks', 'config_checks')
         if isinstance(config.get(kind), list)
