@@ -2705,20 +2705,56 @@ def _discover_bundle_volatile_regions(machine, rcfg, backend_dev, nvm_base, nvm_
         mapped = machine.GetPeripheralsOfType(clr.GetClrType(MappedMemory))
     except Exception as exc:
         raise RuntimeError('could not discover volatile mapped memory: {}'.format(exc))
+    persistent_objects = []
+    if backend_dev is not None:
+        persistent_objects.append(backend_dev)
+        for attr in ('Flash', 'BackingMemory', 'Nvm'):
+            try:
+                candidate = getattr(backend_dev, attr)
+            except Exception:
+                candidate = None
+            if candidate is not None:
+                persistent_objects.append(candidate)
+
+    def same_peripheral(left, right):
+        if left is right:
+            return True
+        try:
+            return bool(left.Equals(right))
+        except Exception:
+            return False
+
     exclusions = [(int(nvm_base), int(nvm_size))]
     for region in rcfg.get('volatile_regions') or ():
         exclusions.append((int(str(region['base']), 0), int(region['size'])))
     for region in rcfg.get('volatile_auto_exclusions') or ():
         exclusions.append((int(str(region['base']), 0), int(region['size'])))
+    mapped = list(mapped)
+    for peripheral in mapped:
+        if not any(
+                same_peripheral(peripheral, persistent)
+                for persistent in persistent_objects):
+            continue
+        try:
+            registrations = machine.SystemBus.GetRegistrationPoints(peripheral)
+        except Exception as exc:
+            raise RuntimeError(
+                'could not inspect persistent mapped memory registrations: {}'.format(exc)
+            )
+        for registration in registrations:
+            address_range = getattr(registration, 'Range', None)
+            if address_range is None:
+                continue
+            base = int(address_range.StartAddress)
+            size = int(address_range.EndAddress) + 1 - base
+            if size > 0:
+                exclusions.append((base, size))
+
     discovered = []
     for peripheral in mapped:
-        same_backend = peripheral is backend_dev
-        if not same_backend:
-            try:
-                same_backend = bool(peripheral.Equals(backend_dev))
-            except Exception:
-                same_backend = False
-        if same_backend:
+        if any(
+                same_peripheral(peripheral, persistent)
+                for persistent in persistent_objects):
             continue
         try:
             name = str(machine.GetLocalName(peripheral))
@@ -2867,6 +2903,22 @@ def _slot_has_uncorrectable_words(backend_dev, nvm_base, start, end):
     return False
 
 
+def _live_marked_offsets(target, method_name, fallback_offsets):
+    live_target = target
+    if live_target is not None and not hasattr(live_target, method_name):
+        live_target = getattr(live_target, 'Nvm', None)
+    if live_target is None or not hasattr(live_target, method_name):
+        return [int(offset) for offset in fallback_offsets or ()]
+    offsets = []
+    for line in str(getattr(live_target, method_name)()).splitlines():
+        try:
+            offset, _address = (int(item, 0) for item in line.split(':', 1))
+            offsets.append(offset)
+        except Exception:
+            pass
+    return sorted(set(offsets))
+
+
 class ProbeMemory(object):
     """CPU-independent reads and model metadata for bundle state probes."""
     def __init__(self, bus, backend_dev, backend_kind, nvm_base, nvm_size, pstate):
@@ -2899,7 +2951,8 @@ class ProbeMemory(object):
         if not hasattr(target, method_name):
             target = getattr(target, 'Nvm', None)
         entries = []
-        if target is not None and hasattr(target, method_name):
+        can_report = target is not None and hasattr(target, method_name)
+        if can_report:
             for line in str(getattr(target, method_name)()).splitlines():
                 try:
                     offset, address = (int(item, 0) for item in line.split(':', 1))
@@ -2908,7 +2961,7 @@ class ProbeMemory(object):
                     entries.append(address)
                 except Exception:
                     pass
-        if not entries:
+        if not can_report:
             entries = [self._base + int(offset) for offset in fallback_offsets or ()]
         return entries
 
@@ -3884,6 +3937,11 @@ def run_standalone_reproducer():
             monitor.Parse('include @' + hook_path)
 
     def _followup_cycle(cycle_index):
+        live_uncorrectable_offsets = _live_marked_offsets(
+            mram_target,
+            'UncorrectableWordsToString',
+            pstate.get('uncorrectable_offsets'),
+        )
         stimulus.begin_machine_reset()
         boot_role.update({
             'cycle': int(cycle_index),
@@ -3909,7 +3967,7 @@ def run_standalone_reproducer():
             if mram_target is not None:
                 if hasattr(mram_target, 'ClearUncorrectableWords'):
                     mram_target.ClearUncorrectableWords()
-                for marked_offset in pstate.get('uncorrectable_offsets') or ():
+                for marked_offset in live_uncorrectable_offsets:
                     mram_target.MarkWordUncorrectable(int(marked_offset))
         finally:
             stimulus.release_delivery()

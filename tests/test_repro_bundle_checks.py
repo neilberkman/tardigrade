@@ -28,6 +28,8 @@ if str(SCRIPTS) not in sys.path:
 from export_repro import ExportReproError, export_reproducer  # noqa: E402
 from profile_loader import load_profile  # noqa: E402
 from recovery_state import PersistentState  # noqa: E402
+from repro_bundle_checks import bundle_observation  # noqa: E402
+from repro_bundle_export import stage_runtime_sources  # noqa: E402
 from result_checks import annotate_result_checks  # noqa: E402
 
 BASE_PROFILE = ROOT / "examples/phase2_mram_parity/profile_deferred_state_search_16_uncorrectable.yaml"
@@ -571,6 +573,99 @@ def test_bundle_stages_runtime_imports_and_explicit_support_tree(tmp_path):
         timeout=30,
     )
     assert run.returncode == 0, run.stdout
+
+
+def test_bundle_stages_relative_imports_inside_hook_packages(tmp_path):
+    package = tmp_path / "hookpkg"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "from .helper import VALUE\n", encoding="utf-8"
+    )
+    (package / "helper.py").write_text("VALUE = 7\n", encoding="utf-8")
+    hook = tmp_path / "next_boot.py"
+    hook.write_text("import hookpkg\nassert hookpkg.VALUE == 7\n", encoding="utf-8")
+    staged = tmp_path / "staged"
+
+    manifest = stage_runtime_sources(
+        scripts=[hook], support_paths=[], stage_dir=staged, repo_root=tmp_path
+    )
+
+    assert manifest == [
+        "hooks/hookpkg/__init__.py",
+        "hooks/hookpkg/helper.py",
+        "hooks/next_boot.py",
+    ]
+    run = subprocess.run(
+        [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, {!r}); import hookpkg".format(str(staged))],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+
+
+def test_bundle_rewrites_origin_and_cwd_relative_resc_includes(tmp_path):
+    hooks = tmp_path / "hooks_src"
+    hooks.mkdir()
+    common = tmp_path / "common"
+    common.mkdir()
+    (hooks / "origin.resc").write_text("# origin\n", encoding="utf-8")
+    (common / "cwd.resc").write_text("# cwd\n", encoding="utf-8")
+    setup = hooks / "setup.resc"
+    setup.write_text(
+        "include @$ORIGIN/origin.resc\ninclude @common/cwd.resc\n",
+        encoding="utf-8",
+    )
+    staged = tmp_path / "staged"
+
+    stage_runtime_sources(
+        scripts=[setup], support_paths=[], stage_dir=staged, repo_root=tmp_path
+    )
+
+    assert (staged / "origin.resc").is_file()
+    assert (staged / "common/cwd.resc").is_file()
+    assert (staged / "setup.resc").read_text(encoding="utf-8") == (
+        'include @"$ORIGIN/origin.resc"\n'
+        'include @"$ORIGIN/common/cwd.resc"\n'
+    )
+
+
+def test_bundle_scans_multiline_resc_python_and_declared_python_encoding(tmp_path):
+    (tmp_path / "helper.py").write_bytes(
+        b"# coding: latin-1\nVALUE = 'caf\xe9'\n"
+    )
+    setup = tmp_path / "setup.resc"
+    setup.write_text('python """\nimport helper\n"""\n', encoding="utf-8")
+    staged = tmp_path / "staged"
+
+    stage_runtime_sources(
+        scripts=[setup], support_paths=[], stage_dir=staged, repo_root=tmp_path
+    )
+
+    assert (staged / "helper.py").read_bytes().startswith(b"# coding: latin-1")
+
+
+def test_bundle_names_unparseable_runtime_source(tmp_path):
+    hook = tmp_path / "broken.py"
+    hook.write_text("def broken(:\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"broken\.py"):
+        stage_runtime_sources(
+            scripts=[hook], support_paths=[], stage_dir=tmp_path / "staged",
+            repo_root=tmp_path,
+        )
+
+
+def test_bundle_observation_carries_reference_atomicity_telemetry() -> None:
+    cycles = [{"cycle": 0, "semantic_state": {"epoch": 2}}]
+    sequence = {"phase_records": [{"fault_injection": False}]}
+
+    observed = bundle_observation(
+        {"boot_cycles": cycles}, {"update_sequence": sequence}
+    )
+
+    assert observed["boot_cycles"] == cycles
+    assert observed["update_sequence"] == sequence
 
 
 def test_bundle_without_declared_dynamic_import_reports_the_missing_module(tmp_path):
