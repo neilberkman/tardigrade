@@ -785,6 +785,55 @@ def test_machine_reset_observation_completes_pending_stimulus_reset() -> None:
     assert events == ["complete"]
 
 
+def test_reset_handler_entry_completes_cpu_domain_stimulus_reset() -> None:
+    delivered: list[bytes] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    api.queue_frame("uart", b"boot-one", boot_index=1)
+    api.observe_reset("firmware_requested")
+    namespace = _runtime_nodes(
+        "_stimulus_boot_entry_observed",
+        globals_dict={"stimulus": api, "_next_reset_kind": "firmware_requested"},
+    )
+
+    assert namespace["_stimulus_boot_entry_observed"]() is True
+    assert api.reset_pending is False
+    assert api.previous_reset_kind == "firmware_requested"
+    assert delivered == [b"boot-one"]
+    assert namespace["_next_reset_kind"] == "power_loss"
+
+
+def test_reset_handler_entry_waits_for_stimulus_delivery_hold() -> None:
+    delivered: list[bytes] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda _symbol, _callback: None,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    api.queue_frame("uart", b"boot-one", boot_index=1)
+    api.hold_delivery()
+    api.observe_reset("firmware_requested")
+    namespace = _runtime_nodes(
+        "_stimulus_boot_entry_observed",
+        globals_dict={"stimulus": api, "_next_reset_kind": "firmware_requested"},
+    )
+
+    assert namespace["_stimulus_boot_entry_observed"]() is False
+    assert api.reset_pending is True
+    assert delivered == []
+
+    api.release_delivery()
+    assert api.reset_pending is False
+    assert delivered == [b"boot-one"]
+
+
 def test_unsolicited_machine_reset_advances_boot_and_isolates_responses() -> None:
     delivered: list[bytes] = []
     api = StimulusAPI(

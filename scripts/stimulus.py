@@ -61,6 +61,7 @@ class StimulusAPI:
         self._observed_boot_index = None
         self._observed_reset_kind = None
         self._reset_pending = False
+        self._reset_completion_observed = False
         self._pending_reset_generation = None
         self._pending_reset_kind = None
         self._delivery_hold_depth = 0
@@ -92,11 +93,14 @@ class StimulusAPI:
         self.before_machine_reset()
 
     def release_delivery(self):
-        """Release one delivery hold without implicitly completing a reset."""
+        """Release one hold and finish any reset whose boot entry was seen."""
         if self._delivery_hold_depth <= 0:
             raise StimulusError("stimulus delivery is not held")
         self._delivery_hold_depth -= 1
-        self._refresh_idle_hooks()
+        if not self._delivery_hold_depth and self._reset_completion_observed:
+            self.after_machine_reset()
+        else:
+            self._refresh_idle_hooks()
 
     def once(self, key, callback):
         """Run setup once for the current independent emulated boot tree.
@@ -619,6 +623,7 @@ class StimulusAPI:
 
     def after_machine_reset(self):
         if self._delivery_hold_depth:
+            self._reset_completion_observed = True
             return False
         reset_was_pending = self._reset_pending
         self._complete_pending_reset(force=True)
@@ -627,6 +632,7 @@ class StimulusAPI:
         while self.pump(None) is not None:
             pass
         self._refresh_idle_hooks()
+        self._reset_completion_observed = False
         return True
 
     def begin_machine_reset(self, reset_kind=None):
@@ -636,6 +642,7 @@ class StimulusAPI:
         if not self._reset_pending:
             for callback in list(self._reset_callbacks):
                 callback(current, kind)
+            self._reset_completion_observed = False
         self.before_machine_reset()
         # Preserve the historical late provider lookup for callers that do
         # not know the reset kind until the machine-reset event completes.
@@ -670,6 +677,7 @@ class StimulusAPI:
         self._observed_boot_index = None
         self._observed_reset_kind = None
         self._reset_pending = False
+        self._reset_completion_observed = False
         self._pending_reset_generation = None
         self._pending_reset_kind = None
         self._delivery_hold_depth = 0

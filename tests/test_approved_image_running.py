@@ -44,6 +44,59 @@ from sweep import (  # noqa: E402
 )
 
 
+def _runtime_function(name: str, namespace: dict):
+    tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
+    node = next(
+        item
+        for item in tree.body
+        if isinstance(item, ast.FunctionDef) and item.name == name
+    )
+    exec(
+        compile(ast.Module(body=[node], type_ignores=[]), str(RUNTIME), "exec"),
+        namespace,
+        namespace,
+    )
+    return namespace[name]
+
+
+def test_terminal_poll_reuses_completed_approved_image_dwell() -> None:
+    observed_status = {}
+
+    class Bus:
+        @staticmethod
+        def ReadDoubleWord(_address):
+            return 0x1000
+
+    class Cpu:
+        @staticmethod
+        def GetRegisterUnsafe(_register):
+            return 0x1100
+
+    def evaluate(_vtor, _pc, **kwargs):
+        observed_status.update(kwargs["p2_status"])
+        return "success", "exec", {"approved_image_running": {"ok": True}}
+
+    function = _runtime_function(
+        "_reset_gated_success_stop_observation",
+        {
+            "success_terminal_after_reset": False,
+            "bus": Bus(),
+            "as_int": int,
+            "evaluate_boot_outcome": evaluate,
+        },
+    )
+    dwell = {
+        "started": True,
+        "completed": True,
+        "ok": True,
+        "observed_dwell_s": 0.25,
+    }
+    result = function(Cpu(), {"observed": True, "approved_image_running": dwell})
+
+    assert result["boot_outcome"] == "success"
+    assert observed_status["approved_image_running"] == dwell
+
+
 class _Event:
     def __init__(self) -> None:
         self._handlers = []

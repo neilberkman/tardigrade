@@ -2126,9 +2126,12 @@ not invoke it.
 The configured firmware-reset symbol advances `stimulus.boot_index` even when
 the firmware requests a reset from inside `RunFor`, and sets
 `stimulus.previous_reset_kind` to `firmware_requested`. Reset completion is
-observed from the machine even on platforms without `powerDomain`. Symbol
-resolution is retried after setup scripts run, so those scripts may load the
-ELF that defines `firmware_reset_symbol`.
+observed from the machine even on platforms without `powerDomain`. If a
+firmware reset affects only the CPU domain and raises no machine-reset event,
+the runtime completes the pending transition when execution reaches the reset
+handler entry. A delivery hold delays that completion until the hold is
+released. Symbol resolution is retried after setup scripts run, so those
+scripts may load the ELF that defines `firmware_reset_symbol`.
 Response predicates match only frames delivered in the current boot. A reply
 after reset cannot complete a request from the retired boot. A boot-cycle hook
 runs before the machine reset, but frames it queues for the published next
@@ -4734,6 +4737,13 @@ a non-null expected value is lost, and every other difference is changed.
 `actual_value`/`expected_value` are accepted aliases. The same disposition
 groups can instead be placed directly under `details.after_cut` and
 `details.after_repeat`.
+
+`reference_state_atomicity` evidence is supported directly as well:
+`cut_observations` supplies the `after_cut` paths, `repeat_observations`
+supplies `after_repeat`, and accepted written values from those observations
+are available to `written_path_values`. Its `violations` list is also scanned
+for stage-specific path evidence. Custom invariants continue to use the
+convention above.
 
 Counts are by `state_identity`, so multiple cut points that reach the same
 persistent bytes count once. Every result row assigned to that identity must
