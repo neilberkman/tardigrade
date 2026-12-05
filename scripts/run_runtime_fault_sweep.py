@@ -1901,7 +1901,6 @@ recovery_coverage_config = _load_runtime_json_payload(
     'recovery_coverage_b64', 'recovery_coverage_file', 'recovery coverage'
 )
 _control_recovery_coverage_pcs = set()
-_in_live_cross_check = False
 _recovery_coverage_suppressed = False
 calibration_mode = str(monitor.GetVariable('calibration_mode')).lower() in ('1', 'true', 'yes')
 heuristic_trace_required = get_optional_var(
@@ -2434,6 +2433,7 @@ power_domain = None
 _next_reset_kind = 'power_on'
 _current_boot_reset_kind = 'power_on'
 _trial_boot_reset_kinds = []
+_reset_domain_boot_count_seen = 0
 
 
 def _enable_released_cpu_time_handles():
@@ -2531,13 +2531,19 @@ def _set_next_reset_kind(kind):
 
 def _reset_trial_boot_history(initial_next_kind='power_on'):
     global _trial_boot_reset_kinds, _next_reset_kind, _current_boot_reset_kind
+    global _reset_domain_boot_count_seen
     _trial_boot_reset_kinds = []
     _next_reset_kind = str(initial_next_kind or 'power_on')
     _current_boot_reset_kind = _next_reset_kind
+    try:
+        _reset_domain_boot_count_seen = int(power_domain.BootCount)
+    except Exception:
+        _reset_domain_boot_count_seen = 0
 
 
 def _sync_boot_reset_kinds_from_domain():
     global _trial_boot_reset_kinds, _current_boot_reset_kind, _next_reset_kind
+    global _reset_domain_boot_count_seen
     dom = globals().get('power_domain')
     if dom is None:
         return
@@ -2546,9 +2552,10 @@ def _sync_boot_reset_kinds_from_domain():
     except Exception:
         return
     history = list(globals().get('_trial_boot_reset_kinds') or ())
-    if domain_boots > len(history):
+    unseen_boots = max(0, domain_boots - int(_reset_domain_boot_count_seen))
+    if unseen_boots:
         pending_kind = str(globals().get('_next_reset_kind') or 'warm')
-        while len(history) < domain_boots:
+        for _ in range(unseen_boots):
             history.append(
                 pending_kind if pending_kind == 'firmware_requested' else 'warm'
             )
@@ -2560,6 +2567,7 @@ def _sync_boot_reset_kinds_from_domain():
         _stimulus_api = globals().get('stimulus')
         if _stimulus_api is not None and hasattr(_stimulus_api, 'after_machine_reset'):
             _stimulus_api.after_machine_reset()
+    _reset_domain_boot_count_seen = domain_boots
 
 
 def _before_machine_reset():
@@ -2571,6 +2579,13 @@ def _before_machine_reset():
     reset_kind = str(globals().get('_next_reset_kind') or 'power_loss')
     if reset_kind != 'power_on':
         _sync_boot_reset_kinds_from_domain()
+        reset_kind = str(globals().get('_next_reset_kind') or 'power_loss')
+    if reset_kind == 'firmware_requested':
+        # This function is entered only for a runner-initiated machine reset.
+        # A still-pending firmware label belongs to the preceding in-run reset,
+        # not to this explicit power cut.
+        reset_kind = 'power_loss'
+        _next_reset_kind = reset_kind
     _current_boot_reset_kind = reset_kind
     if dom is None:
         return
@@ -2586,6 +2601,7 @@ def _before_machine_reset():
 
 def _after_machine_reset():
     global _next_reset_kind, _current_boot_reset_kind, _trial_boot_reset_kinds
+    global _reset_domain_boot_count_seen
     dom = globals().get('power_domain')
     reset_kind = str(globals().get('_current_boot_reset_kind') or 'power_loss')
     if dom is not None and reset_kind == 'power_loss':
@@ -2600,6 +2616,11 @@ def _after_machine_reset():
     history.append(reset_kind)
     _trial_boot_reset_kinds = history
     _next_reset_kind = 'power_loss'
+    if dom is not None:
+        try:
+            _reset_domain_boot_count_seen = int(dom.BootCount)
+        except Exception:
+            pass
     _sync_role_rk_fn = globals().get('_sync_boot_role_reset_kind')
     if callable(_sync_role_rk_fn):
         _sync_role_rk_fn(reset_kind)
@@ -4317,7 +4338,25 @@ def _stimulus_machine_reset_observed(_machine=None):
             if _observed_boot_index is not None:
                 globals()['boot_index'] = int(_observed_boot_index)
     if hasattr(_stimulus_api, 'after_machine_reset'):
-        _stimulus_api.after_machine_reset()
+        completed = _stimulus_api.after_machine_reset()
+        if completed is not False:
+            globals()['_next_reset_kind'] = 'power_loss'
+
+
+def _stimulus_boot_entry_observed():
+    """Complete a pending CPU-domain reset at the next reset-handler entry."""
+    global _next_reset_kind
+    _stimulus_api = globals().get('stimulus')
+    if (
+        _stimulus_api is None
+        or not bool(getattr(_stimulus_api, 'reset_pending', False))
+        or not hasattr(_stimulus_api, 'after_machine_reset')
+    ):
+        return False
+    completed = _stimulus_api.after_machine_reset()
+    if completed:
+        _next_reset_kind = 'power_loss'
+    return bool(completed)
 
 
 def _install_stimulus_machine_reset_hook():
@@ -13444,6 +13483,10 @@ def _reset_gated_success_stop_observation(
     vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
     pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
     poll_status = {'reason': 'success_terminal_poll'}
+    if isinstance(reset_observation.get('approved_image_running'), dict):
+        poll_status['approved_image_running'] = dict(
+            reset_observation['approved_image_running']
+        )
     if fault_timing is not None:
         poll_status['fault_timing'] = fault_timing
     _eval_code = getattr(evaluate_boot_outcome, '__code__', None) or getattr(
@@ -14448,6 +14491,11 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
 
     def capture_boot_entry(_cpu, address):
         reset_observation['boot_entry_hits'] += 1
+        _stimulus_boot_entry_fn = globals().get(
+            '_stimulus_boot_entry_observed'
+        )
+        if callable(_stimulus_boot_entry_fn):
+            _stimulus_boot_entry_fn()
         if reset_observation['boot_entry_hits'] >= 2:
             mark_in_run_reset('boot_entry_reentered', clear_sticky=True)
 
@@ -15093,6 +15141,10 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 break
             success_terminal_observation = None
             if poll_success_checks:
+                if approved_dwell_state is not None:
+                    reset_observation['approved_image_running'] = dict(
+                        approved_dwell_state
+                    )
                 if _accepts_kwarg(_reset_gated_success_stop_observation, 'followup_cycle'):
                     success_terminal_observation = (
                         _reset_gated_success_stop_observation(
@@ -18565,7 +18617,7 @@ def _marginal_decay_bytes(operation):
     return result, evidence
 
 
-def _marginal_mark_ecc(evidence):
+def _marginal_mark_ecc(evidence, words=None):
     target = backend.get('data')
     if target is None:
         return False
@@ -18581,17 +18633,56 @@ def _marginal_mark_ecc(evidence):
         target.ClearUncorrectableWords()
     if hasattr(target, 'ClearUncorrectableReadLog'):
         target.ClearUncorrectableReadLog()
-    for word in evidence.get('ecc_words') or ():
+    active_words = list(
+        evidence.get('ecc_words') or () if words is None else words
+    )
+    for word in active_words:
         if word.get('classification') == 'correctable':
             target.MarkWordCorrectable(int(word['offset']))
         else:
             target.MarkWordUncorrectable(int(word['offset']))
-    return True
+    return bool(active_words)
 
 
-def _marginal_restore_and_observe(snapshot, evidence, boot_number, eff_criteria):
+def _marginal_live_ecc_words(evidence):
+    target = backend.get('data')
+    if target is None or not (
+        hasattr(target, 'IsWordUncorrectable')
+        or hasattr(target, 'IsWordCorrectable')
+    ):
+        return None
+    live = []
+    for word in evidence.get('ecc_words') or ():
+        offset = int(word['offset'])
+        classification = None
+        if hasattr(target, 'IsWordUncorrectable'):
+            try:
+                if target.IsWordUncorrectable(offset):
+                    classification = 'uncorrectable'
+            except Exception:
+                pass
+        if classification is None and hasattr(target, 'IsWordCorrectable'):
+            try:
+                if target.IsWordCorrectable(offset):
+                    classification = 'correctable'
+            except Exception:
+                pass
+        if classification is not None:
+            item = dict(word)
+            item['classification'] = classification
+            live.append(item)
+    return live
+
+
+def _marginal_restore_and_observe(
+    snapshot, evidence, boot_number, eff_criteria, ecc_words=None
+):
     restore_flash_and_boot(to_clr_bytes(snapshot))
-    ecc_active = _marginal_mark_ecc(evidence) if evidence.get('decayed_at') else False
+    ecc_active = (
+        _marginal_mark_ecc(evidence, words=ecc_words)
+        if evidence.get('decayed_at')
+        else False
+    )
     reset_nvmc_for_recovery(tracking_start=_recovery_tracking_start())
     cpu_ref = monitor.Machine['sysbus.cpu']
     cpu_ref.IsHalted = False
@@ -18645,7 +18736,18 @@ def _marginal_restore_and_observe(snapshot, evidence, boot_number, eff_criteria)
         fault_injected=True,
     )
     observation['marginal_decay_applied'] = bool(evidence.get('decayed_at'))
-    return observation, bytearray(to_py_bytes(_snapshot_current_flash()))
+    live_ecc_words = (
+        _marginal_live_ecc_words(evidence)
+        if evidence.get('decayed_at')
+        else []
+    )
+    if live_ecc_words is None:
+        live_ecc_words = list(ecc_words or evidence.get('ecc_words') or ())
+    return (
+        observation,
+        bytearray(to_py_bytes(_snapshot_current_flash())),
+        live_ecc_words,
+    )
 
 
 def run_marginal_operation(fault_at, fault_type='w'):
@@ -18660,6 +18762,13 @@ def run_marginal_operation(fault_at, fault_type='w'):
     restore_phase1_baseline()
     initial_snapshot = _snapshot_current_flash()
     operation = _marginal_trace_target(initial_snapshot, fault_at, operation_kind)
+    if operation['completed'] != operation['expected_final']:
+        raise RuntimeError(
+            'selected marginal {} operation {} was overwritten later in the '
+            'same boot; choose the final operation for this storage span'.format(
+                operation_kind, fault_at
+            )
+        )
 
     # The operation completes normally and the firmware observes it before the
     # supply cut.  Reuse the execute control path with follow-up cycles held
@@ -18675,11 +18784,12 @@ def run_marginal_operation(fault_at, fault_type='w'):
     start = int(operation['offset'])
     end = start + int(operation['width'])
     observed_final = bytearray(clean_snapshot[start:end])
-    if observed_final != operation['expected_final']:
+    if observed_final != operation['completed']:
         raise RuntimeError(
-            'selected marginal {} operation {} was overwritten later in the '
-            'same boot; choose the final operation for this storage span'.format(
-                operation_kind, fault_at
+            'selected marginal {} operation {} completed as {} in the trace but '
+            'the control boot produced {}'.format(
+                operation_kind, fault_at, _marginal_hex(operation['completed']),
+                _marginal_hex(observed_final),
             )
         )
     decayed_bytes, evidence = _marginal_decay_bytes(operation)
@@ -18714,6 +18824,11 @@ def run_marginal_operation(fault_at, fault_type='w'):
             monitor.Machine.LocalTimeSource.ElapsedVirtualTime.TotalMicroseconds
         )
         next_snapshot = bytearray(to_py_bytes(_snapshot_current_flash()))
+        if bytearray(next_snapshot[start:end]) != operation['completed']:
+            raise RuntimeError(
+                'marginal operation storage changed before retention decay; '
+                'refusing to overwrite newer data'
+            )
         next_snapshot[start:end] = decayed_bytes
         evidence['decayed_at'] = {
             'trigger': 'retention_us',
@@ -18725,6 +18840,7 @@ def run_marginal_operation(fault_at, fault_type='w'):
     eff_criteria = get_effective_criteria(fault_type)
     boot_observations = []
     boot_limit = max(1, configured_boot_cycles)
+    live_ecc_words = None
     for boot_number in range(1, boot_limit + 1):
         due = (
             trigger_kind == 'next_reset' and boot_number == 1
@@ -18732,13 +18848,22 @@ def run_marginal_operation(fault_at, fault_type='w'):
             trigger_kind == 'boots' and boot_number == int(trigger_value)
         )
         if due and not evidence.get('decayed_at'):
+            if bytearray(next_snapshot[start:end]) != operation['completed']:
+                raise RuntimeError(
+                    'marginal operation storage changed before delayed decay; '
+                    'refusing to overwrite newer data'
+                )
             next_snapshot[start:end] = decayed_bytes
             evidence['decayed_at'] = {
                 'trigger': trigger_kind,
                 'boot': boot_number,
             }
-        observation, next_snapshot = _marginal_restore_and_observe(
-            next_snapshot, evidence, boot_number, eff_criteria
+            live_ecc_words = list(evidence.get('ecc_words') or ())
+        elif evidence.get('decayed_at') and live_ecc_words is None:
+            live_ecc_words = list(evidence.get('ecc_words') or ())
+        observation, next_snapshot, live_ecc_words = _marginal_restore_and_observe(
+            next_snapshot, evidence, boot_number, eff_criteria,
+            ecc_words=live_ecc_words,
         )
         boot_observations.append(observation)
     if not evidence.get('decayed_at'):
@@ -25058,11 +25183,11 @@ def _state_search_enable_operation_trace(target):
     return trace_mode
 
 
-def _state_search_should_capture_trace(generation):
+def _state_search_should_capture_trace(generation, corpus_replay=False):
     # best_first interleaves generations, so a state can be booted at the
     # depth limit before a shorter chain reaches it.  The search then expands
     # that state from the trace of its first boot, so the trace must exist.
-    if phase2_state_search.get('order') == 'best_first':
+    if corpus_replay or phase2_state_search.get('order') == 'best_first':
         return True
     return int(generation) < int(phase2_state_search.get('max_cuts', 2))
 
@@ -25131,7 +25256,8 @@ def _state_search_resolve_recovery_trace(state, capture_recovery_trace, tracking
     return operations, trace_base, gate_reached
 
 
-def _state_search_boot_state(state, chain, generation, observe_trace=False):
+def _state_search_boot_state(
+        state, chain, generation, observe_trace=False, corpus_replay=False):
     global _recovery_marker_precondition
     _begin_tree_fn = globals().get('_begin_boot_tree')
     if callable(_begin_tree_fn):
@@ -25191,7 +25317,9 @@ def _state_search_boot_state(state, chain, generation, observe_trace=False):
     _clear_mram_uncorrectable_read_log()
 
     target = _state_search_trace_target()
-    capture_recovery_trace = _state_search_should_capture_trace(generation)
+    capture_recovery_trace = _state_search_should_capture_trace(
+        generation, corpus_replay=corpus_replay
+    )
     start_identity = None
     trace_clock = None
     operation_trace_mode = 'disabled_terminal_generation'
@@ -25359,7 +25487,6 @@ def _state_search_boot_state(state, chain, generation, observe_trace=False):
 
 
 def _state_search_live_cross_check(state, chain, generation, operation, source_for=None):
-    global _in_live_cross_check
     if int(generation) < 2 or len(chain) < 2:
         return False
     live_cuts = [
@@ -25371,8 +25498,6 @@ def _state_search_live_cross_check(state, chain, generation, operation, source_f
     ]
     diagnostic = {}
     options = {'diagnostic': diagnostic} if source_for is not None else {}
-    prev_live_flag = globals().get('_in_live_cross_check', False)
-    _in_live_cross_check = True
     try:
         if len(live_cuts) == 2:
             live_result = run_phase2_fault(
@@ -25393,7 +25518,6 @@ def _state_search_live_cross_check(state, chain, generation, operation, source_f
                 'cross_check_persistent_state'
             )
     finally:
-        _in_live_cross_check = prev_live_flag
         if 'active_trace' in diagnostic:
             _state_search_end_live_trace(diagnostic)
     if isinstance(status, dict) and not status.get('matched') and diagnostic.get('live') is not None:
@@ -25511,7 +25635,7 @@ def _state_search_preflight_failure(
 
 
 def _state_search_determinism_preflight(state, chain, base, fill, deadline, budget, begin_work):
-    global _in_live_cross_check, _recovery_coverage_suppressed
+    global _recovery_coverage_suppressed
 
     def computed_observation():
         budget.require_time('boot', deadline - budget.clock())
@@ -25550,8 +25674,6 @@ def _state_search_determinism_preflight(state, chain, base, fill, deadline, budg
     budget.require_time('cross_check', deadline - budget.clock())
     first = chain[0]
     diagnostic = {'preflight': True}
-    previous = _in_live_cross_check
-    _in_live_cross_check = True
     try:
         begin_work('cross_check', 2)
         budget.measure(
@@ -25562,7 +25684,6 @@ def _state_search_determinism_preflight(state, chain, base, fill, deadline, budg
             ),
         )
     finally:
-        _in_live_cross_check = previous
         if 'active_trace' in diagnostic:
             _state_search_end_live_trace(diagnostic)
     if 'live' not in diagnostic:
@@ -25799,7 +25920,7 @@ def run_recovery_state_search():
             program_unit=effective_program_unit,
             flash_base=flash_base,
             cap=first_cuts_config.get('max_distinct_states'),
-            slots=dict(slots),
+            slots=dict(slot_ranges),
             allowed_write_indices=[index for kind, index in selected if kind == 'write'],
             allowed_erase_indices=[index for kind, index in selected if kind == 'erase'],
         )
@@ -25866,7 +25987,14 @@ def run_recovery_state_search():
 
     def boot_state(state, chain, generation):
         begin_work('boot')
-        return _state_search_boot_state(state, chain, generation)
+        return _state_search_boot_state(
+            state,
+            chain,
+            generation,
+            corpus_replay=bool(
+                getattr(explorer, '_corpus_replay_active', False)
+            ),
+        )
 
     def cross_check(state, chain, generation, operation):
         begin_work('cross_check', generation + 1)
@@ -26520,6 +26648,33 @@ def _debug_cut_is_reset_boundary(cut_code):
     return base in ('w', 'e', 'a', 't', 'op')
 
 
+def _debug_cut_role_record(cut_index, cut_at, cut_code):
+    code = str(cut_code or 'w').strip()
+    base = _base_fault_type_code(code)
+    if base in ('e', 'a'):
+        operation = 'erase'
+    elif base == 't':
+        operation = 'timed'
+    elif code.startswith('i:'):
+        operation = 'instruction_skip'
+    else:
+        operation = 'write'
+    return {
+        'cut': int(cut_index) + 1,
+        'operation': operation,
+        'operation_index': int(cut_at),
+        'fault_at': int(cut_at),
+        'fault_type': code,
+    }
+
+
+def _debug_cut_role_records(cuts):
+    return tuple(
+        _debug_cut_role_record(index, cut_at, cut_code)
+        for index, (cut_at, cut_code) in enumerate(cuts or ())
+    )
+
+
 def _debug_snapshot_from_persistent_state(state):
     nvm_region = state.region('nvm')
     nvm_bytes = state.materialize()['nvm']
@@ -26857,7 +27012,9 @@ def _debug_prepare_recovery_boot(
     disarm_fault()
 
 
-def _debug_prepare_and_arm_cut(cut_index, cut_at, cut_code, previous_snapshot):
+def _debug_prepare_and_arm_cut(
+    cut_index, cut_at, cut_code, previous_snapshot, preceding_cuts=()
+):
     code = str(cut_code or 'w').strip()
     arm_meta = {'code': code, 'cut_at': int(cut_at), 'pre_boot': False}
     if code.startswith('m:'):
@@ -26922,19 +27079,15 @@ def _debug_prepare_and_arm_cut(cut_index, cut_at, cut_code, previous_snapshot):
     else:
         _set_boot_fn = globals().get('_set_boot_role')
         if callable(_set_boot_fn):
-            _prev_cut_info = {
-                'cut': cut_index,
-                'operation': 'write',
-                'operation_index': int(cut_at),
-                'fault_at': int(cut_at),
-                'fault_type': code,
-            }
+            _prior_cut_records = list(preceding_cuts or ())
             _set_boot_fn(
                 phase='recovery',
-                generation=cut_index,
+                generation=len(_prior_cut_records),
                 source='live_injection',
-                preceding_cut=_prev_cut_info,
-                preceding_cuts=(_prev_cut_info,),
+                preceding_cut=(
+                    _prior_cut_records[-1] if _prior_cut_records else None
+                ),
+                preceding_cuts=_prior_cut_records,
                 reset_kind='power_loss',
                 cycle=0,
             )
@@ -26971,15 +27124,15 @@ def _debug_prepare_and_arm_cut(cut_index, cut_at, cut_code, previous_snapshot):
         parts = code.split(':')
         skip_addr = int(parts[1], 0)
         patch_model = parts[2] if len(parts) > 2 else 'nop'
-        patch_info = _resolve_instruction_skip_patch(skip_addr, patch_model)
+        patch_info = patch_instruction_halfwords(
+            skip_addr, _instruction_skip_count, patch_model
+        )
         if not patch_info.get('supported'):
             raise RuntimeError(
                 'instruction patch unsupported at 0x{:08X}: {}'.format(
-                    skip_addr, patch_info.get('skip_reason')
+                    skip_addr, patch_info.get('reason')
                 )
             )
-        for idx_hw, hw in enumerate(patch_info['patched_halfwords']):
-            bus.WriteWord((skip_addr & ~1) + (idx_hw * 2), int(hw) & 0xFFFF)
         disarm_fault()
         arm_meta['skip_address'] = skip_addr & ~1
         arm_meta['fault_address'] = skip_addr & ~1
@@ -27141,12 +27294,14 @@ def _debug_has_cut_fired(cut_code, arm_meta, cpu_ref):
 
 
 def _debug_run_cut_segment(
-    cut_index, cut_at, cut_code, previous_snapshot, stop_at_this_cut=False
+    cut_index, cut_at, cut_code, previous_snapshot, stop_at_this_cut=False,
+    preceding_cuts=(),
 ):
     global trace_data_loaded, erase_trace_loaded
     cpu_ref = monitor.Machine['sysbus.cpu']
     arm_meta = _debug_prepare_and_arm_cut(
-        cut_index, cut_at, cut_code, previous_snapshot
+        cut_index, cut_at, cut_code, previous_snapshot,
+        preceding_cuts=preceding_cuts,
     )
     code = str(cut_code or 'w').strip()
     if arm_meta.get('pre_boot'):
@@ -27321,7 +27476,8 @@ def _debug_run_cut_segment(
 
     # Pass 2: replay (fired_slice - 1) slices at full speed, then step with block hook
     arm_meta = _debug_prepare_and_arm_cut(
-        cut_index, cut_at, cut_code, previous_snapshot
+        cut_index, cut_at, cut_code, previous_snapshot,
+        preceding_cuts=preceding_cuts,
     )
     cpu_ref = monitor.Machine['sysbus.cpu']
     for s_idx in range(1, fired_slice):
@@ -27777,6 +27933,7 @@ def run_debug_session(fault_at, fault_type='w'):
     ft = str(fault_type or 'w').strip()
     is_control = int(fault_at) < 0 or ft == 'control'
     cuts = _debug_parse_cuts(fault_at, ft)
+    cut_role_records = _debug_cut_role_records(cuts)
     if is_control:
         eff_criteria = None
     elif ft.startswith(('p2:', 'pc:')):
@@ -27862,12 +28019,16 @@ def run_debug_session(fault_at, fault_type='w'):
                 for idx in range(len(cuts) - 1):
                     c_at, c_code = cuts[idx]
                     previous_snapshot, _ = _debug_run_cut_segment(
-                        idx, c_at, c_code, previous_snapshot, stop_at_this_cut=False
+                        idx, c_at, c_code, previous_snapshot,
+                        stop_at_this_cut=False,
+                        preceding_cuts=cut_role_records[:idx],
                     )
                 final_idx = len(cuts) - 1
                 f_at, f_code = cuts[final_idx]
                 previous_snapshot, last_arm_meta = _debug_run_cut_segment(
-                    final_idx, f_at, f_code, previous_snapshot, stop_at_this_cut=True
+                    final_idx, f_at, f_code, previous_snapshot,
+                    stop_at_this_cut=True,
+                    preceding_cuts=cut_role_records[:final_idx],
                 )
                 rebuilt_state = _debug_persistent_state_from_snapshot(previous_snapshot)
                 if last_cut_is_reset:
@@ -27884,7 +28045,9 @@ def run_debug_session(fault_at, fault_type='w'):
                 if last_cut_is_reset:
                     for idx, (c_at, c_code) in enumerate(cuts):
                         previous_snapshot, last_arm_meta = _debug_run_cut_segment(
-                            idx, c_at, c_code, previous_snapshot, stop_at_this_cut=False
+                            idx, c_at, c_code, previous_snapshot,
+                            stop_at_this_cut=False,
+                            preceding_cuts=cut_role_records[:idx],
                         )
                     rebuilt_state = _debug_persistent_state_from_snapshot(previous_snapshot)
                     actual_state_id = _debug_verify_rebuilt_state(
@@ -27894,14 +28057,18 @@ def run_debug_session(fault_at, fault_type='w'):
                         preloaded_state=preloaded_state,
                     )
                     first_fault_reason = _debug_run_to_first_fault(
-                        lambda: _debug_prepare_recovery_boot(previous_snapshot)
+                        lambda: _debug_prepare_recovery_boot(
+                            previous_snapshot, preceding_cuts=cut_role_records
+                        )
                     )
                     recovery_boot_active = True
                 else:
                     for idx in range(len(cuts) - 1):
                         c_at, c_code = cuts[idx]
                         previous_snapshot, _ = _debug_run_cut_segment(
-                            idx, c_at, c_code, previous_snapshot, stop_at_this_cut=False
+                            idx, c_at, c_code, previous_snapshot,
+                            stop_at_this_cut=False,
+                            preceding_cuts=cut_role_records[:idx],
                         )
                     final_idx = len(cuts) - 1
                     f_at, f_code = cuts[final_idx]
@@ -27909,7 +28076,8 @@ def run_debug_session(fault_at, fault_type='w'):
 
                     def _prep_sb():
                         meta_box[0] = _debug_prepare_and_arm_cut(
-                            final_idx, f_at, f_code, previous_snapshot
+                            final_idx, f_at, f_code, previous_snapshot,
+                            preceding_cuts=cut_role_records[:final_idx],
                         )
 
                     first_fault_reason = _debug_run_to_first_fault(
@@ -27933,7 +28101,9 @@ def run_debug_session(fault_at, fault_type='w'):
                     )
                 for idx, (c_at, c_code) in enumerate(cuts):
                     previous_snapshot, last_arm_meta = _debug_run_cut_segment(
-                        idx, c_at, c_code, previous_snapshot, stop_at_this_cut=False
+                        idx, c_at, c_code, previous_snapshot,
+                        stop_at_this_cut=False,
+                        preceding_cuts=cut_role_records[:idx],
                     )
                 rebuilt_state = _debug_persistent_state_from_snapshot(previous_snapshot)
                 actual_state_id = _debug_verify_rebuilt_state(
@@ -27943,7 +28113,9 @@ def run_debug_session(fault_at, fault_type='w'):
                     preloaded_state=preloaded_state,
                 )
                 if not last_arm_meta.get('pre_boot'):
-                    _debug_prepare_recovery_boot(previous_snapshot)
+                    _debug_prepare_recovery_boot(
+                        previous_snapshot, preceding_cuts=cut_role_records
+                    )
                 recovery_boot_active = True
     except Exception as exc:
         _debug_write_ready_payload({
@@ -28299,7 +28471,9 @@ def run_debug_session(fault_at, fault_type='w'):
                 load_machine_snapshot(pre_gdb_snapshot_path)
             except Exception as exc:
                 log('debug: pre-GDB machine snapshot load skipped: {}'.format(exc))
-        _debug_prepare_recovery_boot(previous_snapshot)
+        _debug_prepare_recovery_boot(
+            previous_snapshot, preceding_cuts=cut_role_records
+        )
         cpu_ref = monitor.Machine['sysbus.cpu']
         _debug_restore_continuous_execution(cpu_ref)
         cpu_ref.IsHalted = False

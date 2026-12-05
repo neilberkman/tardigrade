@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import sys
@@ -20,6 +21,24 @@ if str(SCRIPTS) not in sys.path:
 from marginal_operations import decay_bytes, parse_decay_trigger  # noqa: E402
 from profile_loader import ProfileError, load_profile  # noqa: E402
 from audit_report import summarize_runtime_sweep  # noqa: E402
+
+
+def _runtime_functions(*names: str, namespace=None):
+    path = SCRIPTS / "run_runtime_fault_sweep.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    wanted = set(names)
+    nodes = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert {node.name for node in nodes} == wanted
+    values = dict(namespace or {})
+    exec(
+        compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"),
+        values,
+        values,
+    )
+    return values
 
 
 def _profile(tmp_path: Path, fault_sweep: str, peripheral: str = "NRF52NVMC") -> Path:
@@ -180,6 +199,79 @@ def test_ecc_classification_uses_existing_one_and_multi_bit_paths() -> None:
     )
     assert one["ecc_words"][0]["classification"] == "correctable"
     assert two["ecc_words"][0]["classification"] == "uncorrectable"
+
+
+def test_followup_boot_restores_only_live_marginal_ecc_marks() -> None:
+    class Target:
+        def __init__(self):
+            self.correctable = set()
+            self.uncorrectable = set()
+
+        def ClearCorrectableWords(self):
+            self.correctable.clear()
+
+        def ClearUncorrectableWords(self):
+            self.correctable.clear()
+            self.uncorrectable.clear()
+
+        def ClearUncorrectableReadLog(self):
+            pass
+
+        def MarkWordCorrectable(self, offset):
+            self.correctable.add(int(offset))
+
+        def MarkWordUncorrectable(self, offset):
+            self.uncorrectable.add(int(offset))
+
+        def IsWordCorrectable(self, offset):
+            return int(offset) in self.correctable
+
+        def IsWordUncorrectable(self, offset):
+            return int(offset) in self.uncorrectable
+
+    target = Target()
+    functions = _runtime_functions(
+        "_marginal_mark_ecc",
+        "_marginal_live_ecc_words",
+        namespace={"backend": {"data": target}},
+    )
+    evidence = {
+        "ecc_words": [
+            {"offset": 0x10, "classification": "correctable"},
+            {"offset": 0x18, "classification": "uncorrectable"},
+        ]
+    }
+
+    functions["_marginal_mark_ecc"](evidence)
+    target.uncorrectable.clear()  # Firmware repaired the second word.
+    live = functions["_marginal_live_ecc_words"](evidence)
+    functions["_marginal_mark_ecc"](evidence, words=live)
+
+    assert target.correctable == {0x10}
+    assert target.uncorrectable == set()
+
+
+def test_runtime_rejects_overwritten_marginal_operation_before_control_boot() -> None:
+    path = SCRIPTS / "run_runtime_fault_sweep.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    function = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "run_marginal_operation"
+    )
+    comparison_line = next(
+        node.lineno for node in ast.walk(function)
+        if isinstance(node, ast.Compare)
+        and "expected_final" in ast.unparse(node)
+        and "completed" in ast.unparse(node)
+    )
+    control_line = next(
+        node.lineno for node in ast.walk(function)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "run_execute_fault"
+    )
+
+    assert comparison_line < control_line
 
 
 def test_decay_trigger_boundaries() -> None:

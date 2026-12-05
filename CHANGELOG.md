@@ -285,6 +285,16 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Corpus replay and publication preserve protected identities, refreshed key
+  hints, and same-run boundary history; replay policies now reject deferred or
+  approximate shard merges before replacing the working corpus.
+- Standalone reproducers preserve live ECC repairs, reference-atomicity boot
+  evidence, persistent-memory aliases, package imports, and portable Renode
+  includes across export.
+- Runtime recovery keeps approved-image dwell evidence, reset and boot-role
+  identity, marginal-operation ownership, and live ECC state across follow-up
+  boots; CPU-domain firmware resets now complete pending host stimulus at reset
+  entry.
 - Reproducer bundles preserve their analysis ELF, reset identity, and
   selected state across relocation instead of silently falling back to the
   boot image or a fresh reset context.

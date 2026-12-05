@@ -592,6 +592,7 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
         self.assertTrue(should_capture(1))
         self.assertTrue(should_capture(2))
         self.assertFalse(should_capture(3))
+        self.assertTrue(should_capture(3, corpus_replay=True))
         namespace["phase2_state_search"]["order"] = "coverage_guided"
         self.assertFalse(should_capture(3))
 

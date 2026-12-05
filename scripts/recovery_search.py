@@ -1433,6 +1433,7 @@ class RecoveryStateExplorer(object):
         self._consecutive_boots_without_new_coverage = 0
         self._discovery_counter = 0
         self._current_cov_parent = None
+        self._corpus_replay_active = False
         self._coverage_tracking_active = bool(
             self.order == "coverage_guided"
             or self.max_boots_without_new_coverage is not None
@@ -1606,7 +1607,13 @@ class RecoveryStateExplorer(object):
         """Boot one replay step without consulting computed verdict caches."""
         generation = len(chain)
         self.budget.booted += 1
-        booted = self.budget.measure("boot", self.boot_state, state, chain, generation)
+        self._corpus_replay_active = True
+        try:
+            booted = self.budget.measure(
+                "boot", self.boot_state, state, chain, generation
+            )
+        finally:
+            self._corpus_replay_active = False
         if len(booted) == 2:
             result, operations = booted
             trace_base_state = state

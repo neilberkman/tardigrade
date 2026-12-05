@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import ast
 import json
 import sys
 import tempfile
@@ -66,6 +67,22 @@ class InstructionSkipRegistrationTest(unittest.TestCase):
 
     def test_fault_type_label(self) -> None:
         self.assertEqual(_fault_type_label("i"), "instruction_skip")
+
+    def test_debug_replay_uses_the_runtime_instruction_patch_helper(self) -> None:
+        tree = ast.parse(RESC.read_text(encoding="utf-8"), filename=str(RESC))
+        function = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "_debug_prepare_and_arm_cut"
+        )
+        calls = {
+            node.func.id
+            for node in ast.walk(function)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        }
+
+        self.assertIn("patch_instruction_halfwords", calls)
+        self.assertNotIn("_resolve_instruction_skip_patch", calls)
 
 
 class SymbolGlobMatchingTest(unittest.TestCase):
