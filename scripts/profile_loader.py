@@ -1432,12 +1432,13 @@ def _parse_first_cut_keys(raw: Any, context: str) -> List[Dict[str, Any]]:
     required = {
         "kind", "function", "call_chain", "target", "occurrence", "index_hint",
     }
+    optional = {"group_size_hint", "call_chain_occurrence_hint"}
     for index, value in enumerate(raw):
         item_context = "{}[{}]".format(context, index)
         if not isinstance(value, dict):
             raise ProfileError("{}: expected mapping".format(item_context))
         missing = sorted(required - set(value))
-        unknown = sorted(set(value) - required)
+        unknown = sorted(set(value) - required - optional)
         if missing or unknown:
             raise ProfileError(
                 "{}: invalid chain key (missing={}, unknown={})".format(
@@ -1493,14 +1494,29 @@ def _parse_first_cut_keys(raw: Any, context: str) -> List[Dict[str, Any]]:
             raise ProfileError(
                 "{}.index_hint: expected a bounded non-negative integer".format(item_context)
             )
-        keys.append({
+        normalized = {
             "kind": kind,
             "function": function.strip(),
             "call_chain": [frame.strip() for frame in call_chain],
             "target": normalized_target,
             "occurrence": int(occurrence),
             "index_hint": int(index_hint),
-        })
+        }
+        for field in sorted(optional):
+            if field not in value:
+                continue
+            hint = value[field]
+            if (
+                type(hint) is not int
+                or not 1 <= hint <= MAX_PROFILE_FAULT_POINTS
+            ):
+                raise ProfileError(
+                    "{}.{}: expected a positive bounded integer".format(
+                        item_context, field
+                    )
+                )
+            normalized[field] = int(hint)
+        keys.append(normalized)
     return keys
 
 

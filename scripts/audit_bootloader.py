@@ -2531,6 +2531,8 @@ def _finish_chain_corpus(context, profile, rows):
     }
     refusal = None
     structured_refusals = None
+    policy_error = None
+    rejected_update = None
     if search.plan_only:
         summary = corpus_summary(base["entries"])
         summary["not_found"] = budget["entries_not_found"]
@@ -2588,14 +2590,32 @@ def _finish_chain_corpus(context, profile, rows):
             refusal = str(exc)
             summary = exc.summary
         else:
-            structured_refusals = corpus_history_refusals(base, updated, records)
+            structured_refusals = corpus_history_refusals(
+                base,
+                updated,
+                records,
+                exact_replay_keys_only=search.replay_only,
+            )
             if structured_refusals:
                 refusal = "corpus update refused: " + "; ".join(
                     str(item.get("reason") or item)
                     for item in structured_refusals
                 )
             elif "records" in budget:
-                _write_chain_corpus(context, updated, saved_checkpoint)
+                policy_error = corpus_policy_failure(
+                    summary,
+                    policy,
+                    records,
+                    entries=base.get("entries") or (),
+                )
+                if policy_error:
+                    rejected_path = context["path"].with_name(
+                        context["path"].stem + ".rejected.yaml"
+                    )
+                    write_corpus_atomic(rejected_path, updated)
+                    rejected_update = rejected_path.name
+                else:
+                    _write_chain_corpus(context, updated, saved_checkpoint)
         report = {
             **budget,
             "file": context["path"].name,
@@ -2610,6 +2630,9 @@ def _finish_chain_corpus(context, profile, rows):
         }
         if refusal:
             report["refused"] = structured_refusals or refusal
+        if policy_error:
+            report["policy_failure"] = policy_error
+            report["rejected_update"] = rejected_update
     details_by_id = {item["entry_id"]: item for item in summary["entries"]}
     for row in rows:
         replay = row.get("corpus_replay")
@@ -2620,8 +2643,7 @@ def _finish_chain_corpus(context, profile, rows):
         detail = details_by_id.get(str(replay.get("entry_id") or ""))
         if detail:
             replay.update(copy.deepcopy(detail))
-    policy_error = None
-    if report.get("replayed_here", True):
+    if policy_error is None and report.get("replayed_here", True):
         policy_error = corpus_policy_failure(
             summary, policy, records, entries=base.get("entries") or ()
         )

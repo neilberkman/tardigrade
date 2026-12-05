@@ -385,6 +385,17 @@ def test_profile_rejects_keys_outside_key_mode() -> None:
         RecoveryStateSearchConfig(first_cut_mode="keys")
 
 
+def test_profile_accepts_corpus_stability_hints_in_first_cut_keys() -> None:
+    from profile_loader import RecoveryStateSearchConfig
+
+    key = _captured_key(index_hint=7)
+    config = RecoveryStateSearchConfig(
+        first_cut_mode="keys", first_cut_keys=[key]
+    )
+
+    assert config.first_cut_keys == [key]
+
+
 def test_runtime_enriches_before_selection_and_selects_before_explorer() -> None:
     tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
     function = next(
