@@ -27,6 +27,7 @@ from chain_corpus import (  # noqa: E402
     empty_corpus,
     load_corpus,
     load_delta,
+    load_key_chain_spec,
     make_delta,
     merge_deltas,
     normalize_corpus,
@@ -807,7 +808,7 @@ def test_history_guard_rejects_replacing_recorded_ordinals():
 
 
 @pytest.mark.parametrize("purposes", [["seed"], ["seed", "boundary"]])
-def test_publish_never_rekeys_an_established_keyed_seed(purposes):
+def test_publish_keeps_established_keyed_seed_on_approximate_replay(purposes):
     original = corpus_entry(
         key_chain(function="established_seed", indices=(1,)),
         purposes=purposes,
@@ -826,18 +827,16 @@ def test_publish_never_rekeys_an_established_keyed_seed(purposes):
         }],
     }
 
-    with pytest.raises(CorpusPublishRefused) as refused:
-        publish_deltas(base, [make_delta(base, [replay], [record])])
+    published, report = publish_deltas(
+        base, [make_delta(base, [replay], [record])]
+    )
 
-    report = refused.value.report
-    assert report["retired"] == [original["id"]]
-    assert report["added"] == [entry_id(resolved_keys)]
-    assert report["refused"] == [{
-        "rule": "protected_purpose_history",
-        "entry_id": original["id"],
-        "purposes": sorted(purposes),
-        "reason": "merge would retire or remove a protected corpus chain",
-    }]
+    assert report["retired"] == []
+    assert report["added"] == []
+    assert report["refused"] == []
+    assert published["entries"][0]["id"] == original["id"]
+    assert published["entries"][0]["keys"] == original["keys"]
+    assert published["entries"][0]["last_resolution"] == record["resolutions"]
 
 
 def test_publish_preserves_explicitly_deferred_entries() -> None:
@@ -1855,6 +1854,40 @@ def test_corpus_replay_completeness_policies_name_entry_ids() -> None:
     assert corpus_policy_failure(summary, {}, records) is None
 
 
+def test_deferred_policy_includes_budget_exhausted_entries() -> None:
+    records = [
+        {"entry_id": "deferred", "status": "deferred"},
+        {"entry_id": "budget", "status": "budget_exhausted"},
+    ]
+
+    assert corpus_policy_failure(
+        corpus_summary([]), {"error_on_deferred": True}, records
+    ) == "deferred: budget, deferred"
+
+
+def test_publish_deltas_enforces_replay_policy_before_publication() -> None:
+    entry = corpus_entry(key_chain(function="limited", indices=(1,)))
+    base = dict(empty_corpus(), entries=[entry])
+    record = {
+        "entry_id": entry["id"],
+        "status": "budget_exhausted",
+        "reason": "replay_wall_time_limit",
+    }
+
+    with pytest.raises(CorpusPublishRefused) as refused:
+        publish_deltas(
+            base,
+            [make_delta(base, [], [record])],
+            policy={"error_on_deferred": True},
+        )
+
+    assert refused.value.report["refused"] == [{
+        "rule": "error_on_deferred",
+        "entry_ids": [entry["id"]],
+        "reason": "deferred: " + entry["id"],
+    }]
+
+
 @pytest.mark.parametrize(
     ("resolutions", "resolved_count"),
     [
@@ -2078,6 +2111,27 @@ def test_exact_replay_adds_stability_hints_without_replacing_recorded_index():
     assert corpus_history_refusals(base, updated, [record]) == []
 
 
+def test_exact_replay_refreshes_group_size_after_unrelated_write_is_added():
+    recorded_trace = _same_target_keys(["stable"])
+    current_trace = _same_target_keys(["stable", "other"])
+    existing = corpus_entry([recorded_trace[0]])
+    base = dict(empty_corpus(), entries=[existing])
+    resolution = TraceKeys(current_trace).resolve(existing["keys"][0])
+    assert resolution["status"] == "exact"
+    replay = row([current_trace[0]], outcome="success", entry=existing["id"])
+    record = {
+        "entry_id": existing["id"],
+        "status": "replayed",
+        "resolved_keys": [current_trace[0]],
+        "resolutions": [dict(resolution, observed_key=current_trace[0])],
+    }
+
+    updated, _ = update_corpus(base, [replay], [record])
+
+    assert updated["entries"][0]["keys"][0]["group_size_hint"] == 2
+    assert corpus_history_refusals(base, updated, [record]) == []
+
+
 def test_replay_only_refreshes_all_exact_keys_without_changing_entry_id():
     observed = key_chain(function="stable", indices=(4, 9, 15))
     legacy = [
@@ -2154,6 +2208,33 @@ def test_replay_only_keeps_non_exact_keys_and_reports_resolution():
     assert updated["entries"][0]["keys"] == original
     assert updated["entries"][0]["last_resolution"] == resolutions
     assert summary["entries"][0]["resolutions"] == resolutions
+
+
+def test_replay_only_approximate_seed_does_not_require_resolved_identity():
+    original = corpus_entry(
+        key_chain(function="old_caller", indices=(2,)), purposes=["seed"]
+    )
+    observed = key_chain(function="new_caller", indices=(2,))
+    base = dict(empty_corpus(), entries=[original])
+    replay = row(observed, outcome="success", entry=original["id"])
+    record = {
+        "entry_id": original["id"],
+        "status": "replayed",
+        "resolved_keys": observed,
+        "resolutions": [{
+            "status": "approximate",
+            "differences": ["call_chain"],
+            "observed_key": observed[0],
+        }],
+    }
+
+    updated, _ = update_corpus(
+        base, [replay], [record], exact_replay_keys_only=True
+    )
+
+    assert corpus_history_refusals(
+        base, updated, [record], exact_replay_keys_only=True
+    ) == []
 
 
 def test_refreshed_key_reports_removed_caller_not_found_and_can_be_superseded():
@@ -2261,6 +2342,50 @@ def test_protected_keyed_entry_can_be_superseded_with_history_preserved():
         "forced": False,
     }]
     assert corpus_history_refusals(base, updated, []) == []
+
+
+def test_supersede_revives_retired_successor_without_retirement_metadata():
+    source = corpus_entry(
+        key_chain(function="old", indices=(1,)), purposes=["seed"]
+    )
+    source["last_resolution"] = [{
+        "status": "approximate", "differences": ["occurrence"]
+    }]
+    successor = corpus_entry(
+        key_chain(function="new", indices=(2,)), outcome="pass",
+        ever_passed=True,
+    )
+    retired_successor = dict(
+        successor,
+        retired_reason="displaced_by_failure",
+        displaced_by=source["id"],
+    )
+    base = dict(
+        empty_corpus(), entries=[source], retired=[retired_successor]
+    )
+
+    updated, _ = supersede_corpus_entry(
+        base,
+        source["id"],
+        successor["keys"],
+        reason="the old operation moved",
+    )
+
+    revived = updated["entries"][0]
+    assert revived["id"] == successor["id"]
+    assert revived["ever_passed"] is True
+    assert not set(revived).intersection({
+        "retired_reason", "displaced_by", "superseded_by",
+        "supersession_reason", "supersession_forced",
+    })
+
+
+def test_long_inline_successor_keys_are_not_probed_as_a_path():
+    keys = key_chain(function="f" * 300, indices=(1,))
+    inline = yaml.safe_dump(keys, default_flow_style=True)
+
+    assert len(inline) > 255
+    assert load_key_chain_spec(inline) == keys
 
 
 def test_corpus_supersede_command_writes_successor_and_audit_summary(
@@ -2476,6 +2601,37 @@ def test_new_failure_displaces_a_passing_boundary_when_corpus_is_full():
         "failure_entry_id": failure_id,
     }]
     assert corpus_history_refusals(base, updated, []) == []
+
+
+def test_new_failure_can_displace_boundary_replayed_in_same_run():
+    boundary = passing_entry(
+        key_chain(function="boundary", indices=(0,)),
+        ["boundary"],
+        "1" * 64,
+    )
+    base = dict(empty_corpus(), entries=[boundary])
+    replay = row(boundary["keys"], outcome="success", entry=boundary["id"])
+    record = {
+        "entry_id": boundary["id"],
+        "status": "replayed",
+        "resolved_keys": boundary["keys"],
+        "resolutions": [
+            {"status": "exact", "observed_key": boundary["keys"][0]}
+        ],
+    }
+    failure = row(
+        key_chain(function="new_failure", indices=(2,)),
+        outcome="wrong_image",
+        state="f" * 64,
+    )
+
+    updated, _ = update_corpus(
+        base, [replay, failure], [record], max_entries=1
+    )
+
+    assert corpus_history_refusals(base, updated, [record]) == []
+    assert updated["retired"][0]["id"] == boundary["id"]
+    assert updated["retired"][0]["pass_streak"] == 2
 
 
 def test_protected_overflow_reports_boundary_seed_and_failure_counts():
@@ -2982,12 +3138,13 @@ def test_corpus_merge_command_reports_retired_entries_and_refusal(tmp_path, caps
         "protected_breakdown": {
             "boundaries": 2,
             "failure_owners": 0,
+            "history": 0,
             "seeds": 1,
         },
         "reason": (
             "merge refused: 3 protected entries exceed max_entries 1; "
             "raise max_entries to at least 3; protected breakdown: "
-            "boundaries 2, seeds 1, failure owners 0"
+            "boundaries 2, seeds 1, failure owners 0, history 0"
         ),
     }]
 
@@ -3146,8 +3303,11 @@ def test_unsharded_audit_preserves_passing_history_on_seed_collision(tmp_path) -
 
     assert error == "fails again after passing"
     assert "refused" not in report
-    assert path.read_bytes() != original
-    assert load_corpus(path) == published
+    assert path.read_bytes() == original
+    rejected = path.with_name("passing.rejected.yaml")
+    assert report["rejected_update"] == rejected.name
+    assert report["policy_failure"] == error
+    assert load_corpus(rejected) == published
     assert publication["refused"] == []
     assert published["entries"][0]["keys"] == keys
     assert published["entries"][0]["ever_passed"] is True

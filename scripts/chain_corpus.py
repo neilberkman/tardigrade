@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import os
 import re
 import tempfile
@@ -21,6 +22,14 @@ from fault_classification import result_has_issues, result_issue_reasons
 SCHEMA_VERSION = 1
 DELTA_SCHEMA_VERSION = 2
 _POINT = re.compile(r"^\s*([we])\[(\d+)\]\s*$", re.IGNORECASE)
+_RETIREMENT_FIELDS = frozenset({
+    "retired_reason", "superseded_by", "supersession_reason",
+    "supersession_forced", "displaced_by",
+})
+_REPLAY_HISTORY_FIELDS = frozenset({
+    "last_outcome", "last_classification", "last_resolution",
+    "not_found_runs", "ever_passed", "pass_streak", "failure_streak",
+})
 
 
 class ChainCorpusError(ValueError):
@@ -39,13 +48,14 @@ class CorpusSizeLimitError(ChainCorpusError):
         message = (
             "merge refused: {} protected entries exceed max_entries {}; "
             "raise max_entries to at least {}; protected breakdown: "
-            "boundaries {}, seeds {}, failure owners {}".format(
+            "boundaries {}, seeds {}, failure owners {}, history {}".format(
                 protected_count,
                 max_entries,
                 protected_count,
                 int(breakdown.get("boundaries", 0)),
                 int(breakdown.get("seeds", 0)),
                 int(breakdown.get("failure_owners", 0)),
+                int(breakdown.get("history", 0)),
             )
         )
         super().__init__(message)
@@ -64,6 +74,7 @@ class CorpusSizeLimitError(ChainCorpusError):
                     "boundaries": int(breakdown.get("boundaries", 0)),
                     "seeds": int(breakdown.get("seeds", 0)),
                     "failure_owners": int(breakdown.get("failure_owners", 0)),
+                    "history": int(breakdown.get("history", 0)),
                 },
                 "max_entries": max_entries,
                 "reason": message,
@@ -259,6 +270,9 @@ def supersede_corpus_entry(
     if not reason:
         raise ChainCorpusError("supersession reason must be non-empty")
     active = {entry["id"]: copy.deepcopy(entry) for entry in normalized["entries"]}
+    retired = {
+        entry["id"]: copy.deepcopy(entry) for entry in normalized["retired"]
+    }
     source = active.get(str(source_id))
     if source is None:
         raise ChainCorpusError("active corpus entry {} was not found".format(source_id))
@@ -313,6 +327,10 @@ def supersede_corpus_entry(
 
     active.pop(source["id"])
     existing = active.get(successor_id)
+    if existing is None and successor_id in retired:
+        existing = retired.pop(successor_id)
+        for field in _RETIREMENT_FIELDS:
+            existing.pop(field, None)
     if existing is None:
         successor: Dict[str, Any] = {
             "id": successor_id,
@@ -339,9 +357,6 @@ def supersede_corpus_entry(
     retired_source["supersession_reason"] = reason
     if force:
         retired_source["supersession_forced"] = True
-    retired = {
-        entry["id"]: copy.deepcopy(entry) for entry in normalized["retired"]
-    }
     retired[source["id"]] = retired_source
     result = normalize_corpus({
         "schema_version": SCHEMA_VERSION,
@@ -843,16 +858,28 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         resolved_keys = _completed_replay_keys(
             record, _entry_cut_count(committed_entry)
         )
-        if exact_replay_keys_only and resolved_keys and any(
-            not isinstance(resolution, Mapping)
-            or resolution.get("status") != "exact"
+        all_exact = bool(resolutions) and all(
+            isinstance(resolution, Mapping)
+            and resolution.get("status") == "exact"
             for resolution in resolutions
-        ):
+        )
+        if exact_replay_keys_only and resolved_keys and not all_exact:
             # Replay-only refreshes may record approximate outcomes, but they
             # must never move a committed cut while trying to add stability
             # hints. A later ordinary search can still re-key that evidence.
             resolved_keys = None
         target_id = entry_id(resolved_keys) if resolved_keys else entry_id_value
+        committed_is_protected = bool(
+            _SIZE_PROTECTED_PURPOSES.intersection(
+                committed_entry.get("purposes") or ()
+            )
+            or committed_entry.get("ever_passed")
+        )
+        if target_id != entry_id_value and committed_is_protected and not all_exact:
+            # Approximate resolution is evidence for an explicit supersession,
+            # not permission to silently move protected history to new keys.
+            resolved_keys = None
+            target_id = entry_id_value
         recorded_entry = (
             committed_active.get(target_id) or retired_history.get(target_id)
         )
@@ -860,7 +887,8 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         classification = replay_classification(history, outcome, signature)
         if recorded_entry is not None:
             resolved = copy.deepcopy(recorded_entry)
-            resolved.pop("retired_reason", None)
+            for field in _RETIREMENT_FIELDS:
+                resolved.pop(field, None)
             _merge_candidate(resolved, committed_entry)
             entry = resolved
         else:
@@ -901,14 +929,21 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                     for resolution in resolutions
                 )
             ):
-                # Exact replay may enrich an older key with non-identity hints.
+                # Exact replay may enrich an older key with non-identity hints
+                # and refresh the group size after nearby operations change.
                 enriched_keys = copy.deepcopy(entry["keys"])
                 for recorded, observed in zip(enriched_keys, resolved_keys):
-                    for field in (
-                        "group_size_hint", "call_chain_occurrence_hint"
+                    if "group_size_hint" in observed:
+                        recorded["group_size_hint"] = copy.deepcopy(
+                            observed["group_size_hint"]
+                        )
+                    if (
+                        "call_chain_occurrence_hint" not in recorded
+                        and "call_chain_occurrence_hint" in observed
                     ):
-                        if field not in recorded and field in observed:
-                            recorded[field] = copy.deepcopy(observed[field])
+                        recorded["call_chain_occurrence_hint"] = copy.deepcopy(
+                            observed["call_chain_occurrence_hint"]
+                        )
                 entry["keys"] = enriched_keys
         completed_updates.setdefault(target_id, []).append(entry)
         classifications[classification] = classifications.get(classification, 0) + 1
@@ -986,19 +1021,24 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                 index % len(new_failure_owners)
             ]
     protected_breakdown = {
-        "boundaries": sum(
-            "boundary" in set(by_value_id[chain_id].get("purposes") or ())
-            for chain_id in protected_ids
-        ),
-        "seeds": sum(
-            "seed" in set(by_value_id[chain_id].get("purposes") or ())
-            for chain_id in protected_ids
-        ),
-        "failure_owners": sum(
-            by_value_id[chain_id].get("last_outcome") == "fail"
-            for chain_id in set(signature_owner.values()) & protected_ids
-        ),
+        "boundaries": 0,
+        "seeds": 0,
+        "failure_owners": 0,
+        "history": 0,
     }
+    failure_owner_ids = set(signature_owner.values()) & protected_ids
+    for chain_id in protected_ids:
+        entry = by_value_id[chain_id]
+        purposes = set(entry.get("purposes") or ())
+        if chain_id in failure_owner_ids and entry.get("last_outcome") == "fail":
+            bucket = "failure_owners"
+        elif "seed" in purposes:
+            bucket = "seeds"
+        elif "boundary" in purposes:
+            bucket = "boundaries"
+        else:
+            bucket = "history"
+        protected_breakdown[bucket] += 1
     if refuse_protected_overflow and len(protected_ids) > max_entries:
         raise CorpusSizeLimitError(
             len(protected_ids), max_entries,
@@ -1074,15 +1114,21 @@ def corpus_summary(entries, classifications=None, details=(), *, new_ids=()):
     }
 
 
-def corpus_policy_failure(
+def corpus_policy_refusals(
     summary, policy, records=(), entries=(), entry_cut_counts=None
 ):
     classifications = summary["classifications"]
-    errors = []
+    refusals = []
     if policy.get("error_on_regression") and classifications.get("fails_again_after_passing"):
-        errors.append("fails again after passing")
+        refusals.append({
+            "rule": "error_on_regression",
+            "reason": "fails again after passing",
+        })
     if policy.get("error_on_different_failure") and classifications.get("fails_differently"):
-        errors.append("fails differently")
+        refusals.append({
+            "rule": "error_on_different_failure",
+            "reason": "fails differently",
+        })
     records = list(records or ())
     if policy.get("error_on_not_found"):
         entry_ids = sorted({
@@ -1090,14 +1136,23 @@ def corpus_policy_failure(
             if record.get("status") == "not_found" and record.get("entry_id")
         })
         if entry_ids:
-            errors.append("not found: " + ", ".join(entry_ids))
+            refusals.append({
+                "rule": "error_on_not_found",
+                "entry_ids": entry_ids,
+                "reason": "not found: " + ", ".join(entry_ids),
+            })
     if policy.get("error_on_deferred"):
         entry_ids = sorted({
             str(record.get("entry_id")) for record in records
-            if record.get("status") == "deferred" and record.get("entry_id")
+            if record.get("status") in {"deferred", "budget_exhausted"}
+            and record.get("entry_id")
         })
         if entry_ids:
-            errors.append("deferred: " + ", ".join(entry_ids))
+            refusals.append({
+                "rule": "error_on_deferred",
+                "entry_ids": entry_ids,
+                "reason": "deferred: " + ", ".join(entry_ids),
+            })
     if policy.get("error_on_approximate"):
         expected_counts = dict(entry_cut_counts or {})
         expected_counts.update(_entry_cut_counts(entries))
@@ -1137,12 +1192,30 @@ def corpus_policy_failure(
             ):
                 approximate_ids.append(entry_id_value)
         if incomplete:
-            errors.append("incomplete resolution: " + ", ".join(sorted(incomplete)))
+            refusals.append({
+                "rule": "error_on_approximate",
+                "entry_ids": sorted({
+                    item.split(" ", 1)[0] for item in incomplete
+                }),
+                "reason": "incomplete resolution: " + ", ".join(sorted(incomplete)),
+            })
         if approximate_ids:
-            errors.append(
-                "approximate resolution: " + ", ".join(sorted(set(approximate_ids)))
-            )
-    return ", ".join(errors) or None
+            entry_ids = sorted(set(approximate_ids))
+            refusals.append({
+                "rule": "error_on_approximate",
+                "entry_ids": entry_ids,
+                "reason": "approximate resolution: " + ", ".join(entry_ids),
+            })
+    return refusals
+
+
+def corpus_policy_failure(
+    summary, policy, records=(), entries=(), entry_cut_counts=None
+):
+    refusals = corpus_policy_refusals(
+        summary, policy, records, entries, entry_cut_counts
+    )
+    return ", ".join(item["reason"] for item in refusals) or None
 
 
 def make_delta(base: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
@@ -1319,6 +1392,7 @@ def merge_deltas(deltas: Sequence[Mapping[str, Any]], *, retain_not_found_runs: 
 def _corpus_history_guard(
     base: Mapping[str, Any], updated: Mapping[str, Any],
     replay_records: Sequence[Mapping[str, Any]],
+    *, exact_replay_keys_only: bool = False,
 ) -> Dict[str, Any]:
     """Compare an update with committed corpus history."""
     normalized_base = normalize_corpus(dict(base))
@@ -1356,6 +1430,7 @@ def _corpus_history_guard(
 
     rekeyed_entry_ids: Dict[str, str] = {}
     rekeyed_seeds: Dict[str, str] = {}
+    exact_key_updates: Dict[str, List[Dict[str, Any]]] = {}
     for record in replay_records:
         old_id = str(record.get("entry_id") or "")
         old_entry = before.get(old_id)
@@ -1363,6 +1438,15 @@ def _corpus_history_guard(
             record, _entry_cut_count(old_entry or {})
         )
         if not resolved_keys or old_entry is None:
+            continue
+        resolutions = record.get("resolutions") or ()
+        all_exact = bool(resolutions) and all(
+            isinstance(item, Mapping) and item.get("status") == "exact"
+            for item in resolutions
+        )
+        if all_exact:
+            exact_key_updates[old_id] = resolved_keys
+        if exact_replay_keys_only and not all_exact:
             continue
         resolved_id = entry_id(resolved_keys)
         if resolved_id != old_id:
@@ -1384,6 +1468,7 @@ def _corpus_history_guard(
     for chain_id in sorted(set(recorded_before) & set(recorded_after)):
         before_keys = recorded_before[chain_id]["keys"]
         after_keys = recorded_after[chain_id]["keys"]
+        observed_keys = exact_key_updates.get(chain_id) or ()
         identities_match = (
             len(before_keys) == len(after_keys)
             and all(
@@ -1392,15 +1477,27 @@ def _corpus_history_guard(
             )
         )
         preserved_hints = identities_match and all(
-            all(
-                field not in before_key
-                or before_key[field] == after_key.get(field)
-                for field in (
-                    "index_hint", "group_size_hint",
-                    "call_chain_occurrence_hint",
+            (
+                before_key.get("index_hint") == after_key.get("index_hint")
+                and (
+                    "call_chain_occurrence_hint" not in before_key
+                    or before_key["call_chain_occurrence_hint"]
+                    == after_key.get("call_chain_occurrence_hint")
+                )
+                and (
+                    "group_size_hint" not in before_key
+                    or before_key["group_size_hint"]
+                    == after_key.get("group_size_hint")
+                    or (
+                        index < len(observed_keys)
+                        and after_key.get("group_size_hint")
+                        == observed_keys[index].get("group_size_hint")
+                    )
                 )
             )
-            for before_key, after_key in zip(before_keys, after_keys)
+            for index, (before_key, after_key) in enumerate(
+                zip(before_keys, after_keys)
+            )
         )
         if not preserved_hints:
             refusals.append({
@@ -1430,14 +1527,20 @@ def _corpus_history_guard(
             _entry_seed_ids(entry) - _entry_seed_ids(successor or {})
         )
         preserved_source = False
+        preserved_displacement_source = False
         if retired_entry is not None:
             comparable = copy.deepcopy(retired_entry)
-            for field in (
-                "retired_reason", "superseded_by", "supersession_reason",
-                "supersession_forced", "displaced_by",
-            ):
+            for field in _RETIREMENT_FIELDS:
                 comparable.pop(field, None)
             preserved_source = canonical(comparable) == canonical(entry)
+            replay_comparable = copy.deepcopy(comparable)
+            committed_comparable = copy.deepcopy(entry)
+            for field in _REPLAY_HISTORY_FIELDS:
+                replay_comparable.pop(field, None)
+                committed_comparable.pop(field, None)
+            preserved_displacement_source = (
+                canonical(replay_comparable) == canonical(committed_comparable)
+            )
         displaced_by = (
             str(retired_entry.get("displaced_by") or "")
             if isinstance(retired_entry, Mapping)
@@ -1451,7 +1554,7 @@ def _corpus_history_guard(
             and displaced_for_failure is not None
             and displaced_for_failure.get("last_outcome") == "fail"
             and displaced_for_failure.get("signature")
-            and preserved_source
+            and preserved_displacement_source
         )
         if valid_failure_displacement:
             continue
@@ -1514,6 +1617,15 @@ def _corpus_history_guard(
         )
         if not resolved_keys or old_entry is None:
             continue
+        if not old_entry.get("point_ids"):
+            continue
+        if exact_replay_keys_only:
+            resolutions = record.get("resolutions") or ()
+            if not resolutions or any(
+                not isinstance(item, Mapping) or item.get("status") != "exact"
+                for item in resolutions
+            ):
+                continue
         for seed_id in _entry_seed_ids(old_entry):
             required_seed_ids[seed_id] = entry_id(resolved_keys)
     for seed_id, resolved_id in sorted(required_seed_ids.items()):
@@ -1538,9 +1650,13 @@ def _corpus_history_guard(
 def corpus_history_refusals(
     base: Mapping[str, Any], updated: Mapping[str, Any],
     replay_records: Sequence[Mapping[str, Any]],
+    *, exact_replay_keys_only: bool = False,
 ) -> List[Dict[str, Any]]:
     """Return publication-equivalent history refusals for a corpus update."""
-    return _corpus_history_guard(base, updated, replay_records)["refused"]
+    return _corpus_history_guard(
+        base, updated, replay_records,
+        exact_replay_keys_only=exact_replay_keys_only,
+    )["refused"]
 
 
 def publish_deltas(
@@ -1550,6 +1666,7 @@ def publish_deltas(
     seeds: Sequence[Any] = (),
     retain_not_found_runs: int = 3,
     max_entries: int = 1000,
+    policy: Mapping[str, Any] | None = None,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """Merge shard deltas after enforcing working-corpus history invariants."""
     _validate_delta_schema(deltas)
@@ -1625,6 +1742,12 @@ def publish_deltas(
     )
     guard = _corpus_history_guard(base, merged, selected_replay_records)
     refusals.extend(guard["refused"])
+    refusals.extend(corpus_policy_refusals(
+        merge_summary,
+        policy or {},
+        selected_replay_records,
+        entries=base.get("entries") or (),
+    ))
     before = guard["before"]
     after = guard["after"]
     rekeyed_entry_ids = guard["rekeyed_entry_ids"]
@@ -1688,9 +1811,15 @@ def load_key_chain_spec(value: str | Path) -> List[Dict[str, Any]]:
     text = str(value)
     candidate = Path(text).expanduser()
     try:
-        raw = yaml.safe_load(
-            candidate.read_text(encoding="utf-8") if candidate.is_file() else text
-        )
+        is_file = candidate.is_file()
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise ChainCorpusError(
+                "cannot inspect successor keys path: {}".format(exc)
+            ) from exc
+        is_file = False
+    try:
+        raw = yaml.safe_load(candidate.read_text(encoding="utf-8") if is_file else text)
     except (OSError, yaml.YAMLError) as exc:
         raise ChainCorpusError("cannot read successor keys: {}".format(exc)) from exc
     if isinstance(raw, Mapping) and "keys" in raw:

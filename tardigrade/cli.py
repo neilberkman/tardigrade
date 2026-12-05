@@ -138,6 +138,11 @@ def _corpus_profile_settings(profile_path: Path):
         "seed_chains": list(corpus.seed_chains),
         "replay_shard": corpus.replay_shard,
         "shard_count": int(search.shard_count),
+        "policy": {
+            "error_on_not_found": bool(corpus.error_on_not_found),
+            "error_on_deferred": bool(corpus.error_on_deferred),
+            "error_on_approximate": bool(corpus.error_on_approximate),
+        },
     }
 
 
@@ -318,6 +323,11 @@ def main(argv=None):
     )
     corpus_merge.add_argument("--retain-not-found-runs", type=int)
     corpus_merge.add_argument("--max-entries", type=int)
+    corpus_merge.add_argument(
+        "--ignore-replay-policy",
+        action="store_true",
+        help="publish despite profile replay completeness policy failures",
+    )
     corpus_merge.add_argument("--summary", "--report", dest="summary", type=Path,
                               help="write the merge summary, including retired entries, as JSON")
     corpus_supersede = corpus_commands.add_parser(
@@ -613,6 +623,15 @@ def main(argv=None):
                             seeds=args.seed_chain,
                             retain_not_found_runs=args.retain_not_found_runs,
                             max_entries=args.max_entries,
+                            policy=(
+                                None
+                                if args.ignore_replay_policy
+                                else (
+                                    profile_settings["policy"]
+                                    if profile_settings is not None
+                                    else None
+                                )
+                            ),
                         )
                     else:
                         merged, summary = merge_deltas(

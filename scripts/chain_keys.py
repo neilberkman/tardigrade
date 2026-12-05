@@ -130,7 +130,6 @@ class TraceKeys(object):
 
         if (
             observed is not None
-            and current_size == recorded_size
             and observed.get("call_chain_occurrence_hint")
             == recorded_chain_occurrence
         ):
