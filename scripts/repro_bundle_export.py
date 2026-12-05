@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -176,36 +177,142 @@ def _runtime_module_files(name: str, roots: List[Path]) -> List[Tuple[Path, str]
     return found
 
 
-def _resc_references(source: Path) -> Tuple[List[Tuple[Path, str]], List[str]]:
-    """Return included files and Python imports named by a Renode script."""
+def _python_source(source: Path) -> str:
+    """Read Python using its declared PEP 263 source encoding."""
+    try:
+        with tokenize.open(str(source)) as stream:
+            return stream.read()
+    except (OSError, SyntaxError, UnicodeError) as exc:
+        raise ValueError(
+            "cannot decode runtime Python source {}: {}".format(source, exc)
+        ) from exc
+
+
+def _relative_import_files(
+    tree: ast.AST, source: Path, destination: str
+) -> List[Tuple[Path, str]]:
+    """Resolve package-relative imports and preserve their package paths."""
+    pending: List[Tuple[Path, str]] = []
+    source_parent = source.parent
+    destination_parent = Path(destination).parent
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or node.level < 1:
+            continue
+        base_source = source_parent
+        base_destination = destination_parent
+        for _ in range(node.level - 1):
+            base_source = base_source.parent
+            base_destination = base_destination.parent
+        module_parts = [part for part in (node.module or "").split(".") if part]
+        module_source = base_source.joinpath(*module_parts)
+        module_destination = base_destination.joinpath(*module_parts)
+        candidates: List[Tuple[Path, Path]] = [
+            (module_source.with_suffix(".py"), module_destination.with_suffix(".py")),
+            (module_source / "__init__.py", module_destination / "__init__.py"),
+        ]
+        for alias in node.names:
+            alias_name = str(alias.name or "")
+            if alias_name and alias_name != "*":
+                candidates.extend([
+                    (
+                        module_source / (alias_name + ".py"),
+                        module_destination / (alias_name + ".py"),
+                    ),
+                    (
+                        module_source / alias_name / "__init__.py",
+                        module_destination / alias_name / "__init__.py",
+                    ),
+                ])
+        for candidate, relative in candidates:
+            if candidate.is_file():
+                pending.append((candidate.resolve(), relative.as_posix()))
+    return pending
+
+
+_RESC_INCLUDE = re.compile(
+    r"^(?P<prefix>\s*include\s+@?)(?:\"(?P<double>[^\"]+)\"|'(?P<single>[^']+)'|(?P<bare>\S+))",
+    re.MULTILINE,
+)
+_RESC_PYTHON = re.compile(
+    r"^\s*python\s+(?P<literal>\"\"\".*?\"\"\"|'''.*?'''|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def _resc_references(
+    source: Path, repo_root: Path
+) -> Tuple[List[Tuple[Path, str]], List[str], str]:
+    """Return staged includes, Python imports, and a portable Renode script."""
+    try:
+        text = source.read_bytes().decode("utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(
+            "cannot decode Renode runtime script {} as UTF-8: {}".format(
+                source, exc
+            )
+        ) from exc
     includes: List[Tuple[Path, str]] = []
     imports: List[str] = []
-    for raw_line in source.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        include = re.match(r"^include\s+@?(?:\"([^\"]+)\"|'([^']+)'|(\S+))", line)
-        if include:
-            token = next(value for value in include.groups() if value is not None)
+    replacements: Dict[str, str] = {}
+    for include in _RESC_INCLUDE.finditer(text):
+        token = next(
+            value for value in (
+                include.group("double"), include.group("single"), include.group("bare")
+            ) if value is not None
+        )
+        if token.startswith("$ORIGIN/"):
+            relative = Path(token[len("$ORIGIN/"):])
+            candidate = (source.parent / relative).resolve()
+        else:
             relative = Path(token)
-            candidate = (
-                relative if relative.is_absolute() else source.parent / relative
-            ).resolve()
-            if not candidate.is_file():
-                raise FileNotFoundError(
-                    "runtime script {} includes missing file {}".format(source, token)
+            if relative.is_absolute():
+                candidate = relative.resolve()
+                relative = Path(candidate.name)
+            else:
+                repo_candidate = (repo_root / relative).resolve()
+                local_candidate = (source.parent / relative).resolve()
+                candidate = (
+                    repo_candidate if repo_candidate.is_file() else local_candidate
                 )
-            safe = Path(*[part for part in relative.parts if part not in (".", "..")])
-            includes.append((candidate, safe.as_posix() or candidate.name))
-        if not line.startswith("python "):
-            continue
-        literal = line[len("python "):].strip()
+        if not candidate.is_file():
+            raise FileNotFoundError(
+                "runtime script {} includes missing file {}".format(source, token)
+            )
+        safe = Path(*[
+            part for part in relative.parts
+            if part not in ("", ".", "..", "$ORIGIN")
+        ])
+        safe_text = safe.as_posix() or candidate.name
+        includes.append((candidate, safe_text))
+        indentation = re.match(r"^\s*", include.group(0)).group(0)
+        replacements[include.group(0)] = (
+            indentation + 'include @"$ORIGIN/' + safe_text + '"'
+        )
+    rewritten = text
+    for original, replacement in replacements.items():
+        rewritten = rewritten.replace(original, replacement)
+
+    python_matches = list(_RESC_PYTHON.finditer(text))
+    python_commands = len(re.findall(r"^\s*python\s+", text, re.MULTILINE))
+    if len(python_matches) != python_commands:
+        raise ValueError(
+            "cannot analyze a Python command in Renode runtime script {}".format(
+                source
+            )
+        )
+    for match in python_matches:
+        literal = match.group("literal")
         try:
             code = ast.literal_eval(literal)
             tree = ast.parse(code) if isinstance(code, str) else None
-        except (SyntaxError, ValueError):
-            tree = None
-        if tree is not None:
-            imports.extend(_imports_outside_type_checking(tree))
-    return includes, imports
+        except (SyntaxError, ValueError) as exc:
+            raise ValueError(
+                "cannot analyze Python command in Renode runtime script {}: {}".format(
+                    source, exc
+                )
+            ) from exc
+        imports.extend(_imports_outside_type_checking(tree))
+    return includes, imports, rewritten
 
 
 def stage_runtime_sources(
@@ -277,14 +384,27 @@ def stage_runtime_sources(
         imports: List[str] = []
         if source.suffix.lower() == ".py":
             try:
-                imports = _imports_outside_type_checking(
-                    ast.parse(source.read_text(encoding="utf-8"))
-                )
-            except SyntaxError:
-                imports = []
+                tree = ast.parse(_python_source(source), filename=str(source))
+            except SyntaxError as exc:
+                raise ValueError(
+                    "cannot analyze imports in runtime Python source {}: {}".format(
+                        source, exc
+                    )
+                ) from exc
+            imports = _imports_outside_type_checking(tree)
+            pending.extend(_relative_import_files(
+                tree, source, destination_key
+            ))
         elif source.suffix.lower() == ".resc":
-            includes, imports = _resc_references(source)
-            pending.extend(includes)
+            includes, imports, rewritten = _resc_references(source, repo_root)
+            destination.write_text(rewritten, encoding="utf-8")
+            pending.extend(
+                (
+                    included,
+                    (Path(destination_key).parent / relative).as_posix(),
+                )
+                for included, relative in includes
+            )
         for name in imports:
             pending.extend(_runtime_module_files(name, roots))
 
@@ -328,6 +448,14 @@ def _row_inputs(row: Dict[str, Any], report_data: Optional[Dict[str, Any]], prof
         control_state = _result_state_payload(control)
         if isinstance(control_state, dict):
             inputs["control_state"] = control_state
+    sequence = row.get("update_sequence")
+    if (
+        isinstance(sequence, dict)
+        and isinstance(sequence.get("phase_records"), list)
+    ):
+        inputs["update_sequence"] = {
+            "phase_records": sequence["phase_records"]
+        }
     return inputs
 
 

@@ -251,6 +251,10 @@ def bundle_observation(source: Dict[str, Any], inputs: Dict[str, Any]) -> Dict[s
         observation["pre_state"] = inputs["pre_state"]
     if isinstance(inputs.get("control_state"), dict):
         observation["control_state"] = inputs["control_state"]
+    if isinstance(inputs.get("update_sequence"), dict):
+        observation["update_sequence"] = inputs["update_sequence"]
+    if isinstance(source.get("boot_cycles"), list):
+        observation["boot_cycles"] = source["boot_cycles"]
     for stage in ("semantic_state", "fault_semantic_state"):
         if isinstance(source.get(stage), dict):
             observation[stage] = source[stage]

@@ -1601,6 +1601,61 @@ def test_invariant_details_supply_exact_path_and_stage_written_values() -> None:
     assert summary["unclassified"] == 0
 
 
+def test_reference_atomicity_observations_supply_path_matcher_evidence() -> None:
+    cut = [
+        {"stage": "cut", "path": "head", "before": 4, "after": 5,
+         "actual": 4, "phase": "before"},
+        {"stage": "cut", "path": "record[0]", "before": 17, "after": 18,
+         "actual": None, "phase": "unexpected"},
+        {"stage": "cut", "path": "record[1]", "before": 18, "after": 20,
+         "actual": 19, "phase": "written", "accept": "written", "written": 19},
+    ]
+    repeat = [
+        {"stage": "repeat", "cycle": 1, "path": "head", "before": 4,
+         "after": 5, "actual": 5, "phase": "after"},
+        {"stage": "repeat", "cycle": 1, "path": "record[1]", "before": 18,
+         "after": 20, "actual": 19, "phase": "written",
+         "accept": "written", "written": 19},
+    ]
+    row = {
+        "point_id": "atomic", "state_identity": "atomic-state",
+        "finding_codes": ["ATOMIC"],
+        "invariant_violations": [{
+            "name": "reference_state_atomicity",
+            "details": {
+                "finding_code": "ATOMIC",
+                "violations": [cut[1], cut[2], repeat[1]],
+                "cut_observations": cut,
+                "repeat_observations": repeat,
+            },
+        }],
+    }
+    classes = _parse_known_findings({
+        "atomic": {
+            "finding_codes": ["ATOMIC"],
+            "paths_after_cut": {
+                "unchanged": {"head": 4},
+                "lost": {"record[0]": None},
+                "changed": {"record[1]": 19},
+            },
+            "paths_after_repeat": {
+                "changed": {"head": 5, "record[1]": 19},
+            },
+            "written_path_values": {
+                "after_cut": {"record[1]": 19},
+                "after_repeat": {"record[1]": 19},
+            },
+        },
+    })
+
+    summary = summarize_known_findings(
+        [row], [_failure("atomic", "atomic-state")], classes
+    )
+
+    assert summary["counts"] == {"atomic": 1}
+    assert summary["unclassified"] == 0
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_exact_path_evidence_rejects_conflicting_duplicate_values(reverse: bool) -> None:
     path_diffs = [

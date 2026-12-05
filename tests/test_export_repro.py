@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import sys
 import tarfile
+import types
 import zlib
 
 import pytest
@@ -1633,6 +1634,7 @@ def test_standalone_probe_context_reads_raw_state_and_marked_words() -> None:
         "_as_int",
         "_fmt_u32",
         "_read_nvm_bytes",
+        "_live_marked_offsets",
         "ProbeMemory",
         "_probe_memory_context",
     }
@@ -1665,4 +1667,91 @@ def test_standalone_probe_context_reads_raw_state_and_marked_words() -> None:
     assert context["torn_words"](0x08000000, 0x30) == [
         "0x08000010", "0x08000020"
     ]
+
+    class RepairedBackend(Backend):
+        def UncorrectableWordsToString(self):
+            return ""
+
+        def TornWordsToString(self):
+            return ""
+
+    repaired = namespace["_probe_memory_context"](
+        object(),
+        RepairedBackend(),
+        "mram",
+        0x08000000,
+        0x100,
+        {"uncorrectable_offsets": [0x10], "torn_word_offsets": [0x20]},
+    )
+    assert repaired["uncorrectable_words"](0x08000000, 0x30) == []
+    assert repaired["torn_words"](0x08000000, 0x30) == []
+    assert namespace["_live_marked_offsets"](
+        RepairedBackend(), "UncorrectableWordsToString", [0x10]
+    ) == []
+
+
+def test_bundle_auto_volatile_discovery_excludes_persistent_aliases(
+    monkeypatch,
+) -> None:
+    import ast
+
+    tree = ast.parse(export_repro._render_reproduce_recovery_py())
+    wanted = {"_subtract_bundle_ranges", "_discover_bundle_volatile_regions"}
+    body = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    namespace: dict[str, object] = {}
+    exec(compile(ast.Module(body=body, type_ignores=[]), "reproducer", "exec"), namespace)
+
+    class MappedMemory:
+        pass
+
+    clr = types.ModuleType("clr")
+    clr.GetClrType = lambda value: value
+    memory_module = types.ModuleType("Antmicro.Renode.Peripherals.Memory")
+    memory_module.MappedMemory = MappedMemory
+    monkeypatch.setitem(sys.modules, "clr", clr)
+    monkeypatch.setitem(sys.modules, "Antmicro", types.ModuleType("Antmicro"))
+    monkeypatch.setitem(
+        sys.modules, "Antmicro.Renode", types.ModuleType("Antmicro.Renode")
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "Antmicro.Renode.Peripherals",
+        types.ModuleType("Antmicro.Renode.Peripherals"),
+    )
+    monkeypatch.setitem(
+        sys.modules, "Antmicro.Renode.Peripherals.Memory", memory_module
+    )
+
+    persistent = MappedMemory()
+    controller = types.SimpleNamespace(Nvm=persistent)
+
+    class AddressRange:
+        def __init__(self, start, end):
+            self.StartAddress = start
+            self.EndAddress = end
+
+    registrations = [
+        types.SimpleNamespace(Range=AddressRange(0x08000000, 0x08000FFF)),
+        types.SimpleNamespace(Range=AddressRange(0x20000000, 0x20000FFF)),
+    ]
+    machine = types.SimpleNamespace(
+        GetPeripheralsOfType=lambda _kind: [persistent],
+        GetLocalName=lambda _peripheral: "persistent_alias",
+        SystemBus=types.SimpleNamespace(
+            GetRegistrationPoints=lambda _peripheral: registrations
+        ),
+    )
+
+    discovered = namespace["_discover_bundle_volatile_regions"](
+        machine,
+        {"volatile_regions_auto": True},
+        controller,
+        0x08000000,
+        0x1000,
+    )
+
+    assert discovered == []
 

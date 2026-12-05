@@ -1073,8 +1073,12 @@ def summarize_known_findings(
                 if not isinstance(value, dict):
                     continue
                 entry_stage = value.get("stage")
-                if entry_stage is not None and str(entry_stage) != stage:
-                    continue
+                if entry_stage is not None:
+                    normalized_stage = {
+                        "cut": "after_cut", "repeat": "after_repeat"
+                    }.get(str(entry_stage), str(entry_stage))
+                    if normalized_stage != stage:
+                        continue
                 path = value.get("path", value.get("name", value.get("field")))
                 if path is None:
                     continue
@@ -1144,6 +1148,21 @@ def summarize_known_findings(
                     candidates.append(nested.get(stage))
                 elif isinstance(nested, list):
                     candidates.append(nested)
+            reference_stage = "cut" if stage == "after_cut" else "repeat"
+            candidates.append(
+                details.get(
+                    "cut_observations"
+                    if stage == "after_cut"
+                    else "repeat_observations"
+                )
+            )
+            violations = details.get("violations")
+            if isinstance(violations, list):
+                candidates.append([
+                    item for item in violations
+                    if isinstance(item, dict)
+                    and str(item.get("stage") or "") == reference_stage
+                ])
             for candidate in candidates:
                 collect_diff_entries(candidate)
         value_conflicts = {
@@ -1212,8 +1231,12 @@ def summarize_known_findings(
                 if not isinstance(item, dict):
                     continue
                 item_stage = item.get("stage")
-                if item_stage is not None and str(item_stage) != stage:
-                    continue
+                if item_stage is not None:
+                    normalized_stage = {
+                        "cut": "after_cut", "repeat": "after_repeat"
+                    }.get(str(item_stage), str(item_stage))
+                    if normalized_stage != stage:
+                        continue
                 path = item.get("path", item.get("name", item.get("field")))
                 has_actual = any(
                     key in item
@@ -1269,6 +1292,25 @@ def summarize_known_findings(
                     "written_values",
                 ):
                     collect(direct.get(key))
+            observations = details.get(
+                "cut_observations"
+                if stage == "after_cut"
+                else "repeat_observations"
+            )
+            if isinstance(observations, list):
+                collect([
+                    item for item in observations
+                    if isinstance(item, dict) and "written" in item
+                ])
+            violations = details.get("violations")
+            if isinstance(violations, list):
+                reference_stage = "cut" if stage == "after_cut" else "repeat"
+                collect([
+                    item for item in violations
+                    if isinstance(item, dict)
+                    and str(item.get("stage") or "") == reference_stage
+                    and "written" in item
+                ])
         conflicts = {
             path for path, observed in observed_values.items() if len(observed) > 1
         }
