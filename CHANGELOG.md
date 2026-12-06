@@ -390,6 +390,13 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- `reference_state_atomicity` `repeat: append_once` now reports only the cut
+  violation when an unreadable or unexpected cut cycle is followed by a valid
+  repeat progression consistent with 0 or 1 cut applications
+  (`before + delta * cycle_index` or `before + delta * (1 + cycle_index)`,
+  remaining consistent on later cycles), and preserves both valid expectations
+  in repeat violation evidence instead of emitting a spurious
+  `rewritten_repeat` failure.
 - `reference_state_atomicity` now validates every earlier boot cycle
   (`boot_cycles[:-1]`) on multi-cycle control rows for untouched preservation,
   unexpected or `forbidden_reference_paths` leaves, `verify_only` integrity,

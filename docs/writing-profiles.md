@@ -2414,7 +2414,11 @@ models a non-idempotent append performed once per boot. It requires the clean
 two-cycle `after` list to equal `before + delta + delta`, derives `delta`, and
 accepts either `before` or `before + delta` on the cut boot. The first repeat
 must then contain respectively one or two copies of `delta`; later repeats
-must add exactly one more copy each. A malformed control reference or a wrong,
+must add exactly one more copy each. When the cut boot itself was unexpected
+or unreadable, the cut violation is reported on its own and repeat cycles
+accept either progression consistent with 0 or 1 cut-cycle applications
+(`before + delta * cycle_index` or `before + delta * (1 + cycle_index)`,
+remaining consistent across subsequent repeat cycles). A malformed control reference or a wrong,
 missing, duplicated, or reordered delta fails closed. Rules apply to the named
 path and its descendants.
 
