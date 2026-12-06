@@ -2651,6 +2651,11 @@ fault_handler_early_stop_config = _decode_profile_json_variable(
     {'mode': 'off', 'symbols': [], 'addresses': []},
     dict,
 )
+stimulus_early_stop_config = _decode_profile_json_variable(
+    'stimulus_early_stop_b64',
+    {'mode': 'off', 'settle_s': 0.0},
+    dict,
+)
 expected_rollback_at_cycle = get_optional_int_var('expected_rollback_at_cycle')
 try:
     boot_cycles = int(boot_cycles_raw, 0) if boot_cycles_raw else 1
@@ -7606,6 +7611,14 @@ def merge_stop_status_signals(signals, prefix, status):
     if status.get('terminal_self_branch_observation') is not None:
         signals[prefix + '_terminal_self_branch_observation'] = status.get(
             'terminal_self_branch_observation'
+        )
+    if status.get('fault_handler_early_stop') is not None:
+        signals[prefix + '_fault_handler_early_stop'] = dict(
+            status.get('fault_handler_early_stop')
+        )
+    if status.get('stimulus_early_stop') is not None:
+        signals[prefix + '_stimulus_early_stop'] = dict(
+            status.get('stimulus_early_stop')
         )
     if status.get('success_terminal') is not None:
         signals[prefix + '_success_terminal'] = status.get('success_terminal')
@@ -15734,6 +15747,166 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         'self_branch': False,
     }
     fault_early_stop_hooks = {}
+    _ses_raw = globals().get('stimulus_early_stop_config')
+    _ses_cfg = _ses_raw if isinstance(_ses_raw, dict) else {}
+    _ses_mode = str(_ses_cfg.get('mode', 'off') or 'off').strip().lower()
+    try:
+        _ses_settle_s = max(0.0, float(_ses_cfg.get('settle_s', 0.0) or 0.0))
+    except Exception:
+        _ses_settle_s = 0.0
+    _stimulus_api_for_stop = globals().get('stimulus')
+    _ses_active = bool(
+        (not calibration_mode)
+        and (not stop_on_fault)
+        and (_ses_mode in ('slice', 'immediate'))
+        and _stimulus_api_for_stop is not None
+        and hasattr(_stimulus_api_for_stop, 'has_pending')
+    )
+    stimulus_early_stop_state = {
+        'mode': _ses_mode if _ses_active else 'off',
+        'settle_s': round(_ses_settle_s, 6) if _ses_active else 0.0,
+        'triggered': False,
+        'halted_mid_slice': False,
+        'deferred_slices': 0,
+        'completed_boot_index': None,
+        'completed_at_emulated_s': None,
+        'completed_at_virtual_s': None,
+        'stopped_at_iter': None,
+        'stopped_at_emulated_s': None,
+        'completed_event': None,
+    }
+    _prev_stim_completion_observer = None
+    _prev_stim_queue_observer = None
+    _stim_observers_installed = False
+
+    def _stimulus_blocks_early_stop(cur_emulated_s):
+        if not _ses_active:
+            return False
+        try:
+            if bool(_stimulus_api_for_stop.has_pending()):
+                stimulus_early_stop_state['completed_at_emulated_s'] = None
+                return True
+            if _ses_settle_s > 0.0 and bool(_stimulus_api_for_stop.has_items_for_boot()):
+                if stimulus_early_stop_state['completed_at_emulated_s'] is None:
+                    stimulus_early_stop_state['completed_at_emulated_s'] = float(
+                        cur_emulated_s
+                    )
+                elapsed_settle = float(cur_emulated_s) - float(
+                    stimulus_early_stop_state['completed_at_emulated_s']
+                )
+                return (elapsed_settle + 1e-9) < _ses_settle_s
+        except Exception:
+            return False
+        return False
+
+    def _stimulus_note_triggered(cur_iter, cur_emulated_s):
+        if not _ses_active:
+            return
+        try:
+            if bool(_stimulus_api_for_stop.is_complete_for_boot()):
+                stimulus_early_stop_state['triggered'] = True
+                stimulus_early_stop_state['stopped_at_iter'] = int(cur_iter) + 1
+                stimulus_early_stop_state['stopped_at_emulated_s'] = round(
+                    float(cur_emulated_s), 6
+                )
+        except Exception:
+            pass
+
+    def _stimulus_criteria_ready_mid_slice():
+        if terminal_after_reset and not reset_observation.get('observed'):
+            return False
+        if approved_dwell_state is not None and not approved_dwell_state.get('completed'):
+            return False
+        try:
+            pc_here = _read_cpu_pc_fast(cpu_ref)
+            capture_sticky_pc(pc_here)
+        except Exception:
+            pass
+        try:
+            vtor_here = as_int(bus.ReadDoubleWord(0xE000ED08))
+            if vtor_here != 0:
+                for sn, (s_lo, s_hi) in slot_ranges.items():
+                    if s_lo <= vtor_here < s_hi:
+                        sticky_vtor['value'] = vtor_here
+                        sticky_vtor['slot'] = sn
+                        sticky_vtor['captured'] = True
+                        break
+        except Exception:
+            pass
+        if poll_success_checks:
+            try:
+                _ft_mid = _build_fault_timing_snapshot()
+                if _accepts_kwarg(_reset_gated_success_stop_observation, 'followup_cycle'):
+                    _obs_mid = _reset_gated_success_stop_observation(
+                        cpu_ref,
+                        reset_observation,
+                        fault_timing=_ft_mid,
+                        effective_criteria=effective_criteria,
+                        fault_injected=bool(fault_injected),
+                        followup_cycle=bool(followup_cycle),
+                    )
+                elif _accepts_fault_timing_kwarg(_reset_gated_success_stop_observation):
+                    _obs_mid = _reset_gated_success_stop_observation(
+                        cpu_ref,
+                        reset_observation,
+                        fault_timing=_ft_mid,
+                    )
+                else:
+                    _obs_mid = _reset_gated_success_stop_observation(
+                        cpu_ref, reset_observation
+                    )
+                return bool(
+                    isinstance(_obs_mid, dict)
+                    and _obs_mid.get('boot_outcome') == 'success'
+                )
+            except Exception:
+                return False
+        if sticky_vtor['captured']:
+            return int(vtor_settle_iters) == 0
+        if pc_handoff_slot is not None:
+            return bool(
+                sticky_pc['captured']
+                and sticky_pc.get('slot') == pc_handoff_slot
+            )
+        return not bool(success_vtor_slot)
+
+    def _on_stimulus_boot_complete(boot_idx, trigger_event):
+        if (
+            not _ses_active
+            or _ses_mode != 'immediate'
+            or _ses_settle_s > 0.0
+            or fault_early_stop_state.get('detected')
+            or lockup_state.get('detected')
+            or stimulus_early_stop_state.get('halted_mid_slice')
+        ):
+            return
+        if not _stimulus_criteria_ready_mid_slice():
+            return
+        stimulus_early_stop_state['halted_mid_slice'] = True
+        stimulus_early_stop_state['completed_boot_index'] = int(boot_idx)
+        stimulus_early_stop_state['completed_at_virtual_s'] = _current_rel_virtual_s()
+        stimulus_early_stop_state['completed_event'] = (
+            dict(trigger_event) if isinstance(trigger_event, dict) else None
+        )
+        try:
+            cpu_ref.IsHalted = True
+        except Exception:
+            pass
+
+    def _on_stimulus_frame_queued(boot_idx, _frame_id):
+        if not stimulus_early_stop_state.get('halted_mid_slice'):
+            return
+        completed_boot = stimulus_early_stop_state.get('completed_boot_index')
+        if completed_boot is not None and int(boot_idx) != int(completed_boot):
+            return
+        stimulus_early_stop_state['halted_mid_slice'] = False
+        stimulus_early_stop_state['completed_boot_index'] = None
+        stimulus_early_stop_state['completed_at_emulated_s'] = None
+        try:
+            if not fault_early_stop_state.get('detected') and not lockup_state.get('detected'):
+                cpu_ref.IsHalted = False
+        except Exception:
+            pass
 
     def _trigger_fault_early_stop(
         c_ref, hook_addr, rule, exc_num=None, insn_text=None, is_sb=False, require_fault_ipsr=True
@@ -16529,6 +16702,20 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         _stim_dt = max(0.0, _stim1 - _stim0)
         return _err, _rf_dt, _stim_dt, _was_obs
 
+    if (
+        _ses_active
+        and _ses_mode == 'immediate'
+        and _ses_settle_s <= 0.0
+        and hasattr(_stimulus_api_for_stop, 'set_completion_observer')
+        and hasattr(_stimulus_api_for_stop, 'set_queue_observer')
+    ):
+        _prev_stim_completion_observer = _stimulus_api_for_stop.set_completion_observer(
+            _on_stimulus_boot_complete
+        )
+        _prev_stim_queue_observer = _stimulus_api_for_stop.set_queue_observer(
+            _on_stimulus_frame_queued
+        )
+        _stim_observers_installed = True
     try:
         setup_before_first_slice_s = max(0.0, _time.time() - t0)
         for iters in range(max_iters):
@@ -16775,6 +16962,14 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         break
             _record_slice_fault_timing(iters, emulated_s, vtor_now, pc_now)
             _slice_fault_timing = _build_fault_timing_snapshot()
+            _stim_pending_now = _stimulus_blocks_early_stop(emulated_s)
+            if stimulus_early_stop_state.get('halted_mid_slice') and _stim_pending_now:
+                stimulus_early_stop_state['halted_mid_slice'] = False
+                stimulus_early_stop_state['completed_boot_index'] = None
+                try:
+                    cpu_ref.IsHalted = False
+                except Exception:
+                    pass
             if approved_dwell_state is not None:
                 _cur_w_for_app = get_total_writes()
                 _cur_e_for_app = get_total_erases()
@@ -17009,12 +17204,16 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         approved_dwell_state['completed'] = True
                         approved_dwell_state['ok'] = True
                         if not poll_success_checks:
-                            reason = (
-                                'vtor_captured'
-                                if sticky_vtor['captured']
-                                else 'pc_captured'
-                            )
-                            break
+                            if _stim_pending_now:
+                                stimulus_early_stop_state['deferred_slices'] += 1
+                            else:
+                                _stimulus_note_triggered(iters, emulated_s)
+                                reason = (
+                                    'vtor_captured'
+                                    if sticky_vtor['captured']
+                                    else 'pc_captured'
+                                )
+                                break
             calibration_success_gate_satisfied = bool(
                 not terminal_after_reset or reset_observation.get('observed')
             )
@@ -17072,21 +17271,35 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         )
                     )
             if success_terminal_observation is not None:
-                cpu_ref.IsHalted = True
                 terminal_outcome = success_terminal_observation.get(
                     'boot_outcome', 'success'
                 )
                 if terminal_outcome == 'success':
                     record_checks_held(iters, emulated_s)
-                    reason = 'success_terminal_after_reset' if terminal_after_reset else 'success_terminal'
+                    if _stim_pending_now:
+                        stimulus_early_stop_state['deferred_slices'] += 1
+                        success_terminal_observation = None
+                    else:
+                        _stimulus_note_triggered(iters, emulated_s)
+                        cpu_ref.IsHalted = True
+                        reason = 'success_terminal_after_reset' if terminal_after_reset else 'success_terminal'
+                        break
                 else:
+                    cpu_ref.IsHalted = True
                     terminal_reason = 'outcome_terminal_after_reset' if terminal_after_reset else 'outcome_terminal'
                     reason = '{}({})'.format(terminal_reason, terminal_outcome)
-                break
-            if sticky_vtor['captured'] and not poll_success_checks and (
-                approved_dwell_state is None or not approved_dwell_state.get('started')
+                    break
+            if (
+                sticky_vtor['captured']
+                and not poll_success_checks
+                and (
+                    approved_dwell_state is None
+                    or not approved_dwell_state.get('started')
+                )
             ):
-                if vtor_settle_remaining < 0:
+                if _stim_pending_now:
+                    stimulus_early_stop_state['deferred_slices'] += 1
+                elif vtor_settle_remaining < 0:
                     # First capture.
                     if vtor_settle_iters == 0:
                         # Immediate stop (default/sweep behavior).
@@ -17108,6 +17321,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         if runfor_infrastructure_error is not None:
                             reason = 'runfor_infrastructure_error'
                             break
+                        _stimulus_note_triggered(iters, emulated_s)
                         if _post_vtor_fault_active():
                             # Fault active after VTOR capture. Only flag as hardfault if
                             # VTOR is NOT in the expected slot — post-handoff fault is the
@@ -17154,6 +17368,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     if runfor_infrastructure_error is not None:
                         reason = 'runfor_infrastructure_error'
                         break
+                    _stimulus_note_triggered(iters, emulated_s)
                     if _post_vtor_fault_active():
                         _vtor_expected = False
                         if success_vtor_slot == 'any':
@@ -17173,7 +17388,24 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 and sticky_pc.get('slot') == pc_handoff_slot
                 and not sticky_vtor['captured']
             ):
-                reason = 'pc_captured'
+                if _stim_pending_now:
+                    stimulus_early_stop_state['deferred_slices'] += 1
+                else:
+                    _stimulus_note_triggered(iters, emulated_s)
+                    reason = 'pc_captured'
+                    break
+            if (
+                _ses_active
+                and not _stim_pending_now
+                and not poll_success_checks
+                and not success_vtor_slot
+                and pc_handoff_slot is None
+                and approved_dwell_state is None
+                and bool(_stimulus_api_for_stop.is_complete_for_boot())
+            ):
+                _stimulus_note_triggered(iters, emulated_s)
+                cpu_ref.IsHalted = True
+                reason = 'stimulus_complete'
                 break
             cur_writes = get_total_writes()
             cur_erases = get_total_erases()
@@ -17232,6 +17464,15 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 bool(sticky_vtor['captured']),
                 pc_progress,
             )
+            if _ses_active:
+                try:
+                    progress_key = progress_key + (
+                        int(_stimulus_api_for_stop.event_count()),
+                        int(_stimulus_api_for_stop.pending_count()),
+                        pc_now if _stim_pending_now else None,
+                    )
+                except Exception:
+                    pass
             now = _time.time()
             if (
                 prev_progress_key is None
@@ -17311,6 +17552,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 zero_writes_is_brick
                 and cur_writes == 0
                 and not expect_writes
+                and not (_ses_active and _stim_pending_now)
                 and not (image_scoped_checks and reset_observation.get('post_reset_checks_pending'))
                 and not (
                     approved_dwell_state is not None
@@ -17332,6 +17574,13 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             if elapsed > wall_timeout:
                 reason = 'wall_timeout({:.0f}s)'.format(elapsed)
                 break
+            if stimulus_early_stop_state.get('halted_mid_slice'):
+                stimulus_early_stop_state['halted_mid_slice'] = False
+                stimulus_early_stop_state['completed_boot_index'] = None
+                try:
+                    cpu_ref.IsHalted = False
+                except Exception:
+                    pass
         # If we hit max_iters while mid-settle, finalize the VTOR capture.
         if (
             approved_dwell_state is not None
@@ -17411,6 +17660,17 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             }
         if callable(_fpr_stop_fn):
             _fpr_stop_fn(_fpr_target)
+        if _stim_observers_installed:
+            try:
+                _stimulus_api_for_stop.set_completion_observer(
+                    _prev_stim_completion_observer
+                )
+            except Exception:
+                pass
+            try:
+                _stimulus_api_for_stop.set_queue_observer(_prev_stim_queue_observer)
+            except Exception:
+                pass
         if _observer_slot is not None and fault_timing_state.get('interrupt_hook_installed'):
             _observer_slot[0] = _prev_interrupt_observer
         for _es_addr, _es_cb in list(fault_early_stop_hooks.items()):
@@ -17564,6 +17824,12 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     }
     if fault_early_stop_state.get('detected'):
         status['fault_handler_early_stop'] = dict(fault_early_stop_state)
+    if _ses_active and (
+        stimulus_early_stop_state.get('triggered')
+        or stimulus_early_stop_state.get('halted_mid_slice')
+        or int(stimulus_early_stop_state.get('deferred_slices', 0)) > 0
+    ):
+        status['stimulus_early_stop'] = dict(stimulus_early_stop_state)
     if runfor_infrastructure_error is not None:
         status['infrastructure_error'] = True
         status['error_kind'] = runfor_infrastructure_error.get(

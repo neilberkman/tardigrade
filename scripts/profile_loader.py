@@ -3113,6 +3113,7 @@ class FaultSweepConfig:
         "marginal_operations",
         "fault_handler_early_stop",
         "skip_followup_on_terminal_fault",
+        "stimulus_early_stop",
     )
 
     def __init__(
@@ -3191,6 +3192,7 @@ class FaultSweepConfig:
         marginal_operations: Optional["MarginalOperationsConfig"] = None,
         fault_handler_early_stop: Optional[Dict[str, Any]] = None,
         skip_followup_on_terminal_fault: bool = False,
+        stimulus_early_stop: Optional[Dict[str, Any]] = None,
     ) -> None:
         self._driver_functions: Tuple[str, ...] = tuple(driver_functions or ())
         self.mode = mode
@@ -3359,6 +3361,11 @@ class FaultSweepConfig:
             else {"mode": "off", "symbols": [], "addresses": []}
         )
         self.skip_followup_on_terminal_fault = bool(skip_followup_on_terminal_fault)
+        self.stimulus_early_stop = (
+            dict(stimulus_early_stop)
+            if isinstance(stimulus_early_stop, dict)
+            else {"mode": "off", "settle_s": 0.0}
+        )
         self._raw_boot_cycle_hook = self.boot_cycle_hook
         self._resolved_boot_cycle_hook = self.boot_cycle_hook
         self.expected_rollback_at_cycle = (
@@ -5802,6 +5809,12 @@ class ProfileConfig:
             vars_list.append("FAULT_HANDLER_EARLY_STOP_B64:{}".format(encoded_fhes))
         if fs.skip_followup_on_terminal_fault:
             vars_list.append("SKIP_FOLLOWUP_ON_TERMINAL_FAULT:true")
+        ses = fs.stimulus_early_stop if isinstance(fs.stimulus_early_stop, dict) else {}
+        if ses.get("mode", "off") != "off":
+            encoded_ses = base64.b64encode(
+                json.dumps(ses, sort_keys=True).encode("utf-8")
+            ).decode("ascii")
+            vars_list.append("STIMULUS_EARLY_STOP_B64:{}".format(encoded_ses))
         if fs.boot_cycle_hook:
             vars_list.append(
                 "BOOT_CYCLE_HOOK:{}".format(
@@ -7800,6 +7813,65 @@ def _parse_fault_handler_early_stop(raw: Any) -> Dict[str, Any]:
     return {"mode": mode, "symbols": symbols, "addresses": addresses}
 
 
+def _parse_stimulus_early_stop(raw: Any) -> Dict[str, Any]:
+    if raw is None or raw is False:
+        return {"mode": "off", "settle_s": 0.0}
+    if raw is True:
+        return {"mode": "immediate", "settle_s": 0.0}
+    if isinstance(raw, str):
+        mode = raw.strip().lower()
+        if mode in ("off", "false", "none", ""):
+            return {"mode": "off", "settle_s": 0.0}
+        if mode in ("immediate", "halt"):
+            return {"mode": "immediate", "settle_s": 0.0}
+        if mode == "slice":
+            return {"mode": "slice", "settle_s": 0.0}
+        raise ProfileError(
+            "fault_sweep.stimulus_early_stop: expected boolean, 'off', "
+            "'slice', 'immediate', or a mapping, got {!r}".format(raw)
+        )
+    if not isinstance(raw, dict):
+        raise ProfileError(
+            "fault_sweep.stimulus_early_stop: expected boolean, string, or mapping"
+        )
+    allowed = {"mode", "settle_s"}
+    unknown = set(raw.keys()) - allowed
+    if unknown:
+        raise ProfileError(
+            "fault_sweep.stimulus_early_stop: unknown key(s): {}".format(
+                ", ".join(sorted(unknown))
+            )
+        )
+    mode_raw = raw.get("mode", "immediate")
+    if isinstance(mode_raw, bool):
+        mode = "immediate" if mode_raw else "off"
+    elif isinstance(mode_raw, str):
+        mode = mode_raw.strip().lower()
+        if mode == "halt":
+            mode = "immediate"
+    else:
+        raise ProfileError(
+            "fault_sweep.stimulus_early_stop.mode: expected 'off', 'slice', or 'immediate'"
+        )
+    if mode not in ("off", "slice", "immediate"):
+        raise ProfileError(
+            "fault_sweep.stimulus_early_stop.mode: expected 'off', 'slice', or 'immediate', got {!r}".format(
+                mode_raw
+            )
+        )
+    settle_raw = raw.get("settle_s", 0.0)
+    if (
+        isinstance(settle_raw, bool)
+        or not isinstance(settle_raw, (int, float))
+        or not math.isfinite(float(settle_raw))
+        or float(settle_raw) < 0.0
+    ):
+        raise ProfileError(
+            "fault_sweep.stimulus_early_stop.settle_s: expected non-negative finite number"
+        )
+    return {"mode": mode, "settle_s": float(settle_raw)}
+
+
 def _parse_fault_sweep(
     raw: Optional[Dict[str, Any]],
     *,
@@ -8193,6 +8265,9 @@ def _parse_fault_sweep(
         skip_followup_on_terminal_fault=_parse_bool(
             raw.get("skip_followup_on_terminal_fault", False),
             "fault_sweep.skip_followup_on_terminal_fault",
+        ),
+        stimulus_early_stop=_parse_stimulus_early_stop(
+            raw.get("stimulus_early_stop")
         ),
     )
     fs_cfg._raw_boot_cycle_hook = raw_boot_cycle_hook
@@ -13426,6 +13501,7 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "marginal_operations",
         "fault_handler_early_stop",
         "skip_followup_on_terminal_fault",
+        "stimulus_early_stop",
     }
 )
 
@@ -15234,6 +15310,7 @@ def main() -> int:
         "setup_once_per_machine": profile.fault_sweep.setup_once_per_machine,
         "fault_handler_early_stop": dict(profile.fault_sweep.fault_handler_early_stop),
         "skip_followup_on_terminal_fault": profile.fault_sweep.skip_followup_on_terminal_fault,
+        "stimulus_early_stop": dict(profile.fault_sweep.stimulus_early_stop),
         "tracking_start_symbol": profile.fault_sweep.tracking_start_symbol,
         "tracking_start_address": profile.fault_sweep.tracking_start_address,
         "recovery_tracking_start_symbol": (
