@@ -225,6 +225,10 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Changed
 
+- CI now runs `pytest` across four duration-balanced shards, splits
+  `renode-tests` between peripheral suites and repro-bundle verification, and
+  splits `runtime-self-update-e2e` between reset-gated/MRAM campaigns and
+  reset-entry debug coverage.
 - Reference-derived atomicity checks now validate their reference contract on
   control rows, cover every non-fault setup phase and control boot cycle,
   record real control fault-entry telemetry, accept probe-selected or
