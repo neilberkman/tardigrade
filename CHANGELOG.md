@@ -8,6 +8,23 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Declared persistent-range observation (`memory.persistent_ranges`, or
+  XIP-disjoint `state_search.address_ranges`) on memory-mapped NVM peripherals:
+  `PersistentReadObserver` and `PersistentReadSetTracker` scope read tracking
+  and first-read observation to the declared mutable persistent ranges so XIP
+  instruction fetches and constant reads from an immutable code range do not
+  trip `mapped_memory_xip_unobserved` or `insn_fetch`, enabling both
+  `state_search.read_set_reuse` and `state_search.snapshot_start` on
+  XIP-from-flash/MRAM layouts. The non-persistent complement (bytes and ECC
+  marks) is hashed once as an immutable input (`immutable_region_sha256`) and
+  checked per candidate state; writes outside the declared ranges fail closed
+  with `write_outside_observed_persistent_ranges`. Also documents the minimal
+  C# opt-in contract for custom `extra_peripherals` NVM models.
+- Shard-local `state_search.read_set_reuse` (`shard_count > 1`) with offline
+  shard merge parity (`scripts/merge_state_search.py`), preserving unread bytes
+  across deeper cuts, aggregating verification and hit counts, and keeping
+  read-observability diagnostics (`read_tracking_complete`,
+  `untracked_regions`) orthogonal to non-observability refusals.
 - Recovery state search supports concurrent multi-worker execution on one
   machine (`state_search.workers` or `--workers N`): one host
   `RecoveryStateExplorer` dispatches independent frontier states concurrently

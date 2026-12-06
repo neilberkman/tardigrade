@@ -3605,12 +3605,42 @@ fault_sweep:
 - **Complete read observability gate**: Read-set reuse activates only when every
   read path to persistent memory is observed by the emulator (`NVMemory`,
   non-XIP `MappedMRAMTracker` without DMA bus masters, internal `SPINORFlash`,
-  `I2CEEPROM`, `CFIFlash`, plus state-probe and boot-cycle-hook reads). For
+  `I2CEEPROM`, `CFIFlash`, custom `extra_peripherals` implementing the opt-in
+  read-tracking contract below, plus state-probe and boot-cycle-hook reads). For
   memories with reads the emulator cannot see—such as `MappedMemory`-backed fast
-  flash controllers, XIP execution out of `MappedMRAMTracker`, DMA-accessible
-  `MappedMemory`, or untracked OTP/secondary persistent regions—read-set reuse
-  is refused and `recovery_state_search.read_set_reuse.refused_reason` reports
-  the untracked region and cause.
+  flash controllers, unobserved XIP execution out of `MappedMRAMTracker`,
+  DMA-accessible `MappedMemory`, or untracked OTP/secondary persistent
+  regions—read-set reuse is refused and
+  `recovery_state_search.read_set_reuse.refused_reason` reports the untracked
+  region and cause.
+- **XIP-from-NVM chips with declared persistent ranges**: On MCUs that execute
+  immutable firmware directly out of the same memory-mapped flash or MRAM that
+  stores mutable persistent records (for example, a 2 MiB mapped device with
+  immutable code at `0x000000–0x1BFFFF` and mutable records at
+  `0x1C0000–0x1FFFFF`), declare the mutable persistent subranges under
+  `memory.persistent_ranges` (or constrain mutations with
+  `state_search.address_ranges` disjoint from `bootloader_entry` /
+  `bootloader_region`):
+
+  ```yaml
+  memory:
+    persistent_ranges:
+      - name: records
+        start: 0x001C0000
+        end: 0x001FFFFF
+        # Half-open {base: 0x001C0000, size: 0x00040000} is also accepted.
+  ```
+
+  When declared persistent ranges are strictly disjoint from executable code,
+  the emulator scopes both `PersistentReadSetTracker` and
+  `PersistentReadObserver` to those ranges so instruction fetches and constant
+  reads from the fixed code range do not trip `mapped_memory_xip_unobserved` or
+  `insn_fetch`. The entire non-persistent complement (bytes and ECC marks) is
+  hashed once as an immutable input (`immutable_region_sha256`) and checked per
+  state via `PersistentState` chunk leaves; any write outside the declared
+  persistent ranges marks the read set incomplete
+  (`write_outside_observed_persistent_ranges`), and any instruction fetch inside
+  the persistent ranges still fails closed with `mapped_memory_xip_unobserved`.
 - **Separate accounting and sampled verification**: `recovery_state_search`
   reports `states_reused_exact` and `states_reused_by_read_set` separately
   (`states_reused == states_reused_exact + states_reused_by_read_set`), along
@@ -3666,7 +3696,13 @@ fault_sweep:
   explicit `address` reached after an earlier persistent read), snapshot starts
   are refused and `recovery_state_search.snapshot_start` reports
   `refused_reason` and `earliest_read` (`address`, `offset`, `width`, `pc`,
-  `operation`, `virtual_us`, `wall_us`, `instructions`).
+  `operation`, `virtual_us`, `wall_us`, `instructions`). On XIP-from-NVM chips
+  that declare `memory.persistent_ranges` (or XIP-disjoint
+  `state_search.address_ranges`), first-read observation is scoped to those
+  persistent subranges so snapshot capture stops immediately before the first
+  read of persistent records and overlays only the persistent subranges on
+  restore (falling back to a cold boot for any candidate whose immutable code
+  region digest differs from `immutable_region_sha256`).
 - **Sampled cold-boot verification and automatic fallback**: Starting on the
   first snapshot-started boot and every `verify_every` snapshot boots
   thereafter, the harness runs a cold boot of the exact same state and compares
@@ -4423,6 +4459,79 @@ together when tracking starts, before the first tracked operation:
 - `string TrackingBaseUncorrectableWordsToString()` enumerates the
   uncorrectable program units at that same boundary, using the backend's
   uncorrectable-word table format with region-relative byte offsets.
+
+#### Opting custom `extra_peripherals` NVM models into first-read observation and read-set reuse
+
+`boot_time_breakdown.first_persistent_read`, `state_search.snapshot_start`, and
+`state_search.read_set_reuse` discover read-observation support on the active
+NVM peripheral through duck-typed C# members built on `PersistentReadObserver`
+and `PersistentReadSetTracker` from `peripherals/ITardigradeFaultInjectable.cs`.
+Custom models loaded through `extra_peripherals` (for example,
+`CustomNvmModel.cs`) can opt in by exposing the following minimal contract:
+
+1. **First-read observation (`boot_time_breakdown` and `snapshot_start`)**:
+   - `public PersistentReadObserver ReadObserver => readObserver;`
+   - `public void BeginFirstReadObservation(ICPU cpu = null)`: call
+     `readObserver.Begin(machine)`, `readObserver.CaptureStartInstructions(cpu)`,
+     and for memory-mapped XIP devices check
+     `PersistentReadObserver.TryRecordXipAtPc(readObserver, cpu, baseAddress, size)`
+     before installing any read hook needed to observe CPU reads.
+   - `public void StopFirstReadObservation()`: call `readObserver.Stop()` and
+     remove any temporary read hook when no longer needed.
+   - On every CPU read of persistent memory while
+     `readObserver.Enabled && !readObserver.Observed`, call
+     `readObserver.Record(offset, busAddress, width, pc, operation, cpu)` (or
+     `PersistentReadObserver.TryRecordMemoryAccessRead(...)`).
+2. **Exact read-set tracking (`state_search.read_set_reuse`)**:
+   - `public PersistentReadSetTracker ReadSetTracker => readSetTracker;`
+   - `public void BeginReadSetTracking(ICPU cpu = null)`: call
+     `readSetTracker.Begin(Size)` and install any read hook needed so every CPU
+     read and write to persistent memory is reported. If the device uses a
+     direct `MappedMemory` backing that bypasses read hooks on instruction
+     fetches, call `readSetTracker.MarkIncomplete("mapped_memory_xip_unobserved")`
+     whenever `cpu.PC` or an `InsnFetch` falls inside the observed range
+     (`readSetTracker.OverlapsObservedRange(offset, width)`).
+   - `public void StopReadSetTracking(ICPU cpu = null)`: perform any final PC
+     check, call `readSetTracker.Stop()`, and remove temporary hooks.
+   - On every CPU read while `readSetTracker.Enabled && readSetTracker.Complete`,
+     call `readSetTracker.RecordRead(offset, width)`. On every write or erase,
+     call `readSetTracker.RecordWrite(offset, length, readModifyWrite)` or
+     `readSetTracker.RecordPartialUnitWrite(unitOffset, unitSize, writeStart, writeLength)`
+     (respecting `readSetTracker.TrackPartialUnitSiblingReads`, which the
+     harness sets before each boot).
+3. **Persistent-range scoping (automatic via `PersistentReadObserver` / `PersistentReadSetTracker`)**:
+   - The harness calls `SetObservedRanges(spec)` / `ClearObservedRanges()`
+     directly on `ReadObserver` and `ReadSetTracker` before each boot whenever
+     `memory.persistent_ranges` (or XIP-disjoint `state_search.address_ranges`)
+     is active. Both helpers persist their configured ranges across `Begin()` /
+     `Stop()` calls, automatically filter reads outside the declared ranges,
+     and mark the read set incomplete (`write_outside_observed_persistent_ranges`)
+     if a write lands outside them.
+
+Minimal skeleton for a custom `extra_peripherals` NVM peripheral:
+
+```csharp
+public PersistentReadObserver ReadObserver => readObserver;
+public PersistentReadSetTracker ReadSetTracker => readSetTracker;
+private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+private readonly PersistentReadSetTracker readSetTracker = new PersistentReadSetTracker();
+
+public void BeginFirstReadObservation(ICPU cpu = null)
+{
+    readObserver.Begin(machine);
+    readObserver.CaptureStartInstructions(cpu);
+    // For memory-mapped devices, also check XIP at reset PC:
+    // PersistentReadObserver.TryRecordXipAtPc(readObserver, cpu, baseAddress, size);
+}
+
+public void StopFirstReadObservation() => readObserver.Stop();
+
+public void BeginReadSetTracking(ICPU cpu = null) => readSetTracker.Begin(Size);
+public void StopReadSetTracking(ICPU cpu = null) => readSetTracker.Stop();
+```
+
+During `Reset()`, preserve `ReadObserver` and `ReadSetTracker` observed ranges
+just as durable backing storage is preserved.
 
 ### NVM controller
 

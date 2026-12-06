@@ -11,6 +11,7 @@ from __future__ import division
 
 import base64
 import binascii
+import hashlib
 
 from recovery_state import PersistentState, _STATE_CHUNK_SIZE
 
@@ -43,6 +44,80 @@ def merge_byte_spans(spans):
             cur_start, cur_end = start, end
     merged.append((cur_start, cur_end - cur_start))
     return tuple(merged)
+
+
+def format_byte_spans(spans):
+    """Format (offset, length) spans as 'start:length' lines for C# trackers."""
+    merged = merge_byte_spans(spans)
+    if not merged:
+        return ""
+    return "\n".join("{}:{}".format(int(start), int(length)) for start, length in merged)
+
+
+def compute_complement_spans(total_length, observed_spans):
+    """Return merged (offset, length) spans covering [0, total_length) outside observed_spans."""
+    total = int(total_length)
+    if total <= 0:
+        return ()
+    merged = merge_byte_spans(observed_spans)
+    if not merged:
+        return ()
+    comp = []
+    cursor = 0
+    for start, length in merged:
+        s = max(0, min(total, int(start)))
+        e = max(s, min(total, int(start) + int(length)))
+        if s > cursor:
+            comp.append((cursor, s - cursor))
+        if e > cursor:
+            cursor = e
+    if cursor < total:
+        comp.append((cursor, total - cursor))
+    return tuple(comp)
+
+
+def compute_immutable_region_digest(
+    state, region_name, observed_spans, program_unit=4
+):
+    """Hash all bytes and uncorrectable marks in region_name outside observed_spans.
+
+    Uses PersistentState's precomputed chunk SHA-256 leaves for full chunks so
+    checking an immutable XIP code image outside declared persistent ranges is
+    fast and exact.
+    """
+    region = state.region(region_name)
+    comp_spans = compute_complement_spans(region.length, observed_spans)
+    hasher = hashlib.sha256()
+    hasher.update("immutable:{}:{}".format(region_name, int(region.length)).encode("ascii"))
+    chunk_size = region.chunk_size
+    leaves = region.levels[0]
+    for start, length in comp_spans:
+        hasher.update(":S{}:{}".format(int(start), int(length)).encode("ascii"))
+        for chunk_idx, in_start, in_end in _split_span_by_chunk(
+            start, length, chunk_size
+        ):
+            chunk = region.chunks[chunk_idx]
+            if in_start == 0 and in_end == len(chunk):
+                hasher.update(b"L")
+                hasher.update(leaves[chunk_idx])
+            else:
+                hasher.update(
+                    "B{}:{}:{}".format(int(chunk_idx), int(in_start), int(in_end)).encode("ascii")
+                )
+                hasher.update(_to_bytes(chunk[in_start:in_end]))
+    if state.uncorrectable_words:
+        unit = max(1, int(program_unit))
+        comp_units = _units_overlapping_spans(comp_spans, unit)
+        outside_marks = sorted(
+            int(off)
+            for rname, off in state.uncorrectable_words
+            if str(rname) == str(region_name) and int(off) in comp_units
+        )
+        if outside_marks:
+            hasher.update(
+                ("U:" + ",".join(str(o) for o in outside_marks)).encode("ascii")
+            )
+    return hasher.hexdigest()
 
 
 def parse_byte_spans(text):

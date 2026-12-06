@@ -1054,3 +1054,171 @@ def test_sharded_read_set_reuse_preserves_orthogonal_observability_diagnostics()
         "incomplete_read_tracking:region=nvm:backend_lacks_read_tracking"
     )
     assert plan_rs["untracked_regions"] == untracked
+
+
+def test_persistent_ranges_parsing_and_immutable_code_digest(tmp_path):
+    """Item 81 + XIP: memory.persistent_ranges parsing, complement spans, and fixed-code digest."""
+    from profile_loader import _parse_memory, _validate_strict_memory, load_profile
+    from read_set_reuse import (
+        compute_complement_spans,
+        compute_immutable_region_digest,
+        format_byte_spans,
+    )
+
+    # 2 MiB mapped device: code 0x000000-0x1BFFFF, records 0x1C0000-0x1FFFFF.
+    raw_mem = {
+        "sram": {"start": 0x20000000, "end": 0x20020000},
+        "slots": {
+            "exec": {"base": 0x00000000, "size": 0x001C0000},
+            "staging": {"base": 0x001C0000, "size": 0x00040000},
+        },
+        "persistent_ranges": [
+            {"name": "records", "start": 0x001C0000, "end": 0x001FFFFF},
+        ],
+    }
+    _validate_strict_memory(raw_mem, "memory")
+    mem = _parse_memory(raw_mem)
+    assert len(mem.persistent_ranges) == 1
+    assert mem.persistent_ranges[0].base == 0x001C0000
+    assert mem.persistent_ranges[0].size == 0x00040000
+    assert mem.persistent_ranges[0].name == "records"
+
+    # Half-open {base, size} form parses identically.
+    raw_mem_bs = copy.deepcopy(raw_mem)
+    raw_mem_bs["persistent_ranges"] = [
+        {"base": 0x001C0000, "size": 0x00040000}
+    ]
+    mem_bs = _parse_memory(raw_mem_bs)
+    assert (mem_bs.persistent_ranges[0].base, mem_bs.persistent_ranges[0].size) == (
+        0x001C0000,
+        0x00040000,
+    )
+
+    # Mixing (base, size) and (start, end) or overlapping ranges must fail closed.
+    bad_mix = copy.deepcopy(raw_mem)
+    bad_mix["persistent_ranges"] = [{"base": 0x1C0000, "size": 0x1000, "end": 0x1C0FFF}]
+    with pytest.raises(ProfileError, match="not both"):
+        _parse_memory(bad_mix)
+
+    bad_overlap = copy.deepcopy(raw_mem)
+    bad_overlap["persistent_ranges"] = [
+        {"start": 0x1C0000, "end": 0x1D0000},
+        {"start": 0x1D0000, "end": 0x1E0000},
+    ]
+    with pytest.raises(ProfileError, match="overlapping"):
+        _parse_memory(bad_overlap)
+
+    # Complement spans and immutable digest on a 2 MiB state.
+    total_size = 0x200000
+    observed_spans = ((0x1C0000, 0x40000),)
+    assert format_byte_spans(observed_spans) == "1835008:262144"
+    assert compute_complement_spans(total_size, observed_spans) == ((0, 0x1C0000),)
+
+    base_bytes = bytearray(b"\xAA" * 0x1C0000 + b"\x00" * 0x40000)
+    state_a = PersistentState.from_bytes(bytes(base_bytes), name="nvm", base_address=0x0)
+    # Mutating inside the declared persistent records range keeps code digest identical.
+    state_b = state_a.write_many("nvm", [(0x1C0010, b"\x12\x34\x56\x78")])
+    # Mutating inside the immutable code range changes the digest immediately.
+    state_code_mut = state_a.write_many("nvm", [(0x000100, b"\xFF")])
+    # Marking an ECC uncorrectable word inside the immutable code range also changes the digest.
+    state_code_ecc = PersistentState.from_bytes(
+        bytes(base_bytes),
+        name="nvm",
+        base_address=0x0,
+        uncorrectable_words=(("nvm", 0x000200),),
+    )
+    # Marking an ECC uncorrectable word inside the records range does NOT alter code digest.
+    state_rec_ecc = PersistentState.from_bytes(
+        bytes(base_bytes),
+        name="nvm",
+        base_address=0x0,
+        uncorrectable_words=(("nvm", 0x1C0200),),
+    )
+
+    dig_a = compute_immutable_region_digest(state_a, "nvm", observed_spans, program_unit=16)
+    dig_b = compute_immutable_region_digest(state_b, "nvm", observed_spans, program_unit=16)
+    dig_code_mut = compute_immutable_region_digest(state_code_mut, "nvm", observed_spans, program_unit=16)
+    dig_code_ecc = compute_immutable_region_digest(state_code_ecc, "nvm", observed_spans, program_unit=16)
+    dig_rec_ecc = compute_immutable_region_digest(state_rec_ecc, "nvm", observed_spans, program_unit=16)
+
+    assert dig_a == dig_b == dig_rec_ecc
+    assert dig_code_mut != dig_a
+    assert dig_code_ecc != dig_a
+
+    # Verify read-set cache keyed by immutable code digest reuses unread record
+    # differences while refusing reuse if code bytes differ.
+    cache = ReadSetCache(program_unit=16)
+    cache.record(
+        donor_index=0,
+        donor_state=state_a,
+        stimulus_setup_key=("default", dig_a),
+        spans_by_region={"nvm": ((0x1C0000, 16),)},
+    )
+    assert cache.lookup(state_b, ("default", dig_b)) is not None
+    assert cache.lookup(state_code_mut, ("default", dig_code_mut)) is None
+
+    # Verify robot_vars emits PERSISTENT_RANGES_B64 when memory.persistent_ranges is set.
+    profile_path = tmp_path / "xip_profile.yaml"
+    profile_path.write_text(
+        """
+schema_version: 1
+name: xip-mram-test
+platform: platforms/cortex_m0_self_update.repl
+bootloader:
+  elf: firmware/dummy.elf
+  entry: 0x00000101
+bootloader_region:
+  base: 0x00000000
+  size: 0x00010000
+memory:
+  sram:
+    start: 0x20000000
+    end: 0x20020000
+  write_granularity: 16
+  page_size: 4096
+  slots:
+    exec:
+      base: 0x00010000
+      size: 0x001B0000
+    staging:
+      base: 0x001C0000
+      size: 0x00040000
+  persistent_ranges:
+    - name: records
+      start: 0x001C0000
+      end: 0x001FFFFF
+images:
+  exec: firmware/dummy.bin
+  staging: firmware/dummy.bin
+success_criteria:
+  vtor_slot: exec
+fault_sweep:
+  mode: runtime
+  evaluation_mode: execute
+  max_writes: 10
+  phase2_fault:
+    enabled: true
+    state_search:
+      enabled: true
+      read_set_reuse: true
+      snapshot_start: true
+expect:
+  control_outcome: success
+""".lstrip(),
+        encoding="utf-8",
+    )
+    prof = load_profile(profile_path)
+    rvars = dict(item.split(":", 1) for item in prof.robot_vars(ROOT))
+    assert "PERSISTENT_RANGES_B64" in rvars
+    assert rvars["BOOTLOADER_REGION_BASE"] == "0x00000000"
+    assert rvars["BOOTLOADER_REGION_SIZE"] == "0x00010000"
+    import base64 as _b64
+    import json as _json
+
+    pr_decoded = _json.loads(_b64.b64decode(rvars["PERSISTENT_RANGES_B64"]).decode("utf-8"))
+    assert pr_decoded == [{"base": 0x001C0000, "name": "records", "size": 0x00040000}]
+    ss_decoded = _json.loads(_b64.b64decode(rvars["PHASE2_STATE_SEARCH_B64"]).decode("utf-8"))
+    assert ss_decoded["bootloader_region"] == {"base": 0x0, "size": 0x00010000}
+    assert ss_decoded["persistent_ranges"] == [
+        {"base": 0x001C0000, "name": "records", "size": 0x00040000}
+    ]

@@ -2125,6 +2125,8 @@ class RecoveryStateExplorer(object):
         read_tracking_complete=None,
         read_tracking_incomplete_reason=None,
         untracked_regions=None,
+        observed_persistent_ranges=None,
+        immutable_region_sha256=None,
     ):
         """Evaluate gating conditions for read-set reuse and update summary."""
         if not self._read_set_requested:
@@ -2184,6 +2186,12 @@ class RecoveryStateExplorer(object):
         report["determinism_verified"] = bool(
             self._read_set_determinism_verified is True
         )
+        if observed_persistent_ranges:
+            report["observed_persistent_ranges"] = [
+                dict(item) for item in observed_persistent_ranges
+            ]
+        if immutable_region_sha256:
+            report["immutable_region_sha256"] = str(immutable_region_sha256)
         return self._read_set_active
 
     def _disable_read_set_reuse(self, reason, untracked_regions=None):
