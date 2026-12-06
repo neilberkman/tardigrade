@@ -189,6 +189,13 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Changed
 
+- Sharded power-loss benchmarks reuse one atomically published calibration
+  while retaining each shard's control and assigned recovery search. Their
+  disposable repositories omit known generated caches and audit artifacts,
+  reducing startup work without changing tracked benchmark inputs.
+- Writeback reconstruction uses constant-time FIFO eviction, and an active
+  immutable calibration trace is width-validated once instead of being scanned
+  and copied again for every fault point.
 - Self-test CI uses fresh per-profile timings to keep five shards within one
   default profile cost of each other, records elapsed seconds in each result,
   and avoids running CI and action validation twice for pull-request branch

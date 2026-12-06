@@ -185,6 +185,116 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
         )
         self.assertEqual(generic_validation_calls, [])
 
+    def test_loaded_write_trace_validation_is_cached_as_immutable(self) -> None:
+        tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))
+        function = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "_validated_writeback_trace"
+        )
+        calls: list[object] = []
+
+        def validate_generic(trace_data: object, **_kwargs: object) -> list[object]:
+            calls.append(trace_data)
+            return [tuple(event) for event in trace_data]
+
+        trace = [(1, 0, 0x11223344, 4), (2, 4, 0x55667788, 4)]
+        namespace: dict[str, object] = {
+            "backend": {"kind": "fast", "data": SimpleNamespace(FlashSize=16)},
+            "program_trace_file_path": "",
+            "trace_data_loaded": trace,
+            "_validated_trace_data_loaded": None,
+            "_writeback_flash_size": lambda: 16,
+            "validate_write_trace_width": validate_generic,
+            "_writeback_legacy_trace_width": lambda: None,
+        }
+        exec(
+            compile(
+                ast.Module(body=[function], type_ignores=[]),
+                str(PY_PATH),
+                "exec",
+            ),
+            namespace,
+        )
+
+        first = namespace["_validated_writeback_trace"](trace)
+        self.assertIsInstance(first, tuple)
+        self.assertIs(namespace["trace_data_loaded"], first)
+        self.assertIs(namespace["_validated_trace_data_loaded"], first)
+        self.assertIs(namespace["_validated_writeback_trace"](first), first)
+        self.assertEqual(len(calls), 1)
+
+        replacement = [(1, 8, 0xAABBCCDD, 4)]
+        namespace["trace_data_loaded"] = replacement
+        second = namespace["_validated_writeback_trace"](replacement)
+        self.assertEqual(second, tuple(replacement))
+        self.assertEqual(len(calls), 2)
+
+    def test_writeback_fifo_preserves_barrier_and_erase_semantics(self) -> None:
+        from collections import deque
+
+        tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))
+        function = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "writeback_simulate_buffer"
+        )
+        flash_base = 0x08000000
+        namespace: dict[str, object] = {
+            "deque": deque,
+            "writeback_capacity": lambda: 2,
+            "_writeback_barriers": {flash_base + 16},
+            "_validated_writeback_trace": lambda trace: trace,
+            "_validated_erase_trace": lambda trace, **_kwargs: trace,
+            "writeback_erase_flushes": False,
+            "writeback_domain_for_address": lambda address: (
+                "metadata" if address < flash_base + 32 else None
+            ),
+        }
+        exec(
+            compile(
+                ast.Module(body=[function], type_ignores=[]),
+                str(PY_PATH),
+                "exec",
+            ),
+            namespace,
+        )
+        trace = [
+            (1, 0, 0x11, 4),
+            (2, 4, 0x22, 4),
+            (3, 8, 0x33, 4),
+            (4, 12, 0x44, 4),
+            (5, 16, 0x55, 4),
+        ]
+        # The erase occurs after write 3 and removes pending writes 2 and 3.
+        erases = [(4, 3, 8)]
+        committed, pending, events = namespace["writeback_simulate_buffer"](
+            trace, erases, 5, flash_base, 16, record_events=True
+        )
+        self.assertEqual(committed, {1, 4, 5})
+        self.assertEqual(pending, [])
+        self.assertEqual(
+            events,
+            [
+                {
+                    "write_index": 1,
+                    "trigger": "capacity",
+                    "domain": "metadata",
+                    "address": flash_base,
+                    "flushed_count": 1,
+                },
+                {
+                    "write_index": 5,
+                    "trigger": "address",
+                    "domain": "metadata",
+                    "address": flash_base + 16,
+                    "flushed_count": 2,
+                },
+            ],
+        )
+
     def test_deferred_tracking_base_capture_includes_backend_bytes_and_marks(
         self,
     ) -> None:

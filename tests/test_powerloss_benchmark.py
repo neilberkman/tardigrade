@@ -1117,6 +1117,39 @@ def test_state_search_modes_score_search_states_and_merged_limit_stops():
     )
 
 
+def test_isolated_shard_repo_excludes_generated_artifacts_with_nested_output(
+    tmp_path: Path,
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "tracked.txt").write_text("tracked", encoding="utf-8")
+    assets = source / "results" / "oss_validation"
+    assets.mkdir(parents=True)
+    (assets / "firmware.bin").write_bytes(b"firmware")
+    for generated in (
+        source / ".venv",
+        source / ".pytest_cache",
+        source / "logs",
+        source / "results" / "audit_runs",
+        source / "third_party",
+    ):
+        generated.mkdir(parents=True)
+        (generated / "generated.txt").write_text("generated", encoding="utf-8")
+
+    output = source / "results" / "powerloss_benchmark"
+    output.mkdir(parents=True)
+    isolated = pb._create_isolated_shard_repo(source, output, 0)
+
+    assert not isolated.resolve().is_relative_to(source.resolve())
+    assert (isolated / "tracked.txt").read_text(encoding="utf-8") == "tracked"
+    assert (isolated / "results" / "oss_validation" / "firmware.bin").read_bytes() == b"firmware"
+    assert not (isolated / ".venv").exists()
+    assert not (isolated / ".pytest_cache").exists()
+    assert not (isolated / "logs").exists()
+    assert not (isolated / "results" / "audit_runs").exists()
+    assert not (isolated / "third_party").exists()
+
+
 def test_sharded_state_search_runs_every_shard_and_merges(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1124,6 +1157,8 @@ def test_sharded_state_search_runs_every_shard_and_merges(
 
     calls = []
     audit_roots = []
+    audit_calibration_caches = []
+    calibration_cache_seen = []
     executor_workers = []
     real_executor = pb.concurrent.futures.ThreadPoolExecutor
 
@@ -1131,14 +1166,34 @@ def test_sharded_state_search_runs_every_shard_and_merges(
         executor_workers.append(kwargs.get("max_workers", args[0] if args else None))
         return real_executor(*args, **kwargs)
 
-    def fake_audit(profile_rel, output_path, *, repo_root, renode_test, workers, timeout_s):
+    def fake_audit(
+        profile_rel,
+        output_path,
+        *,
+        repo_root,
+        renode_test,
+        workers,
+        timeout_s,
+        cal_cache_path=None,
+    ):
         audit_roots.append(repo_root)
+        audit_calibration_caches.append(cal_cache_path)
         overlay = yaml.safe_load(Path(profile_rel).read_text(encoding="utf-8"))
         base = (Path(profile_rel).parent / overlay["base_profile"]).resolve()
         search = overlay["fault_sweep"]["phase2_fault"]["state_search"]
+        calibration_cache_seen.append(
+            (search["shard_index"], cal_cache_path.is_file())
+        )
+        if search["shard_index"] == 0:
+            cal_cache_path.write_text("{}", encoding="utf-8")
         calls.append((base, search["shard_count"], search["shard_index"], output_path.name))
-        output_path.write_text(json.dumps({"shard": search["shard_index"]}), encoding="utf-8")
-        return {"shard": search["shard_index"]}, 10.0 + search["shard_index"]
+        performed = search["shard_index"] == 0
+        report = {
+            "shard": search["shard_index"],
+            "calibration": {"performed": performed},
+        }
+        output_path.write_text(json.dumps(report), encoding="utf-8")
+        return report, 10.0 + search["shard_index"]
 
     merged_inputs = []
     isolated_roots = []
@@ -1180,6 +1235,17 @@ def test_sharded_state_search_runs_every_shard_and_merges(
     ]
     assert payload["benchmark_execution"]["shard_count"] == 4
     assert payload["benchmark_execution"]["shard_wall_times_s"] == [10.0, 11.0, 12.0, 13.0]
+    assert payload["benchmark_execution"]["calibration_runs"] == 1
+    assert payload["benchmark_execution"]["calibration_producer_shard"] == 0
+    assert payload["benchmark_execution"]["shared_calibration_cache"] is True
+    assert len({str(path) for path in audit_calibration_caches}) == 1
+    assert all(path is not None for path in audit_calibration_caches)
+    assert sorted(calibration_cache_seen) == [
+        (0, False),
+        (1, True),
+        (2, True),
+        (3, True),
+    ]
     assert executor_workers == [4]
     assert payload["benchmark_execution"]["wall_time_s"] == wall
     assert json.loads(out.read_text(encoding="utf-8")) == payload
@@ -1198,6 +1264,74 @@ def test_sharded_state_search_runs_every_shard_and_merges(
         pb.run_sharded_state_search(
             profile_rel, out, repo_root=ROOT, renode_test="renode-test", workers=1, timeout_s=10
         )
+
+
+def test_sharded_state_search_falls_back_when_calibration_cannot_be_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import merge_state_search
+
+    attempts = []
+
+    def fake_audit(
+        profile_rel,
+        output_path,
+        *,
+        repo_root,
+        renode_test,
+        workers,
+        timeout_s,
+        cal_cache_path=None,
+    ):
+        overlay = yaml.safe_load(Path(profile_rel).read_text(encoding="utf-8"))
+        index = overlay["fault_sweep"]["phase2_fault"]["state_search"][
+            "shard_index"
+        ]
+        attempts.append((index, cal_cache_path is not None))
+        if index == 0 and cal_cache_path is not None:
+            raise pb.BenchmarkError("calibration cache exceeds size limit")
+        report = {"shard": index, "calibration": {"performed": True}}
+        output_path.write_text(json.dumps(report), encoding="utf-8")
+        return report, 10.0 + index
+
+    def fake_isolation(repo_root, output_dir, shard_index):
+        root = output_dir / f"isolation-{shard_index}" / "repo"
+        root.mkdir(parents=True)
+        return root
+
+    def fake_merge(paths, output):
+        assert len(paths) == 4
+        output.write_text(
+            json.dumps({"verdict": "PASS", "runtime_sweep_results": []}),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(pb, "run_single_audit", fake_audit)
+    monkeypatch.setattr(pb, "_create_isolated_shard_repo", fake_isolation)
+    monkeypatch.setattr(merge_state_search, "merge_files", fake_merge)
+
+    profile_rel = "benchmark/mcuboot-pr3011-move/best_first_broken.yaml"
+    out = tmp_path / "results" / "best_first_broken.json"
+    payload, _ = pb.run_sharded_state_search(
+        profile_rel,
+        out,
+        repo_root=ROOT,
+        renode_test="renode-test",
+        workers=1,
+        timeout_s=10,
+    )
+
+    assert sorted(attempts) == [
+        (0, False),
+        (0, True),
+        (1, False),
+        (2, False),
+        (3, False),
+    ]
+    execution = payload["benchmark_execution"]
+    assert execution["calibration_runs"] == 4
+    assert execution["calibration_producer_shard"] is None
+    assert execution["shared_calibration_cache"] is False
 
 
 def test_resume_reuses_finished_build_reports(

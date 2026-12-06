@@ -5,6 +5,9 @@ reconstruction independent of Renode makes the ordering and erase semantics
 unit-testable.
 """
 
+from collections import deque
+
+
 class AmbiguousWriteEvent(ValueError):
     """Raised when an event does not carry a supported program width."""
 
@@ -487,16 +490,28 @@ def reconstruct_committed_snapshot(
         pending_erases.append((writes_at, offset, size))
     pending_erases.sort()
 
-    pending = []
-    # A list keeps the cursor mutable without a Python 3-only closure keyword
-    # (the Renode interpreter is IronPython 2).
+    # Capacity eviction is the common path for long update traces.  A list's
+    # pop(0) shifts every retained event and turns a bounded FIFO into
+    # O(trace_length * capacity) work.  deque preserves the exact ordering
+    # while making each oldest-event eviction O(1).
+    pending = deque()
+    # A one-item list keeps the cursor mutable without a Python 3-only closure
+    # keyword (the Renode interpreter is IronPython 2).
     erase_index = [0]
 
     def flush_pending():
-        for event in pending:
+        while pending:
+            event = pending.popleft()
             write_index, offset, value, width = event
             _apply_write(image, offset, value, width)
-        pending[:] = []
+
+    def discard_pending_overlapping(offset, size):
+        retained = [
+            event for event in pending
+            if not _overlaps(event[1], event[3], offset, size)
+        ]
+        pending.clear()
+        pending.extend(retained)
 
     def apply_erase(offset, size):
         start = max(0, offset)
@@ -516,10 +531,7 @@ def reconstruct_committed_snapshot(
             if erase_flushes_domain:
                 flush_pending()
             else:
-                pending[:] = [
-                    event for event in pending
-                    if not _overlaps(event[1], event[3], offset, size)
-                ]
+                discard_pending_overlapping(offset, size)
             apply_erase(offset, size)
             erase_index[0] += 1
 
@@ -534,7 +546,7 @@ def reconstruct_committed_snapshot(
             flush_pending()
         else:
             while len(pending) > capacity:
-                event = pending.pop(0)
+                event = pending.popleft()
                 _apply_write(image, event[1], event[2], event[3])
 
     while erase_index[0] < len(pending_erases):
@@ -544,10 +556,7 @@ def reconstruct_committed_snapshot(
         if erase_flushes_domain:
             flush_pending()
         else:
-            pending[:] = [
-                event for event in pending
-                if not _overlaps(event[1], event[3], offset, size)
-            ]
+            discard_pending_overlapping(offset, size)
         apply_erase(offset, size)
         erase_index[0] += 1
 

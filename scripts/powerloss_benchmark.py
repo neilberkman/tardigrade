@@ -1948,10 +1948,21 @@ def _create_isolated_shard_repo(
     though their audit reports and temporary directories are already unique.
     Regular files are hard-linked when possible so the copies are inexpensive.
     """
+    resolved_repo = repo_root.resolve()
+    resolved_output = output_dir.resolve()
+    try:
+        resolved_output.relative_to(resolved_repo)
+        temp_parent = resolved_repo.parent
+    except ValueError:
+        temp_parent = resolved_output
     parent = Path(
         tempfile.mkdtemp(
             prefix=".benchmark-shard-{}-".format(shard_index),
-            dir=str(output_dir),
+            # The normal results directory is inside the checkout. Placing the
+            # copy there would make copytree encounter and recursively copy its
+            # own destination. Keep that temporary sibling outside the source
+            # tree while retaining same-filesystem hard links.
+            dir=str(temp_parent),
         )
     )
     isolated_root = parent / "repo"
@@ -1975,11 +1986,20 @@ def _create_isolated_shard_repo(
             symlinks=True,
             ignore=shutil.ignore_patterns(
                 ".git",
+                ".mypy_cache",
+                ".pytest_cache",
+                ".ruff_cache",
+                ".tox",
+                ".venv",
                 "__pycache__",
                 "*.pyc",
+                "audit_runs",
                 "log.html",
+                "logs",
                 "report.html",
                 "results-*.xml",
+                "snapshots",
+                "third_party",
             ),
         )
     except Exception:
@@ -2014,6 +2034,8 @@ def run_sharded_state_search(
     shard_outputs: List[Path] = []
     isolated_roots: List[Path] = []
     shard_walls: List[float] = [0.0] * shard_count
+    calibration_dir: Optional[Path] = None
+    calibration_cache: Optional[Path] = None
     errors: List[str] = []
     started = time.monotonic()
     try:
@@ -2036,15 +2058,27 @@ def run_sharded_state_search(
             )
             overlays.append(overlay)
             shard_outputs.append(_shard_report_path(output_path, index))
+
+        calibration_dir = Path(
+            tempfile.mkdtemp(
+                prefix=".benchmark-calibration-",
+                dir=str(output_path.parent),
+            )
+        )
+        calibration_cache = calibration_dir / "calibration.json"
+
+        for index in range(shard_count):
             isolated_roots.append(
                 _create_isolated_shard_repo(repo_root, output_path.parent, index)
             )
 
+        shard_calibrations: List[Optional[bool]] = [None] * shard_count
+        shared_calibration_cache = False
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=min(shard_count, UNIFORM_STATE_SEARCH_MAX_PARALLEL_SHARDS)
         ) as pool:
-            futures = {
-                pool.submit(
+            def submit_shard(index: int, cache_path: Optional[Path]):
+                return pool.submit(
                     run_single_audit,
                     str(overlays[index].resolve()),
                     shard_outputs[index],
@@ -2052,13 +2086,39 @@ def run_sharded_state_search(
                     renode_test=renode_test,
                     workers=workers,
                     timeout_s=timeout_s,
-                ): index
-                for index in range(shard_count)
-            }
+                    cal_cache_path=cache_path,
+                )
+
+            producer = submit_shard(0, calibration_cache)
+            futures = {producer: 0}
+            while not calibration_cache.is_file() and not producer.done():
+                concurrent.futures.wait((producer,), timeout=0.05)
+            if calibration_cache.is_file():
+                shared_calibration_cache = True
+                for index in range(1, shard_count):
+                    futures[submit_shard(index, calibration_cache)] = index
+            else:
+                # Cache serialization has deliberate size limits and can fail
+                # even when the calibration itself is valid. Preserve the old
+                # complete-search behavior by retrying the producer without a
+                # cache and letting every consumer calibrate independently.
+                try:
+                    producer.result()
+                except (BenchmarkError, subprocess.TimeoutExpired):
+                    del futures[producer]
+                    producer = submit_shard(0, None)
+                    futures[producer] = 0
+                for index in range(1, shard_count):
+                    futures[submit_shard(index, None)] = index
             for future in concurrent.futures.as_completed(futures):
                 index = futures[future]
                 try:
-                    _, shard_walls[index] = future.result()
+                    shard_payload, shard_walls[index] = future.result()
+                    calibration = shard_payload.get("calibration")
+                    if isinstance(calibration, Mapping) and isinstance(
+                        calibration.get("performed"), bool
+                    ):
+                        shard_calibrations[index] = calibration["performed"]
                 except (BenchmarkError, subprocess.TimeoutExpired) as exc:
                     errors.append("shard {}: {}".format(index, exc))
     finally:
@@ -2069,6 +2129,8 @@ def run_sharded_state_search(
                 pass
         for isolated_root in isolated_roots:
             shutil.rmtree(isolated_root.parent, ignore_errors=True)
+        if calibration_dir is not None:
+            shutil.rmtree(calibration_dir, ignore_errors=True)
     if errors:
         raise BenchmarkError(
             "sharded state search for {} failed: {}".format(
@@ -2090,6 +2152,13 @@ def run_sharded_state_search(
         "wall_time_s": elapsed_s,
         "shard_count": shard_count,
         "shard_wall_times_s": shard_walls,
+        "calibration_runs": (
+            sum(value is True for value in shard_calibrations)
+            if all(value is not None for value in shard_calibrations)
+            else None
+        ),
+        "calibration_producer_shard": 0 if shared_calibration_cache else None,
+        "shared_calibration_cache": shared_calibration_cache,
         "quick": False,
     }
     output_path.write_text(
