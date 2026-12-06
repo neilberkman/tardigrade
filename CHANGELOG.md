@@ -225,6 +225,10 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Changed
 
+- Successful recovery-state live cross-checks stop after proving the exact
+  persistent state, leaving the explorer's computed-state result as the
+  authoritative verdict. Unreached cuts still execute a live recovery boot to
+  retain their diagnostic outcome and fault class.
 - Sharded power-loss benchmarks reuse one atomically published calibration
   while retaining each shard's control and assigned recovery search. Their
   disposable repositories omit known generated caches and audit artifacts,

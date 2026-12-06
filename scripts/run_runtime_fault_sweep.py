@@ -20831,6 +20831,22 @@ def run_phase2_fault_chain(cuts, cross_check_expected=None, diagnostic=None):
 
     if diagnostic is not None and cross_check_status.get('first_difference'):
         return {'phase2_fault_chain': {'cross_check_persistent_state': cross_check_status}}
+    if diagnostic is not None and cross_check_status.get('matched'):
+        # A state-search live check exists to prove that replay reconstructed
+        # the exact persistent state.  The explorer uses the computed state's
+        # authoritative result next: it boots a newly seen state and records
+        # its outcome, trace, hooks, assertions, and follow-up cycles, or
+        # reuses the matching state's prior result.  Booting the same matched
+        # live state here as well adds no parity or verdict evidence.
+        # Keep the full evaluated path above for an unreached cut: its live
+        # outcome and fault class are required by the infrastructure error.
+        if backend['kind'] == 'fast':
+            backend['data'].FaultFlashSnapshot = None
+        return {
+            'phase2_fault_chain': {
+                'cross_check_persistent_state': cross_check_status,
+            },
+        }
 
     final_started = _time.time()
     _set_boot_fn = globals().get('_set_boot_role')
@@ -21386,6 +21402,19 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
             cross_check_persistent_state = _phase2_chain_cross_check(snapshot, cross_check_expected, diagnostic)
             if cross_check_persistent_state.get('first_difference'):
                 return {'phase2_fault': {'cross_check_persistent_state': cross_check_persistent_state}}
+            if diagnostic is not None and cross_check_persistent_state.get('matched'):
+                # The state-search explorer uses the authoritative result for
+                # this already-matched state next, booting it only when it is
+                # new.  Avoid a redundant boot in the live parity path; see
+                # the chain case above. Unreached cuts still boot for
+                # diagnostics.
+                if backend['kind'] == 'fast':
+                    backend['data'].FaultFlashSnapshot = None
+                return {
+                    'phase2_fault': {
+                        'cross_check_persistent_state': cross_check_persistent_state,
+                    },
+                }
 
         # --- Phase 3: boot from double-faulted state ---
         phase3_t0 = _time.time()
