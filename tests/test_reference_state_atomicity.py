@@ -2715,3 +2715,95 @@ def test_multi_cycle_control_rejects_earlier_cycle_untouched_extra_forbidden_and
             ],
             config,
         )
+
+
+def test_append_once_unreadable_cut_with_valid_repeat_fails_only_cut() -> None:
+    before = {"queue": {"items": ["hdr", "a"]}}
+    after = {"queue": {"items": ["hdr", "a", "b", "b"]}}
+    config = {
+        "repeat": {"queue.items": "append_once"},
+        "check_names": {
+            "rewritten_cut": "write_atomic",
+            "rewritten_repeat": "repeat_applied",
+        },
+    }
+
+    def _run(cycles):
+        cut = cycles[0]["semantic_state"]
+        result_dict = {
+            "boot_outcome": "success",
+            "final_boot_outcome": "success",
+            "boot_cycles": cycles,
+            "update_sequence": {"phase_records": [
+                {
+                    "phase_name": "prepare",
+                    "fault_injection": False,
+                    "semantic_state": before,
+                },
+                {
+                    "phase_name": "campaign",
+                    "fault_injection": True,
+                    "semantic_state": cut,
+                },
+            ]},
+        }
+        return run_invariants(
+            _fault_result(cut),
+            [check_reference_state_atomicity],
+            invariant_config={"reference_state_atomicity": config},
+            result_dict=result_dict,
+            boot_cycles=cycles,
+            control_state=after,
+        )
+
+    # 1. Unreadable cut followed by a valid repeat fails only rewritten_cut.
+    for valid_repeat in (["hdr", "a", "b"], ["hdr", "a", "b", "b"]):
+        violations = _run([
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": "unreadable: bad magic"}}},
+            {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": valid_repeat}}},
+        ])
+        assert [item.invariant_name for item in violations] == ["write_atomic"]
+        assert "after_repeat" not in violations[0].details
+
+    # Subsequent repeat cycles remain consistent with the inferred cut count.
+    consistent_multi = _run([
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": "unreadable: bad magic"}}},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": ["hdr", "a", "b"]}}},
+        {"cycle": 2, "boot_outcome": "success", "semantic_state": {"queue": {"items": ["hdr", "a", "b", "b"]}}},
+    ])
+    assert [item.invariant_name for item in consistent_multi] == ["write_atomic"]
+
+    inconsistent_multi = _run([
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": "unreadable: bad magic"}}},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": ["hdr", "a", "b"]}}},
+        {"cycle": 2, "boot_outcome": "success", "semantic_state": {"queue": {"items": ["hdr", "a", "b", "b", "b"]}}},
+    ])
+    assert [item.invariant_name for item in inconsistent_multi] == ["write_atomic", "repeat_applied"]
+    assert inconsistent_multi[1].details["after_repeat"][0]["expected"] == ["hdr", "a", "b", "b"]
+
+    # 2. Unreadable cut followed by a broken repeat still fails both.
+    for broken_repeat in (["hdr", "b"], ["hdr", "a"], "unreadable: bad magic"):
+        violations = _run([
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": "unreadable: bad magic"}}},
+            {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": broken_repeat}}},
+        ])
+        assert [item.invariant_name for item in violations] == ["write_atomic", "repeat_applied"]
+        assert violations[1].details["after_repeat"][0]["expected"] == [
+            ["hdr", "a", "b"],
+            ["hdr", "a", "b", "b"],
+        ]
+
+    # 3. Known cut count remains exact.
+    known_zero = _run([
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": ["hdr", "a"]}}},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": ["hdr", "a", "b", "b"]}}},
+    ])
+    assert [item.invariant_name for item in known_zero] == ["repeat_applied"]
+    assert known_zero[0].details["after_repeat"][0]["expected"] == ["hdr", "a", "b"]
+
+    known_one = _run([
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": ["hdr", "a", "b"]}}},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": ["hdr", "a", "b"]}}},
+    ])
+    assert [item.invariant_name for item in known_one] == ["repeat_applied"]
+    assert known_one[0].details["after_repeat"][0]["expected"] == ["hdr", "a", "b", "b"]

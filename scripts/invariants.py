@@ -2815,6 +2815,7 @@ def check_reference_state_atomicity(
         violations.extend(cut_by_path[path] for path in changed_paths)
 
     repeat_observations: List[Dict[str, Any]] = []
+    inferred_append_once_cut_counts: Dict[str, int] = {}
     for cycle_index, state in repeat_states:
         repeat_flat = _reference_atomicity_flatten(state)
         for path in tracked_paths:
@@ -2836,10 +2837,24 @@ def check_reference_state_atomicity(
                 cut_count = (
                     0 if cut_phase == "before"
                     else 1 if cut_phase == "append_once"
-                    else None
+                    else inferred_append_once_cut_counts.get(path)
                 )
                 if cut_count is None:
-                    phase = "unexpected"
+                    valid_expected = [
+                        spec["before"] + spec["delta"] * (candidate + cycle_index)
+                        for candidate in (0, 1)
+                    ]
+                    if actual == valid_expected[0]:
+                        inferred_append_once_cut_counts[path] = 0
+                        expected = valid_expected[0]
+                        phase = "append_once"
+                    elif actual == valid_expected[1]:
+                        inferred_append_once_cut_counts[path] = 1
+                        expected = valid_expected[1]
+                        phase = "append_once"
+                    else:
+                        expected = valid_expected
+                        phase = "unexpected"
                 else:
                     expected = (
                         spec["before"]
@@ -2958,11 +2973,14 @@ def check_reference_state_atomicity(
                 continue
             evidence = dict(item)
             path = item["path"]
-            expected = (
-                after_flat.get(path)
-                if stage == "repeat" and path in changed_paths
-                else before_flat.get(path)
-            )
+            if "expected" in item:
+                expected = item["expected"]
+            else:
+                expected = (
+                    after_flat.get(path)
+                    if stage == "repeat" and path in changed_paths
+                    else before_flat.get(path)
+                )
             evidence["expected"] = expected
             if item.get("actual") is None and expected is not None:
                 evidence["disposition"] = "lost"
