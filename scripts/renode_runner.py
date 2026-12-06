@@ -1347,29 +1347,11 @@ def describe_zero_op_calibration(
     )
 
 
-def run_calibration(
-    repo_root: Path,
-    renode_test: str,
-    robot_suite: str,
+def build_calibration_result(
     profile: ProfileConfig,
-    robot_vars: List[str],
-    work_dir: Path,
-    renode_remote_server_dir: str,
-    keep_run_artifacts: bool = False,
+    data: Dict[str, Any],
 ) -> CalibrationResult:
-    """Run calibration to discover total NVM writes and erases during a clean update."""
-    data = run_single_point(
-        repo_root=repo_root,
-        renode_test=renode_test,
-        robot_suite=robot_suite,
-        profile=profile,
-        fault_at=0,  # ignored in calibration
-        robot_vars=robot_vars,
-        work_dir=work_dir,
-        renode_remote_server_dir=renode_remote_server_dir,
-        calibration=True,
-        keep_run_artifacts=keep_run_artifacts,
-    )
+    """Validate raw calibration JSON output and construct a CalibrationResult."""
     total_writes = int(data.get("total_writes", 0))
     total_erases = int(data.get("total_erases", 0))
     stop_reason = data.get("calibration_stop_reason")
@@ -1443,6 +1425,32 @@ def run_calibration(
         total_otp_blows=int(data.get("total_otp_blows", 0)),
         barrier_audit=validate_barrier_audit(data.get("barrier_audit")),
     )
+
+
+def run_calibration(
+    repo_root: Path,
+    renode_test: str,
+    robot_suite: str,
+    profile: ProfileConfig,
+    robot_vars: List[str],
+    work_dir: Path,
+    renode_remote_server_dir: str,
+    keep_run_artifacts: bool = False,
+) -> CalibrationResult:
+    """Run calibration to discover total NVM writes and erases during a clean update."""
+    data = run_single_point(
+        repo_root=repo_root,
+        renode_test=renode_test,
+        robot_suite=robot_suite,
+        profile=profile,
+        fault_at=0,  # ignored in calibration
+        robot_vars=robot_vars,
+        work_dir=work_dir,
+        renode_remote_server_dir=renode_remote_server_dir,
+        calibration=True,
+        keep_run_artifacts=keep_run_artifacts,
+    )
+    return build_calibration_result(profile, data)
 
 
 def run_batch(

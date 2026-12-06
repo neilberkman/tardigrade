@@ -1,0 +1,523 @@
+# Copyright (c) 2026 Neil Berkman
+# SPDX-License-Identifier: Apache-2.0
+
+"""Single-process persistent Renode session for workers=1 execute-mode audits.
+
+Reuses one Renode process (and its compiled extra_peripherals, platform load,
+and prepared multi-phase baseline snapshot) across calibration, clean control,
+and the state-search batch instead of launching three separate processes.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+from renode_runner import (
+    CalibrationResult,
+    RenodeTimeoutError,
+    build_calibration_result,
+    externalize_large_runtime_payloads,
+    merge_robot_vars,
+    parse_renode_point_timeout,
+    parse_renode_robot_timeout_minutes,
+    prepare_renode_command,
+    prepare_run_environment,
+)
+
+
+_SESSION_BATCH_OVERRIDE_KEYS = frozenset((
+    "STATE_SEARCH_CHECKPOINT",
+    "STATE_SEARCH_PARTIAL_REPORT",
+    "STATE_SEARCH_RESUME",
+    "STATE_SEARCH_GUARD_TIMEOUT_S",
+    "PHASE2_STATE_SEARCH_B64",
+    "PHASE2_STATE_SEARCH_FILE",
+    "CHAIN_CORPUS_FILE",
+    "CHAIN_CORPUS_SYMBOL_COMMAND_B64",
+    "RECOVERY_COVERAGE_B64",
+    "RECOVERY_COVERAGE_FILE",
+    "TORN_WORD_POINT_MODES_B64",
+    "TRACE_REPLAY_CROSS_CHECK_EVERY",
+    "HEURISTIC_TRACE_REQUIRED",
+    "CALIBRATION_TRACE_REQUIRED",
+    "EXPECTED_EXEC_SHA256",
+))
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    tmp = Path(str(path) + ".tmp." + str(os.getpid()))
+    try:
+        with tmp.open("w", encoding="utf-8") as stream:
+            json.dump(payload, stream, separators=(",", ":"))
+        os.replace(str(tmp), str(path))
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _resolve_path_str(raw: Optional[str]) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    p = Path(text)
+    if not p.is_absolute():
+        return text
+    try:
+        if p.exists():
+            return str(p.resolve())
+        return str(p.parent.resolve() / p.name)
+    except OSError:
+        return text
+
+
+def _attach_read_fault_sidecar(result_file: Path, target: Dict[str, Any]) -> None:
+    sidecar = Path(str(result_file) + ".read_fault_summary.json")
+    if not sidecar.is_file():
+        return
+    try:
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if isinstance(payload, dict):
+        target.setdefault("read_fault_summary", payload)
+
+
+def _extract_var_overrides(
+    robot_vars: Sequence[str],
+    keys: frozenset[str] = _SESSION_BATCH_OVERRIDE_KEYS,
+) -> Dict[str, str]:
+    overrides: Dict[str, str] = {}
+    for item in robot_vars:
+        if not isinstance(item, str) or ":" not in item:
+            continue
+        key, value = item.split(":", 1)
+        upper = key.strip().upper()
+        if upper in keys:
+            if upper in (
+                "STATE_SEARCH_CHECKPOINT",
+                "STATE_SEARCH_PARTIAL_REPORT",
+                "STATE_SEARCH_RESUME",
+                "PHASE2_STATE_SEARCH_FILE",
+                "CHAIN_CORPUS_FILE",
+                "RECOVERY_COVERAGE_FILE",
+            ):
+                overrides[upper.lower()] = _resolve_path_str(value)
+            else:
+                overrides[upper.lower()] = value
+    return overrides
+
+
+class PersistentAuditSession:
+    """Manage a single long-lived Renode process across audit phases."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: Path,
+        renode_test: str,
+        robot_suite: str,
+        profile: Any,
+        robot_vars: List[str],
+        work_dir: Path,
+        renode_remote_server_dir: str = "",
+        mount_vars: Optional[Sequence[str]] = None,
+        keep_run_artifacts: bool = False,
+        startup_timeout_s: float = 180.0,
+    ) -> None:
+        self.repo_root = Path(repo_root)
+        self.renode_test = str(renode_test)
+        self.robot_suite = str(robot_suite)
+        self.profile = profile
+        self.work_dir = Path(work_dir).resolve()
+        self.renode_remote_server_dir = str(renode_remote_server_dir or "")
+        self.keep_run_artifacts = bool(keep_run_artifacts)
+        self.startup_timeout_s = float(startup_timeout_s)
+
+        self.session_dir = (self.work_dir / "audit_session").resolve()
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        self.rf_results = self.session_dir / "rf_results"
+        self.rf_results.mkdir(parents=True, exist_ok=True)
+        self.renode_config = self.session_dir / "renode.config"
+        self.renode_config.write_text("[general]\n", encoding="utf-8")
+        self.result_file = self.session_dir / "session_init.json"
+        self.stdout_log = self.session_dir / "session_stdout.log"
+        self.stderr_log = self.session_dir / "session_stderr.log"
+        self.bundle_dir = Path(tempfile.mkdtemp(prefix="tardigrade-session-bundle-"))
+        self.temp_root = self.session_dir / "tmp"
+        self.temp_root.mkdir(parents=True, exist_ok=True)
+
+        env = prepare_run_environment(os.environ.copy(), self.bundle_dir, self.temp_root)
+        startup_vars = list(robot_vars)
+        if mount_vars:
+            startup_vars = merge_robot_vars(startup_vars, list(mount_vars))
+        startup_vars = [
+            v for v in startup_vars
+            if not v.startswith(("AUDIT_SESSION_DIR:", "TEST_TIMEOUT:", "HOST_LAUNCH_EPOCH_S:"))
+        ]
+        startup_vars.append("AUDIT_SESSION_DIR:{}".format(self.session_dir))
+        startup_vars = externalize_large_runtime_payloads(startup_vars, self.session_dir)
+
+        cmd = [
+            self.renode_test,
+            "--renode-config", str(self.renode_config),
+            self.robot_suite,
+            "--results-dir", str(self.rf_results),
+            "--variable", "FAULT_POINTS_CSV:0",
+            "--variable", "FAULT_AT:0",
+            "--variable", "RESULT_FILE:{}".format(self.result_file),
+            "--variable", "CALIBRATION_MODE:false",
+            "--variable", "TRACE_FILE:",
+            "--variable", "PROGRAM_TRACE_FILE:",
+            "--variable", "ERASE_TRACE_FILE:",
+            "--variable", "TRACE_FILE_BIN:",
+            "--variable", "ERASE_TRACE_FILE_BIN:",
+            "--variable", "FAULT_TYPES:write",
+            "--variable", "FAULT_TYPE_CSV:w",
+            "--variable", "TEST_TIMEOUT:NONE",
+            "--variable", "HOST_LAUNCH_EPOCH_S:{:.6f}".format(time.time()),
+        ]
+        if self.renode_remote_server_dir:
+            cmd.extend([
+                "--robot-framework-remote-server-full-directory",
+                self.renode_remote_server_dir,
+            ])
+        for rv in startup_vars:
+            cmd.extend(["--variable", rv])
+
+        self._cmd = prepare_renode_command(self.renode_test, cmd, self.repo_root, env)
+        self._env = env
+        self._proc: Optional[subprocess.Popen] = None
+        self._stdout_fp = None
+        self._stderr_fp = None
+        self._seq = 0
+        self._closed = False
+        self.startup_s: float = 0.0
+        self.commands_run: List[str] = []
+
+    def __enter__(self) -> "PersistentAuditSession":
+        self.start()
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def _read_tail_logs(self) -> str:
+        snippets = []
+        for label, path in (("STDOUT", self.stdout_log), ("STDERR", self.stderr_log)):
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+                if text.strip():
+                    snippets.append("{}:\n{}".format(label, text[-1500:]))
+            except OSError:
+                pass
+        return "\n".join(snippets)
+
+    def _terminate_proc(self) -> None:
+        proc = self._proc
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+
+    def start(self) -> Dict[str, Any]:
+        launch_t = time.monotonic()
+        self._stdout_fp = open(self.stdout_log, "w", encoding="utf-8")
+        self._stderr_fp = open(self.stderr_log, "w", encoding="utf-8")
+        self._proc = subprocess.Popen(
+            self._cmd,
+            cwd=str(self.repo_root),
+            env=self._env,
+            stdout=self._stdout_fp,
+            stderr=self._stderr_fp,
+            start_new_session=True,
+        )
+        ready_path = self.session_dir / "ready.json"
+        deadline = launch_t + self.startup_timeout_s
+        while True:
+            if ready_path.is_file():
+                try:
+                    info = json.loads(ready_path.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    self._terminate_proc()
+                    raise RuntimeError(
+                        "audit session wrote malformed ready.json: {}".format(exc)
+                    ) from exc
+                if not info.get("ok"):
+                    self._terminate_proc()
+                    raise RuntimeError(
+                        "audit session startup failed: {}\n{}".format(
+                            info.get("error", "unknown"), info.get("traceback", "")
+                        )
+                    )
+                self.startup_s = max(
+                    float(info.get("startup_s", 0.0) or 0.0),
+                    max(0.0, time.monotonic() - launch_t),
+                )
+                return info
+            if self._proc.poll() is not None:
+                raise RuntimeError(
+                    "audit session exited prematurely during startup (rc={})\n{}".format(
+                        self._proc.returncode, self._read_tail_logs()
+                    )
+                )
+            if time.monotonic() >= deadline:
+                self._terminate_proc()
+                raise RenodeTimeoutError(
+                    "audit session timed out waiting for startup after {:.1f}s\n{}".format(
+                        self.startup_timeout_s, self._read_tail_logs()
+                    )
+                )
+            time.sleep(0.05)
+
+    def _send_and_wait(
+        self,
+        payload: Dict[str, Any],
+        *,
+        timeout_s: float,
+        progress_file: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        if self._proc is None or self._closed:
+            raise RuntimeError("audit session is not running")
+        self._seq += 1
+        seq = self._seq
+        req_path = self.session_dir / "req_{}.json".format(seq)
+        resp_path = self.session_dir / "resp_{}.json".format(seq)
+        if resp_path.exists():
+            try:
+                resp_path.unlink()
+            except OSError:
+                pass
+        _atomic_write_json(req_path, payload)
+
+        started = time.monotonic()
+        last_progress_seq = None
+        current_timeout_s = float(timeout_s)
+        deadline = started + current_timeout_s
+
+        while True:
+            if resp_path.is_file():
+                try:
+                    resp = json.loads(resp_path.read_text(encoding="utf-8"))
+                finally:
+                    try:
+                        resp_path.unlink()
+                    except OSError:
+                        pass
+                if not resp.get("ok"):
+                    raise RuntimeError(
+                        "audit session {} failed: {}\n{}".format(
+                            payload.get("cmd"),
+                            resp.get("error", "unknown error"),
+                            resp.get("traceback", ""),
+                        )
+                    )
+                return resp
+
+            if self._proc.poll() is not None:
+                raise RuntimeError(
+                    "audit session exited while running {} (rc={})\n{}".format(
+                        payload.get("cmd"),
+                        self._proc.returncode,
+                        self._read_tail_logs(),
+                    )
+                )
+
+            now = time.monotonic()
+            if progress_file is not None and progress_file.is_file():
+                try:
+                    prog = json.loads(progress_file.read_text(encoding="utf-8"))
+                    p_seq = prog.get("sequence")
+                    p_allow = float(prog.get("timeout_s", 0.0) or 0.0)
+                    if p_seq is not None and p_seq != last_progress_seq:
+                        last_progress_seq = p_seq
+                        if p_allow > 0.0:
+                            current_timeout_s = p_allow
+                        deadline = now + current_timeout_s
+                except (OSError, ValueError, TypeError):
+                    pass
+
+            if now >= deadline:
+                self._terminate_proc()
+                raise RenodeTimeoutError(
+                    "audit session timed out during {} after {:.1f}s\n{}".format(
+                        payload.get("cmd"),
+                        current_timeout_s,
+                        self._read_tail_logs(),
+                    )
+                )
+            time.sleep(0.05)
+
+    def run_calibration(
+        self,
+        *,
+        profile: Any,
+        robot_vars: Optional[Sequence[str]] = None,
+        timeout_s: float = 1800.0,
+    ) -> CalibrationResult:
+        cal_result_file = self.session_dir / "calibration_result.json"
+        if cal_result_file.exists():
+            try:
+                cal_result_file.unlink()
+            except OSError:
+                pass
+        overrides = _extract_var_overrides(
+            robot_vars or (),
+            keys=frozenset(("CALIBRATION_TRACE_REQUIRED", "HEURISTIC_TRACE_REQUIRED")),
+        )
+        self._send_and_wait(
+            {
+                "cmd": "calibrate",
+                "result_file": str(cal_result_file),
+                "var_overrides": overrides,
+            },
+            timeout_s=timeout_s,
+        )
+        self.commands_run.append("calibrate")
+        data = json.loads(cal_result_file.read_text(encoding="utf-8"))
+        return build_calibration_result(profile, data)
+
+    def run_control(
+        self,
+        *,
+        fault_at: int = -1,
+        expected_exec_sha256: Optional[str] = None,
+        timeout_s: float = 600.0,
+    ) -> Dict[str, Any]:
+        ctrl_result_file = self.session_dir / "control_result.json"
+        for p in (ctrl_result_file, Path(str(ctrl_result_file) + ".read_fault_summary.json")):
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        req: Dict[str, Any] = {
+            "cmd": "control",
+            "fault_at": -1,
+            "result_file": str(ctrl_result_file),
+        }
+        if expected_exec_sha256:
+            req["expected_exec_sha256"] = str(expected_exec_sha256).strip()
+        self._send_and_wait(req, timeout_s=timeout_s)
+        self.commands_run.append("control")
+        result = json.loads(ctrl_result_file.read_text(encoding="utf-8"))
+        _attach_read_fault_sidecar(ctrl_result_file, result)
+        return result
+
+    def run_batch(
+        self,
+        *,
+        fault_points: Sequence[int],
+        fault_types: Sequence[str],
+        robot_vars: Sequence[str],
+        trace_file: Optional[str] = None,
+        program_trace_file: Optional[str] = None,
+        erase_trace_file: Optional[str] = None,
+        trace_file_bin: Optional[str] = None,
+        erase_trace_file_bin: Optional[str] = None,
+        hash_bypass: bool = True,
+        timeout_s: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        batch_result_file = self.session_dir / "batch_result_{}.json".format(self._seq + 1)
+        for p in (batch_result_file, Path(str(batch_result_file) + ".read_fault_summary.json")):
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+        prepared_vars = externalize_large_runtime_payloads(list(robot_vars), self.session_dir)
+        is_state_search = list(fault_types) == ["rs"]
+        progress_file: Optional[Path] = None
+        if timeout_s is None:
+            per_point = parse_renode_point_timeout(self._env)
+            override_m = parse_renode_robot_timeout_minutes(self._env)
+            if is_state_search:
+                guard_s = max(180.0, float((override_m or 3) * 60))
+                if per_point is not None:
+                    guard_s = max(guard_s, float(per_point) * 2.0)
+                timeout_s = guard_s
+            else:
+                timeout_s = max(600.0, float(per_point or 120.0) * max(1, len(fault_points)))
+
+        if is_state_search:
+            prepared_vars = merge_robot_vars(
+                prepared_vars,
+                ["STATE_SEARCH_GUARD_TIMEOUT_S:{}".format(float(timeout_s))],
+            )
+            progress_file = self.session_dir / "state_search_progress.json"
+            if progress_file.exists():
+                try:
+                    progress_file.unlink()
+                except OSError:
+                    pass
+
+        overrides = _extract_var_overrides(prepared_vars)
+        expected_hash = overrides.pop("expected_exec_sha256", "")
+        req: Dict[str, Any] = {
+            "cmd": "batch",
+            "result_file": str(batch_result_file),
+            "fault_points": [int(x) for x in fault_points],
+            "fault_types": [str(x) for x in fault_types],
+            "trace_file": _resolve_path_str(trace_file),
+            "program_trace_file": _resolve_path_str(program_trace_file),
+            "erase_trace_file": _resolve_path_str(erase_trace_file),
+            "trace_file_bin": _resolve_path_str(trace_file_bin),
+            "erase_trace_file_bin": _resolve_path_str(erase_trace_file_bin),
+            "hash_bypass": bool(hash_bypass),
+            "var_overrides": overrides,
+        }
+        if expected_hash:
+            req["expected_exec_sha256"] = expected_hash
+
+        self._send_and_wait(req, timeout_s=float(timeout_s), progress_file=progress_file)
+        self.commands_run.append("batch")
+        rows = json.loads(batch_result_file.read_text(encoding="utf-8"))
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            _attach_read_fault_sidecar(batch_result_file, rows[0])
+        return rows
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    self._seq += 1
+                    req_path = self.session_dir / "req_{}.json".format(self._seq)
+                    _atomic_write_json(req_path, {"cmd": "shutdown"})
+                    self._proc.wait(timeout=15.0)
+                except Exception:
+                    self._terminate_proc()
+        finally:
+            for fp in (self._stdout_fp, self._stderr_fp):
+                if fp is not None:
+                    try:
+                        fp.close()
+                    except OSError:
+                        pass
+            self._stdout_fp = None
+            self._stderr_fp = None
+            if not self.keep_run_artifacts:
+                shutil.rmtree(self.bundle_dir, ignore_errors=True)

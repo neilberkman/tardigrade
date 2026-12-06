@@ -154,6 +154,7 @@ ${STATE_SEARCH_RESUME}         ${EMPTY}
 ${STATE_SEARCH_PARTIAL_REPORT}    ${EMPTY}
 ${STATE_SEARCH_GUARD_TIMEOUT_S}    0
 ${STATE_SEARCH_WORKER_DIR}     ${EMPTY}
+${AUDIT_SESSION_DIR}           ${EMPTY}
 ${RECOVERY_COVERAGE_B64}       ${EMPTY}
 ${RECOVERY_COVERAGE_FILE}      ${EMPTY}
 ${SYMBOLS_ELF}                 ${EMPTY}
@@ -282,6 +283,7 @@ Run Runtime Fault Point
     Execute Command    $state_search_partial_report="${STATE_SEARCH_PARTIAL_REPORT}"
     Execute Command    $state_search_guard_timeout_s="${STATE_SEARCH_GUARD_TIMEOUT_S}"
     Execute Command    $state_search_worker_dir="${STATE_SEARCH_WORKER_DIR}"
+    Execute Command    $audit_session_dir="${AUDIT_SESSION_DIR}"
     Execute Command    $phase2_state_search_b64="${PHASE2_STATE_SEARCH_B64}"
     Execute Command    $phase2_state_search_file="${PHASE2_STATE_SEARCH_FILE}"
     Execute Command    $chain_corpus_file="${CHAIN_CORPUS_FILE}"
