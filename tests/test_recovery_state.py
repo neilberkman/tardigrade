@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from recovery_state import (
     PersistentState,
+    RegionState,
     RecoveryStateComputer,
     RecoveryStateError,
     apply_completed_operation,
@@ -108,6 +109,47 @@ def test_completed_operations_replay_write_and_erase_and_clear_ecc_marks():
 
     assert raw(state) == b"\x11\x22\x33\x44\x04\x05\x06\x07" + b"\xEE" * 4 + bytes(range(12, 16))
     assert state.uncorrectable_words == frozenset()
+
+
+def test_derived_state_fast_path_matches_fully_validated_state():
+    alpha = bytes((index & 0xFF) for index in range(8192))
+    beta = b"\xA5" * 8192
+    original = PersistentState(
+        [
+            RegionState.from_bytes("alpha", 0x1000, alpha),
+            RegionState.from_bytes("beta", 0x4000, beta),
+        ],
+        uncorrectable_words=(
+            ("alpha", 4095),
+            ("alpha", 8191),
+            ("beta", 7),
+        ),
+        persistent_values={"epoch": b"\x07"},
+    )
+
+    updated = original.write_many(
+        "alpha",
+        ((4095, b"\x11\x22"), (8190, b"\x33\x44")),
+        clear_ranges=((4095, 2), (8190, 2)),
+    )
+    expected_alpha = bytearray(alpha)
+    expected_alpha[4095:4097] = b"\x11\x22"
+    expected_alpha[8190:8192] = b"\x33\x44"
+    expected = PersistentState(
+        [
+            RegionState.from_bytes("alpha", 0x1000, expected_alpha),
+            RegionState.from_bytes("beta", 0x4000, beta),
+        ],
+        uncorrectable_words=(("beta", 7),),
+        persistent_values={"epoch": b"\x07"},
+    )
+
+    assert updated.materialize() == expected.materialize()
+    assert updated.uncorrectable_words == expected.uncorrectable_words
+    assert updated.persistent_values == expected.persistent_values
+    assert updated.identity() == expected.identity()
+    assert updated.region("beta") is original.region("beta")
+    assert original.materialize()["alpha"] == alpha
 
 
 @pytest.mark.parametrize(

@@ -35,7 +35,7 @@ def _write(index: int, offset: int, value: int):
     }
 
 
-def _run(operation_count: int, selected_every: int):
+def _run(operation_count: int, selected_every: int, state_bytes: int):
     calibration = merge_operation_traces([_write(1, 0, 0)], [])
     recovery = merge_operation_traces(
         [
@@ -61,7 +61,7 @@ def _run(operation_count: int, selected_every: int):
         )
 
     rows, summary = RecoveryStateExplorer(
-        PersistentState.from_bytes(b"\xff\xff"),
+        PersistentState.from_bytes(b"\xff" * state_bytes),
         calibration,
         first_cuts=(0,),
         max_cuts=2,
@@ -83,14 +83,20 @@ def main(argv=None):
     parser.add_argument("--operations", type=int, default=50_000)
     parser.add_argument("--selected-every", type=int, default=1_000)
     parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--state-bytes", type=int, default=2)
     args = parser.parse_args(argv)
-    if args.operations < 2 or args.runs < 1 or args.selected_every < 1:
+    if (
+        args.operations < 2
+        or args.runs < 1
+        or args.selected_every < 1
+        or args.state_bytes < 2
+    ):
         parser.error(
             "--operations must be at least 2; --runs and --selected-every "
-            "must be positive"
+            "must be positive; --state-bytes must be at least 2"
         )
 
-    _run(min(args.operations, 2_000), args.selected_every)
+    _run(min(args.operations, 2_000), args.selected_every, args.state_bytes)
     wall = []
     cpu = []
     rows = summary = None
@@ -98,7 +104,9 @@ def main(argv=None):
         gc.collect()
         wall_started = time.perf_counter()
         cpu_started = time.process_time()
-        rows, summary = _run(args.operations, args.selected_every)
+        rows, summary = _run(
+            args.operations, args.selected_every, args.state_bytes
+        )
         cpu.append(time.process_time() - cpu_started)
         wall.append(time.perf_counter() - wall_started)
 
@@ -106,6 +114,7 @@ def main(argv=None):
         "operations": args.operations,
         "selected_every": args.selected_every,
         "runs": args.runs,
+        "state_bytes": args.state_bytes,
         "wall_s": {
             "min": min(wall),
             "median": statistics.median(wall),
