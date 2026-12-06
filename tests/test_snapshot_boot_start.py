@@ -478,6 +478,165 @@ class TestSnapshotBootStart(unittest.TestCase):
         self.assertEqual(events[requeue_idx][1], "fault_phase")
         self.assertEqual(events[final_after_idx], ("stimulus.after_machine_reset", 0))
 
+    def test_snapshot_safety_gate_refuses_secondary_peripherals_otp_multi_cpu_and_dma(self):
+        import ast
+
+        runtime_path = os.path.join(SCRIPTS_DIR, "run_runtime_fault_sweep.py")
+        with open(runtime_path, "r", encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=runtime_path)
+        wanted = {"_evaluate_snapshot_start_safety", "_overlay_persistent_state_on_loaded_machine"}
+        selected = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in wanted
+        ]
+        self.assertEqual({node.name for node in selected}, wanted)
+
+        class _FakeType(object):
+            def __init__(self, name, full_name=None):
+                self.Name = name
+                self.FullName = full_name or ("Antmicro.Renode.Peripherals." + name)
+
+        class _FakePeriph(object):
+            def __init__(self, name, full_name=None):
+                self._type = _FakeType(name, full_name)
+                self.AliasTarget = None
+
+            def GetType(self):
+                return self._type
+
+        class _FakeBus(object):
+            def __init__(self, cpus):
+                self._cpus = cpus
+
+            def GetCPUs(self):
+                return list(self._cpus)
+
+        primary = _FakePeriph("MRAMMemory")
+        obs = _FakeObserver(observed=False)
+
+        def _eval_with(peripherals=None, cpus=None, state=None, otp_dev=None):
+            ns = {
+                "_first_persistent_read_target": lambda: (primary, obs, True, None),
+                "bus": _FakeBus(cpus if cpus is not None else ["cpu0"]),
+                "_enumerate_machine_peripherals": lambda: (
+                    list(peripherals) if peripherals is not None else [("sysbus.mram", primary)]
+                ),
+                "_same_peripheral": lambda a, b: a is b,
+                "backend": {"kind": "mram", "data": primary, "otp": otp_dev},
+                "flash_timing_active": False,
+                "flash_timing_peripheral": None,
+            }
+            exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns, ns)
+            return ns["_evaluate_snapshot_start_safety"](state)
+
+        # Clean single-CPU single-MRAM target passes.
+        ok, reason = _eval_with(state=_make_state(0x11))
+        self.assertTrue(ok)
+        self.assertIsNone(reason)
+
+        # Secondary persistent peripheral (OTPMemory, secondary NVMemory, SPINORFlash).
+        for ptype in ("OTPMemory", "NVMemory", "SPINORFlash", "I2CEEPROM", "CFIFlash"):
+            sec = _FakePeriph(ptype)
+            ok, reason = _eval_with(
+                peripherals=[("sysbus.mram", primary), ("sysbus.sec", sec)],
+                state=_make_state(0x11),
+            )
+            self.assertFalse(ok)
+            self.assertIn("untracked_persistent_peripheral", reason)
+
+        # Declared backend OTP peripheral refused.
+        ok, reason = _eval_with(state=_make_state(0x11), otp_dev=_FakePeriph("CustomOTP"))
+        self.assertFalse(ok)
+        self.assertEqual(reason, "untracked_persistent_peripheral:otp")
+
+        # Multi-CPU refused.
+        ok, reason = _eval_with(cpus=["cpu0", "cpu1"], state=_make_state(0x11))
+        self.assertFalse(ok)
+        self.assertEqual(reason, "multi_cpu_unobserved")
+
+        # DMA bus master refused.
+        dma = _FakePeriph("STM32DMA", "Antmicro.Renode.Peripherals.DMA.STM32DMA")
+        ok, reason = _eval_with(
+            peripherals=[("sysbus.mram", primary), ("sysbus.dma1", dma)],
+            state=_make_state(0x11),
+        )
+        self.assertFalse(ok)
+        self.assertIn("non_cpu_bus_master", reason)
+
+        # Non-nvm persistent region or persistent_values in sample_state refused.
+        st_pv = PersistentState.from_bytes(
+            bytearray(64), name="nvm", base_address=0x10100000, persistent_values={"otp": "0102"}
+        )
+        ok, reason = _eval_with(state=st_pv)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "untracked_persistent_values")
+
+        # Defense-in-depth: overlay restores pending OTP snapshot if present.
+        otp_restored = []
+
+        class _FakeOtp(object):
+            def TestRestore(self, snap):
+                otp_restored.append(snap)
+
+        class _FakeMram(object):
+            def RestoreSnapshotRaw(self, raw):
+                pass
+
+        ns_ov = {
+            "backend": {"kind": "mram", "data": _FakeMram(), "otp": _FakeOtp()},
+            "_clear_mram_uncorrectable_words": lambda: None,
+            "_restore_mram_uncorrectable_offsets": lambda _m: None,
+            "_pending_recovery_otp_snapshot": b"\xAA\xBB",
+        }
+        exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns_ov, ns_ov)
+        ns_ov["_overlay_persistent_state_on_loaded_machine"](b"\x00" * 16, [])
+        self.assertEqual(otp_restored, [b"\xAA\xBB"])
+        self.assertNotIn("_pending_recovery_otp_snapshot", ns_ov)
+
+    def test_verification_wall_s_tracked_and_merged_across_workers_and_shards(self):
+        from concurrent_state_search import _merge_worker_snapshot_summaries
+        from merge_state_search import _merge_snapshot_start_summaries
+
+        mgr = SnapshotBootManager(enabled=True, verify_every=2)
+        mgr.capture_or_get(
+            ("v1",),
+            lambda _vk: {
+                "ok": True,
+                "mode": "auto",
+                "path": "/tmp/s.save",
+                "pc": "0x10000300",
+                "virtual_us": 10.0,
+                "instructions": 12,
+                "capture_wall_s": 0.4,
+            },
+        )
+        st = _make_state(0x33)
+        mgr.verify_against_cold_boot(
+            snapshot_result=_sample_result(),
+            snapshot_operations=(),
+            snapshot_final_state=st,
+            cold_result=_sample_result(),
+            cold_operations=(),
+            cold_final_state=st,
+            check_operations=False,
+            verification_wall_s=1.25,
+        )
+        mgr.note_verification_wall(0.75)
+        summary = mgr.summary()
+        self.assertAlmostEqual(summary["verification_wall_s"], 2.0, places=6)
+
+        merged_w = _merge_worker_snapshot_summaries([summary, copy.deepcopy(summary)])
+        self.assertAlmostEqual(merged_w["capture_wall_s"], 0.8, places=6)
+        self.assertAlmostEqual(merged_w["verification_wall_s"], 4.0, places=6)
+
+        merged_s = _merge_snapshot_start_summaries([
+            {"snapshot_start": summary},
+            {"snapshot_start": copy.deepcopy(summary)},
+        ])
+        self.assertAlmostEqual(merged_s["capture_wall_s"], 0.8, places=6)
+        self.assertAlmostEqual(merged_s["verification_wall_s"], 4.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

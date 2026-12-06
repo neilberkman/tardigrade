@@ -464,7 +464,12 @@ def test_campaign_wall_time_breakdown_reconciles_all_phases():
                     "determinism_preflight_wall_s": 6.5,
                     "cross_check_wall_s": 4.5,
                     "checkpoint_saves": {"count": 2, "write_s": 12.0, "longest_write_s": 6.5},
-                    "snapshot_start": {"requested": True, "active": True, "capture_wall_s": 3.0},
+                    "snapshot_start": {
+                        "requested": True,
+                        "active": True,
+                        "capture_wall_s": 3.0,
+                        "verification_wall_s": 2.5,
+                    },
                     "workers": 1,
                 },
             }
@@ -509,10 +514,16 @@ def test_campaign_wall_time_breakdown_reconciles_all_phases():
         "live_cross_checks_s": 4.5,
         "checkpoint_writes_s": 12.0,
         "snapshot_capture_s": 3.0,
-        "report_and_other_s": 8.0,
+        "snapshot_verification_s": 2.5,
+        "report_and_other_s": 5.5,
     }
-    assert camp["accounted_s"] == pytest.approx(117.0, abs=1e-6)
-    assert camp["residual_s"] == pytest.approx(8.0, abs=1e-6)
+    assert camp["accounted_s"] == pytest.approx(119.5, abs=1e-6)
+    assert camp["residual_s"] == pytest.approx(5.5, abs=1e-6)
+    assert analyzed["boot_time_breakdown"]["snapshot_overhead"] == {
+        "capture_wall_s": 3.0,
+        "verification_wall_s": 2.5,
+        "total_s": 5.5,
+    }
     # Informational startup subtotal: 15 (cal) + 16 (control) + 17 (first batch row) = 48.
     assert camp["session_startup_s"] == pytest.approx(48.0, abs=1e-6)
     assert sum(camp["shares"].values()) == pytest.approx(1.0, abs=1e-5)
