@@ -2435,7 +2435,10 @@ The optional `control` mapping makes reference construction fail closed.
 `baseline` accepts one phase assertion or a list of assertions for distinct
 update-sequence phases. `clean_state` checks every non-fault setup phase
 (excluding a phase declared as `fault_site.phase`), every reported control boot
-cycle, and the control's final semantic state. `fault_site` checks an optional
+cycle, and the control's final semantic state. Fault rows also validate declared
+`baseline` entries and clean-phase `clean_state` entries against their own
+`update_sequence.phase_records` before using the last uncut phase as `before`.
+`fault_site` checks an optional
 named phase (including the fault-injection phase) or the top-level control row
 for an allowed outcome and an inclusive address range. By default it uses
 runtime fault-site telemetry (preferring the captured fault-entry PC over the

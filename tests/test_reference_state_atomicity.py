@@ -2235,3 +2235,172 @@ def test_bundle_inputs_take_control_state_from_runtime_results() -> None:
     )
 
     assert inputs["control_state"] == AFTER
+
+
+def test_fault_row_validates_control_baseline_and_clean_setup_phases() -> None:
+    config = {
+        "must_change": ["config.rate_limit"],
+        "control": {
+            "baseline": {
+                "phase": "setup",
+                "state": {"config.rate_limit": 500},
+            },
+            "clean_state": {"crash_log": ""},
+        },
+    }
+    control_before = {"config": {"rate_limit": 500}, "untouched": 7, "crash_log": ""}
+    control_after = {"config": {"rate_limit": 750}, "untouched": 7, "crash_log": ""}
+    control_result_dict = {
+        "semantic_state": control_after,
+        "update_sequence": {"phase_records": [
+            {
+                "phase_name": "setup",
+                "fault_injection": False,
+                "semantic_state": control_before,
+            },
+            {
+                "phase_name": "operation",
+                "fault_injection": True,
+                "semantic_state": control_after,
+            },
+        ]},
+    }
+    check_reference_state_atomicity(
+        _control_result(control_after),
+        invariant_config={"reference_state_atomicity": config},
+        result_dict=control_result_dict,
+    )
+
+    def _fault_row(setup_state, cycles):
+        cut = cycles[0]["semantic_state"]
+        result_dict = {
+            "boot_outcome": "success",
+            "final_boot_outcome": "success",
+            "boot_cycles": cycles,
+            "update_sequence": {"phase_records": [
+                {
+                    "phase_name": "setup",
+                    "fault_injection": False,
+                    "semantic_state": setup_state,
+                },
+                {
+                    "phase_name": "operation",
+                    "fault_injection": True,
+                    "semantic_state": cut,
+                },
+            ]},
+        }
+        return _fault_result(cut), result_dict
+
+    # 1. Fault worker missing a declared baseline value fails closed.
+    broken_setup = {"config": {"rate_limit": "absent"}, "untouched": 7, "crash_log": ""}
+    broken_cycles = [
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": broken_setup},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": control_after},
+    ]
+    fault_res, fault_dict = _fault_row(broken_setup, broken_cycles)
+    with pytest.raises(ValueError, match="baseline path 'config.rate_limit'"):
+        check_reference_state_atomicity(
+            fault_res,
+            invariant_config={"reference_state_atomicity": config},
+            result_dict=fault_dict,
+            boot_cycles=broken_cycles,
+            control_state=control_after,
+        )
+    violations = run_invariants(
+        fault_res,
+        [check_reference_state_atomicity],
+        invariant_config={"reference_state_atomicity": config},
+        result_dict=fault_dict,
+        boot_cycles=broken_cycles,
+        control_state=control_after,
+    )
+    assert [item.invariant_name for item in violations] == ["invariant_evaluation_error"]
+
+    # 2. Fault worker with a dirty clean setup phase fails closed.
+    dirty_setup = {"config": {"rate_limit": 500}, "untouched": 7, "crash_log": "trap"}
+    dirty_cycles = [
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": dirty_setup},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": control_after},
+    ]
+    dirty_res, dirty_dict = _fault_row(dirty_setup, dirty_cycles)
+    with pytest.raises(ValueError, match="clean_state phase 'setup' path 'crash_log'"):
+        check_reference_state_atomicity(
+            dirty_res,
+            invariant_config={"reference_state_atomicity": config},
+            result_dict=dirty_dict,
+            boot_cycles=dirty_cycles,
+            control_state=control_after,
+        )
+
+    # 3. Fault worker matching declared baseline and clean phases passes normally.
+    good_cycles = [
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": control_before},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": control_after},
+    ]
+    good_res, good_dict = _fault_row(control_before, good_cycles)
+    check_reference_state_atomicity(
+        good_res,
+        invariant_config={"reference_state_atomicity": config},
+        result_dict=good_dict,
+        boot_cycles=good_cycles,
+        control_state=control_after,
+    )
+
+
+def test_fault_row_clean_state_skips_declared_fault_site_setup_phase() -> None:
+    clean = {"value": 1, "crash_log": ""}
+    after = {"value": 2, "crash_log": ""}
+    fault_setup = {"value": 1, "crash_log": "fault: ECC"}
+    cycles = [
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": clean},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+    ]
+    result_dict = {
+        "boot_outcome": "success",
+        "final_boot_outcome": "success",
+        "boot_cycles": cycles,
+        "update_sequence": {"phase_records": [
+            {
+                "phase_name": "setup",
+                "fault_injection": False,
+                "semantic_state": clean,
+            },
+            {
+                "phase_name": "expected_fault",
+                "fault_injection": False,
+                "semantic_state": fault_setup,
+                "boot_outcome": "hard_fault",
+                "fault_address": "0x00001234",
+            },
+            {
+                "phase_name": "prepare",
+                "fault_injection": False,
+                "semantic_state": clean,
+            },
+            {
+                "phase_name": "operation",
+                "fault_injection": True,
+                "semantic_state": clean,
+            },
+        ]},
+    }
+    config = {
+        "must_change": ["value"],
+        "control": {
+            "baseline": {"phase": "prepare", "state": {"value": 1}},
+            "clean_state": {"crash_log": ""},
+            "fault_site": {
+                "phase": "expected_fault",
+                "outcomes": ["hard_fault"],
+                "ranges": [{"start": 0x1200, "end": 0x12FF}],
+            },
+        },
+    }
+    check_reference_state_atomicity(
+        _fault_result(clean),
+        invariant_config={"reference_state_atomicity": config},
+        result_dict=result_dict,
+        boot_cycles=cycles,
+        control_state=after,
+    )

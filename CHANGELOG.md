@@ -390,6 +390,12 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- `reference_state_atomicity` now validates declared `control.baseline` entries
+  and clean-phase `control.clean_state` entries against every fault row's own
+  `update_sequence.phase_records` before adopting that worker's last uncut
+  phase as `before_state`, so parallel fault workers with incomplete or dirty
+  setup phases fail closed instead of silently passing against an invalid
+  baseline.
 - Exported standalone reproducers (`reproduce_recovery.py`) now honor the
   profile's recorded `phase2_time_slice_s` (`max(0.001, time_slice_s)`) without
   clamping it to `0.05` s when `image_scoped_checks` is false, matching
