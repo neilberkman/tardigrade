@@ -14,6 +14,9 @@ The format follows [common-changelog](https://common-changelog.org/).
 - Derived persistent states reuse validated immutable region metadata instead
   of coercing every unchanged chunk again, reducing dense-search CPU cost for
   large NVM regions without changing state identities or checkpoint evidence.
+- Corpus publication refuses completed replay records missing a resolution or
+  resolved key for any committed cut under every policy, and unsharded corpus
+  updates classify only final rows with the exact ordered resolved cut keys.
 - Shard corpus deltas now carry passing-audit, campaign, firmware, and shard
   identities. Corpus publication refuses interrupted, failed, legacy,
   tampered, or cross-build delta sets atomically, and a rerun invalidates

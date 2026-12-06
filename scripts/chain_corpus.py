@@ -897,12 +897,12 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         if _SIZE_PROTECTED_PURPOSES.intersection(entry["purposes"]) or entry.get("ever_passed"):
             entry[_SIZE_PROTECTED] = True
     newly_retired: Dict[str, Dict[str, Any]] = {}
-    rows_by_entry = {
-        str((row.get("corpus_replay") or {}).get("entry_id")): row
-        for row in rows
-        if isinstance(row.get("corpus_replay"), dict)
-        and row["corpus_replay"].get("final", True) is not False
-    }
+    rows_by_entry: Dict[str, List[Mapping[str, Any]]] = {}
+    for row in rows:
+        replay = row.get("corpus_replay")
+        if not isinstance(replay, dict) or replay.get("final") is not True:
+            continue
+        rows_by_entry.setdefault(str(replay.get("entry_id")), []).append(row)
     classifications: Dict[str, int] = {}
     details = []
     completed_updates: Dict[str, List[Dict[str, Any]]] = {}
@@ -923,8 +923,8 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         entry = active.get(entry_id_value)
         if entry is None:
             continue
-        entry["last_resolution"] = resolutions
         if record.get("status") == "not_found":
+            entry["last_resolution"] = resolutions
             entry["not_found_runs"] = int(entry.get("not_found_runs", 0)) + 1
             classification = "not_found"
             if entry["not_found_runs"] > retain_not_found_runs:
@@ -937,14 +937,22 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             details.append({"entry_id": entry_id_value, "classification": classification,
                             "resolutions": resolutions, "key": record.get("key")})
             continue
-        row = rows_by_entry.get(entry_id_value)
-        if row is None:
-            continue
-        outcome = result_outcome(row, expected_outcome)
-        signature = result_signature(row, expected_outcome)
         resolved_keys = _completed_replay_keys(
             record, _entry_cut_count(committed_entry)
         )
+        row = next((
+            candidate
+            for candidate in reversed(rows_by_entry.get(entry_id_value, ()))
+            if resolved_keys is not None
+            and _keys_from_row(candidate) == resolved_keys
+        ), None)
+        if resolved_keys is None or row is None:
+            # A replay outcome belongs to the complete ordered chain that the
+            # resolver recorded. A prefix or otherwise different final row is
+            # not evidence about the committed entry.
+            continue
+        outcome = result_outcome(row, expected_outcome)
+        signature = result_signature(row, expected_outcome)
         all_exact = bool(resolutions) and all(
             isinstance(resolution, Mapping)
             and resolution.get("status") == "exact"
@@ -2045,6 +2053,33 @@ def publish_deltas(
 
     selected_replay_records = _selected_replay_records(deltas)
     base_cut_counts = _entry_cut_counts(base.get("entries") or ())
+    incomplete_replay_entry_ids = sorted({
+        entry_id_value
+        for delta in deltas
+        for record in (delta.get("replay_records") or ())
+        if isinstance(record, Mapping)
+        if record.get("status") == "replayed"
+        for entry_id_value in [str(record.get("entry_id") or "")]
+        if entry_id_value in base_cut_counts
+        and _completed_replay_keys(
+            record, base_cut_counts[entry_id_value]
+        ) is None
+    })
+    if incomplete_replay_entry_ids:
+        raise CorpusPublishRefused({
+            "status": "refused",
+            "added": [],
+            "retired": [],
+            "kept": [entry["id"] for entry in base["entries"]],
+            "refused": [{
+                "rule": "incomplete_replay_evidence",
+                "entry_ids": incomplete_replay_entry_ids,
+                "reason": (
+                    "completed replay records require one resolution and "
+                    "resolved key for every corpus cut"
+                ),
+            }],
+        })
     final_replay_rows: Dict[str, List[Dict[str, str]]] = {}
     for delta in deltas:
         expected = str(delta.get("expected_outcome") or "success")
