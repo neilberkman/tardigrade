@@ -13,6 +13,11 @@ The format follows [common-changelog](https://common-changelog.org/).
   accept explicit string verification states; and tolerate an integrity value
   on the cut without weakening repeat verification. Corpus signatures retain
   every finding code emitted by a multi-category violation.
+- Reference-derived atomicity checks can model one non-idempotent append per
+  boot, handle a failed first boot followed by successful recovery without
+  losing declared crash-record evidence, and opt into fail-closed control
+  baseline, clean-state, and fault-site validation. Update-sequence controls
+  emit and gate real expected-fault phase outcome and address evidence.
 - Recovery-state breadth-first and coverage-guided searches batch completed
   prefixes across excluded operations, while preserving wall-time deadlines,
   resumable cursors, and exact shard evidence.

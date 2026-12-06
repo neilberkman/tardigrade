@@ -418,6 +418,416 @@ def test_repeat_rule_for_unknown_path_is_evaluation_error() -> None:
     assert "repeat path 'missing'" in violations[0].description
 
 
+def _check_custom_reference(
+    before,
+    after,
+    cycles,
+    config,
+    *,
+    boot_outcome="success",
+    final_boot_outcome="success",
+):
+    cut = cycles[0]["semantic_state"]
+    result_dict = {
+        "boot_outcome": boot_outcome,
+        "final_boot_outcome": final_boot_outcome,
+        "boot_cycles": cycles,
+        "update_sequence": {
+            "phase_records": [
+                {
+                    "phase_name": "prepare",
+                    "fault_injection": False,
+                    "semantic_state": before,
+                },
+                {
+                    "phase_name": "campaign",
+                    "fault_injection": True,
+                    "semantic_state": cut,
+                },
+            ],
+        },
+    }
+    result = _fault_result(cut)
+    result.boot_outcome = boot_outcome
+    return check_reference_state_atomicity(
+        result,
+        invariant_config={"reference_state_atomicity": config},
+        result_dict=result_dict,
+        boot_cycles=cycles,
+        control_state=after,
+    )
+
+
+@pytest.mark.parametrize(
+    ("cut_queue", "repeat_queue"),
+    [
+        (["p1"], ["p1", "p2"]),
+        (["p1", "p2"], ["p1", "p2", "p2"]),
+    ],
+)
+def test_append_once_accepts_cut_dependent_repeat(cut_queue, repeat_queue) -> None:
+    before = {"queue": ["p1"]}
+    after = {"queue": ["p1", "p2", "p2"]}
+    cycles = [
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": cut_queue}},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": repeat_queue}},
+    ]
+
+    _check_custom_reference(
+        before, after, cycles, {"repeat": {"queue": "append_once"}}
+    )
+
+
+@pytest.mark.parametrize("repeat_queue", [["p1"], ["p1", "p3"]])
+def test_append_once_rejects_missing_or_wrong_repeat_delta(repeat_queue) -> None:
+    before = {"queue": ["p1"]}
+    after = {"queue": ["p1", "p2", "p2"]}
+    cycles = [
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": before},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": repeat_queue}},
+    ]
+
+    with pytest.raises(InvariantViolation) as raised:
+        _check_custom_reference(
+            before, after, cycles, {"repeat": {"queue": "append_once"}}
+        )
+
+    violation = raised.value.details["violations"][0]
+    assert violation["path"] == "queue"
+    assert violation["stage"] == "repeat"
+    assert violation["expected"] == ["p1", "p2"]
+
+
+def test_append_once_rejects_double_append_on_cut() -> None:
+    before = {"queue": ["p1"]}
+    after = {"queue": ["p1", "p2", "p2"]}
+    cycles = [
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": after},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+    ]
+
+    with pytest.raises(InvariantViolation):
+        _check_custom_reference(
+            before, after, cycles, {"repeat": {"queue": "append_once"}}
+        )
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        {"queue": ["p1", "p2"]},
+        {"queue": ["p1", "p2", "p3"]},
+        {"queue": "not-a-list"},
+    ],
+)
+def test_append_once_fails_closed_on_invalid_control_delta(after) -> None:
+    before = {"queue": ["p1"]}
+    cycles = [
+        {"semantic_state": before},
+        {"semantic_state": before},
+    ]
+
+    with pytest.raises(ValueError, match="append_once"):
+        _check_custom_reference(
+            before, after, cycles, {"repeat": {"queue": "append_once"}}
+        )
+
+
+def _recovered_fault_config():
+    return {
+        "first_boot_fault": {
+            "skip_untouched": True,
+            "fault_record_paths": ["crash_log"],
+        },
+    }
+
+
+def test_recovered_first_boot_fault_preserves_declared_record() -> None:
+    before = {"crash_log": "", "counter": 7}
+    fault_record = "fault at 0x1234"
+    cycles = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "semantic_state": {"crash_log": fault_record},
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "semantic_state": {"crash_log": fault_record, "counter": 7},
+        },
+    ]
+
+    _check_custom_reference(
+        before,
+        before,
+        cycles,
+        _recovered_fault_config(),
+        boot_outcome="hard_fault",
+    )
+
+
+@pytest.mark.parametrize(
+    "repeat_state",
+    [
+        {"crash_log": "fault at 0x1234", "counter": 8},
+        {"crash_log": "fault at 0x9999", "counter": 7},
+    ],
+)
+def test_recovered_first_boot_fault_rejects_repeat_corruption(repeat_state) -> None:
+    before = {"crash_log": "", "counter": 7}
+    cycles = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "semantic_state": {"crash_log": "fault at 0x1234"},
+        },
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": repeat_state},
+    ]
+
+    with pytest.raises(InvariantViolation) as raised:
+        _check_custom_reference(
+            before,
+            before,
+            cycles,
+            _recovered_fault_config(),
+            boot_outcome="hard_fault",
+        )
+
+    assert raised.value.details["violations"][0]["stage"] == "repeat"
+
+
+def test_first_boot_fault_policy_does_not_weaken_successful_cut() -> None:
+    before = {"crash_log": "", "counter": 7}
+    cycles = [
+        {
+            "cycle": 0,
+            "boot_outcome": "success",
+            "semantic_state": {"crash_log": "unexpected", "counter": 7},
+        },
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": before},
+    ]
+
+    with pytest.raises(InvariantViolation):
+        _check_custom_reference(
+            before, before, cycles, _recovered_fault_config()
+        )
+
+
+def test_first_boot_fault_policy_does_not_mask_infrastructure_cycle() -> None:
+    before = {"crash_log": "", "counter": 7}
+    cycles = [
+        {
+            "cycle": 0,
+            "boot_outcome": "infra_error",
+            "infrastructure_error": True,
+            "semantic_state": {"crash_log": "runner failed"},
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "semantic_state": before,
+        },
+    ]
+
+    with pytest.raises(ValueError, match="counter"):
+        _check_custom_reference(
+            before,
+            before,
+            cycles,
+            _recovered_fault_config(),
+            boot_outcome="infra_error",
+        )
+
+
+def test_first_boot_fault_policy_requires_repeat_record_and_unchanged_reference() -> None:
+    before = {"crash_log": "", "counter": 7}
+    cycles = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "semantic_state": {"crash_log": "fault at 0x1234"},
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "semantic_state": {"counter": 7},
+        },
+    ]
+    with pytest.raises(ValueError, match="crash_log"):
+        _check_custom_reference(
+            before,
+            before,
+            cycles,
+            _recovered_fault_config(),
+            boot_outcome="hard_fault",
+        )
+
+    changed_control = {"crash_log": "clean-control-record", "counter": 7}
+    with pytest.raises(ValueError, match="must be unchanged"):
+        _check_custom_reference(
+            before,
+            changed_control,
+            cycles,
+            _recovered_fault_config(),
+            boot_outcome="hard_fault",
+        )
+
+
+def _control_result(state):
+    return FaultResult(
+        fault_at=-1,
+        boot_outcome="success",
+        boot_slot="exec",
+        nvm_state=state,
+        raw_log="",
+        is_control=True,
+    )
+
+
+def _control_config():
+    return {
+        "control": {
+            "baseline": {
+                "phase": "setup",
+                "state": {"ready": True, "version": 1},
+            },
+            "clean_state": {"crash_log": ""},
+            "fault_site": {
+                "phase": "expected_fault",
+                "outcomes": ["hard_fault"],
+                "ranges": [{"start": 0x1200, "end": 0x12FF}],
+            },
+        },
+    }
+
+
+def _control_result_dict(
+    *, baseline=None, clean=None, fault_outcome="hard_fault", fault_address="0x1234"
+):
+    baseline = baseline or {"ready": True, "version": 1}
+    clean = clean or {"crash_log": ""}
+    return {
+        "semantic_state": clean,
+        "update_sequence": {
+            "phase_records": [
+                {
+                    "phase_name": "setup",
+                    "fault_injection": False,
+                    "semantic_state": baseline,
+                },
+                {
+                    "phase_name": "expected_fault",
+                    "fault_injection": False,
+                    "semantic_state": clean,
+                    "boot_outcome": fault_outcome,
+                    "fault_address": fault_address,
+                },
+            ],
+        },
+    }
+
+
+def test_control_reference_checks_accept_complete_evidence() -> None:
+    result_dict = _control_result_dict()
+    check_reference_state_atomicity(
+        _control_result(result_dict["semantic_state"]),
+        invariant_config={"reference_state_atomicity": _control_config()},
+        result_dict=result_dict,
+    )
+
+
+def test_control_row_remains_a_noop_without_control_assertions() -> None:
+    check_reference_state_atomicity(
+        _control_result({"anything": "goes"}),
+        invariant_config={"reference_state_atomicity": {"must_change": ["missing"]}},
+        result_dict={},
+    )
+
+
+def test_broken_control_setup_baseline_fails_closed() -> None:
+    result_dict = _control_result_dict(
+        baseline={"ready": False, "version": 1}
+    )
+
+    with pytest.raises(ValueError, match="baseline path 'ready'"):
+        check_reference_state_atomicity(
+            _control_result(result_dict["semantic_state"]),
+            invariant_config={"reference_state_atomicity": _control_config()},
+            result_dict=result_dict,
+        )
+
+    violations = run_invariants(
+        _control_result(result_dict["semantic_state"]),
+        [check_reference_state_atomicity],
+        invariant_config={"reference_state_atomicity": _control_config()},
+        result_dict=result_dict,
+    )
+    assert [item.invariant_name for item in violations] == [
+        "invariant_evaluation_error"
+    ]
+
+
+@pytest.mark.parametrize(
+    "config,result_dict,match",
+    [
+        (
+            _control_config(),
+            _control_result_dict(baseline={"ready": 1, "version": 1}),
+            "baseline path 'ready'",
+        ),
+        (
+            {"control": {"baseline": {
+                "phase": "setup", "state": {"nested": {}},
+            }}},
+            _control_result_dict(baseline={"nested": {}}),
+            "at least one state leaf",
+        ),
+        (
+            {"control": {"clean_state": {"nested": {}}}},
+            _control_result_dict(clean={"nested": {}}),
+            "at least one state leaf",
+        ),
+        (
+            {"control": {}},
+            _control_result_dict(),
+            "non-empty mapping",
+        ),
+    ],
+)
+def test_control_reference_checks_require_typed_scalar_leaves(
+    config, result_dict, match
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        check_reference_state_atomicity(
+            _control_result(result_dict["semantic_state"]),
+            invariant_config={"reference_state_atomicity": config},
+            result_dict=result_dict,
+        )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"clean": {"crash_log": "stale"}},
+        {"fault_outcome": "success"},
+        {"fault_address": "0x2200"},
+        {"fault_address": -1},
+        {"fault_address": "0x100000000"},
+        {"fault_address": 0x1234 + 0.5},
+    ],
+)
+def test_control_reference_checks_reject_dirty_or_wrong_evidence(overrides) -> None:
+    result_dict = _control_result_dict(**overrides)
+
+    with pytest.raises(ValueError):
+        check_reference_state_atomicity(
+            _control_result(result_dict["semantic_state"]),
+            invariant_config={"reference_state_atomicity": _control_config()},
+            result_dict=result_dict,
+        )
+
+
 def test_non_successful_final_boot_skips_reference_judgment() -> None:
     result_dict = _result_dict(BEFORE)
     result_dict["final_boot_outcome"] = "hard_fault"
@@ -1011,6 +1421,51 @@ def test_absent_configuration_is_a_noop_and_config_is_validated() -> None:
         result_dict={"fault_injected": False},
         control_state=AFTER,
     )
+
+
+def test_cycle_and_control_configuration_is_validated() -> None:
+    config = {
+        "reference_state_atomicity": {
+            "repeat": {"queue": "append_once"},
+            "first_boot_fault": {
+                "skip_untouched": True,
+                "fault_record_paths": ["crash_log"],
+            },
+            **_control_config(),
+        },
+    }
+    assert _parse_invariant_config(config) == config
+
+    bad_configs = [
+        {"repeat": {"queue": "append_twice"}},
+        {"first_boot_fault": {"skip_untouched": "yes"}},
+        {"first_boot_fault": {"fault_record_paths": [""]}},
+        {"control": {}},
+        {"control": {"baseline": {"phase": "setup"}}},
+        {"control": {"baseline": {
+            "phase": "setup", "state": {"nested": {}},
+        }}},
+        {"control": {"clean_state": {}}},
+        {"control": {"clean_state": {"nested": {}}}},
+        {"control": {"fault_site": {
+            "outcomes": [], "ranges": [{"start": 0, "end": 1}],
+        }}},
+        {"control": {"fault_site": {
+            "outcomes": ["hard_fault"],
+            "ranges": [{"start": 2, "end": 1}],
+        }}},
+        {"control": {"fault_site": {
+            "outcomes": ["hard_fault"],
+            "ranges": [{"start": -1, "end": 1}],
+        }}},
+        {"control": {"fault_site": {
+            "outcomes": ["hard_fault"],
+            "ranges": [{"start": 0, "end": 0x100000000}],
+        }}},
+    ]
+    for bad in bad_configs:
+        with pytest.raises(ProfileError):
+            _parse_invariant_config({"reference_state_atomicity": bad})
 
 
 def test_result_annotation_supplies_the_control_final_probe_state() -> None:

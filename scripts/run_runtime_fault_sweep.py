@@ -3366,6 +3366,7 @@ update_sequence_data = None
 update_sequence_phases = []
 update_sequence_fault_phase_index = -1
 update_sequence_fault_phase = None
+update_sequence_control_fault_site = None
 if update_sequence_file:
     with open(update_sequence_file, 'r') as update_sequence_fp:
         update_sequence_data = json.loads(update_sequence_fp.read())
@@ -3376,6 +3377,7 @@ if update_sequence_file:
         raise RuntimeError('update_sequence_file.phases must be a list')
     update_sequence_phases = raw_phases
     update_sequence_fault_phase_index = int(update_sequence_data.get('fault_phase_index', -1))
+    update_sequence_control_fault_site = update_sequence_data.get('control_fault_site')
     if 0 <= update_sequence_fault_phase_index < len(update_sequence_phases):
         update_sequence_fault_phase = update_sequence_phases[update_sequence_fault_phase_index]
 update_sequence_enabled = bool(update_sequence_phases) and update_sequence_fault_phase is not None
@@ -10790,6 +10792,12 @@ def _run_clean_update_phase(phase, phase_index):
         'stop_reason': status.get('reason') if status is not None else None,
         'multi_boot_analysis': multi_boot_analysis,
         'semantic_state': phase_semantic_state,
+        # A non-injected expected-fault phase uses the observed stop PC as its
+        # fault site.  This is transported into phase_records for control-run
+        # validation instead of requiring fields fabricated by the host.
+        'fault_address': signals.get('pc') or '0x{:08X}'.format(
+            int(pc_value) & 0xFFFFFFFF
+        ),
     }
     if final_image_evidence is not None:
         result['previous_image_evidence'] = final_image_evidence
@@ -10807,6 +10815,76 @@ def _run_clean_update_phase(phase, phase_index):
             if infrastructure_status.get(field) is not None:
                 result[field] = infrastructure_status[field]
     return result
+
+
+def _validate_update_sequence_control_fault_site(phase_name, clean_result):
+    """Validate a declared expected-fault phase before accepting its baseline."""
+    config = globals().get('update_sequence_control_fault_site')
+    if not isinstance(config, dict):
+        return False
+    configured_phase = str(config.get('phase', '') or '').strip()
+    if not configured_phase or configured_phase != str(phase_name):
+        return False
+    outcomes = config.get('outcomes')
+    if not isinstance(outcomes, list) or not outcomes:
+        raise RuntimeError('update_sequence control fault_site has no outcomes')
+    outcome = clean_result.get('boot_outcome', clean_result.get('final_outcome'))
+    allowed_outcomes = set(str(value).strip() for value in outcomes)
+    if str(outcome or '') not in allowed_outcomes:
+        raise RuntimeError(
+            "update_sequence phase '{}' outcome {!r} does not match control "
+            "fault_site outcomes".format(phase_name, outcome)
+        )
+    raw_address = clean_result.get('fault_address')
+    if (
+        isinstance(raw_address, bool)
+        or not isinstance(raw_address, integer_types + string_types)
+    ):
+        raise RuntimeError(
+            "update_sequence phase '{}' fault address is invalid".format(
+                phase_name
+            )
+        )
+    try:
+        address = (
+            int(raw_address, 0)
+            if isinstance(raw_address, string_types)
+            else int(raw_address)
+        )
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            "update_sequence phase '{}' fault address is invalid".format(
+                phase_name
+            )
+        )
+    if not (0 <= address <= 0xFFFFFFFF):
+        raise RuntimeError(
+            "update_sequence phase '{}' fault address is not unsigned 32-bit".format(
+                phase_name
+            )
+        )
+    ranges = config.get('ranges')
+    if not isinstance(ranges, list) or not ranges:
+        raise RuntimeError('update_sequence control fault_site has no ranges')
+    matched = False
+    for bounds in ranges:
+        if not isinstance(bounds, dict):
+            raise RuntimeError('update_sequence control fault_site range is invalid')
+        try:
+            start = int(str(bounds.get('start')), 0)
+            end = int(str(bounds.get('end')), 0)
+        except (TypeError, ValueError):
+            raise RuntimeError('update_sequence control fault_site range is invalid')
+        if not (0 <= start <= end <= 0xFFFFFFFF):
+            raise RuntimeError('update_sequence control fault_site range is invalid')
+        if start <= address <= end:
+            matched = True
+    if not matched:
+        raise RuntimeError(
+            "update_sequence phase '{}' fault address 0x{:08X} is outside "
+            "control fault_site ranges".format(phase_name, address)
+        )
+    return True
 
 
 def ensure_update_sequence_fault_baseline():
@@ -10845,19 +10923,29 @@ def ensure_update_sequence_fault_baseline():
                     clean_result.get('error_kind', 'runfor_infrastructure_error'),
                 )
             )
+        expected_fault_phase = _validate_update_sequence_control_fault_site(
+            phase_name, clean_result
+        )
         phase_record = {
             'phase_name': phase_name,
             'fault_injection': False,
         }
         if isinstance(clean_result.get('semantic_state'), dict):
             phase_record['semantic_state'] = clean_result['semantic_state']
+        if expected_fault_phase:
+            for field in ('boot_outcome', 'final_outcome', 'fault_address'):
+                if clean_result.get(field) is not None:
+                    phase_record[field] = clean_result[field]
         _update_sequence_phase_results.append(phase_record)
         log('update_sequence: clean phase {} boot={} final={}'.format(
             phase_name,
             clean_result.get('boot_outcome'),
             clean_result.get('final_outcome'),
         ))
-        if clean_result.get('final_outcome') != 'success':
+        if (
+            clean_result.get('final_outcome') != 'success'
+            and not expected_fault_phase
+        ):
             raise RuntimeError(
                 "update_sequence clean phase '{}' failed (boot_outcome={}, final_outcome={}, stop_reason={})".format(
                     phase_name,

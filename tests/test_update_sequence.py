@@ -21,6 +21,8 @@ sys.path.insert(0, str(SCRIPTS))
 
 from profile_loader import ProfileError, load_profile  # noqa: E402
 from export_repro import _recovery_success_context  # noqa: E402
+from fault_inject import FaultResult  # noqa: E402
+from invariants import check_reference_state_atomicity  # noqa: E402
 from sweep import validate_runtime_fault_mode_compat  # noqa: E402
 
 
@@ -134,6 +136,172 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
             self.assertTrue(
                 payload["phases"][1]["success_criteria"]["terminal_after_reset"]
             )
+
+    def test_expected_fault_control_uses_runtime_phase_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tempdir = Path(td)
+            v1 = self._write_image(tempdir, "v1.bin", 0x11)
+            v2 = self._write_image(tempdir, "v2.bin", 0x22)
+            v3 = self._write_image(tempdir, "v3.bin", 0x33)
+            profile_path = self._write_profile(
+                tempdir,
+                f"""
+                schema_version: 1
+                name: expected_fault_control
+                platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
+                bootloader:
+                  elf: examples/vulnerable_ota/firmware.elf
+                  entry: 0x10000000
+                memory:
+                  sram: {{ start: 0x20000000, end: 0x20020000 }}
+                  write_granularity: 4
+                  slots:
+                    exec: {{ base: 0x10000000, size: 0x2000 }}
+                    staging: {{ base: 0x10002000, size: 0x2000 }}
+                images:
+                  exec: {v1}
+                success_criteria:
+                  vtor_in_slot: exec
+                fault_sweep:
+                  mode: runtime
+                  evaluation_mode: execute
+                  fault_types: [power_loss]
+                invariants: [reference_state_atomicity]
+                invariant_config:
+                  reference_state_atomicity:
+                    control:
+                      fault_site:
+                        phase: expected_fault
+                        outcomes: [hard_fault]
+                        ranges:
+                          - {{ start: 0x1200, end: 0x12ff }}
+                update_sequence:
+                  - name: expected_fault
+                    images:
+                      staging: {v2}
+                    success_criteria:
+                      vtor_in_slot: exec
+                      expected_image: staging
+                    fault_injection: false
+                  - name: campaign
+                    images:
+                      staging: {v3}
+                    success_criteria:
+                      vtor_in_slot: exec
+                    fault_injection: true
+                """,
+            )
+            profile = load_profile(profile_path)
+            payload = profile.update_sequence_runtime_payload(ROOT)
+            self.assertEqual(
+                payload["control_fault_site"],
+                {
+                    "phase": "expected_fault",
+                    "outcomes": ["hard_fault"],
+                    "ranges": [{"start": 0x1200, "end": 0x12FF}],
+                },
+            )
+
+            source = (ROOT / "scripts" / "run_runtime_fault_sweep.py").read_text(
+                encoding="utf-8"
+            )
+            tree = ast.parse(source)
+            functions = [
+                node for node in tree.body
+                if isinstance(node, ast.FunctionDef)
+                and node.name in {
+                    "_run_clean_update_phase",
+                    "_validate_update_sequence_control_fault_site",
+                    "ensure_update_sequence_fault_baseline",
+                }
+            ]
+            cpu = SimpleNamespace(
+                IsHalted=False,
+                GetRegisterUnsafe=lambda _reg: 0x00001234,
+            )
+            namespace = {
+                "integer_types": (int,),
+                "string_types": (str,),
+                "update_sequence_control_fault_site": payload["control_fault_site"],
+                "update_sequence_enabled": True,
+                "_cached_update_sequence_fault_flash": None,
+                "_update_sequence_phase_results": [],
+                "update_sequence_phases": payload["phases"],
+                "_apply_phase_context": lambda _phase: None,
+                "_prepare_update_phase_start_state": lambda _phase, _idx: None,
+                "_snapshot_current_flash": lambda: b"baseline",
+                "restore_flash_and_boot": lambda _flash: None,
+                "_apply_update_phase_pre_boot": lambda _phase: None,
+                "_hash_bypass_active": False,
+                "apply_hash_bypass": lambda: None,
+                "monitor": SimpleNamespace(Machine={"sysbus.cpu": cpu}),
+                "reset_nvmc_for_recovery": lambda: None,
+                "disarm_fault": lambda: None,
+                "arm_vtor_watchpoint": lambda: None,
+                "phase1_wall_timeout": lambda default_s=4.0: default_s,
+                "phase1_max_iters": lambda default_s=4.0: 10,
+                "run_until_done": lambda *_args, **_kwargs: {
+                    "reason": "hard_fault",
+                },
+                "_copy_on_boot_vtor_settle_iters": lambda: 0,
+                "disarm_vtor_watchpoint": lambda: None,
+                "as_int": int,
+                "bus": SimpleNamespace(ReadDoubleWord=lambda _addr: 0x0000C000),
+                "evaluate_boot_outcome": lambda *_args, **_kwargs: (
+                    "hard_fault", None, {"pc": "0x00001234"}
+                ),
+                "run_followup_boot_cycles": lambda *_args, **_kwargs: (
+                    [], {"status": "terminal"}, 0
+                ),
+                "success_image_hash": False,
+                "expected_exec_sha256": "",
+                "success_image_hash_slot": "exec",
+                "compute_slot_hash": lambda _slot: "",
+                "collect_semantic_state": lambda _context: {"crash_log": ""},
+                "log": lambda _msg: None,
+            }
+            exec(
+                compile(ast.Module(body=functions, type_ignores=[]), str(ROOT), "exec"),
+                namespace,
+            )
+
+            self.assertTrue(namespace["ensure_update_sequence_fault_baseline"]())
+            records = namespace["_update_sequence_phase_results"]
+            self.assertEqual(records, [{
+                "phase_name": "expected_fault",
+                "fault_injection": False,
+                "semantic_state": {"crash_log": ""},
+                "boot_outcome": "hard_fault",
+                "final_outcome": "hard_fault",
+                "fault_address": "0x00001234",
+            }])
+            control = FaultResult(
+                fault_at=-1,
+                boot_outcome="success",
+                boot_slot="exec",
+                nvm_state={"crash_log": ""},
+                raw_log="",
+                is_control=True,
+            )
+            check_reference_state_atomicity(
+                control,
+                invariant_config=profile.invariant_config,
+                result_dict={
+                    "semantic_state": {"crash_log": ""},
+                    "update_sequence": {"phase_records": records},
+                },
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "outside control fault_site"):
+                namespace["_validate_update_sequence_control_fault_site"](
+                    "expected_fault",
+                    {
+                        "boot_outcome": "hard_fault",
+                        "final_outcome": "hard_fault",
+                        "fault_address": "0x2200",
+                    },
+                )
 
     def test_update_sequence_requires_single_fault_phase(self) -> None:
         with tempfile.TemporaryDirectory() as td:
