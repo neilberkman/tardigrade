@@ -2633,14 +2633,24 @@ def check_reference_state_atomicity(
             observation["written"] = written_flat[path]
         cut_observations.append(observation)
         cut_by_path[path] = observation
-    cut_extra_observations = [
-        _reference_atomicity_observation(
-            path, None, None, cut_flat[path], "cut", "unexpected"
+    cut_extra_observations: List[Dict[str, Any]] = []
+    for path in sorted(set(cut_flat) - reference_paths):
+        if _reference_atomicity_ignored(path, ignored) or verified_content(path):
+            continue
+        phase = (
+            "skipped_fault_cycle"
+            if (
+                recovered_first_boot_fault
+                and skip_fault_cycle_untouched
+                and violation_category(path) == "untouched"
+            )
+            else "unexpected"
         )
-        for path in sorted(set(cut_flat) - reference_paths)
-        if not _reference_atomicity_ignored(path, ignored)
-        and not verified_content(path)
-    ]
+        cut_extra_observations.append(
+            _reference_atomicity_observation(
+                path, None, None, cut_flat[path], "cut", phase
+            )
+        )
     cut_observations.extend(cut_extra_observations)
 
     tolerated_state_index = None
@@ -2660,7 +2670,10 @@ def check_reference_state_atomicity(
             break
 
     violations: List[Dict[str, Any]] = []
-    violations.extend(cut_extra_observations)
+    violations.extend(
+        item for item in cut_extra_observations
+        if item["phase"] != "skipped_fault_cycle"
+    )
     unchanged_failures = [
         cut_by_path[path] for path in unchanged_paths
         if cut_by_path[path]["phase"] not in {

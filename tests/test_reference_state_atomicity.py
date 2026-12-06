@@ -2404,3 +2404,102 @@ def test_fault_row_clean_state_skips_declared_fault_site_setup_phase() -> None:
         boot_cycles=cycles,
         control_state=after,
     )
+
+
+def test_recovered_first_boot_fault_skips_transient_untouched_extra_leaves() -> None:
+    before = {"device": {"serial": "OLD-1"}, "config": {"retry_window": 10}}
+    after = {"device": {"serial": "NEW-2"}, "config": {"retry_window": 10}}
+    config = {
+        "first_boot_fault": {"skip_untouched": True},
+        "extra_path_categories": {"config.target_err": "rewritten"},
+        "check_names": {
+            "untouched": "preserved_items_intact",
+            "rewritten_cut": "updated_item_atomic",
+            "rewritten_repeat": "repeat_update_completes",
+        },
+        "finding_codes": {
+            "untouched": "UNTOUCHED_LOSS",
+            "rewritten": "REWRITTEN_LOSS",
+        },
+    }
+
+    # 1. Transient untouched extra leaf on a recovered faulting boot is skipped.
+    transient_cycles = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "semantic_state": {
+                "device": {"serial": "OLD-1"},
+                "config": {"retry_window": 10, "other_err": "temp"},
+            },
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "semantic_state": after,
+        },
+    ]
+    _check_custom_reference(
+        before, after, transient_cycles, config, boot_outcome="hard_fault"
+    )
+
+    # 2. Untouched extra leaf persisting onto the repeat boot still fails.
+    persisting_cycles = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "semantic_state": {
+                "device": {"serial": "OLD-1"},
+                "config": {"retry_window": 10, "other_err": "temp"},
+            },
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "semantic_state": {
+                "device": {"serial": "NEW-2"},
+                "config": {"retry_window": 10, "other_err": "temp"},
+            },
+        },
+    ]
+    with pytest.raises(InvariantViolation) as persisting:
+        _check_custom_reference(
+            before, after, persisting_cycles, config, boot_outcome="hard_fault"
+        )
+    assert persisting.value.invariant_name == "preserved_items_intact"
+    assert persisting.value.details["finding_code"] == "UNTOUCHED_LOSS"
+    assert "after_cut" not in persisting.value.details
+    assert [item["path"] for item in persisting.value.details["after_repeat"]] == [
+        "config.other_err"
+    ]
+    assert any(
+        item["path"] == "config.other_err" and item["phase"] == "skipped_fault_cycle"
+        for item in persisting.value.details["cut_observations"]
+    )
+
+    # 3. Rewritten extra leaf on a recovered faulting boot still fails on cycle 0.
+    rewritten_cycles = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "semantic_state": {
+                "device": {"serial": "OLD-1"},
+                "config": {"retry_window": 10, "target_err": "bad index"},
+            },
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "semantic_state": after,
+        },
+    ]
+    with pytest.raises(InvariantViolation) as rewritten:
+        _check_custom_reference(
+            before, after, rewritten_cycles, config, boot_outcome="hard_fault"
+        )
+    assert rewritten.value.invariant_name == "updated_item_atomic"
+    assert rewritten.value.details["finding_code"] == "REWRITTEN_LOSS"
+    assert [item["path"] for item in rewritten.value.details["after_cut"]] == [
+        "config.target_err"
+    ]
+    assert "after_repeat" not in rewritten.value.details

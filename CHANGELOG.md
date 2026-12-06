@@ -390,6 +390,11 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- `reference_state_atomicity` with `first_boot_fault.skip_untouched: true` now
+  skips transient cycle-0 extra leaves classified as `untouched` on recovered
+  faulting boots (recording `phase = "skipped_fault_cycle"`), while continuing
+  to report `rewritten` extra leaves on cycle 0 and any extra leaf persisting
+  onto repeat cycles.
 - `reference_state_atomicity` now validates declared `control.baseline` entries
   and clean-phase `control.clean_state` entries against every fault row's own
   `update_sequence.phase_records` before adopting that worker's last uncut

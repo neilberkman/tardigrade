@@ -2420,8 +2420,9 @@ path and its descendants.
 
 `first_boot_fault` is opt-in handling for a failed cut boot followed by a
 successful repeat. `skip_untouched` avoids requiring unreadable unchanged
-leaves from the failed first cycle, but does not skip a `verify_only` leaf
-classified as `rewritten`; repeat cycles still verify every path against the
+leaves and transient extra leaves classified as `untouched` from the failed
+first cycle, but does not skip a `verify_only` leaf or extra leaf classified as
+`rewritten`; repeat cycles still verify every path and extra leaf against the
 clean reference. Each `fault_record_paths` leaf may stay at its clean reference
 value or take a cycle-0 fault record and preserve that exact value on every
 successful repeat. Optional `fault_record_patterns` maps those paths to regular
