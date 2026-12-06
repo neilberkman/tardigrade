@@ -8,6 +8,11 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Reference-derived atomicity checks can retain separate untouched, cut, and
+  repeat check identities; classify integrity-only and unexpected probe paths;
+  accept explicit string verification states; and tolerate an integrity value
+  on the cut without weakening repeat verification. Corpus signatures retain
+  every finding code emitted by a multi-category violation.
 - Recovery-state breadth-first and coverage-guided searches batch completed
   prefixes across excluded operations, while preserving wall-time deadlines,
   resumable cursors, and exact shard evidence.

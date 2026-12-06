@@ -12056,6 +12056,7 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
         set(raw) - {
             "must_change", "tolerated", "tolerated_states", "ignore",
             "finding_code", "finding_codes", "repeat", "accept", "verify_only",
+            "check_names", "extra_path_categories",
         }
     )
     if unknown:
@@ -12101,6 +12102,48 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                     context, category
                 )
             )
+    check_names = raw.get("check_names", {})
+    if not isinstance(check_names, dict):
+        raise ProfileError("{}.check_names: expected mapping".format(context))
+    unknown_check_categories = sorted(
+        str(category) for category in check_names
+        if category not in {
+            "untouched", "rewritten_cut", "rewritten_repeat",
+        }
+    )
+    if unknown_check_categories:
+        raise ProfileError(
+            "{}.check_names: unknown category or categories: {}".format(
+                context, ", ".join(unknown_check_categories)
+            )
+        )
+    for category, name in check_names.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ProfileError(
+                "{}.check_names.{}: expected non-empty string".format(
+                    context, category
+                )
+            )
+    extra_categories = raw.get("extra_path_categories", {})
+    if not isinstance(extra_categories, dict):
+        raise ProfileError(
+            "{}.extra_path_categories: expected mapping".format(context)
+        )
+    for pattern, category in extra_categories.items():
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise ProfileError(
+                "{}.extra_path_categories: patterns must be non-empty strings".format(
+                    context
+                )
+            )
+        if not isinstance(category, str) or category.strip().lower() not in {
+            "rewritten", "untouched",
+        }:
+            raise ProfileError(
+                "{}.extra_path_categories.{}: expected rewritten or untouched".format(
+                    context, pattern
+                )
+            )
     accept = raw.get("accept", {})
     if not isinstance(accept, dict):
         raise ProfileError("{}.accept: expected mapping".format(context))
@@ -12138,14 +12181,45 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
     verify_only = raw.get("verify_only", {})
     if not isinstance(verify_only, dict):
         raise ProfileError("{}.verify_only: expected mapping".format(context))
-    for path, check in verify_only.items():
+    for path, spec in verify_only.items():
         if not isinstance(path, str) or not path.strip():
             raise ProfileError(
                 "{}.verify_only: paths must be non-empty strings".format(context)
             )
+        if isinstance(spec, str):
+            check = spec
+        elif isinstance(spec, dict):
+            unknown = sorted(
+                set(spec) - {"check", "category", "valid_values"}
+            )
+            if unknown:
+                raise ProfileError(
+                    "{}.verify_only.{}: unknown field(s): {}".format(
+                        context, path, ", ".join(unknown)
+                    )
+                )
+            check = spec.get("check")
+            category = spec.get("category")
+            if category is not None and (
+                not isinstance(category, str)
+                or category.strip().lower() not in {"rewritten", "untouched"}
+            ):
+                raise ProfileError(
+                    "{}.verify_only.{}.category: expected rewritten or "
+                    "untouched".format(context, path)
+                )
+            valid_values = spec.get("valid_values", [True])
+            if not isinstance(valid_values, list) or not valid_values:
+                raise ProfileError(
+                    "{}.verify_only.{}.valid_values: expected non-empty list".format(
+                        context, path
+                    )
+                )
+        else:
+            check = None
         if not isinstance(check, str) or not check.strip():
             raise ProfileError(
-                "{}.verify_only.{}: expected verification path".format(
+                "{}.verify_only.{}: expected verification path or mapping".format(
                     context, path
                 )
             )
@@ -12157,12 +12231,6 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
         ):
             raise ProfileError(
                 "{}.verify_only.{}: verification path is ignored".format(
-                    context, path
-                )
-            )
-        if normalized_check in tolerated:
-            raise ProfileError(
-                "{}.verify_only.{}: verification path is tolerated".format(
                     context, path
                 )
             )

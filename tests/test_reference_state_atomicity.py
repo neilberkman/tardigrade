@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from fault_inject import FaultResult  # noqa: E402
 from audit_report import summarize_known_findings  # noqa: E402
+from chain_corpus import ChainCorpusError, result_signature  # noqa: E402
 from invariants import (  # noqa: E402
     InvariantViolation,
     check_reference_state_atomicity,
@@ -492,7 +493,6 @@ def test_verify_only_allows_content_change_but_enforces_integrity_leaf() -> None
     "exception",
     [
         {"ignore": ["store"]},
-        {"tolerated": {"store.blob.checksum_valid": [False]}},
         {"repeat": {"store.blob": "any"}},
     ],
 )
@@ -506,6 +506,299 @@ def test_verify_only_rejects_rules_that_bypass_integrity_leaf(exception) -> None
 
     with pytest.raises(ProfileError, match="verification path"):
         _parse_invariant_config({"reference_state_atomicity": atomicity})
+
+
+def _reference_check(before, after, cut, config, cycles=None):
+    cycles = cycles if cycles is not None else [{"semantic_state": cut}]
+    result_dict = _result_dict(cut, cycles)
+    result_dict["update_sequence"]["phase_records"][-2]["semantic_state"] = before
+    return check_reference_state_atomicity(
+        _fault_result(cut),
+        invariant_config={"reference_state_atomicity": config},
+        result_dict=result_dict,
+        boot_cycles=cycles,
+        control_state=after,
+    )
+
+
+def test_multi_code_invariant_details_survive_corpus_result_signature() -> None:
+    row = {
+        "boot_outcome": "success",
+        "finding_codes": ["ROW_CODE"],
+        "invariant_violations": [{
+            "name": "reference_state_atomicity",
+            "details": {
+                "finding_codes": ["UNTOUCHED_LOSS", "REWRITTEN_LOSS"],
+            },
+        }],
+    }
+
+    signature = result_signature(row)
+
+    assert signature["finding_codes"] == [
+        "REWRITTEN_LOSS", "ROW_CODE", "UNTOUCHED_LOSS",
+    ]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"finding_codes": "AB"},
+        {"finding_codes": {"A": True}},
+        {"invariant_violations": [{"name": "check", "finding_codes": "AB"}]},
+        {"invariant_violations": [{
+            "name": "check", "details": {"finding_codes": {"A": True}},
+        }]},
+    ],
+)
+def test_corpus_result_signature_rejects_malformed_finding_code_collections(
+    row,
+) -> None:
+    with pytest.raises(ChainCorpusError, match="list of finding-code strings"):
+        result_signature({"boot_outcome": "failure", **row})
+
+
+def test_verify_only_valid_values_are_type_sensitive() -> None:
+    boolean_before = {"store": {"payload": "old", "valid": True}}
+    boolean_after = {"store": {"payload": "new", "valid": True}}
+    integer_cut = {"store": {"payload": "torn", "valid": 1}}
+    compact = {"verify_only": {"store.payload": "store.valid"}}
+
+    with pytest.raises(InvariantViolation) as raised:
+        _reference_check(boolean_before, boolean_after, integer_cut, compact)
+    assert raised.value.details["violations"][0]["path"] == "store.valid"
+
+    integer_before = {"store": {"payload": "old", "status": 1}}
+    integer_after = {"store": {"payload": "new", "status": 1}}
+    integer_status_cut = {"store": {"payload": "torn", "status": 1}}
+    structured = {"verify_only": {"store.payload": {
+        "check": "store.status", "valid_values": [1],
+    }}}
+    _reference_check(integer_before, integer_after, integer_status_cut, structured)
+    with pytest.raises(InvariantViolation):
+        _reference_check(
+            integer_before,
+            integer_after,
+            {"store": {"payload": "torn", "status": True}},
+            structured,
+        )
+
+    with pytest.raises(ValueError, match="valid_values"):
+        _reference_check(
+            {"store": {"payload": "old", "valid": 1}},
+            {"store": {"payload": "new", "valid": 1}},
+            integer_cut,
+            compact,
+        )
+
+
+def test_verify_only_rewritten_failure_uses_written_evidence() -> None:
+    before = {
+        "store": {"payload": {"value": "old"}, "payload_valid": True},
+    }
+    after = {
+        "store": {"payload": {"value": "new"}, "payload_valid": True},
+    }
+    cut = {
+        "store": {"payload": {"value": "torn"}, "payload_valid": False},
+    }
+    config = {
+        "verify_only": {
+            "store.payload": {
+                "check": "store.payload_valid",
+                "category": "rewritten",
+            },
+        },
+        "finding_codes": {
+            "rewritten": "REWRITTEN_LOSS",
+            "untouched": "UNTOUCHED_LOSS",
+        },
+    }
+
+    with pytest.raises(InvariantViolation) as raised:
+        _reference_check(before, after, cut, config)
+
+    details = raised.value.details
+    assert details["finding_codes"] == ["REWRITTEN_LOSS"]
+    assert details["rewritten_paths"] == ["store.payload_valid"]
+    assert details["written_path_values"] == {
+        "after_cut": {"store.payload_valid": False},
+    }
+    row = {
+        "point_id": "rewritten",
+        "state_identity": "rewritten-state",
+        "finding_codes": details["finding_codes"],
+        "invariant_violations": [{
+            "name": raised.value.invariant_name,
+            "details": details,
+        }],
+    }
+    known = _parse_known_findings({
+        "rewritten": {
+            "exactly_finding_codes": ["REWRITTEN_LOSS"],
+            "paths_after_cut": {
+                "unchanged": {}, "lost": {}, "changed": {},
+            },
+            "written_path_values": {
+                "after_cut": {"store.payload_valid": False},
+                "after_repeat": {},
+            },
+        },
+    })
+    summary = summarize_known_findings(
+        [row], [{"point_id": "rewritten", "state_identity": "rewritten-state"}],
+        known,
+    )
+    assert summary["counts"] == {"rewritten": 1}
+    assert summary["unclassified"] == 0
+
+
+def test_verify_only_tolerance_applies_to_cut_but_not_repeat() -> None:
+    before = {"store": {"cache": {"value": "old"}, "cache_valid": True}}
+    after = {"store": {"cache": {"value": "new"}, "cache_valid": True}}
+    invalid = {"store": {"cache": {"value": "partial"}, "cache_valid": False}}
+    config = {
+        "verify_only": {
+            "store.cache": {
+                "check": "store.cache_valid",
+                "category": "rewritten",
+            },
+        },
+        "tolerated": {"store.cache_valid": [False]},
+    }
+    parsed = _parse_invariant_config({"reference_state_atomicity": config})
+    assert parsed["reference_state_atomicity"] == config
+
+    _reference_check(before, after, invalid, config)
+
+    cycles = [
+        {"cycle": 0, "semantic_state": invalid},
+        {"cycle": 1, "semantic_state": invalid},
+    ]
+    with pytest.raises(InvariantViolation) as raised:
+        _reference_check(before, after, invalid, config, cycles)
+    assert raised.value.details["violations"][-1]["stage"] == "repeat"
+    assert raised.value.details["violations"][-1]["path"] == "store.cache_valid"
+
+
+def test_verify_only_accepts_declared_string_status_values() -> None:
+    before = {"store": {"payload": "old", "status": "valid"}}
+    after = {"store": {"payload": "new", "status": "valid"}}
+    config = {
+        "verify_only": {
+            "store.payload": {
+                "check": "store.status",
+                "category": "rewritten",
+                "valid_values": ["valid", "recreated"],
+            },
+        },
+    }
+    recreated = {"store": {"payload": "rebuilt", "status": "recreated"}}
+    _reference_check(before, after, recreated, config)
+
+    corrupt = {"store": {"payload": "rebuilt", "status": "corrupt"}}
+    with pytest.raises(InvariantViolation) as raised:
+        _reference_check(before, after, corrupt, config)
+    assert raised.value.details["written_path_values"] == {
+        "after_cut": {"store.status": "corrupt"},
+    }
+
+
+def test_category_check_names_preserve_legacy_failed_check_identities() -> None:
+    before = {
+        "store": {"payload": "old", "payload_valid": True},
+        "preserved": 7,
+    }
+    after = {
+        "store": {"payload": "new", "payload_valid": True},
+        "preserved": 7,
+    }
+    cut = {
+        "store": {"payload": "torn", "payload_valid": False},
+        "preserved": 8,
+    }
+    config = {
+        "verify_only": {
+            "store.payload": {
+                "check": "store.payload_valid",
+                "category": "rewritten",
+            },
+        },
+        "check_names": {
+            "untouched": "preserved_items_intact",
+            "rewritten_cut": "updated_item_atomic",
+            "rewritten_repeat": "repeat_update_completes",
+        },
+    }
+    result_dict = _result_dict(cut, [{"semantic_state": cut}])
+    result_dict["update_sequence"]["phase_records"][-2]["semantic_state"] = before
+    violations = run_invariants(
+        _fault_result(cut),
+        [check_reference_state_atomicity],
+        invariant_config={"reference_state_atomicity": config},
+        result_dict=result_dict,
+        boot_cycles=[{"semantic_state": cut}],
+        control_state=after,
+    )
+
+    assert [item.invariant_name for item in violations] == [
+        "preserved_items_intact", "updated_item_atomic",
+    ]
+    signature = result_signature({
+        "boot_outcome": "success",
+        "invariant_violations": [
+            {"name": item.invariant_name, "details": item.details}
+            for item in violations
+        ],
+    })
+    assert signature["failed_checks"] == [
+        "preserved_items_intact", "updated_item_atomic",
+    ]
+
+    repeat_cycles = [
+        {"semantic_state": before},
+        {"semantic_state": {
+            "store": {"payload": "torn", "payload_valid": False},
+            "preserved": 7,
+        }},
+    ]
+    repeat_result = _result_dict(before, repeat_cycles)
+    repeat_result["update_sequence"]["phase_records"][-2]["semantic_state"] = before
+    repeat_violations = run_invariants(
+        _fault_result(before),
+        [check_reference_state_atomicity],
+        invariant_config={"reference_state_atomicity": config},
+        result_dict=repeat_result,
+        boot_cycles=repeat_cycles,
+        control_state=after,
+    )
+    assert [item.invariant_name for item in repeat_violations] == [
+        "repeat_update_completes",
+    ]
+
+
+@pytest.mark.parametrize("rule", ["config", "config.*_error"])
+def test_extra_leaf_rule_can_attribute_written_group_evidence(rule) -> None:
+    before = {"config": {"alpha": 1}}
+    after = {"config": {"alpha": 2}}
+    cut = {"config": {"alpha": 1, "alpha_index_error": "torn"}}
+    config = {
+        "extra_path_categories": {rule: "rewritten"},
+        "finding_codes": {
+            "rewritten": "REWRITTEN_LOSS",
+            "untouched": "UNTOUCHED_LOSS",
+        },
+        "check_names": {"rewritten_cut": "updated_item_atomic"},
+    }
+
+    with pytest.raises(InvariantViolation) as raised:
+        _reference_check(before, after, cut, config)
+
+    assert raised.value.invariant_name == "updated_item_atomic"
+    assert raised.value.details["finding_codes"] == ["REWRITTEN_LOSS"]
+    assert raised.value.details["written_path_values"] == {
+        "after_cut": {"config.alpha_index_error": "torn"},
+    }
 
 
 def test_conflicting_rewritten_values_across_repeat_cycles_do_not_match() -> None:
@@ -673,7 +966,19 @@ def test_absent_configuration_is_a_noop_and_config_is_validated() -> None:
                 "untouched": "UNTOUCHED",
             },
             "accept": {"commit.a": "written"},
-            "verify_only": {"commit": "commit.checksum_valid"},
+            "verify_only": {
+                "commit": {
+                    "check": "commit.status",
+                    "category": "rewritten",
+                    "valid_values": ["valid"],
+                },
+            },
+            "check_names": {
+                "untouched": "preserved_items_intact",
+                "rewritten_cut": "updated_item_atomic",
+                "rewritten_repeat": "repeat_update_completes",
+            },
+            "extra_path_categories": {"commit.*_error": "rewritten"},
         }
     }
     assert _parse_invariant_config(extended) == extended

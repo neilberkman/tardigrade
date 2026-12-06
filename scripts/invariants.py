@@ -19,6 +19,7 @@ Usage from a campaign runner::
 
 from __future__ import annotations
 
+import fnmatch
 import importlib.util
 import math
 import numbers
@@ -1530,13 +1531,36 @@ def _reference_atomicity_observation(
 
 
 def _reference_atomicity_path_finding_code(
-    path: str,
-    changed_paths: Sequence[str],
+    category: str,
     finding_code: str,
     finding_codes: Dict[str, str],
 ) -> str:
-    category = "rewritten" if path in changed_paths else "untouched"
     return finding_codes.get(category, finding_code)
+
+
+def _reference_atomicity_valid_value(actual: Any, valid_values: Sequence[Any]) -> bool:
+    """Match declared values without Python's bool/integer equivalence."""
+    return any(
+        type(actual) is type(expected) and actual == expected
+        for expected in valid_values
+    )
+
+
+def _reference_atomicity_extra_category(
+    path: str, rules: Dict[str, str]
+) -> str:
+    """Classify an unexpected leaf using the most-specific matching rule."""
+    matches: List[Tuple[str, str]] = []
+    for pattern, category in rules.items():
+        if any(character in pattern for character in "*?["):
+            matched = fnmatch.fnmatchcase(path, pattern)
+        else:
+            matched = path == pattern or path.startswith(pattern + ".")
+        if matched:
+            matches.append((pattern, category))
+    if not matches:
+        return "untouched"
+    return max(matches, key=lambda item: len(item[0]))[1]
 
 
 def check_reference_state_atomicity(
@@ -1623,16 +1647,91 @@ def check_reference_state_atomicity(
     raw_verify_only = raw_config.get("verify_only", {}) or {}
     if not isinstance(raw_verify_only, dict):
         raise ValueError("reference_state_atomicity verify_only must be a mapping")
-    verify_only: Dict[str, str] = {}
-    for raw_path, raw_check in raw_verify_only.items():
+    verify_only: Dict[str, Dict[str, Any]] = {}
+    for raw_path, raw_spec in raw_verify_only.items():
         path = raw_path.strip() if isinstance(raw_path, str) else ""
+        if isinstance(raw_spec, str):
+            raw_check = raw_spec
+            category = None
+            valid_values = [True]
+        elif isinstance(raw_spec, dict):
+            unknown = sorted(
+                set(raw_spec) - {"check", "category", "valid_values"}
+            )
+            if unknown:
+                raise ValueError(
+                    "reference_state_atomicity verify_only path {!r} has "
+                    "unknown field(s): {}".format(path, ", ".join(unknown))
+                )
+            raw_check = raw_spec.get("check")
+            raw_category = raw_spec.get("category")
+            category = (
+                raw_category.strip().lower()
+                if isinstance(raw_category, str) else None
+            )
+            if category not in {None, "rewritten", "untouched"}:
+                raise ValueError(
+                    "reference_state_atomicity verify_only path {!r} has "
+                    "unknown category {!r}".format(path, raw_category)
+                )
+            valid_values = raw_spec.get("valid_values", [True])
+            if not isinstance(valid_values, list) or not valid_values:
+                raise ValueError(
+                    "reference_state_atomicity verify_only path {!r} "
+                    "valid_values must be a non-empty list".format(path)
+                )
+        else:
+            raw_check = None
+            category = None
+            valid_values = []
         check = raw_check.strip() if isinstance(raw_check, str) else ""
         if not path or not check:
             raise ValueError(
                 "reference_state_atomicity verify_only must map non-empty paths "
-                "to non-empty verification paths"
+                "to a verification path or mapping"
             )
-        verify_only[path] = check
+        verify_only[path] = {
+            "check": check,
+            "category": category,
+            "valid_values": list(valid_values),
+        }
+    raw_check_names = raw_config.get("check_names", {}) or {}
+    if not isinstance(raw_check_names, dict):
+        raise ValueError("reference_state_atomicity check_names must be a mapping")
+    check_names: Dict[str, str] = {}
+    for raw_category, raw_name in raw_check_names.items():
+        category = str(raw_category).strip().lower()
+        if category not in {"untouched", "rewritten_cut", "rewritten_repeat"}:
+            raise ValueError(
+                "reference_state_atomicity check_names has unknown category {!r}".format(
+                    raw_category
+                )
+            )
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValueError(
+                "reference_state_atomicity check_names.{} must be a non-empty string".format(
+                    category
+                )
+            )
+        check_names[category] = raw_name.strip()
+    raw_extra_categories = raw_config.get("extra_path_categories", {}) or {}
+    if not isinstance(raw_extra_categories, dict):
+        raise ValueError(
+            "reference_state_atomicity extra_path_categories must be a mapping"
+        )
+    extra_path_categories: Dict[str, str] = {}
+    for raw_pattern, raw_category in raw_extra_categories.items():
+        pattern = raw_pattern.strip() if isinstance(raw_pattern, str) else ""
+        category = (
+            raw_category.strip().lower()
+            if isinstance(raw_category, str) else ""
+        )
+        if not pattern or category not in {"rewritten", "untouched"}:
+            raise ValueError(
+                "reference_state_atomicity extra_path_categories must map "
+                "non-empty patterns to rewritten or untouched"
+            )
+        extra_path_categories[pattern] = category
     finding_code = raw_config.get(
         "finding_code", "REFERENCE_STATE_ATOMICITY_VIOLATION"
     )
@@ -1721,7 +1820,9 @@ def check_reference_state_atomicity(
     before_flat = _reference_atomicity_flatten(before_state)
     after_flat = _reference_atomicity_flatten(after_state)
     reference_paths = set(before_flat) | set(after_flat)
-    for path, check in verify_only.items():
+    verification_specs_by_check: Dict[str, Dict[str, Any]] = {}
+    for path, spec in verify_only.items():
+        check = spec["check"]
         if not any(
             candidate == path or candidate.startswith(path + ".")
             for candidate in reference_paths
@@ -1735,20 +1836,18 @@ def check_reference_state_atomicity(
                 "reference_state_atomicity verify_only check {!r} is missing "
                 "from a reference".format(check)
             )
-        if before_flat[check] is not True or after_flat[check] is not True:
+        valid_values = spec["valid_values"]
+        if not (
+            _reference_atomicity_valid_value(before_flat[check], valid_values)
+            and _reference_atomicity_valid_value(after_flat[check], valid_values)
+        ):
             raise ValueError(
-                "reference_state_atomicity verify_only check {!r} must be true "
-                "in both references".format(check)
+                "reference_state_atomicity verify_only check {!r} must match "
+                "valid_values in both references".format(check)
             )
         if _reference_atomicity_ignored(check, ignored):
             raise ValueError(
                 "reference_state_atomicity verify_only check {!r} is ignored".format(
-                    check
-                )
-            )
-        if check in tolerated:
-            raise ValueError(
-                "reference_state_atomicity verify_only check {!r} is tolerated".format(
                     check
                 )
             )
@@ -1757,11 +1856,19 @@ def check_reference_state_atomicity(
                 "reference_state_atomicity verify_only check {!r} must use "
                 "exact repeat verification".format(check)
             )
+        prior_spec = verification_specs_by_check.get(check)
+        if prior_spec is not None and prior_spec != spec:
+            raise ValueError(
+                "reference_state_atomicity verify_only check {!r} has "
+                "conflicting declarations".format(check)
+            )
+        verification_specs_by_check[check] = spec
 
     def verified_content(path: str) -> bool:
         return any(
-            (path == prefix or path.startswith(prefix + ".")) and path != check
-            for prefix, check in verify_only.items()
+            (path == prefix or path.startswith(prefix + "."))
+            and path != spec["check"]
+            for prefix, spec in verify_only.items()
         )
     for path in repeat_rules:
         if not any(
@@ -1808,6 +1915,19 @@ def check_reference_state_atomicity(
     unchanged_paths = [
         path for path in tracked_paths if before_flat[path] == after_flat[path]
     ]
+
+    def violation_category(path: str) -> str:
+        verification = verification_specs_by_check.get(path)
+        if verification is not None and verification.get("category") is not None:
+            return str(verification["category"])
+        if path in changed_paths:
+            return "rewritten"
+        if path not in reference_paths:
+            return _reference_atomicity_extra_category(
+                path, extra_path_categories
+            )
+        return "untouched"
+
     written_flat: Dict[str, Any] = {}
     if accept_rules:
         fault_records = [
@@ -1870,7 +1990,20 @@ def check_reference_state_atomicity(
         actual = _lookup_dotted_state_path(
             cut_state, path, "reference_state_atomicity cut"
         )
-        if actual == before_flat[path]:
+        verification = verification_specs_by_check.get(path)
+        verification_valid = (
+            verification is None
+            or _reference_atomicity_valid_value(
+                actual, verification["valid_values"]
+            )
+        )
+        if (
+            verification is not None
+            and not verification_valid
+            and actual not in tolerated.get(path, [])
+        ):
+            phase = "unexpected"
+        elif actual == before_flat[path]:
             phase = "before"
         elif actual == after_flat[path]:
             phase = "after"
@@ -1878,6 +2011,11 @@ def check_reference_state_atomicity(
             phase = "written"
         elif actual in tolerated.get(path, []):
             phase = "tolerated"
+        elif (
+            verification is not None
+            and verification_valid
+        ):
+            phase = "verified"
         else:
             phase = "unexpected"
         observation = _reference_atomicity_observation(
@@ -1918,7 +2056,7 @@ def check_reference_state_atomicity(
     violations.extend(cut_extra_observations)
     unchanged_failures = [
         cut_by_path[path] for path in unchanged_paths
-        if cut_by_path[path]["phase"] not in {"before", "tolerated"}
+        if cut_by_path[path]["phase"] not in {"before", "tolerated", "verified"}
     ]
     violations.extend(unchanged_failures)
     changed_phases = {
@@ -1960,7 +2098,14 @@ def check_reference_state_atomicity(
                 )
                 phase = "append_only" if append_ok else "unexpected"
             else:
-                if actual == expected:
+                verification = verification_specs_by_check.get(path)
+                if verification is not None and _reference_atomicity_valid_value(
+                    actual, verification["valid_values"]
+                ):
+                    phase = "verified"
+                elif verification is not None:
+                    phase = "unexpected"
+                elif actual == expected:
                     phase = "after"
                 elif accept_rules.get(path) == "written" and actual == written_flat[path]:
                     phase = "written"
@@ -2006,11 +2151,17 @@ def check_reference_state_atomicity(
         if key not in seen:
             seen.add(key)
             unique_violations.append(violation)
+    violation_categories = [
+        violation_category(violation["path"])
+        for violation in unique_violations
+    ]
     applied_finding_codes: List[str] = []
     if finding_codes:
-        for violation in unique_violations:
+        for violation, category in zip(
+            unique_violations, violation_categories
+        ):
             applied = _reference_atomicity_path_finding_code(
-                violation["path"], changed_paths, finding_code, finding_codes
+                category, finding_code, finding_codes
             )
             violation["finding_code"] = applied
             if applied not in applied_finding_codes:
@@ -2025,6 +2176,15 @@ def check_reference_state_atomicity(
         "tolerated_state": tolerated_state_index,
         "fault_at": result.fault_at,
     }
+    rewritten_paths = sorted({
+        violation["path"]
+        for violation, category in zip(
+            unique_violations, violation_categories
+        )
+        if category == "rewritten"
+    })
+    if rewritten_paths:
+        details["rewritten_paths"] = rewritten_paths
     for stage, key in (("cut", "after_cut"), ("repeat", "after_repeat")):
         staged = []
         for item in unique_violations:
@@ -2051,8 +2211,10 @@ def check_reference_state_atomicity(
     for stage, key in (("cut", "after_cut"), ("repeat", "after_repeat")):
         staged_values = [
             item
-            for item in unique_violations
-            if item["stage"] == stage and item["path"] in changed_paths
+            for item, category in zip(
+                unique_violations, violation_categories
+            )
+            if item["stage"] == stage and category == "rewritten"
         ]
         if staged_values:
             paths = [item["path"] for item in staged_values]
@@ -2080,19 +2242,45 @@ def check_reference_state_atomicity(
             details["finding_code"] = applied_finding_codes[0]
     else:
         details["finding_code"] = finding_code
-    raise InvariantViolation(
-        invariant_name="reference_state_atomicity",
-        description=(
-            "Observed state did not match an atomic reference boundary: {}.".format(
-                ", ".join(
-                    "{}:{}".format(item["stage"], item["path"])
-                    for item in unique_violations
-                )
+    description = (
+        "Observed state did not match an atomic reference boundary: {}.".format(
+            ", ".join(
+                "{}:{}".format(item["stage"], item["path"])
+                for item in unique_violations
             )
-        ),
+        )
+    )
+    failed_names: List[str] = []
+    for violation, category in zip(
+        unique_violations, violation_categories
+    ):
+        if category == "rewritten":
+            name_key = (
+                "rewritten_repeat"
+                if violation["stage"] == "repeat"
+                else "rewritten_cut"
+            )
+        else:
+            name_key = "untouched"
+        name = check_names.get(name_key, "reference_state_atomicity")
+        if name not in failed_names:
+            failed_names.append(name)
+    primary = InvariantViolation(
+        invariant_name=failed_names[0],
+        description=description,
         result=result,
         details=details,
     )
+    primary.additional_violations = [
+        InvariantViolation(
+            invariant_name=name,
+            description=description,
+            result=result,
+            details=details,
+        )
+        for name in failed_names[1:]
+    ]
+    raise primary
 
 
 def _parse_monotonic_state_fields(
