@@ -171,12 +171,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
     // Operation indices belong to the same device counters as the data trace.
     public sealed class RecoveryTraceTimes
     {
-        public void Begin(Core.IMachine owner)
+        public void Begin(Core.IMachine owner, double priorElapsedUs = 0.0)
         {
             writes.Clear();
             erases.Clear();
             machine = owner;
-            startUs = machine.LocalTimeSource.ElapsedVirtualTime.TotalMicroseconds;
+            startUs = machine.LocalTimeSource.ElapsedVirtualTime.TotalMicroseconds - priorElapsedUs;
         }
 
         public void End()

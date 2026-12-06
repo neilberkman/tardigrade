@@ -537,3 +537,44 @@ MappedMRAMTracker Read Set Tracker Captures Data Reads And Refuses XIP
     ${xip_reason}=     Execute Command    python "print(monitor.Machine['sysbus.mramTracker'].ReadSetTracker.IncompleteReason)"
     ${xip_reason}=     Strip String    ${xip_reason}
     Should Be Equal As Strings    ${xip_reason}    mapped_memory_xip_unobserved
+
+Snapshot Before First Read Restores Cleanly And Offsets RecoveryTraceTimes
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/MappedMRAMTracker.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${CURDIR}/../platforms/cortex_m0_self_update.repl
+    Execute Command    mramTracker ProgramAddressBase 0x10100000
+    Execute Command    sysbus WriteDoubleWord 0x10100008 0x11111111
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x00000041)"
+    # ROM init countdown (64 iters), then load 0x10100008 at PC=0x48, store value to SRAM 0x20000100, then spin.
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x2240),(0x42,0x3A01),(0x44,0xD1FD),(0x46,0x4803),(0x48,0x6801),(0x4A,0x4B03),(0x4C,0x6019),(0x4E,0xE7FE),(0x54,0x0008),(0x56,0x1010),(0x58,0x0100),(0x5A,0x2000)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    cpu SP 0x20002000
+    Execute Command    cpu PC 0x00000041
+    Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; t.BeginFirstReadObservation(c)"
+    Execute Command    python "hit=[False]; c=monitor.Machine['sysbus.cpu']; h=lambda cpu, addr: (hit.__setitem__(0, True), setattr(cpu, 'IsHalted', True)); c.AddHook(0x48, h); globals()['_snap_hit']=hit"
+    Execute Command    emulation RunFor "0.01"
+    ${snap_state}=     Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; print('%s,%x,%s' % (str(_snap_hit[0]).lower(), int(c.PC.RawValue), str(t.ReadObserver.Observed).lower()))"
+    ${snap_state}=     Strip String    ${snap_state}
+    Should Be Equal As Strings    ${snap_state}    true,48,false
+    Execute Command    python "c=monitor.Machine['sysbus.cpu']; c.RemoveAllHooks(); monitor.Machine['sysbus.mramTracker'].StopFirstReadObservation()"
+    Execute Command    Save @/tmp/tardigrade_robot_pre_read.save
+    Execute Command    Load @/tmp/tardigrade_robot_pre_read.save
+    Execute Command    mach set 0
+    Execute Command    sysbus WriteDoubleWord 0x10100008 0xCAFEBABE
+    Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; t.TraceTimes.Begin(monitor.Machine, 250.0); t.TraceTimes.Record(False, 1); print('%.1f' % float(t.TraceTimes.Microseconds(False, 1)))"
+    ${trace_us}=       Execute Command    python "print('%.1f' % float(monitor.Machine['sysbus.mramTracker'].TraceTimes.Microseconds(False, 1)))"
+    ${trace_us}=       Strip String    ${trace_us}
+    Should Be True     float(${trace_us}) >= 250.0
+    Execute Command    python "c=monitor.Machine['sysbus.cpu']; c.IsHalted=False; c.TimeHandle.Enabled=True"
+    Execute Command    emulation RunFor "0.01"
+    ${out_val1}=       Execute Command    sysbus ReadDoubleWord 0x20000100
+    Should Be Equal As Numbers    ${out_val1}    0xCAFEBABE
+    Execute Command    Load @/tmp/tardigrade_robot_pre_read.save
+    Execute Command    mach set 0
+    Execute Command    sysbus WriteDoubleWord 0x10100008 0xDEADBEEF
+    Execute Command    python "c=monitor.Machine['sysbus.cpu']; c.IsHalted=False; c.TimeHandle.Enabled=True"
+    Execute Command    emulation RunFor "0.01"
+    ${out_val2}=       Execute Command    sysbus ReadDoubleWord 0x20000100
+    Should Be Equal As Numbers    ${out_val2}    0xDEADBEEF
