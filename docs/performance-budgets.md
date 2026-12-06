@@ -24,9 +24,30 @@ The measurement records:
 - child user and system CPU time where the host exposes `getrusage`;
 - peak aggregate RSS sampled across the live process tree;
 - total, fault, control, failed-infrastructure, timed-out, and skipped points;
-- reported recovery-state and outcome boot counts; and
+- reported recovery-state and outcome boot counts;
 - the sum of Renode `RunFor` time and time spent outside `RunFor` from every
-  available phase breakdown.
+  available phase breakdown; and
+- per-boot wall-time breakdowns summarized across the campaign under
+  `audit.boot_time_breakdown` (totals, shares, percentiles, follow-up cycle
+  percentiles, first-persistent-read observability counts, and wall-time
+  reconciliation against a stated tolerance of `max(50 ms, 2% of measured boot
+  wall time)`).
+
+Each booted state records six mutually exclusive wall-time components under
+`boot_time_breakdown.components`:
+
+- `emulator_start_and_load_s`: Renode startup (attributed once per emulator
+  session) plus per-boot machine reset and persistent-image load;
+- `pre_first_persistent_read_s`: ROM and early initialization up to the
+  firmware's first read of persistent memory;
+- `cut_boot_s`: the cut boot from the first persistent read until completion
+  or fault;
+- `followup_boots_s`: follow-up or repeat boots (with each cycle detailed under
+  `boot_time_breakdown.followup_boots`);
+- `state_probe_s`: semantic state probe execution across all stages;
+- `harness_and_stimulus_waits_s`: setup scripts, boot-cycle hooks, host
+  stimulus callbacks, settle slices, slice-polling overhead, and post-boot
+  harness work.
 
 Logical-coverage metrics include the point ledger's requested, run, evaluated,
 reused, and missing totals; candidate, distinct, planned, tested, duplicate,
@@ -45,10 +66,11 @@ numbers. The measurement records this limitation under `process.resource_scope`.
 Container or VM telemetry is required for full Docker campaign CPU and memory
 accounting.
 
-Use `analyze` when a report already exists:
+Use `tardigrade perf` (or `python3 scripts/performance_budget.py`) to record,
+analyze, and budget a campaign. Use `analyze` when a report already exists:
 
 ```sh
-python3 scripts/performance_budget.py analyze \
+tardigrade perf analyze \
   --audit-report results/nxboot/report.json \
   --output results/performance/nxboot-report.json
 ```
@@ -70,6 +92,7 @@ Budgets have no defaults. A checked metric must be named explicitly under
     "audit.point_counts.missing": 0,
     "audit.state_search.complete": true,
     "audit.state_search.stopped_reason": "complete",
+    "audit.boot_time_breakdown.accounting.all_states_within_tolerance": true,
     "audit.calibration.writes": 591898,
     "audit.calibration.erases": 0
   },
@@ -82,6 +105,8 @@ Budgets have no defaults. A checked metric must be named explicitly under
     "audit.state_search.recovery_operations_considered": 1
   },
   "max": {
+    "audit.boot_time_breakdown.shares.pre_first_persistent_read": 0.35,
+    "audit.boot_time_breakdown.percentiles_s.measured_boot_wall_s.p95": 16.0,
     "process.wall_time_s": 900,
     "process.cpu_time_s": 3200,
     "process.peak_tree_rss_bytes": 4294967296
@@ -94,10 +119,14 @@ limits. That prevents a faster run caused by accidentally dropping campaign
 work from passing the performance gate. A missing named metric fails closed.
 
 ```sh
-python3 scripts/performance_budget.py check \
+tardigrade perf check \
   --measurement results/performance/nxboot.json \
   --budget benchmark/nuttx-nxboot/performance-budget.json
 ```
+
+`tardigrade perf check` also accepts `--audit-report <report.json>` directly in
+place of `--measurement` when checking audit-only metrics such as boot-time
+component shares and percentiles.
 
 `check` exits `0` when every condition holds, `1` for a budget violation, and
 `2` for malformed input.

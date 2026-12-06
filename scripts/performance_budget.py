@@ -25,6 +25,15 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Sequence
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from boot_time_breakdown import (
+    BOOT_TIME_COMPONENT_KEYS,
+    summarize_boot_time_breakdowns,
+)
+
 try:
     import psutil
 except ImportError:  # analyze and check remain usable without the recorder dependency
@@ -255,6 +264,44 @@ def _calibration_breakdown(report: Mapping[str, Any]) -> Mapping[str, Any] | Non
     return breakdown if isinstance(breakdown, dict) else None
 
 
+def _calibration_boot_time_breakdown(report: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    calibration = report.get("calibration")
+    if not isinstance(calibration, dict):
+        return None
+    if calibration.get("performed") is False:
+        return None
+    breakdown = calibration.get("boot_time_breakdown")
+    return breakdown if isinstance(breakdown, dict) else None
+
+
+def _validate_boot_time_breakdown_entry(breakdown: Mapping[str, Any], context: str) -> None:
+    _finite_number(
+        breakdown.get("measured_boot_wall_s", 0.0),
+        "{}.measured_boot_wall_s".format(context),
+    )
+    components = breakdown.get("components")
+    if not isinstance(components, dict):
+        raise PerformanceError("{}.components must be an object".format(context))
+    for key in BOOT_TIME_COMPONENT_KEYS:
+        if key in components:
+            _finite_number(components.get(key), "{}.components.{}".format(context, key))
+    followup = breakdown.get("followup_boots")
+    if followup is not None:
+        if not isinstance(followup, list):
+            raise PerformanceError("{}.followup_boots must be an array".format(context))
+        for idx, cycle in enumerate(followup):
+            if not isinstance(cycle, dict):
+                raise PerformanceError(
+                    "{}.followup_boots[{}] must be an object".format(context, idx)
+                )
+            for field in ("boot_wall_s", "measured_wall_s"):
+                if field in cycle and cycle.get(field) is not None:
+                    _finite_number(
+                        cycle.get(field),
+                        "{}.followup_boots[{}].{}".format(context, idx, field),
+                    )
+
+
 def _row_breakdowns(row: Mapping[str, Any]) -> Iterable[Mapping[str, Any]]:
     signals = row.get("signals")
     row_breakdowns = []
@@ -345,7 +392,22 @@ def analyze_audit_report(report: Mapping[str, Any]) -> Dict[str, Any]:
         valid_breakdowns += 1
     measured_phase_s = run_for_s + outside_run_for_s
 
-    return {
+    for idx, row in enumerate(rows):
+        row_bd = row.get("boot_time_breakdown")
+        if row_bd is not None:
+            if not isinstance(row_bd, dict):
+                raise PerformanceError(
+                    "runtime_sweep_results[{}].boot_time_breakdown must be an object".format(idx)
+                )
+            _validate_boot_time_breakdown_entry(
+                row_bd, "runtime_sweep_results[{}].boot_time_breakdown".format(idx)
+            )
+    boot_time_summary = summarize_boot_time_breakdowns(rows)
+    cal_boot_bd = _calibration_boot_time_breakdown(report)
+    if cal_boot_bd is not None:
+        _validate_boot_time_breakdown_entry(cal_boot_bd, "calibration.boot_time_breakdown")
+
+    audit_summary: Dict[str, Any] = {
         "profile": report.get("profile"),
         "verdict": report.get("verdict"),
         "points": {
@@ -377,7 +439,11 @@ def analyze_audit_report(report: Mapping[str, Any]) -> Dict[str, Any]:
                 round(run_for_s / measured_phase_s, 6) if measured_phase_s else None
             ),
         },
+        "boot_time_breakdown": boot_time_summary,
     }
+    if cal_boot_bd is not None:
+        audit_summary["calibration_boot_time_breakdown"] = dict(cal_boot_bd)
+    return audit_summary
 
 
 def _rusage_snapshot() -> tuple[float, float] | None:
@@ -592,8 +658,10 @@ def _parser() -> argparse.ArgumentParser:
     record.add_argument("--sample-interval-ms", type=float, default=50.0)
     record.add_argument("command", nargs=argparse.REMAINDER)
 
-    check = commands.add_parser("check", help="check a saved measurement against a budget")
-    check.add_argument("--measurement", required=True, type=Path)
+    check = commands.add_parser("check", help="check a saved measurement or audit report against a budget")
+    check_input = check.add_mutually_exclusive_group(required=True)
+    check_input.add_argument("--measurement", type=Path)
+    check_input.add_argument("--audit-report", type=Path)
     check.add_argument("--budget", required=True, type=Path)
     check.add_argument("--output", type=Path)
     return parser
@@ -603,7 +671,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.action == "check":
-            measurement = _load_object(args.measurement, "measurement")
+            if args.measurement is not None:
+                measurement = _load_object(args.measurement, "measurement")
+            else:
+                audit = analyze_audit_report(
+                    _load_object(args.audit_report, "audit report")
+                )
+                measurement = _measurement(None, audit)
             budget = _load_object(args.budget, "budget")
             result = check_budget(measurement, budget)
             _write_json(args.output, result)

@@ -8,6 +8,15 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Per-boot wall-time breakdowns are recorded for every booted state in audit
+  reports (`boot_time_breakdown`) and performance records
+  (`audit.boot_time_breakdown`), separating emulator startup and machine load,
+  ROM/early initialization up to the first CPU read of persistent memory, the
+  cut boot after that read, each follow-up or repeat boot cycle, state probes,
+  and harness/stimulus waits, with campaign totals, shares, percentiles, and
+  reconciliation against a stated tolerance. Added the `tardigrade perf` CLI
+  (`record`, `analyze`, `check`) so performance budgets can gate individual
+  boot-time components such as the pre-first-persistent-read share.
 - Managed OSS source checkouts can run fail-closed preparation commands before
   their repository is materialized. The MCUboot guard now uses that phase to
   bootstrap its workspace once instead of repeating the full dependency and

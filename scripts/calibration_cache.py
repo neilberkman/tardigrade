@@ -54,6 +54,7 @@ CACHE_FIELDS = {
     "pc",
     "executed_instructions",
     "wall_time_breakdown",
+    "boot_time_breakdown",
     "setup_writes",
     "total_i2c_transactions",
     "total_otp_blows",
@@ -80,6 +81,7 @@ CACHE_FIELDS = {
 OPTIONAL_CACHE_FIELDS = {
     "executed_instructions",
     "wall_time_breakdown",
+    "boot_time_breakdown",
 }
 
 
@@ -483,6 +485,12 @@ def _validate_cache_payload(payload: Any) -> Dict[str, Any]:
     ):
         raise ValueError("wall_time_breakdown must be an object or null")
     _validate_runtime_telemetry(wall_time_breakdown, "wall_time_breakdown")
+    boot_time_breakdown = payload.get("boot_time_breakdown")
+    if boot_time_breakdown is not None and not isinstance(
+        boot_time_breakdown, dict
+    ):
+        raise ValueError("boot_time_breakdown must be an object or null")
+    _validate_runtime_telemetry(boot_time_breakdown, "boot_time_breakdown")
     validate_barrier_audit(payload["barrier_audit"])
 
     trace_csv = _decode_artifact(payload, "trace_file_b64")
@@ -755,6 +763,7 @@ def save_calibration(
         "pc": cal.pc,
         "executed_instructions": cal.executed_instructions,
         "wall_time_breakdown": cal.wall_time_breakdown,
+        "boot_time_breakdown": cal.boot_time_breakdown,
         "setup_writes": cal.setup_writes,
         "total_i2c_transactions": cal.total_i2c_transactions,
         "total_otp_blows": cal.total_otp_blows,
@@ -928,6 +937,7 @@ def load_calibration(
         pc=payload.get("pc"),
         executed_instructions=payload.get("executed_instructions"),
         wall_time_breakdown=payload.get("wall_time_breakdown"),
+        boot_time_breakdown=payload.get("boot_time_breakdown"),
         setup_writes=payload.get("setup_writes", 0),
         total_i2c_transactions=payload.get("total_i2c_transactions", 0),
         total_otp_blows=payload.get("total_otp_blows", 0),

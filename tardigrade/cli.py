@@ -217,6 +217,13 @@ def run_audit(profile: Path, output: Path, renode_test: str, timeout: int | None
 
 
 def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "perf":
+        sys.path.insert(0, str(RUNTIME / "scripts"))
+        import performance_budget as perf_mod
+
+        return perf_mod.main(raw_argv[1:])
+
     parser = argparse.ArgumentParser(prog="tardigrade")
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser("doctor", help="check the local execution environment")
@@ -380,6 +387,10 @@ def main(argv=None):
     export_repro.add_argument("--renode-version")
     export_repro.add_argument("--timeout", type=int, default=300)
     export_repro.add_argument("--repo-root", type=Path, help="target checkout used by profile paths")
+    commands.add_parser(
+        "perf",
+        help="record campaign resources, analyze boot-time breakdowns, and check budgets",
+    )
     args, unknown = parser.parse_known_args(argv)
     if unknown and args.command != "audit":
         parser.error(f"unrecognized arguments: {' '.join(unknown)}")
