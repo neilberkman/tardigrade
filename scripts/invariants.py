@@ -1512,6 +1512,212 @@ def _reference_atomicity_record_state(record: Any, label: str) -> Dict[str, Any]
     return state
 
 
+def _reference_atomicity_control_record(
+    records: Any, phase: str, label: str
+) -> Dict[str, Any]:
+    if not isinstance(records, list):
+        raise ValueError(
+            "reference_state_atomicity control {} requires update_sequence "
+            "phase_records telemetry".format(label)
+        )
+    matches = [
+        record for record in records
+        if isinstance(record, dict)
+        and str(record.get("phase_name") or "") == phase
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            "reference_state_atomicity control {} phase {!r} must match "
+            "exactly one phase record".format(label, phase)
+        )
+    return matches[0]
+
+
+def _reference_atomicity_compare_declared_state(
+    actual: Dict[str, Any], expected: Dict[str, Any], label: str
+) -> None:
+    expected_flat = _reference_atomicity_flatten(expected)
+    if not expected_flat:
+        raise ValueError(
+            "reference_state_atomicity control {} must declare at least one "
+            "state leaf".format(label)
+        )
+    for path, value in expected_flat.items():
+        observed = _lookup_dotted_state_path(
+            actual, path, "reference_state_atomicity control " + label
+        )
+        if type(observed) is not type(value) or observed != value:
+            raise ValueError(
+                "reference_state_atomicity control {} path {!r} expected "
+                "{!r}, observed {!r}".format(label, path, value, observed)
+            )
+
+
+def _reference_atomicity_address(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError(
+            "reference_state_atomicity control {} must be an address".format(
+                label
+            )
+        )
+    try:
+        address = int(value, 0) if isinstance(value, str) else int(value)
+    except (TypeError, ValueError):
+        raise ValueError(
+            "reference_state_atomicity control {} must be an address".format(
+                label
+            )
+        )
+    if not (0 <= address <= 0xFFFFFFFF):
+        raise ValueError(
+            "reference_state_atomicity control {} must be an unsigned 32-bit "
+            "address".format(label)
+        )
+    return address
+
+
+def _check_reference_atomicity_control(
+    result: FaultResult,
+    raw_control: Any,
+    result_dict: Dict[str, Any],
+) -> None:
+    """Fail closed on opt-in reference assertions for a control row."""
+    if raw_control is None:
+        return
+    if not isinstance(raw_control, dict) or not raw_control:
+        raise ValueError(
+            "reference_state_atomicity control must be a non-empty mapping"
+        )
+    unknown = sorted(
+        set(raw_control) - {"baseline", "clean_state", "fault_site"}
+    )
+    if unknown:
+        raise ValueError(
+            "reference_state_atomicity control has unknown field(s): {}".format(
+                ", ".join(unknown)
+            )
+        )
+    sequence = result_dict.get("update_sequence")
+    records = sequence.get("phase_records") if isinstance(sequence, dict) else None
+
+    baseline = raw_control.get("baseline")
+    if baseline is not None:
+        if not isinstance(baseline, dict) or set(baseline) != {"phase", "state"}:
+            raise ValueError(
+                "reference_state_atomicity control baseline requires phase and state"
+            )
+        phase = baseline.get("phase")
+        expected = baseline.get("state")
+        if (
+            not isinstance(phase, str)
+            or not phase.strip()
+            or not isinstance(expected, dict)
+        ):
+            raise ValueError(
+                "reference_state_atomicity control baseline requires a non-empty "
+                "phase and state mapping"
+            )
+        record = _reference_atomicity_control_record(
+            records, phase.strip(), "baseline"
+        )
+        actual = _reference_atomicity_record_state(record, "control baseline")
+        _reference_atomicity_compare_declared_state(
+            actual, expected, "baseline"
+        )
+
+    clean_state = raw_control.get("clean_state")
+    if clean_state is not None:
+        if not isinstance(clean_state, dict):
+            raise ValueError(
+                "reference_state_atomicity control clean_state must be a mapping"
+            )
+        actual = result.nvm_state
+        if not isinstance(actual, dict):
+            actual = result_dict.get("semantic_state")
+        if not isinstance(actual, dict):
+            raise ValueError(
+                "reference_state_atomicity control clean_state requires semantic_state"
+            )
+        _reference_atomicity_compare_declared_state(
+            actual, clean_state, "clean_state"
+        )
+
+    fault_site = raw_control.get("fault_site")
+    if fault_site is not None:
+        if not isinstance(fault_site, dict):
+            raise ValueError(
+                "reference_state_atomicity control fault_site must be a mapping"
+            )
+        unknown = sorted(
+            set(fault_site) - {"phase", "outcomes", "ranges"}
+        )
+        if unknown:
+            raise ValueError(
+                "reference_state_atomicity control fault_site has unknown field(s): {}".format(
+                    ", ".join(unknown)
+                )
+            )
+        phase = fault_site.get("phase")
+        if phase is not None:
+            if not isinstance(phase, str) or not phase.strip():
+                raise ValueError(
+                    "reference_state_atomicity control fault_site phase must be "
+                    "a non-empty string"
+                )
+            observed = _reference_atomicity_control_record(
+                records, phase.strip(), "fault_site"
+            )
+        else:
+            observed = result_dict
+        outcomes = fault_site.get("outcomes")
+        if not isinstance(outcomes, list) or not outcomes or not all(
+            isinstance(value, str) and value.strip() for value in outcomes
+        ):
+            raise ValueError(
+                "reference_state_atomicity control fault_site outcomes must be "
+                "a non-empty list"
+            )
+        outcome = observed.get("boot_outcome", observed.get("final_outcome"))
+        if str(outcome or "") not in {value.strip() for value in outcomes}:
+            raise ValueError(
+                "reference_state_atomicity control fault_site outcome {!r} is "
+                "not allowed".format(outcome)
+            )
+        ranges = fault_site.get("ranges")
+        if not isinstance(ranges, list) or not ranges:
+            raise ValueError(
+                "reference_state_atomicity control fault_site ranges must be "
+                "a non-empty list"
+            )
+        normalized_ranges: List[Tuple[int, int]] = []
+        for index, bounds in enumerate(ranges):
+            if not isinstance(bounds, dict) or set(bounds) != {"start", "end"}:
+                raise ValueError(
+                    "reference_state_atomicity control fault_site ranges[{}] "
+                    "requires start and end".format(index)
+                )
+            start = _reference_atomicity_address(
+                bounds["start"], "fault_site range start"
+            )
+            end = _reference_atomicity_address(
+                bounds["end"], "fault_site range end"
+            )
+            if end < start:
+                raise ValueError(
+                    "reference_state_atomicity control fault_site range end "
+                    "precedes start"
+                )
+            normalized_ranges.append((start, end))
+        address = _reference_atomicity_address(
+            observed.get("fault_address"), "fault_site fault_address"
+        )
+        if not any(start <= address <= end for start, end in normalized_ranges):
+            raise ValueError(
+                "reference_state_atomicity control fault_site address 0x{:X} "
+                "is outside the allowed ranges".format(address)
+            )
+
+
 def _reference_atomicity_observation(
     path: str,
     before: Any,
@@ -1579,14 +1785,17 @@ def check_reference_state_atomicity(
     reference.  Profiles therefore name paths and exceptions without copying
     build- or run-dependent values into YAML.
     """
-    if result.is_control:
-        return
     raw_config = (invariant_config or {}).get("reference_state_atomicity")
     if raw_config is None:
         return
     if not isinstance(raw_config, dict):
         raise ValueError("reference_state_atomicity must be a mapping")
     result_dict = result_dict or {}
+    if result.is_control:
+        _check_reference_atomicity_control(
+            result, raw_config.get("control"), result_dict
+        )
+        return
     if result_dict.get("fault_injected") is False:
         return
     outcome_cycles = boot_cycles
@@ -1790,13 +1999,46 @@ def check_reference_state_atomicity(
         rule = str(raw_rule).strip().lower()
         if not path:
             raise ValueError("reference_state_atomicity repeat paths must be non-empty")
-        if rule not in {"exact", "append_only", "any"}:
+        if rule not in {"exact", "append_only", "append_once", "any"}:
             raise ValueError(
                 "reference_state_atomicity repeat path {!r} has unknown rule {!r}".format(
                     path, raw_rule
                 )
             )
         repeat_rules[path] = rule
+    raw_first_boot_fault = raw_config.get("first_boot_fault")
+    skip_fault_cycle_untouched = False
+    fault_record_paths: List[str] = []
+    if raw_first_boot_fault is not None:
+        if not isinstance(raw_first_boot_fault, dict):
+            raise ValueError(
+                "reference_state_atomicity first_boot_fault must be a mapping"
+            )
+        unknown = sorted(
+            set(raw_first_boot_fault) - {"skip_untouched", "fault_record_paths"}
+        )
+        if unknown:
+            raise ValueError(
+                "reference_state_atomicity first_boot_fault has unknown field(s): {}".format(
+                    ", ".join(unknown)
+                )
+            )
+        skip_value = raw_first_boot_fault.get("skip_untouched", False)
+        if not isinstance(skip_value, bool):
+            raise ValueError(
+                "reference_state_atomicity first_boot_fault skip_untouched "
+                "must be boolean"
+            )
+        skip_fault_cycle_untouched = skip_value
+        raw_fault_records = raw_first_boot_fault.get("fault_record_paths", [])
+        if not isinstance(raw_fault_records, list) or not all(
+            isinstance(path, str) and path.strip() for path in raw_fault_records
+        ):
+            raise ValueError(
+                "reference_state_atomicity first_boot_fault fault_record_paths "
+                "must be a list of paths"
+            )
+        fault_record_paths = [path.strip() for path in raw_fault_records]
     if not isinstance(raw_ignored, list) or not all(
         isinstance(path, str) and path.strip() for path in raw_ignored
     ):
@@ -1915,7 +2157,6 @@ def check_reference_state_atomicity(
     unchanged_paths = [
         path for path in tracked_paths if before_flat[path] == after_flat[path]
     ]
-
     def violation_category(path: str) -> str:
         verification = verification_specs_by_check.get(path)
         if verification is not None and verification.get("category") is not None:
@@ -1928,6 +2169,52 @@ def check_reference_state_atomicity(
             )
         return "untouched"
 
+    append_once_specs: Dict[str, Dict[str, Any]] = {}
+    for path in tracked_paths:
+        if _reference_atomicity_repeat_rule(path, repeat_rules) != "append_once":
+            continue
+        before_value = before_flat[path]
+        after_value = after_flat[path]
+        if not isinstance(before_value, list) or not isinstance(after_value, list):
+            raise ValueError(
+                "reference_state_atomicity append_once path {!r} must be a list "
+                "in both references".format(path)
+            )
+        if after_value[:len(before_value)] != before_value:
+            raise ValueError(
+                "reference_state_atomicity append_once path {!r} control value "
+                "does not extend the before value".format(path)
+            )
+        appended = after_value[len(before_value):]
+        if not appended or len(appended) % 2:
+            raise ValueError(
+                "reference_state_atomicity append_once path {!r} must append "
+                "the same non-empty delta in two control cycles".format(path)
+            )
+        midpoint = len(appended) // 2
+        delta = appended[:midpoint]
+        if appended[midpoint:] != delta:
+            raise ValueError(
+                "reference_state_atomicity append_once path {!r} must append "
+                "the same delta in both control cycles".format(path)
+            )
+        append_once_specs[path] = {
+            "before": before_value,
+            "delta": delta,
+            "once": before_value + delta,
+            "twice": after_value,
+        }
+    for path in fault_record_paths:
+        if path not in tracked_paths:
+            raise ValueError(
+                "reference_state_atomicity first_boot_fault record path {!r} "
+                "is not a tracked leaf path".format(path)
+            )
+        if path not in unchanged_paths:
+            raise ValueError(
+                "reference_state_atomicity first_boot_fault record path {!r} "
+                "must be unchanged by the control".format(path)
+            )
     written_flat: Dict[str, Any] = {}
     if accept_rules:
         fault_records = [
@@ -1982,45 +2269,98 @@ def check_reference_state_atomicity(
         if not isinstance(result.nvm_state, dict):
             raise ValueError("reference_state_atomicity requires semantic cut state")
         cut_state = result.nvm_state
+    first_cycle_outcome = result.boot_outcome
+    if (
+        isinstance(cycles, list)
+        and cycles
+        and isinstance(cycles[0], dict)
+        and cycles[0].get("boot_outcome") is not None
+    ):
+        first_cycle_outcome = cycles[0].get("boot_outcome")
+    first_cycle_record = (
+        cycles[0]
+        if isinstance(cycles, list) and cycles and isinstance(cycles[0], dict)
+        else {}
+    )
+    first_cycle_infrastructure = bool(
+        result_dict.get("infrastructure_error")
+        or first_cycle_record.get("infrastructure_error")
+        or str(first_cycle_outcome or "").strip().lower()
+        in {"infra_error", "infrastructure_error", "timeout"}
+        or str(first_cycle_record.get("stop_reason") or "").strip().lower()
+        .startswith(("runfor_infrastructure_error", "wall_timeout"))
+    )
+    recovered_first_boot_fault = bool(
+        raw_first_boot_fault is not None
+        and repeat_states
+        and not first_cycle_infrastructure
+        and str(first_cycle_outcome or "") != "success"
+        and str(final_outcome or "") == "success"
+    )
 
     cut_observations: List[Dict[str, Any]] = []
     cut_by_path: Dict[str, Dict[str, Any]] = {}
     cut_flat = _reference_atomicity_flatten(cut_state)
+    fault_record_values: Dict[str, Any] = {}
     for path in tracked_paths:
-        actual = _lookup_dotted_state_path(
-            cut_state, path, "reference_state_atomicity cut"
-        )
-        verification = verification_specs_by_check.get(path)
-        verification_valid = (
-            verification is None
-            or _reference_atomicity_valid_value(
-                actual, verification["valid_values"]
-            )
-        )
         if (
-            verification is not None
-            and not verification_valid
-            and actual not in tolerated.get(path, [])
+            recovered_first_boot_fault
+            and path in unchanged_paths
+            and skip_fault_cycle_untouched
+            and path not in fault_record_paths
         ):
-            phase = "unexpected"
-        elif actual == before_flat[path]:
-            phase = "before"
-        elif actual == after_flat[path]:
-            phase = "after"
-        elif accept_rules.get(path) == "written" and actual == written_flat[path]:
-            phase = "written"
-        elif actual in tolerated.get(path, []):
-            phase = "tolerated"
-        elif (
-            verification is not None
-            and verification_valid
-        ):
-            phase = "verified"
+            actual = cut_flat.get(path)
+            phase = "skipped_fault_cycle"
         else:
-            phase = "unexpected"
+            actual = _lookup_dotted_state_path(
+                cut_state, path, "reference_state_atomicity cut"
+            )
+            if recovered_first_boot_fault and path in fault_record_paths:
+                phase = "fault_record"
+                fault_record_values[path] = actual
+            elif path in append_once_specs:
+                spec = append_once_specs[path]
+                if actual == spec["before"]:
+                    phase = "before"
+                elif actual == spec["once"]:
+                    phase = "append_once"
+                else:
+                    phase = "unexpected"
+            elif path in verification_specs_by_check:
+                verification = verification_specs_by_check[path]
+                if _reference_atomicity_valid_value(
+                    actual, verification["valid_values"]
+                ):
+                    if actual == before_flat[path]:
+                        phase = "before"
+                    elif actual == after_flat[path]:
+                        phase = "after"
+                    else:
+                        phase = "verified"
+                elif actual in tolerated.get(path, []):
+                    phase = "tolerated"
+                else:
+                    phase = "unexpected"
+            elif actual == before_flat[path]:
+                phase = "before"
+            elif actual == after_flat[path]:
+                phase = "after"
+            elif accept_rules.get(path) == "written" and actual == written_flat[path]:
+                phase = "written"
+            elif actual in tolerated.get(path, []):
+                phase = "tolerated"
+            else:
+                phase = "unexpected"
         observation = _reference_atomicity_observation(
             path, before_flat[path], after_flat[path], actual, "cut", phase
         )
+        if path in append_once_specs:
+            observation["append_once_delta"] = append_once_specs[path]["delta"]
+            observation["application_count"] = (
+                0 if phase == "before" else 1 if phase == "append_once" else None
+            )
+        if recovered_first_boot_fault and path in fault_record_paths:
+            observation["first_boot_fault_record"] = True
         if path in accept_rules:
             observation["accept"] = accept_rules[path]
             observation["written"] = written_flat[path]
@@ -2056,13 +2396,16 @@ def check_reference_state_atomicity(
     violations.extend(cut_extra_observations)
     unchanged_failures = [
         cut_by_path[path] for path in unchanged_paths
-        if cut_by_path[path]["phase"] not in {"before", "tolerated", "verified"}
+        if cut_by_path[path]["phase"] not in {
+            "before", "tolerated", "verified", "fault_record",
+            "skipped_fault_cycle",
+        }
     ]
     violations.extend(unchanged_failures)
     changed_phases = {
         (
             "after"
-            if cut_by_path[path]["phase"] == "written"
+            if cut_by_path[path]["phase"] in {"written", "append_once"}
             else cut_by_path[path]["phase"]
         )
         for path in changed_paths
@@ -2086,7 +2429,26 @@ def check_reference_state_atomicity(
             )
             expected = after_flat[path] if path in changed_paths else before_flat[path]
             repeat_rule = _reference_atomicity_repeat_rule(path, repeat_rules)
-            if repeat_rule == "any":
+            if recovered_first_boot_fault and path in fault_record_paths:
+                expected = fault_record_values[path]
+                phase = "fault_record" if actual == expected else "unexpected"
+            elif repeat_rule == "append_once":
+                spec = append_once_specs[path]
+                cut_phase = cut_by_path[path]["phase"]
+                cut_count = (
+                    0 if cut_phase == "before"
+                    else 1 if cut_phase == "append_once"
+                    else None
+                )
+                if cut_count is None:
+                    phase = "unexpected"
+                else:
+                    expected = (
+                        spec["before"]
+                        + spec["delta"] * (cut_count + cycle_index)
+                    )
+                    phase = "append_once" if actual == expected else "unexpected"
+            elif repeat_rule == "any":
                 phase = "any"
             elif repeat_rule == "append_only":
                 if path in accept_rules:
@@ -2116,6 +2478,12 @@ def check_reference_state_atomicity(
                 "repeat", phase,
             )
             observation["cycle"] = cycle_index
+            if repeat_rule == "append_once":
+                observation["append_once_delta"] = append_once_specs[path]["delta"]
+                observation["expected"] = expected
+            if recovered_first_boot_fault and path in fault_record_paths:
+                observation["first_boot_fault_record"] = True
+                observation["expected"] = expected
             if path in accept_rules:
                 observation["accept"] = accept_rules[path]
                 observation["written"] = written_flat[path]

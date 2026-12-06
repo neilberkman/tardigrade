@@ -2355,7 +2355,23 @@ invariant_config:
       "records.*_error": rewritten
     repeat:
       log.entries: append_only
+      queue.pending: append_once
       faults.last: any
+    first_boot_fault:
+      skip_untouched: true
+      fault_record_paths: [crash_log]
+    control:
+      baseline:
+        phase: setup
+        state:
+          ready: true
+      clean_state:
+        crash_log: ""
+      fault_site:
+        phase: expected_fault
+        outcomes: [hard_fault]
+        ranges:
+          - {start: 0x08012000, end: 0x080120ff}
 ```
 
 On the first judged boot after the cut, paths unchanged by the control must
@@ -2384,8 +2400,41 @@ configure this invariant retain their existing behavior.
 `finding_code` replaces the default `REFERENCE_STATE_ATOMICITY_VIOLATION`
 code used by known-finding classification. Under `repeat`, `exact` keeps the
 default comparison, `append_only` accepts a list with the reference list as
-its prefix, and `any` records but does not judge repeat values. Rules apply to
-the named path and its descendants and never weaken the first cut judgment.
+its prefix, and `any` records but does not judge repeat values. `append_once`
+models a non-idempotent append performed once per boot. It requires the clean
+two-cycle `after` list to equal `before + delta + delta`, derives `delta`, and
+accepts either `before` or `before + delta` on the cut boot. The first repeat
+must then contain respectively one or two copies of `delta`; later repeats
+must add exactly one more copy each. A malformed control reference or a wrong,
+missing, duplicated, or reordered delta fails closed. Rules apply to the named
+path and its descendants.
+
+`first_boot_fault` is opt-in handling for a failed cut boot followed by a
+successful repeat. `skip_untouched` avoids requiring unreadable unchanged
+leaves from the failed first cycle, but repeat cycles still verify them against
+the clean reference. Each `fault_record_paths` leaf may take its cycle-0 value
+and must preserve that exact value on every successful repeat. The path must be
+a tracked leaf left unchanged by the clean control. A successful first boot
+does not activate these exceptions. Runner infrastructure failures and timeouts
+never activate them either.
+
+The optional `control` mapping makes reference construction fail closed.
+`baseline` compares the declared state leaves with exactly one named update
+sequence phase. `clean_state` compares declared leaves with the control's final
+semantic state, which is useful for requiring an empty crash log. `fault_site`
+checks an optional named phase (or the top-level control row) for an allowed
+outcome and an inclusive fault-address range. Missing, duplicate, malformed,
+or mismatched evidence becomes an invariant evaluation error. A named
+`fault_site` is transported to the update-sequence runner: that phase records
+its initial and final outcomes plus its observed stop PC, and it may end
+non-successfully only when the declared outcome and address range match. This
+allows an intentional expected-fault setup phase without weakening other clean
+phases. A named phase must be a non-fault-injection `update_sequence` phase and
+requires `reference_state_atomicity` in `invariants`. State expectations must
+contain at least one scalar leaf and comparisons are type-sensitive. Fault
+addresses and range endpoints must be unsigned 32-bit values, so sentinel
+values such as `-1` are rejected. Profiles without `control` retain the prior
+no-op behavior on control rows.
 
 `finding_codes` can classify violations according to whether the clean
 control rewrote the path or left it untouched. Its optional `rewritten` and

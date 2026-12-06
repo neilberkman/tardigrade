@@ -5348,10 +5348,23 @@ class ProfileConfig:
                 }
             )
 
-        return {
+        payload = {
             "fault_phase_index": fault_phase_index,
             "phases": phases_payload,
         }
+        atomicity = self.invariant_config.get("reference_state_atomicity", {})
+        control = atomicity.get("control", {}) if isinstance(atomicity, dict) else {}
+        fault_site = control.get("fault_site") if isinstance(control, dict) else None
+        if (
+            "reference_state_atomicity" in self.invariants
+            and isinstance(fault_site, dict)
+            and fault_site.get("phase") is not None
+        ):
+            # The runtime must know when a declared expected-fault setup phase
+            # is allowed to end non-successfully. It also records the same
+            # outcome/address evidence that the host-side invariant checks.
+            payload["control_fault_site"] = fault_site
+        return payload
 
     def generate_update_sequence_file(self, repo_root: Path) -> Optional[str]:
         """Write the runtime update_sequence payload to a temp JSON file."""
@@ -12047,6 +12060,16 @@ def _reference_atomicity_path_list(raw: Any, context: str) -> List[str]:
     return paths
 
 
+def _reference_atomicity_mapping_has_leaf(value: Any) -> bool:
+    """Return whether a declared state mapping contains a scalar leaf."""
+    if not isinstance(value, dict):
+        return True
+    return any(
+        _reference_atomicity_mapping_has_leaf(child)
+        for child in value.values()
+    )
+
+
 def _validate_reference_state_atomicity_config(raw: Any) -> None:
     """Validate reference-derived cut/repeat atomicity configuration."""
     context = "invariant_config.reference_state_atomicity"
@@ -12056,7 +12079,7 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
         set(raw) - {
             "must_change", "tolerated", "tolerated_states", "ignore",
             "finding_code", "finding_codes", "repeat", "accept", "verify_only",
-            "check_names", "extra_path_categories",
+            "check_names", "extra_path_categories", "first_boot_fault", "control",
         }
     )
     if unknown:
@@ -12161,13 +12184,138 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
         if not isinstance(path, str) or not path.strip():
             raise ProfileError("{}.repeat: paths must be non-empty strings".format(context))
         if not isinstance(rule, str) or rule.strip().lower() not in {
-            "exact", "append_only", "any",
+            "exact", "append_only", "append_once", "any",
         }:
             raise ProfileError(
-                "{}.repeat.{}: expected exact, append_only, or any".format(
+                "{}.repeat.{}: expected exact, append_only, append_once, or any".format(
                     context, path
                 )
             )
+    first_boot_fault = raw.get("first_boot_fault")
+    if first_boot_fault is not None:
+        first_context = context + ".first_boot_fault"
+        if not isinstance(first_boot_fault, dict):
+            raise ProfileError("{}: expected mapping".format(first_context))
+        unknown = sorted(
+            set(first_boot_fault) - {"skip_untouched", "fault_record_paths"}
+        )
+        if unknown:
+            raise ProfileError(
+                "{}: unknown field(s): {}".format(
+                    first_context, ", ".join(unknown)
+                )
+            )
+        if not isinstance(first_boot_fault.get("skip_untouched", False), bool):
+            raise ProfileError(
+                "{}.skip_untouched: expected boolean".format(first_context)
+            )
+        _reference_atomicity_path_list(
+            first_boot_fault.get("fault_record_paths"),
+            first_context + ".fault_record_paths",
+        )
+    control = raw.get("control")
+    if control is not None:
+        control_context = context + ".control"
+        if not isinstance(control, dict) or not control:
+            raise ProfileError("{}: expected non-empty mapping".format(control_context))
+        unknown = sorted(set(control) - {"baseline", "clean_state", "fault_site"})
+        if unknown:
+            raise ProfileError(
+                "{}: unknown field(s): {}".format(
+                    control_context, ", ".join(unknown)
+                )
+            )
+        baseline = control.get("baseline")
+        if baseline is not None:
+            baseline_context = control_context + ".baseline"
+            if not isinstance(baseline, dict) or set(baseline) != {"phase", "state"}:
+                raise ProfileError(
+                    "{}: expected exactly phase and state".format(baseline_context)
+                )
+            if not isinstance(baseline.get("phase"), str) or not baseline["phase"].strip():
+                raise ProfileError(
+                    "{}.phase: expected non-empty string".format(baseline_context)
+                )
+            if (
+                not isinstance(baseline.get("state"), dict)
+                or not _reference_atomicity_mapping_has_leaf(baseline["state"])
+            ):
+                raise ProfileError(
+                    "{}.state: expected mapping with at least one leaf".format(
+                        baseline_context
+                    )
+                )
+        clean_state = control.get("clean_state")
+        if clean_state is not None and (
+            not isinstance(clean_state, dict)
+            or not _reference_atomicity_mapping_has_leaf(clean_state)
+        ):
+            raise ProfileError(
+                "{}.clean_state: expected mapping with at least one leaf".format(
+                    control_context
+                )
+            )
+        fault_site = control.get("fault_site")
+        if fault_site is not None:
+            fault_context = control_context + ".fault_site"
+            if not isinstance(fault_site, dict):
+                raise ProfileError("{}: expected mapping".format(fault_context))
+            unknown = sorted(set(fault_site) - {"phase", "outcomes", "ranges"})
+            if unknown:
+                raise ProfileError(
+                    "{}: unknown field(s): {}".format(
+                        fault_context, ", ".join(unknown)
+                    )
+                )
+            phase = fault_site.get("phase")
+            if phase is not None and (
+                not isinstance(phase, str) or not phase.strip()
+            ):
+                raise ProfileError(
+                    "{}.phase: expected non-empty string".format(fault_context)
+                )
+            outcomes = fault_site.get("outcomes")
+            if not isinstance(outcomes, list) or not outcomes or not all(
+                isinstance(value, str) and value.strip() for value in outcomes
+            ):
+                raise ProfileError(
+                    "{}.outcomes: expected non-empty string list".format(fault_context)
+                )
+            ranges = fault_site.get("ranges")
+            if not isinstance(ranges, list) or not ranges:
+                raise ProfileError(
+                    "{}.ranges: expected non-empty list".format(fault_context)
+                )
+            for index, bounds in enumerate(ranges):
+                range_context = "{}.ranges[{}]".format(fault_context, index)
+                if not isinstance(bounds, dict) or set(bounds) != {"start", "end"}:
+                    raise ProfileError(
+                        "{}: expected exactly start and end".format(range_context)
+                    )
+                if isinstance(bounds["start"], bool) or isinstance(
+                    bounds["end"], bool
+                ):
+                    raise ProfileError(
+                        "{}: range endpoints must be integers".format(range_context)
+                    )
+                start = _parse_int(bounds["start"], range_context + ".start")
+                end = _parse_int(bounds["end"], range_context + ".end")
+                if not (0 <= start <= 0xFFFFFFFF):
+                    raise ProfileError(
+                        "{}.start: expected unsigned 32-bit address".format(
+                            range_context
+                        )
+                    )
+                if not (0 <= end <= 0xFFFFFFFF):
+                    raise ProfileError(
+                        "{}.end: expected unsigned 32-bit address".format(
+                            range_context
+                        )
+                    )
+                if end < start:
+                    raise ProfileError(
+                        "{}.end: must be at least start".format(range_context)
+                    )
     tolerated = raw.get("tolerated", {})
     if not isinstance(tolerated, dict):
         raise ProfileError("{}.tolerated: expected mapping".format(context))
@@ -14130,6 +14278,43 @@ def _load_profile(
     invariants = _parse_invariants(data.get("invariants"))
     invariant_providers = _parse_invariant_providers(data.get("invariant_providers"))
     invariant_config = _parse_invariant_config(data.get("invariant_config"))
+    atomicity_config = invariant_config.get("reference_state_atomicity", {})
+    atomicity_control = (
+        atomicity_config.get("control", {})
+        if isinstance(atomicity_config, dict)
+        else {}
+    )
+    atomicity_fault_site = (
+        atomicity_control.get("fault_site")
+        if isinstance(atomicity_control, dict)
+        else None
+    )
+    fault_site_phase = (
+        atomicity_fault_site.get("phase")
+        if isinstance(atomicity_fault_site, dict)
+        else None
+    )
+    if fault_site_phase is not None:
+        fault_site_phase = fault_site_phase.strip()
+        if "reference_state_atomicity" not in invariants:
+            raise ProfileError(
+                "invariant_config.reference_state_atomicity.control.fault_site.phase "
+                "requires reference_state_atomicity in invariants"
+            )
+        matching_phases = [
+            phase for phase in update_sequence
+            if phase.name == fault_site_phase
+        ]
+        if not matching_phases:
+            raise ProfileError(
+                "invariant_config.reference_state_atomicity.control.fault_site.phase "
+                "must name an update_sequence phase"
+            )
+        if matching_phases[0].fault_injection:
+            raise ProfileError(
+                "invariant_config.reference_state_atomicity.control.fault_site.phase "
+                "must name a non-fault-injection update_sequence phase"
+            )
     effect_contracts = invariant_config.get("success_implies_effect") or []
     probe_captures = {
         probe.label: probe.capture for probe in fault_sweep.function_return_probes
