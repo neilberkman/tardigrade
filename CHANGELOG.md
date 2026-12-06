@@ -8,6 +8,10 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Managed OSS source checkouts can run fail-closed preparation commands before
+  their repository is materialized. The MCUboot guard now uses that phase to
+  bootstrap its workspace once instead of repeating the full dependency and
+  historical-asset build before its revision-bound guard build.
 - Reference-derived atomicity checks can retain separate untouched, cut, and
   repeat check identities; classify integrity-only and unexpected probe paths;
   accept explicit string verification states; and tolerate an integrity value

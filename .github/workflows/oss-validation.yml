@@ -102,7 +102,6 @@ jobs:
         run: |
           set -euxo pipefail
           export GNUARMEMB_TOOLCHAIN_PATH="$HOME/tools/gcc-arm-none-eabi-8-2018-q4-major"
-          ./scripts/bootstrap_mcuboot_matrix_assets.sh
           python3 scripts/run_oss_validation.py \
             --manifest docs/oss_validation_profiles.json \
             --profile mcuboot_swap_current_guard \

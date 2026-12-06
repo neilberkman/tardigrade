@@ -65,12 +65,10 @@ class TestValidationWorkflowInputs(unittest.TestCase):
             workflow.count(".github/actions/setup-oss-validation"), 3
         )
 
-    def test_expensive_profiles_run_in_parallel_without_bypassing_bootstrap(self):
-        workflow = yaml.safe_load(
-            (ROOT / ".github" / "workflows" / "oss-validation.yml").read_text(
-                encoding="utf-8"
-            )
-        )
+    def test_expensive_profiles_run_in_parallel_with_one_bootstrap(self):
+        workflow_path = ROOT / ".github" / "workflows" / "oss-validation.yml"
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+        workflow = yaml.safe_load(workflow_text)
         jobs = workflow["jobs"]
 
         guards = jobs["bootstrapped-guards"]
@@ -84,9 +82,34 @@ class TestValidationWorkflowInputs(unittest.TestCase):
         self.assertLess(current_index, broken_index)
         self.assertLess(broken_index, fixed_index)
         current_run = guard_steps[current_index]["run"]
-        self.assertLess(
-            current_run.index("bootstrap_mcuboot_matrix_assets.sh"),
-            current_run.index("run_oss_validation.py"),
+        self.assertIn("run_oss_validation.py", current_run)
+        self.assertNotIn("bootstrap_mcuboot_matrix_assets.sh", workflow_text)
+
+        manifest = json.loads(
+            (ROOT / "docs" / "oss_validation_profiles.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        current_profile = next(
+            profile
+            for profile in manifest["profiles"]
+            if profile["name"] == "mcuboot_swap_current_guard"
+        )
+        self.assertEqual(
+            workflow_text.count("bootstrap_mcuboot_matrix_assets.sh")
+            + json.dumps(current_profile).count(
+                "bootstrap_mcuboot_matrix_assets.sh"
+            ),
+            1,
+        )
+        prepare = current_profile["source_checkout"]["prepare_commands"]
+        self.assertEqual(len(prepare), 1)
+        self.assertIn("bootstrap_mcuboot_matrix_assets.sh", prepare[0])
+        self.assertFalse(
+            any(
+                "bootstrap_mcuboot_matrix_assets.sh" in command
+                for command in current_profile["setup_commands"]
+            )
         )
 
         recovery = jobs["recovery-state"]
@@ -582,14 +605,18 @@ class TestCampaignCompleteness(unittest.TestCase):
             "fault_range": "0:0",
             "fault_step": 1,
             "total_writes": 1,
-            "source_checkout": {"repo": "source", "ref": "HEAD"},
+            "source_checkout": {
+                "repo": "source",
+                "ref": "HEAD",
+                "prepare_commands": ["prepare workspace"],
+            },
             "setup_commands": ["build {source_worktree}"],
         }
         events = []
 
         def record_setup(cmd, **kwargs):
             del kwargs
-            events.append("setup")
+            events.append("prepare" if cmd[-1] == "prepare workspace" else "setup")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with tempfile.TemporaryDirectory() as td, mock.patch(
@@ -619,7 +646,62 @@ class TestCampaignCompleteness(unittest.TestCase):
         ):
             run_profile(Path(td), "renode-test", profile, {}, 1, False)
 
-        self.assertEqual(events[:2], ["ensure", "setup"])
+        self.assertEqual(events[:3], ["prepare", "ensure", "setup"])
+
+    def test_failed_source_preparation_never_accepts_stale_worktree(self):
+        profile = {
+            "name": "public_guard",
+            "fault_range": "0:0",
+            "fault_step": 1,
+            "total_writes": 1,
+            "source_checkout": {
+                "repo": "source",
+                "ref": "HEAD",
+                "prepare_commands": ["prepare workspace"],
+            },
+            "setup_commands": ["build {source_worktree}"],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stale = source_worktree_path(root, "public_guard")
+            stale.mkdir(parents=True)
+            sentinel = stale / "stale"
+            sentinel.write_text("must not be accepted", encoding="utf-8")
+            with mock.patch(
+                "run_oss_validation._layout_contract",
+                return_value=(self.contract(), []),
+            ), mock.patch(
+                "run_oss_validation.ensure_source_worktree"
+            ) as ensure, mock.patch(
+                "run_oss_validation.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 19, "", ""),
+            ), self.assertRaisesRegex(RuntimeError, "source preparation failed"):
+                run_profile(root, "renode-test", profile, {}, 1, False)
+
+            ensure.assert_not_called()
+            self.assertEqual(
+                sentinel.read_text(encoding="utf-8"), "must not be accepted"
+            )
+
+    def test_source_preparation_commands_must_be_nonempty_strings(self):
+        for invalid in ("", "prepare workspace", [""], [1]):
+            profile = {
+                "name": "public_guard",
+                "source_checkout": {
+                    "repo": "source",
+                    "ref": "HEAD",
+                    "prepare_commands": invalid,
+                },
+                "setup_commands": ["build {source_worktree}"],
+            }
+            with self.subTest(value=invalid), tempfile.TemporaryDirectory() as td, mock.patch(
+                "run_oss_validation._layout_contract",
+                return_value=(self.contract(), []),
+            ), mock.patch(
+                "run_oss_validation.ensure_source_worktree"
+            ) as ensure, self.assertRaisesRegex(ValueError, "prepare_commands"):
+                run_profile(Path(td), "renode-test", profile, {}, 1, False)
+            ensure.assert_not_called()
 
     def test_source_checkout_skip_setup_cannot_claim_provenance(self):
         profile = {
