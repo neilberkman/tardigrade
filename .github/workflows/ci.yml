@@ -71,7 +71,26 @@ jobs:
 
   renode-tests:
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: peripherals
+            build_examples: true
+            install_repro_venv: false
+            suites: >-
+              tests/nvm_peripheral.robot
+              tests/generic_nvm_controller.robot
+              tests/flash_timing.robot
+              tests/cmsdk_apb_watchdog.robot
+              tests/write_trace_widths.robot
+              tests/stm32f1_l4_flash.robot
+              tests/external_nvm_peripherals.robot
+          - shard: repro-bundle
+            build_examples: false
+            install_repro_venv: true
+            suites: tests/export_repro_bundle.robot
     env:
       TOOLCHAIN_VERSION: 13.2.1-1.1
       TOOLCHAIN_URL: https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v13.2.1-1.1/xpack-arm-none-eabi-gcc-13.2.1-1.1-linux-x64.tar.gz
@@ -83,6 +102,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned Arm GNU toolchain
+        if: matrix.build_examples
         run: |
           set -euxo pipefail
           tarball="${RUNNER_TEMP}/arm-toolchain.tar.gz"
@@ -94,6 +114,7 @@ jobs:
           "${RUNNER_TEMP}/xpack-arm-none-eabi-gcc-${TOOLCHAIN_VERSION}/bin/arm-none-eabi-gcc" --version
 
       - name: Build example firmware
+        if: matrix.build_examples
         run: |
           set -euxo pipefail
           make -C examples/vulnerable_ota
@@ -109,6 +130,7 @@ jobs:
           python-requirements: ''
 
       - name: Install audit dependencies
+        if: matrix.install_repro_venv
         run: |
           python3 -m venv "$RUNNER_TEMP/repro-bundle-venv"
           audit_python="$RUNNER_TEMP/repro-bundle-venv/bin/python"
@@ -119,28 +141,24 @@ jobs:
           echo "REPRO_BUNDLE_PYTHON=$audit_python" >> "$GITHUB_ENV"
 
       - name: Run Robot suites in pinned Renode
-        timeout-minutes: 40
+        timeout-minutes: 30
         env:
           RENODE_TEST: renode-test
+          ROBOT_SUITES: ${{ matrix.suites }}
         run: |
+          set -euo pipefail
+          read -r -a suites <<< "${ROBOT_SUITES}"
           python3 scripts/renode_test.py "$RENODE_TEST" \
             --test-timeout 900s --kill-stale-renode-instances \
             --save-logs always --keep-renode-output \
             --results-dir results/ci_artifacts \
-            tests/nvm_peripheral.robot \
-            tests/generic_nvm_controller.robot \
-            tests/flash_timing.robot \
-            tests/cmsdk_apb_watchdog.robot \
-            tests/write_trace_widths.robot \
-            tests/stm32f1_l4_flash.robot \
-            tests/external_nvm_peripherals.robot \
-            tests/export_repro_bundle.robot
+            "${suites[@]}"
 
       - name: Upload Renode artifacts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: renode-artifacts
+          name: renode-artifacts-${{ matrix.shard }}
           path: results/ci_artifacts
 
   self-test:
@@ -202,6 +220,10 @@ jobs:
   pytest:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     env:
       PYTHONUNBUFFERED: "1"
       TOOLCHAIN_VERSION: 13.2.1-1.1
@@ -233,12 +255,18 @@ jobs:
           set -euxo pipefail
           python3 -m pip install -r requirements-test.txt
 
-      - name: Run pytest suite
-        run: python3 -m pytest -q
+      - name: Run pytest shard ${{ matrix.shard }}/4
+        run: python3 scripts/pytest_shards.py --shard "${{ matrix.shard }}/4" -- -q
 
   runtime-self-update-e2e:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: campaigns
+          - shard: debug-reset-entry
     env:
       TOOLCHAIN_VERSION: 13.2.1-1.1
       TOOLCHAIN_URL: https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v13.2.1-1.1/xpack-arm-none-eabi-gcc-13.2.1-1.1-linux-x64.tar.gz
@@ -278,12 +306,15 @@ jobs:
           echo "${RUNNER_TEMP}/renode" >> "${GITHUB_PATH}"
 
       - name: Load STM32H7 platforms and check RNG and DMA on Renode 1.17.1
+        if: matrix.shard == 'campaigns'
         run: python3 scripts/renode_test.py renode-test tests/stm32h7_platforms.robot
 
       - name: Build runtime self-update fixture
+        if: matrix.shard == 'campaigns'
         run: make -C examples/runtime_self_update clean all
 
       - name: Run reset-gated runtime campaigns
+        if: matrix.shard == 'campaigns'
         run: |
           set -euxo pipefail
           mkdir -p results/runtime_self_update
@@ -304,6 +335,7 @@ jobs:
             results/runtime_self_update/hung_update.json
 
       - name: Cross-check a MappedMRAMTracker registered without "mram" in its name
+        if: matrix.shard == 'campaigns'
         run: |
           set -euxo pipefail
           make -C tests/fixtures/mram_tracker_plain_name clean all
@@ -312,6 +344,7 @@ jobs:
             --output-dir results/mram_tracker_plain_name
 
       - name: Debug an image that is entered at reset and faults in recovery
+        if: matrix.shard == 'debug-reset-entry'
         run: |
           set -euxo pipefail
           make -C tests/fixtures/debug_reset_entry clean all
@@ -323,7 +356,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: runtime-self-update-evidence
+          name: runtime-self-update-evidence-${{ matrix.shard }}
+          if-no-files-found: ignore
           path: |
             results/runtime_self_update
             results/mram_tracker_plain_name

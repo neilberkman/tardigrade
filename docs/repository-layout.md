@@ -39,6 +39,7 @@ tardigrade/
 │   ├── profile_loader.py             # YAML profile parser + validation
 │   ├── invariants.py                 # Built-in postcondition invariants
 │   ├── self_test.py                  # Self-test across known defect corpus
+│   ├── pytest_shards.py              # Duration-balanced pytest CI sharding
 │   ├── run_runtime_fault_sweep.resc  # Renode fault sweep engine
 │   ├── write_trace_heuristic.py      # Write-trace classification
 │   ├── writeback_reconstruction.py   # Durable snapshot reconstruction
