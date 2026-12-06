@@ -8,6 +8,18 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Recovery state search supports snapshot-before-first-persistent-read boot
+  starts (`state_search.snapshot_start`): captures an emulator snapshot once per
+  campaign or stimulus/setup variant immediately before the first CPU read of
+  persistent memory, then restores that snapshot and overlays each state's
+  persistent image and ECC marks without re-running early ROM/boot
+  initialization. Early-boot reads before the snapshot point refuse snapshot
+  starts and report `earliest_read`; a sampled fraction of boots (`verify_every`,
+  always including the first snapshot boot) is verified against cold boots on
+  boot results, probe output, recovery operations, and final persistent state,
+  falling back automatically to cold boots on any mismatch.
+  `RecoveryTraceTimes.Begin` accepts an optional virtual-time offset so
+  snapshot-started operation traces preserve reset-relative timestamps.
 - Recovery state search supports read-set outcome reuse
   (`state_search.read_set_reuse`): peripherals with complete read observability
   (`NVMemory`, non-XIP `MappedMRAMTracker`, internal `SPINORFlash`, `I2CEEPROM`,

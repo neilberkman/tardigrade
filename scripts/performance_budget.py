@@ -196,6 +196,9 @@ def _state_search_metrics(search: Mapping[str, Any]) -> Dict[str, Any]:
     read_set_report = search.get("read_set_reuse")
     if isinstance(read_set_report, Mapping):
         metrics["read_set_reuse"] = dict(read_set_report)
+    snapshot_report = search.get("snapshot_start")
+    if isinstance(snapshot_report, Mapping):
+        metrics["snapshot_start"] = dict(snapshot_report)
     return metrics
 
 

@@ -178,6 +178,23 @@ def complete_state_search_policy_reason(
                 "recovery_state_search.read_set_reuse.verifications_failed "
                 "must be zero, got {!r}"
             ).format(failed_verifications)
+    snapshot_report = search.get("snapshot_start")
+    if isinstance(snapshot_report, dict):
+        snap_failed = snapshot_report.get("verifications_failed", 0)
+        if (
+            not isinstance(snap_failed, int)
+            or isinstance(snap_failed, bool)
+            or snap_failed < 0
+        ):
+            return (
+                "recovery_state_search.snapshot_start.verifications_failed "
+                "must be a non-negative integer, got {!r}"
+            ).format(snap_failed)
+        if snap_failed > 0 and not bool(snapshot_report.get("fallback_to_cold")):
+            return (
+                "recovery_state_search.snapshot_start recorded verification "
+                "failure without falling back to cold boots"
+            )
 
     for field in (
         "first_cuts_out_of_range",
