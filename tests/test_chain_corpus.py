@@ -342,7 +342,14 @@ def test_first_seed_outcome_is_neither_fixed_nor_regressed(tmp_path, outcome):
     seed_id = base["entries"][0]["id"]
     keys = key_chain(indices=(0, 1))
     result = row(keys, entry=seed_id, outcome=outcome)
-    records = [{"entry_id": seed_id, "status": "replayed", "resolved_keys": keys}]
+    records = [{
+        "entry_id": seed_id,
+        "status": "replayed",
+        "resolved_keys": keys,
+        "resolutions": [
+            {"status": "exact", "observed_key": key} for key in keys
+        ],
+    }]
 
     _, summary = update_corpus(base, [result], records)
 
@@ -382,7 +389,7 @@ def test_publish_refuses_unconfigured_seed_injected_by_delta():
     }]
 
 
-@pytest.mark.parametrize("status", ["not_found", "budget_exhausted", "replayed"])
+@pytest.mark.parametrize("status", ["not_found", "budget_exhausted"])
 def test_partial_replay_does_not_rekey_or_require_resolved_seed(status):
     seed = seed_entry("w[4] -> e[1]")
     base = dict(empty_corpus(), entries=[seed])
@@ -2313,6 +2320,153 @@ def test_publish_refuses_completed_replay_without_final_row():
     for deltas in ([orphan, exploration], [exploration, orphan]):
         with pytest.raises(CorpusPublishRefused, match="matching final replay rows"):
             publish_deltas(base, deltas)
+
+
+@pytest.mark.parametrize(
+    ("resolution_count", "resolved_key_count", "include_prefix_row"),
+    [
+        (1, 1, True),
+        (1, 2, True),
+        (2, 1, True),
+        (2, 0, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {
+            "error_on_regression": True,
+            "error_on_different_failure": True,
+        },
+        {
+            "error_on_regression": True,
+            "error_on_different_failure": True,
+            "error_on_not_found": True,
+            "error_on_deferred": True,
+            "error_on_approximate": True,
+        },
+    ],
+)
+def test_publish_refuses_incomplete_replay_evidence_regardless_of_policy(
+    resolution_count, resolved_key_count, include_prefix_row, policy
+):
+    keys = key_chain(function="pair", indices=(0, 40))
+    entry = corpus_entry(keys)
+    base = dict(empty_corpus(), entries=[entry])
+    original = corpus_text(base)
+    resolutions = [
+        {"status": "exact", "observed_key": key}
+        for key in keys[:resolution_count]
+    ]
+    record = {
+        "entry_id": entry["id"],
+        "status": "replayed",
+        "resolved_keys": keys[:resolved_key_count],
+        "resolutions": resolutions,
+    }
+    rows = (
+        [row(keys[:1], outcome="success", entry=entry["id"])]
+        if include_prefix_row
+        else []
+    )
+
+    with pytest.raises(CorpusPublishRefused) as refused:
+        publish_deltas(base, [make_delta(base, rows, [record])], policy=policy)
+
+    assert refused.value.report["refused"] == [{
+        "rule": "incomplete_replay_evidence",
+        "entry_ids": [entry["id"]],
+        "reason": (
+            "completed replay records require one resolution and resolved "
+            "key for every corpus cut"
+        ),
+    }]
+    assert corpus_text(base) == original
+
+
+def test_complete_replay_does_not_mask_incomplete_duplicate_record():
+    keys = key_chain(function="pair", indices=(0, 40))
+    entry = corpus_entry(keys)
+    base = dict(empty_corpus(), entries=[entry])
+    resolutions = [
+        {"status": "exact", "observed_key": key} for key in keys
+    ]
+    complete = {
+        "entry_id": entry["id"],
+        "status": "replayed",
+        "resolved_keys": keys,
+        "resolutions": resolutions,
+    }
+    incomplete = dict(complete, resolved_keys=keys[:1])
+    replay = row(keys, outcome="success", entry=entry["id"])
+
+    with pytest.raises(CorpusPublishRefused) as refused:
+        publish_deltas(base, [
+            make_delta(base, [replay], [complete]),
+            make_delta(base, [], [incomplete]),
+        ])
+
+    assert refused.value.report["refused"][0]["rule"] == (
+        "incomplete_replay_evidence"
+    )
+
+
+def test_unsharded_update_ignores_nonmatching_row_for_completed_two_cut_replay():
+    keys = key_chain(function="pair", indices=(0, 40))
+    entry = corpus_entry(keys, outcome="fail", ever_passed=False)
+    base = dict(empty_corpus(), entries=[entry])
+    resolutions = [
+        {"status": "exact", "observed_key": key} for key in keys
+    ]
+    record = {
+        "entry_id": entry["id"],
+        "status": "replayed",
+        "resolved_keys": keys,
+        "resolutions": resolutions,
+    }
+    for final_keys in (keys[:1], list(reversed(keys))):
+        invalid_final = row(
+            final_keys, outcome="success", entry=entry["id"]
+        )
+
+        updated, summary = update_corpus(base, [invalid_final], [record])
+
+        assert summary["classifications"] == {}
+        assert len(updated["entries"]) == 1
+        assert updated["entries"][0]["id"] == entry["id"]
+        assert updated["entries"][0]["last_outcome"] == "fail"
+        assert updated["entries"][0]["ever_passed"] is False
+
+
+def test_complete_matching_two_cut_replay_still_rekeys_and_publishes():
+    seed = seed_entry("w[0] -> w[40]")
+    base = dict(empty_corpus(), entries=[seed])
+    keys = key_chain(function="pair", indices=(0, 40))
+    resolutions = [
+        {"status": "exact", "observed_key": key} for key in keys
+    ]
+    record = {
+        "entry_id": seed["id"],
+        "status": "replayed",
+        "resolved_keys": keys,
+        "resolutions": resolutions,
+    }
+    replay = row(keys, outcome="success", entry=seed["id"])
+
+    updated, summary = update_corpus(base, [replay], [record])
+    published, report = publish_deltas(
+        base, [make_delta(base, [replay], [record])]
+    )
+
+    assert published == updated
+    assert summary["classifications"] == {"first_replay": 1}
+    assert report["status"] == "published"
+    assert report["rekeyed_seeds"] == [{
+        "seed_id": seed["id"],
+        "entry_id": entry_id(keys),
+    }]
+    assert updated["entries"][0]["id"] == entry_id(keys)
+    assert updated["entries"][0]["ever_passed"] is True
 
 
 @pytest.mark.parametrize("counterfeit", ["prefix", "not_replay_step"])
