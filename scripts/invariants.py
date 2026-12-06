@@ -1611,8 +1611,10 @@ def _check_reference_atomicity_control(
     raw_control: Any,
     result_dict: Dict[str, Any],
     boot_cycles: Optional[Any] = None,
+    *,
+    is_control: bool = True,
 ) -> None:
-    """Fail closed on opt-in reference assertions for a control row."""
+    """Fail closed on opt-in reference assertions for control and fault rows."""
     if raw_control is None:
         return
     if not isinstance(raw_control, dict) or not raw_control:
@@ -1666,6 +1668,8 @@ def _check_reference_atomicity_control(
             record = _reference_atomicity_control_record(
                 records, phase, "baseline"
             )
+            if not is_control and record.get("fault_injection") is True:
+                continue
             actual = _reference_atomicity_record_state(record, "control baseline")
             label = "baseline" if len(baselines) == 1 else "baseline[{}]".format(index)
             _reference_atomicity_compare_declared_state(actual, expected, label)
@@ -1682,6 +1686,11 @@ def _check_reference_atomicity_control(
         if not isinstance(clean_state, dict):
             raise ValueError(
                 "reference_state_atomicity control clean_state must be a mapping"
+            )
+        if not _reference_atomicity_flatten(clean_state):
+            raise ValueError(
+                "reference_state_atomicity control clean_state must declare at "
+                "least one state leaf"
             )
         observations: List[Tuple[str, Dict[str, Any]]] = []
         if isinstance(records, list):
@@ -1703,31 +1712,32 @@ def _check_reference_atomicity_control(
                             record, "control clean phase {}".format(index)
                         ),
                     ))
-        cycles = boot_cycles if boot_cycles is not None else result_dict.get("boot_cycles")
-        if cycles is not None and not isinstance(cycles, list):
-            raise ValueError(
-                "reference_state_atomicity control clean_state boot_cycles must be a list"
-            )
-        if isinstance(cycles, list):
-            for index, record in enumerate(cycles):
-                observations.append((
-                    "clean_state boot_cycles[{}]".format(index),
-                    _reference_atomicity_record_state(
-                        record, "control boot cycle {}".format(index)
-                    ),
-                ))
-        actual = result.nvm_state
-        if not isinstance(actual, dict):
-            actual = result_dict.get("semantic_state")
-        if not isinstance(actual, dict):
-            raise ValueError(
-                "reference_state_atomicity control clean_state requires semantic_state"
-            )
-        observations.append(("clean_state final", actual))
+        if is_control:
+            cycles = boot_cycles if boot_cycles is not None else result_dict.get("boot_cycles")
+            if cycles is not None and not isinstance(cycles, list):
+                raise ValueError(
+                    "reference_state_atomicity control clean_state boot_cycles must be a list"
+                )
+            if isinstance(cycles, list):
+                for index, record in enumerate(cycles):
+                    observations.append((
+                        "clean_state boot_cycles[{}]".format(index),
+                        _reference_atomicity_record_state(
+                            record, "control boot cycle {}".format(index)
+                        ),
+                    ))
+            actual = result.nvm_state
+            if not isinstance(actual, dict):
+                actual = result_dict.get("semantic_state")
+            if not isinstance(actual, dict):
+                raise ValueError(
+                    "reference_state_atomicity control clean_state requires semantic_state"
+                )
+            observations.append(("clean_state final", actual))
         for label, state in observations:
             _reference_atomicity_compare_declared_state(state, clean_state, label)
 
-    if fault_site is not None:
+    if is_control and fault_site is not None:
         if not isinstance(fault_site, dict):
             raise ValueError(
                 "reference_state_atomicity control fault_site must be a mapping"
@@ -2008,6 +2018,14 @@ def check_reference_state_atomicity(
     if not clean_records:
         raise ValueError(
             "reference_state_atomicity requires a phase without fault injection"
+        )
+    if not is_control:
+        _check_reference_atomicity_control(
+            result,
+            raw_config.get("control"),
+            result_dict,
+            boot_cycles=outcome_cycles,
+            is_control=False,
         )
     before_state = _reference_atomicity_record_state(
         clean_records[-1], "last uncut phase"
