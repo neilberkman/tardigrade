@@ -20,6 +20,14 @@ Where things live in the repository and which workflows run.
 See [MCUboot canary results](zero-day-results.md) for recorded runs of
 `mcuboot-head-zero-day.yml`. The current matrix dispatches eight profiles.
 
+OSS validation entries with a managed `source_checkout` can declare
+`prepare_commands` for workspace initialization that must happen before the
+source repository exists. Preparation runs before the managed detached
+worktree is created; any failed command stops validation without accepting an
+older worktree. Revision resolution and the ordinary build commands run only
+after preparation succeeds. The MCUboot current guard is the sole user of its
+full workspace bootstrap, so the workflow does not invoke it a second time.
+
 ## Repository layout
 
 ```text

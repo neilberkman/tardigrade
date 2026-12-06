@@ -849,6 +849,34 @@ def run_profile(
     source_worktree_ready = False
     source_commit = None
     if source_checkout and source_worktree is not None:
+        if skip_setup:
+            raise RuntimeError(
+                "cannot claim source provenance when setup is skipped for a source_checkout profile"
+            )
+        raw_prepare_commands = source_checkout.get("prepare_commands")
+        prepare_commands = (
+            [] if raw_prepare_commands is None else raw_prepare_commands
+        )
+        if not isinstance(prepare_commands, list) or not all(
+            isinstance(command, str) and command.strip()
+            for command in prepare_commands
+        ):
+            raise ValueError(
+                "source_checkout.prepare_commands must be a list of non-empty strings"
+            )
+        for command in prepare_commands:
+            print("  prepare>> {}".format(command), file=sys.stderr)
+            proc = subprocess.run(
+                ["/bin/bash", "-lc", command],
+                cwd=str(repo_root),
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    "source preparation failed (rc={}): {}".format(
+                        proc.returncode, command
+                    )
+                )
         # Materialize the declared source before any setup/build command can
         # inspect or compile from a different checkout.
         ensure_source_worktree(repo_root, name, source_checkout, source_worktree)
@@ -876,10 +904,6 @@ def run_profile(
             proc = subprocess.run(["/bin/bash", "-lc", cmd], cwd=str(repo_root), check=False)
             if proc.returncode != 0:
                 raise RuntimeError("setup failed (rc={}): {}".format(proc.returncode, cmd))
-    elif source_checkout:
-        raise RuntimeError(
-            "cannot claim source provenance when setup is skipped for a source_checkout profile"
-        )
 
     if source_checkout and source_worktree is not None:
         if not source_worktree_ready:
