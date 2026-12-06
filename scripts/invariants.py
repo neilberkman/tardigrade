@@ -2184,13 +2184,16 @@ def check_reference_state_atomicity(
     raw_first_boot_fault = raw_config.get("first_boot_fault")
     skip_fault_cycle_untouched = False
     fault_record_paths: List[str] = []
+    fault_record_patterns: Dict[str, re.Pattern[str]] = {}
     if raw_first_boot_fault is not None:
         if not isinstance(raw_first_boot_fault, dict):
             raise ValueError(
                 "reference_state_atomicity first_boot_fault must be a mapping"
             )
         unknown = sorted(
-            set(raw_first_boot_fault) - {"skip_untouched", "fault_record_paths"}
+            set(raw_first_boot_fault) - {
+                "skip_untouched", "fault_record_paths", "fault_record_patterns",
+            }
         )
         if unknown:
             raise ValueError(
@@ -2214,6 +2217,38 @@ def check_reference_state_atomicity(
                 "must be a list of paths"
             )
         fault_record_paths = [path.strip() for path in raw_fault_records]
+        raw_fault_patterns = raw_first_boot_fault.get("fault_record_patterns")
+        if raw_fault_patterns is None:
+            raw_fault_patterns = {}
+        if not isinstance(raw_fault_patterns, dict):
+            raise ValueError(
+                "reference_state_atomicity first_boot_fault "
+                "fault_record_patterns must be a mapping"
+            )
+        for raw_path, raw_pattern in raw_fault_patterns.items():
+            path = raw_path.strip() if isinstance(raw_path, str) else ""
+            if path not in fault_record_paths:
+                raise ValueError(
+                    "reference_state_atomicity first_boot_fault pattern path "
+                    "{!r} must also appear in fault_record_paths".format(path)
+                )
+            if path in fault_record_patterns:
+                raise ValueError(
+                    "reference_state_atomicity first_boot_fault pattern repeats "
+                    "path {!r}".format(path)
+                )
+            if not isinstance(raw_pattern, str) or not raw_pattern:
+                raise ValueError(
+                    "reference_state_atomicity first_boot_fault pattern for "
+                    "{!r} must be a non-empty regex".format(path)
+                )
+            try:
+                fault_record_patterns[path] = re.compile(raw_pattern)
+            except re.error as exc:
+                raise ValueError(
+                    "reference_state_atomicity first_boot_fault pattern for "
+                    "{!r} is invalid: {}".format(path, exc)
+                )
     if not isinstance(raw_ignored, list) or not all(
         isinstance(path, str) and path.strip() for path in raw_ignored
     ):
@@ -2508,7 +2543,7 @@ def check_reference_state_atomicity(
     for path in tracked_paths:
         if (
             recovered_first_boot_fault
-            and path in unchanged_paths
+            and violation_category(path) == "untouched"
             and skip_fault_cycle_untouched
             and path not in fault_record_paths
         ):
@@ -2519,8 +2554,19 @@ def check_reference_state_atomicity(
                 cut_state, path, "reference_state_atomicity cut"
             )
             if recovered_first_boot_fault and path in fault_record_paths:
-                phase = "fault_record"
-                fault_record_values[path] = actual
+                before_val = before_flat[path]
+                if type(actual) is type(before_val) and actual == before_val:
+                    phase = "before"
+                else:
+                    pattern = fault_record_patterns.get(path)
+                    if pattern is None or (
+                        isinstance(actual, str)
+                        and pattern.search(actual) is not None
+                    ):
+                        phase = "fault_record"
+                        fault_record_values[path] = actual
+                    else:
+                        phase = "unexpected"
             elif path in append_once_specs:
                 spec = append_once_specs[path]
                 if actual == spec["before"]:
@@ -2562,7 +2608,7 @@ def check_reference_state_atomicity(
             observation["application_count"] = (
                 0 if phase == "before" else 1 if phase == "append_once" else None
             )
-        if recovered_first_boot_fault and path in fault_record_paths:
+        if recovered_first_boot_fault and path in fault_record_values:
             observation["first_boot_fault_record"] = True
         if path in accept_rules:
             observation["accept"] = accept_rules[path]
@@ -2632,9 +2678,13 @@ def check_reference_state_atomicity(
             )
             expected = after_flat[path] if path in changed_paths else before_flat[path]
             repeat_rule = _reference_atomicity_repeat_rule(path, repeat_rules)
-            if recovered_first_boot_fault and path in fault_record_paths:
+            if recovered_first_boot_fault and path in fault_record_values:
                 expected = fault_record_values[path]
-                phase = "fault_record" if actual == expected else "unexpected"
+                phase = (
+                    "fault_record"
+                    if type(actual) is type(expected) and actual == expected
+                    else "unexpected"
+                )
             elif repeat_rule == "append_once":
                 spec = append_once_specs[path]
                 cut_phase = cut_by_path[path]["phase"]
@@ -2684,7 +2734,7 @@ def check_reference_state_atomicity(
             if repeat_rule == "append_once":
                 observation["append_once_delta"] = append_once_specs[path]["delta"]
                 observation["expected"] = expected
-            if recovered_first_boot_fault and path in fault_record_paths:
+            if recovered_first_boot_fault and path in fault_record_values:
                 observation["first_boot_fault_record"] = True
                 observation["expected"] = expected
             if path in accept_rules:
@@ -2822,6 +2872,7 @@ def check_reference_state_atomicity(
         )
     )
     failed_names: List[str] = []
+    failed_name_codes: Dict[str, List[str]] = {}
     for violation, category in zip(
         unique_violations, violation_categories
     ):
@@ -2836,18 +2887,34 @@ def check_reference_state_atomicity(
         name = check_names.get(name_key, "reference_state_atomicity")
         if name not in failed_names:
             failed_names.append(name)
+        code = _reference_atomicity_path_finding_code(
+            category, finding_code, finding_codes
+        )
+        codes = failed_name_codes.setdefault(name, [])
+        if code not in codes:
+            codes.append(code)
+
+    def details_for_name(name: str) -> Dict[str, Any]:
+        emitted = dict(details)
+        codes = failed_name_codes.get(name, [])
+        if len(codes) == 1:
+            emitted["finding_code"] = codes[0]
+        else:
+            emitted.pop("finding_code", None)
+        return emitted
+
     primary = InvariantViolation(
         invariant_name=failed_names[0],
         description=description,
         result=result,
-        details=details,
+        details=details_for_name(failed_names[0]),
     )
     primary.additional_violations = [
         InvariantViolation(
             invariant_name=name,
             description=description,
             result=result,
-            details=details,
+            details=details_for_name(name),
         )
         for name in failed_names[1:]
     ]

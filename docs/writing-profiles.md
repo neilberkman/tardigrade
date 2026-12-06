@@ -2362,6 +2362,8 @@ invariant_config:
     first_boot_fault:
       skip_untouched: true
       fault_record_paths: [crash_log]
+      fault_record_patterns:
+        crash_log: "^fault:"
     control:
       baseline:
         - phase: setup
@@ -2418,12 +2420,16 @@ path and its descendants.
 
 `first_boot_fault` is opt-in handling for a failed cut boot followed by a
 successful repeat. `skip_untouched` avoids requiring unreadable unchanged
-leaves from the failed first cycle, but repeat cycles still verify them against
-the clean reference. Each `fault_record_paths` leaf may take its cycle-0 value
-and must preserve that exact value on every successful repeat. The path must be
-a tracked leaf left unchanged by the clean control. A successful first boot
-does not activate these exceptions. Runner infrastructure failures and timeouts
-never activate them either.
+leaves from the failed first cycle, but does not skip a `verify_only` leaf
+classified as `rewritten`; repeat cycles still verify every path against the
+clean reference. Each `fault_record_paths` leaf may stay at its clean reference
+value or take a cycle-0 fault record and preserve that exact value on every
+successful repeat. Optional `fault_record_patterns` maps those paths to regular
+expressions, rejecting non-string or unrelated modified records before granting
+the cycle-0/cycle-1 exception. Pattern keys must also appear in
+`fault_record_paths`. The path must be a tracked leaf left unchanged by the
+clean control. A successful first boot does not activate these exceptions.
+Runner infrastructure failures and timeouts never activate them either.
 
 The optional `control` mapping makes reference construction fail closed.
 `baseline` accepts one phase assertion or a list of assertions for distinct
@@ -2459,7 +2465,11 @@ records the code selected for its path.
 `check_names` optionally preserves separate failed-check identities for
 `untouched`, `rewritten_cut`, and `rewritten_repeat` failures. When more than
 one class fails in a row, each configured name is emitted as its own invariant
-violation, so exact failed-check matchers and corpus signatures remain usable.
+violation with that class's singular finding code, while the plural
+`finding_codes` union remains on each record for compatibility. Exact
+failed-check matchers, repro bundles, and corpus signatures therefore retain
+both identities. If several classes intentionally share one check name, its
+singular finding remains unset rather than choosing an ambiguous code.
 Unconfigured classes retain the `reference_state_atomicity` name.
 
 Unexpected probe leaves default to `untouched`. `extra_path_categories` can

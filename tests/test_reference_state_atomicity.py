@@ -27,9 +27,11 @@ from profile_loader import (  # noqa: E402
     _parse_known_findings,
 )
 from result_checks import (  # noqa: E402
+    _evaluate_invariants,
     _invariant_finding_codes,
     annotate_result_checks,
 )
+from repro_bundle_checks import invariant_failures  # noqa: E402
 from repro_bundle_export import _row_inputs  # noqa: E402
 
 
@@ -564,6 +566,183 @@ def test_recovered_first_boot_fault_preserves_declared_record() -> None:
         cycles,
         _recovered_fault_config(),
         boot_outcome="hard_fault",
+    )
+
+
+def test_recovered_first_boot_fault_still_checks_rewritten_verify_only_leaf() -> None:
+    before = {
+        "store": {"payload": "old", "payload_valid": True},
+        "crash_log": "",
+    }
+    after = {
+        "store": {"payload": "new", "payload_valid": True},
+        "crash_log": "",
+    }
+    cycles = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "semantic_state": {
+                "store": {"payload_valid": False},
+                "crash_log": "fault: ECC",
+            },
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "semantic_state": {
+                "store": {"payload": "new", "payload_valid": True},
+                "crash_log": "fault: ECC",
+            },
+        },
+    ]
+    config = {
+        "verify_only": {"store.payload": {
+            "check": "store.payload_valid",
+            "category": "rewritten",
+            "valid_values": [True],
+        }},
+        "finding_codes": {"rewritten": "REWRITTEN_LOSS"},
+        "check_names": {"rewritten_cut": "updated_item_atomic"},
+        "first_boot_fault": {
+            "skip_untouched": True,
+            "fault_record_paths": ["crash_log"],
+            "fault_record_patterns": {"crash_log": "^fault:"},
+        },
+    }
+
+    with pytest.raises(InvariantViolation) as raised:
+        _check_custom_reference(
+            before, after, cycles, config, boot_outcome="hard_fault"
+        )
+
+    assert raised.value.invariant_name == "updated_item_atomic"
+    assert raised.value.details["finding_code"] == "REWRITTEN_LOSS"
+    assert raised.value.details["violations"][0]["path"] == (
+        "store.payload_valid"
+    )
+
+
+@pytest.mark.parametrize("record", ["assert: overflow", 17])
+def test_recovered_first_boot_fault_record_must_match_declared_pattern(record) -> None:
+    before = {"crash_log": "", "counter": 7}
+    cycles = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "semantic_state": {"crash_log": record},
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "semantic_state": {"crash_log": record, "counter": 7},
+        },
+    ]
+    config = {
+        "first_boot_fault": {
+            "skip_untouched": True,
+            "fault_record_paths": ["crash_log"],
+            "fault_record_patterns": {"crash_log": "^fault:"},
+        },
+    }
+
+    with pytest.raises(InvariantViolation) as raised:
+        _check_custom_reference(
+            before, before, cycles, config, boot_outcome="hard_fault"
+        )
+    violations = raised.value.details["violations"]
+    assert [(item["stage"], item["path"]) for item in violations] == [
+        ("cut", "crash_log"),
+        ("repeat", "crash_log"),
+    ]
+
+
+def test_recovered_first_boot_fault_pattern_accepts_matching_and_clean_records() -> None:
+    before = {"crash_log": "", "counter": 7}
+    config = {
+        "first_boot_fault": {
+            "skip_untouched": True,
+            "fault_record_paths": ["crash_log"],
+            "fault_record_patterns": {"crash_log": "^fault:"},
+        },
+    }
+    for record in ("fault: ECC", ""):
+        cycles = [
+            {
+                "cycle": 0,
+                "boot_outcome": "hard_fault",
+                "semantic_state": {"crash_log": record},
+            },
+            {
+                "cycle": 1,
+                "boot_outcome": "success",
+                "semantic_state": {"crash_log": record, "counter": 7},
+            },
+        ]
+        _check_custom_reference(
+            before, before, cycles, config, boot_outcome="hard_fault"
+        )
+
+    # Staying clean on cycle 0 does not authorize mutating the path on cycle 1.
+    late_write_cycles = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "semantic_state": {"crash_log": ""},
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "semantic_state": {"crash_log": "fault: ECC", "counter": 7},
+        },
+    ]
+    with pytest.raises(InvariantViolation) as raised:
+        _check_custom_reference(
+            before, before, late_write_cycles, config, boot_outcome="hard_fault"
+        )
+    assert [(item["stage"], item["path"]) for item in raised.value.details["violations"]] == [
+        ("repeat", "crash_log"),
+    ]
+
+
+def test_recovered_first_boot_fault_still_skips_untouched_verify_only_on_cycle0() -> None:
+    before = {
+        "store": {"payload": "old", "payload_valid": True},
+        "crash_log": "",
+    }
+    cycles = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "semantic_state": {
+                "store": {"payload_valid": False},
+                "crash_log": "fault: ECC",
+            },
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "semantic_state": {
+                "store": {"payload": "old", "payload_valid": True},
+                "crash_log": "fault: ECC",
+            },
+        },
+    ]
+    config = {
+        "verify_only": {"store.payload": {
+            "check": "store.payload_valid",
+            "category": "untouched",
+            "valid_values": [True],
+        }},
+        "first_boot_fault": {
+            "skip_untouched": True,
+            "fault_record_paths": ["crash_log"],
+            "fault_record_patterns": {"crash_log": "^fault:"},
+        },
+    }
+
+    _check_custom_reference(
+        before, before, cycles, config, boot_outcome="hard_fault"
     )
 
 
@@ -1550,6 +1729,122 @@ def test_category_check_names_preserve_legacy_failed_check_identities() -> None:
     ]
 
 
+def test_split_category_violations_carry_their_own_finding_codes() -> None:
+    before = {
+        "store": {"payload": "old", "payload_valid": True},
+        "preserved": 7,
+    }
+    after = {
+        "store": {"payload": "new", "payload_valid": True},
+        "preserved": 7,
+    }
+    cut = {
+        "store": {"payload": "torn", "payload_valid": False},
+        "preserved": 8,
+    }
+    cycles = [{"cycle": 0, "boot_outcome": "success", "semantic_state": cut}]
+    config = {
+        "verify_only": {"store.payload": {
+            "check": "store.payload_valid",
+            "category": "rewritten",
+        }},
+        "finding_codes": {
+            "untouched": "UNTOUCHED_LOSS",
+            "rewritten": "REWRITTEN_LOSS",
+        },
+        "check_names": {
+            "untouched": "preserved_items_intact",
+            "rewritten_cut": "updated_item_atomic",
+        },
+    }
+    result = {
+        "fault_at": 3,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "semantic_state": cut,
+        "boot_cycles": cycles,
+        "update_sequence": {"phase_records": [
+            {
+                "phase_name": "prepare",
+                "fault_injection": False,
+                "semantic_state": before,
+            },
+            {
+                "phase_name": "operation",
+                "fault_injection": True,
+                "semantic_state": cut,
+            },
+        ]},
+    }
+    profile = SimpleNamespace(
+        invariants=["reference_state_atomicity"],
+        invariant_config={"reference_state_atomicity": config},
+        invariant_providers=[],
+        resolve_path=lambda _root, path: path,
+        success_criteria=SimpleNamespace(boot_register_values=None),
+        memory=SimpleNamespace(slots={}, write_granularity=4),
+        ownership_plan=None,
+    )
+
+    violations = _evaluate_invariants(
+        result, profile, control_state=after
+    )
+
+    assert [(item["name"], item["finding"]) for item in violations] == [
+        ("preserved_items_intact", "UNTOUCHED_LOSS"),
+        ("updated_item_atomic", "REWRITTEN_LOSS"),
+    ]
+    assert all(
+        item["details"]["finding_codes"]
+        == ["UNTOUCHED_LOSS", "REWRITTEN_LOSS"]
+        for item in violations
+    )
+    failures = invariant_failures(violations)
+    assert [item["finding"] for item in failures] == [
+        "UNTOUCHED_LOSS", "REWRITTEN_LOSS",
+    ]
+    signature = result_signature({
+        "boot_outcome": "success",
+        "invariant_violations": violations,
+    })
+    assert signature["finding_codes"] == [
+        "REWRITTEN_LOSS", "UNTOUCHED_LOSS",
+    ]
+
+
+def test_same_check_name_does_not_choose_an_ambiguous_finding_code() -> None:
+    before = {"rewritten": 0, "untouched": 1}
+    after = {"rewritten": 2, "untouched": 1}
+    cut = {"rewritten": 1, "untouched": 3}
+    config = {
+        "finding_codes": {
+            "untouched": "UNTOUCHED_LOSS",
+            "rewritten": "REWRITTEN_LOSS",
+        },
+        "check_names": {
+            "untouched": "atomic_state",
+            "rewritten_cut": "atomic_state",
+        },
+    }
+    cycles = [{"semantic_state": cut}]
+    result_dict = _result_dict(cut, cycles)
+    result_dict["update_sequence"]["phase_records"][-2]["semantic_state"] = before
+    violations = run_invariants(
+        _fault_result(cut),
+        [check_reference_state_atomicity],
+        invariant_config={"reference_state_atomicity": config},
+        result_dict=result_dict,
+        boot_cycles=cycles,
+        control_state=after,
+    )
+
+    assert len(violations) == 1
+    assert violations[0].details["finding_codes"] == [
+        "UNTOUCHED_LOSS", "REWRITTEN_LOSS",
+    ]
+    assert "finding_code" not in violations[0].details
+
+
 @pytest.mark.parametrize("rule", ["config", "config.*_error"])
 def test_extra_leaf_rule_can_attribute_written_group_evidence(rule) -> None:
     before = {"config": {"alpha": 1}}
@@ -1794,6 +2089,7 @@ def test_cycle_and_control_configuration_is_validated() -> None:
             "first_boot_fault": {
                 "skip_untouched": True,
                 "fault_record_paths": ["crash_log"],
+                "fault_record_patterns": {"crash_log": "^fault:"},
             },
             **_control_config(),
         },
@@ -1815,6 +2111,14 @@ def test_cycle_and_control_configuration_is_validated() -> None:
         {"repeat": {"queue": "append_twice"}},
         {"first_boot_fault": {"skip_untouched": "yes"}},
         {"first_boot_fault": {"fault_record_paths": [""]}},
+        {"first_boot_fault": {
+            "fault_record_paths": ["crash_log"],
+            "fault_record_patterns": {"other": "^fault:"},
+        }},
+        {"first_boot_fault": {
+            "fault_record_paths": ["crash_log"],
+            "fault_record_patterns": {"crash_log": "["},
+        }},
         {"forbidden_reference_paths": [""]},
         {"control": {}},
         {"control": {"baseline": []}},

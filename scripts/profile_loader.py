@@ -12202,7 +12202,9 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
         if not isinstance(first_boot_fault, dict):
             raise ProfileError("{}: expected mapping".format(first_context))
         unknown = sorted(
-            set(first_boot_fault) - {"skip_untouched", "fault_record_paths"}
+            set(first_boot_fault) - {
+                "skip_untouched", "fault_record_paths", "fault_record_patterns",
+            }
         )
         if unknown:
             raise ProfileError(
@@ -12214,10 +12216,46 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
             raise ProfileError(
                 "{}.skip_untouched: expected boolean".format(first_context)
             )
-        _reference_atomicity_path_list(
+        fault_record_paths = _reference_atomicity_path_list(
             first_boot_fault.get("fault_record_paths"),
             first_context + ".fault_record_paths",
         )
+        fault_record_patterns = first_boot_fault.get(
+            "fault_record_patterns", {}
+        )
+        if not isinstance(fault_record_patterns, dict):
+            raise ProfileError(
+                "{}.fault_record_patterns: expected mapping".format(first_context)
+            )
+        seen_pattern_paths = set()
+        for path, pattern in fault_record_patterns.items():
+            if not isinstance(path, str) or path.strip() not in fault_record_paths:
+                raise ProfileError(
+                    "{}.fault_record_patterns: keys must appear in "
+                    "fault_record_paths".format(first_context)
+                )
+            normalized_path = path.strip()
+            if normalized_path in seen_pattern_paths:
+                raise ProfileError(
+                    "{}.fault_record_patterns: duplicate path {!r}".format(
+                        first_context, normalized_path
+                    )
+                )
+            seen_pattern_paths.add(normalized_path)
+            if not isinstance(pattern, str) or not pattern:
+                raise ProfileError(
+                    "{}.fault_record_patterns.{}: expected non-empty regex".format(
+                        first_context, path
+                    )
+                )
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ProfileError(
+                    "{}.fault_record_patterns.{}: invalid regex: {}".format(
+                        first_context, path, exc
+                    )
+                )
     control = raw.get("control")
     if control is not None:
         control_context = context + ".control"
