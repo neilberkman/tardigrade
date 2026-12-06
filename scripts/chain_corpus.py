@@ -821,6 +821,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     details = []
     completed_updates: Dict[str, List[Dict[str, Any]]] = {}
     rekeyed_sources: set[str] = set()
+    retained_replay_row_ids: set[int] = set()
     for record in replay_records:
         entry_id_value = str(record.get("entry_id") or "")
         committed_entry = committed_active.get(entry_id_value)
@@ -880,6 +881,34 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             # not permission to silently move protected history to new keys.
             resolved_keys = None
             target_id = entry_id_value
+        retained_original_keys = (
+            bool(resolutions)
+            and not all_exact
+            and target_id == entry_id_value
+        )
+        if retained_original_keys:
+            # An approximate replay describes a substitute operation, not the
+            # committed chain. Keep the resolution as diagnostic evidence but
+            # do not let the substitute poison the original chain's outcome,
+            # signature, or pass/failure history.
+            entry = copy.deepcopy(committed_entry)
+            entry["last_resolution"] = resolutions
+            if committed_is_protected:
+                entry[_SIZE_PROTECTED] = True
+            retained_replay_row_ids.add(id(row))
+            completed_updates.setdefault(target_id, []).append(entry)
+            classification = "approximate_replay"
+            classifications[classification] = classifications.get(
+                classification, 0
+            ) + 1
+            details.append({
+                "entry_id": entry_id_value,
+                "classification": classification,
+                "previous_outcome": record.get("previous_outcome"),
+                "current_outcome": outcome,
+                "resolutions": resolutions,
+            })
+            continue
         recorded_entry = (
             committed_active.get(target_id) or retired_history.get(target_id)
         )
@@ -973,7 +1002,10 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         )
         active[target_id] = winner
 
-    for candidate in discovery_candidates(rows, expected_outcome):
+    discovery_rows = [
+        row for row in rows if id(row) not in retained_replay_row_ids
+    ]
+    for candidate in discovery_candidates(discovery_rows, expected_outcome):
         previous = active.get(candidate["id"])
         if previous is None:
             active[candidate["id"]] = candidate
@@ -1690,6 +1722,71 @@ def publish_deltas(
         })
 
     selected_replay_records = _selected_replay_records(deltas)
+    base_cut_counts = _entry_cut_counts(base.get("entries") or ())
+    final_replay_rows: Dict[str, List[Dict[str, str]]] = {}
+    for delta in deltas:
+        expected = str(delta.get("expected_outcome") or "success")
+        for row in delta.get("rows") or ():
+            if not isinstance(row, Mapping) or row.get("corpus_replay_step") is not True:
+                continue
+            replay = row.get("corpus_replay")
+            if not isinstance(replay, Mapping) or replay.get("final") is not True:
+                continue
+            final_replay_rows.setdefault(
+                str(replay.get("entry_id") or ""), []
+            ).append({
+                "keys": canonical(_keys_from_row(row)),
+                "result": canonical({
+                    "outcome": result_outcome(row, expected),
+                    "signature": result_signature(row, expected),
+                }),
+            })
+    conflicting_final_entry_ids = sorted(
+        entry_id_value
+        for entry_id_value, evidence in final_replay_rows.items()
+        if len({(item["keys"], item["result"]) for item in evidence}) > 1
+    )
+    if conflicting_final_entry_ids:
+        raise CorpusPublishRefused({
+            "status": "refused",
+            "added": [],
+            "retired": [],
+            "kept": [entry["id"] for entry in base["entries"]],
+            "refused": [{
+                "rule": "conflicting_final_replay_rows",
+                "entry_ids": conflicting_final_entry_ids,
+                "reason": "completed replay rows disagree for the same corpus entry",
+            }],
+        })
+    orphan_replay_entry_ids = sorted(
+        entry_id_value
+        for record in selected_replay_records
+        if record.get("status") == "replayed"
+        for entry_id_value in [str(record.get("entry_id") or "")]
+        for expected_keys in [
+            _completed_replay_keys(
+                record, base_cut_counts.get(entry_id_value),
+            )
+        ]
+        if expected_keys is not None
+        and canonical(expected_keys) not in {
+            item["keys"] for item in final_replay_rows.get(entry_id_value, ())
+        }
+    )
+    if orphan_replay_entry_ids:
+        raise CorpusPublishRefused({
+            "status": "refused",
+            "added": [],
+            "retired": [],
+            "kept": [entry["id"] for entry in base["entries"]],
+            "refused": [{
+                "rule": "missing_final_replay_row",
+                "entry_ids": orphan_replay_entry_ids,
+                "reason": (
+                    "completed replay records require matching final replay rows"
+                ),
+            }],
+        })
     listed_entry_ids = {
         str(record.get("entry_id") or "")
         for record in selected_replay_records

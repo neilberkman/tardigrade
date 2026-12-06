@@ -3111,6 +3111,7 @@ _base_phase_context = {
         'approved_image_running': approved_image_running_config,
         'otadata_expect': {},
         'otadata_expect_scope': success_otadata_expect_scope,
+        'terminal_after_reset': bool(success_terminal_after_reset),
         'allow_fault_after_success': bool(success_allow_fault_after_success),
         'success_checks': success_checks_config,
     },
@@ -3126,6 +3127,7 @@ def _apply_phase_context(phase=None):
     global previous_image_sha256
     global expected_image_name, allowed_image_hashes, approved_image_running_config
     global success_otadata_expect, success_otadata_expect_scope
+    global success_terminal_after_reset
     global success_allow_fault_after_success
     global success_checks_config, success_checks_parse_error
     global setup_args, declarative_stimulus_frames
@@ -3222,6 +3224,12 @@ def _apply_phase_context(phase=None):
     ).strip().lower()
     if success_otadata_expect_scope not in ('always', 'control'):
         success_otadata_expect_scope = 'always'
+    success_terminal_after_reset = bool(
+        criteria.get(
+            'terminal_after_reset',
+            _base_phase_context['success_criteria']['terminal_after_reset'],
+        )
+    )
     success_allow_fault_after_success = bool(
         criteria.get(
             'allow_fault_after_success',
@@ -14586,7 +14594,11 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 pc_handoff_indirect_branches.append(observation)
             return False
 
-    if terminal_after_reset or approved_dwell_state is not None:
+    if (
+        terminal_after_reset
+        or approved_dwell_state is not None
+        or bool(globals().get('firmware_reset_symbol', ''))
+    ):
         if machine_ref is not None and hasattr(machine_ref, 'MachineReset'):
             try:
                 try:
@@ -25850,6 +25862,27 @@ def _write_state_search_json(path, payload):
             os.unlink(temporary)
 
 
+def _state_search_mismatch_results(explorer, mismatch, preflight=None):
+    """Keep completed corpus replays when exploration aborts on a mismatch."""
+    completed_replays = [
+        dict(result)
+        for result in getattr(explorer, 'results', ())
+        if isinstance(result, dict)
+        and result.get('corpus_replay_step') is True
+        and isinstance(result.get('corpus_replay'), dict)
+        and result['corpus_replay'].get('final') is True
+    ]
+    row = mismatch.result()
+    row['recovery_state_search_summary'] = dict(
+        explorer.summary,
+        complete=False,
+        stopped_reason=mismatch.kind,
+    )
+    if preflight:
+        row['determinism_preflight'] = preflight
+    return completed_replays + [row]
+
+
 def run_recovery_state_search():
     _state_search_preflight()
     calibration_operations, total_writes, total_erases = (
@@ -26196,11 +26229,7 @@ def run_recovery_state_search():
     try:
         results, summary = explorer.run(save_progress, preflight_exhausted)
     except RecoveryTraceMismatch as exc:
-        row = exc.result()
-        row['recovery_state_search_summary'] = dict(explorer.summary, complete=False, stopped_reason=exc.kind)
-        if preflight:
-            row['determinism_preflight'] = preflight
-        return [row]
+        return _state_search_mismatch_results(explorer, exc, preflight)
     if preflight:
         summary['determinism_preflight'] = preflight
     if coverage_selection is not None:

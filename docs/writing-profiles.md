@@ -2336,6 +2336,8 @@ invariant_config:
       untouched: UNTOUCHED_RECORD_LOST
     accept:
       records.generation: written
+    verify_only:
+      records.payload: records.checksum_valid
     repeat:
       log.entries: append_only
       faults.last: any
@@ -2347,6 +2349,13 @@ all `after`. `tolerated` accepts additional values for individual paths;
 `tolerated_states` declares an intentional coherent mixture and must name
 every changed path, using `$before`, `$after`, or a literal value. An `ignore`
 entry excludes that path and its descendants.
+
+`verify_only` maps a mutable container to a boolean integrity leaf. Descendant
+values may change without being compared literally, while the named integrity
+leaf must still match its valid reference value on the cut and repeat boots.
+This is useful for checksummed payloads whose contents are allowed to change
+but whose checksum must remain valid. The verification leaf cannot be ignored,
+tolerated, or covered by a non-exact repeat rule.
 
 Every subsequent judged boot is a repeat: changed paths must equal `after`,
 and unchanged paths must equal their common reference value. A `must_change`
@@ -4738,12 +4747,10 @@ a non-null expected value is lost, and every other difference is changed.
 groups can instead be placed directly under `details.after_cut` and
 `details.after_repeat`.
 
-`reference_state_atomicity` evidence is supported directly as well:
-`cut_observations` supplies the `after_cut` paths, `repeat_observations`
-supplies `after_repeat`, and accepted written values from those observations
-are available to `written_path_values`. Its `violations` list is also scanned
-for stage-specific path evidence. Custom invariants continue to use the
-convention above.
+`reference_state_atomicity` evidence is supported directly as well. Only its
+violating cut and repeat paths supply matcher evidence; passing observations
+are intentionally omitted. Violating rewritten paths also supply
+`written_path_values`. Custom invariants continue to use the convention above.
 
 Counts are by `state_identity`, so multiple cut points that reach the same
 persistent bytes count once. Every result row assigned to that identity must

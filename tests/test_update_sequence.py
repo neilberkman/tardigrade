@@ -20,6 +20,7 @@ import sys
 sys.path.insert(0, str(SCRIPTS))
 
 from profile_loader import ProfileError, load_profile  # noqa: E402
+from export_repro import _recovery_success_context  # noqa: E402
 from sweep import validate_runtime_fault_mode_compat  # noqa: E402
 
 
@@ -82,6 +83,7 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
                       vtor_in_slot: exec
                       image_hash: true
                       expected_image: staging
+                      terminal_after_reset: false
                     boot_cycles: 2
                     boot_cycle_hook: {hook}
                     fault_injection: false
@@ -92,8 +94,8 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
                       - {{ address: 0x10003FF0, u32: 0x87654321 }}
                     success_criteria:
                       vtor_in_slot: exec
-                      image_hash: true
-                      expected_image: staging
+                      image_hash: false
+                      terminal_after_reset: true
                     boot_cycles: 3
                     fault_injection: true
                     fault_types: [power_loss, bit_corruption]
@@ -109,6 +111,10 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
             self.assertEqual(profile.fault_sweep.fault_types, ["power_loss", "bit_corruption"])
             self.assertEqual(profile.images["exec"], str(v2))
             self.assertEqual(profile.images["staging"], str(v3))
+            recovery_criteria, recovery_images = _recovery_success_context(profile)
+            self.assertFalse(recovery_criteria.has_image_scoped_checks)
+            self.assertTrue(recovery_criteria.terminal_after_reset)
+            self.assertEqual(recovery_images["staging"], str(v3))
 
             robot_vars = profile.robot_vars(ROOT)
             seq_var = next(v for v in robot_vars if v.startswith("UPDATE_SEQUENCE_FILE:"))
@@ -122,6 +128,12 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
             self.assertEqual(payload["phases"][1]["start_images"]["staging"], str(v3))
             self.assertEqual(payload["phases"][1]["fault_types"], ["power_loss", "bit_corruption"])
             self.assertEqual(payload["phases"][0]["boot_cycle_hook"], str(hook))
+            self.assertFalse(
+                payload["phases"][0]["success_criteria"]["terminal_after_reset"]
+            )
+            self.assertTrue(
+                payload["phases"][1]["success_criteria"]["terminal_after_reset"]
+            )
 
     def test_update_sequence_requires_single_fault_phase(self) -> None:
         with tempfile.TemporaryDirectory() as td:

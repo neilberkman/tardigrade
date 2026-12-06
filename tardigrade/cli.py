@@ -139,6 +139,10 @@ def _corpus_profile_settings(profile_path: Path):
         "replay_shard": corpus.replay_shard,
         "shard_count": int(search.shard_count),
         "policy": {
+            "error_on_regression": bool(corpus.error_on_regression),
+            "error_on_different_failure": bool(
+                corpus.error_on_different_failure
+            ),
             "error_on_not_found": bool(corpus.error_on_not_found),
             "error_on_deferred": bool(corpus.error_on_deferred),
             "error_on_approximate": bool(corpus.error_on_approximate),

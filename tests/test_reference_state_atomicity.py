@@ -20,7 +20,11 @@ from invariants import (  # noqa: E402
     resolve_invariants,
     run_invariants,
 )
-from profile_loader import ProfileError, _parse_invariant_config  # noqa: E402
+from profile_loader import (  # noqa: E402
+    ProfileError,
+    _parse_invariant_config,
+    _parse_known_findings,
+)
 from result_checks import (  # noqa: E402
     _invariant_finding_codes,
     annotate_result_checks,
@@ -413,6 +417,250 @@ def test_repeat_rule_for_unknown_path_is_evaluation_error() -> None:
     assert "repeat path 'missing'" in violations[0].description
 
 
+def test_non_successful_final_boot_skips_reference_judgment() -> None:
+    result_dict = _result_dict(BEFORE)
+    result_dict["final_boot_outcome"] = "hard_fault"
+    result_dict["update_sequence"] = {}
+
+    check_reference_state_atomicity(
+        _fault_result(BEFORE),
+        invariant_config=CONFIG,
+        result_dict=result_dict,
+        control_state=AFTER,
+    )
+
+
+def test_unexpected_probe_leaf_is_a_violation() -> None:
+    cut = {**BEFORE, "orphan": {"value": 9}}
+
+    with pytest.raises(InvariantViolation) as raised:
+        _check(cut)
+
+    orphan = next(
+        item for item in raised.value.details["violations"]
+        if item["path"] == "orphan.value"
+    )
+    assert orphan["stage"] == "cut"
+    assert raised.value.details["after_cut"][0]["disposition"] == "changed"
+
+
+def test_verify_only_allows_content_change_but_enforces_integrity_leaf() -> None:
+    before = {
+        "store": {"blob": {"digest": "old", "checksum_valid": True}},
+    }
+    after = {
+        "store": {"blob": {"digest": "new", "checksum_valid": True}},
+    }
+    config = {
+        "reference_state_atomicity": {
+            "verify_only": {
+                "store.blob": "store.blob.checksum_valid",
+            },
+        },
+    }
+    valid = {
+        "store": {"blob": {"digest": "third", "checksum_valid": True}},
+    }
+    result_dict = _result_dict(valid)
+    result_dict["update_sequence"]["phase_records"][-2]["semantic_state"] = before
+
+    check_reference_state_atomicity(
+        _fault_result(valid),
+        invariant_config=config,
+        result_dict=result_dict,
+        control_state=after,
+    )
+
+    invalid = {
+        "store": {"blob": {"digest": "third", "checksum_valid": False}},
+    }
+    invalid_result = _result_dict(invalid)
+    invalid_result["update_sequence"]["phase_records"][-2]["semantic_state"] = before
+    with pytest.raises(InvariantViolation) as raised:
+        check_reference_state_atomicity(
+            _fault_result(invalid),
+            invariant_config=config,
+            result_dict=invalid_result,
+            control_state=after,
+        )
+    assert raised.value.details["violations"][0]["path"] == (
+        "store.blob.checksum_valid"
+    )
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [
+        {"ignore": ["store"]},
+        {"tolerated": {"store.blob.checksum_valid": [False]}},
+        {"repeat": {"store.blob": "any"}},
+    ],
+)
+def test_verify_only_rejects_rules_that_bypass_integrity_leaf(exception) -> None:
+    atomicity = {
+        "verify_only": {
+            "store.blob": "store.blob.checksum_valid",
+        },
+        **exception,
+    }
+
+    with pytest.raises(ProfileError, match="verification path"):
+        _parse_invariant_config({"reference_state_atomicity": atomicity})
+
+
+def test_conflicting_rewritten_values_across_repeat_cycles_do_not_match() -> None:
+    before = {"config": {"alpha": 1}}
+    after = {"config": {"alpha": 2}}
+    cut = {"config": {"alpha": 1}}
+    cycles = [
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": cut},
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "semantic_state": {"config": {"alpha": 3}},
+        },
+        {
+            "cycle": 2,
+            "boot_outcome": "success",
+            "semantic_state": {"config": {"alpha": 4}},
+        },
+    ]
+    result_dict = {
+        "final_boot_outcome": "success",
+        "boot_cycles": cycles,
+        "update_sequence": {
+            "phase_records": [
+                {
+                    "phase_name": "prepare",
+                    "fault_injection": False,
+                    "semantic_state": before,
+                },
+                {
+                    "phase_name": "campaign",
+                    "fault_injection": True,
+                    "semantic_state": cut,
+                },
+            ],
+        },
+    }
+
+    with pytest.raises(InvariantViolation) as raised:
+        check_reference_state_atomicity(
+            _fault_result(cut),
+            invariant_config={"reference_state_atomicity": {}},
+            result_dict=result_dict,
+            boot_cycles=cycles,
+            control_state=after,
+        )
+
+    values = raised.value.details["written_path_values"]["after_repeat"]
+    assert values == [
+        {"path": "config.alpha", "actual": 3, "cycle": 1},
+        {"path": "config.alpha", "actual": 4, "cycle": 2},
+    ]
+    row = {
+        "point_id": "atomic",
+        "state_identity": "atomic-repeat-conflict",
+        "finding_codes": ["REFERENCE_STATE_ATOMICITY_VIOLATION"],
+        "invariant_violations": [{
+            "name": "reference_state_atomicity",
+            "details": raised.value.details,
+        }],
+    }
+    known = _parse_known_findings({
+        "atomic": {
+            "written_path_values": {
+                "after_cut": {},
+                "after_repeat": {"config.alpha": 4},
+            },
+        },
+    })
+
+    summary = summarize_known_findings(
+        [row],
+        [{"point_id": "atomic", "state_identity": "atomic-repeat-conflict"}],
+        known,
+    )
+    assert summary["counts"] == {"atomic": 0}
+    assert summary["unclassified"] == 1
+
+
+def test_known_matcher_separates_untouched_and_rewritten_violation_evidence() -> None:
+    before = {"config": {"alpha": 1, "beta": "v1", "gamma": "v2"}}
+    after = {"config": {"alpha": 2, "beta": "v1", "gamma": "v2"}}
+    cut = {"config": {"alpha": "absent", "beta": "absent", "gamma": "v2"}}
+    repeat = {"config": {"alpha": 2, "beta": "absent", "gamma": "v2"}}
+    cycles = [
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": cut},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": repeat},
+    ]
+    result_dict = {
+        "final_boot_outcome": "success",
+        "boot_cycles": cycles,
+        "update_sequence": {
+            "phase_records": [
+                {
+                    "phase_name": "prepare",
+                    "fault_injection": False,
+                    "semantic_state": before,
+                },
+                {
+                    "phase_name": "campaign",
+                    "fault_injection": True,
+                    "semantic_state": cut,
+                },
+            ],
+        },
+    }
+
+    with pytest.raises(InvariantViolation) as raised:
+        check_reference_state_atomicity(
+            _fault_result(cut),
+            invariant_config={"reference_state_atomicity": {}},
+            result_dict=result_dict,
+            boot_cycles=cycles,
+            control_state=after,
+        )
+
+    details = raised.value.details
+    assert details["written_path_values"] == {
+        "after_cut": {"config.alpha": "absent"}
+    }
+    row = {
+        "point_id": "atomic",
+        "state_identity": "atomic-state",
+        "finding_codes": ["REFERENCE_STATE_ATOMICITY_VIOLATION"],
+        "invariant_violations": [{
+            "name": "reference_state_atomicity", "details": details
+        }],
+    }
+    known = _parse_known_findings({
+        "atomic": {
+            "exactly_finding_codes": ["REFERENCE_STATE_ATOMICITY_VIOLATION"],
+            "paths_after_cut": {
+                "unchanged": {},
+                "lost": {},
+                "changed": {"config.beta": "absent"},
+            },
+            "paths_after_repeat": {
+                "unchanged": {},
+                "lost": {},
+                "changed": {"config.beta": "absent"},
+            },
+            "written_path_values": {
+                "after_cut": {"config.alpha": "absent"},
+                "after_repeat": {},
+            },
+        },
+    })
+
+    summary = summarize_known_findings(
+        [row], [{"point_id": "atomic", "state_identity": "atomic-state"}], known
+    )
+    assert summary["counts"] == {"atomic": 1}
+    assert summary["unclassified"] == 0
+
+
 def test_absent_configuration_is_a_noop_and_config_is_validated() -> None:
     check_reference_state_atomicity(
         _fault_result({"anything": "goes"}), invariant_config={}, result_dict={}
@@ -425,6 +673,7 @@ def test_absent_configuration_is_a_noop_and_config_is_validated() -> None:
                 "untouched": "UNTOUCHED",
             },
             "accept": {"commit.a": "written"},
+            "verify_only": {"commit": "commit.checksum_valid"},
         }
     }
     assert _parse_invariant_config(extended) == extended

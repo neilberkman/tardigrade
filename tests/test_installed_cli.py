@@ -357,7 +357,7 @@ def test_wheel_contains_runtime_and_demo_outside_checkout(tmp_path):
 import sys
 from pathlib import Path
 checkout = Path(sys.argv[2]).resolve()
-sys.path[:] = [p for p in sys.path if not (p and Path(p).resolve().is_relative_to(checkout))]
+sys.path[:] = [p for p in sys.path if not (p and Path(p).resolve() == checkout)]
 sys.path.insert(0, sys.argv[1])
 from tardigrade.cli import PACKAGE, RUNTIME, main
 assert PACKAGE == Path(sys.argv[1]) / 'tardigrade'

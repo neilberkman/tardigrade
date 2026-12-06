@@ -2276,6 +2276,14 @@ def _fallback_auto_volatile_regions(memory: Any) -> list[dict[str, Any]]:
     return resolved
 
 
+def _recovery_success_context(profile: ProfileConfig) -> tuple[Any, Mapping[str, Any]]:
+    """Select criteria and starting images from the faulted recovery phase."""
+    faulted_phase = profile.faulted_update_phase
+    if faulted_phase is not None:
+        return faulted_phase.success_criteria, faulted_phase.start_images
+    return profile.success_criteria, profile.images
+
+
 def _build_recovery_config_dict(
     target: DebugTarget,
     state: ReconstructedState,
@@ -2285,13 +2293,8 @@ def _build_recovery_config_dict(
     """Return (recovery_config_dict, final_state_bytes, scrubbed_code_regions)."""
     prof = target.profile
     mem = prof.memory
-    sc = prof.success_criteria
     fs = prof.fault_sweep
-    check_images = prof.images
-    faulted_phase = prof.faulted_update_phase
-    if faulted_phase is not None and faulted_phase.success_criteria.has_image_scoped_checks:
-        sc = faulted_phase.success_criteria
-        check_images = faulted_phase.start_images
+    sc, check_images = _recovery_success_context(prof)
     overrides = (
         prof.success_criteria_overrides.get(CODE_TO_FAULT_NAME.get(target.fault_type_code), {})
         if sc.has_image_scoped_checks else {}
@@ -3403,6 +3406,14 @@ def run_standalone_reproducer():
         while stimulus.pump(None) is not None:
             pass
 
+    sticky_vtor = {'captured': False, 'value': 0, 'slot': None}
+    sticky_pc = {'captured': False, 'value': 0, 'slot': None}
+    reset_completion = {'observed': False}
+
+    def _clear_sticky_after_reset():
+        sticky_vtor.update(captured=False, value=0, slot=None)
+        sticky_pc.update(captured=False, value=0, slot=None)
+
     firmware_reset_symbol = str(rcfg.get('firmware_reset_symbol') or '').strip()
     if firmware_reset_symbol:
         def _firmware_reset_requested(_cpu=None, _address=None):
@@ -3415,6 +3426,8 @@ def run_standalone_reproducer():
             boot_role['cycle'] = stimulus.observe_reset('warm')
             boot_role['reset_kind'] = 'warm'
         stimulus.after_machine_reset()
+        reset_completion['observed'] = True
+        _clear_sticky_after_reset()
 
     try:
         m_ref.MachineReset += _machine_reset_observed
@@ -3450,15 +3463,25 @@ def run_standalone_reproducer():
     cpu_ref.PC = RegisterValue.Create(init_pc, 32)
     bus.WriteDoubleWord(0xE000ED08, boot_entry)
     cpu_ref.IsHalted = False
+    if firmware_reset_symbol:
+        def _reset_entry_observed(_cpu=None, _address=None):
+            if stimulus.reset_pending:
+                stimulus.after_machine_reset()
+                boot_role['cycle'] = int(stimulus.boot_index)
+                boot_role['reset_kind'] = str(stimulus.previous_reset_kind)
+                reset_completion['observed'] = True
+                _clear_sticky_after_reset()
+                globals().update({
+                    'boot_index': int(boot_role['cycle']),
+                    'boot_previous_reset_kind': boot_role['reset_kind'],
+                })
+        cpu_ref.AddHook(init_pc & ~1, _reset_entry_observed)
 
     slot_ranges = {}
     for s_name, s_info in (rcfg.get('slots') or {}).items():
         s_base = int(str(s_info['base']), 0)
         s_size = int(str(s_info['size']), 0)
         slot_ranges[str(s_name)] = (s_base, s_base + s_size)
-
-    sticky_vtor = {'captured': False, 'value': 0, 'slot': None}
-    sticky_pc = {'captured': False, 'value': 0, 'slot': None}
 
     def _check_vtor(vtor_val):
         v = _as_int(vtor_val)
@@ -3481,6 +3504,14 @@ def run_standalone_reproducer():
 
     # Run recovery boot loop
     image_scoped_checks = has_image_scoped_checks(sc)
+    terminal_after_reset = bool(sc.get('terminal_after_reset'))
+
+    def _reset_gate_satisfied():
+        return (
+            not terminal_after_reset
+            or bool(reset_completion.get('observed'))
+        )
+
     time_slice_s = float(rcfg.get('phase2_time_slice_s', 0.02) or 0.02)
     if image_scoped_checks:
         time_slice_s = max(0.001, time_slice_s)
@@ -3592,7 +3623,9 @@ def run_standalone_reproducer():
                 break
             sample_slot = sticky_vtor['slot'] or sticky_pc['slot']
             if sample_slot:
-                if sticky_vtor['captured'] and vtor_settle_remaining > 0:
+                if not _reset_gate_satisfied():
+                    pending_checks = True
+                elif sticky_vtor['captured'] and vtor_settle_remaining > 0:
                     vtor_settle_remaining -= 1
                 else:
                     hash_ok, _matched_image, checks, _bd, _be, _ipr = evaluate_boot_checks(sample_slot)
@@ -3604,14 +3637,19 @@ def run_standalone_reproducer():
                         break
                 pending_checks = True
         else:
-            if sticky_vtor['captured']:
+            if sticky_vtor['captured'] and _reset_gate_satisfied():
                 if vtor_settle_remaining > 0:
                     vtor_settle_remaining -= 1
                 else:
                     stop_reason = 'vtor_captured'
                     break
 
-            if eff_pc_slot and sticky_pc['captured'] and sticky_pc['slot'] == eff_pc_slot:
+            if (
+                eff_pc_slot
+                and sticky_pc['captured']
+                and sticky_pc['slot'] == eff_pc_slot
+                and _reset_gate_satisfied()
+            ):
                 stop_reason = 'pc_captured'
                 break
 
@@ -3834,6 +3872,8 @@ def run_standalone_reproducer():
         'profile': meta.get('profile'),
         'point_name': meta.get('point_name'),
         'observed_outcome': observed_outcome,
+        'boot_outcome': observed_outcome,
+        'final_boot_outcome': observed_outcome,
         'expected_outcome': expected_outcome,
         'report_outcome': report_outcome,
         'matches_report': (observed_outcome == report_outcome),
@@ -3873,7 +3913,7 @@ def run_standalone_reproducer():
         probe_state = _collect_probe_state(
             meta, cwd, bus, 'post_boot', observed_outcome, boot_slot, check_signals,
             backend_dev, backend_kind, nvm_base, nvm_size, pstate,
-            cycle=int(boot_role['cycle']), boot_role=boot_role
+            cycle=0, boot_role=boot_role
         )
         if probe_state is not None:
             result_payload['semantic_state'] = probe_state
@@ -3897,7 +3937,7 @@ def run_standalone_reproducer():
         'stimulus_event_bounds': {
             'start': first_event_start, 'end': first_event_end,
         },
-        'reset_kind': 'power_on',
+        'reset_kind': str(boot_role.get('reset_kind') or 'power_on'),
     }]
 
     def _run_boot_cycle_hook(next_cycle_index):
@@ -4147,6 +4187,7 @@ def run_standalone_reproducer():
             'matched_allowed_image': final_cycle['matched_allowed_image'],
             'semantic_state': final_cycle['semantic_state'],
             'stimulus': stimulus.report(),
+            'final_boot_outcome': final_cycle['boot_outcome'],
         })
     result_payload['boot_cycles'] = cycle_records
     if probe_error is not None:

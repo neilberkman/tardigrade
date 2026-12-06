@@ -1627,6 +1627,7 @@ def test_reference_atomicity_observations_supply_path_matcher_evidence() -> None
                 "violations": [cut[1], cut[2], repeat[1]],
                 "cut_observations": cut,
                 "repeat_observations": repeat,
+                "changed_paths": ["head", "record[1]"],
             },
         }],
     }
@@ -1634,13 +1635,9 @@ def test_reference_atomicity_observations_supply_path_matcher_evidence() -> None
         "atomic": {
             "finding_codes": ["ATOMIC"],
             "paths_after_cut": {
-                "unchanged": {"head": 4},
                 "lost": {"record[0]": None},
-                "changed": {"record[1]": 19},
             },
-            "paths_after_repeat": {
-                "changed": {"head": 5, "record[1]": 19},
-            },
+            "paths_after_repeat": {},
             "written_path_values": {
                 "after_cut": {"record[1]": 19},
                 "after_repeat": {"record[1]": 19},

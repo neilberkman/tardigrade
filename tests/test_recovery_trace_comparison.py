@@ -60,6 +60,76 @@ def test_replay_defect_requires_equal_initial_state_and_operations():
     assert compare(a, b)["classification"] == "identical traces"
 
 
+def test_live_mismatch_retains_completed_corpus_replay_rows():
+    import ast
+    from types import SimpleNamespace
+
+    from chain_corpus import empty_corpus, make_delta
+
+    path = Path(__file__).resolve().parents[1] / "scripts/run_runtime_fault_sweep.py"
+    node = next(
+        item for item in ast.parse(path.read_text(encoding="utf-8")).body
+        if getattr(item, "name", "") == "_state_search_mismatch_results"
+    )
+    namespace = {}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+
+    def replay(entry_id, final):
+        return {
+            "corpus_replay_step": True,
+            "corpus_replay": {
+                "entry_id": entry_id,
+                "final": final,
+                "resolutions": [{"status": "exact"}],
+            },
+            "recovery_state_search": {
+                "state_identity": entry_id,
+                "generation": 1,
+            },
+        }
+
+    records = [
+        {"entry_id": entry_id, "status": "replayed"}
+        for entry_id in ("first", "second")
+    ]
+    explorer = SimpleNamespace(
+        results=[
+            replay("first", False),
+            replay("first", True),
+            {"recovery_state_search": {"state_identity": "exploration"}},
+            replay("second", True),
+        ],
+        summary={"corpus": {"records": records}, "states_booted": 4},
+    )
+
+    class Mismatch:
+        kind = "recovery_state_cross_check_mismatch"
+
+        @staticmethod
+        def result():
+            return {"boot_outcome": "infra_error", "infrastructure_error": True}
+
+    rows = namespace["_state_search_mismatch_results"](
+        explorer, Mismatch(), [{"sample": 1}]
+    )
+
+    assert [row["corpus_replay"]["entry_id"] for row in rows[:-1]] == [
+        "first", "second"
+    ]
+    mismatch = rows[-1]
+    assert mismatch["determinism_preflight"] == [{"sample": 1}]
+    assert mismatch["recovery_state_search_summary"] == {
+        "corpus": {"records": records},
+        "states_booted": 4,
+        "complete": False,
+        "stopped_reason": "recovery_state_cross_check_mismatch",
+    }
+    delta = make_delta(empty_corpus(), rows, records)
+    assert [row["corpus_replay"]["entry_id"] for row in delta["rows"]] == [
+        "first", "second"
+    ]
+
+
 def test_byte_history_distinguishes_completed_writer_and_overlapping_cut():
     from recovery_trace_comparison import compare_recovery_traces
     erased = dict(kind="erase", region="nvm", offset=0, erase_size=16)

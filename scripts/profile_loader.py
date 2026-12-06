@@ -5150,6 +5150,7 @@ class ProfileConfig:
             "expected_exec_sha256": expected_exec_sha256,
             "otadata_expect": criteria.otadata_expect,
             "otadata_expect_scope": criteria.otadata_expect_scope or "always",
+            "terminal_after_reset": bool(criteria.terminal_after_reset),
             "allow_fault_after_success": bool(criteria.allow_fault_after_success),
             "approved_image_running": approved_running,
             "success_checks": self._success_checks_runtime_dict(criteria),
@@ -12054,7 +12055,7 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
     unknown = sorted(
         set(raw) - {
             "must_change", "tolerated", "tolerated_states", "ignore",
-            "finding_code", "finding_codes", "repeat", "accept",
+            "finding_code", "finding_codes", "repeat", "accept", "verify_only",
         }
     )
     if unknown:
@@ -12133,6 +12134,53 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
         if not isinstance(values, list) or not values:
             raise ProfileError(
                 "{}.tolerated.{}: expected non-empty list".format(context, path)
+            )
+    verify_only = raw.get("verify_only", {})
+    if not isinstance(verify_only, dict):
+        raise ProfileError("{}.verify_only: expected mapping".format(context))
+    for path, check in verify_only.items():
+        if not isinstance(path, str) or not path.strip():
+            raise ProfileError(
+                "{}.verify_only: paths must be non-empty strings".format(context)
+            )
+        if not isinstance(check, str) or not check.strip():
+            raise ProfileError(
+                "{}.verify_only.{}: expected verification path".format(
+                    context, path
+                )
+            )
+        normalized_check = check.strip()
+        if any(
+            normalized_check == prefix
+            or normalized_check.startswith(prefix + ".")
+            for prefix in ignored
+        ):
+            raise ProfileError(
+                "{}.verify_only.{}: verification path is ignored".format(
+                    context, path
+                )
+            )
+        if normalized_check in tolerated:
+            raise ProfileError(
+                "{}.verify_only.{}: verification path is tolerated".format(
+                    context, path
+                )
+            )
+        repeat_matches = [
+            (prefix.strip(), str(rule).strip().lower())
+            for prefix, rule in repeat.items()
+            if isinstance(prefix, str)
+            and (
+                normalized_check == prefix.strip()
+                or normalized_check.startswith(prefix.strip() + ".")
+            )
+        ]
+        if repeat_matches and max(
+            repeat_matches, key=lambda item: len(item[0])
+        )[1] != "exact":
+            raise ProfileError(
+                "{}.verify_only.{}: verification path must use exact repeat "
+                "verification".format(context, path)
             )
     tolerated_states = raw.get("tolerated_states", [])
     if not isinstance(tolerated_states, list):

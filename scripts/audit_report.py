@@ -1136,7 +1136,10 @@ def summarize_known_findings(
             collect_container(container, True)
 
         for details in failure_details(row):
-            candidates: List[Any] = [
+            reference_atomicity = bool(
+                "cut_observations" in details or "repeat_observations" in details
+            )
+            candidates: List[Any] = [] if reference_atomicity else [
                 details.get(stage),
                 details.get("paths_" + stage),
                 details.get(stage + "_paths"),
@@ -1149,19 +1152,25 @@ def summarize_known_findings(
                 elif isinstance(nested, list):
                     candidates.append(nested)
             reference_stage = "cut" if stage == "after_cut" else "repeat"
-            candidates.append(
-                details.get(
-                    "cut_observations"
-                    if stage == "after_cut"
-                    else "repeat_observations"
+            if not reference_atomicity:
+                candidates.append(
+                    details.get(
+                        "cut_observations"
+                        if stage == "after_cut"
+                        else "repeat_observations"
+                    )
                 )
-            )
             violations = details.get("violations")
             if isinstance(violations, list):
+                changed_paths = set(details.get("changed_paths") or ())
                 candidates.append([
                     item for item in violations
                     if isinstance(item, dict)
                     and str(item.get("stage") or "") == reference_stage
+                    and (
+                        not reference_atomicity
+                        or item.get("path") not in changed_paths
+                    )
                 ])
             for candidate in candidates:
                 collect_diff_entries(candidate)
@@ -1276,6 +1285,9 @@ def summarize_known_findings(
                 ):
                     collect(candidate)
         for details in failure_details(row):
+            reference_atomicity = bool(
+                "cut_observations" in details or "repeat_observations" in details
+            )
             for key in (
                 "written_path_values", "written_path_checks", "written_paths",
                 "written_values",
@@ -1292,16 +1304,17 @@ def summarize_known_findings(
                     "written_values",
                 ):
                     collect(direct.get(key))
-            observations = details.get(
-                "cut_observations"
-                if stage == "after_cut"
-                else "repeat_observations"
-            )
-            if isinstance(observations, list):
-                collect([
-                    item for item in observations
-                    if isinstance(item, dict) and "written" in item
-                ])
+            if not reference_atomicity:
+                observations = details.get(
+                    "cut_observations"
+                    if stage == "after_cut"
+                    else "repeat_observations"
+                )
+                if isinstance(observations, list):
+                    collect([
+                        item for item in observations
+                        if isinstance(item, dict) and "written" in item
+                    ])
             violations = details.get("violations")
             if isinstance(violations, list):
                 reference_stage = "cut" if stage == "after_cut" else "repeat"

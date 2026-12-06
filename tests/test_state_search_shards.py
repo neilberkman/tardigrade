@@ -115,7 +115,12 @@ def corpus_shard_reports(tmp_path, replay_shard, order="breadth_first"):
     from chain_corpus import empty_corpus, load_delta, write_corpus_atomic
     from chain_keys import cut_keys, entry_id
 
-    keys = cut_keys(operations([(0, 1)])[:1], [("write_image",)], 0, ())
+    keys = cut_keys(
+        operations([(0, 1), (0, 2)]),
+        [("write_image",), ("write_image",)],
+        0,
+        (),
+    )[:1]
     entry = {"id": entry_id(keys), "keys": keys, "last_outcome": "pass", "ever_passed": True}
     path = tmp_path / "corpus.yaml"
     write_corpus_atomic(path, dict(empty_corpus(), entries=[entry]))
@@ -1225,7 +1230,12 @@ def test_shard_replay_fails_policy_locally_and_once_after_merge(tmp_path):
     from chain_corpus import empty_corpus, write_corpus_atomic
     from chain_keys import cut_keys, entry_id
 
-    keys = cut_keys(operations([(0, 1)])[:1], [("write_image",)], 0, ())
+    keys = cut_keys(
+        operations([(0, 1), (0, 2)]),
+        [("write_image",), ("write_image",)],
+        0,
+        (),
+    )[:1]
     entry = {"id": entry_id(keys), "keys": keys, "last_outcome": "pass", "ever_passed": True}
     path = tmp_path / "corpus.yaml"
     write_corpus_atomic(path, dict(empty_corpus(), entries=[entry]))
@@ -1633,7 +1643,12 @@ def test_nonzero_replay_shard_checkpoint_does_not_repeat_replay(tmp_path):
     from chain_corpus import empty_corpus, load_delta, write_corpus_atomic
     from chain_keys import cut_keys, entry_id
 
-    keys = cut_keys(operations([(0, 1)])[:1], [("write_image",)], 0, ())
+    keys = cut_keys(
+        operations([(0, 1), (0, 2)]),
+        [("write_image",), ("write_image",)],
+        0,
+        (),
+    )[:1]
     entry = {"id": entry_id(keys), "keys": keys, "last_outcome": "pass", "ever_passed": True}
     path = tmp_path / "corpus.yaml"
     write_corpus_atomic(path, dict(empty_corpus(), entries=[entry]))

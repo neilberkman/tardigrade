@@ -296,6 +296,19 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Profile-driven corpus publication now enforces regression and changed-failure
+  guards, rejects group-size drift as an exact chain-key replay, and keeps an
+  approximate substitute from changing the committed chain's result history.
+  Publication also refuses completed replay records that lack a matching final
+  replay row, while live cross-check failures retain already completed rows.
+- CPU-domain firmware resets now complete stimulus boot transitions at reset
+  entry even without terminal success criteria, including phase-specific
+  update sequences and exported standalone reproducers.
+- Reference-derived atomicity checks now skip failed final boots, reject extra
+  probe leaves, support integrity-only containers, and expose only violating
+  untouched and rewritten evidence without collapsing conflicting repeat
+  values. Reproducer checks preserve the initial and final boot outcomes and
+  compare the exact cut/repeat path evidence, including missing evidence.
 - Corpus replay and publication preserve protected identities, refreshed key
   hints, and same-run boundary history; replay policies now reject deferred or
   approximate shard merges before replacing the working corpus.
