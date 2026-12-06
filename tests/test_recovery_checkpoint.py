@@ -318,3 +318,102 @@ def test_first_cut_counts_match_after_resuming_mid_calibration():
     rows = second.run()[1]["first_cut_traces"]
     assert rows == model().run()[1]["first_cut_traces"]
     assert [r["generation_two_candidates"] for r in rows] == [4, 4, 4]
+
+
+def test_incremental_checkpoint_writer_appends_deltas_and_matches_monolithic_resume(tmp_path):
+    from audit_bootloader import _checkpoint_header
+    from debug_point import _is_state_search_checkpoint
+    from recovery_checkpoint import (
+        JOURNAL_FORMAT,
+        IncrementalCheckpointWriter,
+        checkpoint_journal_path,
+        checkpoint_total_size_bytes,
+        compact_checkpoint_file,
+        load_checkpoint_file,
+    )
+
+    ckpt_path = tmp_path / "search.checkpoint.json"
+    writer = IncrementalCheckpointWriter(ckpt_path)
+
+    boots, checks = [], []
+    first = model(limit=6, seconds=100, boots=boots, checks=checks)
+
+    def save_progress(elapsed_s):
+        cp = first.checkpoint(
+            INPUTS,
+            elapsed_s,
+            compact_traces=True,
+            snapshot_writer=writer.snapshot_writer,
+        )
+        if cp is not None:
+            writer.write_delta(cp)
+
+    prior, first_summary = first.run(save_progress)
+    assert first_summary["complete"] is False
+    final_cp = first.checkpoint(
+        INPUTS, compact_traces=True, snapshot_writer=writer.snapshot_writer
+    )
+    assert final_cp is not None
+    stub = writer.write_delta(final_cp)
+
+    # Stub is compact and readable by _checkpoint_header and debug_point.
+    assert stub["format"] == JOURNAL_FORMAT
+    assert _is_state_search_checkpoint(stub) is True
+    header = _checkpoint_header(ckpt_path)
+    assert header["inputs"] == INPUTS
+    assert header["version"] == 1
+
+    # Journal records strictly append deltas without repeating prior rows/traces/chunks.
+    journal = Path(checkpoint_journal_path(ckpt_path))
+    assert journal.is_file()
+    assert checkpoint_total_size_bytes(ckpt_path) == ckpt_path.stat().st_size + journal.stat().st_size
+    lines = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) >= 3
+    assert lines[0]["record_type"] == "base"
+    assert all(rec["record_type"] == "delta" for rec in lines[1:])
+    assert sum(len(rec["new_results"]) for rec in lines) == len(prior)
+    assert sum(len(rec["new_traces"]) for rec in lines) == len(prior)
+    assert all(
+        lines[i]["results_start"] == sum(len(r["new_results"]) for r in lines[:i])
+        for i in range(len(lines))
+    )
+
+    # Simulate a crash mid-append after the stub committed journal_bytes.
+    with journal.open("a", encoding="utf-8") as fh:
+        fh.write('{"record_type":"delta","truncated":')
+
+    # Resuming directly from the uncompacted journal matches uninterrupted search.
+    folded = load_checkpoint_file(ckpt_path)
+    assert "format" not in folded and "journal" not in folded
+    second = model(limit=100, boots=boots, checks=checks)
+    second.restore(folded, INPUTS)
+    actual, summary = second.run()
+
+    expected_boots, expected_checks = [], []
+    expected, expected_summary = model(
+        limit=106, seconds=200, boots=expected_boots, checks=expected_checks
+    ).run()
+    assert boots == expected_boots
+    assert checks == expected_checks
+    assert summary == expected_summary
+    for i, r in enumerate(actual):
+        assert r["recovery_state_search"].pop("resume_origin") == (
+            "before_resume" if i < len(prior) else "after_resume"
+        )
+    assert actual == expected
+
+    # Compaction produces a single canonical version-1 JSON and deletes the journal.
+    assert compact_checkpoint_file(ckpt_path) is True
+    assert not journal.exists()
+    assert compact_checkpoint_file(ckpt_path) is False
+    compacted = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    assert compacted["version"] == 1
+    assert "format" not in compacted
+    assert len(compacted["results"]) == len(prior)
+    third = model(limit=100)
+    third.restore(compacted, INPUTS)
+    compacted_rows, compacted_summary = third.run()
+    assert compacted_summary == expected_summary
+    for r in compacted_rows:
+        r["recovery_state_search"].pop("resume_origin")
+    assert compacted_rows == expected

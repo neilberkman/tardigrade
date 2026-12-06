@@ -32,6 +32,10 @@ from compact_trace import configure_spill as configure_trace_spill
 from compact_trace import discard_spill as discard_trace_spill
 from recovery_checkpoint import (
     CheckpointCadence,
+    IncrementalCheckpointWriter,
+    cleanup_checkpoint_journal,
+    compact_checkpoint_file,
+    load_checkpoint_file,
     partial_report,
     resume_allowance_s,
     trace_json_digest,
@@ -1479,10 +1483,22 @@ def run_concurrent_state_search(
         )
 
         inputs: Dict[str, Any] = {}
+        incremental_writer = (
+            IncrementalCheckpointWriter(
+                checkpoint_path,
+                default=str,
+                write_stub=lambda p, payload: _atomic_write_json(Path(p), payload),
+            )
+            if checkpoint_path
+            else None
+        )
 
         def write_snapshot(checkpoint: Dict[str, Any], elapsed_s: float, started: float, recurring: bool = True) -> None:
             checkpoint["checkpoint_write_s"] = cadence.write_s
-            _atomic_write_json(Path(checkpoint_path), checkpoint)
+            if incremental_writer is not None:
+                incremental_writer.write_delta(checkpoint)
+            else:
+                _atomic_write_json(Path(checkpoint_path), checkpoint)
             booted = len(explorer.results)
             if partial_path:
                 name = os.path.relpath(checkpoint_path, os.path.dirname(partial_path) or ".")
@@ -1500,7 +1516,16 @@ def run_concurrent_state_search(
             now = clock()
             if not cadence.due(now, len(explorer.results)):
                 return
-            cp = explorer.checkpoint(inputs, elapsed_s, compact_traces=True)
+            cp = explorer.checkpoint(
+                inputs,
+                elapsed_s,
+                compact_traces=True,
+                snapshot_writer=(
+                    incremental_writer.snapshot_writer
+                    if incremental_writer is not None
+                    else None
+                ),
+            )
             if cp is not None:
                 write_snapshot(cp, elapsed_s, now)
 
@@ -1510,22 +1535,21 @@ def run_concurrent_state_search(
             inputs["initial_state_identity"] = initial_state.identity_hex()
             inputs["calibration_trace_sha256"] = trace_json_digest(calibration_operations)
             if resume_path:
-                with open(resume_path, "r", encoding="utf-8") as stream:
-                    try:
-                        restored = json.load(stream)
-                        explorer.restore(restored, inputs)
-                        cadence.write_s = float(restored.get("checkpoint_write_s", 0.0))
-                    except ValueError as exc:
-                        return [{
-                            "fault_at": 0,
-                            "fault_requested": 0,
-                            "fault_type": "rs",
-                            "fault_injected": False,
-                            "boot_outcome": "infra_error",
-                            "infrastructure_error": True,
-                            "error": str(exc),
-                            "signals": {},
-                        }]
+                try:
+                    restored = load_checkpoint_file(resume_path)
+                    explorer.restore(restored, inputs)
+                    cadence.write_s = float(restored.get("checkpoint_write_s", 0.0))
+                except ValueError as exc:
+                    return [{
+                        "fault_at": 0,
+                        "fault_requested": 0,
+                        "fault_type": "rs",
+                        "fault_injected": False,
+                        "boot_outcome": "infra_error",
+                        "infrastructure_error": True,
+                        "error": str(exc),
+                        "signals": {},
+                    }]
             save_progress(explorer._prior_elapsed)
 
         calibration_operations = compact_trace(calibration_operations)
@@ -1618,7 +1642,15 @@ def run_concurrent_state_search(
         assemble_s = 0.0
         if checkpoint_path:
             assemble_started = clock()
-            checkpoint = explorer.checkpoint(inputs, compact_traces=True)
+            checkpoint = explorer.checkpoint(
+                inputs,
+                compact_traces=True,
+                snapshot_writer=(
+                    incremental_writer.snapshot_writer
+                    if incremental_writer is not None
+                    else None
+                ),
+            )
             if checkpoint is not None:
                 checkpoint["results"] = [dict(row) for row in checkpoint["results"]]
             assemble_s = clock() - assemble_started
@@ -1642,9 +1674,13 @@ def run_concurrent_state_search(
                         comparison_evidence[search["state_identity"]] = evidence
                 checkpoint["report_comparison_evidence"] = comparison_evidence
                 write_snapshot(checkpoint, explorer._elapsed, write_started, recurring=False)
+                compact_checkpoint_file(checkpoint_path, default=str)
                 summary["checkpoint"] = os.path.basename(checkpoint_path)
             elif os.path.isfile(checkpoint_path):
+                cleanup_checkpoint_journal(checkpoint_path)
                 _atomic_write_json(Path(checkpoint_path), {"version": 1, "final": True})
+            else:
+                cleanup_checkpoint_journal(checkpoint_path)
             summary["checkpoint_saves"] = cadence.report()
 
         if not results and summary.get("stopped_reason") == "max_wall_time_s":
