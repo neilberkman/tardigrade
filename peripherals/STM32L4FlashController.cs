@@ -1129,6 +1129,26 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             UpdateMemoryHooks();
         }
 
+        public PersistentReadObserver ReadObserver => readObserver;
+        private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+
+        public void BeginFirstReadObservation(ICPU cpu = null)
+        {
+            readObserver.Begin(machine);
+            readObserver.CaptureStartInstructions(cpu);
+            if(cpu != null && PersistentReadObserver.TryRecordXipAtPc(readObserver, cpu, FlashBaseAddress, FlashSize))
+            {
+                return;
+            }
+            UpdateMemoryHooks();
+        }
+
+        public void StopFirstReadObservation()
+        {
+            readObserver.Stop();
+            UpdateMemoryHooks();
+        }
+
         private void OnCpuMemoryAccess(ulong pc, MemoryOperation operation,
                                        ulong virtualAddress, ulong physicalAddress,
                                        uint width, ulong value)
@@ -1142,6 +1162,19 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                || operation == MemoryOperation.MemoryIORead
                || operation == MemoryOperation.InsnFetch)
             {
+                if(readObserver.Enabled && !readObserver.Observed)
+                {
+                    long rOff;
+                    if(TryResolveFlashOffset(virtualAddress, out rOff)
+                       && PersistentReadObserver.TryRecordMemoryAccessRead(
+                           readObserver, machine, this, operation, pc, rOff, (ulong)(FlashBaseAddress + rOff), width))
+                    {
+                        if(!NeedsMemoryAccessHook)
+                        {
+                            UpdateMemoryHooks();
+                        }
+                    }
+                }
                 if(uncorrectableWords.Count == 0 && correctableWords.Count == 0)
                 {
                     return;
@@ -1937,6 +1970,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             (cr & CrLockBit) == 0
             || uncorrectableWords.Count > 0
             || correctableWords.Count > 0
+            || (readObserver.Enabled && !readObserver.Observed)
             || (!passthroughMode && (writePowerLossLatched || tracker.EraseFaultFired));
 
         private void OnTrackingStart(ICpuSupportingGdb cpu, ulong address)

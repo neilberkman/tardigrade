@@ -896,6 +896,40 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public ulong ReadFaultSkipCount { get; set; }
         public ulong ReadFaultTotalReads { get; set; }
 
+        public PersistentReadObserver ReadObserver => readObserver;
+        private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+
+        public void BeginFirstReadObservation(ICPU cpu = null)
+        {
+            readObserver.Begin(machine);
+            readObserver.CaptureStartInstructions(cpu);
+            if(cpu != null)
+            {
+                ulong pc = 0;
+                try
+                {
+                    pc = cpu.PC.RawValue;
+                }
+                catch
+                {
+                    pc = 0;
+                }
+                long xipOffset;
+                if(TryResolveAddress((long)pc, out xipOffset))
+                {
+                    readObserver.Record(xipOffset, ProgramAddressBase + (ulong)xipOffset, 2, pc, "insn_fetch", cpu);
+                    return;
+                }
+            }
+            UpdateHooks();
+        }
+
+        public void StopFirstReadObservation()
+        {
+            readObserver.Stop();
+            UpdateHooks();
+        }
+
         private void OnMemoryAccess(ulong virtualPC, MemoryOperation operation,
                                     ulong virtualAddress, ulong physicalAddress,
                                     uint width, ulong value)
@@ -904,6 +938,28 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                || operation == MemoryOperation.MemoryIORead
                || operation == MemoryOperation.InsnFetch)
             {
+                if(readObserver.Enabled && !readObserver.Observed)
+                {
+                    long obsOffset;
+                    if(TryResolveAddress((long)virtualAddress, out obsOffset))
+                    {
+                        var obsWidth = Math.Max(1, (int)Math.Min(width == 0 ? 1u : width, (uint)sizeof(ulong)));
+                        var obsOp = operation == MemoryOperation.InsnFetch ? "insn_fetch" : "read";
+                        ICPU obsCpu = null;
+                        var obsBus = machine.GetSystemBus(this);
+                        if(obsBus != null)
+                        {
+                            obsBus.TryGetCurrentCPU(out obsCpu);
+                        }
+                        if(readObserver.Record(obsOffset, ProgramAddressBase + (ulong)obsOffset, obsWidth, virtualPC, obsOp, obsCpu))
+                        {
+                            if(!trackingStarted && uncorrectableWords.Count == 0)
+                            {
+                                UpdateHooks();
+                            }
+                        }
+                    }
+                }
                 if(uncorrectableWords.Count == 0)
                 {
                     return;
@@ -1150,7 +1206,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 return;
             }
             var writeTrackingActive = trackingStarted;
-            var hookNeeded = writeTrackingActive || uncorrectableWords.Count > 0;
+            var readObserving = readObserver.Enabled && !readObserver.Observed;
+            var hookNeeded = writeTrackingActive || uncorrectableWords.Count > 0 || readObserving;
             var cpus = machine.GetSystemBus(this).GetCPUs()
                 .OfType<ICPUWithMemoryAccessHooks>();
             foreach(var cpu in cpus)

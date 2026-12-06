@@ -48,6 +48,7 @@ using Antmicro.Renode.Exceptions;
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Peripherals;
 using Antmicro.Renode.Peripherals.Bus;
+using Antmicro.Renode.Peripherals.CPU;
 using Antmicro.Renode.Peripherals.Memory;
 using Antmicro.Renode.Peripherals.Miscellaneous;
 using Antmicro.Renode.Time;
@@ -566,6 +567,7 @@ namespace Antmicro.Renode.Peripherals.SPI
                 {
                     long devOff = (long)(streamOffset % (uint)DeviceSize);
                     streamOffset = (uint)((devOff + 1) % DeviceSize);
+                    ObserveSpiRead(devOff);
                     return ReadStorageByteWithFault(devOff);
                 }
 
@@ -1460,6 +1462,44 @@ namespace Antmicro.Renode.Peripherals.SPI
                 val ^= (byte)(1 << bit);
             }
             return val;
+        }
+
+        public PersistentReadObserver ReadObserver => readObserver;
+        private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+
+        public void BeginFirstReadObservation(ICPU cpu = null)
+        {
+            readObserver.Begin(machine);
+            readObserver.CaptureStartInstructions(cpu);
+        }
+
+        public void StopFirstReadObservation()
+        {
+            readObserver.Stop();
+        }
+
+        private void ObserveSpiRead(long devOff)
+        {
+            if(!readObserver.Enabled || readObserver.Observed || machine == null)
+            {
+                return;
+            }
+            ICPU cpu = null;
+            ulong pc = 0;
+            try
+            {
+                var bus = machine.SystemBus;
+                if(bus != null && bus.TryGetCurrentCPU(out cpu) && cpu != null)
+                {
+                    pc = cpu.PC.RawValue;
+                }
+            }
+            catch
+            {
+            }
+            long globalOffset = StorageBaseOffset + devOff;
+            var busAddr = (ulong)(FlashBaseAddress + globalOffset);
+            readObserver.Record(globalOffset, busAddr, 1, pc, "spi_read", cpu);
         }
 
         private byte ReadStorageByteRaw(long devOffset)

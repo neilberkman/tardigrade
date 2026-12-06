@@ -441,9 +441,49 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         // PG activation: snapshot if needed for trace or fault.
         // ---------------------------------------------------------------
 
+        public PersistentReadObserver ReadObserver => readObserver;
+        private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+
+        public void BeginFirstReadObservation(ICPU cpu = null)
+        {
+            readObserver.Begin(machine);
+            readObserver.CaptureStartInstructions(cpu);
+            if(cpu != null && PersistentReadObserver.TryRecordXipAtPc(readObserver, cpu, FlashBaseAddress, FlashSize))
+            {
+                return;
+            }
+            UpdateTimedHook();
+        }
+
+        public void StopFirstReadObservation()
+        {
+            readObserver.Stop();
+            UpdateTimedHook();
+        }
+
         private void OnCpuStore(ulong pc, MemoryOperation op, ulong virtualAddress,
                                 ulong address, uint width, ulong value)
         {
+            if(readObserver.Enabled && !readObserver.Observed && FlashSize > 0
+               && (op == MemoryOperation.MemoryRead
+                   || op == MemoryOperation.MemoryIORead
+                   || op == MemoryOperation.InsnFetch))
+            {
+                var rAddr = (long)virtualAddress;
+                if(rAddr >= FlashBaseAddress && rAddr < FlashBaseAddress + FlashSize)
+                {
+                    var rOff = rAddr - FlashBaseAddress;
+                    if(PersistentReadObserver.TryRecordMemoryAccessRead(
+                           readObserver, machine, this, op, pc, rOff, (ulong)rAddr, width))
+                    {
+                        if(timing == FlashTiming.Off && !Wear.FailureEnabled)
+                        {
+                            UpdateTimedHook();
+                        }
+                    }
+                }
+                return;
+            }
             if(!pgActive || op != MemoryOperation.MemoryWrite || (OperationTiming == FlashTiming.Off && !Wear.FailureEnabled))
             {
                 return;
@@ -470,7 +510,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void UpdateTimedHook()
         {
-            bool enabled = (timing != FlashTiming.Off || Wear.FailureEnabled) && machine.IsRegistered(this);
+            bool enabled = (timing != FlashTiming.Off || Wear.FailureEnabled || (readObserver.Enabled && !readObserver.Observed)) && machine.IsRegistered(this);
             if(enabled == timedHookInstalled) return;
             FlashDurations.SetCpuWriteHook(machine, this, enabled ? (Antmicro.Renode.Peripherals.CPU.MemoryAccessHook)OnCpuStore : null);
             timedHookInstalled = enabled;

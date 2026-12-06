@@ -339,9 +339,49 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private bool timedHookInstalled;
 
+        public PersistentReadObserver ReadObserver => readObserver;
+        private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+
+        public void BeginFirstReadObservation(ICPU cpu = null)
+        {
+            readObserver.Begin(machine);
+            readObserver.CaptureStartInstructions(cpu);
+            if(cpu != null && PersistentReadObserver.TryRecordXipAtPc(readObserver, cpu, FlashBaseAddress, FlashSize))
+            {
+                return;
+            }
+            UpdateTimedHook();
+        }
+
+        public void StopFirstReadObservation()
+        {
+            readObserver.Stop();
+            UpdateTimedHook();
+        }
+
         private void OnCpuStore(ulong pc, MemoryOperation op, ulong virtualAddress,
                                 ulong address, uint width, ulong value)
         {
+            if(readObserver.Enabled && !readObserver.Observed && FlashSize > 0
+               && (op == MemoryOperation.MemoryRead
+                   || op == MemoryOperation.MemoryIORead
+                   || op == MemoryOperation.InsnFetch))
+            {
+                var rAddr = (long)virtualAddress;
+                if(rAddr >= FlashBaseAddress && rAddr < FlashBaseAddress + FlashSize)
+                {
+                    var rOff = rAddr - FlashBaseAddress;
+                    if(PersistentReadObserver.TryRecordMemoryAccessRead(
+                           readObserver, machine, this, op, pc, rOff, (ulong)rAddr, width))
+                    {
+                        if(OperationTiming == FlashTiming.Off && !Wear.FailureEnabled)
+                        {
+                            UpdateTimedHook();
+                        }
+                    }
+                }
+                return;
+            }
             var offset = (long)address - FlashBaseAddress;
             if(op != MemoryOperation.MemoryWrite || offset < 0 || offset > FlashSize - width)
             {
@@ -370,7 +410,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void UpdateTimedHook()
         {
-            bool needHook = (OperationTiming != FlashTiming.Off || Wear.FailureEnabled) && machine.IsRegistered(this);
+            bool needHook = (OperationTiming != FlashTiming.Off || Wear.FailureEnabled || (readObserver.Enabled && !readObserver.Observed)) && machine.IsRegistered(this);
             if(needHook == timedHookInstalled) return;
             FlashDurations.SetCpuWriteHook(machine, this, needHook ? (Antmicro.Renode.Peripherals.CPU.MemoryAccessHook)OnCpuStore : null);
             timedHookInstalled = needHook;

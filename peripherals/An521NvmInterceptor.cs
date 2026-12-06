@@ -312,13 +312,78 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
         }
 
+        public PersistentReadObserver ReadObserver => readObserver;
+        private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+
+        public void BeginFirstReadObservation(ICPU cpu = null)
+        {
+            readObserver.Begin(machine);
+            readObserver.CaptureStartInstructions(cpu);
+            if(cpu != null)
+            {
+                ulong pc = 0;
+                try
+                {
+                    pc = cpu.PC.RawValue;
+                }
+                catch
+                {
+                    pc = 0;
+                }
+                if(TryResolveAlias((long)pc, out var xipOff))
+                {
+                    readObserver.Record(xipOff, (ulong)(FlashBaseAddress + xipOff), 2, pc, "insn_fetch", cpu);
+                }
+            }
+        }
+
+        public void StopFirstReadObservation()
+        {
+            readObserver.Stop();
+        }
+
+        private void ObserveCpuRead(long offset, int width)
+        {
+            if(!readObserver.Enabled || readObserver.Observed || machine == null)
+            {
+                return;
+            }
+            var bus = machine.GetSystemBus(this);
+            if(bus == null || !bus.TryGetCurrentCPU(out var cpu) || cpu == null)
+            {
+                return;
+            }
+            ulong pc = 0;
+            try
+            {
+                pc = cpu.PC.RawValue;
+            }
+            catch
+            {
+            }
+            readObserver.Record(offset, (ulong)(FlashBaseAddress + offset), width, pc, "read", cpu);
+        }
+
         // Reads are deliberately transparent.  The non-secure alias must be
         // executable and must see exactly the bytes stored in secure SSRAM1.
-        public byte ReadByte(long offset) => BackingMemory.ReadByte(offset);
-        public ushort ReadWord(long offset) => BackingMemory.ReadWord(offset);
-        public uint ReadDoubleWord(long offset) => BackingMemory.ReadDoubleWord(offset);
+        public byte ReadByte(long offset)
+        {
+            ObserveCpuRead(offset, 1);
+            return BackingMemory.ReadByte(offset);
+        }
+        public ushort ReadWord(long offset)
+        {
+            ObserveCpuRead(offset, 2);
+            return BackingMemory.ReadWord(offset);
+        }
+        public uint ReadDoubleWord(long offset)
+        {
+            ObserveCpuRead(offset, 4);
+            return BackingMemory.ReadDoubleWord(offset);
+        }
         public ulong ReadQuadWord(long offset)
         {
+            ObserveCpuRead(offset, 8);
             var lo = BackingMemory.ReadDoubleWord(offset);
             var hi = BackingMemory.ReadDoubleWord(offset + 4);
             return (ulong)lo | ((ulong)hi << 32);
@@ -488,6 +553,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private void OnMemoryWrite(ulong virtualPC, MemoryOperation operation, ulong virtualAddress,
                                    ulong __, uint width, ulong value)
         {
+            if(readObserver.Enabled && !readObserver.Observed
+               && (operation == MemoryOperation.MemoryRead
+                   || operation == MemoryOperation.MemoryIORead
+                   || operation == MemoryOperation.InsnFetch))
+            {
+                if(TryResolveAlias((long)virtualAddress, out var rOff))
+                {
+                    PersistentReadObserver.TryRecordMemoryAccessRead(
+                        readObserver, machine, this, operation, virtualPC, rOff, (ulong)(FlashBaseAddress + rOff), width);
+                }
+                return;
+            }
             if(operation != MemoryOperation.MemoryWrite || width == 0)
             {
                 return;

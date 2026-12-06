@@ -11,6 +11,7 @@ using Antmicro.Renode.Core.Structure.Registers;
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Peripherals;
 using Antmicro.Renode.Peripherals.Bus;
+using Antmicro.Renode.Peripherals.CPU;
 using Antmicro.Renode.Peripherals.Memory;
 using Antmicro.Renode.Peripherals.Miscellaneous;
 
@@ -145,6 +146,70 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
             WriteDoubleWord(offset + 4, (uint)(value >> 32));
         }
 
+        public PersistentReadObserver ReadObserver => readObserver;
+        private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+
+        public void BeginFirstReadObservation(ICPU cpu = null)
+        {
+            IMachine owner = null;
+            try
+            {
+                owner = this.GetMachine();
+            }
+            catch
+            {
+                owner = null;
+            }
+            readObserver.Begin(owner);
+            readObserver.CaptureStartInstructions(cpu);
+            if(cpu != null)
+            {
+                PersistentReadObserver.TryRecordXipAtPc(readObserver, cpu, FlashBaseAddress, size);
+            }
+        }
+
+        public void StopFirstReadObservation()
+        {
+            readObserver.Stop();
+        }
+
+        private void ObserveCpuRead(long offset, int width)
+        {
+            if(!readObserver.Enabled || readObserver.Observed)
+            {
+                return;
+            }
+            IMachine owner = null;
+            try
+            {
+                owner = this.GetMachine();
+            }
+            catch
+            {
+                return;
+            }
+            if(owner == null)
+            {
+                return;
+            }
+            ICPU cpu;
+            var bus = owner.GetSystemBus(this);
+            if(bus == null || !bus.TryGetCurrentCPU(out cpu) || cpu == null)
+            {
+                return;
+            }
+            ulong pc = 0;
+            try
+            {
+                pc = cpu.PC.RawValue;
+            }
+            catch
+            {
+            }
+            var busAddr = (ulong)(FlashBaseAddress + offset);
+            readObserver.Record(offset, busAddr, width, pc, "read", cpu);
+        }
+
         public byte[] ReadBytes(long offset, int count, IPeripheral context = null)
         {
             if (offset < 0 || count < 0 || offset > size - count)
@@ -196,6 +261,7 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
             // Normal read from flash
             if (offset >= 0 && offset + 3 < size)
             {
+                ObserveCpuRead(offset, 4);
                 uint val = (uint)(flash[offset] | (flash[offset + 1] << 8) |
                               (flash[offset + 2] << 16) | (flash[offset + 3] << 24));
                 if (DebugTrace && offset >= 0x400000 && offset < 0x500000)
@@ -231,7 +297,10 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
                 return idVal;
             }
             if (offset >= 0 && offset < size)
+            {
+                ObserveCpuRead(offset, 1);
                 return flash[offset];
+            }
             return 0xFF;
         }
 
@@ -257,6 +326,7 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
             }
             if (offset >= 0 && offset + 1 < size)
             {
+                ObserveCpuRead(offset, 2);
                 return (ushort)(flash[offset] | (flash[offset + 1] << 8));
             }
             return 0xFFFF;

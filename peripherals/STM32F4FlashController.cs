@@ -627,8 +627,32 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             localityCacheIdx = 0;
         }
 
+        public PersistentReadObserver ReadObserver => readObserver;
+        private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+
+        public void BeginFirstReadObservation(ICPU cpu = null)
+        {
+            readObserver.Begin(machine);
+            readObserver.CaptureStartInstructions(cpu);
+            if(cpu != null && PersistentReadObserver.TryRecordXipAtPc(readObserver, cpu, FlashBaseAddress, FlashSize))
+            {
+                return;
+            }
+            UpdateMemoryAccessHook(PgActive);
+        }
+
+        public void StopFirstReadObservation()
+        {
+            readObserver.Stop();
+            UpdateMemoryAccessHook(PgActive);
+        }
+
         private void UpdateMemoryAccessHook(bool enabled)
         {
+            if(readObserver.Enabled && !readObserver.Observed && Flash != null && FlashSize > 0)
+            {
+                enabled = true;
+            }
             if(timing != FlashTiming.Off && Flash != null && FlashSize > 0)
             {
                 if(memoryAccessHookInstalled) return;
@@ -650,6 +674,26 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private void OnCpuMemoryWrite(ulong pc, MemoryOperation operation, ulong virtualAddress,
                                       ulong physicalAddress, uint width, ulong value)
         {
+            if(readObserver.Enabled && !readObserver.Observed && FlashSize > 0
+               && (operation == MemoryOperation.MemoryRead
+                   || operation == MemoryOperation.MemoryIORead
+                   || operation == MemoryOperation.InsnFetch))
+            {
+                long rAddr = (long)virtualAddress;
+                if(rAddr >= FlashBaseAddress && rAddr < FlashBaseAddress + FlashSize)
+                {
+                    long rOff = rAddr - FlashBaseAddress;
+                    if(PersistentReadObserver.TryRecordMemoryAccessRead(
+                           readObserver, machine, this, operation, pc, rOff, (ulong)rAddr, width))
+                    {
+                        if(!PgActive && timing == FlashTiming.Off)
+                        {
+                            UpdateMemoryAccessHook(false);
+                        }
+                    }
+                }
+                return;
+            }
             if(!PgActive || operation != MemoryOperation.MemoryWrite || FlashSize <= 0)
             {
                 return;
