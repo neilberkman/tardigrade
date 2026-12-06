@@ -235,8 +235,25 @@ class TestSnapshotBootStart(unittest.TestCase):
         rt = cfg_bool.to_runtime_dict()
         self.assertEqual(
             rt["snapshot_start"],
-            {"enabled": True, "address": None, "verify_every": 10},
+            {
+                "enabled": True,
+                "address": None,
+                "verify_every": 10,
+                "followup_cycles": True,
+            },
         )
+
+        cfg_c0_only = _parse_recovery_state_search({
+            "enabled": True,
+            "snapshot_start": {"enabled": True, "followup_cycles": False},
+        })
+        self.assertFalse(cfg_c0_only.snapshot_start_followup_cycles)
+        self.assertFalse(cfg_c0_only.to_runtime_dict()["snapshot_start"]["followup_cycles"])
+        with self.assertRaises(ProfileError):
+            _parse_recovery_state_search({
+                "enabled": True,
+                "snapshot_start": {"enabled": True, "followup_cycles": "yes"},
+            })
 
         cfg_map = _parse_recovery_state_search({
             "enabled": True,
@@ -636,6 +653,160 @@ class TestSnapshotBootStart(unittest.TestCase):
         ])
         self.assertAlmostEqual(merged_s["capture_wall_s"], 0.8, places=6)
         self.assertAlmostEqual(merged_s["verification_wall_s"], 4.0, places=6)
+
+    def test_followup_snapshot_capture_verification_fallback_and_policy(self):
+        from concurrent_state_search import _merge_worker_snapshot_summaries
+        from merge_state_search import _merge_snapshot_start_summaries
+        from stimulus import StimulusAPI
+
+        # Test StimulusAPI snapshot_state / restore_state round-trip.
+        delivered = []
+        api = StimulusAPI(
+            peripheral_resolver=lambda _name: delivered.append,
+            hook_installer=lambda sym, cb: (sym, cb),
+            hook_remover=lambda _tok: None,
+            boot_index_provider=lambda: 0,
+            reset_kind_provider=lambda: "power_on",
+        )
+        api.queue_frame("uart", b"a", boot_index=1, idle_symbol="idle", quiet_gap=1)
+        api.begin_machine_reset("warm")
+        saved = api.snapshot_state()
+        api.after_machine_reset()
+        api.queue_frame("uart", b"extra", boot_index=1)
+        self.assertEqual(delivered, [b"extra"])
+        api.restore_state(saved)
+        self.assertTrue(api.reset_pending)
+        self.assertEqual(api.report(), [])
+        self.assertEqual(len(api._queued), 1)
+
+        # Test SnapshotBootManager follow-up cycle capture, verification, and fallback.
+        mgr = SnapshotBootManager(enabled=True, verify_every=2, followup_cycles=True)
+        fu_snap = mgr.capture_or_get_followup(
+            ("followup", 1, ("v1",)),
+            lambda _vk: {
+                "ok": True,
+                "mode": "auto",
+                "path": "/tmp/fu.save",
+                "pc": "0x10000310",
+                "virtual_us": 8.0,
+                "instructions": 10,
+                "capture_wall_s": 0.3,
+            },
+        )
+        self.assertIsNotNone(fu_snap)
+        self.assertIsNotNone(mgr.get_followup_snapshot(("followup", 1, ("v1",))))
+        self.assertEqual(mgr.note_followup_snapshot_boot(), 1)
+        self.assertTrue(mgr.should_verify_followup_boot(1))
+        self.assertFalse(mgr.should_verify_followup_boot(2))
+
+        cyc_ok = {
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "fault_class": None,
+            "infrastructure_error": False,
+            "reset_kind": "warm",
+            "semantic_state": {"live": 3},
+            "stimulus_events": [{"id": 1, "status": "delivered"}],
+        }
+        v_ok = mgr.verify_followup_against_cold_boot(
+            snapshot_cycle=cyc_ok,
+            snapshot_final_bytes=b"\x01\x02",
+            snapshot_final_marks=[4],
+            cold_cycle=copy.deepcopy(cyc_ok),
+            cold_final_bytes=b"\x01\x02",
+            cold_final_marks=[4],
+            cycle_index=1,
+            verification_wall_s=0.5,
+        )
+        self.assertTrue(v_ok["matched"])
+        self.assertTrue(mgr.followup_active)
+        self.assertFalse(mgr.followup_fallback_to_cold)
+
+        # Mismatch in follow-up persistent state falls back follow-up cycles to cold.
+        v_bad = mgr.verify_followup_against_cold_boot(
+            snapshot_cycle=cyc_ok,
+            snapshot_final_bytes=b"\x01\x99",
+            snapshot_final_marks=[4],
+            cold_cycle=copy.deepcopy(cyc_ok),
+            cold_final_bytes=b"\x01\x02",
+            cold_final_marks=[4],
+            cycle_index=1,
+            verification_wall_s=0.4,
+        )
+        self.assertFalse(v_bad["matched"])
+        self.assertTrue(mgr.followup_fallback_to_cold)
+        self.assertFalse(mgr.followup_active)
+        self.assertFalse(mgr.should_use_followup_snapshot(("followup", 1, ("v1",))))
+
+        s = mgr.summary()
+        self.assertEqual(s["scope"], "cycle_0_and_followup")
+        self.assertTrue(s["followup_cycles_enabled"])
+        self.assertEqual(s["followup_snapshot_boots"], 1)
+        self.assertEqual(s["followup_verifications_run"], 2)
+        self.assertEqual(s["followup_verifications_passed"], 1)
+        self.assertEqual(s["followup_verifications_failed"], 1)
+        self.assertAlmostEqual(s["capture_wall_s"], 0.3, places=6)
+        self.assertAlmostEqual(s["verification_wall_s"], 0.9, places=6)
+        self.assertIn("followup_last_mismatch", s)
+
+        # Worker and shard merges preserve follow-up counters.
+        mw = _merge_worker_snapshot_summaries([s, copy.deepcopy(s)])
+        self.assertEqual(mw["followup_snapshot_boots"], 2)
+        self.assertEqual(mw["followup_verifications_failed"], 2)
+        self.assertTrue(mw["followup_fallback_to_cold"])
+        ms = _merge_snapshot_start_summaries([{"snapshot_start": s}, {"snapshot_start": copy.deepcopy(s)}])
+        self.assertEqual(ms["followup_snapshot_boots"], 2)
+        self.assertEqual(ms["followup_verifications_failed"], 2)
+        self.assertTrue(ms["followup_fallback_to_cold"])
+
+        # Policy rejects followup_verifications_failed > 0 without followup_fallback_to_cold.
+        bad_search = {
+            "complete": True,
+            "stopped_reason": "complete",
+            "first_cut_states_computed": 1,
+            "states_computed": 1,
+            "states_booted": 1,
+            "states_reused": 0,
+            "first_cuts_selected": 1,
+            "recovery_operations_considered": 1,
+            "first_cuts_out_of_range": 0,
+            "first_cut_programs_out_of_range": 0,
+            "first_cut_erases_out_of_range": 0,
+            "cross_checks_run": 0,
+            "cross_checks_passed": 0,
+            "corpus": {
+                "configured": False,
+                "entries_available": 0,
+                "entries_replayed": 0,
+                "entries_not_found": 0,
+                "entries_deferred": 0,
+                "replay_boots": 0,
+                "replay_boots_counted_in_states_booted": True,
+            },
+            "snapshot_start": {
+                "requested": True,
+                "active": True,
+                "fallback_to_cold": False,
+                "verifications_failed": 0,
+                "followup_verifications_failed": 1,
+                "followup_fallback_to_cold": False,
+            },
+        }
+        err = complete_state_search_policy_reason(
+            {
+                "recovery_state_search": bad_search,
+                "campaign_integrity": {"complete": True},
+                "unclassified_findings": 0,
+            },
+            allow_empty_corpus=True,
+        )
+        self.assertIsNotNone(err)
+        self.assertIn("follow-up", err)
+
+        # Cycle-0-only mode reports scope="cycle_0_only".
+        mgr_c0 = SnapshotBootManager(enabled=True, followup_cycles=False)
+        self.assertEqual(mgr_c0.summary()["scope"], "cycle_0_only")
+        self.assertFalse(mgr_c0.summary()["followup_cycles_enabled"])
 
 
 if __name__ == "__main__":

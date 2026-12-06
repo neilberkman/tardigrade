@@ -235,6 +235,62 @@ def _merge_worker_snapshot_summaries(
     ver_run = sum(int(s.get("verifications_run", 0) or 0) for s in active_list)
     ver_pass = sum(int(s.get("verifications_passed", 0) or 0) for s in active_list)
     ver_fail = sum(int(s.get("verifications_failed", 0) or 0) for s in active_list)
+    fu_snapshot_boots = sum(
+        int(s.get("followup_snapshot_boots", 0) or 0) for s in active_list
+    )
+    fu_cold_boots = sum(
+        int(s.get("followup_cold_boots", 0) or 0) for s in active_list
+    )
+    fu_ver_run = sum(
+        int(s.get("followup_verifications_run", 0) or 0) for s in active_list
+    )
+    fu_ver_pass = sum(
+        int(s.get("followup_verifications_passed", 0) or 0) for s in active_list
+    )
+    fu_ver_fail = sum(
+        int(s.get("followup_verifications_failed", 0) or 0) for s in active_list
+    )
+    fu_fallback_any = any(bool(s.get("followup_fallback_to_cold")) for s in active_list)
+    fu_fallback_reason = next(
+        (
+            s.get("followup_fallback_reason")
+            for s in active_list
+            if s.get("followup_fallback_reason")
+        ),
+        None,
+    )
+    fu_refused_reason = next(
+        (
+            s.get("followup_refused_reason")
+            for s in active_list
+            if s.get("followup_refused_reason")
+        ),
+        None,
+    )
+    fu_snapshot_point = next(
+        (
+            s.get("followup_snapshot_point")
+            for s in active_list
+            if s.get("followup_snapshot_point") is not None
+        ),
+        None,
+    )
+    fu_earliest_read = next(
+        (
+            s.get("followup_earliest_read")
+            for s in active_list
+            if s.get("followup_earliest_read") is not None
+        ),
+        None,
+    )
+    fu_last_mismatch = next(
+        (
+            s.get("followup_last_mismatch")
+            for s in active_list
+            if s.get("followup_last_mismatch") is not None
+        ),
+        None,
+    )
     capture_wall_s = sum(float(s.get("capture_wall_s", 0.0) or 0.0) for s in active_list)
     verification_wall_s = sum(
         float(s.get("verification_wall_s", 0.0) or 0.0) for s in active_list
@@ -260,10 +316,14 @@ def _merge_worker_snapshot_summaries(
         (s.get("last_mismatch") for s in active_list if s.get("last_mismatch") is not None),
         None,
     )
+    fu_enabled = bool(first.get("followup_cycles_enabled", False))
     merged = {
         "requested": True,
         "active": bool(
             any(bool(s.get("active")) for s in active_list) and not fallback_any
+        ),
+        "scope": first.get(
+            "scope", "cycle_0_and_followup" if fu_enabled else "cycle_0_only"
         ),
         "mode": first.get("mode", "auto"),
         "configured_address": first.get("configured_address"),
@@ -280,6 +340,27 @@ def _merge_worker_snapshot_summaries(
         "verifications_run": ver_run,
         "verifications_passed": ver_pass,
         "verifications_failed": ver_fail,
+        "followup_cycles_enabled": fu_enabled,
+        "followup_active": bool(
+            any(bool(s.get("followup_active")) for s in active_list)
+            and not fu_fallback_any
+            and not fallback_any
+        ),
+        "followup_fallback_to_cold": fu_fallback_any,
+        "followup_fallback_reason": fu_fallback_reason,
+        "followup_refused_reason": fu_refused_reason,
+        "followup_snapshot_point": copy.deepcopy(fu_snapshot_point),
+        "followup_variants_captured": max(
+            int(s.get("followup_variants_captured", 0) or 0) for s in active_list
+        ),
+        "followup_variants_refused": max(
+            int(s.get("followup_variants_refused", 0) or 0) for s in active_list
+        ),
+        "followup_snapshot_boots": fu_snapshot_boots,
+        "followup_cold_boots": fu_cold_boots,
+        "followup_verifications_run": fu_ver_run,
+        "followup_verifications_passed": fu_ver_pass,
+        "followup_verifications_failed": fu_ver_fail,
         "capture_wall_s": round(capture_wall_s, 6),
         "verification_wall_s": round(verification_wall_s, 6),
     }
@@ -291,6 +372,10 @@ def _merge_worker_snapshot_summaries(
         merged["immutable_region_sha256"] = str(first["immutable_region_sha256"])
     if last_mismatch is not None:
         merged["last_mismatch"] = copy.deepcopy(last_mismatch)
+    if fu_earliest_read is not None:
+        merged["followup_earliest_read"] = copy.deepcopy(fu_earliest_read)
+    if fu_last_mismatch is not None:
+        merged["followup_last_mismatch"] = copy.deepcopy(fu_last_mismatch)
     return merged
 
 

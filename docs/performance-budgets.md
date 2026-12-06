@@ -76,7 +76,8 @@ every second, `audit.boot_time_breakdown` also reports:
 which reconciles campaign-level wall time across non-row and row phases:
 `calibration_s`, `control_s`, `determinism_preflight_s`, `corpus_replay_s`,
 `exploration_s`, `live_cross_checks_s`, `checkpoint_writes_s`,
-`snapshot_capture_s`, and `report_and_other_s` against `observed_wall_s`
+`snapshot_capture_s`, `snapshot_verification_s`, and `report_and_other_s`
+against `observed_wall_s`
 (reporting `session_startup_s` separately as an informational subtotal without
 double-counting it). When `parallel_workers > 1`, row boot totals sum across
 workers while `observed_wall_s` reflects wall clock, so `report_and_other_s` is

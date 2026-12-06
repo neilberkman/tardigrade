@@ -8,6 +8,23 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- `state_search.snapshot_start` now holds `stimulus` delivery across
+  `load_machine_snapshot()` and persistent-memory overlay, re-queues
+  fault-phase declarative stimulus frames, re-runs the active recovery
+  `setup_script` (re-attaching IronPython peripheral listeners and per-boot
+  host stimulus frames on the freshly deserialized `Machine`), and calls
+  `stimulus.after_machine_reset()` before starting execution; capture also
+  refuses snapshots if stimulus fired before the snapshot point or if snapshot
+  serialization fails.
+- `state_search.snapshot_start` now gates capture with the same multi-region,
+  OTP, secondary persistent peripheral (`OTPMemory`, secondary `NVMemory`,
+  `SPINORFlash`, `I2CEEPROM`, `CFIFlash`), multi-CPU, and non-CPU DMA bus
+  master safety checks as `read_set_reuse`, restores pending OTP snapshots
+  during overlay defense-in-depth, and records `verification_wall_s` in
+  `recovery_state_search.snapshot_start` (merged across workers and shards and
+  reconciled in `tardigrade perf analyze` under
+  `campaign_wall_time_breakdown.phases_s.snapshot_verification_s` and
+  `boot_time_breakdown.snapshot_overhead`).
 - `tardigrade perf analyze` now reports unit-consistent boot counts under
   `audit.boots` instead of mixing control `boot_cycles` with state-search
   `states_booted` or dropping sharded corpus-replay boots when
@@ -47,6 +64,13 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Warm-reset pre-first-read snapshot starts for follow-up boot cycles
+  (`boot_cycles > 1`) under `state_search.snapshot_start` (enabled by default
+  via `followup_cycles: true`, `scope: "cycle_0_and_followup"`, or set
+  `followup_cycles: false` for cycle-0-only), subject to the same pre-read
+  safety gate, sampled `verify_every` cold-boot verification against
+  `restore_flash_and_boot(current_flash)`, and automatic cold fallback on
+  mismatch.
 - Optional `fault_sweep.fault_handler_early_stop` (`self_branch`, `any`, or
   `{mode, symbols, addresses}`) and `fault_sweep.skip_followup_on_terminal_fault`:
   halts faulting boots immediately upon entering a provably terminal fault

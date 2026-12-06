@@ -1554,6 +1554,7 @@ class RecoveryStateSearchConfig:
         "snapshot_start_enabled",
         "snapshot_start_address",
         "snapshot_start_verify_every",
+        "snapshot_start_followup_cycles",
         "workers",
     )
 
@@ -1586,6 +1587,7 @@ class RecoveryStateSearchConfig:
         snapshot_start_enabled: bool = False,
         snapshot_start_address: Optional[Any] = None,
         snapshot_start_verify_every: int = 10,
+        snapshot_start_followup_cycles: bool = True,
         workers: int = 1,
     ) -> None:
         self.enabled = bool(enabled)
@@ -1808,6 +1810,7 @@ class RecoveryStateSearchConfig:
                 )
             )
         self.snapshot_start_verify_every = int(snapshot_start_verify_every)
+        self.snapshot_start_followup_cycles = bool(snapshot_start_followup_cycles)
         if (
             isinstance(workers, bool)
             or not isinstance(workers, int)
@@ -1889,6 +1892,7 @@ class RecoveryStateSearchConfig:
                         "enabled": True,
                         "address": self.snapshot_start_address,
                         "verify_every": self.snapshot_start_verify_every,
+                        "followup_cycles": self.snapshot_start_followup_cycles,
                     }
                 }
                 if self.snapshot_start_enabled
@@ -8750,6 +8754,7 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
     snapshot_start_enabled = False
     snapshot_start_address = None
     snapshot_start_verify_every = 10
+    snapshot_start_followup_cycles = True
     if snapshot_start_raw is None:
         pass
     elif isinstance(snapshot_start_raw, bool):
@@ -8767,6 +8772,10 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
                 "expected positive integer"
             )
         snapshot_start_verify_every = int(raw_snap_verify_every)
+        snapshot_start_followup_cycles = _parse_bool(
+            snapshot_start_raw.get("followup_cycles", True),
+            "fault_sweep.phase2_fault.state_search.snapshot_start.followup_cycles",
+        )
     else:
         raise ProfileError(
             "fault_sweep.phase2_fault.state_search.snapshot_start: expected boolean or mapping"
@@ -8811,6 +8820,7 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
         snapshot_start_enabled=snapshot_start_enabled,
         snapshot_start_address=snapshot_start_address,
         snapshot_start_verify_every=snapshot_start_verify_every,
+        snapshot_start_followup_cycles=snapshot_start_followup_cycles,
         workers=int(raw_workers),
     )
 
@@ -13832,7 +13842,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
             if isinstance(snapshot_start_raw, dict):
                 _reject_unknown_keys(
                     snapshot_start_raw,
-                    frozenset({"enabled", "address", "verify_every"}),
+                    frozenset({"enabled", "address", "verify_every", "followup_cycles"}),
                     "fault_sweep.phase2_fault.state_search.snapshot_start",
                 )
             first_cuts = state_search.get("first_cuts")

@@ -1079,9 +1079,54 @@ def _merge_snapshot_start_summaries(local_summaries):
         (s.get("last_mismatch") for s in raw if s.get("last_mismatch") is not None),
         None,
     )
+    fu_fallback_any = any(bool(s.get("followup_fallback_to_cold")) for s in raw)
+    fu_fallback_reason = next(
+        (
+            s.get("followup_fallback_reason")
+            for s in raw
+            if s.get("followup_fallback_reason")
+        ),
+        None,
+    )
+    fu_refused_reason = next(
+        (
+            s.get("followup_refused_reason")
+            for s in raw
+            if s.get("followup_refused_reason")
+        ),
+        None,
+    )
+    fu_snapshot_point = next(
+        (
+            s.get("followup_snapshot_point")
+            for s in raw
+            if s.get("followup_snapshot_point") is not None
+        ),
+        None,
+    )
+    fu_earliest_read = next(
+        (
+            s.get("followup_earliest_read")
+            for s in raw
+            if s.get("followup_earliest_read") is not None
+        ),
+        None,
+    )
+    fu_last_mismatch = next(
+        (
+            s.get("followup_last_mismatch")
+            for s in raw
+            if s.get("followup_last_mismatch") is not None
+        ),
+        None,
+    )
+    fu_enabled = bool(first.get("followup_cycles_enabled", False))
     merged = {
         "requested": True,
         "active": bool(any(bool(s.get("active")) for s in raw) and not fallback_any),
+        "scope": first.get(
+            "scope", "cycle_0_and_followup" if fu_enabled else "cycle_0_only"
+        ),
         "mode": first.get("mode", "auto"),
         "configured_address": first.get("configured_address"),
         "fallback_to_cold": fallback_any,
@@ -1097,6 +1142,37 @@ def _merge_snapshot_start_summaries(local_summaries):
         "verifications_run": sum(int(s.get("verifications_run", 0) or 0) for s in raw),
         "verifications_passed": sum(int(s.get("verifications_passed", 0) or 0) for s in raw),
         "verifications_failed": sum(int(s.get("verifications_failed", 0) or 0) for s in raw),
+        "followup_cycles_enabled": fu_enabled,
+        "followup_active": bool(
+            any(bool(s.get("followup_active")) for s in raw)
+            and not fu_fallback_any
+            and not fallback_any
+        ),
+        "followup_fallback_to_cold": fu_fallback_any,
+        "followup_fallback_reason": fu_fallback_reason,
+        "followup_refused_reason": fu_refused_reason,
+        "followup_snapshot_point": copy.deepcopy(fu_snapshot_point),
+        "followup_variants_captured": max(
+            int(s.get("followup_variants_captured", 0) or 0) for s in raw
+        ),
+        "followup_variants_refused": max(
+            int(s.get("followup_variants_refused", 0) or 0) for s in raw
+        ),
+        "followup_snapshot_boots": sum(
+            int(s.get("followup_snapshot_boots", 0) or 0) for s in raw
+        ),
+        "followup_cold_boots": sum(
+            int(s.get("followup_cold_boots", 0) or 0) for s in raw
+        ),
+        "followup_verifications_run": sum(
+            int(s.get("followup_verifications_run", 0) or 0) for s in raw
+        ),
+        "followup_verifications_passed": sum(
+            int(s.get("followup_verifications_passed", 0) or 0) for s in raw
+        ),
+        "followup_verifications_failed": sum(
+            int(s.get("followup_verifications_failed", 0) or 0) for s in raw
+        ),
         "capture_wall_s": round(
             sum(float(s.get("capture_wall_s", 0.0) or 0.0) for s in raw), 6
         ),
@@ -1112,6 +1188,10 @@ def _merge_snapshot_start_summaries(local_summaries):
         merged["immutable_region_sha256"] = str(first["immutable_region_sha256"])
     if last_mismatch is not None:
         merged["last_mismatch"] = copy.deepcopy(last_mismatch)
+    if fu_earliest_read is not None:
+        merged["followup_earliest_read"] = copy.deepcopy(fu_earliest_read)
+    if fu_last_mismatch is not None:
+        merged["followup_last_mismatch"] = copy.deepcopy(fu_last_mismatch)
     return merged
 
 

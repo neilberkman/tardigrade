@@ -8036,6 +8036,9 @@ def restore_boundary_persistent_snapshot(path):
 def _boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=None, wall_timeout=None):
     if wall_timeout is None:
         wall_timeout = phase2_wall_timeout_s
+    initial_boot_entry_hits = int(
+        globals().pop('_pending_followup_initial_boot_entry_hits', 0) or 0
+    )
     _time_mod = globals().get('_time')
     _snap_fn = globals().get('_snapshot_timing_counters')
     _diff_fn = globals().get('_diff_timing_counters')
@@ -8064,8 +8067,7 @@ def _boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=
         (_cycle_run_t0 - _cycle_load_extra_t0)
         - (_spec_fn(_cycle_load_extra_delta) if callable(_spec_fn) else 0.0),
     )
-    status = globals().get('_run_recovery_boot_until_done', run_until_done)(
-        cpu_ref,
+    _fu_run_kwargs = dict(
         label='{}_{}'.format(label, cycle_index),
         expect_writes=False,
         zero_writes_is_brick=False,
@@ -8077,6 +8079,12 @@ def _boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=
         enforce_content_criteria=True,
         fault_injected=fault_injected,
         followup_cycle=True,
+    )
+    if int(initial_boot_entry_hits or 0) > 0:
+        _fu_run_kwargs['initial_boot_entry_hits'] = int(initial_boot_entry_hits)
+    status = globals().get('_run_recovery_boot_until_done', run_until_done)(
+        cpu_ref,
+        **_fu_run_kwargs
     )
     _cycle_post_t0 = _time_mod.time() if _time_mod is not None else 0.0
     _cycle_post_counters0 = _snap_fn() if callable(_snap_fn) else None
@@ -8152,6 +8160,194 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
     _snap_fn = globals().get('_snapshot_timing_counters')
     _diff_fn = globals().get('_diff_timing_counters')
     _spec_fn = globals().get('_special_timing_sum')
+    _fu_snap_ctx = globals().get('_pending_followup_snapshot_ctx')
+    _active_fu_boot_ctx = globals().get('_active_followup_boot_timing_context')
+    _excluded_followup_wall_s = 0.0
+
+    def _record_excluded_followup_overhead(dt_s, c_before, c_after):
+        delta_s = max(0.0, float(dt_s))
+        _delta_map = (
+            _diff_fn(c_before, c_after)
+            if (callable(_diff_fn) and isinstance(c_before, dict) and isinstance(c_after, dict))
+            else {}
+        )
+        if isinstance(_active_fu_boot_ctx, dict):
+            _active_fu_boot_ctx['excluded_snapshot_overhead_s'] = (
+                float(_active_fu_boot_ctx.get('excluded_snapshot_overhead_s', 0.0)) + delta_s
+            )
+            _active_fu_boot_ctx['excluded_special_s'] = (
+                float(_active_fu_boot_ctx.get('excluded_special_s', 0.0))
+                + (float(_spec_fn(_delta_map)) if callable(_spec_fn) else 0.0)
+            )
+            _cs = _active_fu_boot_ctx.get('counters_start')
+            if isinstance(_cs, dict):
+                for _k in ('state_probe_s', 'boot_cycle_hook_s', 'setup_script_s', 'stimulus_wall_s', 'state_probe_calls'):
+                    if _k in _delta_map:
+                        _cs[_k] = _cs.get(_k, 0) + _delta_map[_k]
+        return delta_s
+
+    def _read_current_nvm_raw():
+        _b_now = backend
+        if _b_now['kind'] == 'mram':
+            return _b_now['data'].ReadBytes(0, flash_size)
+        if _b_now['kind'] == 'slow':
+            return _b_now['data'].Nvm.ReadBytes(0, flash_size)
+        return _b_now['data'].Flash.ReadBytes(0, flash_size)
+
+    def _save_boot_tree_runtime_state():
+        _st_api = globals().get('stimulus')
+        return {
+            'stimulus': (
+                _st_api.snapshot_state()
+                if (_st_api is not None and hasattr(_st_api, 'snapshot_state'))
+                else None
+            ),
+            'phase_setup_runs': set(globals().get('_phase_setup_runs') or ()),
+            'decl_runs': set(globals().get('_declarative_stimulus_runs') or ()),
+            'trial_reset_kinds': list(globals().get('_trial_boot_reset_kinds') or ()),
+            'current_reset_kind': globals().get('_current_boot_reset_kind'),
+            'next_reset_kind': globals().get('_next_reset_kind'),
+        }
+
+    def _restore_boot_tree_runtime_state(saved_bt):
+        if not isinstance(saved_bt, dict):
+            return
+        _st_api = globals().get('stimulus')
+        if (
+            saved_bt.get('stimulus') is not None
+            and _st_api is not None
+            and hasattr(_st_api, 'restore_state')
+        ):
+            _st_api.restore_state(saved_bt['stimulus'])
+        _psr = globals().get('_phase_setup_runs')
+        if isinstance(_psr, set):
+            _psr.clear()
+            _psr.update(saved_bt.get('phase_setup_runs') or ())
+        _dr = globals().get('_declarative_stimulus_runs')
+        if isinstance(_dr, set):
+            _dr.clear()
+            _dr.update(saved_bt.get('decl_runs') or ())
+        globals()['_trial_boot_reset_kinds'] = list(saved_bt.get('trial_reset_kinds') or ())
+        globals()['_current_boot_reset_kind'] = saved_bt.get('current_reset_kind')
+        globals()['_next_reset_kind'] = saved_bt.get('next_reset_kind')
+
+    def _run_one_followup_cycle_body(
+        cycle_index_val,
+        cur_flash_raw,
+        cur_flash_py,
+        cur_uncorr,
+        fu_snap_rec,
+        pre_hook_t0,
+        pre_hook_counters0,
+    ):
+        _c_t0 = pre_hook_t0
+        _c_counters0 = pre_hook_counters0
+        if fu_snap_rec is not None:
+            globals()['_recovery_zero_vector_guard'] = False
+            globals()['_recovery_erased_vector_lockup'] = None
+            _restore_snap_fn = globals().get('_restore_pre_first_read_snapshot_state')
+            _restore_snap_fn(
+                fu_snap_rec,
+                cur_flash_raw,
+                cur_uncorr,
+                state_bytes=cur_flash_py,
+                reset_kind='warm',
+                is_followup=True,
+            )
+            if _hash_bypass_active:
+                apply_hash_bypass()
+            _init_hits = int(fu_snap_rec.get('boot_entry_hits', 1))
+        else:
+            _set_kind_fn = globals().get('_set_next_reset_kind')
+            if callable(_set_kind_fn):
+                _set_kind_fn('warm')
+            globals()['_pending_recovery_uncorrectable_offsets'] = list(cur_uncorr)
+            restore_flash_and_boot(cur_flash_raw)
+            if cur_uncorr:
+                _restore_mram_uncorrectable_offsets(cur_uncorr)
+            if _hash_bypass_active:
+                apply_hash_bypass()
+            _init_hits = 0
+        _cyc_load_t1 = _time.time()
+        _cyc_load_delta = (
+            _diff_fn(_c_counters0, _snap_fn())
+            if (callable(_snap_fn) and callable(_diff_fn))
+            else {}
+        )
+        _cyc_pre_load_s = max(
+            0.0,
+            (_cyc_load_t1 - _c_t0)
+            - (_spec_fn(_cyc_load_delta) if callable(_spec_fn) else 0.0),
+        )
+        if _init_hits > 0:
+            globals()['_pending_followup_initial_boot_entry_hits'] = int(_init_hits)
+        try:
+            _rec = _boot_followup_cycle(
+                cycle_index_val,
+                fault_injected,
+                label,
+                effective_criteria=effective_criteria,
+                wall_timeout=cycle_wall_timeout,
+            )
+        finally:
+            globals().pop('_pending_followup_initial_boot_entry_hits', None)
+        _cyc_t1 = _time.time()
+        _cyc_total_delta = (
+            _diff_fn(_c_counters0, _snap_fn())
+            if (callable(_snap_fn) and callable(_diff_fn))
+            else {}
+        )
+        _ft = _rec.pop('_followup_timing', None) or {}
+        _c_wt = _ft.get('wall_time_breakdown') or {}
+        _c_machine_load_s = _cyc_pre_load_s + float(_ft.get('load_extra_s', 0.0))
+        _c_pre_first_read_s = float(_c_wt.get('pre_first_persistent_read_s', 0.0))
+        _c_boot_exec_s = float(_c_wt.get('cut_boot_s', 0.0))
+        _c_boot_wall_s = _c_machine_load_s + _c_pre_first_read_s + _c_boot_exec_s
+        _c_outside_rf_s = float(_c_wt.get('outside_run_for_s', 0.0))
+        _c_non_stim_settle_s = float(
+            _c_wt.get(
+                'non_stim_settle_s',
+                max(
+                    0.0,
+                    float(_c_wt.get('settle_run_for_s', 0.0))
+                    - float(_c_wt.get('stimulus_in_settle_s', 0.0)),
+                ),
+            )
+        )
+        _c_post_eval_s = float(_ft.get('post_eval_s', 0.0))
+        _c_probe_s = float(_cyc_total_delta.get('state_probe_s', 0.0))
+        _c_hook_s = float(_cyc_total_delta.get('boot_cycle_hook_s', 0.0))
+        _c_setup_s = float(_cyc_total_delta.get('setup_script_s', 0.0))
+        _c_stim_s = float(_cyc_total_delta.get('stimulus_wall_s', 0.0))
+        _c_harness_s = (
+            _c_hook_s
+            + _c_setup_s
+            + _c_stim_s
+            + _c_outside_rf_s
+            + _c_non_stim_settle_s
+            + _c_post_eval_s
+        )
+        _c_measured_s = max(0.0, _cyc_t1 - _c_t0)
+        _rec['boot_time_breakdown'] = {
+            'cycle': int(cycle_index_val),
+            'measured_wall_s': round(_c_measured_s, 6),
+            'boot_wall_s': round(_c_boot_wall_s, 6),
+            'machine_load_s': round(_c_machine_load_s, 6),
+            'pre_first_persistent_read_s': round(_c_pre_first_read_s, 6),
+            'boot_execution_s': round(_c_boot_exec_s, 6),
+            'state_probe_s': round(_c_probe_s, 6),
+            'harness_and_stimulus_waits_s': round(_c_harness_s, 6),
+            'first_persistent_read': _ft.get('first_persistent_read'),
+            'details': {
+                'outside_run_for_s': round(_c_outside_rf_s, 6),
+                'non_stim_settle_s': round(_c_non_stim_settle_s, 6),
+                'evaluate_and_record_s': round(_c_post_eval_s, 6),
+                'boot_cycle_hook_s': round(_c_hook_s, 6),
+                'setup_script_s': round(_c_setup_s, 6),
+                'stimulus_callbacks_s': round(_c_stim_s, 6),
+            },
+        }
+        return _rec
 
     try:
         for cycle_index in range(int(start_cycle_index), int(boot_cycles)):
@@ -8182,93 +8378,255 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                 if (b['kind'] in ('mram', 'slow') or _mram_uncorrectable_target() is not None)
                 else []
             )
-            if b['kind'] == 'mram':
-                current_flash = b['data'].ReadBytes(0, flash_size)
+            current_flash = _read_current_nvm_raw()
+            _fu_snap_rec = None
+            _fu_mgr = (
+                _fu_snap_ctx.get('snapshot_mgr')
+                if isinstance(_fu_snap_ctx, dict)
+                else None
+            )
+            _current_flash_py = None
+            if (
+                _fu_mgr is not None
+                and getattr(_fu_mgr, 'followup_cycles_enabled', False)
+                and callable(globals().get('_capture_followup_pre_first_read_snapshot'))
+                and callable(globals().get('_restore_pre_first_read_snapshot_state'))
+            ):
+                _fu_obs_spans = _fu_snap_ctx.get('obs_spans') or ()
+                _fu_imm_sha = _fu_snap_ctx.get('imm_sha')
+                _fu_code_ok = True
+                if _fu_obs_spans and _fu_imm_sha is not None:
+                    _current_flash_py = bytes(bytearray(to_py_bytes(current_flash)))
+                    _fu_base, _, _, _ = _replay_storage_geometry()
+                    _fu_tmp_state = PersistentState.from_bytes(
+                        bytearray(_current_flash_py),
+                        name='nvm',
+                        base_address=_fu_base,
+                    )
+                    _cur_fu_imm = compute_immutable_region_digest(
+                        _fu_tmp_state,
+                        'nvm',
+                        _fu_obs_spans,
+                        program_unit=int(_fu_snap_ctx.get('effective_program_unit') or 4),
+                    )
+                    _fu_code_ok = (_cur_fu_imm == _fu_imm_sha)
+                if _fu_code_ok:
+                    _fu_vkey = (
+                        'followup',
+                        int(cycle_index),
+                        _fu_snap_ctx.get('base_variant_key'),
+                    )
+                    if _fu_mgr.get_followup_snapshot(_fu_vkey) is None and _fu_mgr.should_use_followup_snapshot(_fu_vkey):
+                        _cap_c0 = _snap_fn() if callable(_snap_fn) else None
+                        _cap_t0 = _time.time()
+                        _fu_snap_rec = _fu_mgr.capture_or_get_followup(
+                            _fu_vkey,
+                            lambda vk: _capture_followup_pre_first_read_snapshot(
+                                vk,
+                                current_flash,
+                                followup_uncorr,
+                                cycle_index,
+                                _fu_snap_ctx.get('chain') or (),
+                                _fu_snap_ctx.get('generation', 1),
+                                _fu_snap_ctx.get('snapshot_cfg') or {},
+                                _fu_snap_ctx.get('sample_state'),
+                            ),
+                        )
+                        _cap_dt = max(0.0, _time.time() - _cap_t0)
+                        _cap_c1 = _snap_fn() if callable(_snap_fn) else None
+                        if _cap_dt > 0.0:
+                            _excluded_followup_wall_s += _record_excluded_followup_overhead(
+                                _cap_dt, _cap_c0, _cap_c1
+                            )
+                            _cyc_t0 += _cap_dt
+                            if isinstance(_cyc_counters0, dict) and isinstance(_cap_c0, dict) and isinstance(_cap_c1, dict):
+                                _cap_delta = _diff_fn(_cap_c0, _cap_c1)
+                                for _ck in ('state_probe_s', 'boot_cycle_hook_s', 'setup_script_s', 'stimulus_wall_s', 'state_probe_calls'):
+                                    if _ck in _cap_delta:
+                                        _cyc_counters0[_ck] = _cyc_counters0.get(_ck, 0) + _cap_delta[_ck]
+                    else:
+                        _fu_snap_rec = _fu_mgr.capture_or_get_followup(
+                            _fu_vkey, lambda _vk: {'ok': False}
+                        )
+                    if _fu_snap_rec is not None and _fu_obs_spans:
+                        if _current_flash_py is None:
+                            _current_flash_py = bytes(bytearray(to_py_bytes(current_flash)))
+                        _fu_snap_rec = dict(_fu_snap_rec, overlay_spans=_fu_obs_spans)
+            if _fu_snap_rec is not None:
+                _fu_ord = _fu_mgr.note_followup_snapshot_boot()
+                _do_inner_verify = (
+                    not bool(_fu_snap_ctx.get('outer_cold_verified', False))
+                ) and _fu_mgr.should_verify_followup_boot(_fu_ord)
+                if _do_inner_verify:
+                    _pre_bt = _save_boot_tree_runtime_state()
+                    _snap_fu_c0 = _snap_fn() if callable(_snap_fn) else None
+                    _snap_fu_t0 = _time.time()
+                    _snap_cycle_rec = _run_one_followup_cycle_body(
+                        cycle_index,
+                        current_flash,
+                        _current_flash_py,
+                        followup_uncorr,
+                        _fu_snap_rec,
+                        _cyc_t0,
+                        _cyc_counters0,
+                    )
+                    _snap_fu_wall_s = max(0.0, _time.time() - _snap_fu_t0)
+                    _snap_fu_c1 = _snap_fn() if callable(_snap_fn) else None
+                    _snap_post_bytes = bytes(bytearray(to_py_bytes(_read_current_nvm_raw())))
+                    _snap_post_marks = (
+                        _snapshot_mram_uncorrectable_offsets()
+                        if (b['kind'] in ('mram', 'slow') or _mram_uncorrectable_target() is not None)
+                        else []
+                    )
+                    _post_snap_bt = _save_boot_tree_runtime_state()
+
+                    _restore_boot_tree_runtime_state(_pre_bt)
+                    _cold_fu_c0 = _snap_fn() if callable(_snap_fn) else None
+                    _cold_fu_t0 = _time.time()
+                    _cold_cycle_rec = _run_one_followup_cycle_body(
+                        cycle_index,
+                        current_flash,
+                        _current_flash_py,
+                        followup_uncorr,
+                        None,
+                        _cold_fu_t0,
+                        _cold_fu_c0,
+                    )
+                    _cold_fu_wall_s = max(0.0, _time.time() - _cold_fu_t0)
+                    _cold_fu_c1 = _snap_fn() if callable(_snap_fn) else None
+                    _cold_post_bytes = bytes(bytearray(to_py_bytes(_read_current_nvm_raw())))
+                    _cold_post_marks = (
+                        _snapshot_mram_uncorrectable_offsets()
+                        if (b['kind'] in ('mram', 'slow') or _mram_uncorrectable_target() is not None)
+                        else []
+                    )
+                    _cmp_fu_t0 = _time.time()
+                    _fu_verdict = _fu_mgr.verify_followup_against_cold_boot(
+                        snapshot_cycle=_snap_cycle_rec,
+                        snapshot_final_bytes=_snap_post_bytes,
+                        snapshot_final_marks=_snap_post_marks,
+                        cold_cycle=_cold_cycle_rec,
+                        cold_final_bytes=_cold_post_bytes,
+                        cold_final_marks=_cold_post_marks,
+                        cycle_index=cycle_index,
+                        chain=_fu_snap_ctx.get('chain'),
+                    )
+                    _cmp_fu_s = max(0.0, _time.time() - _cmp_fu_t0)
+                    if _fu_verdict.get('matched'):
+                        _fu_mgr.note_verification_wall(_cold_fu_wall_s + _cmp_fu_s)
+                        _excluded_followup_wall_s += _record_excluded_followup_overhead(
+                            _cold_fu_wall_s + _cmp_fu_s, _cold_fu_c0, _cold_fu_c1
+                        )
+                        _restore_boot_tree_runtime_state(_post_snap_bt)
+                        cycle_record = _snap_cycle_rec
+                    else:
+                        _fu_mgr.note_verification_wall(_snap_fu_wall_s + _cmp_fu_s)
+                        _excluded_followup_wall_s += _record_excluded_followup_overhead(
+                            _snap_fu_wall_s + _cmp_fu_s, _snap_fu_c0, _snap_fu_c1
+                        )
+                        log(
+                            'snapshot_start: follow-up cold-boot verification mismatch at '
+                            'cycle={} ordinal={}; falling back follow-up cycles to cold boots ({})'.format(
+                                cycle_index, _fu_ord, _fu_verdict.get('differences')
+                            )
+                        )
+                        cycle_record = _cold_cycle_rec
+                else:
+                    cycle_record = _run_one_followup_cycle_body(
+                        cycle_index,
+                        current_flash,
+                        _current_flash_py,
+                        followup_uncorr,
+                        _fu_snap_rec,
+                        _cyc_t0,
+                        _cyc_counters0,
+                    )
             else:
-                current_flash = b['data'].Flash.ReadBytes(0, flash_size)
-            _set_kind_fn = globals().get('_set_next_reset_kind')
-            if callable(_set_kind_fn):
-                _set_kind_fn('warm')
-            globals()['_pending_recovery_uncorrectable_offsets'] = list(followup_uncorr)
-            restore_flash_and_boot(current_flash)
-            if followup_uncorr:
-                _restore_mram_uncorrectable_offsets(followup_uncorr)
-            if _hash_bypass_active:
-                apply_hash_bypass()
-            _cyc_load_t1 = _time.time()
-            _cyc_load_delta = (
-                _diff_fn(_cyc_counters0, _snap_fn())
-                if (callable(_snap_fn) and callable(_diff_fn))
-                else {}
-            )
-            _cyc_pre_load_s = max(
-                0.0,
-                (_cyc_load_t1 - _cyc_t0)
-                - (_spec_fn(_cyc_load_delta) if callable(_spec_fn) else 0.0),
-            )
-            cycle_record = _boot_followup_cycle(
-                cycle_index,
-                fault_injected,
-                label,
-                effective_criteria=effective_criteria,
-                wall_timeout=cycle_wall_timeout,
-            )
-            _cyc_t1 = _time.time()
-            _cyc_total_delta = (
-                _diff_fn(_cyc_counters0, _snap_fn())
-                if (callable(_snap_fn) and callable(_diff_fn))
-                else {}
-            )
-            _ft = cycle_record.pop('_followup_timing', None) or {}
-            _c_wt = _ft.get('wall_time_breakdown') or {}
-            _c_machine_load_s = _cyc_pre_load_s + float(_ft.get('load_extra_s', 0.0))
-            _c_pre_first_read_s = float(_c_wt.get('pre_first_persistent_read_s', 0.0))
-            _c_boot_exec_s = float(_c_wt.get('cut_boot_s', 0.0))
-            _c_boot_wall_s = _c_machine_load_s + _c_pre_first_read_s + _c_boot_exec_s
-            _c_outside_rf_s = float(_c_wt.get('outside_run_for_s', 0.0))
-            _c_non_stim_settle_s = float(
-                _c_wt.get(
-                    'non_stim_settle_s',
-                    max(
-                        0.0,
-                        float(_c_wt.get('settle_run_for_s', 0.0))
-                        - float(_c_wt.get('stimulus_in_settle_s', 0.0)),
-                    ),
+                if _fu_mgr is not None and getattr(_fu_mgr, 'followup_cycles_enabled', False):
+                    _fu_mgr.note_followup_cold_boot()
+                _set_kind_fn = globals().get('_set_next_reset_kind')
+                if callable(_set_kind_fn):
+                    _set_kind_fn('warm')
+                globals()['_pending_recovery_uncorrectable_offsets'] = list(followup_uncorr)
+                restore_flash_and_boot(current_flash)
+                if followup_uncorr:
+                    _restore_mram_uncorrectable_offsets(followup_uncorr)
+                if _hash_bypass_active:
+                    apply_hash_bypass()
+                _cyc_load_t1 = _time.time()
+                _cyc_load_delta = (
+                    _diff_fn(_cyc_counters0, _snap_fn())
+                    if (callable(_snap_fn) and callable(_diff_fn))
+                    else {}
                 )
-            )
-            _c_post_eval_s = float(_ft.get('post_eval_s', 0.0))
-            _c_probe_s = float(_cyc_total_delta.get('state_probe_s', 0.0))
-            _c_hook_s = float(_cyc_total_delta.get('boot_cycle_hook_s', 0.0))
-            _c_setup_s = float(_cyc_total_delta.get('setup_script_s', 0.0))
-            _c_stim_s = float(_cyc_total_delta.get('stimulus_wall_s', 0.0))
-            _c_harness_s = (
-                _c_hook_s
-                + _c_setup_s
-                + _c_stim_s
-                + _c_outside_rf_s
-                + _c_non_stim_settle_s
-                + _c_post_eval_s
-            )
-            _c_measured_s = max(0.0, _cyc_t1 - _cyc_t0)
-            cycle_record['boot_time_breakdown'] = {
-                'cycle': int(cycle_index),
-                'measured_wall_s': round(_c_measured_s, 6),
-                'boot_wall_s': round(_c_boot_wall_s, 6),
-                'machine_load_s': round(_c_machine_load_s, 6),
-                'pre_first_persistent_read_s': round(_c_pre_first_read_s, 6),
-                'boot_execution_s': round(_c_boot_exec_s, 6),
-                'state_probe_s': round(_c_probe_s, 6),
-                'harness_and_stimulus_waits_s': round(_c_harness_s, 6),
-                'first_persistent_read': _ft.get('first_persistent_read'),
-                'details': {
-                    'outside_run_for_s': round(_c_outside_rf_s, 6),
-                    'non_stim_settle_s': round(_c_non_stim_settle_s, 6),
-                    'evaluate_and_record_s': round(_c_post_eval_s, 6),
-                    'boot_cycle_hook_s': round(_c_hook_s, 6),
-                    'setup_script_s': round(_c_setup_s, 6),
-                    'stimulus_callbacks_s': round(_c_stim_s, 6),
-                },
-            }
+                _cyc_pre_load_s = max(
+                    0.0,
+                    (_cyc_load_t1 - _cyc_t0)
+                    - (_spec_fn(_cyc_load_delta) if callable(_spec_fn) else 0.0),
+                )
+                cycle_record = _boot_followup_cycle(
+                    cycle_index,
+                    fault_injected,
+                    label,
+                    effective_criteria=effective_criteria,
+                    wall_timeout=cycle_wall_timeout,
+                )
+                _cyc_t1 = _time.time()
+                _cyc_total_delta = (
+                    _diff_fn(_cyc_counters0, _snap_fn())
+                    if (callable(_snap_fn) and callable(_diff_fn))
+                    else {}
+                )
+                _ft = cycle_record.pop('_followup_timing', None) or {}
+                _c_wt = _ft.get('wall_time_breakdown') or {}
+                _c_machine_load_s = _cyc_pre_load_s + float(_ft.get('load_extra_s', 0.0))
+                _c_pre_first_read_s = float(_c_wt.get('pre_first_persistent_read_s', 0.0))
+                _c_boot_exec_s = float(_c_wt.get('cut_boot_s', 0.0))
+                _c_boot_wall_s = _c_machine_load_s + _c_pre_first_read_s + _c_boot_exec_s
+                _c_outside_rf_s = float(_c_wt.get('outside_run_for_s', 0.0))
+                _c_non_stim_settle_s = float(
+                    _c_wt.get(
+                        'non_stim_settle_s',
+                        max(
+                            0.0,
+                            float(_c_wt.get('settle_run_for_s', 0.0))
+                            - float(_c_wt.get('stimulus_in_settle_s', 0.0)),
+                        ),
+                    )
+                )
+                _c_post_eval_s = float(_ft.get('post_eval_s', 0.0))
+                _c_probe_s = float(_cyc_total_delta.get('state_probe_s', 0.0))
+                _c_hook_s = float(_cyc_total_delta.get('boot_cycle_hook_s', 0.0))
+                _c_setup_s = float(_cyc_total_delta.get('setup_script_s', 0.0))
+                _c_stim_s = float(_cyc_total_delta.get('stimulus_wall_s', 0.0))
+                _c_harness_s = (
+                    _c_hook_s
+                    + _c_setup_s
+                    + _c_stim_s
+                    + _c_outside_rf_s
+                    + _c_non_stim_settle_s
+                    + _c_post_eval_s
+                )
+                _c_measured_s = max(0.0, _cyc_t1 - _cyc_t0)
+                cycle_record['boot_time_breakdown'] = {
+                    'cycle': int(cycle_index),
+                    'measured_wall_s': round(_c_measured_s, 6),
+                    'boot_wall_s': round(_c_boot_wall_s, 6),
+                    'machine_load_s': round(_c_machine_load_s, 6),
+                    'pre_first_persistent_read_s': round(_c_pre_first_read_s, 6),
+                    'boot_execution_s': round(_c_boot_exec_s, 6),
+                    'state_probe_s': round(_c_probe_s, 6),
+                    'harness_and_stimulus_waits_s': round(_c_harness_s, 6),
+                    'first_persistent_read': _ft.get('first_persistent_read'),
+                    'details': {
+                        'outside_run_for_s': round(_c_outside_rf_s, 6),
+                        'non_stim_settle_s': round(_c_non_stim_settle_s, 6),
+                        'evaluate_and_record_s': round(_c_post_eval_s, 6),
+                        'boot_cycle_hook_s': round(_c_hook_s, 6),
+                        'setup_script_s': round(_c_setup_s, 6),
+                        'stimulus_callbacks_s': round(_c_stim_s, 6),
+                    },
+                }
             cycle_records.append(cycle_record)
             if (
                 cycle_record.get('infrastructure_error')
@@ -8287,7 +8645,7 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                 cycle=_saved_role.get('cycle', 0),
             )
 
-    followup_ms = int((_time.time() - followup_t0) * 1000)
+    followup_ms = int(max(0.0, (_time.time() - followup_t0) - _excluded_followup_wall_s) * 1000)
     return cycle_records, analyze_boot_cycles(cycle_records), followup_ms
 
 
@@ -19065,7 +19423,10 @@ def _assemble_boot_time_breakdown(
         return None
     started_t = float(boot_ctx.get('started_t', build_entered_t))
     cal_phase1_wall_s = max(0.0, float(boot_ctx.get('calibration_phase1_wall_s', 0.0)))
-    measured_boot_wall_s = max(0.0, float(build_finished_t) - started_t) + cal_phase1_wall_s
+    excluded_overhead_s = max(0.0, float(boot_ctx.get('excluded_snapshot_overhead_s', 0.0)))
+    measured_boot_wall_s = max(
+        0.0, float(build_finished_t) - started_t - excluded_overhead_s
+    ) + cal_phase1_wall_s
     total_delta = _diff_timing_counters(
         boot_ctx.get('counters_start'), counters_build_finished
     )
@@ -19271,17 +19632,21 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
         skip_followup_if_failed = True
         signals['followup_skipped_on_terminal_fault'] = True
         signals['followup_skipped_reason'] = 'terminal_fault_no_nvm_change'
-    boot_cycle_records, multi_boot_analysis, followup_ms = run_followup_boot_cycles(
-        boot_outcome,
-        boot_slot,
-        signals,
-        initial_status=p2_status,
-        fault_injected=fault_injected,
-        label=followup_label,
-        effective_criteria=eff_criteria,
-        cycle_wall_timeout=cycle_wall_timeout,
-        skip_if_initial_failed=skip_followup_if_failed,
-    )
+    globals()['_active_followup_boot_timing_context'] = _active_boot_ctx
+    try:
+        boot_cycle_records, multi_boot_analysis, followup_ms = run_followup_boot_cycles(
+            boot_outcome,
+            boot_slot,
+            signals,
+            initial_status=p2_status,
+            fault_injected=fault_injected,
+            label=followup_label,
+            effective_criteria=eff_criteria,
+            cycle_wall_timeout=cycle_wall_timeout,
+            skip_if_initial_failed=skip_followup_if_failed,
+        )
+    finally:
+        globals().pop('_active_followup_boot_timing_context', None)
     _fu_t1 = _time.time() if _active_boot_ctx is not None else 0.0
     _counters_fu_end = (
         _snap_counters_fn()
@@ -19625,12 +19990,19 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
                 + max(0.0, float(_cb_det.get('setup_script_s', 0.0)))
                 + max(0.0, float(_cb_det.get('stimulus_callbacks_s', 0.0)))
             )
+        _fu_excl_wall_s = max(
+            0.0, float(_active_boot_ctx.get('excluded_snapshot_overhead_s', 0.0))
+        )
+        _fu_excl_special_s = max(
+            0.0, float(_active_boot_ctx.get('excluded_special_s', 0.0))
+        )
         _fu_non_cycle_special_s = max(
-            0.0, _special_sum_fn(_fu_total_delta) - _fu_cycles_special_s
+            0.0,
+            _special_sum_fn(_fu_total_delta) - _fu_cycles_special_s - _fu_excl_special_s,
         )
         _seg2_harness_s = max(
             0.0,
-            max(0.0, _fu_t1 - _fu_t0)
+            max(0.0, (_fu_t1 - _fu_t0) - _fu_excl_wall_s)
             - _fu_cycles_measured_s
             - _fu_non_cycle_special_s,
         )
@@ -28190,10 +28562,376 @@ def _capture_pre_first_read_snapshot(variant_key, sample_state, chain, generatio
     }
 
 
+def _capture_followup_pre_first_read_snapshot(
+    variant_key,
+    current_flash,
+    followup_uncorr,
+    cycle_index,
+    chain,
+    generation,
+    snap_cfg,
+    sample_state,
+):
+    """Capture a warm-reset pre-first-read snapshot for follow-up boot cycles."""
+    capture_t0 = _time.time()
+    safety_ok, safety_err = _evaluate_snapshot_start_safety(sample_state)
+    if not safety_ok:
+        return {
+            'ok': False,
+            'refused_reason': str(safety_err or 'snapshot_safety_gate_refused'),
+            'earliest_read': None,
+            'capture_wall_s': max(0.0, _time.time() - capture_t0),
+        }
+    fpr_target, fpr_obs, fpr_ok, fpr_err = _first_persistent_read_target()
+    if not fpr_ok or fpr_target is None or fpr_obs is None:
+        return {
+            'ok': False,
+            'refused_reason': str(fpr_err or 'backend_read_observation_unsupported'),
+            'earliest_read': None,
+            'capture_wall_s': max(0.0, _time.time() - capture_t0),
+        }
+
+    configured_address = snap_cfg.get('address') if isinstance(snap_cfg, dict) else None
+    mode = 'address' if configured_address is not None else 'auto'
+
+    _stim_api = globals().get('stimulus')
+    _saved_stim_state = (
+        _stim_api.snapshot_state()
+        if (_stim_api is not None and hasattr(_stim_api, 'snapshot_state'))
+        else None
+    )
+    _saved_event_count = (
+        len(_stim_api.report())
+        if (_stim_api is not None and hasattr(_stim_api, 'report'))
+        else 0
+    )
+    _saved_setup_runs = set(globals().get('_phase_setup_runs') or ())
+    _saved_decl_runs = set(globals().get('_declarative_stimulus_runs') or ())
+    _saved_trial_kinds = list(globals().get('_trial_boot_reset_kinds') or ())
+    _saved_cur_kind = globals().get('_current_boot_reset_kind')
+    _saved_next_kind = globals().get('_next_reset_kind')
+    _get_role_fn = globals().get('get_boot_role')
+    _set_role_fn = globals().get('_set_boot_role')
+    _saved_role = _get_role_fn() if callable(_get_role_fn) else None
+
+    def _rewind_for_warm_capture():
+        if _saved_stim_state is not None and _stim_api is not None and hasattr(_stim_api, 'restore_state'):
+            _stim_api.restore_state(_saved_stim_state)
+        _psr = globals().get('_phase_setup_runs')
+        if isinstance(_psr, set):
+            _psr.clear()
+            _psr.update(_saved_setup_runs)
+        _dr = globals().get('_declarative_stimulus_runs')
+        if isinstance(_dr, set):
+            _dr.clear()
+            _dr.update(_saved_decl_runs)
+        globals()['_trial_boot_reset_kinds'] = list(_saved_trial_kinds)
+        globals()['_current_boot_reset_kind'] = _saved_cur_kind
+        globals()['_next_reset_kind'] = _saved_next_kind
+        if callable(_set_role_fn) and isinstance(_saved_role, dict):
+            _set_role_fn(
+                phase=_saved_role.get('phase', 'recovery'),
+                generation=_saved_role.get('generation', int(generation)),
+                source=_saved_role.get('source', 'computed_source'),
+                preceding_cut=_saved_role.get('preceding_cut'),
+                preceding_cuts=_saved_role.get('preceding_cuts'),
+                reset_kind='warm',
+                cycle=int(cycle_index),
+            )
+
+    def _prepare_warm_boot_for_capture():
+        _rewind_for_warm_capture()
+        _set_kind_fn = globals().get('_set_next_reset_kind')
+        if callable(_set_kind_fn):
+            _set_kind_fn('warm')
+        globals()['_pending_recovery_uncorrectable_offsets'] = list(followup_uncorr)
+        restore_flash_and_boot(current_flash)
+        if followup_uncorr:
+            _restore_mram_uncorrectable_offsets(followup_uncorr)
+        if _hash_bypass_active:
+            apply_hash_bypass()
+        reset_nvmc_for_recovery()
+        _clear_mram_uncorrectable_read_log()
+        cpu_ref = monitor.Machine['sysbus.cpu']
+        cpu_ref.IsHalted = False
+        _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
+        if callable(_enable_th_fn):
+            _enable_th_fn()
+        return cpu_ref
+
+    try:
+        if mode == 'address':
+            target_pc = _resolve_snapshot_start_address(configured_address)
+            if target_pc is None:
+                return {
+                    'ok': False,
+                    'refused_reason': 'snapshot_address_unresolved',
+                    'earliest_read': None,
+                    'capture_wall_s': max(0.0, _time.time() - capture_t0),
+                }
+        else:
+            cpu_ref = _prepare_warm_boot_for_capture()
+            if _recovery_zero_vector_guard:
+                return {
+                    'ok': False,
+                    'refused_reason': 'zero_vector_table',
+                    'earliest_read': None,
+                    'capture_wall_s': max(0.0, _time.time() - capture_t0),
+                }
+            probe_target, probe_obs, probe_ok, probe_err = _begin_first_persistent_read_observation(cpu_ref)
+            if not probe_ok or probe_target is None or probe_obs is None:
+                return {
+                    'ok': False,
+                    'refused_reason': str(probe_err or 'backend_read_observation_unsupported'),
+                    'earliest_read': None,
+                    'capture_wall_s': max(0.0, _time.time() - capture_t0),
+                }
+            try:
+                probe_init_pc = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
+                _maybe_record_xip_first_read(probe_obs, cpu_ref)
+                if bool(probe_obs.Observed):
+                    return {
+                        'ok': False,
+                        'refused_reason': 'persistent_read_before_snapshot_point',
+                        'earliest_read': format_earliest_read(probe_obs),
+                        'capture_wall_s': max(0.0, _time.time() - capture_t0),
+                    }
+                _probe_slices = ('0.0001', '0.0005', '0.002', '0.01', phase2_time_slice or '0.01')
+                _rf_guard = globals().get('_run_for_with_watchdog')
+                _rf_wd_s = globals().get('runfor_watchdog_timeout_s', 300.0)
+                probe_deadline = _time.time() + min(30.0, float(phase2_wall_timeout_s or 60.0))
+                last_insns = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
+                stall_slices = 0
+                for _slice_idx in range(200):
+                    if bool(probe_obs.Observed) or _time.time() >= probe_deadline:
+                        break
+                    _p_slice = _probe_slices[min(_slice_idx, len(_probe_slices) - 1)]
+                    _p_err = _rf_guard(cpu_ref, _p_slice, _rf_wd_s, label='followup_snapshot_probe')
+                    if _p_err is not None:
+                        return {
+                            'ok': False,
+                            'refused_reason': 'snapshot_probe_runfor_error',
+                            'earliest_read': None,
+                            'capture_wall_s': max(0.0, _time.time() - capture_t0),
+                        }
+                    _maybe_record_xip_first_read(probe_obs, cpu_ref)
+                    if bool(probe_obs.Observed):
+                        break
+                    cur_insns = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
+                    if cur_insns == last_insns:
+                        stall_slices += 1
+                        if stall_slices >= 3:
+                            break
+                    else:
+                        stall_slices = 0
+                        last_insns = cur_insns
+                    if bool(getattr(cpu_ref, 'IsHalted', False)):
+                        break
+                if not bool(probe_obs.Observed):
+                    return {
+                        'ok': False,
+                        'refused_reason': 'no_persistent_read_observed',
+                        'earliest_read': None,
+                        'capture_wall_s': max(0.0, _time.time() - capture_t0),
+                    }
+                obs_pc = int(probe_obs.PC) & ~1
+                if str(probe_obs.Operation or '') == 'insn_fetch' or (
+                    int(probe_obs.Instructions) <= 0 and obs_pc == probe_init_pc
+                ):
+                    return {
+                        'ok': False,
+                        'refused_reason': 'persistent_read_before_snapshot_point',
+                        'earliest_read': format_earliest_read(probe_obs),
+                        'capture_wall_s': max(0.0, _time.time() - capture_t0),
+                    }
+                target_pc = obs_pc
+            finally:
+                _stop_first_persistent_read_observation(probe_target)
+
+        cpu_ref = _prepare_warm_boot_for_capture()
+        if _recovery_zero_vector_guard:
+            return {
+                'ok': False,
+                'refused_reason': 'zero_vector_table',
+                'earliest_read': None,
+                'capture_wall_s': max(0.0, _time.time() - capture_t0),
+            }
+        cap_target, cap_obs, cap_ok, cap_err = _begin_first_persistent_read_observation(cpu_ref)
+        if not cap_ok or cap_target is None or cap_obs is None:
+            return {
+                'ok': False,
+                'refused_reason': str(cap_err or 'backend_read_observation_unsupported'),
+                'earliest_read': None,
+                'capture_wall_s': max(0.0, _time.time() - capture_t0),
+            }
+
+        hit_state = {'hit': False, 'observed_before_hit': False, 'pc': None}
+
+        def _on_fu_snap_pc(c, addr):
+            if not hit_state['hit']:
+                hit_state['hit'] = True
+                hit_state['pc'] = int(addr) & ~1
+                hit_state['observed_before_hit'] = bool(cap_obs.Observed)
+                c.IsHalted = True
+
+        hook_installed = False
+        t_virt_start = float(monitor.Machine.ElapsedVirtualTime.TimeElapsed.TotalMicroseconds)
+        try:
+            _maybe_record_xip_first_read(cap_obs, cpu_ref)
+            if bool(cap_obs.Observed):
+                return {
+                    'ok': False,
+                    'refused_reason': 'persistent_read_before_snapshot_point',
+                    'earliest_read': format_earliest_read(cap_obs),
+                    'capture_wall_s': max(0.0, _time.time() - capture_t0),
+                }
+            init_pc = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
+            if init_pc == target_pc:
+                hit_state['hit'] = True
+                hit_state['pc'] = init_pc
+                hit_state['observed_before_hit'] = bool(cap_obs.Observed)
+            else:
+                cpu_ref.AddHook(target_pc, _on_fu_snap_pc)
+                hook_installed = True
+                _cap_slices = ('0.0001', '0.0005', '0.002', '0.01', phase2_time_slice or '0.01')
+                _rf_guard = globals().get('_run_for_with_watchdog')
+                _rf_wd_s = globals().get('runfor_watchdog_timeout_s', 300.0)
+                cap_deadline = _time.time() + min(30.0, float(phase2_wall_timeout_s or 60.0))
+                last_insns = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
+                stall_slices = 0
+                for _slice_idx in range(200):
+                    if hit_state['hit'] or bool(cap_obs.Observed) or _time.time() >= cap_deadline:
+                        break
+                    _c_slice = _cap_slices[min(_slice_idx, len(_cap_slices) - 1)]
+                    _c_err = _rf_guard(cpu_ref, _c_slice, _rf_wd_s, label='followup_snapshot_capture')
+                    if _c_err is not None:
+                        return {
+                            'ok': False,
+                            'refused_reason': 'snapshot_capture_runfor_error',
+                            'earliest_read': None,
+                            'capture_wall_s': max(0.0, _time.time() - capture_t0),
+                        }
+                    _maybe_record_xip_first_read(cap_obs, cpu_ref)
+                    if hit_state['hit'] or bool(cap_obs.Observed):
+                        break
+                    cur_insns = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
+                    if cur_insns == last_insns:
+                        stall_slices += 1
+                        if stall_slices >= 3:
+                            break
+                    else:
+                        stall_slices = 0
+                        last_insns = cur_insns
+                    if bool(getattr(cpu_ref, 'IsHalted', False)):
+                        break
+
+            observed_read = bool(hit_state['observed_before_hit'] or cap_obs.Observed)
+            earliest_read = format_earliest_read(cap_obs) if observed_read else None
+            writes_before = get_total_writes()
+            erases_before = get_total_erases()
+            insns_at_snap = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
+            virtual_us = max(
+                0.0,
+                float(monitor.Machine.ElapsedVirtualTime.TimeElapsed.TotalMicroseconds) - t_virt_start,
+            )
+            pc_at_snap = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
+        finally:
+            if hook_installed:
+                try:
+                    cpu_ref.RemoveHook(target_pc, _on_fu_snap_pc)
+                except Exception:
+                    try:
+                        cpu_ref.RemoveAllHooks()
+                    except Exception:
+                        pass
+            _stop_first_persistent_read_observation(cap_target)
+
+        if observed_read:
+            return {
+                'ok': False,
+                'refused_reason': 'persistent_read_before_snapshot_point',
+                'earliest_read': earliest_read,
+                'capture_wall_s': max(0.0, _time.time() - capture_t0),
+            }
+        if writes_before > 0 or erases_before > 0:
+            return {
+                'ok': False,
+                'refused_reason': 'persistent_write_before_snapshot_point',
+                'earliest_read': None,
+                'capture_wall_s': max(0.0, _time.time() - capture_t0),
+            }
+        if not hit_state['hit']:
+            return {
+                'ok': False,
+                'refused_reason': 'snapshot_point_not_reached',
+                'earliest_read': None,
+                'capture_wall_s': max(0.0, _time.time() - capture_t0),
+            }
+        if (
+            _stim_api is not None
+            and hasattr(_stim_api, 'report')
+            and len(_stim_api.report()) > _saved_event_count
+        ):
+            return {
+                'ok': False,
+                'refused_reason': 'stimulus_delivered_before_snapshot_point',
+                'earliest_read': None,
+                'capture_wall_s': max(0.0, _time.time() - capture_t0),
+            }
+
+        monitor.Machine.Pause()
+        try:
+            cpu_ref.RemoveAllHooks()
+        except Exception:
+            pass
+        try:
+            cpu_ref.ClearHookAtBlockBegin()
+        except Exception:
+            pass
+        variant_digest = hashlib.sha256(
+            json.dumps(variant_key, sort_keys=True, default=str).encode('utf-8')
+        ).hexdigest()[:12]
+        snap_path = get_machine_snapshot_path('pre_first_read_followup_{}'.format(variant_digest))
+        try:
+            save_machine_snapshot(snap_path)
+        except Exception as exc:
+            return {
+                'ok': False,
+                'refused_reason': 'snapshot_save_failed:{}'.format(exc),
+                'earliest_read': None,
+                'capture_wall_s': max(0.0, _time.time() - capture_t0),
+            }
+        log(
+            'snapshot_start: captured warm follow-up pre-first-read snapshot '
+            'cycle={} pc={} virtual_us={:.3f} instructions={} mode={} path={}'.format(
+                int(cycle_index),
+                fmt_u32(pc_at_snap),
+                virtual_us,
+                int(insns_at_snap),
+                mode,
+                snap_path,
+            )
+        )
+        return {
+            'ok': True,
+            'mode': mode,
+            'path': snap_path,
+            'pc': fmt_u32(pc_at_snap),
+            'target_pc': fmt_u32(target_pc),
+            'virtual_us': round(virtual_us, 6),
+            'instructions': int(insns_at_snap),
+            'boot_entry_hits': 1 if (insns_at_snap > 0 or pc_at_snap != init_pc) else 0,
+            'capture_wall_s': max(0.0, _time.time() - capture_t0),
+        }
+    finally:
+        _rewind_for_warm_capture()
+
+
 def _state_search_boot_state(
         state, chain, generation, observe_trace=False, corpus_replay=False,
         corpus_replay_needs_trace=None,
-        record_read_set=False, capture_final_state=False, snapshot_record=None):
+        record_read_set=False, capture_final_state=False, snapshot_record=None,
+        followup_snapshot_ctx=None):
     global _recovery_marker_precondition
     _begin_tree_fn = globals().get('_begin_boot_tree')
     _outer_stim_api = globals().get('stimulus')
@@ -28529,6 +29267,10 @@ def _state_search_boot_state(
         merge_stop_status_signals(signals, 'phase2', p2_status)
         fault_address = int(str(chain[-1]['address']), 0) if chain else 0
         globals()['_pending_boot_timing_context'] = _state_boot_ctx
+        if isinstance(followup_snapshot_ctx, dict):
+            globals()['_pending_followup_snapshot_ctx'] = followup_snapshot_ctx
+        else:
+            globals().pop('_pending_followup_snapshot_ctx', None)
         try:
             result = _build_fault_result(
                 int(chain[0]['operation_index']) if chain else 0,
@@ -28550,6 +29292,7 @@ def _state_search_boot_state(
             )
         finally:
             globals().pop('_pending_boot_timing_context', None)
+            globals().pop('_pending_followup_snapshot_ctx', None)
     finally:
         if _rs_tracking_started:
             try:
@@ -29167,6 +29910,11 @@ def run_recovery_state_search():
         ),
         observed_persistent_ranges=_ss_obs_report,
         immutable_region_sha256=_ss_imm_sha,
+        followup_cycles=(
+            bool(snapshot_cfg.get('followup_cycles', True))
+            if isinstance(snapshot_cfg, dict)
+            else True
+        ),
     )
 
     def boot_state(state, chain, generation):
@@ -29181,6 +29929,7 @@ def run_recovery_state_search():
         )
         record_rs = bool(getattr(explorer, '_read_set_active', False))
         snap_rec = None
+        variant_key = None
         if snapshot_mgr.requested:
             snap_code_ok = True
             if _ss_obs_spans and _ss_imm_sha is not None:
@@ -29202,6 +29951,21 @@ def run_recovery_state_search():
                     snap_rec = dict(snap_rec, overlay_spans=_ss_obs_spans)
         if snap_rec is not None:
             ordinal = snapshot_mgr.note_snapshot_boot()
+            _base_fu_ctx = (
+                {
+                    'snapshot_mgr': snapshot_mgr,
+                    'snapshot_cfg': snapshot_cfg,
+                    'base_variant_key': variant_key,
+                    'obs_spans': _ss_obs_spans,
+                    'imm_sha': _ss_imm_sha,
+                    'effective_program_unit': effective_program_unit,
+                    'sample_state': state,
+                    'chain': chain,
+                    'generation': generation,
+                }
+                if snapshot_mgr.followup_cycles_enabled
+                else None
+            )
             if snapshot_mgr.should_verify_boot(ordinal):
                 _snap_boot_t0 = _time.time()
                 snap_res, snap_ops, snap_base = _state_search_boot_state(
@@ -29213,6 +29977,11 @@ def run_recovery_state_search():
                     record_read_set=record_rs,
                     capture_final_state=True,
                     snapshot_record=snap_rec,
+                    followup_snapshot_ctx=(
+                        dict(_base_fu_ctx, outer_cold_verified=True)
+                        if _base_fu_ctx is not None
+                        else None
+                    ),
                 )
                 _snap_boot_wall_s = max(0.0, _time.time() - _snap_boot_t0)
                 snap_obs = snap_res.get('_read_set_observation') or {}
@@ -29228,6 +29997,7 @@ def run_recovery_state_search():
                     record_read_set=record_rs,
                     capture_final_state=True,
                     snapshot_record=None,
+                    followup_snapshot_ctx=None,
                 )
                 _cold_boot_wall_s = max(0.0, _time.time() - _cold_boot_t0)
                 cold_obs = cold_res.get('_read_set_observation') or {}
@@ -29276,6 +30046,11 @@ def run_recovery_state_search():
                 corpus_replay_needs_trace=corpus_needs_trace,
                 record_read_set=record_rs,
                 snapshot_record=snap_rec,
+                followup_snapshot_ctx=(
+                    dict(_base_fu_ctx, outer_cold_verified=False)
+                    if _base_fu_ctx is not None
+                    else None
+                ),
             )
         if snapshot_mgr.requested:
             snapshot_mgr.note_cold_boot()
@@ -29867,6 +30642,11 @@ def run_recovery_state_search_worker():
             ),
             observed_persistent_ranges=_ss_obs_report,
             immutable_region_sha256=_ss_imm_sha,
+            followup_cycles=(
+                bool(snapshot_cfg.get('followup_cycles', True))
+                if isinstance(snapshot_cfg, dict)
+                else True
+            ),
         )
 
         static_stim_parts = [
@@ -30005,6 +30785,7 @@ def run_recovery_state_search_worker():
                 )
                 snap_code_ok = (cur_imm == _ss_imm_sha)
             snap_rec = None
+            variant_key = None
             if snap_code_ok:
                 variant_key = _state_search_snapshot_variant_key(chain, generation)
                 if _ss_imm_sha is not None:
@@ -30019,6 +30800,21 @@ def run_recovery_state_search_worker():
                     snap_rec = dict(snap_rec, overlay_spans=_ss_obs_spans)
             if snap_rec is not None:
                 ordinal = snapshot_mgr.note_snapshot_boot()
+                _base_fu_ctx = (
+                    {
+                        'snapshot_mgr': snapshot_mgr,
+                        'snapshot_cfg': snapshot_cfg,
+                        'base_variant_key': variant_key,
+                        'obs_spans': _ss_obs_spans,
+                        'imm_sha': _ss_imm_sha,
+                        'effective_program_unit': effective_program_unit,
+                        'sample_state': state,
+                        'chain': chain,
+                        'generation': generation,
+                    }
+                    if snapshot_mgr.followup_cycles_enabled
+                    else None
+                )
                 if snapshot_mgr.should_verify_boot(ordinal):
                     _snap_boot_t0 = _time.time()
                     snap_res, snap_ops, snap_base = _state_search_boot_state(
@@ -30031,6 +30827,11 @@ def run_recovery_state_search_worker():
                         record_read_set=record_rs,
                         capture_final_state=True,
                         snapshot_record=snap_rec,
+                        followup_snapshot_ctx=(
+                            dict(_base_fu_ctx, outer_cold_verified=True)
+                            if _base_fu_ctx is not None
+                            else None
+                        ),
                     )
                     _snap_boot_wall_s = max(0.0, _time.time() - _snap_boot_t0)
                     snap_obs = snap_res.get('_read_set_observation') or {}
@@ -30046,6 +30847,7 @@ def run_recovery_state_search_worker():
                         record_read_set=record_rs,
                         capture_final_state=True,
                         snapshot_record=None,
+                        followup_snapshot_ctx=None,
                     )
                     _cold_boot_wall_s = max(0.0, _time.time() - _cold_boot_t0)
                     cold_obs = cold_res.get('_read_set_observation') or {}
@@ -30092,6 +30894,11 @@ def run_recovery_state_search_worker():
                     record_read_set=record_rs,
                     capture_final_state=capture_final,
                     snapshot_record=snap_rec,
+                    followup_snapshot_ctx=(
+                        dict(_base_fu_ctx, outer_cold_verified=False)
+                        if _base_fu_ctx is not None
+                        else None
+                    ),
                 )
             snapshot_mgr.note_cold_boot()
         return _state_search_boot_state(

@@ -195,6 +195,21 @@ def complete_state_search_policy_reason(
                 "recovery_state_search.snapshot_start recorded verification "
                 "failure without falling back to cold boots"
             )
+        fu_failed = snapshot_report.get("followup_verifications_failed", 0)
+        if (
+            not isinstance(fu_failed, int)
+            or isinstance(fu_failed, bool)
+            or fu_failed < 0
+        ):
+            return (
+                "recovery_state_search.snapshot_start.followup_verifications_failed "
+                "must be a non-negative integer, got {!r}"
+            ).format(fu_failed)
+        if fu_failed > 0 and not bool(snapshot_report.get("followup_fallback_to_cold")):
+            return (
+                "recovery_state_search.snapshot_start recorded follow-up verification "
+                "failure without falling back follow-up cycles to cold boots"
+            )
     if "workers" in search:
         worker_count, error = _count(search, "workers", "recovery_state_search")
         if error:
