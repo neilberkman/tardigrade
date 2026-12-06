@@ -104,6 +104,10 @@ def build_boot_time_breakdown(
             if isinstance(entry, dict):
                 followup_list.append(dict(entry))
 
+    shares = _compute_shares(normalized_components, measured)
+    if first_read.get('observable') is not True:
+        shares['pre_first_persistent_read'] = None
+
     record = {
         'schema_version': BOOT_TIME_BREAKDOWN_SCHEMA_VERSION,
         'measured_boot_wall_s': measured,
@@ -112,7 +116,7 @@ def build_boot_time_breakdown(
         'tolerance_s': tolerance,
         'within_tolerance': within_tolerance,
         'components': normalized_components,
-        'shares': _compute_shares(normalized_components, measured),
+        'shares': shares,
         'first_persistent_read': first_read,
         'followup_boots': followup_list,
     }
@@ -260,6 +264,11 @@ def summarize_boot_time_breakdowns(rows):
                 unobservable_states += 1
                 reason = str(fpr.get('reason') or 'unknown')
                 unobservable_reasons[reason] = unobservable_reasons.get(reason, 0) + 1
+        else:
+            unobservable_states += 1
+            unobservable_reasons['not_recorded'] = (
+                unobservable_reasons.get('not_recorded', 0) + 1
+            )
 
     total_measured = round(sum(measured_values), 6)
     totals_components = {}
@@ -281,17 +290,24 @@ def summarize_boot_time_breakdowns(rows):
     for key in BOOT_TIME_COMPONENT_KEYS:
         totals_s[key] = totals_components[key]
 
+    shares = _compute_shares(totals_components, total_measured)
+
     percentiles_s = {
         'measured_boot_wall_s': compute_percentiles(measured_values),
     }
     for key in BOOT_TIME_COMPONENT_KEYS:
         percentiles_s[key] = compute_percentiles(component_values[key])
 
+    if unobservable_states > 0:
+        totals_s['pre_first_persistent_read_s'] = None
+        shares['pre_first_persistent_read'] = None
+        percentiles_s['pre_first_persistent_read_s'] = compute_percentiles([])
+
     return {
         'schema_version': BOOT_TIME_BREAKDOWN_SCHEMA_VERSION,
         'booted_states': len(breakdowns),
         'totals_s': totals_s,
-        'shares': _compute_shares(totals_components, total_measured),
+        'shares': shares,
         'percentiles_s': percentiles_s,
         'followup_boot_cycles': {
             'count': len(followup_cycle_values),

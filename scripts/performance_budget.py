@@ -292,8 +292,12 @@ def _calibration_boot_time_breakdown(report: Mapping[str, Any]) -> Mapping[str, 
 
 
 def _validate_boot_time_breakdown_entry(breakdown: Mapping[str, Any], context: str) -> None:
+    if "measured_boot_wall_s" not in breakdown:
+        raise PerformanceError(
+            "{}.measured_boot_wall_s must be present".format(context)
+        )
     _finite_number(
-        breakdown.get("measured_boot_wall_s", 0.0),
+        breakdown.get("measured_boot_wall_s"),
         "{}.measured_boot_wall_s".format(context),
     )
     components = breakdown.get("components")
@@ -559,6 +563,28 @@ def _metric(payload: Mapping[str, Any], dotted: str) -> Any:
     return current
 
 
+def _pre_first_read_unobservable(measurement: Mapping[str, Any], dotted: str) -> bool:
+    """Return True when a pre_first_persistent_read metric cannot be trusted."""
+    if "pre_first_persistent_read" not in dotted:
+        return False
+    if dotted.startswith("audit.calibration_boot_time_breakdown."):
+        try:
+            cal_fpr = _metric(
+                measurement, "audit.calibration_boot_time_breakdown.first_persistent_read"
+            )
+        except KeyError:
+            return True
+        return not isinstance(cal_fpr, Mapping) or cal_fpr.get("observable") is not True
+    try:
+        fpr = _metric(measurement, "audit.boot_time_breakdown.first_persistent_read")
+    except KeyError:
+        return False
+    if not isinstance(fpr, Mapping):
+        return False
+    unobs = fpr.get("unobservable_states", 0)
+    return isinstance(unobs, int) and not isinstance(unobs, bool) and unobs > 0
+
+
 def check_budget(measurement: Mapping[str, Any], budget: Mapping[str, Any]) -> Dict[str, Any]:
     if measurement.get("schema_version") != SCHEMA_VERSION:
         raise PerformanceError("performance measurement schema_version must be 1")
@@ -579,6 +605,20 @@ def check_budget(measurement: Mapping[str, Any], budget: Mapping[str, Any]) -> D
         for dotted, expected in sorted(limits.items()):
             if not isinstance(dotted, str) or not dotted:
                 raise PerformanceError("performance budget metric names must be non-empty strings")
+            if _pre_first_read_unobservable(measurement, dotted):
+                try:
+                    actual_val = _metric(measurement, dotted)
+                except KeyError:
+                    actual_val = None
+                violations.append({
+                    "metric": dotted,
+                    "operator": operator,
+                    "expected": expected,
+                    "actual": actual_val,
+                    "reason": "first_persistent_read_unobservable",
+                })
+                checked += 1
+                continue
             try:
                 actual = _metric(measurement, dotted)
             except KeyError:
@@ -601,8 +641,12 @@ def check_budget(measurement: Mapping[str, Any], budget: Mapping[str, Any]) -> D
                 })
                 checked += 1
                 continue
-            passed = actual == expected
-            if operator in {"min", "max"}:
+            if operator == "equals":
+                if isinstance(actual, bool) != isinstance(expected, bool):
+                    passed = False
+                else:
+                    passed = actual == expected
+            else:
                 expected_number = _finite_number(expected, "budget {} {}".format(operator, dotted))
                 actual_number = _finite_number(actual, "measurement {}".format(dotted))
                 passed = actual_number >= expected_number if operator == "min" else actual_number <= expected_number

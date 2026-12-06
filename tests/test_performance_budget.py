@@ -204,6 +204,37 @@ def test_check_budget_treats_null_metric_as_missing():
     assert result["violations"][0]["reason"] == "missing metric"
 
 
+def test_check_budget_equals_distinguishes_bool_from_int():
+    result = check_budget(
+        {
+            "schema_version": 1,
+            "audit": {
+                "flag": True,
+                "count": 0,
+            },
+        },
+        {
+            "schema_version": 1,
+            "equals": {
+                "audit.flag": 1,
+                "audit.count": False,
+            },
+        },
+    )
+
+    assert result["passed"] is False
+    assert {v["metric"] for v in result["violations"]} == {"audit.flag", "audit.count"}
+
+
+def test_analyze_rejects_boot_time_breakdown_missing_measured_boot_wall():
+    report = sample_report()
+    report["runtime_sweep_results"][0]["boot_time_breakdown"] = {
+        "components": {"cut_boot_s": 1.0},
+    }
+    with pytest.raises(PerformanceError, match="measured_boot_wall_s must be present"):
+        analyze_audit_report(report)
+
+
 def test_check_budget_rejects_unknown_contract_keys():
     with pytest.raises(PerformanceError, match="unknown keys"):
         check_budget(
