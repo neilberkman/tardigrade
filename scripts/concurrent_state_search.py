@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from boot_time_breakdown import add_emulator_start_to_breakdown
 from first_cut_states import compute_first_cut_states
-from read_set_reuse import _deserialize_delta
+from read_set_reuse import _deserialize_delta, compute_immutable_region_digest
 from compact_trace import compact_trace
 from compact_trace import configure_spill as configure_trace_spill
 from compact_trace import discard_spill as discard_trace_spill
@@ -273,6 +273,12 @@ def _merge_worker_snapshot_summaries(
         "verifications_failed": ver_fail,
         "capture_wall_s": round(capture_wall_s, 6),
     }
+    if first.get("observed_persistent_ranges"):
+        merged["observed_persistent_ranges"] = copy.deepcopy(
+            first["observed_persistent_ranges"]
+        )
+    if first.get("immutable_region_sha256"):
+        merged["immutable_region_sha256"] = str(first["immutable_region_sha256"])
     if last_mismatch is not None:
         merged["last_mismatch"] = copy.deepcopy(last_mismatch)
     return merged
@@ -1333,16 +1339,27 @@ def run_concurrent_state_search(
         rs_complete = bool(rs_obs_info.get("complete", True))
         rs_incomplete_reason = rs_obs_info.get("incomplete_reason")
         rs_untracked = list(rs_obs_info.get("untracked_regions") or ())
+        rs_obs_ranges_report = rs_obs_info.get("observed_persistent_ranges")
+        rs_obs_offset_spans = tuple(
+            (int(item[0]), int(item[1]))
+            for item in (rs_obs_info.get("observed_persistent_offset_spans") or ())
+            if isinstance(item, (list, tuple)) and len(item) == 2
+        )
+        rs_imm_sha = rs_obs_info.get("immutable_region_sha256")
 
         stim_static = tuple(r0.get("stimulus_setup_static_parts") or ())
         stim_gen_sensitive = bool(r0.get("stimulus_setup_gen_sensitive", False))
 
-        def stimulus_setup_key(_state: Any, _chain: Any, generation: int) -> Tuple[Any, ...]:
+        def stimulus_setup_key(state: Any, _chain: Any, generation: int) -> Tuple[Any, ...]:
             gen = max(1, int(generation))
             reset_kind = "power_loss" if gen > 1 else "power_on"
-            if stim_gen_sensitive:
-                return stim_static + (reset_kind, gen)
-            return stim_static + (reset_kind,)
+            key = stim_static + ((reset_kind, gen) if stim_gen_sensitive else (reset_kind,))
+            if rs_obs_offset_spans and state is not None:
+                imm = compute_immutable_region_digest(
+                    state, "nvm", rs_obs_offset_spans, program_unit=effective_program_unit
+                )
+                key = key + (imm,)
+            return key
 
         search_t0 = time.monotonic()
 
@@ -1539,6 +1556,8 @@ def run_concurrent_state_search(
                 read_tracking_complete=rs_complete,
                 read_tracking_incomplete_reason=rs_incomplete_reason,
                 untracked_regions=rs_untracked,
+                observed_persistent_ranges=rs_obs_ranges_report,
+                immutable_region_sha256=rs_imm_sha,
             )
 
         run_started = time.monotonic()

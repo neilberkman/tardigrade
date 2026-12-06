@@ -348,6 +348,25 @@ class TestSnapshotBootStart(unittest.TestCase):
         self.assertIsNotNone(err)
         self.assertIn("falling back", err)
 
+    def test_snapshot_manager_reports_observed_persistent_ranges_and_immutable_digest(self):
+        from concurrent_state_search import _merge_worker_snapshot_summaries
+
+        ranges = [{"start": "0x001C0000", "end": "0x001FFFFF", "offset": 0x1C0000, "size": 0x40000, "source": "memory.persistent_ranges"}]
+        imm_sha = "a" * 64
+        mgr = SnapshotBootManager(
+            enabled=True,
+            verify_every=5,
+            observed_persistent_ranges=ranges,
+            immutable_region_sha256=imm_sha,
+        )
+        summary = mgr.summary()
+        self.assertEqual(summary["observed_persistent_ranges"], ranges)
+        self.assertEqual(summary["immutable_region_sha256"], imm_sha)
+
+        merged = _merge_worker_snapshot_summaries([summary, copy.deepcopy(summary)])
+        self.assertEqual(merged["observed_persistent_ranges"], ranges)
+        self.assertEqual(merged["immutable_region_sha256"], imm_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

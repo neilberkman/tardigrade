@@ -961,6 +961,7 @@ class MemoryConfig:
         "volatile_regions_auto",
         "retained_regions",
         "vbat_present",
+        "persistent_ranges",
     )
 
     def __init__(
@@ -982,6 +983,7 @@ class MemoryConfig:
         vbat_present: Optional[bool] = None,
         flash_timing: Optional[str | Dict[str, int]] = None,
         flash_wear: Optional[Dict[str, Any]] = None,
+        persistent_ranges: Optional[List[MemoryRegionConfig]] = None,
     ) -> None:
         self.flash_timing = flash_timing
         self.flash_wear = flash_wear
@@ -1011,6 +1013,7 @@ class MemoryConfig:
         self.volatile_regions_auto = bool(volatile_regions_auto)
         self.retained_regions = retained_regions or []
         self.vbat_present = vbat_present
+        self.persistent_ranges = persistent_ranges or []
 
 
 class ResidualImageConfig:
@@ -5876,6 +5879,24 @@ class ProfileConfig:
                         ),
                         json.dumps(list(self.driver_functions or ())),
                     ]
+                if self.bootloader_region is not None:
+                    state_search_runtime["bootloader_region"] = {
+                        "base": int(self.bootloader_region.base),
+                        "size": int(self.bootloader_region.size),
+                    }
+                if self.memory.persistent_ranges:
+                    state_search_runtime["persistent_ranges"] = [
+                        {
+                            "base": int(region.base),
+                            "size": int(region.size),
+                            **(
+                                {"name": str(region.name)}
+                                if region.name
+                                else {}
+                            ),
+                        }
+                        for region in self.memory.persistent_ranges
+                    ]
                 state_search_payload = base64.b64encode(
                     json.dumps(
                         state_search_runtime,
@@ -6169,6 +6190,25 @@ class ProfileConfig:
         # Bootloader integrity check.
         if sc.bootloader_integrity:
             vars_list.append("SUCCESS_BOOTLOADER_INTEGRITY:true")
+
+        if self.memory.persistent_ranges:
+            encoded_persistent_ranges = base64.b64encode(
+                json.dumps(
+                    [
+                        {
+                            "base": int(region.base),
+                            "size": int(region.size),
+                            **({"name": str(region.name)} if region.name else {}),
+                        }
+                        for region in self.memory.persistent_ranges
+                    ],
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).decode("ascii")
+            vars_list.append(
+                "PERSISTENT_RANGES_B64:{}".format(encoded_persistent_ranges)
+            )
 
         # Bootloader region.
         if self.bootloader_region is not None:
@@ -6746,6 +6786,62 @@ def _parse_memory_regions(
     return regions
 
 
+def _parse_persistent_ranges(raw: Optional[Any]) -> List[MemoryRegionConfig]:
+    """Parse declared persistent-data subranges on a memory-mapped NVM device.
+
+    Each entry accepts either half-open ``{base, size}`` or inclusive
+    ``{start, end}`` (matching ``state_search.address_ranges``), plus an
+    optional unique ``name``.
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ProfileError("memory.persistent_ranges: expected list")
+    regions: List[MemoryRegionConfig] = []
+    names = set()
+    for index, entry in enumerate(raw):
+        path = "memory.persistent_ranges[{}]".format(index)
+        if not isinstance(entry, dict):
+            raise ProfileError("{}: expected mapping".format(path))
+        has_base_size = "base" in entry or "size" in entry
+        has_start_end = "start" in entry or "end" in entry
+        if has_base_size and has_start_end:
+            raise ProfileError(
+                "{}: use either (base, size) or (start, end), not both".format(path)
+            )
+        if has_base_size:
+            base = _parse_int(_require(entry, "base", path), "{}.base".format(path))
+            size = _parse_int(_require(entry, "size", path), "{}.size".format(path))
+            if base < 0 or size <= 0 or base + size > 0x100000000:
+                raise ProfileError("{}: invalid 32-bit range".format(path))
+        elif has_start_end:
+            start = _parse_int(_require(entry, "start", path), "{}.start".format(path))
+            end = _parse_int(_require(entry, "end", path), "{}.end".format(path))
+            if start < 0 or end < start or end > 0xFFFFFFFF:
+                raise ProfileError("{}: invalid 32-bit range".format(path))
+            base = start
+            size = (end - start) + 1
+        else:
+            raise ProfileError(
+                "{}: missing (base, size) or (start, end)".format(path)
+            )
+        name = entry.get("name")
+        if name is not None:
+            name = str(name).strip()
+            if not name or name in names:
+                raise ProfileError(
+                    "{}: name must be non-empty and unique".format(path)
+                )
+            names.add(name)
+        regions.append(MemoryRegionConfig(base=base, size=size, name=name))
+    regions.sort(key=lambda region: (region.base, region.size))
+    for index, current in enumerate(regions):
+        prior = regions[index - 1] if index else None
+        if prior is not None and current.base < prior.base + prior.size:
+            raise ProfileError("memory.persistent_ranges: overlapping ranges")
+    return regions
+
+
 def _parse_volatile_regions(raw: Optional[Any]) -> Tuple[List[MemoryRegionConfig], bool]:
     """Parse explicit volatile regions and the optional runtime auto marker."""
     if raw == "auto":
@@ -6860,6 +6956,7 @@ def _parse_memory(raw: Dict[str, Any]) -> MemoryConfig:
     volatile_regions, volatile_regions_auto = _parse_volatile_regions(
         raw.get("volatile_regions")
     )
+    persistent_ranges = _parse_persistent_ranges(raw.get("persistent_ranges"))
     if any(region.sector_size is not None for region in volatile_regions):
         raise ProfileError("memory.volatile_regions does not accept sector_size")
     for index, partition in enumerate(postmortem_partitions):
@@ -6934,6 +7031,7 @@ def _parse_memory(raw: Dict[str, Any]) -> MemoryConfig:
         flash_timing=_parse_flash_timing(raw.get("flash_timing")),
         flash_wear=_parse_flash_wear(raw.get("flash_wear")),
         erase_fill=erase_fill,
+        persistent_ranges=persistent_ranges,
     )
 
 
@@ -13283,7 +13381,8 @@ def _validate_strict_memory(raw: Any, context: str) -> None:
             {
                 "sram", "write_granularity", "page_size", "erase_fill", "slots", "flash_timing", "flash_wear",
                 "bootloader_region", "trace_address_map", "erase_regions",
-                "postmortem_partitions", "volatile_regions", "retained_regions", "vbat_present",
+                "postmortem_partitions", "volatile_regions", "retained_regions",
+                "vbat_present", "persistent_ranges",
             }
         ),
         context,
@@ -13332,6 +13431,17 @@ def _validate_strict_memory(raw: Any, context: str) -> None:
                 frozenset(region_keys),
                 "{}.{}[{}]".format(context, field_name, index),
             )
+    if "persistent_ranges" in raw:
+        pranges = raw.get("persistent_ranges")
+        if pranges is not None:
+            if not isinstance(pranges, list):
+                raise ProfileError("{}.persistent_ranges: expected list".format(context))
+            for index, prange in enumerate(pranges):
+                _reject_unknown_keys(
+                    prange,
+                    frozenset({"base", "size", "start", "end", "name"}),
+                    "{}.persistent_ranges[{}]".format(context, index),
+                )
     if "bootloader_region" in raw:
         _reject_unknown_keys(
             raw.get("bootloader_region"),

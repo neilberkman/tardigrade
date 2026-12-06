@@ -4,6 +4,9 @@ BOUNDARY_RESERVED_VARIABLES = frozenset((
     "VOLATILE_REGIONS_B64",
     "VOLATILE_REGIONS_AUTO",
     "RETAINED_REGIONS_B64",
+    "PERSISTENT_RANGES_B64",
+    "BOOTLOADER_REGION_BASE",
+    "BOOTLOADER_REGION_SIZE",
     "VBAT_PRESENT",
     # Every variable declared by the shared Robot suite or consumed by the
     # runtime RESC.  This list is intentionally broader than the boundary

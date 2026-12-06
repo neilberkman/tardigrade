@@ -93,7 +93,10 @@ from boot_time_breakdown import (
 )
 from read_set_reuse import (
     _serialize_delta,
+    compute_immutable_region_digest,
     compute_state_delta_from_bytes,
+    format_byte_spans,
+    merge_byte_spans,
     parse_byte_spans,
 )
 from snapshot_boot_start import (
@@ -274,6 +277,207 @@ def _record_boot_run_end(boot_ctx, ended_t=None):
     boot_ctx['counters_at_boot_run_end'] = _snapshot_timing_counters()
 
 
+def _parse_bootloader_region_bounds():
+    """Return half-open (start, end) of the configured bootloader region, or None."""
+    base_cfg = globals().get('bootloader_region_base_config')
+    size_cfg = globals().get('bootloader_region_size_config')
+    if base_cfg is not None and size_cfg is not None and int(size_cfg) > 0:
+        return int(base_cfg), int(base_cfg) + int(size_cfg)
+    for source in (
+        globals().get('phase2_state_search'),
+        globals().get('success_checks_config'),
+    ):
+        if not isinstance(source, dict):
+            continue
+        br = source.get('bootloader_region')
+        if isinstance(br, dict) and br.get('base') is not None and br.get('size') is not None:
+            b_base = int(br['base'])
+            b_size = int(br['size'])
+            if b_size > 0:
+                return b_base, b_base + b_size
+        if isinstance(br, (list, tuple)) and len(br) == 2:
+            b_start, b_end = int(br[0]), int(br[1])
+            if b_end > b_start:
+                return b_start, b_end
+    return None
+
+
+def _ranges_overlap_address(mem_base, offset_spans, address):
+    if address is None:
+        return False
+    addr = int(address) & ~1
+    for off, length in offset_spans or ():
+        start = int(mem_base) + int(off)
+        if start <= addr < start + int(length):
+            return True
+    return False
+
+
+def _ranges_overlap_interval(mem_base, offset_spans, interval_start, interval_end):
+    for off, length in offset_spans or ():
+        start = int(mem_base) + int(off)
+        end = start + int(length)
+        if int(interval_start) < end and start < int(interval_end):
+            return True
+    return False
+
+
+def _resolve_declared_persistent_ranges(
+    mem_base, mem_size, include_state_search_ranges=False, cpu_ref=None
+):
+    """Resolve device-relative (offset, length) persistent subranges, or ((), None).
+
+    Explicit ``memory.persistent_ranges`` always applies when present and
+    strictly narrower than the full device.  During state search on XIP targets
+    whose code executes out of the mapped device, ``state_search.address_ranges``
+    also serves as the declared persistent subrange when strictly disjoint from
+    the executable bootloader entry/region.
+    """
+    mem_base = int(mem_base)
+    mem_size = int(mem_size)
+    if mem_size <= 0:
+        return (), None
+    mem_end = mem_base + mem_size
+    explicit_raw = list(globals().get('persistent_ranges_config') or ())
+    if not explicit_raw and isinstance(globals().get('phase2_state_search'), dict):
+        explicit_raw = list(phase2_state_search.get('persistent_ranges') or ())
+    if explicit_raw:
+        raw_spans = []
+        for item in explicit_raw:
+            if not isinstance(item, dict):
+                continue
+            r_base = int(item.get('base', 0))
+            r_size = int(item.get('size', 0))
+            if r_size <= 0:
+                continue
+            ov_start = max(mem_base, r_base)
+            ov_end = min(mem_end, r_base + r_size)
+            if ov_end > ov_start:
+                raw_spans.append((ov_start - mem_base, ov_end - ov_start))
+        merged = merge_byte_spans(raw_spans)
+        if merged and sum(length for _, length in merged) < mem_size:
+            return merged, 'memory.persistent_ranges'
+        return (), None
+    if include_state_search_ranges and isinstance(globals().get('phase2_state_search'), dict):
+        addr_ranges = phase2_state_search.get('address_ranges') or ()
+        if not addr_ranges:
+            return (), None
+        boot_entry_val = globals().get('bootloader_entry')
+        if boot_entry_val is None:
+            boot_entry_val = globals().get('boot_entry')
+        br_bounds = _parse_bootloader_region_bounds()
+        pc_in_mem = False
+        if cpu_ref is not None:
+            try:
+                pc_val = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
+                pc_in_mem = mem_base <= pc_val < mem_end
+            except Exception:
+                pc_in_mem = False
+        xip_overlap = (
+            (boot_entry_val is not None and mem_base <= (int(boot_entry_val) & ~1) < mem_end)
+            or (br_bounds is not None and br_bounds[0] < mem_end and mem_base < br_bounds[1])
+            or pc_in_mem
+        )
+        if not xip_overlap:
+            return (), None
+        raw_spans = []
+        for item in addr_ranges:
+            if not isinstance(item, dict):
+                continue
+            s = int(item.get('start', 0))
+            e = int(item.get('end', -1))
+            if e < s:
+                continue
+            ov_start = max(mem_base, s)
+            ov_end = min(mem_end, e + 1)
+            if ov_end > ov_start:
+                raw_spans.append((ov_start - mem_base, ov_end - ov_start))
+        merged = merge_byte_spans(raw_spans)
+        if not merged or sum(length for _, length in merged) >= mem_size:
+            return (), None
+        if boot_entry_val is not None and _ranges_overlap_address(mem_base, merged, boot_entry_val):
+            return (), None
+        if br_bounds is not None and _ranges_overlap_interval(mem_base, merged, br_bounds[0], br_bounds[1]):
+            return (), None
+        return merged, 'state_search.address_ranges'
+    return (), None
+
+
+def _format_observed_persistent_ranges(mem_base, offset_spans, source=None):
+    formatted = []
+    for off, length in offset_spans or ():
+        entry = {
+            'start': fmt_u32(int(mem_base) + int(off)),
+            'end': fmt_u32(int(mem_base) + int(off) + int(length) - 1),
+            'offset': int(off),
+            'size': int(length),
+        }
+        if source:
+            entry['source'] = str(source)
+        formatted.append(entry)
+    return formatted
+
+
+def _apply_observed_persistent_ranges(target, offset_spans):
+    if target is None:
+        return
+    spec = format_byte_spans(offset_spans) if offset_spans else ''
+    for member_name in ('ReadObserver', 'ReadSetTracker'):
+        obj = getattr(target, member_name, None)
+        if obj is None:
+            continue
+        try:
+            if spec and hasattr(obj, 'SetObservedRanges'):
+                obj.SetObservedRanges(spec)
+            elif not spec and hasattr(obj, 'ClearObservedRanges'):
+                obj.ClearObservedRanges()
+        except Exception:
+            pass
+
+
+def _active_observed_persistent_ranges(cpu_ref=None):
+    active_ss = globals().get('_state_search_observed_persistent_ranges')
+    if active_ss:
+        return active_ss
+    geom_fn = globals().get('flash_geometry')
+    if not callable(geom_fn):
+        return ()
+    try:
+        f_base, f_size = geom_fn()
+    except Exception:
+        return ()
+    spans, _ = _resolve_declared_persistent_ranges(
+        f_base, f_size, include_state_search_ranges=False, cpu_ref=cpu_ref
+    )
+    return spans
+
+
+def _prepare_state_search_observed_ranges(initial_state, effective_program_unit):
+    """Resolve persistent subranges and initial immutable-code digest for state search."""
+    geom_fn = globals().get('flash_geometry')
+    if not callable(geom_fn):
+        return (), None, None, None
+    f_base, f_size = geom_fn()
+    spans, source = _resolve_declared_persistent_ranges(
+        f_base, f_size, include_state_search_ranges=True
+    )
+    if not spans or initial_state is None:
+        globals()['_state_search_observed_persistent_ranges'] = ()
+        globals()['_state_search_observed_persistent_ranges_report'] = None
+        globals()['_state_search_immutable_region_sha256'] = None
+        globals()['_state_search_effective_program_unit'] = int(effective_program_unit or 4)
+        return (), None, None, None
+    imm_sha = compute_immutable_region_digest(
+        initial_state, 'nvm', spans, program_unit=int(effective_program_unit or 4)
+    )
+    report_ranges = _format_observed_persistent_ranges(f_base, spans, source=source)
+    globals()['_state_search_observed_persistent_ranges'] = spans
+    globals()['_state_search_observed_persistent_ranges_report'] = report_ranges
+    globals()['_state_search_immutable_region_sha256'] = imm_sha
+    globals()['_state_search_effective_program_unit'] = int(effective_program_unit or 4)
+    return spans, source, report_ranges, imm_sha
+
+
 def _first_persistent_read_target():
     b = globals().get('backend')
     if not isinstance(b, dict):
@@ -293,6 +497,9 @@ def _begin_first_persistent_read_observation(cpu_ref):
     if not observable or target is None or obs is None:
         return None, None, False, reason
     try:
+        _apply_observed_persistent_ranges(
+            target, _active_observed_persistent_ranges(cpu_ref=cpu_ref)
+        )
         target.BeginFirstReadObservation(cpu_ref)
     except Exception as exc:
         return None, None, False, 'begin_failed:{}'.format(exc)
@@ -2554,6 +2761,33 @@ elif vbat_present_raw in ('0', 'false', 'no'):
     vbat_present_config = False
 else:
     vbat_present_config = None
+persistent_ranges_config = []
+persistent_ranges_b64 = get_optional_var('persistent_ranges_b64', '')
+if persistent_ranges_b64:
+    try:
+        decoded_persistent_ranges = json.loads(
+            base64.b64decode(persistent_ranges_b64).decode('utf-8')
+        )
+    except Exception as exc:
+        raise RuntimeError('invalid persistent ranges payload: {}'.format(exc))
+    if not isinstance(decoded_persistent_ranges, list):
+        raise RuntimeError('persistent ranges payload must be a list')
+    for index, region in enumerate(decoded_persistent_ranges):
+        if not isinstance(region, dict):
+            raise RuntimeError('persistent range {} must be a mapping'.format(index))
+        base = int(region.get('base', -1))
+        size = int(region.get('size', 0))
+        if base < 0 or size <= 0 or base + size > 0x100000000:
+            raise RuntimeError('persistent range {} has an invalid range'.format(index))
+        persistent_ranges_config.append({
+            'name': str(region.get('name') or 'persistent_{}'.format(index)),
+            'base': base,
+            'size': size,
+        })
+_bl_region_base_raw = get_optional_var('bootloader_region_base', '').strip()
+_bl_region_size_raw = get_optional_var('bootloader_region_size', '').strip()
+bootloader_region_base_config = int(_bl_region_base_raw, 0) if _bl_region_base_raw else None
+bootloader_region_size_config = int(_bl_region_size_raw, 0) if _bl_region_size_raw else None
 if retained_regions or vbat_present_config is not None:
     enable_machine_snapshots = False
 bootloader_entry = int(str(monitor.GetVariable('bootloader_entry')), 0)
@@ -26797,25 +27031,26 @@ def _evaluate_read_set_observability(initial_state):
             )
         try:
             mram_base = int(getattr(target, 'FlashBaseAddress', 0))
-            mram_end = mram_base + int(getattr(target, 'Size', 0))
-            boot_entry_val = globals().get('boot_entry')
+            mram_size = int(getattr(target, 'Size', 0))
+            mram_end = mram_base + mram_size
+            boot_entry_val = globals().get('bootloader_entry')
+            if boot_entry_val is None:
+                boot_entry_val = globals().get('boot_entry')
+            br_bounds = _parse_bootloader_region_bounds()
+            obs_spans, _obs_source = _resolve_declared_persistent_ranges(
+                mram_base, mram_size, include_state_search_ranges=True
+            )
+            check_spans = obs_spans if obs_spans else ((0, mram_size),)
             if boot_entry_val is not None:
-                entry_int = int(boot_entry_val)
-                if mram_base <= entry_int < mram_end:
+                if _ranges_overlap_address(mram_base, check_spans, boot_entry_val):
                     reason = 'mapped_memory_xip_unobserved'
                     return (
                         False,
                         'incomplete_read_tracking:region=nvm:{}'.format(reason),
                         [{'region': 'nvm', 'backend': clr_type_name, 'reason': reason}],
                     )
-            boot_region = (
-                success_checks_config.get('bootloader_region')
-                if isinstance(globals().get('success_checks_config'), dict)
-                else None
-            )
-            if isinstance(boot_region, (list, tuple)) and len(boot_region) == 2:
-                br_start, br_end = int(boot_region[0]), int(boot_region[1])
-                if br_start < mram_end and mram_base < br_end:
+            if br_bounds is not None:
+                if _ranges_overlap_interval(mram_base, check_spans, br_bounds[0], br_bounds[1]):
                     reason = 'mapped_memory_xip_unobserved'
                     return (
                         False,
@@ -26897,20 +27132,50 @@ def _state_search_stimulus_setup_key_fn():
         or globals().get('power_domain') is not None
     )
 
+    obs_spans = globals().get('_state_search_observed_persistent_ranges') or ()
+    eff_unit = int(globals().get('_state_search_effective_program_unit') or 4)
+
     def _key(state, chain, generation):
         gen = max(1, int(generation))
         reset_kind = 'power_loss' if gen > 1 else 'power_on'
-        if gen_sensitive:
-            return static_parts + (reset_kind, gen)
-        return static_parts + (reset_kind,)
+        key = static_parts + ((reset_kind, gen) if gen_sensitive else (reset_kind,))
+        if obs_spans and state is not None:
+            imm_sha = compute_immutable_region_digest(
+                state, 'nvm', obs_spans, program_unit=eff_unit
+            )
+            key = key + (imm_sha,)
+        return key
 
     return _key
 
 
-def _overlay_persistent_state_on_loaded_machine(state_restore_bytes, state_marks):
+def _overlay_persistent_state_on_loaded_machine(
+    state_restore_bytes, state_marks, overlay_spans=None, state_bytes=None
+):
     """Overlay persistent memory bytes and ECC marks without resetting CPU or SRAM."""
     b = backend
-    if b['kind'] == 'mram':
+    if overlay_spans:
+        for ov_off, ov_len in overlay_spans:
+            if ov_len <= 0:
+                continue
+            if b['kind'] == 'mram':
+                b['data'].WriteBytes(
+                    int(ov_off), state_restore_bytes, int(ov_off), int(ov_len)
+                )
+            elif b['kind'] == 'slow':
+                b['data'].Nvm.WriteBytes(
+                    int(ov_off), state_restore_bytes, int(ov_off), int(ov_len)
+                )
+            else:
+                slice_raw = (
+                    state_bytes[int(ov_off):int(ov_off) + int(ov_len)]
+                    if state_bytes is not None
+                    else state_restore_bytes[int(ov_off):int(ov_off) + int(ov_len)]
+                )
+                b['data'].Flash.WriteBytes(int(ov_off), to_clr_bytes(slice_raw))
+        if hasattr(b['data'], 'InvalidateShadow'):
+            b['data'].InvalidateShadow()
+    elif b['kind'] == 'mram':
         restore_raw = getattr(b['data'], 'RestoreSnapshotRaw', None)
         if restore_raw is not None:
             restore_raw(state_restore_bytes)
@@ -27355,7 +27620,12 @@ def _state_search_boot_state(
                 pass
         _snap_load_s = max(0.0, _time.time() - _snap_load_started)
         _overlay_started = _time.time()
-        _overlay_persistent_state_on_loaded_machine(state_restore_bytes, state_marks)
+        _overlay_persistent_state_on_loaded_machine(
+            state_restore_bytes,
+            state_marks,
+            overlay_spans=snapshot_record.get('overlay_spans'),
+            state_bytes=state_bytes,
+        )
         _overlay_s = max(0.0, _time.time() - _overlay_started)
         globals()['_last_recovery_setup_detail'] = {
             'shell_mode': 'pre_first_read_snapshot',
@@ -27381,6 +27651,10 @@ def _state_search_boot_state(
             and getattr(_rs_target, 'ReadSetTracker', None) is not None
         ):
             _rs_base, _rs_size, _, _ = _replay_storage_geometry()
+            _apply_observed_persistent_ranges(
+                _rs_target,
+                globals().get('_state_search_observed_persistent_ranges') or (),
+            )
             _rs_target.BeginReadSetTracking(_rs_cpu)
             _rs_capture_trace = _state_search_should_capture_trace(
                 generation, corpus_replay=corpus_replay
@@ -28199,6 +28473,9 @@ def run_recovery_state_search():
             'operation': kind,
         })
 
+    _ss_obs_spans, _ss_obs_source, _ss_obs_report, _ss_imm_sha = (
+        _prepare_state_search_observed_ranges(initial_state, effective_program_unit)
+    )
     read_set_cfg = phase2_state_search.get('read_set_reuse') or {}
     read_set_requested = bool(
         isinstance(read_set_cfg, dict) and read_set_cfg.get('enabled')
@@ -28222,6 +28499,8 @@ def run_recovery_state_search():
             if isinstance(snapshot_cfg, dict)
             else 10
         ),
+        observed_persistent_ranges=_ss_obs_report,
+        immutable_region_sha256=_ss_imm_sha,
     )
 
     def boot_state(state, chain, generation):
@@ -28232,13 +28511,24 @@ def run_recovery_state_search():
         record_rs = bool(getattr(explorer, '_read_set_active', False))
         snap_rec = None
         if snapshot_mgr.requested:
-            variant_key = _state_search_snapshot_variant_key(chain, generation)
-            snap_rec = snapshot_mgr.capture_or_get(
-                variant_key,
-                lambda vk: _capture_pre_first_read_snapshot(
-                    vk, state, chain, generation, snapshot_cfg
-                ),
-            )
+            snap_code_ok = True
+            if _ss_obs_spans and _ss_imm_sha is not None:
+                cur_imm = compute_immutable_region_digest(
+                    state, 'nvm', _ss_obs_spans, program_unit=effective_program_unit
+                )
+                snap_code_ok = (cur_imm == _ss_imm_sha)
+            if snap_code_ok:
+                variant_key = _state_search_snapshot_variant_key(chain, generation)
+                if _ss_imm_sha is not None:
+                    variant_key = variant_key + (_ss_imm_sha,)
+                snap_rec = snapshot_mgr.capture_or_get(
+                    variant_key,
+                    lambda vk: _capture_pre_first_read_snapshot(
+                        vk, state, chain, generation, snapshot_cfg
+                    ),
+                )
+                if snap_rec is not None and _ss_obs_spans:
+                    snap_rec = dict(snap_rec, overlay_spans=_ss_obs_spans)
         if snap_rec is not None:
             ordinal = snapshot_mgr.note_snapshot_boot()
             if snapshot_mgr.should_verify_boot(ordinal):
@@ -28515,6 +28805,8 @@ def run_recovery_state_search():
             read_tracking_complete=rs_complete,
             read_tracking_incomplete_reason=rs_incomplete_reason,
             untracked_regions=rs_untracked,
+            observed_persistent_ranges=_ss_obs_report,
+            immutable_region_sha256=_ss_imm_sha,
         )
     try:
         results, summary = explorer.run(save_progress, preflight_exhausted)
@@ -28825,6 +29117,9 @@ def run_recovery_state_search_worker():
             else None
         )
 
+        _ss_obs_spans, _ss_obs_source, _ss_obs_report, _ss_imm_sha = (
+            _prepare_state_search_observed_ranges(initial_state, effective_program_unit)
+        )
         read_set_cfg = phase2_state_search.get('read_set_reuse') or {}
         read_set_requested = bool(
             isinstance(read_set_cfg, dict) and read_set_cfg.get('enabled')
@@ -28849,6 +29144,8 @@ def run_recovery_state_search_worker():
                 if isinstance(snapshot_cfg, dict)
                 else 10
             ),
+            observed_persistent_ranges=_ss_obs_report,
+            immutable_region_sha256=_ss_imm_sha,
         )
 
         static_stim_parts = [
@@ -28938,6 +29235,11 @@ def run_recovery_state_search_worker():
                 'complete': bool(rs_complete),
                 'incomplete_reason': rs_incomplete_reason,
                 'untracked_regions': list(rs_untracked or ()),
+                'observed_persistent_ranges': _ss_obs_report,
+                'observed_persistent_offset_spans': [
+                    [int(s), int(l)] for s, l in (_ss_obs_spans or ())
+                ],
+                'immutable_region_sha256': _ss_imm_sha,
             },
             'stimulus_setup_static_parts': static_stim_parts,
             'stimulus_setup_gen_sensitive': stim_gen_sensitive,
@@ -28975,13 +29277,25 @@ def run_recovery_state_search_worker():
 
     def _boot_with_optional_snapshot(state, chain, generation, observe_trace, corpus_replay, record_rs, capture_final, allow_snapshot):
         if allow_snapshot and snapshot_mgr.requested:
-            variant_key = _state_search_snapshot_variant_key(chain, generation)
-            snap_rec = snapshot_mgr.capture_or_get(
-                variant_key,
-                lambda vk: _capture_pre_first_read_snapshot(
-                    vk, state, chain, generation, snapshot_cfg
-                ),
-            )
+            snap_code_ok = True
+            if _ss_obs_spans and _ss_imm_sha is not None:
+                cur_imm = compute_immutable_region_digest(
+                    state, 'nvm', _ss_obs_spans, program_unit=effective_program_unit
+                )
+                snap_code_ok = (cur_imm == _ss_imm_sha)
+            snap_rec = None
+            if snap_code_ok:
+                variant_key = _state_search_snapshot_variant_key(chain, generation)
+                if _ss_imm_sha is not None:
+                    variant_key = variant_key + (_ss_imm_sha,)
+                snap_rec = snapshot_mgr.capture_or_get(
+                    variant_key,
+                    lambda vk: _capture_pre_first_read_snapshot(
+                        vk, state, chain, generation, snapshot_cfg
+                    ),
+                )
+                if snap_rec is not None and _ss_obs_spans:
+                    snap_rec = dict(snap_rec, overlay_spans=_ss_obs_spans)
             if snap_rec is not None:
                 ordinal = snapshot_mgr.note_snapshot_boot()
                 if snapshot_mgr.should_verify_boot(ordinal):

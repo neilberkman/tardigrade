@@ -2080,6 +2080,28 @@ namespace Antmicro.Renode.Peripherals.Memory
         private ulong cachedObservedBaseAddress;
         private bool cachedObservedBaseResolved;
 
+        public void SetObservedPersistentRanges(string rangesSpec)
+        {
+            if(AliasTarget != null)
+            {
+                AliasTarget.SetObservedPersistentRanges(rangesSpec);
+                return;
+            }
+            readObserver.SetObservedRanges(rangesSpec);
+            readSetTracker.SetObservedRanges(rangesSpec);
+        }
+
+        public void ClearObservedPersistentRanges()
+        {
+            if(AliasTarget != null)
+            {
+                AliasTarget.ClearObservedPersistentRanges();
+                return;
+            }
+            readObserver.ClearObservedRanges();
+            readSetTracker.ClearObservedRanges();
+        }
+
         public void BeginReadSetTracking(ICPU cpu = null)
         {
             if(AliasTarget != null)
@@ -3226,6 +3248,16 @@ namespace Antmicro.Renode.Peripherals
 
         public PersistentReadObserver ReadObserver => Nvm != null ? Nvm.ReadObserver : null;
         public PersistentReadSetTracker ReadSetTracker => Nvm != null ? Nvm.ReadSetTracker : null;
+
+        public void SetObservedPersistentRanges(string rangesSpec)
+        {
+            Nvm?.SetObservedPersistentRanges(rangesSpec);
+        }
+
+        public void ClearObservedPersistentRanges()
+        {
+            Nvm?.ClearObservedPersistentRanges();
+        }
 
         public void BeginReadSetTracking(ICPU cpu = null)
         {

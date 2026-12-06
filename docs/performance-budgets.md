@@ -39,7 +39,12 @@ Each booted state records six mutually exclusive wall-time components under
 - `emulator_start_and_load_s`: Renode startup (attributed once per emulator
   session) plus per-boot machine reset and persistent-image load;
 - `pre_first_persistent_read_s`: ROM and early initialization up to the
-  firmware's first read of persistent memory;
+  firmware's first read of persistent memory (requires the active NVM backend
+  to expose `ReadObserver` / `BeginFirstReadObservation` /
+  `StopFirstReadObservation`; see *Extra peripherals* in
+  [`docs/writing-profiles.md`](writing-profiles.md) to opt custom C# NVM models
+  in, and `memory.persistent_ranges` to scope first-read observation on
+  XIP-from-NVM chips);
 - `cut_boot_s`: the cut boot from the first persistent read until completion
   or fault;
 - `followup_boots_s`: follow-up or repeat boots (with each cycle detailed under

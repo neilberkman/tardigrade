@@ -205,6 +205,189 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private readonly Dictionary<ulong, double> erases = new Dictionary<ulong, double>();
     }
 
+    // Shared helper for sorting, merging, and querying device-relative byte
+    // offset ranges on PersistentReadObserver and PersistentReadSetTracker.
+    internal static class ObservedRangeHelper
+    {
+        public static void ParseSpec(string spec, out long[] starts, out long[] ends)
+        {
+            if(string.IsNullOrWhiteSpace(spec))
+            {
+                starts = null;
+                ends = null;
+                return;
+            }
+            var raw = new List<KeyValuePair<long, long>>();
+            var tokens = spec.Split(new[] { '\n', '\r', ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach(var rawToken in tokens)
+            {
+                var token = rawToken.Trim();
+                if(token.Length == 0)
+                {
+                    continue;
+                }
+                var colon = token.IndexOf(':');
+                if(colon <= 0 || colon >= token.Length - 1)
+                {
+                    continue;
+                }
+                long offset;
+                long length;
+                if(!TryParseInt64(token.Substring(0, colon).Trim(), out offset)
+                   || !TryParseInt64(token.Substring(colon + 1).Trim(), out length))
+                {
+                    continue;
+                }
+                if(length <= 0)
+                {
+                    continue;
+                }
+                if(offset < 0)
+                {
+                    length += offset;
+                    offset = 0;
+                }
+                if(length > 0)
+                {
+                    raw.Add(new KeyValuePair<long, long>(offset, offset + length));
+                }
+            }
+            Merge(raw, out starts, out ends);
+        }
+
+        public static void AddRange(
+            ref long[] starts, ref long[] ends, long offset, long length)
+        {
+            if(length <= 0)
+            {
+                return;
+            }
+            if(offset < 0)
+            {
+                length += offset;
+                offset = 0;
+            }
+            if(length <= 0)
+            {
+                return;
+            }
+            var raw = new List<KeyValuePair<long, long>>();
+            if(starts != null && ends != null)
+            {
+                for(int i = 0; i < starts.Length; i++)
+                {
+                    raw.Add(new KeyValuePair<long, long>(starts[i], ends[i]));
+                }
+            }
+            raw.Add(new KeyValuePair<long, long>(offset, offset + length));
+            Merge(raw, out starts, out ends);
+        }
+
+        public static bool Overlaps(long[] starts, long[] ends, long offset, long length)
+        {
+            if(starts == null || starts.Length == 0)
+            {
+                return true;
+            }
+            if(length <= 0)
+            {
+                return false;
+            }
+            long end = offset + length;
+            for(int i = 0; i < starts.Length; i++)
+            {
+                if(offset < ends[i] && end > starts[i])
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static bool Contains(long[] starts, long[] ends, long offset, long length)
+        {
+            if(starts == null || starts.Length == 0)
+            {
+                return true;
+            }
+            if(length <= 0)
+            {
+                return true;
+            }
+            long end = offset + length;
+            // Ranges are sorted and merged (disjoint and non-adjacent), so
+            // [offset, end) is fully covered iff a single merged range covers it.
+            for(int i = 0; i < starts.Length; i++)
+            {
+                if(offset >= starts[i] && end <= ends[i])
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void Merge(
+            List<KeyValuePair<long, long>> raw, out long[] starts, out long[] ends)
+        {
+            if(raw.Count == 0)
+            {
+                starts = null;
+                ends = null;
+                return;
+            }
+            raw.Sort((a, b) =>
+            {
+                int cmp = a.Key.CompareTo(b.Key);
+                return cmp != 0 ? cmp : a.Value.CompareTo(b.Value);
+            });
+            var mergedStarts = new List<long>(raw.Count);
+            var mergedEnds = new List<long>(raw.Count);
+            long curStart = raw[0].Key;
+            long curEnd = raw[0].Value;
+            for(int i = 1; i < raw.Count; i++)
+            {
+                var nextStart = raw[i].Key;
+                var nextEnd = raw[i].Value;
+                if(nextStart <= curEnd)
+                {
+                    if(nextEnd > curEnd)
+                    {
+                        curEnd = nextEnd;
+                    }
+                }
+                else
+                {
+                    mergedStarts.Add(curStart);
+                    mergedEnds.Add(curEnd);
+                    curStart = nextStart;
+                    curEnd = nextEnd;
+                }
+            }
+            mergedStarts.Add(curStart);
+            mergedEnds.Add(curEnd);
+            starts = mergedStarts.ToArray();
+            ends = mergedEnds.ToArray();
+        }
+
+        private static bool TryParseInt64(string text, out long value)
+        {
+            if(text.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                return long.TryParse(
+                    text.Substring(2),
+                    System.Globalization.NumberStyles.HexNumber,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out value);
+            }
+            return long.TryParse(
+                text,
+                System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out value);
+        }
+    }
+
     // Observes the first CPU read of persistent memory during a boot.
     // Wall-clock time accumulates only while inside emulation RunFor slices
     // (via EnterRunFor / ExitRunFor) so inter-slice harness polling overhead
@@ -221,6 +404,28 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public ulong PC { get; private set; }
         public string Operation { get; private set; } = string.Empty;
         public ulong Instructions { get; private set; }
+        public bool HasObservedRanges => observedRangeStarts != null && observedRangeStarts.Length > 0;
+
+        public void ClearObservedRanges()
+        {
+            observedRangeStarts = null;
+            observedRangeEnds = null;
+        }
+
+        public void SetObservedRanges(string rangesSpec)
+        {
+            ObservedRangeHelper.ParseSpec(rangesSpec, out observedRangeStarts, out observedRangeEnds);
+        }
+
+        public void AddObservedRange(long offset, long length)
+        {
+            ObservedRangeHelper.AddRange(ref observedRangeStarts, ref observedRangeEnds, offset, length);
+        }
+
+        public bool OverlapsObservedRange(long offset, long length)
+        {
+            return ObservedRangeHelper.Overlaps(observedRangeStarts, observedRangeEnds, offset, length);
+        }
 
         public void Begin(Core.IMachine owner)
         {
@@ -298,6 +503,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public bool Record(long offset, ulong busAddress, int width, ulong pc, string operation, ICPU cpu = null)
         {
             if(!Enabled || Observed)
+            {
+                return false;
+            }
+            if(HasObservedRanges && !OverlapsObservedRange(offset, Math.Max(1, width)))
             {
                 return false;
             }
@@ -434,6 +643,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private long runForStartTicks;
         private bool startInstructionsValid;
         private ulong startInstructions;
+        private long[] observedRangeStarts;
+        private long[] observedRangeEnds;
     }
 
     // Tracks the exact set of persistent-memory bytes read (and written/erased)
@@ -451,11 +662,38 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public long Size { get; private set; }
         public long ReadByteCount { get; private set; }
         public long WrittenByteCount { get; private set; }
+        public bool HasObservedRanges => observedRangeStarts != null && observedRangeStarts.Length > 0;
         // When true (e.g. non-terminal generations capturing whole-unit ProgramTrace),
         // unwritten sibling bytes inside a partially written program unit are added
         // to the read set because ProgramTrace records the merged whole unit.
         // The overwritten bytes themselves are never marked as read.
         public bool TrackPartialUnitSiblingReads { get; set; } = true;
+
+        public void ClearObservedRanges()
+        {
+            observedRangeStarts = null;
+            observedRangeEnds = null;
+        }
+
+        public void SetObservedRanges(string rangesSpec)
+        {
+            ObservedRangeHelper.ParseSpec(rangesSpec, out observedRangeStarts, out observedRangeEnds);
+        }
+
+        public void AddObservedRange(long offset, long length)
+        {
+            ObservedRangeHelper.AddRange(ref observedRangeStarts, ref observedRangeEnds, offset, length);
+        }
+
+        public bool OverlapsObservedRange(long offset, long length)
+        {
+            return ObservedRangeHelper.Overlaps(observedRangeStarts, observedRangeEnds, offset, length);
+        }
+
+        public bool IsFullyWithinObservedRanges(long offset, long length)
+        {
+            return ObservedRangeHelper.Contains(observedRangeStarts, observedRangeEnds, offset, length);
+        }
 
         public void Begin(long memorySize)
         {
@@ -547,8 +785,37 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 return;
             }
-            TotalReads++;
-            ReadByteCount += MarkBitRange(readBits, start, end);
+            if(!HasObservedRanges)
+            {
+                TotalReads++;
+                ReadByteCount += MarkBitRange(readBits, start, end);
+                return;
+            }
+            bool matched = false;
+            for(int i = 0; i < observedRangeStarts.Length; i++)
+            {
+                long rStart = observedRangeStarts[i];
+                long rEnd = observedRangeEnds[i];
+                if(end <= rStart)
+                {
+                    break;
+                }
+                if(start >= rEnd)
+                {
+                    continue;
+                }
+                long ovStart = start > rStart ? start : rStart;
+                long ovEnd = end < rEnd ? end : rEnd;
+                if(ovStart < ovEnd)
+                {
+                    matched = true;
+                    ReadByteCount += MarkBitRange(readBits, ovStart, ovEnd);
+                }
+            }
+            if(matched)
+            {
+                TotalReads++;
+            }
         }
 
         public void RecordWrite(long offset, int length, bool readModifyWrite = false)
@@ -571,6 +838,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 return;
             }
+            if(HasObservedRanges && !IsFullyWithinObservedRanges(start, end - start))
+            {
+                MarkIncomplete("write_outside_observed_persistent_ranges");
+                return;
+            }
             TotalWrites++;
             WrittenByteCount += MarkBitRange(writtenBits, start, end);
             if(readModifyWrite && readBits != null)
@@ -586,8 +858,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 return;
             }
             RecordWrite(writeStart, writeLength, false);
-            if(!TrackPartialUnitSiblingReads || unitSize <= 0)
+            if(!Complete || !TrackPartialUnitSiblingReads || unitSize <= 0)
             {
+                return;
+            }
+            if(HasObservedRanges && !IsFullyWithinObservedRanges(unitOffset, unitSize))
+            {
+                MarkIncomplete("write_outside_observed_persistent_ranges");
                 return;
             }
             long unitEnd = unitOffset + unitSize;
@@ -713,6 +990,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private ulong[] readBits;
         private ulong[] writtenBits;
+        private long[] observedRangeStarts;
+        private long[] observedRangeEnds;
     }
 
     public interface ITardigradeFaultInjectable

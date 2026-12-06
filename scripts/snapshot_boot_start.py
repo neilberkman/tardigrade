@@ -46,11 +46,23 @@ class SnapshotBootManager(object):
         enabled=False,
         configured_address=None,
         verify_every=10,
+        observed_persistent_ranges=None,
+        immutable_region_sha256=None,
     ):
         self.requested = bool(enabled)
         self.configured_address = configured_address
         self.mode = "address" if configured_address is not None else "auto"
         self.verify_every = max(1, int(verify_every))
+        self.observed_persistent_ranges = (
+            [dict(item) for item in observed_persistent_ranges]
+            if observed_persistent_ranges
+            else None
+        )
+        self.immutable_region_sha256 = (
+            str(immutable_region_sha256)
+            if immutable_region_sha256
+            else None
+        )
         self.active = bool(enabled)
         self.fallback_to_cold = False
         self.fallback_reason = None
@@ -222,6 +234,12 @@ class SnapshotBootManager(object):
             "verifications_failed": self.verifications_failed,
             "capture_wall_s": round(self.capture_wall_s, 6),
         }
+        if self.observed_persistent_ranges:
+            payload["observed_persistent_ranges"] = copy.deepcopy(
+                self.observed_persistent_ranges
+            )
+        if self.immutable_region_sha256:
+            payload["immutable_region_sha256"] = self.immutable_region_sha256
         if self.last_mismatch is not None:
             payload["last_mismatch"] = copy.deepcopy(self.last_mismatch)
         return payload

@@ -578,3 +578,94 @@ Snapshot Before First Read Restores Cleanly And Offsets RecoveryTraceTimes
     Execute Command    emulation RunFor "0.01"
     ${out_val2}=       Execute Command    sysbus ReadDoubleWord 0x20000100
     Should Be Equal As Numbers    ${out_val2}    0xDEADBEEF
+
+MappedMRAMTracker XIP Code With Observed Persistent Ranges Tracks Record Reads And Allows Snapshot Start
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/MappedMRAMTracker.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${CURDIR}/../platforms/cortex_m0_self_update.repl
+    Execute Command    mramTracker ProgramAddressBase 0x10100000
+    Execute Command    mramTracker TrackingStartAddress 0x10009999
+    # Layout inside BackingMemory (0x10100000..0x10102FFF, 12 KiB):
+    #   code range (immutable XIP):   offset 0x0000..0x1FFF (0x10100000..0x10101FFF)
+    #   records range (persistent):   offset 0x2000..0x2FFF (0x10102000..0x10102FFF)
+    Execute Command    sysbus WriteDoubleWord 0x10102008 0x11223344
+    Execute Command    sysbus WriteDoubleWord 0x10102010 0x55667788
+    # Place XIP Thumb program directly in BackingMemory at 0x10100040:
+    #   0x40: movs r2, #32  (0x2220)
+    #   0x42: subs r2, #1   (0x3A01)
+    #   0x44: bne -2        (0xD1FD)
+    #   0x46: ldr r0, [pc, #12] -> 0x54 (0x4803)  [reads literal pool in code range!]
+    #   0x48: ldr r1, [r0]      (0x6801)          [FIRST persistent record read @ 0x10102008!]
+    #   0x4A: ldr r3, [pc, #12] -> 0x58 (0x4B03)  [reads literal pool in code range!]
+    #   0x4C: str r1, [r3]      (0x6019)          [stores record value to SRAM 0x20000100]
+    #   0x4E: b .               (0xE7FE)
+    #   0x54: 0x10102008
+    #   0x58: 0x20000100
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x10100041); code=[(0x10100040,0x2220),(0x10100042,0x3A01),(0x10100044,0xD1FD),(0x10100046,0x4803),(0x10100048,0x6801),(0x1010004A,0x4B03),(0x1010004C,0x6019),(0x1010004E,0xE7FE),(0x10100054,0x2008),(0x10100056,0x1010),(0x10100058,0x0100),(0x1010005A,0x2000)]; [b.WriteWord(o, v) for o,v in code]"
+    # Scope both ReadObserver and ReadSetTracker to records range [0x2000, +0x1000).
+    Execute Command    python "monitor.Machine['sysbus.mramTracker'].SetObservedPersistentRanges('0x2000:0x1000')"
+    Execute Command    cpu SP 0x20002000
+    Execute Command    cpu PC 0x10100041
+    # 1. ReadSetTracker succeeds under XIP from code range, ignoring code fetches and literal-pool reads!
+    Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; t.BeginReadSetTracking(c)"
+    Execute Command    emulation RunFor "0.005"
+    Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; t.StopReadSetTracking(c)"
+    ${rs_ok}=          Execute Command    python "t=monitor.Machine['sysbus.mramTracker'].ReadSetTracker; print('%s|%s' % (str(t.Complete).lower(), '|'.join(t.ReadSpansToString().strip().splitlines())))"
+    ${rs_ok}=          Strip String    ${rs_ok}
+    Should Be Equal As Strings    ${rs_ok}    true|8200:4
+    ${sram_val}=       Execute Command    sysbus ReadDoubleWord 0x20000100
+    Should Be Equal As Numbers    ${sram_val}    0x11223344
+    # 2. First-read observation ignores XIP init loop in code range and fires at exact record-read PC 0x10100048!
+    Execute Command    machine Reset
+    Execute Command    python "c=monitor.Machine['sysbus.cpu']; c.IsHalted=False"
+    Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; t.BeginFirstReadObservation(c)"
+    ${obs_at_reset}=   Execute Command    python "print(str(monitor.Machine['sysbus.mramTracker'].ReadObserver.Observed).lower())"
+    ${obs_at_reset}=   Strip String    ${obs_at_reset}
+    Should Be Equal As Strings    ${obs_at_reset}    false
+    Execute Command    emulation RunFor "0.005"
+    ${first_read}=     Execute Command    python "o=monitor.Machine['sysbus.mramTracker'].ReadObserver; print('%s,%x,%x,%s' % (str(o.Observed).lower(), int(o.PC), int(o.Address), o.Operation))"
+    ${first_read}=     Strip String    ${first_read}
+    Should Be Equal As Strings    ${first_read}    true,10100048,10102008,read
+    Execute Command    python "monitor.Machine['sysbus.mramTracker'].StopFirstReadObservation()"
+    # 3. Pre-first-read snapshot capture at 0x10100048 works cleanly on XIP code!
+    Execute Command    machine Reset
+    Execute Command    python "c=monitor.Machine['sysbus.cpu']; c.IsHalted=False"
+    Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; t.BeginFirstReadObservation(c)"
+    Execute Command    python "hit=[False]; c=monitor.Machine['sysbus.cpu']; h=lambda cpu, addr: (hit.__setitem__(0, True), setattr(cpu, 'IsHalted', True)); c.AddHook(0x10100048, h); globals()['_xip_snap_hit']=hit"
+    Execute Command    emulation RunFor "0.01"
+    ${xip_snap}=       Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; print('%s,%x,%s' % (str(_xip_snap_hit[0]).lower(), int(c.PC.RawValue), str(t.ReadObserver.Observed).lower()))"
+    ${xip_snap}=       Strip String    ${xip_snap}
+    Should Be Equal As Strings    ${xip_snap}    true,10100048,false
+    Execute Command    python "c=monitor.Machine['sysbus.cpu']; c.RemoveAllHooks(); monitor.Machine['sysbus.mramTracker'].StopFirstReadObservation()"
+    Execute Command    Save @/tmp/tardigrade_robot_xip_pre_read.save
+    Execute Command    Load @/tmp/tardigrade_robot_xip_pre_read.save
+    Execute Command    mach set 0
+    Execute Command    sysbus WriteDoubleWord 0x10102008 0xA1B2C3D4
+    Execute Command    python "c=monitor.Machine['sysbus.cpu']; c.IsHalted=False; c.TimeHandle.Enabled=True"
+    Execute Command    emulation RunFor "0.01"
+    ${xip_out1}=       Execute Command    sysbus ReadDoubleWord 0x20000100
+    Should Be Equal As Numbers    ${xip_out1}    0xA1B2C3D4
+    Execute Command    Load @/tmp/tardigrade_robot_xip_pre_read.save
+    Execute Command    mach set 0
+    Execute Command    sysbus WriteDoubleWord 0x10102008 0x5E6F7A8B
+    Execute Command    python "c=monitor.Machine['sysbus.cpu']; c.IsHalted=False; c.TimeHandle.Enabled=True"
+    Execute Command    emulation RunFor "0.01"
+    ${xip_out2}=       Execute Command    sysbus ReadDoubleWord 0x20000100
+    Should Be Equal As Numbers    ${xip_out2}    0x5E6F7A8B
+    # 4. Writing outside observed persistent ranges (into code range) fails closed!
+    Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; t.SetObservedPersistentRanges('0x2000:0x1000'); t.BeginReadSetTracking(c); t.ReadSetTracker.RecordWrite(0x200, 4, False); t.StopReadSetTracking(c)"
+    ${bad_write}=      Execute Command    python "t=monitor.Machine['sysbus.mramTracker'].ReadSetTracker; print('%s|%s' % (str(t.Complete).lower(), t.IncompleteReason))"
+    ${bad_write}=      Strip String    ${bad_write}
+    Should Be Equal As Strings    ${bad_write}    false|write_outside_observed_persistent_ranges
+    # 5. Executing XIP INSIDE the observed persistent records range still fails closed!
+    Execute Command    python "monitor.Machine.SystemBus.WriteWord(0x10102040, 0xE7FE)"
+    Execute Command    cpu PC 0x10102041
+    Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; t.BeginReadSetTracking(c)"
+    Execute Command    emulation RunFor "0.002"
+    Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; t.StopReadSetTracking(c)"
+    ${bad_xip}=        Execute Command    python "t=monitor.Machine['sysbus.mramTracker'].ReadSetTracker; print('%s|%s' % (str(t.Complete).lower(), t.IncompleteReason))"
+    ${bad_xip}=        Strip String    ${bad_xip}
+    Should Be Equal As Strings    ${bad_xip}    false|mapped_memory_xip_unobserved

@@ -905,6 +905,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public PersistentReadSetTracker ReadSetTracker => readSetTracker;
         private readonly PersistentReadSetTracker readSetTracker = new PersistentReadSetTracker();
 
+        public void SetObservedPersistentRanges(string rangesSpec)
+        {
+            readObserver.SetObservedRanges(rangesSpec);
+            readSetTracker.SetObservedRanges(rangesSpec);
+        }
+
+        public void ClearObservedPersistentRanges()
+        {
+            readObserver.ClearObservedRanges();
+            readSetTracker.ClearObservedRanges();
+        }
+
         public void BeginReadSetTracking(ICPU cpu = null)
         {
             readSetTracker.Begin(Size);
@@ -920,7 +932,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     pc = 0;
                 }
                 long xipOffset;
-                if(TryResolveAddress((long)pc, out xipOffset))
+                if(TryResolveAddress((long)pc, out xipOffset)
+                   && readSetTracker.OverlapsObservedRange(xipOffset, 2))
                 {
                     readSetTracker.MarkIncomplete("mapped_memory_xip_unobserved");
                 }
@@ -942,7 +955,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     pc = 0;
                 }
                 long xipOffset;
-                if(TryResolveAddress((long)pc, out xipOffset))
+                if(TryResolveAddress((long)pc, out xipOffset)
+                   && readSetTracker.OverlapsObservedRange(xipOffset, 2))
                 {
                     readSetTracker.MarkIncomplete("mapped_memory_xip_unobserved");
                 }
@@ -967,9 +981,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     pc = 0;
                 }
                 long xipOffset;
-                if(TryResolveAddress((long)pc, out xipOffset))
+                if(TryResolveAddress((long)pc, out xipOffset)
+                   && readObserver.Record(xipOffset, ProgramAddressBase + (ulong)xipOffset, 2, pc, "insn_fetch", cpu))
                 {
-                    readObserver.Record(xipOffset, ProgramAddressBase + (ulong)xipOffset, 2, pc, "insn_fetch", cpu);
                     return;
                 }
             }
@@ -989,7 +1003,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(readSetTracker.Enabled && readSetTracker.Complete)
             {
                 long pcInMram;
-                if(TryResolveAddress((long)virtualPC, out pcInMram))
+                if(TryResolveAddress((long)virtualPC, out pcInMram)
+                   && readSetTracker.OverlapsObservedRange(pcInMram, 2))
                 {
                     readSetTracker.MarkIncomplete("mapped_memory_xip_unobserved");
                 }
@@ -1005,7 +1020,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     {
                         if(operation == MemoryOperation.InsnFetch)
                         {
-                            readSetTracker.MarkIncomplete("mapped_memory_xip_unobserved");
+                            var fetchWidth = Math.Max(1, (int)Math.Min(width == 0 ? 2u : width, (uint)sizeof(ulong)));
+                            if(readSetTracker.OverlapsObservedRange(trackOffset, fetchWidth))
+                            {
+                                readSetTracker.MarkIncomplete("mapped_memory_xip_unobserved");
+                            }
                         }
                         else
                         {

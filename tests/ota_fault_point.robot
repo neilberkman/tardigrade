@@ -89,6 +89,9 @@ ${TEST_RUNFOR_ERROR_LABEL}     ${EMPTY}
 ${VOLATILE_REGIONS_B64}        ${EMPTY}
 ${VOLATILE_REGIONS_AUTO}       false
 ${RETAINED_REGIONS_B64}        ${EMPTY}
+${PERSISTENT_RANGES_B64}       ${EMPTY}
+${BOOTLOADER_REGION_BASE}      ${EMPTY}
+${BOOTLOADER_REGION_SIZE}      ${EMPTY}
 ${VBAT_PRESENT}                ${EMPTY}
 ${ZERO_POINT_EXECUTE_CONTROL}  false
 ${BOOT_CYCLE_HOOK}            ${EMPTY}
@@ -286,6 +289,9 @@ Run Runtime Fault Point
     Execute Command    $volatile_regions_b64="${VOLATILE_REGIONS_B64}"
     Execute Command    $volatile_regions_auto="${VOLATILE_REGIONS_AUTO}"
     Run Keyword If    '${RETAINED_REGIONS_B64}' != ''    Execute Command    $retained_regions_b64="${RETAINED_REGIONS_B64}"
+    Run Keyword If    '${PERSISTENT_RANGES_B64}' != ''    Execute Command    $persistent_ranges_b64="${PERSISTENT_RANGES_B64}"
+    Run Keyword If    '${BOOTLOADER_REGION_BASE}' != ''    Execute Command    $bootloader_region_base="${BOOTLOADER_REGION_BASE}"
+    Run Keyword If    '${BOOTLOADER_REGION_SIZE}' != ''    Execute Command    $bootloader_region_size="${BOOTLOADER_REGION_SIZE}"
     Run Keyword If    '${VBAT_PRESENT}' != ''    Execute Command    $vbat_present="${VBAT_PRESENT}"
     Execute Command    $slot_exec_base=${SLOT_EXEC_BASE}
     Execute Command    $slot_exec_size=${SLOT_EXEC_SIZE}
