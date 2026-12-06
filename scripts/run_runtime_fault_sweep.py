@@ -90,6 +90,84 @@ from boot_time_breakdown import (
     add_emulator_start_to_breakdown,
     build_boot_time_breakdown,
 )
+from read_set_reuse import (
+    compute_state_delta_from_bytes,
+    parse_byte_spans,
+)
+
+_ACTIVE_READ_SET_TRACKER = None
+
+
+def _record_active_read_set_access(address, size, is_write=False):
+    active = globals().get('_ACTIVE_READ_SET_TRACKER')
+    if not active or size is None or int(size) <= 0:
+        return
+    tracker, base_addr, mem_size = active
+    if tracker is None or not getattr(tracker, 'Enabled', False) or not getattr(tracker, 'Complete', False):
+        return
+    start = int(address)
+    end = start + int(size)
+    mem_end = int(base_addr) + int(mem_size)
+    if end <= int(base_addr) or start >= mem_end:
+        return
+    ov_start = max(start, int(base_addr)) - int(base_addr)
+    ov_end = min(end, mem_end) - int(base_addr)
+    if ov_end > ov_start:
+        if is_write:
+            tracker.RecordWrite(ov_start, int(ov_end - ov_start), False)
+        else:
+            tracker.RecordRead(ov_start, int(ov_end - ov_start))
+
+
+class _ReadSetRecordingBusProxy(object):
+    """Forwards SystemBus calls while recording persistent-memory accesses."""
+
+    def __init__(self, inner_bus):
+        self._inner_bus = inner_bus
+
+    def ReadByte(self, address, *args):
+        _record_active_read_set_access(address, 1, False)
+        return self._inner_bus.ReadByte(address, *args)
+
+    def ReadWord(self, address, *args):
+        _record_active_read_set_access(address, 2, False)
+        return self._inner_bus.ReadWord(address, *args)
+
+    def ReadDoubleWord(self, address, *args):
+        _record_active_read_set_access(address, 4, False)
+        return self._inner_bus.ReadDoubleWord(address, *args)
+
+    def ReadQuadWord(self, address, *args):
+        _record_active_read_set_access(address, 8, False)
+        return self._inner_bus.ReadQuadWord(address, *args)
+
+    def ReadBytes(self, address, count, *args):
+        _record_active_read_set_access(address, count, False)
+        return self._inner_bus.ReadBytes(address, count, *args)
+
+    def WriteByte(self, address, value, *args):
+        _record_active_read_set_access(address, 1, True)
+        return self._inner_bus.WriteByte(address, value, *args)
+
+    def WriteWord(self, address, value, *args):
+        _record_active_read_set_access(address, 2, True)
+        return self._inner_bus.WriteWord(address, value, *args)
+
+    def WriteDoubleWord(self, address, value, *args):
+        _record_active_read_set_access(address, 4, True)
+        return self._inner_bus.WriteDoubleWord(address, value, *args)
+
+    def WriteQuadWord(self, address, value, *args):
+        _record_active_read_set_access(address, 8, True)
+        return self._inner_bus.WriteQuadWord(address, value, *args)
+
+    def WriteBytes(self, address, data, *args):
+        if data is not None:
+            _record_active_read_set_access(address, len(data), True)
+        return self._inner_bus.WriteBytes(address, data, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._inner_bus, name)
 
 
 _TIMING_COUNTERS = {
@@ -6936,6 +7014,9 @@ class ProbeMemory(object):
             raw = reader(offset, count)
         except TypeError:
             raw = reader(offset, count, None)
+        _record_fn = globals().get('_record_active_read_set_access')
+        if callable(_record_fn):
+            _record_fn(start, count, False)
         return bytes(bytearray(raw))
 
     def bus_read_range(self, address, size):
@@ -6948,9 +7029,15 @@ class ProbeMemory(object):
             raw = self._bus.ReadBytes(start, count)
         except TypeError:
             raw = self._bus.ReadBytes(start, count, None)
+        _record_fn = globals().get('_record_active_read_set_access')
+        if callable(_record_fn):
+            _record_fn(start, count, False)
         return bytes(bytearray(raw))
 
     def uncorrectable_words(self, address, size):
+        _record_fn = globals().get('_record_active_read_set_access')
+        if callable(_record_fn):
+            _record_fn(int(address), int(size), False)
         helper = globals().get('_mram_uncorrectable_words_in_range')
         if not callable(helper):
             return []
@@ -6958,6 +7045,9 @@ class ProbeMemory(object):
         return list(helper(start, start + int(size)) or [])
 
     def torn_words(self, address, size):
+        _record_fn = globals().get('_record_active_read_set_access')
+        if callable(_record_fn):
+            _record_fn(int(address), int(size), False)
         start = int(address)
         end = start + int(size)
         words = set(self.uncorrectable_words(start, int(size)))
@@ -7004,11 +7094,16 @@ def collect_semantic_state(context):
         probe_context = _enrich_fn(probe_context)
     _time_mod = globals().get('_time')
     _probe_t0 = _time_mod.time() if _time_mod is not None else 0.0
+    _probe_bus = bus
+    if globals().get('_ACTIVE_READ_SET_TRACKER') is not None:
+        _proxy_cls = globals().get('_ReadSetRecordingBusProxy')
+        if _proxy_cls is not None:
+            _probe_bus = _proxy_cls(bus)
     try:
         try:
-            state = collect_fn(bus=bus, monitor=monitor, context=probe_context)
+            state = collect_fn(bus=_probe_bus, monitor=monitor, context=probe_context)
         except TypeError:
-            state = collect_fn(bus, monitor, probe_context)
+            state = collect_fn(_probe_bus, monitor, probe_context)
     finally:
         _probe_dt = max(0.0, (_time_mod.time() - _probe_t0) if _time_mod is not None else 0.0)
         _counters = globals().get('_TIMING_COUNTERS')
@@ -7200,11 +7295,16 @@ def run_boot_cycle_hook(next_cycle_index, cycle_records):
         else int(next_cycle_index)
     )
     if hook_path.lower().endswith('.py'):
+        _hook_bus = bus
+        if globals().get('_ACTIVE_READ_SET_TRACKER') is not None:
+            _proxy_cls = globals().get('_ReadSetRecordingBusProxy')
+            if _proxy_cls is not None:
+                _hook_bus = _proxy_cls(bus)
         hook_globals = {
             '__name__': '__tardigrade_boot_cycle_hook__',
             '__file__': hook_path,
             'monitor': monitor,
-            'bus': bus,
+            'bus': _hook_bus,
             'cycle_records': cycle_records,
             'previous_record': previous_record,
             'next_cycle_index': int(next_cycle_index),
@@ -26539,8 +26639,200 @@ def _state_search_resolve_recovery_trace(state, capture_recovery_trace, tracking
     return operations, trace_base, gate_reached
 
 
+def _enumerate_machine_peripherals():
+    """Return list of (local_name, peripheral) pairs registered on the active machine."""
+    active_machine = monitor.Machine
+    import clr
+    from Antmicro.Renode.Peripherals import IPeripheral
+    items = []
+    for periph in active_machine.GetPeripheralsOfType(clr.GetClrType(IPeripheral)):
+        try:
+            pname = str(active_machine.GetLocalName(periph))
+        except Exception:
+            pname = str(periph)
+        items.append((pname, periph))
+    return items
+
+
+def _evaluate_read_set_observability(initial_state):
+    """Determine whether every persistent read path is observable in this setup."""
+    if phase2_state_search.get('shard_count', 1) > 1:
+        return False, 'sharded_state_search_unsupported', []
+    target = _state_search_trace_target()
+    type_name = type(target).__name__ if target is not None else 'None'
+    try:
+        clr_type_name = str(target.GetType().Name) if hasattr(target, 'GetType') else type_name
+    except Exception:
+        clr_type_name = type_name
+    if (
+        target is None
+        or not hasattr(target, 'BeginReadSetTracking')
+        or getattr(target, 'ReadSetTracker', None) is None
+    ):
+        backend_kind = str(backend.get('kind') or '')
+        if backend_kind == 'fast' or any(
+            token in clr_type_name
+            for token in ('NRF52NVMC', 'STM32', 'An521', 'MappedMemory')
+        ):
+            reason = 'mapped_memory_reads_unobserved'
+        else:
+            reason = 'backend_lacks_read_tracking'
+        return (
+            False,
+            'incomplete_read_tracking:region=nvm:{}'.format(reason),
+            [{'region': 'nvm', 'backend': clr_type_name, 'reason': reason}],
+        )
+    try:
+        machine_peripherals = _enumerate_machine_peripherals()
+    except Exception as exc:
+        reason = 'peripheral_enumeration_failed'
+        return (
+            False,
+            'incomplete_read_tracking:region=nvm:{}:{}'.format(reason, exc),
+            [{'region': 'nvm', 'reason': reason}],
+        )
+    if 'SPINORFlash' in clr_type_name:
+        if getattr(target, 'Flash', None) is not None and 'MappedMemory' in str(type(getattr(target, 'Flash', None))):
+            reason = 'spinor_mapped_backing_unobserved'
+            return (
+                False,
+                'incomplete_read_tracking:region=nvm:{}'.format(reason),
+                [{'region': 'nvm', 'backend': clr_type_name, 'reason': reason}],
+            )
+    if 'MappedMRAMTracker' in clr_type_name:
+        if globals().get('flash_timing_active') or globals().get('flash_timing_peripheral') is not None:
+            reason = 'memory_access_hook_conflict'
+            return (
+                False,
+                'incomplete_read_tracking:region=nvm:{}'.format(reason),
+                [{'region': 'nvm', 'backend': clr_type_name, 'reason': reason}],
+            )
+        try:
+            cpus = list(bus.GetCPUs())
+        except Exception:
+            cpus = []
+        if len(cpus) > 1:
+            reason = 'mapped_memory_multi_cpu_unobserved'
+            return (
+                False,
+                'incomplete_read_tracking:region=nvm:{}'.format(reason),
+                [{'region': 'nvm', 'backend': clr_type_name, 'reason': reason}],
+            )
+        try:
+            mram_base = int(getattr(target, 'FlashBaseAddress', 0))
+            mram_end = mram_base + int(getattr(target, 'Size', 0))
+            boot_entry_val = globals().get('boot_entry')
+            if boot_entry_val is not None:
+                entry_int = int(boot_entry_val)
+                if mram_base <= entry_int < mram_end:
+                    reason = 'mapped_memory_xip_unobserved'
+                    return (
+                        False,
+                        'incomplete_read_tracking:region=nvm:{}'.format(reason),
+                        [{'region': 'nvm', 'backend': clr_type_name, 'reason': reason}],
+                    )
+            boot_region = (
+                success_checks_config.get('bootloader_region')
+                if isinstance(globals().get('success_checks_config'), dict)
+                else None
+            )
+            if isinstance(boot_region, (list, tuple)) and len(boot_region) == 2:
+                br_start, br_end = int(boot_region[0]), int(boot_region[1])
+                if br_start < mram_end and mram_base < br_end:
+                    reason = 'mapped_memory_xip_unobserved'
+                    return (
+                        False,
+                        'incomplete_read_tracking:region=nvm:{}'.format(reason),
+                        [{'region': 'nvm', 'backend': clr_type_name, 'reason': reason}],
+                    )
+        except Exception:
+            pass
+        for pname, periph in machine_peripherals:
+            try:
+                pt_name = str(periph.GetType().FullName) if hasattr(periph, 'GetType') else ''
+            except Exception:
+                continue
+            if any(tok in pt_name for tok in ('.DMA.', 'DMAController', 'STM32DMA', 'IDMA')):
+                reason = 'mapped_memory_non_cpu_bus_master'
+                return (
+                    False,
+                    'incomplete_read_tracking:region=nvm:{}:{}'.format(reason, pname),
+                    [{'region': 'nvm', 'peripheral': str(pname), 'reason': reason}],
+                )
+    if initial_state is not None:
+        for region_obj in initial_state.regions:
+            rname = region_obj.name
+            if rname != 'nvm':
+                reason = 'untracked_persistent_region'
+                return (
+                    False,
+                    'incomplete_read_tracking:region={}:{}'.format(rname, reason),
+                    [{'region': str(rname), 'reason': reason}],
+                )
+        if initial_state.persistent_values:
+            reason = 'untracked_persistent_values'
+            return (
+                False,
+                'incomplete_read_tracking:{}'.format(reason),
+                [{'region': 'persistent_values', 'reason': reason}],
+            )
+    # Check for independent untracked persistent peripherals (e.g. OTP, backup SRAM,
+    # or secondary NVM/flash memories not covered by the active tracker).
+    active_nvm = getattr(target, 'Nvm', target)
+    for pname, periph in machine_peripherals:
+        if _same_peripheral(periph, target) or _same_peripheral(periph, active_nvm):
+            continue
+        alias_target = getattr(periph, 'AliasTarget', None)
+        if alias_target is not None and _same_peripheral(alias_target, active_nvm):
+            continue
+        try:
+            pt_name = str(periph.GetType().Name) if hasattr(periph, 'GetType') else ''
+        except Exception:
+            continue
+        if pt_name in ('OTPMemory', 'NVMemory', 'SPINORFlash', 'I2CEEPROM', 'CFIFlash'):
+            reason = 'untracked_persistent_peripheral'
+            return (
+                False,
+                'incomplete_read_tracking:region={}:{}'.format(pname, reason),
+                [{'region': str(pname), 'backend': pt_name, 'reason': reason}],
+            )
+    return True, None, []
+
+
+def _state_search_stimulus_setup_key_fn():
+    """Return a canonical hashable key for stimulus & setup equivalence."""
+    static_parts = (
+        str(globals().get('stimulus_script') or ''),
+        json.dumps(globals().get('stimulus_config') or {}, sort_keys=True),
+        str(globals().get('boot_cycle_hook') or ''),
+        int(globals().get('boot_cycles', 1) or 1),
+        str(globals().get('state_probe_script') or ''),
+        json.dumps(globals().get('state_probe_config') or {}, sort_keys=True),
+        bool(globals().get('_hash_bypass_active', False)),
+        int(_recovery_tracking_start() or 0),
+        str(torn_word if torn_word_explicit else mram_torn_word),
+        json.dumps(get_effective_criteria('p2') or {}, sort_keys=True, default=str),
+    )
+    gen_sensitive = bool(
+        globals().get('state_probe_script')
+        or globals().get('boot_cycle_hook')
+        or globals().get('stimulus_script')
+        or globals().get('power_domain') is not None
+    )
+
+    def _key(state, chain, generation):
+        gen = max(1, int(generation))
+        reset_kind = 'power_loss' if gen > 1 else 'power_on'
+        if gen_sensitive:
+            return static_parts + (reset_kind, gen)
+        return static_parts + (reset_kind,)
+
+    return _key
+
+
 def _state_search_boot_state(
-        state, chain, generation, observe_trace=False, corpus_replay=False):
+        state, chain, generation, observe_trace=False, corpus_replay=False,
+        record_read_set=False, capture_final_state=False):
     global _recovery_marker_precondition
     _begin_tree_fn = globals().get('_begin_boot_tree')
     if callable(_begin_tree_fn):
@@ -26589,198 +26881,285 @@ def _state_search_boot_state(
     restore_flash_and_boot(state_restore_bytes)
     _clear_mram_uncorrectable_words()
     _restore_mram_uncorrectable_offsets(state_marks)
-    fault_semantic_state = collect_semantic_state({
-        'cycle': 0,
-        'boot_outcome': 'power_loss_boundary',
-        'boot_slot': None,
-        'fault_injected': True,
-        'stage': 'fault_snapshot',
-        'recovery_state_generation': int(generation),
-    })
-    if _hash_bypass_active:
-        apply_hash_bypass()
-    recovery_start = _recovery_tracking_start()
-    reset_nvmc_for_recovery(tracking_start=recovery_start)
-    _clear_mram_uncorrectable_words()
-    _restore_mram_uncorrectable_offsets(state_marks)
-    _clear_mram_uncorrectable_read_log()
-
-    target = _state_search_trace_target()
-    capture_recovery_trace = _state_search_should_capture_trace(
-        generation, corpus_replay=corpus_replay
-    )
-    start_identity = None
-    trace_clock = None
-    operation_trace_mode = 'disabled_terminal_generation'
-    if capture_recovery_trace:
-        operation_trace_mode = _state_search_enable_operation_trace(target)
-        if (observe_trace or phase2_state_search.get('cross_check_every', 100)
-                or phase2_state_search.get('determinism_preflight')
-                or phase2_state_search.get('plan_only')):
-            start_identity, trace_clock = _state_search_begin_observation()
-    cpu_ref = monitor.Machine['sysbus.cpu']
-    cpu_ref.IsHalted = False
-    _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
-    if callable(_enable_th_fn):
-        _enable_th_fn()
-    eff_criteria = get_effective_criteria('p2')
-    arm_vtor_watchpoint()
-    boot_started = _time.time()
-    if callable(_load_end_fn) and _state_boot_ctx is not None:
-        _load_end_fn(_state_boot_ctx, ended_t=boot_started)
+    _rs_target = None
+    _rs_cpu = None
+    _rs_tracking_started = False
+    if record_read_set:
+        _rs_target_fn = globals().get('_state_search_trace_target')
+        _rs_target = _rs_target_fn() if callable(_rs_target_fn) else None
+        _rs_cpu = monitor.Machine['sysbus.cpu']
+        if (
+            _rs_target is not None
+            and hasattr(_rs_target, 'BeginReadSetTracking')
+            and getattr(_rs_target, 'ReadSetTracker', None) is not None
+        ):
+            _rs_base, _rs_size, _, _ = _replay_storage_geometry()
+            _rs_target.BeginReadSetTracking(_rs_cpu)
+            _rs_capture_trace = _state_search_should_capture_trace(
+                generation, corpus_replay=corpus_replay
+            )
+            if hasattr(_rs_target.ReadSetTracker, 'TrackPartialUnitSiblingReads'):
+                _rs_target.ReadSetTracker.TrackPartialUnitSiblingReads = bool(_rs_capture_trace)
+            globals()['_ACTIVE_READ_SET_TRACKER'] = (
+                _rs_target.ReadSetTracker,
+                _rs_base,
+                _rs_size,
+            )
+            _rs_tracking_started = True
     try:
-        p2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
-            cpu_ref,
-            label='recovery_state_{}_{}'.format(generation, len(chain)),
-            expect_writes=False,
-            zero_writes_is_brick=False,
-            wall_timeout=phase2_wall_timeout_s,
-            stop_on_fault=False,
-            time_slice=phase2_time_slice,
-            reset_already_observed=True,
-            effective_criteria=eff_criteria,
-            fault_injected=True,
+        fault_semantic_state = collect_semantic_state({
+            'cycle': 0,
+            'boot_outcome': 'power_loss_boundary',
+            'boot_slot': None,
+            'fault_injected': True,
+            'stage': 'fault_snapshot',
+            'recovery_state_generation': int(generation),
+        })
+        if _hash_bypass_active:
+            apply_hash_bypass()
+        recovery_start = _recovery_tracking_start()
+        reset_nvmc_for_recovery(tracking_start=recovery_start)
+        _clear_mram_uncorrectable_words()
+        _restore_mram_uncorrectable_offsets(state_marks)
+        _clear_mram_uncorrectable_read_log()
+
+        target = _state_search_trace_target()
+        capture_recovery_trace = _state_search_should_capture_trace(
+            generation, corpus_replay=corpus_replay
         )
-    finally:
-        if callable(_run_end_fn) and _state_boot_ctx is not None:
-            _run_end_fn(_state_boot_ctx)
-        if trace_clock is not None:
-            trace_clock.End()
-        disarm_vtor_watchpoint()
+        start_identity = None
+        trace_clock = None
+        operation_trace_mode = 'disabled_terminal_generation'
         if capture_recovery_trace:
-            if hasattr(target, 'WriteTraceEnabled'):
-                target.WriteTraceEnabled = False
-            target.EraseTraceEnabled = False
-            if hasattr(target, 'OperationTraceFastMode'):
-                target.OperationTraceFastMode = False
-    _state_breakdown = p2_status.setdefault('wall_time_breakdown', {})
-    _state_breakdown['snapshot_copy_s'] = round(snapshot_copy_s, 6)
-    _state_breakdown['boot_setup_s'] = round(
-        max(0.0, boot_started - setup_started), 6
-    )
-    if isinstance(_last_recovery_setup_detail, dict):
-        _state_breakdown['boot_setup_detail'] = dict(
-            _last_recovery_setup_detail
+            operation_trace_mode = _state_search_enable_operation_trace(target)
+            if (observe_trace or phase2_state_search.get('cross_check_every', 100)
+                    or phase2_state_search.get('determinism_preflight')
+                    or phase2_state_search.get('plan_only')):
+                start_identity, trace_clock = _state_search_begin_observation()
+        cpu_ref = monitor.Machine['sysbus.cpu']
+        cpu_ref.IsHalted = False
+        _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
+        if callable(_enable_th_fn):
+            _enable_th_fn()
+        eff_criteria = get_effective_criteria('p2')
+        arm_vtor_watchpoint()
+        boot_started = _time.time()
+        if callable(_load_end_fn) and _state_boot_ctx is not None:
+            _load_end_fn(_state_boot_ctx, ended_t=boot_started)
+        try:
+            p2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
+                cpu_ref,
+                label='recovery_state_{}_{}'.format(generation, len(chain)),
+                expect_writes=False,
+                zero_writes_is_brick=False,
+                wall_timeout=phase2_wall_timeout_s,
+                stop_on_fault=False,
+                time_slice=phase2_time_slice,
+                reset_already_observed=True,
+                effective_criteria=eff_criteria,
+                fault_injected=True,
+            )
+        finally:
+            if callable(_run_end_fn) and _state_boot_ctx is not None:
+                _run_end_fn(_state_boot_ctx)
+            if trace_clock is not None:
+                trace_clock.End()
+            disarm_vtor_watchpoint()
+            if capture_recovery_trace:
+                if hasattr(target, 'WriteTraceEnabled'):
+                    target.WriteTraceEnabled = False
+                target.EraseTraceEnabled = False
+                if hasattr(target, 'OperationTraceFastMode'):
+                    target.OperationTraceFastMode = False
+        _state_breakdown = p2_status.setdefault('wall_time_breakdown', {})
+        _state_breakdown['snapshot_copy_s'] = round(snapshot_copy_s, 6)
+        _state_breakdown['boot_setup_s'] = round(
+            max(0.0, boot_started - setup_started), 6
         )
-    trace_export_started = _time.time()
-    if (capture_recovery_trace and backend['kind'] == 'fast' and not observe_trace
-            and hasattr(target, 'DrainWriteTraceContexts') and chain_corpus is None
-            and not _write_site_order_active()):
-        recovery_operations = _state_search_compact_native_trace(target, trace_clock)
-        recovery_trace_base, deferred_tracking_gate_reached = state, None
-    else:
-        (
-            recovery_operations,
-            recovery_trace_base,
-            deferred_tracking_gate_reached,
-        ) = _state_search_resolve_recovery_trace(
-            state, capture_recovery_trace, recovery_start
-        )
-        timestamped_operations = _state_search_timestamp(
-            recovery_operations, trace_clock
-        )
-        if timestamped_operations is not None:
-            recovery_operations = timestamped_operations
-    _corpus_enrich = globals().get('_chain_corpus_enrich_operations')
-    if callable(_corpus_enrich):
-        recovery_operations = _corpus_enrich(
-            recovery_operations, state.region('nvm').base_address
-        )
-    _site_enrich = globals().get('_write_site_enrich_operations')
-    if callable(_site_enrich):
-        recovery_operations = _site_enrich(recovery_operations)
-    _trace_export_s = max(0.0, _time.time() - trace_export_started)
-    _state_breakdown['trace_export_s'] = round(_trace_export_s, 6)
-    if isinstance(_state_boot_ctx, dict):
-        _state_boot_ctx['trace_export_s'] = _trace_export_s
-    _state_breakdown['operation_trace_mode'] = operation_trace_mode
-    if deferred_tracking_gate_reached is not None:
-        _state_breakdown['deferred_tracking_gate_reached'] = bool(
-            deferred_tracking_gate_reached
-        )
-    recovery_writes = get_total_writes()
-    boot_ms = int((_time.time() - boot_started) * 1000)
+        if isinstance(_last_recovery_setup_detail, dict):
+            _state_breakdown['boot_setup_detail'] = dict(
+                _last_recovery_setup_detail
+            )
+        trace_export_started = _time.time()
+        if (capture_recovery_trace and backend['kind'] == 'fast' and not observe_trace
+                and hasattr(target, 'DrainWriteTraceContexts') and chain_corpus is None
+                and not _write_site_order_active()):
+            recovery_operations = _state_search_compact_native_trace(target, trace_clock)
+            recovery_trace_base, deferred_tracking_gate_reached = state, None
+        else:
+            (
+                recovery_operations,
+                recovery_trace_base,
+                deferred_tracking_gate_reached,
+            ) = _state_search_resolve_recovery_trace(
+                state, capture_recovery_trace, recovery_start
+            )
+            timestamped_operations = _state_search_timestamp(
+                recovery_operations, trace_clock
+            )
+            if timestamped_operations is not None:
+                recovery_operations = timestamped_operations
+        _corpus_enrich = globals().get('_chain_corpus_enrich_operations')
+        if callable(_corpus_enrich):
+            recovery_operations = _corpus_enrich(
+                recovery_operations, state.region('nvm').base_address
+            )
+        _site_enrich = globals().get('_write_site_enrich_operations')
+        if callable(_site_enrich):
+            recovery_operations = _site_enrich(recovery_operations)
+        _trace_export_s = max(0.0, _time.time() - trace_export_started)
+        _state_breakdown['trace_export_s'] = round(_trace_export_s, 6)
+        if isinstance(_state_boot_ctx, dict):
+            _state_boot_ctx['trace_export_s'] = _trace_export_s
+        _state_breakdown['operation_trace_mode'] = operation_trace_mode
+        if deferred_tracking_gate_reached is not None:
+            _state_breakdown['deferred_tracking_gate_reached'] = bool(
+                deferred_tracking_gate_reached
+            )
+        recovery_writes = get_total_writes()
+        boot_ms = int((_time.time() - boot_started) * 1000)
 
-    vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
-    pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
-    boot_outcome, boot_slot, signals = evaluate_boot_outcome(
-        vtor_value,
-        pc_value,
-        fault_injected=True,
-        effective_criteria=eff_criteria,
-        p2_status=p2_status,
-    )
-    marked_addresses = _state_search_mark_addresses(state)
-    _attach_uncorrectable_read_signals(
-        signals,
-        boot_outcome,
-        p2_status=p2_status,
-        marked_at_fault=marked_addresses,
-        torn_word_mode=(torn_word if torn_word_explicit else mram_torn_word),
-    )
-    signals['phase1_ms'] = 0
-    signals['phase2_ms'] = boot_ms
-    signals['emulation_ms'] = boot_ms
-    signals['total_ms'] = int((_time.time() - started) * 1000)
-    signals['p2_iters'] = p2_status.get('iters')
-    signals['trace_replay_mode'] = 'computed_recovery_state'
-    signals['recovery_state_generation'] = int(generation)
-    recovery_tracking_gate = None
-    state_search_extra_fields = {'recovery_writes': recovery_writes}
-    if start_identity is not None:
-        state_search_extra_fields['recovery_boot_start_identity'] = start_identity
-        state_search_extra_fields['recovery_trace_base_identity'] = recovery_trace_base.identity_hex()
-    if recovery_tracking_start_address is not None:
-        state_search_extra_fields['recovery_tracking_start_address'] = fmt_u32(recovery_start)
-    if chain and chain[-1].get('pc'):
-        state_search_extra_fields['fault_pc'] = chain[-1]['pc']
-    if chain and chain[-1].get('call_context'):
-        state_search_extra_fields['fault_call_context'] = chain[-1]['call_context']
-    if recovery_tracking_start_address is not None and capture_recovery_trace:
-        recovery_tracking_gate = recovery_trace_size(
-            recovery_operations, recovery_start, state.region('nvm').base_address, phase2_state_search
-        )
-        recovery_tracking_gate['reached'] = recovery_start == 0 or bool(deferred_tracking_gate_reached)
-    elif deferred_tracking_gate_reached is not None:
-        recovery_tracking_gate = {
-            'address': fmt_u32(recovery_start),
-            'reached': bool(deferred_tracking_gate_reached),
-            'candidate_operations': len(recovery_operations),
-        }
-    if recovery_tracking_gate is not None:
-        signals['recovery_tracking_gate'] = dict(recovery_tracking_gate)
-        state_search_extra_fields['recovery_tracking_gate'] = (
-            recovery_tracking_gate
-        )
-    merge_stop_status_signals(signals, 'phase2', p2_status)
-    fault_address = int(str(chain[-1]['address']), 0) if chain else 0
-    globals()['_pending_boot_timing_context'] = _state_boot_ctx
-    try:
-        result = _build_fault_result(
-            int(chain[0]['operation_index']) if chain else 0,
-            'rs',
-            True,
-            fault_address,
-            recovery_writes,
-            signals,
-            boot_outcome=boot_outcome,
-            boot_slot=boot_slot,
-            eff_criteria=eff_criteria,
+        vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
+        pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
+        boot_outcome, boot_slot, signals = evaluate_boot_outcome(
+            vtor_value,
+            pc_value,
+            fault_injected=True,
+            effective_criteria=eff_criteria,
             p2_status=p2_status,
-            followup_label='recovery_state_{}_followup'.format(generation),
-            saved_flash=state_restore_bytes,
-            fault_snapshot_bytes=bytearray(state_bytes),
-            extra_fields=state_search_extra_fields,
-            fault_semantic_state=fault_semantic_state,
-            fault_uncorrectable_words=marked_addresses,
         )
+        marked_addresses = _state_search_mark_addresses(state)
+        _attach_uncorrectable_read_signals(
+            signals,
+            boot_outcome,
+            p2_status=p2_status,
+            marked_at_fault=marked_addresses,
+            torn_word_mode=(torn_word if torn_word_explicit else mram_torn_word),
+        )
+        signals['phase1_ms'] = 0
+        signals['phase2_ms'] = boot_ms
+        signals['emulation_ms'] = boot_ms
+        signals['total_ms'] = int((_time.time() - started) * 1000)
+        signals['p2_iters'] = p2_status.get('iters')
+        signals['trace_replay_mode'] = 'computed_recovery_state'
+        signals['recovery_state_generation'] = int(generation)
+        recovery_tracking_gate = None
+        state_search_extra_fields = {'recovery_writes': recovery_writes}
+        if start_identity is not None:
+            state_search_extra_fields['recovery_boot_start_identity'] = start_identity
+            state_search_extra_fields['recovery_trace_base_identity'] = recovery_trace_base.identity_hex()
+        if recovery_tracking_start_address is not None:
+            state_search_extra_fields['recovery_tracking_start_address'] = fmt_u32(recovery_start)
+        if chain and chain[-1].get('pc'):
+            state_search_extra_fields['fault_pc'] = chain[-1]['pc']
+        if chain and chain[-1].get('call_context'):
+            state_search_extra_fields['fault_call_context'] = chain[-1]['call_context']
+        if recovery_tracking_start_address is not None and capture_recovery_trace:
+            recovery_tracking_gate = recovery_trace_size(
+                recovery_operations, recovery_start, state.region('nvm').base_address, phase2_state_search
+            )
+            recovery_tracking_gate['reached'] = recovery_start == 0 or bool(deferred_tracking_gate_reached)
+        elif deferred_tracking_gate_reached is not None:
+            recovery_tracking_gate = {
+                'address': fmt_u32(recovery_start),
+                'reached': bool(deferred_tracking_gate_reached),
+                'candidate_operations': len(recovery_operations),
+            }
+        if recovery_tracking_gate is not None:
+            signals['recovery_tracking_gate'] = dict(recovery_tracking_gate)
+            state_search_extra_fields['recovery_tracking_gate'] = (
+                recovery_tracking_gate
+            )
+        merge_stop_status_signals(signals, 'phase2', p2_status)
+        fault_address = int(str(chain[-1]['address']), 0) if chain else 0
+        globals()['_pending_boot_timing_context'] = _state_boot_ctx
+        try:
+            result = _build_fault_result(
+                int(chain[0]['operation_index']) if chain else 0,
+                'rs',
+                True,
+                fault_address,
+                recovery_writes,
+                signals,
+                boot_outcome=boot_outcome,
+                boot_slot=boot_slot,
+                eff_criteria=eff_criteria,
+                p2_status=p2_status,
+                followup_label='recovery_state_{}_followup'.format(generation),
+                saved_flash=state_restore_bytes,
+                fault_snapshot_bytes=bytearray(state_bytes),
+                extra_fields=state_search_extra_fields,
+                fault_semantic_state=fault_semantic_state,
+                fault_uncorrectable_words=marked_addresses,
+            )
+        finally:
+            globals().pop('_pending_boot_timing_context', None)
     finally:
-        globals().pop('_pending_boot_timing_context', None)
+        if _rs_tracking_started:
+            try:
+                _rs_target.StopReadSetTracking(_rs_cpu)
+            finally:
+                globals()['_ACTIVE_READ_SET_TRACKER'] = None
     result = annotate_boot_span_result(
         annotate_update_sequence_result(
             _finalize_recovery_marker_precondition_result(result)
         )
     )
+    if _rs_tracking_started or capture_final_state:
+        _post_base, _post_size, _, _ = _replay_storage_geometry()
+        _post_raw = bytes(bytearray(to_py_bytes(_replay_storage_read_bytes(0, _post_size))))
+        _post_marks = tuple(
+            ('nvm', int(off)) for off in _snapshot_mram_uncorrectable_offsets()
+        )
+        _eff_unit = int(
+            getattr(backend.get('data'), 'ProgramUnitSize', 0)
+            or getattr(backend.get('data'), 'WordSize', 0)
+            or 4
+        )
+        if _rs_tracking_started:
+            _tracker = _rs_target.ReadSetTracker
+            if bool(_tracker.Complete):
+                _read_spans = parse_byte_spans(_tracker.ReadSpansToString())
+                _written_spans = parse_byte_spans(_tracker.WriteSpansToString())
+                _final_delta = compute_state_delta_from_bytes(
+                    state,
+                    {'nvm': _post_raw},
+                    post_uncorrectable_words=_post_marks,
+                    written_spans_by_region={'nvm': _written_spans},
+                    program_unit=_eff_unit,
+                    pre_bytes_by_region={'nvm': state_bytes},
+                )
+                _rs_obs = {
+                    'complete': True,
+                    'spans_by_region': {'nvm': _read_spans},
+                    'written_spans_by_region': {'nvm': _written_spans},
+                    'has_recovery_trace': bool(capture_recovery_trace),
+                    'final_state_delta': _final_delta,
+                }
+            else:
+                _rs_reason = str(_tracker.IncompleteReason or 'incomplete_read_tracking')
+                _rs_obs = {
+                    'complete': False,
+                    'incomplete_reason': 'incomplete_read_tracking:region=nvm:{}'.format(_rs_reason),
+                    'untracked_regions': [{'region': 'nvm', 'reason': _rs_reason}],
+                }
+            if capture_final_state:
+                _rs_obs['final_state'] = PersistentState.from_bytes(
+                    bytearray(_post_raw),
+                    name='nvm',
+                    base_address=_post_base,
+                    uncorrectable_words=_post_marks,
+                )
+            result['_read_set_observation'] = _rs_obs
+        elif capture_final_state:
+            result['_read_set_observation'] = {
+                'final_state': PersistentState.from_bytes(
+                    bytearray(_post_raw),
+                    name='nvm',
+                    base_address=_post_base,
+                    uncorrectable_words=_post_marks,
+                ),
+            }
     return result, recovery_operations, recovery_trace_base
 
 
@@ -27304,6 +27683,16 @@ def run_recovery_state_search():
             'operation': kind,
         })
 
+    read_set_cfg = phase2_state_search.get('read_set_reuse') or {}
+    read_set_requested = bool(
+        isinstance(read_set_cfg, dict) and read_set_cfg.get('enabled')
+    )
+    rs_complete, rs_incomplete_reason, rs_untracked = (
+        _evaluate_read_set_observability(initial_state)
+        if read_set_requested
+        else (True, None, [])
+    )
+
     def boot_state(state, chain, generation):
         begin_work('boot')
         return _state_search_boot_state(
@@ -27313,7 +27702,21 @@ def run_recovery_state_search():
             corpus_replay=bool(
                 getattr(explorer, '_corpus_replay_active', False)
             ),
+            record_read_set=bool(getattr(explorer, '_read_set_active', False)),
         )
+
+    def verify_read_set_reuse(state, chain, generation, donor_entry):
+        begin_work('boot')
+        real_result, real_ops, _ = _state_search_boot_state(
+            state,
+            chain,
+            generation,
+            corpus_replay=False,
+            record_read_set=False,
+            capture_final_state=True,
+        )
+        real_obs = real_result.pop('_read_set_observation', None) or {}
+        return real_result, real_ops, real_obs.get('final_state')
 
     def cross_check(state, chain, generation, operation):
         begin_work('cross_check', generation + 1)
@@ -27372,6 +27775,13 @@ def run_recovery_state_search():
                 'replay_max_wall_time_s'
             )
         ),
+        read_set_reuse=read_set_cfg if read_set_requested else False,
+        determinism_verified=False,
+        read_tracking_complete=rs_complete,
+        read_tracking_incomplete_reason=rs_incomplete_reason,
+        untracked_regions=rs_untracked,
+        stimulus_setup_key=_state_search_stimulus_setup_key_fn() if read_set_requested else None,
+        verify_read_set_reuse=verify_read_set_reuse if read_set_requested else None,
         **shard_options
     )
     # Recovery traces of later boots go to files and are reloaded on demand,
@@ -27447,7 +27857,7 @@ def run_recovery_state_search():
     if explorer.replay_only:
         samples = 0
         coverage_parity_required = False
-    elif coverage_parity_required:
+    elif coverage_parity_required or (read_set_requested and rs_complete):
         samples = max(1, samples)
     if explorer.plan_only:
         samples = max(1, samples)
@@ -27487,6 +27897,16 @@ def run_recovery_state_search():
             ])
         explorer._prior_elapsed += (
             max(0.0, clock() - preflight_started) / charged_scale
+        )
+    if read_set_requested:
+        determinism_ok = bool(
+            not preflight_exhausted and failure is None and len(preflight) >= 1
+        )
+        explorer.configure_read_set_reuse(
+            determinism_verified=determinism_ok,
+            read_tracking_complete=rs_complete,
+            read_tracking_incomplete_reason=rs_incomplete_reason,
+            untracked_regions=rs_untracked,
         )
     try:
         results, summary = explorer.run(save_progress, preflight_exhausted)

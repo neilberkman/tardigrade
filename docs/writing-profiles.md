@@ -3560,6 +3560,57 @@ when the check goes on to select another mechanism for the cut boots.
 The check only sees the sampled first-cut states. Raise
 `determinism_preflight` to sample more of them.
 
+##### Read-set outcome reuse (`read_set_reuse`)
+
+By default, state search only reuses an already-booted state when a later state
+has the exact same full persistent-memory hash (`states_reused_exact`). Under
+modes such as `corrupted`, cuts that corrupt bytes the recovery path never reads
+still produce distinct full-image hashes.
+
+Set `state_search.read_set_reuse` to `true` or a mapping to cache each booted
+state's observed persistent-memory read set alongside its outcome, recovery
+trace, final persistent-state delta, and probe output:
+
+```yaml
+fault_sweep:
+  phase2_fault:
+    enabled: true
+    state_search:
+      enabled: true
+      determinism_preflight: 1
+      read_set_reuse:
+        enabled: true
+        verify_every: 10
+        max_entries: 4096
+```
+
+- **Determinism gate**: Read-set reuse activates only after the determinism
+  preflight passes (enabling `read_set_reuse` runs at least one determinism
+  preflight sample when read tracking is complete). If determinism preflight
+  does not pass, read-set reuse is refused with
+  `refused_reason: determinism_check_not_passed`.
+- **Complete read observability gate**: Read-set reuse activates only when every
+  read path to persistent memory is observed by the emulator (`NVMemory`,
+  non-XIP `MappedMRAMTracker` without DMA bus masters, internal `SPINORFlash`,
+  `I2CEEPROM`, `CFIFlash`, plus state-probe and boot-cycle-hook reads). For
+  memories with reads the emulator cannot see—such as `MappedMemory`-backed fast
+  flash controllers, XIP execution out of `MappedMRAMTracker`, DMA-accessible
+  `MappedMemory`, or untracked OTP/secondary persistent regions—read-set reuse
+  is refused and `recovery_state_search.read_set_reuse.refused_reason` reports
+  the untracked region and cause.
+- **Separate accounting and sampled verification**: `recovery_state_search`
+  reports `states_reused_exact` and `states_reused_by_read_set` separately
+  (`states_reused == states_reused_exact + states_reused_by_read_set`), along
+  with `read_set_reuse` counts (`hits`, `entries_recorded`, `verifications_run`,
+  `verifications_passed`, `verifications_failed`). Every `verify_every` hits
+  (starting with the first hit) is verified by a real boot comparing boot
+  outcome, slot, fault class, follow-up cycles, probe output, recovery
+  operations, and exact final persistent state; any disagreement fails closed
+  with `recovery_state_read_set_mismatch`.
+- **Deeper cuts**: A state reused by read set at depth `< max_cuts` still
+  expands deeper cuts from its own persistent bytes so unread differences are
+  preserved if a deeper cut triggers a fallback path that reads them.
+
 ###### Preflight time budget
 
 The preflight deadline is the remaining `max_wall_time_s` multiplied by an

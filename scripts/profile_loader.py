@@ -1545,6 +1545,9 @@ class RecoveryStateSearchConfig:
         "order",
         "max_boots_without_new_coverage",
         "corpus",
+        "read_set_reuse_enabled",
+        "read_set_verify_every",
+        "read_set_max_entries",
     )
 
     def __init__(
@@ -1570,6 +1573,9 @@ class RecoveryStateSearchConfig:
         max_boots_without_new_coverage: Optional[int] = None,
         determinism_preflight: int = 0,
         corpus: Optional[ChainCorpusConfig] = None,
+        read_set_reuse_enabled: bool = False,
+        read_set_verify_every: int = 10,
+        read_set_max_entries: int = 4096,
     ) -> None:
         self.enabled = bool(enabled)
         self.plan_only = bool(plan_only)
@@ -1710,6 +1716,37 @@ class RecoveryStateSearchConfig:
         else:
             self.max_boots_without_new_coverage = None
         self.corpus = corpus or ChainCorpusConfig()
+        self.read_set_reuse_enabled = bool(read_set_reuse_enabled)
+        if self.read_set_reuse_enabled and not self.enabled:
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.read_set_reuse requires state_search.enabled"
+            )
+        if (
+            isinstance(read_set_verify_every, bool)
+            or not isinstance(read_set_verify_every, int)
+            or read_set_verify_every < 1
+            or read_set_verify_every > MAX_PROFILE_FAULT_POINTS
+        ):
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.read_set_reuse.verify_every: "
+                "expected an integer from 1 through {}".format(
+                    MAX_PROFILE_FAULT_POINTS
+                )
+            )
+        self.read_set_verify_every = int(read_set_verify_every)
+        if (
+            isinstance(read_set_max_entries, bool)
+            or not isinstance(read_set_max_entries, int)
+            or read_set_max_entries < 1
+            or read_set_max_entries > MAX_PROFILE_FAULT_POINTS
+        ):
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.read_set_reuse.max_entries: "
+                "expected an integer from 1 through {}".format(
+                    MAX_PROFILE_FAULT_POINTS
+                )
+            )
+        self.read_set_max_entries = int(read_set_max_entries)
         if self.replay_only and self.shard_count != 1:
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.replay_only requires shard_count 1"
@@ -1759,6 +1796,17 @@ class RecoveryStateSearchConfig:
             "order": self.order,
             "max_boots_without_new_coverage": self.max_boots_without_new_coverage,
             **({"corpus": self.corpus.to_runtime_dict()} if self.corpus.enabled else {}),
+            **(
+                {
+                    "read_set_reuse": {
+                        "enabled": True,
+                        "verify_every": self.read_set_verify_every,
+                        "max_entries": self.read_set_max_entries,
+                    }
+                }
+                if self.read_set_reuse_enabled
+                else {}
+            ),
         }
         return payload
 
@@ -8393,6 +8441,37 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
         raise ProfileError(
             "fault_sweep.phase2_fault.state_search.corpus: expected path string or mapping"
         )
+    read_set_raw = raw.get("read_set_reuse")
+    read_set_reuse_enabled = False
+    read_set_verify_every = 10
+    read_set_max_entries = 4096
+    if read_set_raw is None:
+        pass
+    elif isinstance(read_set_raw, bool):
+        read_set_reuse_enabled = bool(read_set_raw)
+    elif isinstance(read_set_raw, dict):
+        read_set_reuse_enabled = _parse_bool(
+            read_set_raw.get("enabled", True),
+            "fault_sweep.phase2_fault.state_search.read_set_reuse.enabled",
+        )
+        raw_verify_every = read_set_raw.get("verify_every", 10)
+        if isinstance(raw_verify_every, bool) or not isinstance(raw_verify_every, int):
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.read_set_reuse.verify_every: "
+                "expected positive integer"
+            )
+        read_set_verify_every = int(raw_verify_every)
+        raw_max_entries = read_set_raw.get("max_entries", 4096)
+        if isinstance(raw_max_entries, bool) or not isinstance(raw_max_entries, int):
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.read_set_reuse.max_entries: "
+                "expected positive integer"
+            )
+        read_set_max_entries = int(raw_max_entries)
+    else:
+        raise ProfileError(
+            "fault_sweep.phase2_fault.state_search.read_set_reuse: expected boolean or mapping"
+        )
     return RecoveryStateSearchConfig(
         enabled=_parse_bool(
             raw.get("enabled", False),
@@ -8422,6 +8501,9 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
         order=str(raw.get("order", "breadth_first")),
         max_boots_without_new_coverage=max_boots_without_new_coverage,
         corpus=corpus,
+        read_set_reuse_enabled=read_set_reuse_enabled,
+        read_set_verify_every=read_set_verify_every,
+        read_set_max_entries=read_set_max_entries,
     )
 
 
@@ -13412,10 +13494,18 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                         "shard_count", "shard_index", "shard_partition",
                         "order", "max_boots_without_new_coverage",
                         "plateau_boots", "recovery_coverage", "corpus",
+                        "read_set_reuse",
                     }
                 ),
                 "fault_sweep.phase2_fault.state_search",
             )
+            read_set_reuse_raw = state_search.get("read_set_reuse")
+            if isinstance(read_set_reuse_raw, dict):
+                _reject_unknown_keys(
+                    read_set_reuse_raw,
+                    frozenset({"enabled", "verify_every", "max_entries"}),
+                    "fault_sweep.phase2_fault.state_search.read_set_reuse",
+                )
             first_cuts = state_search.get("first_cuts")
             if isinstance(first_cuts, dict):
                 _reject_unknown_keys(

@@ -116,6 +116,17 @@ def compare_recovery_traces(computed, live, computed_start, live_start, base, er
 
 
 def comparison_message(comparison):
+    if "trace_lengths" not in comparison:
+        classification = comparison.get("classification") or "mismatch"
+        diffs = comparison.get("differences") or ()
+        if diffs:
+            fields = ", ".join(
+                str(item.get("field") or "difference") for item in diffs
+            )
+            return "{} ({} difference(s): {})".format(
+                classification, len(diffs), fields
+            )
+        return str(classification)
     lengths = comparison["trace_lengths"]
     if "repeat" in lengths:
         other = "repeat"

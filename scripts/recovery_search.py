@@ -22,6 +22,14 @@ from recovery_state import (
     apply_interrupted_operation,
 )
 from compact_trace import CompactTrace, compact_trace, normalize_compact_trace
+from read_set_reuse import (
+    ReadSetCache,
+    apply_state_delta,
+    compute_state_delta,
+    compare_read_set_verification,
+)
+
+_VIRTUAL_PARENT_BASE = 1000000000
 
 
 class RecoverySearchError(ValueError):
@@ -853,7 +861,7 @@ def attach_search_metadata(result, chain, state, generation, reused=False):
     return target
 
 
-def add_equivalent_chain(result, chain, cross_check=None):
+def add_equivalent_chain(result, chain, cross_check=None, extra=None):
     metadata = result.setdefault("recovery_state_search", {})
     equivalent = metadata.setdefault("equivalent_chains", [])
     formatted = format_chain(chain)
@@ -861,9 +869,15 @@ def add_equivalent_chain(result, chain, cross_check=None):
         if existing.get("cuts") == formatted.get("cuts"):
             if cross_check is not None:
                 existing["cross_check"] = copy.deepcopy(cross_check)
+            if isinstance(extra, dict):
+                for key, value in extra.items():
+                    existing[key] = copy.deepcopy(value)
             return
     if cross_check is not None:
         formatted["cross_check"] = copy.deepcopy(cross_check)
+    if isinstance(extra, dict):
+        for key, value in extra.items():
+            formatted[key] = copy.deepcopy(value)
     equivalent.append(formatted)
 
 
@@ -1357,6 +1371,15 @@ class RecoveryStateExplorer(object):
         corpus_configured=False,
         corpus_replay_max_entries=0,
         corpus_replay_max_wall_time_s=None,
+        read_set_reuse=False,
+        read_set_verify_every=10,
+        read_set_max_entries=4096,
+        determinism_verified=None,
+        read_tracking_complete=True,
+        read_tracking_incomplete_reason=None,
+        untracked_regions=(),
+        stimulus_setup_key=None,
+        verify_read_set_reuse=None,
     ):
         self.initial_state = initial_state
         self.calibration_operations = self._normalize_trace(calibration_operations)
@@ -1490,6 +1513,39 @@ class RecoveryStateExplorer(object):
         self._corpus_replayed = False
         self._chain_corpus_write = None
         self._corpus_prior_states_booted = 0
+        if isinstance(read_set_reuse, dict):
+            self._read_set_requested = bool(read_set_reuse.get("enabled", True))
+            self.read_set_verify_every = max(
+                1, int(read_set_reuse.get("verify_every", read_set_verify_every))
+            )
+            self.read_set_max_entries = max(
+                1, int(read_set_reuse.get("max_entries", read_set_max_entries))
+            )
+        else:
+            self._read_set_requested = bool(read_set_reuse)
+            self.read_set_verify_every = max(1, int(read_set_verify_every))
+            self.read_set_max_entries = max(1, int(read_set_max_entries))
+        self._stimulus_setup_key = stimulus_setup_key
+        self._verify_read_set_reuse = verify_read_set_reuse
+        self._read_set_cache = ReadSetCache(
+            max_entries=self.read_set_max_entries,
+            program_unit=self.program_unit,
+        )
+        self._read_set_seen = {}
+        self._read_set_virtual_parents = {}
+        self._read_set_hits = 0
+        self._read_set_determinism_verified = determinism_verified
+        self._read_set_tracking_complete = bool(read_tracking_complete)
+        self._read_set_tracking_incomplete_reason = (
+            None
+            if read_tracking_incomplete_reason is None
+            else str(read_tracking_incomplete_reason)
+        )
+        self._read_set_untracked_regions = [
+            dict(item) for item in (untracked_regions or ())
+        ]
+        self._read_set_active = False
+        self._read_set_refused_reason = None
         self.results = []
         self.summary = {
             "order": self.order,
@@ -1512,6 +1568,8 @@ class RecoveryStateExplorer(object):
             "single_cut_erase_states_booted": 0,
             "deeper_cut_states_booted": 0,
             "states_reused": 0,
+            "states_reused_exact": 0,
+            "states_reused_by_read_set": 0,
             "program_first_states_reused": 0,
             "erase_first_states_reused": 0,
             "recovery_operations_seen": 0,
@@ -1547,6 +1605,30 @@ class RecoveryStateExplorer(object):
                 "records": [],
             },
         }
+        if self._read_set_requested:
+            self.summary["read_set_reuse"] = {
+                "requested": True,
+                "active": False,
+                "refused_reason": None,
+                "read_tracking_complete": self._read_set_tracking_complete,
+                "read_tracking_incomplete_reason": self._read_set_tracking_incomplete_reason,
+                "untracked_regions": list(self._read_set_untracked_regions),
+                "determinism_verified": bool(self._read_set_determinism_verified is True),
+                "verify_every": self.read_set_verify_every,
+                "entries_recorded": 0,
+                "hits": 0,
+                "verifications_run": 0,
+                "verifications_passed": 0,
+                "verifications_failed": 0,
+                "total_read_bytes_recorded": 0,
+                "max_read_bytes_recorded": 0,
+            }
+            self.configure_read_set_reuse(
+                determinism_verified=self._read_set_determinism_verified,
+                read_tracking_complete=self._read_set_tracking_complete,
+                read_tracking_incomplete_reason=self._read_set_tracking_incomplete_reason,
+                untracked_regions=self._read_set_untracked_regions,
+            )
         if self.order == "write_site":
             self.summary["write_site"] = {
                 "cuts_taken": 0,
@@ -2035,6 +2117,339 @@ class RecoveryStateExplorer(object):
         }
         return entry
 
+    def configure_read_set_reuse(
+        self,
+        determinism_verified=None,
+        read_tracking_complete=None,
+        read_tracking_incomplete_reason=None,
+        untracked_regions=None,
+    ):
+        """Evaluate gating conditions for read-set reuse and update summary."""
+        if not self._read_set_requested:
+            self._read_set_active = False
+            self._read_set_refused_reason = None
+            return False
+        if determinism_verified is not None:
+            self._read_set_determinism_verified = bool(determinism_verified)
+        if read_tracking_complete is not None:
+            self._read_set_tracking_complete = bool(read_tracking_complete)
+        if read_tracking_incomplete_reason is not None:
+            self._read_set_tracking_incomplete_reason = str(
+                read_tracking_incomplete_reason
+            )
+        if untracked_regions is not None:
+            self._read_set_untracked_regions = [
+                dict(item) for item in untracked_regions
+            ]
+        refused = None
+        if self.plan_only or self.replay_only:
+            refused = "unsupported_in_plan_or_replay_only"
+        elif getattr(self, "shard_count", 1) > 1:
+            refused = "sharded_state_search_unsupported"
+        elif not self._read_set_tracking_complete:
+            refused = (
+                self._read_set_tracking_incomplete_reason
+                or "incomplete_read_tracking"
+            )
+        elif self._read_set_determinism_verified is not True:
+            refused = "determinism_check_not_passed"
+        self._read_set_refused_reason = refused
+        self._read_set_active = refused is None
+        report = self.summary.setdefault("read_set_reuse", {
+            "requested": True,
+            "active": False,
+            "refused_reason": None,
+            "read_tracking_complete": True,
+            "read_tracking_incomplete_reason": None,
+            "untracked_regions": [],
+            "determinism_verified": False,
+            "verify_every": self.read_set_verify_every,
+            "entries_recorded": 0,
+            "hits": 0,
+            "verifications_run": 0,
+            "verifications_passed": 0,
+            "verifications_failed": 0,
+            "total_read_bytes_recorded": 0,
+            "max_read_bytes_recorded": 0,
+        })
+        report["active"] = bool(self._read_set_active)
+        report["refused_reason"] = refused
+        report["read_tracking_complete"] = bool(self._read_set_tracking_complete)
+        report["read_tracking_incomplete_reason"] = (
+            self._read_set_tracking_incomplete_reason
+        )
+        report["untracked_regions"] = [
+            dict(item) for item in self._read_set_untracked_regions
+        ]
+        report["determinism_verified"] = bool(
+            self._read_set_determinism_verified is True
+        )
+        return self._read_set_active
+
+    def _disable_read_set_reuse(self, reason, untracked_regions=None):
+        self._read_set_tracking_complete = False
+        if not self._read_set_tracking_incomplete_reason:
+            self._read_set_tracking_incomplete_reason = str(
+                reason or "incomplete_read_tracking"
+            )
+        if untracked_regions:
+            self._read_set_untracked_regions = [
+                dict(item) for item in untracked_regions
+            ]
+        self._read_set_active = False
+        if not self._read_set_refused_reason:
+            self._read_set_refused_reason = self._read_set_tracking_incomplete_reason
+        report = self.summary.get("read_set_reuse")
+        if isinstance(report, dict):
+            report["active"] = False
+            report["refused_reason"] = self._read_set_refused_reason
+            report["read_tracking_complete"] = False
+            report["read_tracking_incomplete_reason"] = (
+                self._read_set_tracking_incomplete_reason
+            )
+            if untracked_regions:
+                report["untracked_regions"] = [
+                    dict(item) for item in untracked_regions
+                ]
+
+    def _resolve_stimulus_setup_key(self, state, chain, generation):
+        if callable(self._stimulus_setup_key):
+            return self._stimulus_setup_key(state, chain, int(generation))
+        if self._stimulus_setup_key is not None:
+            return self._stimulus_setup_key
+        return "default"
+
+    def _parent_meta(self, parent):
+        vparent = self._read_set_virtual_parents.get(parent)
+        if vparent is not None:
+            return vparent
+        return self.results[parent]["recovery_state_search"]
+
+    def _parent_trace(self, parent):
+        vparent = self._read_set_virtual_parents.get(parent)
+        if vparent is not None:
+            return self._traces[vparent["donor_index"]]
+        return self._traces[parent]
+
+    def _lookup_read_set_entry(self, state, chain, generation):
+        if not self._read_set_active:
+            return None
+        setup_key = self._resolve_stimulus_setup_key(state, chain, generation)
+        require_trace = int(generation) < self.max_cuts
+        return self._read_set_cache.lookup(
+            state, setup_key, require_recovery_trace=require_trace
+        )
+
+    def _record_boot_read_set(
+        self, parent, state, chain, generation, result, trace_base_state, obs
+    ):
+        if not self._read_set_requested or not isinstance(obs, dict):
+            return
+        if obs.get("complete") is False:
+            reason = str(obs.get("incomplete_reason") or "incomplete_read_tracking")
+            self._disable_read_set_reuse(
+                reason, untracked_regions=obs.get("untracked_regions")
+            )
+            result["recovery_state_search"]["read_set"] = {
+                "complete": False,
+                "incomplete_reason": reason,
+            }
+            return
+        if not self._read_set_active or obs.get("complete") is not True:
+            return
+        spans_by_region = obs.get("spans_by_region")
+        if not isinstance(spans_by_region, dict):
+            self._disable_read_set_reuse("incomplete_read_tracking:missing_read_spans")
+            result["recovery_state_search"]["read_set"] = {
+                "complete": False,
+                "incomplete_reason": "incomplete_read_tracking:missing_read_spans",
+            }
+            return
+        missing_regions = [
+            region_obj.name
+            for region_obj in state.regions
+            if region_obj.name not in spans_by_region
+        ]
+        if missing_regions:
+            reason = "incomplete_read_tracking:region={}:missing_read_spans".format(
+                missing_regions[0]
+            )
+            self._disable_read_set_reuse(
+                reason,
+                untracked_regions=[
+                    {"region": r, "reason": "missing_read_spans"}
+                    for r in missing_regions
+                ],
+            )
+            result["recovery_state_search"]["read_set"] = {
+                "complete": False,
+                "incomplete_reason": reason,
+            }
+            return
+        setup_key = obs.get("stimulus_setup_key")
+        if setup_key is None:
+            setup_key = self._resolve_stimulus_setup_key(state, chain, generation)
+        has_trace = bool(
+            obs.get("has_recovery_trace", int(generation) < self.max_cuts)
+        )
+        final_delta = obs.get("final_state_delta")
+        if final_delta is None and obs.get("final_state") is not None:
+            final_delta = compute_state_delta(
+                state,
+                obs["final_state"],
+                written_spans_by_region=obs.get("written_spans_by_region"),
+                program_unit=self.program_unit,
+            )
+        trace_base_delta = None
+        if (
+            trace_base_state is not None
+            and trace_base_state is not state
+            and trace_base_state.identity_hex() != state.identity_hex()
+        ):
+            trace_base_delta = compute_state_delta(
+                state, trace_base_state, program_unit=self.program_unit
+            )
+        entry = self._read_set_cache.record(
+            donor_index=parent,
+            donor_state=state,
+            stimulus_setup_key=setup_key,
+            spans_by_region=spans_by_region,
+            has_recovery_trace=has_trace,
+            final_state_delta=final_delta,
+            trace_base_delta=trace_base_delta,
+        )
+        if entry is not None:
+            report = self.summary["read_set_reuse"]
+            report["entries_recorded"] = self._read_set_cache.entry_count
+            report["total_read_bytes_recorded"] += entry.read_byte_count
+            if entry.read_byte_count > report["max_read_bytes_recorded"]:
+                report["max_read_bytes_recorded"] = entry.read_byte_count
+            result["recovery_state_search"]["read_set"] = {
+                "complete": True,
+                "read_bytes": entry.read_byte_count,
+                "span_count": sum(
+                    len(spans) for spans in entry.spans_by_region.values()
+                ),
+            }
+
+    def _verify_read_set_hit(self, state, chain, generation, entry):
+        donor_idx = entry.donor_index
+        donor_result = self.results[donor_idx]
+        donor_ops = self._traces[donor_idx]
+        self.budget.require_time("boot")
+        report = self.summary["read_set_reuse"]
+        report["verifications_run"] += 1
+        if self._verify_read_set_reuse is not None:
+            actual = self.budget.measure(
+                "boot", self._verify_read_set_reuse, state, chain, generation, entry
+            )
+        else:
+            actual = self.budget.measure(
+                "boot", self.boot_state, state, chain, generation
+            )
+        actual_final_state = None
+        if len(actual) == 2:
+            actual_result, actual_ops = actual
+        elif len(actual) == 3:
+            actual_result, actual_ops, third = actual
+            if self._verify_read_set_reuse is not None:
+                actual_final_state = third
+        else:
+            raise RecoverySearchError(
+                "read-set verification boot must return (result, operations[, final_state])"
+            )
+        actual_obs = None
+        if isinstance(actual_result, dict):
+            actual_obs = actual_result.pop("_read_set_observation", None)
+        if actual_final_state is None and isinstance(actual_obs, dict):
+            if actual_obs.get("final_state") is not None:
+                actual_final_state = actual_obs["final_state"]
+            elif actual_obs.get("final_state_delta") is not None:
+                actual_final_state = apply_state_delta(
+                    state, actual_obs["final_state_delta"]
+                )
+        expected_final_state = (
+            apply_state_delta(state, entry.final_state_delta)
+            if entry.final_state_delta is not None
+            else None
+        )
+        check_ops = bool(
+            entry.has_recovery_trace
+            and (
+                self._verify_read_set_reuse is not None
+                or int(generation) < self.max_cuts
+            )
+        )
+        comparison = compare_read_set_verification(
+            donor_result=donor_result,
+            donor_operations=donor_ops,
+            expected_final_state=expected_final_state,
+            actual_result=actual_result,
+            actual_operations=actual_ops,
+            actual_final_state=actual_final_state,
+            check_operations=check_ops,
+        )
+        if not comparison.get("matched"):
+            report["verifications_failed"] += 1
+            detail = {
+                "classification": "read_set_reuse_mismatch",
+                "donor_state_identity": entry.donor_identity,
+                "candidate_state_identity": state.identity_hex(),
+                "chain": format_chain(chain),
+                "differences": comparison.get("differences") or [],
+            }
+            report["last_mismatch"] = detail
+            raise RecoveryTraceMismatch(
+                "read-set reuse verification disagreed with live boot for {}".format(
+                    format_chain(chain)["text"]
+                ),
+                detail,
+                "recovery_state_read_set_mismatch",
+            )
+        report["verifications_passed"] += 1
+        return {
+            "verified": True,
+            "matched": True,
+            "donor_state_identity": entry.donor_identity,
+            "final_state_checked": bool(
+                expected_final_state is not None and actual_final_state is not None
+            ),
+        }
+
+    def _enqueue_read_set_virtual_parent(
+        self, donor_idx, state, chain, generation, entry, parent=None, index=None
+    ):
+        donor_trace = self._traces[donor_idx]
+        if int(generation) >= self.max_cuts or not donor_trace:
+            return False
+        identity = state.identity_hex()
+        vid = _VIRTUAL_PARENT_BASE + len(self._read_set_virtual_parents)
+        self._read_set_virtual_parents[vid] = {
+            "donor_index": int(donor_idx),
+            "generation": int(generation),
+            "state_identity": identity,
+            "chain": format_chain(chain),
+            "reused": True,
+            "reuse_kind": "read_set",
+        }
+        reused_trace_base = apply_state_delta(state, entry.trace_base_delta)
+        self._trace_bases[vid] = reused_trace_base
+        self._frames.append((vid, 0, reused_trace_base, 0))
+        if donor_idx in self._parent_cov:
+            donor_node = self._parent_cov[donor_idx]
+            self._parent_cov[vid] = {
+                "entry": dict(donor_node["entry"]),
+                "generation": int(generation),
+                "children_booted": 0,
+                "productive_children": 0,
+                "failure_children": 0,
+                "child_stall": 0,
+                "bf_stall": 0,
+            }
+        if self.order == "best_first" and index is not None:
+            self._state_tier[identity] = self._cut_region_tier(parent, index)
+        return True
+
     def _boot(
         self,
         state,
@@ -2071,6 +2486,11 @@ class RecoveryStateExplorer(object):
             raise RecoverySearchError(
                 "boot_state must return result, operations, and optional trace base"
             )
+        read_set_obs = (
+            result.pop("_read_set_observation", None)
+            if isinstance(result, dict)
+            else None
+        )
         attach_search_metadata(result, chain, state, generation)
         if self._resumed:
             result["recovery_state_search"]["resume_origin"] = "after_resume"
@@ -2094,13 +2514,16 @@ class RecoveryStateExplorer(object):
                 self.summary["single_cut_program_states_booted"] += 1
         else:
             self.summary["deeper_cut_states_booted"] += 1
+        self._record_boot_read_set(
+            parent, state, chain, generation, result, trace_base_state, read_set_obs
+        )
         return self._record_boot_coverage(parent, result, state, chain, generation)
 
     def _source(self, parent):
         if parent is None:
             return self.calibration_operations, ()
-        chain = self.results[parent]["recovery_state_search"]["chain"]["cuts"]
-        return self._traces[parent], tuple(chain)
+        chain = self._parent_meta(parent)["chain"]["cuts"]
+        return self._parent_trace(parent), tuple(chain)
 
     def cross_check_source(self, cuts):
         """Look up the original parent boot only when a live check disagrees."""
@@ -2258,6 +2681,85 @@ class RecoveryStateExplorer(object):
         identity = state.identity_hex()
         prior = self._seen.get(identity)
         if prior is None:
+            prior_rs = self._read_set_seen.get(identity)
+            if prior_rs is not None:
+                donor_idx = int(prior_rs["donor_index"])
+                donor_result = self.results[donor_idx]
+                checked = None
+                if ordinal is not None:
+                    checked = self._maybe_cross_check(
+                        state, chain, generation, operation, ordinal
+                    )
+                    self._deeper_cross_check_candidates = ordinal
+                if (
+                    generation < self.max_cuts
+                    and not prior_rs.get("expanded")
+                ):
+                    entry = self._lookup_read_set_entry(state, chain, generation)
+                    if entry is not None:
+                        prior_rs["expanded"] = self._enqueue_read_set_virtual_parent(
+                            entry.donor_index, state, chain, generation, entry, parent, index
+                        )
+                        donor_result = self.results[entry.donor_index]
+                    else:
+                        # Shallower chain needs a trace not captured by earlier donor; boot it.
+                        prior_rs = None
+                if prior_rs is not None:
+                    self._count_reuse(self.summary, chain, reuse_kind="exact")
+                    add_equivalent_chain(
+                        donor_result,
+                        chain,
+                        checked,
+                        extra={
+                            "reuse_kind": "exact",
+                            "state_identity": identity,
+                            "donor_state_identity": donor_result["recovery_state_search"]["state_identity"],
+                        },
+                    )
+                    return
+
+            rs_entry = self._lookup_read_set_entry(state, chain, generation)
+            if rs_entry is not None:
+                checked = None
+                if ordinal is not None:
+                    checked = self._maybe_cross_check(
+                        state, chain, generation, operation, ordinal
+                    )
+                next_hit_ordinal = self._read_set_hits + 1
+                verification = None
+                if (
+                    self.read_set_verify_every > 0
+                    and (next_hit_ordinal - 1) % self.read_set_verify_every == 0
+                ):
+                    verification = self._verify_read_set_hit(
+                        state, chain, generation, rs_entry
+                    )
+                self._read_set_hits = next_hit_ordinal
+                if ordinal is not None:
+                    self._deeper_cross_check_candidates = ordinal
+                donor_idx = rs_entry.donor_index
+                donor_result = self.results[donor_idx]
+                self._count_reuse(self.summary, chain, reuse_kind="read_set")
+                self.summary["read_set_reuse"]["hits"] += 1
+                expanded = self._enqueue_read_set_virtual_parent(
+                    donor_idx, state, chain, generation, rs_entry, parent, index
+                )
+                self._read_set_seen[identity] = {
+                    "donor_index": donor_idx,
+                    "generation": int(generation),
+                    "expanded": bool(expanded),
+                }
+                extra = {
+                    "reuse_kind": "read_set",
+                    "state_identity": identity,
+                    "donor_state_identity": rs_entry.donor_identity,
+                    "read_bytes": rs_entry.read_byte_count,
+                }
+                if verification is not None:
+                    extra["read_set_verification"] = verification
+                add_equivalent_chain(donor_result, chain, checked, extra=extra)
+                return
+
             child_entry = self._boot(state, chain, generation, operation, ordinal)
             if ordinal is not None:
                 self._deeper_cross_check_candidates = ordinal
@@ -2314,8 +2816,16 @@ class RecoveryStateExplorer(object):
         add_equivalent_chain(prior, chain, checked)
 
     @staticmethod
-    def _count_reuse(summary, chain):
+    def _count_reuse(summary, chain, reuse_kind="exact"):
         summary["states_reused"] += 1
+        if reuse_kind == "read_set":
+            summary["states_reused_by_read_set"] = (
+                int(summary.get("states_reused_by_read_set", 0)) + 1
+            )
+        else:
+            summary["states_reused_exact"] = (
+                int(summary.get("states_reused_exact", 0)) + 1
+            )
         field = ("erase_first_states_reused" if chain[0]["operation"] == "erase"
                  else "program_first_states_reused")
         summary[field] += 1
@@ -2906,7 +3416,7 @@ class RecoveryStateExplorer(object):
     def _site_parent_path(self, parent):
         if parent is None:
             return ()
-        cuts = self.results[parent]["recovery_state_search"]["chain"]["cuts"]
+        cuts = self._parent_meta(parent)["chain"]["cuts"]
         return tuple(write_site_key(cut) for cut in cuts)
 
     def _site_offer(self, path):
@@ -3417,7 +3927,7 @@ class RecoveryStateExplorer(object):
             if parent is None:
                 t_gen = 1
             else:
-                p_meta = self.results[parent].get("recovery_state_search") or {}
+                p_meta = self._parent_meta(parent) or {}
                 t_gen = int(p_meta.get("generation", 1)) + 1
             g_key = str(t_gen)
             unexp_by_gen[g_key] = int(unexp_by_gen.get(g_key, 0)) + 1
@@ -3443,7 +3953,7 @@ class RecoveryStateExplorer(object):
                 p_tier = "metadata"
             else:
                 rem = schedule[max(cursor, self._bf_excluded_counts[parent]):]
-                p_meta = self.results[parent].get("recovery_state_search") or {}
+                p_meta = self._parent_meta(parent) or {}
                 p_gen = int(p_meta.get("generation", 1))
                 t_gen = p_gen + 1
                 p_gen_key = str(p_gen)
@@ -3567,7 +4077,21 @@ class RecoveryStateExplorer(object):
             frames.appendleft(chosen)
 
     def _needs_boot(self, parent, state):
-        return state.identity_hex() not in self._seen
+        identity = state.identity_hex()
+        if identity in self._seen:
+            return False
+        if identity in self._read_set_seen:
+            generation = 1 if parent is None else int(self._parent_meta(parent)["generation"]) + 1
+            prior_rs = self._read_set_seen[identity]
+            if generation < self.max_cuts and not prior_rs.get("expanded"):
+                if self._lookup_read_set_entry(state, None, generation) is None:
+                    return True
+            return False
+        if self._read_set_active:
+            generation = 1 if parent is None else int(self._parent_meta(parent)["generation"]) + 1
+            if self._lookup_read_set_entry(state, None, generation) is not None:
+                return False
+        return True
 
     def _serialize_coverage_state(self):
         parent_cov = {}
@@ -3870,6 +4394,24 @@ class RecoveryStateExplorer(object):
             }
         if self.order == "write_site":
             data["write_site_state"] = self._site_serialize()
+        if self._read_set_requested:
+            data["read_set_state"] = {
+                "active": bool(self._read_set_active),
+                "refused_reason": self._read_set_refused_reason,
+                "tracking_complete": bool(self._read_set_tracking_complete),
+                "tracking_incomplete_reason": self._read_set_tracking_incomplete_reason,
+                "untracked_regions": list(self._read_set_untracked_regions),
+                "determinism_verified": self._read_set_determinism_verified,
+                "hits": int(self._read_set_hits),
+                "seen": dict(
+                    (str(k), dict(v)) for k, v in sorted(self._read_set_seen.items())
+                ),
+                "virtual_parents": dict(
+                    (str(int(k)), copy.deepcopy(v))
+                    for k, v in sorted(self._read_set_virtual_parents.items())
+                ),
+                "cache": self._read_set_cache.serialize(),
+            }
         if self._chain_corpus_write is not None:
             data["chain_corpus_write"] = self._chain_corpus_write
         return data
@@ -3927,6 +4469,41 @@ class RecoveryStateExplorer(object):
         self._bf_walkers = {}
         self._bf_walker_order = deque()
         self._bf_gen1_state_to_index = None
+        self._read_set_seen = {}
+        self._read_set_virtual_parents = {}
+        self._read_set_hits = 0
+        self._read_set_cache = ReadSetCache(
+            max_entries=self.read_set_max_entries,
+            program_unit=self.program_unit,
+        )
+        if "read_set_state" in checkpoint and isinstance(
+            checkpoint["read_set_state"], dict
+        ):
+            rs_state = checkpoint["read_set_state"]
+            self._read_set_active = bool(rs_state.get("active", False))
+            self._read_set_refused_reason = rs_state.get("refused_reason")
+            self._read_set_tracking_complete = bool(
+                rs_state.get("tracking_complete", True)
+            )
+            self._read_set_tracking_incomplete_reason = rs_state.get(
+                "tracking_incomplete_reason"
+            )
+            self._read_set_untracked_regions = [
+                dict(item) for item in (rs_state.get("untracked_regions") or ())
+            ]
+            self._read_set_determinism_verified = rs_state.get(
+                "determinism_verified"
+            )
+            self._read_set_hits = int(rs_state.get("hits", 0))
+            self._read_set_seen = dict(
+                (str(k), dict(v))
+                for k, v in (rs_state.get("seen") or {}).items()
+            )
+            self._read_set_virtual_parents = dict(
+                (int(k), copy.deepcopy(v))
+                for k, v in (rs_state.get("virtual_parents") or {}).items()
+            )
+            self._read_set_cache = ReadSetCache.deserialize(rs_state.get("cache"))
         self._site_reset()
         if self.order == "write_site":
             self._site_deserialize(checkpoint.get("write_site_state"))
@@ -4006,6 +4583,9 @@ class RecoveryStateExplorer(object):
                 "measured_boot_s": self._boot_times[parent],
             })
             self.summary["states_reused"] += reused
+            self.summary["states_reused_exact"] = (
+                int(self.summary.get("states_reused_exact", 0)) + reused
+            )
             kind = "erase" if row["first_cut"]["operation"] == "erase" else "program"
             self.summary[kind + "_first_states_reused"] += reused
         self._check_plan_time()
@@ -4141,14 +4721,35 @@ class RecoveryStateExplorer(object):
                 ]
                 by_id = dict((r["recovery_state_search"]["state_identity"], r) for r in results)
             identity = state.identity_hex()
-            if identity in omitted or identity in self._seen:
+            if identity in omitted or identity in self._seen or identity in self._read_set_seen:
                 operations, prefix = self._source(parent)
                 chain = prefix + (format_cut(operations[index], self.flash_base),)
-                self._count_reuse(summary, chain)
+                self._count_reuse(summary, chain, reuse_kind="exact")
                 if identity in by_id:
                     add_equivalent_chain(by_id[identity], chain)
+                elif identity in self._read_set_seen:
+                    donor_idx = int(self._read_set_seen[identity]["donor_index"])
+                    if 0 <= donor_idx < len(results):
+                        add_equivalent_chain(results[donor_idx], chain)
             else:
-                omitted.add(identity)
+                operations, prefix = self._source(parent)
+                chain = prefix + (format_cut(operations[index], self.flash_base),)
+                rs_entry = self._lookup_read_set_entry(state, chain, len(chain))
+                if rs_entry is not None:
+                    self._count_reuse(summary, chain, reuse_kind="read_set")
+                    if 0 <= rs_entry.donor_index < len(results):
+                        add_equivalent_chain(
+                            results[rs_entry.donor_index],
+                            chain,
+                            extra={
+                                "reuse_kind": "read_set",
+                                "state_identity": identity,
+                                "donor_state_identity": rs_entry.donor_identity,
+                                "read_bytes": rs_entry.read_byte_count,
+                            },
+                        )
+                else:
+                    omitted.add(identity)
         return results, len(omitted)
 
     def run(self, on_progress=None, preflight_exhausted=False):
@@ -4221,6 +4822,8 @@ class RecoveryStateExplorer(object):
         self._elapsed = self.budget.wall_time_s()
         summary = dict(self.summary)
         summary["corpus"] = copy.deepcopy(self.summary["corpus"])
+        if isinstance(self.summary.get("read_set_reuse"), dict):
+            summary["read_set_reuse"] = copy.deepcopy(self.summary["read_set_reuse"])
         summary["corpus"]["exploration_boots"] = max(
             0,
             int(summary["states_booted"])
@@ -4254,7 +4857,9 @@ class RecoveryStateExplorer(object):
                 self._compute_tier_and_generation_counts(results, selected)
             )
         summary["stopped_reason"] = reason
-        summary["unique_states_seen"] = len(self._seen) + omitted_count
+        summary["unique_states_seen"] = (
+            len(self._seen) + len(self._read_set_seen) + omitted_count
+        )
         if self.plan_only:
             summary["generation_two_plan"] = plan
             summary["unique_states_seen"] = plan["recovery_boots_through_generation_two"]
