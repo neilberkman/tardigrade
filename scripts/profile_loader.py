@@ -1548,6 +1548,9 @@ class RecoveryStateSearchConfig:
         "read_set_reuse_enabled",
         "read_set_verify_every",
         "read_set_max_entries",
+        "snapshot_start_enabled",
+        "snapshot_start_address",
+        "snapshot_start_verify_every",
     )
 
     def __init__(
@@ -1576,6 +1579,9 @@ class RecoveryStateSearchConfig:
         read_set_reuse_enabled: bool = False,
         read_set_verify_every: int = 10,
         read_set_max_entries: int = 4096,
+        snapshot_start_enabled: bool = False,
+        snapshot_start_address: Optional[Any] = None,
+        snapshot_start_verify_every: int = 10,
     ) -> None:
         self.enabled = bool(enabled)
         self.plan_only = bool(plan_only)
@@ -1747,6 +1753,56 @@ class RecoveryStateSearchConfig:
                 )
             )
         self.read_set_max_entries = int(read_set_max_entries)
+        self.snapshot_start_enabled = bool(snapshot_start_enabled)
+        if self.snapshot_start_enabled and not self.enabled:
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.snapshot_start requires state_search.enabled"
+            )
+        if snapshot_start_address is None:
+            self.snapshot_start_address: Optional[Any] = None
+        elif isinstance(snapshot_start_address, bool):
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.snapshot_start.address: "
+                "expected integer address or symbol string"
+            )
+        elif isinstance(snapshot_start_address, int):
+            if not 0 <= snapshot_start_address <= 0xFFFFFFFF:
+                raise ProfileError(
+                    "fault_sweep.phase2_fault.state_search.snapshot_start.address: "
+                    "expected 32-bit address"
+                )
+            self.snapshot_start_address = int(snapshot_start_address)
+        elif isinstance(snapshot_start_address, str) and snapshot_start_address.strip():
+            raw_addr = snapshot_start_address.strip()
+            try:
+                parsed_addr = int(raw_addr, 0)
+            except ValueError:
+                self.snapshot_start_address = raw_addr
+            else:
+                if not 0 <= parsed_addr <= 0xFFFFFFFF:
+                    raise ProfileError(
+                        "fault_sweep.phase2_fault.state_search.snapshot_start.address: "
+                        "expected 32-bit address"
+                    )
+                self.snapshot_start_address = parsed_addr
+        else:
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.snapshot_start.address: "
+                "expected integer address or non-empty symbol string"
+            )
+        if (
+            isinstance(snapshot_start_verify_every, bool)
+            or not isinstance(snapshot_start_verify_every, int)
+            or snapshot_start_verify_every < 1
+            or snapshot_start_verify_every > MAX_PROFILE_FAULT_POINTS
+        ):
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.snapshot_start.verify_every: "
+                "expected an integer from 1 through {}".format(
+                    MAX_PROFILE_FAULT_POINTS
+                )
+            )
+        self.snapshot_start_verify_every = int(snapshot_start_verify_every)
         if self.replay_only and self.shard_count != 1:
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.replay_only requires shard_count 1"
@@ -1805,6 +1861,17 @@ class RecoveryStateSearchConfig:
                     }
                 }
                 if self.read_set_reuse_enabled
+                else {}
+            ),
+            **(
+                {
+                    "snapshot_start": {
+                        "enabled": True,
+                        "address": self.snapshot_start_address,
+                        "verify_every": self.snapshot_start_verify_every,
+                    }
+                }
+                if self.snapshot_start_enabled
                 else {}
             ),
         }
@@ -8472,6 +8539,31 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
         raise ProfileError(
             "fault_sweep.phase2_fault.state_search.read_set_reuse: expected boolean or mapping"
         )
+    snapshot_start_raw = raw.get("snapshot_start")
+    snapshot_start_enabled = False
+    snapshot_start_address = None
+    snapshot_start_verify_every = 10
+    if snapshot_start_raw is None:
+        pass
+    elif isinstance(snapshot_start_raw, bool):
+        snapshot_start_enabled = bool(snapshot_start_raw)
+    elif isinstance(snapshot_start_raw, dict):
+        snapshot_start_enabled = _parse_bool(
+            snapshot_start_raw.get("enabled", True),
+            "fault_sweep.phase2_fault.state_search.snapshot_start.enabled",
+        )
+        snapshot_start_address = snapshot_start_raw.get("address")
+        raw_snap_verify_every = snapshot_start_raw.get("verify_every", 10)
+        if isinstance(raw_snap_verify_every, bool) or not isinstance(raw_snap_verify_every, int):
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.snapshot_start.verify_every: "
+                "expected positive integer"
+            )
+        snapshot_start_verify_every = int(raw_snap_verify_every)
+    else:
+        raise ProfileError(
+            "fault_sweep.phase2_fault.state_search.snapshot_start: expected boolean or mapping"
+        )
     return RecoveryStateSearchConfig(
         enabled=_parse_bool(
             raw.get("enabled", False),
@@ -8504,6 +8596,9 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
         read_set_reuse_enabled=read_set_reuse_enabled,
         read_set_verify_every=read_set_verify_every,
         read_set_max_entries=read_set_max_entries,
+        snapshot_start_enabled=snapshot_start_enabled,
+        snapshot_start_address=snapshot_start_address,
+        snapshot_start_verify_every=snapshot_start_verify_every,
     )
 
 
@@ -13494,7 +13589,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                         "shard_count", "shard_index", "shard_partition",
                         "order", "max_boots_without_new_coverage",
                         "plateau_boots", "recovery_coverage", "corpus",
-                        "read_set_reuse",
+                        "read_set_reuse", "snapshot_start",
                     }
                 ),
                 "fault_sweep.phase2_fault.state_search",
@@ -13505,6 +13600,13 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                     read_set_reuse_raw,
                     frozenset({"enabled", "verify_every", "max_entries"}),
                     "fault_sweep.phase2_fault.state_search.read_set_reuse",
+                )
+            snapshot_start_raw = state_search.get("snapshot_start")
+            if isinstance(snapshot_start_raw, dict):
+                _reject_unknown_keys(
+                    snapshot_start_raw,
+                    frozenset({"enabled", "address", "verify_every"}),
+                    "fault_sweep.phase2_fault.state_search.snapshot_start",
                 )
             first_cuts = state_search.get("first_cuts")
             if isinstance(first_cuts, dict):

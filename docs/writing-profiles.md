@@ -3611,6 +3611,52 @@ fault_sweep:
   expands deeper cuts from its own persistent bytes so unread differences are
   preserved if a deeper cut triggers a fallback path that reads them.
 
+##### Snapshot-before-first-persistent-read boot starts (`snapshot_start`)
+
+When firmware spends substantial time in ROM, clock, or hardware initialization
+before its first read of persistent memory, every recovery-search boot repeats
+that identical prefix.
+
+Set `state_search.snapshot_start` to `true` or a mapping to capture an emulator
+snapshot once per campaign (or stimulus/setup variant) immediately before the
+first persistent read, then restore that snapshot and overlay each candidate
+state's persistent image before resuming execution:
+
+```yaml
+fault_sweep:
+  phase2_fault:
+    enabled: true
+    state_search:
+      enabled: true
+      snapshot_start:
+        enabled: true
+        verify_every: 10
+        # Optional explicit snapshot PC (integer, hex string, or ELF symbol).
+        # Omit to discover the instruction immediately before the first
+        # persistent read automatically.
+        # address: "0x10000308"
+```
+
+- **Pre-read safety gate**: Snapshot capture runs with persistent first-read
+  observation active. If early boot reads or writes persistent memory before or
+  at the snapshot point (including XIP execution out of persistent flash, or an
+  explicit `address` reached after an earlier persistent read), snapshot starts
+  are refused and `recovery_state_search.snapshot_start` reports
+  `refused_reason` and `earliest_read` (`address`, `offset`, `width`, `pc`,
+  `operation`, `virtual_us`, `wall_us`, `instructions`).
+- **Sampled cold-boot verification and automatic fallback**: Starting on the
+  first snapshot-started boot and every `verify_every` snapshot boots
+  thereafter, the harness runs a cold boot of the exact same state and compares
+  boot outcome, slot, fault class, recovery write count, follow-up cycles,
+  probe output, recovery operations, and exact final persistent state. If any
+  verification disagrees, the cold boot's result is used and snapshot starts
+  automatically fall back to cold boots for the remainder of the campaign
+  (`fallback_to_cold: true`, `fallback_reason: snapshot_cold_boot_mismatch`).
+- **Virtual-time continuity**: Operation timestamps (`virtual_us_since_reset`)
+  and `boot_entry_hits` are offset by the captured snapshot's elapsed virtual
+  time and pre-snapshot boot entry so recovery trace timing and reset detection
+  match cold boots.
+
 ###### Preflight time budget
 
 The preflight deadline is the remaining `max_wall_time_s` multiplied by an
