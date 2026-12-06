@@ -273,6 +273,11 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
         expansion = evidence["expansions"].setdefault(str(parent), {
             "edges": [], "excluded_by_fault_type": 0, "excluded_by_address": 0,
         })
+        if getattr(self, "_last_expand_batched", False):
+            for exclusion, count in self._last_skipped_exclusions.items():
+                expansion[exclusion[len("recovery_operations_"):]] += int(count)
+            if not visit:
+                return None
         if not visit:
             exclusion = _recovery_exclusion(op, self.recovery_operation_kinds,
                                             self.flash_base, self.address_ranges)
