@@ -195,6 +195,12 @@ def complete_state_search_policy_reason(
                 "recovery_state_search.snapshot_start recorded verification "
                 "failure without falling back to cold boots"
             )
+    if "workers" in search:
+        worker_count, error = _count(search, "workers", "recovery_state_search")
+        if error:
+            return error
+        if worker_count < 1:
+            return "recovery_state_search.workers must be at least 1"
 
     for field in (
         "first_cuts_out_of_range",

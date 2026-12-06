@@ -1409,8 +1409,13 @@ def parse_args() -> argparse.Namespace:
         "--no-assert-verdict", action="store_true",
         help="Disable verdict assertion (still writes summary and report).",
     )
+    class _ExplicitWorkersAction(argparse.Action):
+        def __call__(self, parser_obj, namespace, values, option_string=None):
+            setattr(namespace, self.dest, values)
+            setattr(namespace, "_workers_explicit", True)
+
     parser.add_argument(
-        "--workers", type=int, default=1,
+        "--workers", type=int, default=1, action=_ExplicitWorkersAction,
         help="Number of parallel Renode instances (default: 1).",
     )
     parser.add_argument(
@@ -3769,6 +3774,11 @@ def _main_single() -> int:
                 chain_corpus_context=chain_corpus_context,
             )
         use_calibration_traces = search_config.enabled or not args.no_trace_replay
+        effective_workers = (
+            args.workers
+            if getattr(args, "_workers_explicit", False) or not search_config.enabled
+            else max(1, int(getattr(search_config, "workers", 1) or 1))
+        )
         sweep_results = run_runtime_sweep(
             repo_root=repo_root,
             renode_test=renode_test,
@@ -3779,7 +3789,7 @@ def _main_single() -> int:
             work_dir=work_dir,
             renode_remote_server_dir=args.renode_remote_server_dir,
             include_control=not args.no_control,
-            num_workers=args.workers,
+            num_workers=effective_workers,
             evaluation_mode=eval_mode,
             max_batch_points=args.max_batch_points,
             trace_file=trace_file if use_calibration_traces else None,

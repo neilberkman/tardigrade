@@ -1551,6 +1551,7 @@ class RecoveryStateSearchConfig:
         "snapshot_start_enabled",
         "snapshot_start_address",
         "snapshot_start_verify_every",
+        "workers",
     )
 
     def __init__(
@@ -1582,6 +1583,7 @@ class RecoveryStateSearchConfig:
         snapshot_start_enabled: bool = False,
         snapshot_start_address: Optional[Any] = None,
         snapshot_start_verify_every: int = 10,
+        workers: int = 1,
     ) -> None:
         self.enabled = bool(enabled)
         self.plan_only = bool(plan_only)
@@ -1803,6 +1805,21 @@ class RecoveryStateSearchConfig:
                 )
             )
         self.snapshot_start_verify_every = int(snapshot_start_verify_every)
+        if (
+            isinstance(workers, bool)
+            or not isinstance(workers, int)
+            or workers < 1
+            or workers > 64
+        ):
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.workers: "
+                "expected an integer from 1 through 64"
+            )
+        if workers > 1 and not self.enabled:
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.workers requires state_search.enabled"
+            )
+        self.workers = int(workers)
         if self.replay_only and self.shard_count != 1:
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.replay_only requires shard_count 1"
@@ -1874,6 +1891,7 @@ class RecoveryStateSearchConfig:
                 if self.snapshot_start_enabled
                 else {}
             ),
+            **({"workers": self.workers} if self.workers > 1 else {}),
         }
         return payload
 
@@ -8564,6 +8582,11 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
         raise ProfileError(
             "fault_sweep.phase2_fault.state_search.snapshot_start: expected boolean or mapping"
         )
+    raw_workers = raw.get("workers", 1)
+    if isinstance(raw_workers, bool) or not isinstance(raw_workers, int):
+        raise ProfileError(
+            "fault_sweep.phase2_fault.state_search.workers: expected integer from 1 through 64"
+        )
     return RecoveryStateSearchConfig(
         enabled=_parse_bool(
             raw.get("enabled", False),
@@ -8599,6 +8622,7 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
         snapshot_start_enabled=snapshot_start_enabled,
         snapshot_start_address=snapshot_start_address,
         snapshot_start_verify_every=snapshot_start_verify_every,
+        workers=int(raw_workers),
     )
 
 
@@ -13589,7 +13613,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                         "shard_count", "shard_index", "shard_partition",
                         "order", "max_boots_without_new_coverage",
                         "plateau_boots", "recovery_coverage", "corpus",
-                        "read_set_reuse", "snapshot_start",
+                        "read_set_reuse", "snapshot_start", "workers",
                     }
                 ),
                 "fault_sweep.phase2_fault.state_search",

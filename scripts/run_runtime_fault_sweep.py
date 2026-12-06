@@ -71,6 +71,7 @@ from recovery_checkpoint import (
 )
 from recovery_search import (
     RecoveryStateExplorer,
+    SearchBudget,
     SearchWallTimeReached,
     first_persistent_difference,
     recovery_trace_size,
@@ -91,6 +92,7 @@ from boot_time_breakdown import (
     build_boot_time_breakdown,
 )
 from read_set_reuse import (
+    _serialize_delta,
     compute_state_delta_from_bytes,
     parse_byte_spans,
 )
@@ -28648,6 +28650,29 @@ def run_recovery_state_search():
                             'fault_injected': False, 'boot_outcome': 'skipped',
                             'skip_reason': summary['stopped_reason']})
         results[0]['state_search_shard'] = explorer.partition
+    _serial_wall_s = max(0.0, float(summary.get('elapsed_s', 0.0) or 0.0))
+    _serial_boots = int(summary.get('states_booted', 0) or 0)
+    summary['workers'] = 1
+    summary['worker_utilization'] = {
+        'workers': 1,
+        'workers_used': 1 if _serial_boots > 0 else 0,
+        'wall_time_s': round(_serial_wall_s, 6),
+        'total_active_s': round(_serial_wall_s, 6),
+        'total_idle_s': 0.0,
+        'aggregate_utilization': 1.0 if _serial_boots > 0 else 0.0,
+        'boots_completed': _serial_boots,
+        'speculative_boots_discarded': 0,
+        'per_worker': [
+            {
+                'worker_id': 0,
+                'boots_completed': _serial_boots,
+                'speculative_boots_discarded': 0,
+                'active_s': round(_serial_wall_s, 6),
+                'idle_s': 0.0,
+                'utilization': 1.0 if _serial_boots > 0 else 0.0,
+            }
+        ],
+    }
     if results:
         results[0]['recovery_state_search_summary'] = dict(summary)
     log(
@@ -28679,6 +28704,567 @@ _EXECUTE_ONLY_FAULT_TYPES = frozenset(
      'op', 'os', 'od', 'oo', 'on',
      'in', 'it', 'ib', 'ic', 'iw')
 )
+def _write_state_search_binary(path, raw_bytes):
+    from System.IO import File
+    temporary = path + '.tmp.' + str(os.getpid())
+    try:
+        with open(temporary, 'wb') as stream:
+            stream.write(bytes(bytearray(raw_bytes)))
+        if os.path.isfile(path):
+            File.Replace(temporary, path, None)
+        else:
+            File.Move(temporary, path)
+    finally:
+        if os.path.isfile(temporary):
+            os.unlink(temporary)
+
+
+def _serialize_worker_read_set_obs(obs, worker_dir, seq):
+    if not isinstance(obs, dict):
+        return None
+    payload = {}
+    for key in ('complete', 'incomplete_reason', 'untracked_regions', 'has_recovery_trace'):
+        if key in obs:
+            payload[key] = obs[key]
+    for span_key in ('spans_by_region', 'written_spans_by_region'):
+        if obs.get(span_key) is not None:
+            payload[span_key] = dict(
+                (str(region), [[int(s), int(e)] for s, e in spans])
+                for region, spans in obs[span_key].items()
+            )
+    if obs.get('final_state_delta') is not None:
+        payload['final_state_delta'] = _serialize_delta(obs['final_state_delta'])
+    final_state = obs.get('final_state')
+    if final_state is not None:
+        final_path = os.path.join(worker_dir, 'final_{}.bin'.format(seq))
+        _write_state_search_binary(final_path, final_state.materialize()['nvm'])
+        payload['final_state_file'] = final_path
+        payload['final_state_uncorrectable_words'] = [
+            [str(r), int(o)] for r, o in sorted(final_state.uncorrectable_words)
+        ]
+    return payload
+
+
+def run_recovery_state_search_worker():
+    """Persistent emulator worker serving concurrent state-search boots over IPC."""
+    import traceback as _traceback
+    from System.Threading import Thread as _NetThread
+    from System.Reflection import Assembly, AssemblyInformationalVersionAttribute
+    from System.Diagnostics import Stopwatch
+
+    worker_dir = get_optional_var('state_search_worker_dir', '').strip()
+    if not worker_dir:
+        raise RuntimeError('state_search_worker_dir is required for rs_worker mode')
+    if not os.path.isdir(worker_dir):
+        os.makedirs(worker_dir)
+    ready_path = os.path.join(worker_dir, 'ready.json')
+
+    try:
+        _state_search_preflight()
+        calibration_operations, total_writes, total_erases = (
+            _state_search_load_calibration_operations()
+        )
+        reload_images_cached()
+        if _hash_bypass_active:
+            apply_hash_bypass()
+        _clear_mram_uncorrectable_words()
+        flash_base, flash_size, page_size, erase_fill = _replay_storage_geometry()
+        _corpus_enrich = globals().get('_chain_corpus_enrich_operations')
+        if callable(_corpus_enrich):
+            calibration_operations = _corpus_enrich(
+                calibration_operations, flash_base
+            )
+        _site_enrich = globals().get('_write_site_enrich_operations')
+        if callable(_site_enrich):
+            calibration_operations = _site_enrich(calibration_operations)
+        initial_state = _load_tracking_base_state(
+            required=True, feature='recovery state search'
+        ) if (
+            backend.get('kind') == 'mram'
+            and int(tracking_start_address_config or 0)
+        ) else None
+        if initial_state is None:
+            baseline = _replay_storage_read_bytes(0, flash_size)
+            initial_state = PersistentState.from_bytes(
+                bytearray(to_py_bytes(baseline)),
+                name='nvm',
+                base_address=flash_base,
+            )
+        if backend.get('kind') == 'mram':
+            _state_search_validate_program_prefix(
+                initial_state, calibration_operations
+            )
+
+        effective_backend_kind = (
+            'cfi'
+            if 'CFIFlash' in str(type(backend.get('data')))
+            else ('mram' if backend.get('kind') == 'slow' else backend.get('kind'))
+        )
+        effective_program_unit = int(
+            getattr(backend.get('data'), 'ProgramUnitSize', 0)
+            or getattr(backend.get('data'), 'WordSize', 0)
+            or 4
+        )
+        active_mode = torn_word if torn_word_explicit else mram_torn_word
+        active_choices = torn_word_choices if torn_word_explicit else mram_torn_word_choices
+        active_seed = torn_word_seed if torn_word_explicit else mram_torn_word_seed
+        raw_point_modes = globals().get('torn_word_point_modes') or {}
+        serialized_point_modes = [
+            [str(k[0]), int(k[1]), str(v)]
+            for k, v in sorted(raw_point_modes.items())
+        ]
+
+        _ss_metadata_regions = list(phase2_state_search.get('metadata_regions') or ())
+        if not _ss_metadata_regions and isinstance(globals().get('metadata_regions'), (list, tuple)):
+            _ss_metadata_regions = [
+                [int(item[1]), int(item[2])]
+                for item in globals().get('metadata_regions')
+                if isinstance(item, (list, tuple)) and len(item) >= 3
+            ]
+        _ss_bootloader_region = (
+            success_checks_config.get('bootloader_region')
+            if isinstance(globals().get('success_checks_config'), dict)
+            else None
+        )
+
+        read_set_cfg = phase2_state_search.get('read_set_reuse') or {}
+        read_set_requested = bool(
+            isinstance(read_set_cfg, dict) and read_set_cfg.get('enabled')
+        )
+        rs_complete, rs_incomplete_reason, rs_untracked = (
+            _evaluate_read_set_observability(initial_state)
+            if read_set_requested
+            else (True, None, [])
+        )
+
+        snapshot_cfg = phase2_state_search.get('snapshot_start') or {}
+        snapshot_requested = bool(
+            isinstance(snapshot_cfg, dict) and snapshot_cfg.get('enabled')
+        )
+        snapshot_mgr = SnapshotBootManager(
+            enabled=snapshot_requested,
+            configured_address=(
+                snapshot_cfg.get('address') if isinstance(snapshot_cfg, dict) else None
+            ),
+            verify_every=(
+                int(snapshot_cfg.get('verify_every', 10))
+                if isinstance(snapshot_cfg, dict)
+                else 10
+            ),
+        )
+
+        static_stim_parts = [
+            str(globals().get('stimulus_script') or ''),
+            json.dumps(globals().get('stimulus_config') or {}, sort_keys=True),
+            str(globals().get('boot_cycle_hook') or ''),
+            int(globals().get('boot_cycles', 1) or 1),
+            str(globals().get('state_probe_script') or ''),
+            json.dumps(globals().get('state_probe_config') or {}, sort_keys=True),
+            bool(globals().get('_hash_bypass_active', False)),
+            int(_recovery_tracking_start() or 0),
+            str(active_mode),
+            json.dumps(get_effective_criteria('p2') or {}, sort_keys=True, default=str),
+        ]
+        stim_gen_sensitive = bool(
+            globals().get('state_probe_script')
+            or globals().get('boot_cycle_hook')
+            or globals().get('stimulus_script')
+            or globals().get('power_domain') is not None
+        )
+
+        assembly = Assembly.GetEntryAssembly()
+        versions = assembly.GetCustomAttributes(AssemblyInformationalVersionAttribute, False)
+        renode_version = str(
+            versions[0].InformationalVersion if versions.Length else assembly.GetName().Version
+        )
+
+        init_bin_path = os.path.join(worker_dir, 'initial_state.bin')
+        _write_state_search_binary(init_bin_path, initial_state.materialize()['nvm'])
+        cal_ops_path = os.path.join(worker_dir, 'calibration_operations.json')
+        _write_state_search_json(
+            cal_ops_path, {'operations': [dict(op) for op in calibration_operations]}
+        )
+
+        cov_cfg = globals().get('recovery_coverage_config') or {}
+        cov_enabled = bool(isinstance(cov_cfg, dict) and cov_cfg.get('enabled'))
+        cov_candidates = (
+            list(_recovery_coverage_candidates())
+            if cov_enabled and '_recovery_coverage_candidates' in globals()
+            else []
+        )
+
+        resolved_vol = (
+            [dict(r) for r in _volatile_regions_report()]
+            if volatile_regions_auto_enabled
+            else None
+        )
+
+        _write_state_search_json(ready_path, {
+            'ok': True,
+            'initial_state_file': init_bin_path,
+            'initial_state_identity': initial_state.identity_hex(),
+            'initial_state_uncorrectable_words': [
+                [str(r), int(o)] for r, o in sorted(initial_state.uncorrectable_words)
+            ],
+            'calibration_operations_file': cal_ops_path,
+            'total_writes': int(total_writes),
+            'total_erases': int(total_erases),
+            'flash_base': int(flash_base),
+            'flash_size': int(flash_size),
+            'page_size': int(page_size),
+            'erase_fill': int(erase_fill),
+            'effective_backend_kind': effective_backend_kind,
+            'effective_program_unit': int(effective_program_unit),
+            'torn_word_mode': str(active_mode),
+            'torn_word_choices': [[str(m), int(w)] for m, w in (active_choices or ())],
+            'torn_word_seed': int(active_seed or 0),
+            'torn_word_point_modes': serialized_point_modes,
+            'slot_ranges': dict(
+                (str(k), [int(v[0]), int(v[1])]) for k, v in slot_ranges.items()
+            ),
+            'metadata_regions': _ss_metadata_regions,
+            'bootloader_region': _ss_bootloader_region,
+            'initial_coverage': sorted(int(pc) for pc in (globals().get('_control_recovery_coverage_pcs') or ())),
+            'deferred_tracking_base': bool(
+                backend.get('kind') == 'mram' and int(tracking_start_address_config or 0)
+            ),
+            'recovery_tracking_start_address': (
+                int(recovery_tracking_start_address)
+                if recovery_tracking_start_address is not None
+                else None
+            ),
+            'recovery_tracking_start_effective': int(_recovery_tracking_start() or 0),
+            'backend_kind': str(backend.get('kind') or ''),
+            'write_site_status': dict(globals().get('_write_site_status') or {}),
+            'read_set_observability': {
+                'complete': bool(rs_complete),
+                'incomplete_reason': rs_incomplete_reason,
+                'untracked_regions': list(rs_untracked or ()),
+            },
+            'stimulus_setup_static_parts': static_stim_parts,
+            'stimulus_setup_gen_sensitive': stim_gen_sensitive,
+            'renode_version': renode_version,
+            'image_loads': image_load_provenance(),
+            'resolved_volatile_regions': resolved_vol,
+            'startup_s': round(float(_session_emulator_start_and_load_s), 6),
+            'recovery_coverage_enabled': cov_enabled,
+            'recovery_coverage_candidates': cov_candidates,
+            'phase2_wall_timeout_s': float(phase2_wall_timeout_s),
+        })
+    except Exception as exc:
+        _write_state_search_json(ready_path, {
+            'ok': False,
+            'error': str(exc),
+            'traceback': _traceback.format_exc(),
+        })
+        raise
+
+    def _load_req_state(req_dict):
+        with open(req_dict['state_file'], 'rb') as sf:
+            raw = bytearray(sf.read())
+        marks = [
+            (str(item[0]), int(item[1]))
+            if isinstance(item, (list, tuple)) and len(item) == 2
+            else ('nvm', int(item))
+            for item in (req_dict.get('uncorrectable_words') or ())
+        ]
+        return PersistentState.from_bytes(
+            raw,
+            name='nvm',
+            base_address=flash_base,
+            uncorrectable_words=marks,
+        )
+
+    def _boot_with_optional_snapshot(state, chain, generation, observe_trace, corpus_replay, record_rs, capture_final, allow_snapshot):
+        if allow_snapshot and snapshot_mgr.requested:
+            variant_key = _state_search_snapshot_variant_key(chain, generation)
+            snap_rec = snapshot_mgr.capture_or_get(
+                variant_key,
+                lambda vk: _capture_pre_first_read_snapshot(
+                    vk, state, chain, generation, snapshot_cfg
+                ),
+            )
+            if snap_rec is not None:
+                ordinal = snapshot_mgr.note_snapshot_boot()
+                if snapshot_mgr.should_verify_boot(ordinal):
+                    snap_res, snap_ops, snap_base = _state_search_boot_state(
+                        state,
+                        chain,
+                        generation,
+                        observe_trace=observe_trace,
+                        corpus_replay=corpus_replay,
+                        record_read_set=record_rs,
+                        capture_final_state=True,
+                        snapshot_record=snap_rec,
+                    )
+                    snap_obs = snap_res.get('_read_set_observation') or {}
+                    snap_final = snap_obs.get('final_state')
+                    cold_res, cold_ops, cold_base = _state_search_boot_state(
+                        state,
+                        chain,
+                        generation,
+                        observe_trace=observe_trace,
+                        corpus_replay=corpus_replay,
+                        record_read_set=record_rs,
+                        capture_final_state=True,
+                        snapshot_record=None,
+                    )
+                    cold_obs = cold_res.get('_read_set_observation') or {}
+                    cold_final = cold_obs.get('final_state')
+                    capture_trace_now = _state_search_should_capture_trace(
+                        generation, corpus_replay=corpus_replay
+                    )
+                    verdict = snapshot_mgr.verify_against_cold_boot(
+                        snapshot_result=snap_res,
+                        snapshot_operations=snap_ops,
+                        snapshot_final_state=snap_final,
+                        cold_result=cold_res,
+                        cold_operations=cold_ops,
+                        cold_final_state=cold_final,
+                        check_operations=capture_trace_now,
+                        chain=chain,
+                    )
+                    if not verdict.get('matched'):
+                        if not capture_final and isinstance(cold_res.get('_read_set_observation'), dict):
+                            if not record_rs:
+                                cold_res.pop('_read_set_observation', None)
+                            else:
+                                cold_res['_read_set_observation'].pop('final_state', None)
+                        return cold_res, cold_ops, cold_base
+                    if not capture_final and isinstance(snap_res.get('_read_set_observation'), dict):
+                        if not record_rs:
+                            snap_res.pop('_read_set_observation', None)
+                        else:
+                            snap_res['_read_set_observation'].pop('final_state', None)
+                    return snap_res, snap_ops, snap_base
+                return _state_search_boot_state(
+                    state,
+                    chain,
+                    generation,
+                    observe_trace=observe_trace,
+                    corpus_replay=corpus_replay,
+                    record_read_set=record_rs,
+                    capture_final_state=capture_final,
+                    snapshot_record=snap_rec,
+                )
+            snapshot_mgr.note_cold_boot()
+        return _state_search_boot_state(
+            state,
+            chain,
+            generation,
+            observe_trace=observe_trace,
+            corpus_replay=corpus_replay,
+            record_read_set=record_rs,
+            capture_final_state=capture_final,
+        )
+
+    next_seq = 1
+    boots_executed = 0
+    while True:
+        req_path = os.path.join(worker_dir, 'req_{}.json'.format(next_seq))
+        if not os.path.isfile(req_path):
+            _NetThread.Sleep(10)
+            continue
+        resp_path = os.path.join(worker_dir, 'resp_{}.json'.format(next_seq))
+        with open(req_path, 'r') as rf:
+            req = json.load(rf)
+        cmd = str(req.get('cmd') or '')
+        if cmd == 'shutdown':
+            _write_state_search_json(resp_path, {
+                'ok': True,
+                'seq': next_seq,
+                'boots_executed': boots_executed,
+                'snapshot_start': snapshot_mgr.summary() if snapshot_mgr.requested else None,
+            })
+            try:
+                os.unlink(req_path)
+            except Exception:
+                pass
+            break
+        elif cmd == 'boot':
+            boot_t0 = _time.time()
+            try:
+                st = _load_req_state(req)
+                chain = tuple(req.get('chain') or ())
+                generation = int(req.get('generation', 1))
+                observe_trace = bool(req.get('observe_trace', False))
+                corpus_replay = bool(req.get('corpus_replay', False))
+                record_rs = bool(req.get('record_read_set', False))
+                capture_final = bool(req.get('capture_final_state', False))
+                allow_snapshot = bool(req.get('allow_snapshot_start', True))
+                res, ops, trace_base = _boot_with_optional_snapshot(
+                    st, chain, generation, observe_trace, corpus_replay,
+                    record_rs, capture_final, allow_snapshot,
+                )
+                boots_executed += 1
+                raw_obs = res.pop('_read_set_observation', None)
+                ser_obs = _serialize_worker_read_set_obs(raw_obs, worker_dir, next_seq)
+                tb_same = (
+                    trace_base is None
+                    or trace_base.identity_hex() == st.identity_hex()
+                )
+                tb_file = None
+                tb_marks = []
+                if not tb_same:
+                    tb_file = os.path.join(worker_dir, 'trace_base_{}.bin'.format(next_seq))
+                    _write_state_search_binary(tb_file, trace_base.materialize()['nvm'])
+                    tb_marks = [
+                        [str(r), int(o)] for r, o in sorted(trace_base.uncorrectable_words)
+                    ]
+                _write_state_search_json(resp_path, {
+                    'ok': True,
+                    'seq': next_seq,
+                    'result': res,
+                    'recovery_operations': [dict(op) for op in ops],
+                    'trace_base_same_as_input': tb_same,
+                    'trace_base_file': tb_file,
+                    'trace_base_uncorrectable_words': tb_marks,
+                    'read_set_observation': ser_obs,
+                    'worker_boot_s': round(max(0.0, _time.time() - boot_t0), 6),
+                })
+            except Exception as exc:
+                _write_state_search_json(resp_path, {
+                    'ok': False,
+                    'seq': next_seq,
+                    'error': str(exc),
+                    'traceback': _traceback.format_exc(),
+                    'worker_boot_s': round(max(0.0, _time.time() - boot_t0), 6),
+                })
+            finally:
+                for cleanup_path in (req_path, req.get('state_file')):
+                    if cleanup_path and os.path.isfile(cleanup_path):
+                        try:
+                            os.unlink(cleanup_path)
+                        except Exception:
+                            pass
+        elif cmd == 'preflight':
+            pf_t0 = _time.time()
+            try:
+                samples = []
+                for item in (req.get('samples') or ()):
+                    samples.append((_load_req_state(item), tuple(item.get('chain') or ())))
+                pf_timer = Stopwatch.StartNew()
+                pf_clock = lambda: pf_timer.Elapsed.TotalSeconds
+                pf_remaining = float(req.get('remaining_wall_s', 600.0))
+                pf_budget = SearchBudget(1000000, pf_remaining, pf_clock)
+                pf_budget.started_at = 0.0
+                pf_deadline = pf_remaining
+                pf_exhausted = False
+                try:
+                    preflight, cov_sel, failure = _state_search_qualified_preflight(
+                        samples, flash_base, erase_fill, pf_deadline, pf_budget,
+                        lambda *_a: None,
+                    )
+                except SearchWallTimeReached:
+                    preflight, cov_sel, failure = [], None, None
+                    pf_exhausted = True
+                failure_payload = None
+                if failure is not None:
+                    failure_payload = {
+                        'reason': str(failure),
+                        'comparison': failure.comparison,
+                        'kind': failure.kind,
+                    }
+                _write_state_search_json(resp_path, {
+                    'ok': True,
+                    'seq': next_seq,
+                    'preflight': preflight,
+                    'coverage_selection': cov_sel,
+                    'failure': failure_payload,
+                    'preflight_exhausted': pf_exhausted,
+                    'elapsed_s': round(max(0.0, _time.time() - pf_t0), 6),
+                })
+            except Exception as exc:
+                _write_state_search_json(resp_path, {
+                    'ok': False,
+                    'seq': next_seq,
+                    'error': str(exc),
+                    'traceback': _traceback.format_exc(),
+                })
+            finally:
+                try:
+                    os.unlink(req_path)
+                except Exception:
+                    pass
+                for item in (req.get('samples') or ()):
+                    sfp = item.get('state_file')
+                    if sfp and os.path.isfile(sfp):
+                        try:
+                            os.unlink(sfp)
+                        except Exception:
+                            pass
+        elif cmd == 'cross_check':
+            cc_t0 = _time.time()
+            try:
+                st = _load_req_state(req)
+                chain = tuple(req.get('chain') or ())
+                generation = int(req.get('generation', 2))
+                operation = req.get('operation')
+                sources = req.get('sources') or {}
+
+                def _source_for(prefix_chain):
+                    key = str(len(prefix_chain))
+                    entry = sources.get(key)
+                    if entry is None:
+                        raise RuntimeError('missing cross-check source for depth {}'.format(key))
+                    return (
+                        entry['operations'],
+                        int(entry['full_length']),
+                        entry['computed_start'],
+                        entry['computed_base'],
+                    )
+
+                try:
+                    status = _state_search_live_cross_check(
+                        st, chain, generation, operation,
+                        source_for=_source_for if sources else None,
+                    )
+                    _write_state_search_json(resp_path, {
+                        'ok': True,
+                        'seq': next_seq,
+                        'status': status,
+                        'worker_boot_s': round(max(0.0, _time.time() - cc_t0), 6),
+                    })
+                except RecoveryTraceMismatch as mismatch:
+                    _write_state_search_json(resp_path, {
+                        'ok': False,
+                        'seq': next_seq,
+                        'mismatch': {
+                            'reason': str(mismatch),
+                            'comparison': mismatch.comparison,
+                            'kind': mismatch.kind,
+                        },
+                        'worker_boot_s': round(max(0.0, _time.time() - cc_t0), 6),
+                    })
+            except Exception as exc:
+                _write_state_search_json(resp_path, {
+                    'ok': False,
+                    'seq': next_seq,
+                    'error': str(exc),
+                    'traceback': _traceback.format_exc(),
+                })
+            finally:
+                for cleanup_path in (req_path, req.get('state_file')):
+                    if cleanup_path and os.path.isfile(cleanup_path):
+                        try:
+                            os.unlink(cleanup_path)
+                        except Exception:
+                            pass
+        else:
+            _write_state_search_json(resp_path, {
+                'ok': False,
+                'seq': next_seq,
+                'error': 'unknown worker command: {}'.format(cmd),
+            })
+            try:
+                os.unlink(req_path)
+            except Exception:
+                pass
+        next_seq += 1
+
+    return []
+
+
 def _dispatch_fault_point(fp, ft, default_run_fn):
     # Dispatch a single fault point to the appropriate runner function.
     #
@@ -28701,6 +29287,13 @@ def _dispatch_fault_point(fp, ft, default_run_fn):
         except Exception:
             import traceback as _traceback
             log('recovery state search failed:\n{}'.format(_traceback.format_exc()))
+            raise
+    if ft == 'rs_worker':
+        try:
+            return run_recovery_state_search_worker()
+        except Exception:
+            import traceback as _traceback
+            log('recovery state search worker failed:\n{}'.format(_traceback.format_exc()))
             raise
     base_ft = _base_fault_type_code(ft)
     if writeback_active() and is_unsupported_writeback_fault_type(ft):

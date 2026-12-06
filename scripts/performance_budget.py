@@ -199,6 +199,11 @@ def _state_search_metrics(search: Mapping[str, Any]) -> Dict[str, Any]:
     snapshot_report = search.get("snapshot_start")
     if isinstance(snapshot_report, Mapping):
         metrics["snapshot_start"] = dict(snapshot_report)
+    if "workers" in search:
+        metrics["workers"] = _optional_count(search, "workers", "recovery_state_search")
+    worker_util = search.get("worker_utilization")
+    if isinstance(worker_util, Mapping):
+        metrics["worker_utilization"] = dict(worker_util)
     return metrics
 
 

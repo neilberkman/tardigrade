@@ -63,8 +63,10 @@ from renode_runner import (
     RenodeTimeoutError,
     _group_fault_plan_by_type,
     _progress,
+    _relative_tool_diagnostic,
     _run_batches_chunked,
     _base_fault_type_code,
+    _synthetic_failed_batch_results,
     merge_robot_vars,
     quick_subset,
     run_calibration,
@@ -1646,7 +1648,69 @@ def run_runtime_sweep(
     elif max_batch_points <= 0:
         max_batch_points = max(max_batch_points_by_type.values())
 
-    if execute_fault_points and num_workers > 1:
+    _ss_cfg = getattr(
+        getattr(getattr(profile, "fault_sweep", None), "phase2_fault", None),
+        "state_search",
+        None,
+    )
+    _is_concurrent_state_search = bool(
+        execute_fault_types_list == ["rs"]
+        and num_workers > 1
+        and _ss_cfg is not None
+        and int(getattr(_ss_cfg, "shard_count", 1) or 1) == 1
+        and not bool(getattr(_ss_cfg, "plan_only", False))
+        and not bool(getattr(_ss_cfg, "replay_only", False))
+    )
+    if _is_concurrent_state_search:
+        from concurrent_state_search import run_concurrent_state_search
+
+        _progress(
+            "Concurrent recovery state search: {} emulator workers".format(
+                num_workers
+            )
+        )
+        try:
+            batch_results = run_concurrent_state_search(
+                repo_root=repo_root,
+                renode_test=renode_test,
+                robot_suite=robot_suite,
+                profile=profile,
+                robot_vars=fault_robot_vars,
+                work_dir=work_dir,
+                renode_remote_server_dir=renode_remote_server_dir,
+                num_workers=num_workers,
+                trace_file=trace_file,
+                program_trace_file=program_trace_file,
+                erase_trace_file=erase_trace_file,
+                trace_file_bin=trace_file_bin,
+                erase_trace_file_bin=erase_trace_file_bin,
+                keep_run_artifacts=keep_run_artifacts,
+            )
+        except Exception as exc:
+            verified_timeout = (
+                isinstance(exc, RenodeTimeoutError)
+                or getattr(exc, "error_kind", None) == "worker_timeout"
+            )
+            error_kind = (
+                "wall_timeout"
+                if verified_timeout
+                else "protocol_error"
+                if getattr(exc, "error_kind", None) == "worker_protocol_error"
+                else "runner_error"
+            )
+            _progress(
+                "Concurrent state search worker failed; recording an infrastructure error. {}".format(
+                    exc
+                )
+            )
+            batch_results = _synthetic_failed_batch_results(
+                fault_points=execute_fault_points,
+                fault_types_list=execute_fault_types_list,
+                error=_relative_tool_diagnostic(str(exc)),
+                timeout=verified_timeout,
+                error_kind=error_kind,
+            )
+    elif execute_fault_points and num_workers > 1:
         # Interleave fault points across workers for load balancing.
         # High-index fault points take 10-100x longer (more Phase 2 emulation).
         # Round-robin interleaving gives each worker a mix of fast and slow points.
