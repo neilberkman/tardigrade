@@ -383,3 +383,123 @@ def test_cli_perf_subprocess_help_and_check(tmp_path):
     assert "record" in proc.stdout
     assert "analyze" in proc.stdout
     assert "check" in proc.stdout
+
+
+def test_unobservable_first_persistent_read_emits_null_and_fails_closed(tmp_path):
+    rows = [
+        _make_booted_row(
+            0,
+            emulator_start_and_load_s=0.1,
+            pre_first_persistent_read_s=0.0,
+            cut_boot_s=6.0,
+            followup_boots_s=2.0,
+            state_probe_s=0.4,
+            harness_and_stimulus_waits_s=0.5,
+            first_read_observable=False,
+            first_read_observed=False,
+            first_read_reason="backend_read_observation_unsupported",
+        ),
+        _make_booted_row(
+            1,
+            emulator_start_and_load_s=0.1,
+            pre_first_persistent_read_s=3.0,
+            cut_boot_s=3.0,
+            followup_boots_s=2.0,
+            state_probe_s=0.4,
+            harness_and_stimulus_waits_s=0.5,
+            first_read_observable=True,
+            first_read_observed=True,
+        ),
+    ]
+    assert rows[0]["boot_time_breakdown"]["shares"]["pre_first_persistent_read"] is None
+    assert rows[0]["boot_time_breakdown"]["within_tolerance"] is True
+
+    summary = summarize_boot_time_breakdowns(rows)
+    assert summary["first_persistent_read"]["observable_states"] == 1
+    assert summary["first_persistent_read"]["unobservable_states"] == 1
+    assert summary["first_persistent_read"]["unobservable_reasons"] == {
+        "backend_read_observation_unsupported": 1
+    }
+    assert summary["totals_s"]["pre_first_persistent_read_s"] is None
+    assert summary["shares"]["pre_first_persistent_read"] is None
+    assert summary["percentiles_s"]["pre_first_persistent_read_s"]["count"] == 0
+    assert summary["percentiles_s"]["pre_first_persistent_read_s"]["p50"] is None
+    assert summary["accounting"]["all_states_within_tolerance"] is True
+    assert summary["accounting"]["campaign_within_tolerance"] is True
+
+    report = {
+        "profile": "unobservable_fixture",
+        "verdict": "PASS",
+        "calibration": {
+            "performed": True,
+            "writes": 10,
+            "erases": 0,
+            "boot_time_breakdown": rows[0]["boot_time_breakdown"],
+        },
+        "summary": {"runtime_sweep": summarize_runtime_sweep(rows, total_writes=10)},
+        "runtime_sweep_results": rows,
+    }
+    report_path = tmp_path / "audit.json"
+    budget_path = tmp_path / "budget.json"
+    out_path = tmp_path / "check.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    budget_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "max": {
+                "audit.boot_time_breakdown.shares.pre_first_persistent_read": 0.35,
+                "audit.boot_time_breakdown.totals_s.pre_first_persistent_read_s": 10.0,
+                "audit.boot_time_breakdown.percentiles_s.pre_first_persistent_read_s.p95": 5.0,
+                "audit.calibration_boot_time_breakdown.components.pre_first_persistent_read_s": 5.0,
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    rc = tardigrade_cli_main([
+        "perf",
+        "check",
+        "--audit-report",
+        str(report_path),
+        "--budget",
+        str(budget_path),
+        "--output",
+        str(out_path),
+    ])
+    assert rc == 1
+    result = json.loads(out_path.read_text(encoding="utf-8"))
+    assert result["passed"] is False
+    assert result["checked"] == 4
+    assert len(result["violations"]) == 4
+    assert all(v["reason"] == "first_persistent_read_unobservable" for v in result["violations"])
+
+    # Also verify legacy measurement files that recorded 0.0 fail closed.
+    legacy_measurement = {
+        "schema_version": 1,
+        "audit": {
+            "boot_time_breakdown": {
+                "totals_s": {"pre_first_persistent_read_s": 0.0},
+                "shares": {"pre_first_persistent_read": 0.0},
+                "percentiles_s": {"pre_first_persistent_read_s": {"p50": 0.0, "p95": 0.0}},
+                "first_persistent_read": {
+                    "observable_states": 0,
+                    "unobservable_states": 2,
+                    "unobservable_reasons": {"backend_read_observation_unsupported": 2},
+                },
+            }
+        },
+    }
+    legacy_check = check_budget(
+        legacy_measurement,
+        {
+            "schema_version": 1,
+            "max": {"audit.boot_time_breakdown.shares.pre_first_persistent_read": 0.35},
+            "equals": {"audit.boot_time_breakdown.first_persistent_read.unobservable_states": 2},
+        },
+    )
+    assert legacy_check["passed"] is False
+    assert len(legacy_check["violations"]) == 1
+    assert legacy_check["violations"][0]["metric"] == (
+        "audit.boot_time_breakdown.shares.pre_first_persistent_read"
+    )
+    assert legacy_check["violations"][0]["reason"] == "first_persistent_read_unobservable"

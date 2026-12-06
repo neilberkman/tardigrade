@@ -6,6 +6,16 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `tardigrade perf check` fails closed on `pre_first_persistent_read` budgets
+  whenever `first_persistent_read.unobservable_states > 0` (or calibration
+  first-read observation is unobservable), and `summarize_boot_time_breakdowns`
+  emits `null` rather than `0.0` for `totals_s.pre_first_persistent_read_s`,
+  `shares.pre_first_persistent_read`, and
+  `percentiles_s.pre_first_persistent_read_s` when any booted state lacked
+  first-read observation.
+
 ### Changed
 
 - Recovery-search corpus replay suppresses unused recovery-trace capture and

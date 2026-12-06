@@ -98,6 +98,7 @@ Budgets have no defaults. A checked metric must be named explicitly under
     "audit.state_search.complete": true,
     "audit.state_search.stopped_reason": "complete",
     "audit.boot_time_breakdown.accounting.all_states_within_tolerance": true,
+    "audit.boot_time_breakdown.first_persistent_read.unobservable_states": 0,
     "audit.calibration.writes": 591898,
     "audit.calibration.erases": 0
   },
@@ -122,6 +123,16 @@ Budgets have no defaults. A checked metric must be named explicitly under
 Exact point counts and minimum boot counts should be checked alongside resource
 limits. That prevents a faster run caused by accidentally dropping campaign
 work from passing the performance gate. A missing named metric fails closed.
+
+When `audit.boot_time_breakdown.first_persistent_read.unobservable_states > 0`
+(for example, when the active NVM backend does not implement first-read
+observation), `pre_first_persistent_read_s`, `shares.pre_first_persistent_read`,
+and `percentiles_s.pre_first_persistent_read_s` are emitted as `null` rather
+than `0.0`, and `tardigrade perf check` fails closed on any budget targeting
+`pre_first_persistent_read` metrics. Budgets that gate `pre_first_persistent_read`
+should also pair it with
+`"audit.boot_time_breakdown.first_persistent_read.unobservable_states": 0` under
+`equals`.
 
 ```sh
 tardigrade perf check \
