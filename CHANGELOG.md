@@ -8,6 +8,10 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Performance measurements can wrap a campaign or analyze an existing report,
+  record host-visible wall time, CPU, peak process-tree RSS, boot work, and
+  logical coverage, then enforce explicit fail-closed JSON budgets. Docker
+  daemon and VM resources are identified as outside the host process scope.
 - Recovery-state searches can set `replay_only: true` to boot every active
   corpus chain without exploring or adding entries. Exact legacy keys gain
   group-size and per-call-chain occurrence hints without changing their IDs;
