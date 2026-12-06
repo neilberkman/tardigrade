@@ -705,7 +705,7 @@ def _control_config():
 def _control_result_dict(
     *, baseline=None, clean=None, fault_outcome="hard_fault", fault_address="0x1234"
 ):
-    baseline = baseline or {"ready": True, "version": 1}
+    baseline = baseline or {"ready": True, "version": 1, "crash_log": ""}
     clean = clean or {"crash_log": ""}
     return {
         "semantic_state": clean,
@@ -737,12 +737,375 @@ def test_control_reference_checks_accept_complete_evidence() -> None:
     )
 
 
-def test_control_row_remains_a_noop_without_control_assertions() -> None:
+def test_control_run_enforces_must_change_reference_contract() -> None:
+    unchanged = {"item": {"value": 1}}
+    result_dict = {
+        "semantic_state": unchanged,
+        "update_sequence": {"phase_records": [
+            {
+                "phase_name": "prepare",
+                "fault_injection": False,
+                "semantic_state": unchanged,
+            },
+            {
+                "phase_name": "operation",
+                "fault_injection": True,
+                "semantic_state": unchanged,
+            },
+        ]},
+    }
+
+    with pytest.raises(ValueError, match="did not change in the control"):
+        check_reference_state_atomicity(
+            _control_result(unchanged),
+            invariant_config={"reference_state_atomicity": {
+                "must_change": ["item.value"],
+            }},
+            result_dict=result_dict,
+        )
+
+
+def test_control_run_enforces_reference_contract_even_with_empty_config() -> None:
+    result_dict = {
+        "semantic_state": {"item": {"value": 2}},
+        "update_sequence": {"phase_records": [{
+            "phase_name": "prepare",
+            "fault_injection": False,
+            "semantic_state": {"item": {"value": 1, "extra": 9}},
+        }]},
+    }
+
+    with pytest.raises(ValueError, match="missing from after reference"):
+        check_reference_state_atomicity(
+            _control_result(result_dict["semantic_state"]),
+            invariant_config={"reference_state_atomicity": {}},
+            result_dict=result_dict,
+        )
+
+
+@pytest.mark.parametrize("address", [0x08012000, 0x08012004, 0x0801200F])
+def test_expected_fault_control_uses_declared_probe_fault_address(address) -> None:
+    setup = {"crash": {"stacked_pc": 0}}
+    faulted = {"crash": {"stacked_pc": address}}
+    result_dict = {
+        "semantic_state": faulted,
+        "fault_address": "0xDEADBEEF",
+        "boot_outcome": "hard_fault",
+        "update_sequence": {"phase_records": [
+            {
+                "phase_name": "prepare",
+                "fault_injection": False,
+                "semantic_state": setup,
+            },
+            {
+                "phase_name": "operation",
+                "fault_injection": True,
+                "semantic_state": faulted,
+                "boot_outcome": "hard_fault",
+                "fault_address": "0xDEADBEEF",
+            },
+        ]},
+    }
+    result = _control_result(faulted)
+    result.boot_outcome = "hard_fault"
     check_reference_state_atomicity(
-        _control_result({"anything": "goes"}),
-        invariant_config={"reference_state_atomicity": {"must_change": ["missing"]}},
-        result_dict={},
+        result,
+        invariant_config={"reference_state_atomicity": {"control": {
+            "fault_site": {
+                "phase": "operation",
+                "outcomes": ["hard_fault"],
+                "ranges": [{"start": 0x08012000, "end": 0x0801200F}],
+                "address_path": "crash.stacked_pc",
+            },
+        }}},
+        result_dict=result_dict,
     )
+
+
+def test_expected_fault_control_supports_address_pattern_and_top_level_row() -> None:
+    setup = {"crash": {"summary": ""}}
+    faulted = {"crash": {"summary": "hardfault pc=0x08012004 lr=0x08010001"}}
+    result_dict = {
+        "semantic_state": faulted,
+        "boot_outcome": "success",
+        "fault_address": "0x08012004",
+        "update_sequence": {"phase_records": [
+            {
+                "phase_name": "prepare",
+                "fault_injection": False,
+                "semantic_state": setup,
+            },
+            {
+                "phase_name": "operation",
+                "fault_injection": True,
+                "semantic_state": faulted,
+                "boot_outcome": "success",
+                "fault_address": "0x08012004",
+            },
+        ]},
+    }
+    check_reference_state_atomicity(
+        _control_result(faulted),
+        invariant_config={"reference_state_atomicity": {"control": {
+            "fault_site": {
+                "outcomes": ["success"],
+                "ranges": [{"start": 0x08012000, "end": 0x0801200F}],
+                "address_path": "crash.summary",
+                "address_pattern": r"pc=(0x[0-9a-fA-F]+)",
+            },
+        }}},
+        result_dict=result_dict,
+    )
+    # Without address_path, top-level control fault_site validates runtime fault_address.
+    check_reference_state_atomicity(
+        _control_result(faulted),
+        invariant_config={"reference_state_atomicity": {"control": {
+            "fault_site": {
+                "outcomes": ["success"],
+                "ranges": [{"start": 0x08012000, "end": 0x0801200F}],
+            },
+        }}},
+        result_dict=result_dict,
+    )
+    for bad_addr in ("0x08012010", "0x00000000"):
+        bad_dict = dict(result_dict, fault_address=bad_addr)
+        with pytest.raises(ValueError, match="outside the allowed ranges"):
+            check_reference_state_atomicity(
+                _control_result(faulted),
+                invariant_config={"reference_state_atomicity": {"control": {
+                    "fault_site": {
+                        "outcomes": ["success"],
+                        "ranges": [{"start": 0x08012000, "end": 0x0801200F}],
+                    },
+                }}},
+                result_dict=bad_dict,
+            )
+    bad_summary = {"crash": {"summary": "hardfault without pc"}}
+    bad_pattern_dict = {
+        **result_dict,
+        "semantic_state": bad_summary,
+    }
+    with pytest.raises(ValueError, match="did not match address_pattern"):
+        check_reference_state_atomicity(
+            _control_result(bad_summary),
+            invariant_config={"reference_state_atomicity": {"control": {
+                "fault_site": {
+                    "outcomes": ["success"],
+                    "ranges": [{"start": 0x08012000, "end": 0x0801200F}],
+                    "address_path": "crash.summary",
+                    "address_pattern": r"pc=(0x[0-9a-fA-F]+)",
+                },
+            }}},
+            result_dict=bad_pattern_dict,
+        )
+
+
+@pytest.mark.parametrize("address", [0x08012010, 0])
+def test_expected_fault_control_rejects_probe_fault_address_outside_range(address) -> None:
+    state = {"crash": {"stacked_pc": address}}
+    result_dict = {
+        "semantic_state": state,
+        "boot_outcome": "hard_fault",
+        "update_sequence": {"phase_records": [
+            {
+                "phase_name": "prepare",
+                "fault_injection": False,
+                "semantic_state": state,
+            },
+            {
+                "phase_name": "operation",
+                "fault_injection": True,
+                "semantic_state": state,
+                "boot_outcome": "hard_fault",
+                "fault_address": "0x08012004",
+            },
+        ]},
+    }
+    result = _control_result(state)
+    result.boot_outcome = "hard_fault"
+    with pytest.raises(ValueError, match="outside the allowed ranges"):
+        check_reference_state_atomicity(
+            result,
+            invariant_config={"reference_state_atomicity": {"control": {
+                "fault_site": {
+                    "phase": "operation",
+                    "outcomes": ["hard_fault"],
+                    "ranges": [{"start": 0x08012000, "end": 0x0801200F}],
+                    "address_path": "crash.stacked_pc",
+                },
+            }}},
+            result_dict=result_dict,
+        )
+
+
+@pytest.mark.parametrize(
+    "dirty_source",
+    ["first_phase", "second_phase", "cycle0", "cycle1", "final"],
+)
+def test_control_clean_state_checks_each_setup_phase_and_boot_cycle(
+    dirty_source,
+) -> None:
+    clean = {"crash_log": ""}
+    dirty = {"crash_log": "trap"}
+    final_state = dirty if dirty_source == "final" else clean
+    result_dict = {
+        "semantic_state": final_state,
+        "boot_cycles": [
+            {"cycle": 0, "semantic_state": dirty if dirty_source == "cycle0" else clean},
+            {"cycle": 1, "semantic_state": dirty if dirty_source == "cycle1" else clean},
+        ],
+        "update_sequence": {"phase_records": [
+            {
+                "phase_name": "setup",
+                "fault_injection": False,
+                "semantic_state": dirty if dirty_source == "first_phase" else clean,
+            },
+            {
+                "phase_name": "prepare",
+                "fault_injection": False,
+                "semantic_state": dirty if dirty_source == "second_phase" else clean,
+            },
+            {
+                "phase_name": "operation",
+                "fault_injection": True,
+                "semantic_state": final_state,
+            },
+        ]},
+    }
+
+    with pytest.raises(ValueError, match="crash_log"):
+        check_reference_state_atomicity(
+            _control_result(final_state),
+            invariant_config={"reference_state_atomicity": {"control": {
+                "clean_state": clean,
+            }}},
+            result_dict=result_dict,
+        )
+
+
+def test_control_clean_state_skips_declared_fault_site_setup_phase() -> None:
+    clean = {"crash_log": ""}
+    fault_state = {"crash_log": "fault: ECC"}
+    result_dict = {
+        "semantic_state": clean,
+        "update_sequence": {"phase_records": [
+            {
+                "phase_name": "setup",
+                "fault_injection": False,
+                "semantic_state": clean,
+            },
+            {
+                "phase_name": "expected_fault",
+                "fault_injection": False,
+                "semantic_state": fault_state,
+                "boot_outcome": "hard_fault",
+                "fault_address": "0x00001234",
+            },
+            {
+                "phase_name": "prepare",
+                "fault_injection": False,
+                "semantic_state": clean,
+            },
+            {
+                "phase_name": "operation",
+                "fault_injection": True,
+                "semantic_state": clean,
+            },
+        ]},
+    }
+
+    check_reference_state_atomicity(
+        _control_result(clean),
+        invariant_config={"reference_state_atomicity": {"control": {
+            "clean_state": clean,
+            "fault_site": {
+                "phase": "expected_fault",
+                "outcomes": ["hard_fault"],
+                "ranges": [{"start": 0x1200, "end": 0x12FF}],
+            },
+        }}},
+        result_dict=result_dict,
+    )
+
+
+def test_control_multi_phase_baseline_checks_every_declared_phase() -> None:
+    result_dict = {
+        "semantic_state": {"ready": True, "armed": True, "done": True},
+        "update_sequence": {"phase_records": [
+            {
+                "phase_name": "setup",
+                "fault_injection": False,
+                "semantic_state": {"ready": True, "armed": False, "done": False},
+            },
+            {
+                "phase_name": "prepare",
+                "fault_injection": False,
+                "semantic_state": {"ready": True, "armed": True, "done": False},
+            },
+            {
+                "phase_name": "operation",
+                "fault_injection": True,
+                "semantic_state": {"ready": True, "armed": True, "done": True},
+            },
+        ]},
+    }
+    config = {"control": {"baseline": [
+        {"phase": "setup", "state": {"ready": True}},
+        {"phase": "prepare", "state": {"armed": True}},
+    ]}}
+    check_reference_state_atomicity(
+        _control_result(result_dict["semantic_state"]),
+        invariant_config={"reference_state_atomicity": config},
+        result_dict=result_dict,
+    )
+
+    result_dict["update_sequence"]["phase_records"][1]["semantic_state"]["armed"] = False
+    with pytest.raises(ValueError, match=r"baseline\[1\] path 'armed'"):
+        check_reference_state_atomicity(
+            _control_result(result_dict["semantic_state"]),
+            invariant_config={"reference_state_atomicity": config},
+            result_dict=result_dict,
+        )
+
+
+@pytest.mark.parametrize(
+    ("pattern", "leaf_value"),
+    [
+        ("config.*_error", "mismatch"),
+        ("config.*_error", None),
+        ("config.alpha_error", False),
+    ],
+)
+def test_forbidden_reference_paths_reject_matching_leaves(
+    pattern, leaf_value
+) -> None:
+    state = {"config": {"alpha": 1, "alpha_error": leaf_value}}
+    result_dict = {
+        "semantic_state": state,
+        "update_sequence": {"phase_records": [{
+            "phase_name": "prepare",
+            "fault_injection": False,
+            "semantic_state": state,
+        }]},
+    }
+
+    with pytest.raises(ValueError, match="config.alpha_error"):
+        check_reference_state_atomicity(
+            _control_result(state),
+            invariant_config={"reference_state_atomicity": {
+                "forbidden_reference_paths": [pattern],
+            }},
+            result_dict=result_dict,
+        )
+
+
+def test_control_row_enforces_reference_contract_without_control_assertions() -> None:
+    with pytest.raises(ValueError, match="phase_records"):
+        check_reference_state_atomicity(
+            _control_result({"anything": "goes"}),
+            invariant_config={"reference_state_atomicity": {"must_change": ["missing"]}},
+            result_dict={},
+        )
 
 
 def test_broken_control_setup_baseline_fails_closed() -> None:
@@ -1389,6 +1752,7 @@ def test_absent_configuration_is_a_noop_and_config_is_validated() -> None:
                 "rewritten_repeat": "repeat_update_completes",
             },
             "extra_path_categories": {"commit.*_error": "rewritten"},
+            "forbidden_reference_paths": ["config.*_error"],
         }
     }
     assert _parse_invariant_config(extended) == extended
@@ -1435,12 +1799,25 @@ def test_cycle_and_control_configuration_is_validated() -> None:
         },
     }
     assert _parse_invariant_config(config) == config
+    multi_baseline = {
+        "reference_state_atomicity": {
+            "control": {
+                "baseline": [
+                    {"phase": "setup", "state": {"ready": True}},
+                    {"phase": "prepare", "state": {"armed": True}},
+                ],
+            },
+        },
+    }
+    assert _parse_invariant_config(multi_baseline) == multi_baseline
 
     bad_configs = [
         {"repeat": {"queue": "append_twice"}},
         {"first_boot_fault": {"skip_untouched": "yes"}},
         {"first_boot_fault": {"fault_record_paths": [""]}},
+        {"forbidden_reference_paths": [""]},
         {"control": {}},
+        {"control": {"baseline": []}},
         {"control": {"baseline": {"phase": "setup"}}},
         {"control": {"baseline": {
             "phase": "setup", "state": {"nested": {}},
@@ -1461,6 +1838,28 @@ def test_cycle_and_control_configuration_is_validated() -> None:
         {"control": {"fault_site": {
             "outcomes": ["hard_fault"],
             "ranges": [{"start": 0, "end": 0x100000000}],
+        }}},
+        {"control": {"fault_site": {
+            "outcomes": ["hard_fault"],
+            "ranges": [{"start": 0, "end": 1}],
+            "address_path": "",
+        }}},
+        {"control": {"fault_site": {
+            "outcomes": ["hard_fault"],
+            "ranges": [{"start": 0, "end": 1}],
+            "address_pattern": r"pc=(0x[0-9a-fA-F]+)",
+        }}},
+        {"control": {"fault_site": {
+            "outcomes": ["hard_fault"],
+            "ranges": [{"start": 0, "end": 1}],
+            "address_path": "crash.summary",
+            "address_pattern": "[",
+        }}},
+        {"control": {"fault_site": {
+            "outcomes": ["hard_fault"],
+            "ranges": [{"start": 0, "end": 1}],
+            "address_path": "crash.summary",
+            "address_pattern": r"(0x[0-9a-fA-F]+):(0x[0-9a-fA-F]+)",
         }}},
     ]
     for bad in bad_configs:
@@ -1488,6 +1887,7 @@ def test_result_annotation_supplies_the_control_final_probe_state() -> None:
         "boot_outcome": "success",
         "boot_slot": "exec",
         "semantic_state": AFTER,
+        "update_sequence": _result_dict(BEFORE)["update_sequence"],
         "signals": {},
     }
     cut = {
@@ -1506,6 +1906,8 @@ def test_result_annotation_supplies_the_control_final_probe_state() -> None:
 
     annotate_result_checks([control, cut], profile)
 
+    assert "invariant_violations" not in control
+    assert "invariant_evaluation_errors" not in control
     assert cut["pre_state"] == AFTER
     assert cut["invariant_violations"][0]["name"] == "reference_state_atomicity"
 

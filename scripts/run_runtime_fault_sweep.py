@@ -3696,11 +3696,31 @@ def annotate_update_sequence_result(result):
         # The fault phase is the final transaction in the sequence.  Its
         # semantic state is already collected by the normal result epilogue.
         if isinstance(result.get('semantic_state'), dict):
-            summary['phase_records'].append({
+            fault_record = {
                 'phase_name': str(update_sequence_fault_phase.get('name', 'fault_phase')),
                 'fault_injection': True,
                 'semantic_state': result['semantic_state'],
-            })
+            }
+            for field in (
+                'boot_outcome', 'final_boot_outcome', 'final_outcome',
+                'fault_address', 'fault_pc',
+            ):
+                if result.get(field) is not None:
+                    fault_record[field] = result[field]
+            if 'final_outcome' not in fault_record:
+                mba = result.get('multi_boot_analysis')
+                if isinstance(mba, dict) and mba.get('final_outcome') is not None:
+                    fault_record['final_outcome'] = mba['final_outcome']
+                else:
+                    cycles = result.get('boot_cycles')
+                    if (
+                        isinstance(cycles, list)
+                        and cycles
+                        and isinstance(cycles[-1], dict)
+                        and cycles[-1].get('boot_outcome') is not None
+                    ):
+                        fault_record['final_outcome'] = cycles[-1]['boot_outcome']
+            summary['phase_records'].append(fault_record)
         result['update_sequence'] = summary
     return result
 
@@ -10783,6 +10803,29 @@ def _run_clean_update_phase(phase, phase_index):
             'phase_name': phase_name,
         })
 
+    phase_fault_address = signals.get('fault_pc') if isinstance(signals, dict) else None
+    if phase_fault_address is None:
+        for _timing_container in (
+            signals.get('recovery_execution') if isinstance(signals, dict) else None,
+            status if isinstance(status, dict) else None,
+            signals if isinstance(signals, dict) else None,
+        ):
+            if not isinstance(_timing_container, dict):
+                continue
+            for _timing_key in ('fault_timing', 'phase1_fault_timing'):
+                _timing = _timing_container.get(_timing_key)
+                if isinstance(_timing, dict):
+                    _first = _timing.get('fault_first_active')
+                    if isinstance(_first, dict) and _first.get('pc') is not None:
+                        phase_fault_address = _first.get('pc')
+                        break
+            if phase_fault_address is not None:
+                break
+    if phase_fault_address is None and isinstance(signals, dict):
+        phase_fault_address = signals.get('pc')
+    if phase_fault_address is None:
+        phase_fault_address = '0x{:08X}'.format(int(pc_value) & 0xFFFFFFFF)
+
     result = {
         'phase_name': phase_name,
         'boot_outcome': boot_outcome,
@@ -10792,12 +10835,9 @@ def _run_clean_update_phase(phase, phase_index):
         'stop_reason': status.get('reason') if status is not None else None,
         'multi_boot_analysis': multi_boot_analysis,
         'semantic_state': phase_semantic_state,
-        # A non-injected expected-fault phase uses the observed stop PC as its
-        # fault site.  This is transported into phase_records for control-run
-        # validation instead of requiring fields fabricated by the host.
-        'fault_address': signals.get('pc') or '0x{:08X}'.format(
-            int(pc_value) & 0xFFFFFFFF
-        ),
+        # A non-injected expected-fault phase uses the observed fault-entry PC
+        # (when captured at exception entry) or stop PC as its fault site.
+        'fault_address': phase_fault_address,
     }
     if final_image_evidence is not None:
         result['previous_image_evidence'] = final_image_evidence
@@ -10828,14 +10868,78 @@ def _validate_update_sequence_control_fault_site(phase_name, clean_result):
     outcomes = config.get('outcomes')
     if not isinstance(outcomes, list) or not outcomes:
         raise RuntimeError('update_sequence control fault_site has no outcomes')
-    outcome = clean_result.get('boot_outcome', clean_result.get('final_outcome'))
+    outcome = clean_result.get('boot_outcome')
+    if outcome is None:
+        outcome = clean_result.get('final_outcome')
     allowed_outcomes = set(str(value).strip() for value in outcomes)
     if str(outcome or '') not in allowed_outcomes:
         raise RuntimeError(
             "update_sequence phase '{}' outcome {!r} does not match control "
             "fault_site outcomes".format(phase_name, outcome)
         )
-    raw_address = clean_result.get('fault_address')
+    address_path = config.get('address_path')
+    address_pattern = config.get('address_pattern')
+    compiled_pattern = None
+    if address_pattern is not None:
+        import re as _re
+        if address_path is None:
+            raise RuntimeError(
+                "update_sequence phase '{}' fault address_pattern requires "
+                "address_path".format(phase_name)
+            )
+        if not isinstance(address_pattern, string_types) or not address_pattern:
+            raise RuntimeError(
+                "update_sequence phase '{}' fault address_pattern is invalid".format(
+                    phase_name
+                )
+            )
+        try:
+            compiled_pattern = _re.compile(address_pattern)
+        except Exception:
+            raise RuntimeError(
+                "update_sequence phase '{}' fault address_pattern is invalid".format(
+                    phase_name
+                )
+            )
+        if compiled_pattern.groups > 1:
+            raise RuntimeError(
+                "update_sequence phase '{}' fault address_pattern must declare "
+                "at most one capture group".format(phase_name)
+            )
+    if address_path is not None:
+        if not isinstance(address_path, string_types) or not str(address_path).strip():
+            raise RuntimeError(
+                "update_sequence phase '{}' fault address_path is invalid".format(
+                    phase_name
+                )
+            )
+        path = str(address_path).strip()
+        state = clean_result.get('semantic_state')
+        raw_address = state
+        for component in path.split('.'):
+            if not isinstance(raw_address, dict) or component not in raw_address:
+                raise RuntimeError(
+                    "update_sequence phase '{}' fault address path {!r} is "
+                    "missing".format(phase_name, path)
+                )
+            raw_address = raw_address[component]
+        if compiled_pattern is not None:
+            if not isinstance(raw_address, string_types):
+                raise RuntimeError(
+                    "update_sequence phase '{}' fault address path {!r} must be "
+                    "a string for address_pattern".format(phase_name, path)
+                )
+            match = compiled_pattern.search(raw_address)
+            if match is None:
+                raise RuntimeError(
+                    "update_sequence phase '{}' fault address path {!r} did not "
+                    "match address_pattern".format(phase_name, path)
+                )
+            raw_address = (
+                match.group(1) if compiled_pattern.groups == 1 else match.group(0)
+            )
+    else:
+        raw_address = clean_result.get('fault_address')
     if (
         isinstance(raw_address, bool)
         or not isinstance(raw_address, integer_types + string_types)
@@ -19279,8 +19383,31 @@ def run_execute_fault(
             except Exception as exc:
                 log('control snapshot capture failed: {}'.format(exc))
 
+        control_fault_address = signals.get('fault_pc') if isinstance(signals, dict) else None
+        if control_fault_address is None:
+            for _timing_container in (
+                signals.get('recovery_execution') if isinstance(signals, dict) else None,
+                phase1_status if isinstance(phase1_status, dict) else None,
+                signals if isinstance(signals, dict) else None,
+            ):
+                if not isinstance(_timing_container, dict):
+                    continue
+                for _timing_key in ('fault_timing', 'phase1_fault_timing'):
+                    _timing = _timing_container.get(_timing_key)
+                    if isinstance(_timing, dict):
+                        _first = _timing.get('fault_first_active')
+                        if isinstance(_first, dict) and _first.get('pc') is not None:
+                            control_fault_address = _first.get('pc')
+                            break
+                if control_fault_address is not None:
+                    break
+        if control_fault_address is None and isinstance(signals, dict):
+            control_fault_address = signals.get('pc')
+        if control_fault_address is None:
+            control_fault_address = fmt_u32(pc_value)
         control_result = _build_fault_result(
-            fault_at, 'control', False, '0x00000000', actual_writes, signals,
+            fault_at, 'control', False, control_fault_address,
+            actual_writes, signals,
             boot_outcome=boot_outcome, boot_slot=boot_slot,
             eff_criteria=eff_criteria, p2_status=phase1_status,
             followup_label='control_followup',
