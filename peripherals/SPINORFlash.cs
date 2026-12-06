@@ -1075,6 +1075,10 @@ namespace Antmicro.Renode.Peripherals.SPI
                 return true;
             }
 
+            if(readSetTracker.Enabled && readSetTracker.Complete)
+            {
+                readSetTracker.RecordWrite(devOff, width, true);
+            }
             WriteStorageValueRaw(devOff, intendedVal, width);
             return true;
         }
@@ -1278,6 +1282,10 @@ namespace Antmicro.Renode.Peripherals.SPI
                 return;
             }
 
+            if(readSetTracker.Enabled && readSetTracker.Complete)
+            {
+                readSetTracker.RecordWrite(alignedDevOffset, actualEraseSize, false);
+            }
             if(worn)
             {
                 var data = Wear.ErasedBytes(globalOffset, actualEraseSize, EraseFill);
@@ -1466,6 +1474,22 @@ namespace Antmicro.Renode.Peripherals.SPI
 
         public PersistentReadObserver ReadObserver => readObserver;
         private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+        public PersistentReadSetTracker ReadSetTracker => readSetTracker;
+        private readonly PersistentReadSetTracker readSetTracker = new PersistentReadSetTracker();
+
+        public void BeginReadSetTracking(ICPU cpu = null)
+        {
+            readSetTracker.Begin(DeviceSize);
+            if(backingMemory != null)
+            {
+                readSetTracker.MarkIncomplete("spinor_mapped_backing_unobserved");
+            }
+        }
+
+        public void StopReadSetTracking(ICPU cpu = null)
+        {
+            readSetTracker.Stop();
+        }
 
         public void BeginFirstReadObservation(ICPU cpu = null)
         {
@@ -1480,6 +1504,10 @@ namespace Antmicro.Renode.Peripherals.SPI
 
         private void ObserveSpiRead(long devOff)
         {
+            if(readSetTracker.Enabled && readSetTracker.Complete)
+            {
+                readSetTracker.RecordRead(devOff, 1);
+            }
             if(!readObserver.Enabled || readObserver.Observed || machine == null)
             {
                 return;

@@ -461,6 +461,18 @@ namespace Antmicro.Renode.Peripherals.I2C
 
         public PersistentReadObserver ReadObserver => readObserver;
         private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+        public PersistentReadSetTracker ReadSetTracker => readSetTracker;
+        private readonly PersistentReadSetTracker readSetTracker = new PersistentReadSetTracker();
+
+        public void BeginReadSetTracking(ICPU cpu = null)
+        {
+            readSetTracker.Begin(DeviceSize);
+        }
+
+        public void StopReadSetTracking(ICPU cpu = null)
+        {
+            readSetTracker.Stop();
+        }
 
         public void BeginFirstReadObservation(ICPU cpu = null)
         {
@@ -475,6 +487,10 @@ namespace Antmicro.Renode.Peripherals.I2C
 
         private void ObserveI2cRead(long devOff)
         {
+            if(readSetTracker.Enabled && readSetTracker.Complete)
+            {
+                readSetTracker.RecordRead(devOff, 1);
+            }
             if(!readObserver.Enabled || readObserver.Observed || machine == null)
             {
                 return;
@@ -1121,6 +1137,10 @@ namespace Antmicro.Renode.Peripherals.I2C
 
         private void WriteStorageValueRaw(int offset, ulong value, int width)
         {
+            if(readSetTracker.Enabled && readSetTracker.Complete)
+            {
+                readSetTracker.RecordWrite(offset, width, false);
+            }
             for(int b = 0; b < width; b++)
             {
                 if(offset + b >= 0 && offset + b < storage.Length)

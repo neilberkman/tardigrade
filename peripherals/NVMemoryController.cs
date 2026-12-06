@@ -218,7 +218,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 LogOutOfRangeRead(offset, count);
                 return CreateErasedBytes(Math.Max(0, count));
             }
-            if(count > 0 && readObserver.Enabled && !readObserver.Observed)
+            if(count > 0 && ((readObserver.Enabled && !readObserver.Observed) || readSetTracker.Enabled))
             {
                 ObserveCpuRead(offset, count, "read", context);
             }
@@ -1340,6 +1340,10 @@ namespace Antmicro.Renode.Peripherals.Memory
 
         private void CompleteEraseSpan(long offset, int spanSize, ulong wearPc)
         {
+            if(readSetTracker.Enabled)
+            {
+                readSetTracker.RecordWrite(offset, spanSize, false);
+            }
             bool worn = Wear.Enabled && !EraseFaultFired && Wear.RecordErase(offset, spanSize, wearPc);
             if(!TrackingStarted)
             {
@@ -1654,6 +1658,10 @@ namespace Antmicro.Renode.Peripherals.Memory
 
                     var writeStart = Math.Max(offset, wordStart);
                     var writeEnd = Math.Min(offset + data.Length, wordStart + WordSize);
+                    if(readSetTracker.Enabled)
+                    {
+                        readSetTracker.RecordPartialUnitWrite(wordStart, checked((int)WordSize), writeStart, checked((int)(writeEnd - writeStart)));
+                    }
                     for(var address = writeStart; address < writeEnd; address++)
                     {
                         intendedWord[address - wordStart] = data[(int)(address - offset)];
@@ -1785,6 +1793,13 @@ namespace Antmicro.Renode.Peripherals.Memory
                     for(var i = 0L; i < WordSize; i++)
                     {
                         mergedWord[i] = storage[wordStart + i];
+                    }
+
+                    var wordWriteStart = Math.Max(offset, wordStart);
+                    var wordWriteEnd = Math.Min(offset + data.Length, wordStart + WordSize);
+                    if(readSetTracker.Enabled)
+                    {
+                        readSetTracker.RecordPartialUnitWrite(wordStart, checked((int)WordSize), wordWriteStart, checked((int)(wordWriteEnd - wordWriteStart)));
                     }
 
                     for(var i = 0; i < data.Length; i++)
@@ -1966,6 +1981,10 @@ namespace Antmicro.Renode.Peripherals.Memory
             LastFaultInjected = false;
             if(!EnforceWordWriteSemantics)
             {
+                if(readSetTracker.Enabled)
+                {
+                    readSetTracker.RecordWrite(offset, data.Length, false);
+                }
                 Array.Copy(data, 0, storage, offset, data.Length);
                 ClearUncorrectableRangeInternal(offset, data.Length);
                 return;
@@ -1978,6 +1997,12 @@ namespace Antmicro.Renode.Peripherals.Memory
             {
                 for(var wordStart = firstWordStart; wordStart <= lastWordStart; wordStart += WordSize)
                 {
+                    var wordWriteStart = Math.Max(offset, wordStart);
+                    var wordWriteEnd = Math.Min(offset + data.Length, wordStart + WordSize);
+                    if(readSetTracker.Enabled)
+                    {
+                        readSetTracker.RecordPartialUnitWrite(wordStart, checked((int)WordSize), wordWriteStart, checked((int)(wordWriteEnd - wordWriteStart)));
+                    }
                     var mergedWord = new byte[WordSize];
                     Array.Copy(storage, wordStart, mergedWord, 0, WordSize);
                     for(var i = 0; i < data.Length; i++)
@@ -2050,8 +2075,30 @@ namespace Antmicro.Renode.Peripherals.Memory
 
         public PersistentReadObserver ReadObserver => AliasTarget != null ? AliasTarget.ReadObserver : readObserver;
         private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+        public PersistentReadSetTracker ReadSetTracker => AliasTarget != null ? AliasTarget.ReadSetTracker : readSetTracker;
+        private readonly PersistentReadSetTracker readSetTracker = new PersistentReadSetTracker();
         private ulong cachedObservedBaseAddress;
         private bool cachedObservedBaseResolved;
+
+        public void BeginReadSetTracking(ICPU cpu = null)
+        {
+            if(AliasTarget != null)
+            {
+                AliasTarget.BeginReadSetTracking(cpu);
+                return;
+            }
+            readSetTracker.Begin(size);
+        }
+
+        public void StopReadSetTracking(ICPU cpu = null)
+        {
+            if(AliasTarget != null)
+            {
+                AliasTarget.StopReadSetTracking(cpu);
+                return;
+            }
+            readSetTracker.Stop();
+        }
 
         public void BeginFirstReadObservation(ICPU cpu = null)
         {
@@ -2114,11 +2161,14 @@ namespace Antmicro.Renode.Peripherals.Memory
 
         private void ObserveCpuRead(long offset, int accessSize, string operation = "read", IPeripheral context = null)
         {
-            if(!readObserver.Enabled || readObserver.Observed || machine == null || accessSize <= 0)
+            var wantFirstRead = readObserver.Enabled && !readObserver.Observed;
+            var wantReadSet = readSetTracker.Enabled && readSetTracker.Complete;
+            if((!wantFirstRead && !wantReadSet) || machine == null || accessSize <= 0)
             {
                 return;
             }
             ICPU cpu = context as ICPU;
+            bool hasBusMaster = context != null;
             if(cpu == null)
             {
                 IBusController bus = null;
@@ -2130,22 +2180,33 @@ namespace Antmicro.Renode.Peripherals.Memory
                 {
                     return;
                 }
-                if(bus == null || !bus.TryGetCurrentCPU(out cpu) || cpu == null)
+                if(bus != null && bus.TryGetCurrentCPU(out cpu) && cpu != null)
                 {
-                    return;
+                    hasBusMaster = true;
                 }
             }
-            ulong pc = 0;
-            try
+            if(!hasBusMaster)
             {
-                pc = cpu.PC.RawValue;
+                return;
             }
-            catch
+            if(wantReadSet)
             {
+                readSetTracker.RecordRead(offset, accessSize);
             }
-            var baseAddr = programAddressBase != 0 ? programAddressBase : cachedObservedBaseAddress;
-            var busAddr = baseAddr + (ulong)offset;
-            readObserver.Record(offset, busAddr, accessSize, pc, operation, cpu);
+            if(wantFirstRead && cpu != null)
+            {
+                ulong pc = 0;
+                try
+                {
+                    pc = cpu.PC.RawValue;
+                }
+                catch
+                {
+                }
+                var baseAddr = programAddressBase != 0 ? programAddressBase : cachedObservedBaseAddress;
+                var busAddr = baseAddr + (ulong)offset;
+                readObserver.Record(offset, busAddr, accessSize, pc, operation, cpu);
+            }
         }
 
         private void RecordProgramTrace(ulong index, long offset, byte[] intended,
@@ -3164,6 +3225,17 @@ namespace Antmicro.Renode.Peripherals
         }
 
         public PersistentReadObserver ReadObserver => Nvm != null ? Nvm.ReadObserver : null;
+        public PersistentReadSetTracker ReadSetTracker => Nvm != null ? Nvm.ReadSetTracker : null;
+
+        public void BeginReadSetTracking(ICPU cpu = null)
+        {
+            Nvm?.BeginReadSetTracking(cpu);
+        }
+
+        public void StopReadSetTracking(ICPU cpu = null)
+        {
+            Nvm?.StopReadSetTracking(cpu);
+        }
 
         public void BeginFirstReadObservation(ICPU cpu = null)
         {

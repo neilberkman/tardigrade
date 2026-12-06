@@ -532,6 +532,18 @@ namespace Antmicro.Renode.Peripherals.Memory
             Nvm?.StopFirstReadObservation();
         }
 
+        public PersistentReadSetTracker ReadSetTracker => Nvm != null ? Nvm.ReadSetTracker : null;
+
+        public void BeginReadSetTracking(ICPU cpu = null)
+        {
+            Nvm?.BeginReadSetTracking(cpu);
+        }
+
+        public void StopReadSetTracking(ICPU cpu = null)
+        {
+            Nvm?.StopReadSetTracking(cpu);
+        }
+
         private void ExecuteIfWriteCommand()
         {
             var isWrite = commandRegisterValue == WriteCommandValue;

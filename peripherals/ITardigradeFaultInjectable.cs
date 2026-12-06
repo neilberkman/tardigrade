@@ -436,6 +436,285 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private ulong startInstructions;
     }
 
+    // Tracks the exact set of persistent-memory bytes read (and written/erased)
+    // during a single boot for sound read-set outcome reuse. Uses dense bitsets
+    // (1 bit per byte) so recording is O(1) with zero per-access heap allocations.
+    public sealed class PersistentReadSetTracker
+    {
+        public const long MaxTrackedMemoryBytes = 64L * 1024L * 1024L;
+
+        public bool Enabled { get; private set; }
+        public bool Complete { get; private set; } = true;
+        public string IncompleteReason { get; private set; } = string.Empty;
+        public ulong TotalReads { get; private set; }
+        public ulong TotalWrites { get; private set; }
+        public long Size { get; private set; }
+        public long ReadByteCount { get; private set; }
+        public long WrittenByteCount { get; private set; }
+        // When true (e.g. non-terminal generations capturing whole-unit ProgramTrace),
+        // unwritten sibling bytes inside a partially written program unit are added
+        // to the read set because ProgramTrace records the merged whole unit.
+        // The overwritten bytes themselves are never marked as read.
+        public bool TrackPartialUnitSiblingReads { get; set; } = true;
+
+        public void Begin(long memorySize)
+        {
+            Size = memorySize;
+            Enabled = true;
+            Complete = true;
+            IncompleteReason = string.Empty;
+            TotalReads = 0;
+            TotalWrites = 0;
+            ReadByteCount = 0;
+            WrittenByteCount = 0;
+            if(memorySize <= 0)
+            {
+                readBits = null;
+                writtenBits = null;
+                MarkIncomplete("non_positive_memory_size");
+                return;
+            }
+            if(memorySize > MaxTrackedMemoryBytes)
+            {
+                readBits = null;
+                writtenBits = null;
+                MarkIncomplete("memory_size_exceeds_read_set_limit");
+                return;
+            }
+            var words = (int)((memorySize + 63L) / 64L);
+            if(readBits == null || readBits.Length != words)
+            {
+                readBits = new ulong[words];
+                writtenBits = new ulong[words];
+            }
+            else
+            {
+                Array.Clear(readBits, 0, readBits.Length);
+                Array.Clear(writtenBits, 0, writtenBits.Length);
+            }
+        }
+
+        public void Stop()
+        {
+            Enabled = false;
+        }
+
+        public void Clear()
+        {
+            Enabled = false;
+            Complete = true;
+            IncompleteReason = string.Empty;
+            TotalReads = 0;
+            TotalWrites = 0;
+            ReadByteCount = 0;
+            WrittenByteCount = 0;
+            if(readBits != null)
+            {
+                Array.Clear(readBits, 0, readBits.Length);
+            }
+            if(writtenBits != null)
+            {
+                Array.Clear(writtenBits, 0, writtenBits.Length);
+            }
+        }
+
+        public void MarkIncomplete(string reason)
+        {
+            Complete = false;
+            if(string.IsNullOrEmpty(IncompleteReason))
+            {
+                IncompleteReason = string.IsNullOrEmpty(reason) ? "incomplete_read_tracking" : reason;
+            }
+        }
+
+        public void RecordRead(long offset, int length)
+        {
+            if(!Enabled || !Complete || length <= 0 || readBits == null)
+            {
+                return;
+            }
+            long start = offset;
+            long end = offset + length;
+            if(start < 0)
+            {
+                start = 0;
+            }
+            if(end > Size)
+            {
+                end = Size;
+            }
+            if(start >= end)
+            {
+                return;
+            }
+            TotalReads++;
+            ReadByteCount += MarkBitRange(readBits, start, end);
+        }
+
+        public void RecordWrite(long offset, int length, bool readModifyWrite = false)
+        {
+            if(!Enabled || !Complete || length <= 0 || writtenBits == null)
+            {
+                return;
+            }
+            long start = offset;
+            long end = offset + length;
+            if(start < 0)
+            {
+                start = 0;
+            }
+            if(end > Size)
+            {
+                end = Size;
+            }
+            if(start >= end)
+            {
+                return;
+            }
+            TotalWrites++;
+            WrittenByteCount += MarkBitRange(writtenBits, start, end);
+            if(readModifyWrite && readBits != null)
+            {
+                ReadByteCount += MarkBitRange(readBits, start, end);
+            }
+        }
+
+        public void RecordPartialUnitWrite(long unitOffset, int unitSize, long writeStart, int writeLength)
+        {
+            if(!Enabled || !Complete || writeLength <= 0 || writtenBits == null)
+            {
+                return;
+            }
+            RecordWrite(writeStart, writeLength, false);
+            if(!TrackPartialUnitSiblingReads || unitSize <= 0)
+            {
+                return;
+            }
+            long unitEnd = unitOffset + unitSize;
+            long writeEnd = writeStart + writeLength;
+            if(writeStart > unitOffset)
+            {
+                RecordRead(unitOffset, checked((int)(writeStart - unitOffset)));
+            }
+            if(writeEnd < unitEnd)
+            {
+                RecordRead(writeEnd, checked((int)(unitEnd - writeEnd)));
+            }
+        }
+
+        public string ReadSpansToString()
+        {
+            if(!Complete || readBits == null || ReadByteCount == 0)
+            {
+                return string.Empty;
+            }
+            return FormatSpans(readBits, Size);
+        }
+
+        public string WriteSpansToString()
+        {
+            if(!Complete || writtenBits == null || WrittenByteCount == 0)
+            {
+                return string.Empty;
+            }
+            return FormatSpans(writtenBits, Size);
+        }
+
+        private static long MarkBitRange(ulong[] bits, long start, long end)
+        {
+            long added = 0;
+            long pos = start;
+            while(pos < end)
+            {
+                int wordIdx = (int)(pos >> 6);
+                int bitOffset = (int)(pos & 63L);
+                long remaining = end - pos;
+                if(bitOffset == 0 && remaining >= 64L)
+                {
+                    ulong prev = bits[wordIdx];
+                    if(prev != ulong.MaxValue)
+                    {
+                        bits[wordIdx] = ulong.MaxValue;
+                        added += 64L - PopCount(prev);
+                    }
+                    pos += 64L;
+                    continue;
+                }
+                int run = (int)Math.Min(64L - bitOffset, remaining);
+                ulong mask = run == 64 ? ulong.MaxValue : (((1UL << run) - 1UL) << bitOffset);
+                ulong before = bits[wordIdx];
+                ulong newlySet = mask & ~before;
+                if(newlySet != 0UL)
+                {
+                    bits[wordIdx] = before | mask;
+                    added += PopCount(newlySet);
+                }
+                pos += run;
+            }
+            return added;
+        }
+
+        private static long PopCount(ulong value)
+        {
+            value = value - ((value >> 1) & 0x5555555555555555UL);
+            value = (value & 0x3333333333333333UL) + ((value >> 2) & 0x3333333333333333UL);
+            return (long)((((value + (value >> 4)) & 0x0F0F0F0F0F0F0F0FUL) * 0x0101010101010101UL) >> 56);
+        }
+
+        private static string FormatSpans(ulong[] bits, long memorySize)
+        {
+            var sb = new StringBuilder();
+            long spanStart = -1;
+            int numWords = bits.Length;
+            for(int w = 0; w < numWords; w++)
+            {
+                ulong word = bits[w];
+                long baseOff = (long)w << 6;
+                long limit = Math.Min(memorySize - baseOff, 64L);
+                if(word == 0UL)
+                {
+                    if(spanStart >= 0)
+                    {
+                        sb.Append(spanStart).Append(':').Append(baseOff - spanStart).Append('\n');
+                        spanStart = -1;
+                    }
+                    continue;
+                }
+                if(limit == 64L && word == ulong.MaxValue)
+                {
+                    if(spanStart < 0)
+                    {
+                        spanStart = baseOff;
+                    }
+                    continue;
+                }
+                for(int b = 0; b < (int)limit; b++)
+                {
+                    if((word & (1UL << b)) != 0UL)
+                    {
+                        if(spanStart < 0)
+                        {
+                            spanStart = baseOff + b;
+                        }
+                    }
+                    else if(spanStart >= 0)
+                    {
+                        sb.Append(spanStart).Append(':').Append((baseOff + b) - spanStart).Append('\n');
+                        spanStart = -1;
+                    }
+                }
+            }
+            if(spanStart >= 0)
+            {
+                sb.Append(spanStart).Append(':').Append(memorySize - spanStart).Append('\n');
+            }
+            return sb.ToString();
+        }
+
+        private ulong[] readBits;
+        private ulong[] writtenBits;
+    }
+
     public interface ITardigradeFaultInjectable
     {
         IMemory Flash { get; }

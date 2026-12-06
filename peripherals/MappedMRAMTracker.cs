@@ -728,6 +728,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
 
             WriteErasedSpanRaw(offset, spanSize);
+            if(readSetTracker.Enabled)
+            {
+                readSetTracker.RecordWrite(offset, spanSize, false);
+            }
         }
 
         private void WriteErasedSpanRaw(long offset, int spanSize)
@@ -898,6 +902,54 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public PersistentReadObserver ReadObserver => readObserver;
         private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+        public PersistentReadSetTracker ReadSetTracker => readSetTracker;
+        private readonly PersistentReadSetTracker readSetTracker = new PersistentReadSetTracker();
+
+        public void BeginReadSetTracking(ICPU cpu = null)
+        {
+            readSetTracker.Begin(Size);
+            if(cpu != null)
+            {
+                ulong pc = 0;
+                try
+                {
+                    pc = cpu.PC.RawValue;
+                }
+                catch
+                {
+                    pc = 0;
+                }
+                long xipOffset;
+                if(TryResolveAddress((long)pc, out xipOffset))
+                {
+                    readSetTracker.MarkIncomplete("mapped_memory_xip_unobserved");
+                }
+            }
+            UpdateHooks();
+        }
+
+        public void StopReadSetTracking(ICPU cpu = null)
+        {
+            if(cpu != null && readSetTracker.Enabled && readSetTracker.Complete)
+            {
+                ulong pc = 0;
+                try
+                {
+                    pc = cpu.PC.RawValue;
+                }
+                catch
+                {
+                    pc = 0;
+                }
+                long xipOffset;
+                if(TryResolveAddress((long)pc, out xipOffset))
+                {
+                    readSetTracker.MarkIncomplete("mapped_memory_xip_unobserved");
+                }
+            }
+            readSetTracker.Stop();
+            UpdateHooks();
+        }
 
         public void BeginFirstReadObservation(ICPU cpu = null)
         {
@@ -934,10 +986,34 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                                     ulong virtualAddress, ulong physicalAddress,
                                     uint width, ulong value)
         {
+            if(readSetTracker.Enabled && readSetTracker.Complete)
+            {
+                long pcInMram;
+                if(TryResolveAddress((long)virtualPC, out pcInMram))
+                {
+                    readSetTracker.MarkIncomplete("mapped_memory_xip_unobserved");
+                }
+            }
             if(operation == MemoryOperation.MemoryRead
                || operation == MemoryOperation.MemoryIORead
                || operation == MemoryOperation.InsnFetch)
             {
+                if(readSetTracker.Enabled && readSetTracker.Complete)
+                {
+                    long trackOffset;
+                    if(TryResolveAddress((long)virtualAddress, out trackOffset))
+                    {
+                        if(operation == MemoryOperation.InsnFetch)
+                        {
+                            readSetTracker.MarkIncomplete("mapped_memory_xip_unobserved");
+                        }
+                        else
+                        {
+                            var trackWidth = Math.Max(1, (int)Math.Min(width == 0 ? 1u : width, (uint)sizeof(ulong)));
+                            readSetTracker.RecordRead(trackOffset, trackWidth);
+                        }
+                    }
+                }
                 if(readObserver.Enabled && !readObserver.Observed)
                 {
                     long obsOffset;
@@ -953,7 +1029,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         }
                         if(readObserver.Record(obsOffset, ProgramAddressBase + (ulong)obsOffset, obsWidth, virtualPC, obsOp, obsCpu))
                         {
-                            if(!trackingStarted && uncorrectableWords.Count == 0)
+                            if(!trackingStarted && uncorrectableWords.Count == 0 && !(readSetTracker.Enabled && readSetTracker.Complete))
                             {
                                 UpdateHooks();
                             }
@@ -1008,6 +1084,17 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
 
             var byteCount = (int)Math.Min(width, sizeof(ulong));
+            if(readSetTracker.Enabled && readSetTracker.Complete)
+            {
+                var wFirst = AlignDown(offset, ProgramUnitSize);
+                var wLast = AlignDown(offset + byteCount - 1, ProgramUnitSize);
+                for(var u = wFirst; u <= wLast; u += ProgramUnitSize)
+                {
+                    var uStart = Math.Max(offset, u);
+                    var uEnd = Math.Min(offset + byteCount, u + ProgramUnitSize);
+                    readSetTracker.RecordPartialUnitWrite(u, ProgramUnitSize, uStart, checked((int)(uEnd - uStart)));
+                }
+            }
             if(!trackingStarted)
             {
                 // Programming a marked MRAM word clears its ECC error even
@@ -1206,7 +1293,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 return;
             }
             var writeTrackingActive = trackingStarted;
-            var readObserving = readObserver.Enabled && !readObserver.Observed;
+            var readObserving = (readObserver.Enabled && !readObserver.Observed)
+                || (readSetTracker.Enabled && readSetTracker.Complete);
             var hookNeeded = writeTrackingActive || uncorrectableWords.Count > 0 || readObserving;
             var cpus = machine.GetSystemBus(this).GetCPUs()
                 .OfType<ICPUWithMemoryAccessHooks>();
