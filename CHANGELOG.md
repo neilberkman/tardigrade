@@ -18,6 +18,9 @@ The format follows [common-changelog](https://common-changelog.org/).
   losing declared crash-record evidence, and opt into fail-closed control
   baseline, clean-state, and fault-site validation. Update-sequence controls
   emit and gate real expected-fault phase outcome and address evidence.
+- Sharded corpus campaigns identify equivalent runner-local corpus paths by
+  the corpus bytes instead, while retaining semantic search settings in the
+  campaign identity and refusing delta sets built from different corpora.
 - Recovery-state breadth-first and coverage-guided searches batch completed
   prefixes across excluded operations, while preserving wall-time deadlines,
   resumable cursors, and exact shard evidence.

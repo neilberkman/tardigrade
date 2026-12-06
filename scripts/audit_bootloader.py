@@ -1873,6 +1873,13 @@ def _state_search_shard_inputs(profile, repo_root, robot_overrides=(), no_hash_b
     search = raw["fault_sweep"]["phase2_fault"]["state_search"]
     search.pop("shard_count", None)
     search.pop("shard_index", None)
+    # The corpus location is a runner-local input path. Its bytes are bound
+    # separately when the shard delta campaign is claimed, so retaining the
+    # path here would make equivalent isolated runners disagree merely because
+    # they staged the same corpus in different directories.
+    corpus = search.get("corpus")
+    if isinstance(corpus, dict):
+        corpus.pop("path", None)
     config = profile.fault_sweep.phase2_fault.state_search
     for key in ("max_new_states", "max_wall_time_s"):
         search[key] = getattr(config, key) + (previous["limits"][key] if previous else 0)
@@ -2612,6 +2619,10 @@ def _bind_chain_corpus_delta_campaign(context, profile, shard_inputs):
         for key, value in shard_inputs.items()
         if key != "firmware_sha256"
     }
+    # Bind the source corpus bytes without binding their runner-local path.
+    # This keeps independently staged copies compatible while ensuring a
+    # shard generated from a different corpus cannot enter the campaign.
+    campaign_inputs["chain_corpus_sha256"] = context["input_sha256"]
     provenance["campaign_sha256"] = json_digest(campaign_inputs)
     pending = make_delta(
         context["base"],
