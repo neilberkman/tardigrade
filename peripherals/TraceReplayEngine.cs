@@ -12,6 +12,22 @@ using Antmicro.Renode.Peripherals.Bus;
 
 namespace Antmicro.Renode.Peripherals.Memory
 {
+    public sealed class WritebackPendingEntry
+    {
+        public uint WriteIndex { get; set; }
+        public uint Offset { get; set; }
+        public uint Value { get; set; }
+        public uint Width { get; set; }
+    }
+
+    public sealed class WritebackFlushEvent
+    {
+        public uint WriteIndex { get; set; }
+        public string Trigger { get; set; }
+        public uint Address { get; set; }
+        public uint FlushedCount { get; set; }
+    }
+
     /// <summary>
     /// High-throughput native trace replay engine for runtime fault sweeps.
     ///
@@ -35,11 +51,19 @@ namespace Antmicro.Renode.Peripherals.Memory
         public override void Reset()
         {
             base.Reset();
+            ClearReplayEvidence();
+        }
+
+        private void ClearReplayEvidence()
+        {
             LastFaultEncountered = false;
             LastFaultAddress = 0;
             LastFaultWordValue = 0;
             LastWritesApplied = 0;
             LastEntriesScanned = 0;
+            LastWritebackDiscarded = 0;
+            LastWritebackPending = Array.Empty<WritebackPendingEntry>();
+            LastWritebackEvents = Array.Empty<WritebackFlushEvent>();
         }
 
         public override uint ReadDoubleWord(long offset)
@@ -70,8 +94,15 @@ namespace Antmicro.Renode.Peripherals.Memory
 
         public ulong LastEntriesScanned { get; private set; }
 
+        public ulong LastWritebackDiscarded { get; private set; }
+
+        public WritebackPendingEntry[] LastWritebackPending { get; private set; }
+
+        public WritebackFlushEvent[] LastWritebackEvents { get; private set; }
+
         public ulong Replay(string writeTracePath, ulong faultAtExclusive)
         {
+            ClearReplayEvidence();
             var writes = LoadWriteTrace(writeTracePath);
             return ReplayCore(
                 writes,
@@ -90,6 +121,7 @@ namespace Antmicro.Renode.Peripherals.Memory
             uint pageSize,
             byte eraseFill)
         {
+            ClearReplayEvidence();
             if(pageSize == 0)
             {
                 throw new ArgumentException("pageSize must be > 0", nameof(pageSize));
@@ -115,6 +147,7 @@ namespace Antmicro.Renode.Peripherals.Memory
             int writeFaultMode,
             uint corruptionSeed)
         {
+            ClearReplayEvidence();
             if(pageSize == 0)
             {
                 throw new ArgumentException("pageSize must be > 0", nameof(pageSize));
@@ -142,6 +175,7 @@ namespace Antmicro.Renode.Peripherals.Memory
             int writeFaultMode,
             uint corruptionSeed)
         {
+            ClearReplayEvidence();
             if(pageSize == 0)
             {
                 throw new ArgumentException("pageSize must be > 0", nameof(pageSize));
@@ -159,6 +193,314 @@ namespace Antmicro.Renode.Peripherals.Memory
                 writeFaultMode: writeFaultMode,
                 corruptionSeed: corruptionSeed
             );
+        }
+
+        /// <summary>
+        /// Replay the durable prefix of a fixed-width write trace through a
+        /// volatile FIFO write-back buffer. The write at faultAtExclusive is
+        /// observed as the interrupted operation but is not buffered or
+        /// applied. Pending writes are retained in LastWritebackPending for
+        /// diagnostics and discarded from the durable target image.
+        /// </summary>
+        public ulong ReplayWriteback(
+            string writeTracePath,
+            string eraseTracePath,
+            ulong faultAtExclusive,
+            uint pageSize,
+            byte eraseFill,
+            ulong capacity,
+            bool eraseFlushesDomain,
+            uint[] barrierAddresses,
+            bool recordEvents)
+        {
+            // Failed validation must not leave evidence from an earlier replay.
+            ClearReplayEvidence();
+            if(faultAtExclusive == 0)
+            {
+                throw new ArgumentException("faultAtExclusive must be >= 1", nameof(faultAtExclusive));
+            }
+            if(pageSize == 0)
+            {
+                throw new ArgumentException("pageSize must be > 0", nameof(pageSize));
+            }
+            if(capacity > int.MaxValue)
+            {
+                throw new ArgumentException("capacity is too large", nameof(capacity));
+            }
+
+            var writes = LoadWriteTrace(writeTracePath);
+            if(writes.Length == 0)
+            {
+                throw new InvalidDataException("write-back replay requires a non-empty write trace");
+            }
+            var erases = LoadEraseTrace(eraseTracePath);
+            ResolveTargetAccessors();
+            ValidateWritebackInputs(writes, erases, pageSize);
+
+            // Equal-position erases use the same deterministic tuple ordering
+            // as the Python oracle: writes-at, offset, then size.
+            erases = (EraseEntry[])erases.Clone();
+            Array.Sort(erases, CompareEraseEntries);
+
+            var barriers = new HashSet<uint>(barrierAddresses ?? Array.Empty<uint>());
+            var pending = new Queue<WriteEntry>();
+            var events = recordEvents ? new List<WritebackFlushEvent>() : null;
+            var eraseIndex = 0;
+
+            try
+            {
+                for(var writeIndex = 0; writeIndex < writes.Length; writeIndex++)
+                {
+                    var write = writes[writeIndex];
+                    // Match the Python oracle: a sparse trace entry beyond the
+                    // selected boundary cannot cause intervening erases to run.
+                    if(write.WriteIndex > faultAtExclusive)
+                    {
+                        break;
+                    }
+                    while(eraseIndex < erases.Length && erases[eraseIndex].WritesAt < write.WriteIndex)
+                    {
+                        ApplyWritebackErase(
+                            pending,
+                            erases[eraseIndex],
+                            pageSize,
+                            eraseFill,
+                            eraseFlushesDomain,
+                            events
+                        );
+                        eraseIndex++;
+                    }
+
+                    if(write.WriteIndex == faultAtExclusive)
+                    {
+                        LastFaultEncountered = true;
+                        LastFaultAddress = TargetBaseAddress + write.Offset;
+                        break;
+                    }
+
+                    pending.Enqueue(write);
+                    LastEntriesScanned++;
+                    var address = TargetBaseAddress + write.Offset;
+                    if(barriers.Contains(address))
+                    {
+                        FlushWritebackPending(
+                            pending, events, write.WriteIndex, "address", address
+                        );
+                    }
+                    else
+                    {
+                        while((ulong)pending.Count > capacity)
+                        {
+                            var committed = pending.Dequeue();
+                            WriteWord(committed.Offset, committed.Value);
+                            LastWritesApplied++;
+                            RecordWritebackEvent(
+                                events,
+                                committed.WriteIndex,
+                                "capacity",
+                                TargetBaseAddress + committed.Offset,
+                                1
+                            );
+                        }
+                    }
+                }
+
+                while(eraseIndex < erases.Length && erases[eraseIndex].WritesAt < faultAtExclusive)
+                {
+                    ApplyWritebackErase(
+                        pending,
+                        erases[eraseIndex],
+                        pageSize,
+                        eraseFill,
+                        eraseFlushesDomain,
+                        events
+                    );
+                    eraseIndex++;
+                }
+
+                LastWritebackPending = recordEvents
+                    ? PendingEvidence(pending)
+                    : Array.Empty<WritebackPendingEntry>();
+                LastWritebackDiscarded = (ulong)pending.Count;
+                LastWritebackEvents = events == null
+                    ? Array.Empty<WritebackFlushEvent>()
+                    : events.ToArray();
+                return LastWritesApplied;
+            }
+            catch
+            {
+                // A target write can still fail after validation. Never expose
+                // partial evidence or permit the runtime to treat it as a
+                // successful replay; the caller must fail closed.
+                ClearReplayEvidence();
+                throw;
+            }
+        }
+
+        private void ValidateWritebackInputs(
+            WriteEntry[] writes, EraseEntry[] erases, uint pageSize)
+        {
+            var knownSize = Target as IKnownSize;
+            var targetSize = knownSize == null ? -1L : knownSize.Size;
+            uint previousWriteIndex = 0;
+            for(var index = 0; index < writes.Length; index++)
+            {
+                var write = writes[index];
+                if(index > 0 && write.WriteIndex <= previousWriteIndex)
+                {
+                    throw new InvalidDataException("write trace indices must be strictly increasing");
+                }
+                if((write.Offset & 0x3U) != 0)
+                {
+                    throw new InvalidDataException("native write-back replay requires aligned four-byte writes");
+                }
+                if(targetSize >= 0 && (ulong)write.Offset + 4UL > (ulong)targetSize)
+                {
+                    throw new InvalidDataException("write trace entry is outside the replay target");
+                }
+                if((ulong)TargetBaseAddress + write.Offset > uint.MaxValue)
+                {
+                    throw new InvalidDataException("write trace address is outside uint32");
+                }
+                previousWriteIndex = write.WriteIndex;
+            }
+
+            uint previousWritesAt = 0;
+            for(var index = 0; index < erases.Length; index++)
+            {
+                var erase = erases[index];
+                if(index > 0 && erase.WritesAt < previousWritesAt)
+                {
+                    throw new InvalidDataException("erase trace writes-at positions must be monotonic");
+                }
+                var eraseSize = erase.EraseSize > 0 ? erase.EraseSize : pageSize;
+                if(targetSize >= 0 &&
+                    (ulong)erase.Offset + eraseSize > (ulong)targetSize)
+                {
+                    throw new InvalidDataException("erase trace entry is outside the replay target");
+                }
+                if((ulong)TargetBaseAddress + erase.Offset > uint.MaxValue)
+                {
+                    throw new InvalidDataException("erase trace address is outside uint32");
+                }
+                previousWritesAt = erase.WritesAt;
+            }
+        }
+
+        private static int CompareEraseEntries(EraseEntry left, EraseEntry right)
+        {
+            var result = left.WritesAt.CompareTo(right.WritesAt);
+            if(result != 0)
+            {
+                return result;
+            }
+            result = left.Offset.CompareTo(right.Offset);
+            return result != 0 ? result : left.EraseSize.CompareTo(right.EraseSize);
+        }
+
+        private void ApplyWritebackErase(
+            Queue<WriteEntry> pending,
+            EraseEntry erase,
+            uint pageSize,
+            byte eraseFill,
+            bool eraseFlushesDomain,
+            List<WritebackFlushEvent> events)
+        {
+            var eraseSize = erase.EraseSize > 0 ? erase.EraseSize : pageSize;
+            if(eraseFlushesDomain && pending.Count > 0)
+            {
+                FlushWritebackPending(
+                    pending,
+                    events,
+                    erase.WritesAt,
+                    "erase_flush",
+                    TargetBaseAddress + erase.Offset
+                );
+            }
+            else
+            {
+                DiscardWritebackOverlapping(pending, erase.Offset, eraseSize);
+            }
+            ErasePage(erase.Offset, eraseSize, eraseFill);
+        }
+
+        private void FlushWritebackPending(
+            Queue<WriteEntry> pending,
+            List<WritebackFlushEvent> events,
+            uint writeIndex,
+            string trigger,
+            uint address)
+        {
+            var count = pending.Count;
+            while(pending.Count > 0)
+            {
+                var write = pending.Dequeue();
+                WriteWord(write.Offset, write.Value);
+                LastWritesApplied++;
+            }
+            if(count > 0)
+            {
+                RecordWritebackEvent(
+                    events, writeIndex, trigger, address, checked((uint)count)
+                );
+            }
+        }
+
+        private static void DiscardWritebackOverlapping(
+            Queue<WriteEntry> pending,
+            uint eraseOffset,
+            uint eraseSize)
+        {
+            var count = pending.Count;
+            var eraseStart = (ulong)eraseOffset;
+            var eraseEnd = eraseStart + eraseSize;
+            for(var index = 0; index < count; index++)
+            {
+                var write = pending.Dequeue();
+                var writeStart = (ulong)write.Offset;
+                var writeEnd = writeStart + 4UL;
+                if(!(writeStart < eraseEnd && eraseStart < writeEnd))
+                {
+                    pending.Enqueue(write);
+                }
+            }
+        }
+
+        private static void RecordWritebackEvent(
+            List<WritebackFlushEvent> events,
+            uint writeIndex,
+            string trigger,
+            uint address,
+            uint flushedCount)
+        {
+            if(events == null)
+            {
+                return;
+            }
+            events.Add(new WritebackFlushEvent
+            {
+                WriteIndex = writeIndex,
+                Trigger = trigger,
+                Address = address,
+                FlushedCount = flushedCount,
+            });
+        }
+
+        private static WritebackPendingEntry[] PendingEvidence(Queue<WriteEntry> pending)
+        {
+            var entries = pending.ToArray();
+            var result = new WritebackPendingEntry[entries.Length];
+            for(var index = 0; index < entries.Length; index++)
+            {
+                result[index] = new WritebackPendingEntry
+                {
+                    WriteIndex = entries[index].WriteIndex,
+                    Offset = entries[index].Offset,
+                    Value = entries[index].Value,
+                    Width = 4,
+                };
+            }
+            return result;
         }
 
         private ulong ReplayCore(

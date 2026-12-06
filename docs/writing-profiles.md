@@ -2011,8 +2011,14 @@ three-column traces are accepted only from backends that separately declare a
 fixed archived-trace width. Width-bearing CSV traces support 1-, 2-, 4-, and
 8-byte events; the fixed-width native binary replay path rejects any trace
 containing another width and valid such traces use the width-aware Python
-replay. Malformed or provenance-invalid traces are rejected during preflight,
-not passed to a fallback. The bundled CFI, nRF52, STM32F4, STM32H7, and AN521
+replay. Fixed-width, aligned 4-byte traces from fast-flash backends use the
+native replay engine for FIFO capacity eviction, address barriers, and erase
+interaction after the CSV and binary traces have been proven identical.
+Unsupported models retain the Python replay path; a native failure after
+mutation begins is reported as infrastructure failure and is never retried
+against the partially rebuilt image. Malformed or provenance-invalid traces
+are rejected during preflight, not passed to a fallback. The bundled CFI,
+nRF52, STM32F4, STM32H7, and AN521
 trace exporters now identify a write width for every new program event. External
 width-bearing traces remain supported. Writeback replay also refuses any
 backend that explicitly declares `PerWriteAccurate=false`: address-difference

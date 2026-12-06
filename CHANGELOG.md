@@ -200,6 +200,11 @@ The format follows [common-changelog](https://common-changelog.org/).
 - Writeback reconstruction uses constant-time FIFO eviction, and an active
   immutable calibration trace is width-validated once instead of being scanned
   and copied again for every fault point.
+- Fixed-width fast-flash writeback reconstruction replays FIFO eviction,
+  barriers, and erases in the native engine after exact CSV/binary provenance
+  validation. Mixed-width and unsupported traces retain the Python path, while
+  native failures abort the point as infrastructure errors without retrying a
+  partially rebuilt image.
 - Self-test CI uses fresh per-profile timings to keep five shards within one
   default profile cost of each other, records elapsed seconds in each result,
   and avoids running CI and action validation twice for pull-request branch

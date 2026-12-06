@@ -87,6 +87,10 @@ from stimulus import StimulusAPI
 from chain_corpus_command import validate_chain_corpus_symbol_command
 
 
+class NativeWritebackReplayError(RuntimeError):
+    """The C# write-back engine failed after replay invocation began."""
+
+
 def _try_disable_backend_fast_path(periph):
     """Generic remediation: ask a backend to disable a direct/fast
     mapping that bypasses its read hook. Returns True if a remediation
@@ -5660,6 +5664,34 @@ def _writeback_trace_validation_result(fault_at, fault_type, reason):
     }
 
 
+def _native_writeback_replay_failure_result(fault_at, fault_type, reason):
+    """Return an infrastructure row without booting a partly replayed image."""
+    message = 'native write-back replay failed: {}'.format(reason)
+    return {
+        'fault_at': fault_at,
+        'fault_requested': fault_at,
+        'fault_type': fault_type,
+        'fault_injected': False,
+        'fault_address': '0x00000000',
+        'boot_outcome': 'infra_error',
+        'boot_slot': None,
+        'fault_class': 'infrastructure_error',
+        'actual_writes': 0,
+        'signals': {
+            'trace_replay_mode': 'native_writeback_failed',
+            'writeback_reconstruction': 'native_replay_failed',
+        },
+        'durability_model': 'writeback',
+        'writeback_snapshot_reconstruction': {
+            'status': 'disabled',
+            'reason': message,
+        },
+        'infrastructure_error': True,
+        'error_kind': 'native_writeback_replay',
+        'error': message,
+    }
+
+
 def writeback_simulate_buffer(trace_data, erase_trace, fault_at, flash_base_addr, page_size, record_events=False):
     # Simulate the writeback buffer over a trace to compute dirty state at
     # fault_at.  Returns (committed_indices, uncommitted_buffer, events).
@@ -5792,8 +5824,6 @@ def writeback_apply_to_trace_snapshot(flash_ref, trace_data, erase_trace, fault_
     _writeback_snapshot_reconstruction_status = {
         'status': 'trace_replay', 'reason': 'committed_events_replayed_directly'
     }
-    import System
-
     try:
         trace_events = _validated_writeback_trace(trace_data)
     except Exception as exc:
@@ -5817,6 +5847,17 @@ def writeback_apply_to_trace_snapshot(flash_ref, trace_data, erase_trace, fault_
         }
         return 0, False, 0, 0
     pending_erases.sort()
+
+    native_result = _native_writeback_replay(fault_at, page_size)
+    if native_result is not None:
+        return (
+            native_result['writes_applied'],
+            native_result['fault_injected'],
+            native_result['fault_address'],
+            native_result['discarded'],
+        )
+
+    import System
     erase_idx = [0]  # mutable container to allow mutation from helper scope
 
     # Buffer of (write_index, flash_offset, value, width) for uncommitted
@@ -22020,6 +22061,7 @@ _validated_trace_data_loaded = None
 erase_trace_loaded = None
 trace_replay_engine = None
 trace_replay_engine_attempted = False
+_native_writeback_replay_eligibility = None
 tracking_base_state_loaded = None
 
 
@@ -23078,6 +23120,100 @@ def _native_erase_trace_is_safe():
         raise ValueError('native erase trace binary does not match its CSV companion')
 
 
+def _native_writeback_replay_capability():
+    """Return whether the fixed-width C# write-back replay is safe to use.
+
+    The CSV remains the authoritative provenance.  Binary equivalence and
+    engine capability are checked once per runtime process, before any replay
+    mutation.  Every unsupported case retains the width-aware Python path.
+    """
+    global _native_writeback_replay_eligibility
+    cached = _native_writeback_replay_eligibility
+    if cached is not None:
+        return cached
+
+    def refuse(reason):
+        global _native_writeback_replay_eligibility
+        result = (False, str(reason))
+        _native_writeback_replay_eligibility = result
+        return result
+
+    if backend.get('kind') != 'fast':
+        return refuse('backend is not fixed-width fast flash')
+    if globals().get('torn_word_explicit', False):
+        return refuse('explicit torn-word replay remains on the Python path')
+    try:
+        capacity = int(writeback_capacity())
+    except Exception as exc:
+        return refuse('invalid write-back capacity: {}'.format(exc))
+    if capacity < 0 or capacity > 0x7FFFFFFF:
+        return refuse('write-back capacity is outside native bounds')
+    if not trace_file_bin_path or not os.path.isfile(trace_file_bin_path):
+        return refuse('fixed-width binary write trace is unavailable')
+    if erase_trace_file_path and (
+            not erase_trace_file_bin_path
+            or not os.path.isfile(erase_trace_file_bin_path)):
+        return refuse('binary erase trace is unavailable')
+    try:
+        for address in _writeback_barriers:
+            value = int(address)
+            if value < 0 or value > 0xFFFFFFFF:
+                raise ValueError('barrier address is outside uint32')
+        _native_write_trace_is_safe()
+        if erase_trace_file_path:
+            _native_erase_trace_is_safe()
+    except Exception as exc:
+        return refuse('native trace provenance rejected: {}'.format(exc))
+
+    engine = ensure_trace_replay_engine()
+    if engine is None or not hasattr(engine, 'ReplayWriteback'):
+        return refuse('TraceReplayEngine has no write-back replay API')
+    result = (True, '')
+    _native_writeback_replay_eligibility = result
+    return result
+
+
+def _native_writeback_replay(fault_at, page_size):
+    """Apply one eligible write-back cut natively, or return None pre-mutation."""
+    if int(fault_at) < 0:
+        return None
+    eligible, reason = _native_writeback_replay_capability()
+    if not eligible:
+        if int(fault_at) % 50 == 0:
+            log('writeback: native replay unavailable ({})'.format(reason))
+        return None
+
+    import System
+    barrier_values = sorted(set(int(value) for value in _writeback_barriers))
+    barrier_array = System.Array.CreateInstance(System.UInt32, len(barrier_values))
+    for index, value in enumerate(barrier_values):
+        barrier_array[index] = value
+
+    engine = ensure_trace_replay_engine()
+    # Classify and abort every failure after invocation begins: the target may
+    # be partly mutated, so the caller must never fall back to Python replay.
+    try:
+        writes_applied = int(engine.ReplayWriteback(
+            trace_file_bin_path,
+            erase_trace_file_bin_path if erase_trace_file_path else '',
+            int(fault_at) + 1,
+            int(page_size),
+            int(_runtime_erase_fill_byte()),
+            int(writeback_capacity()),
+            bool(writeback_erase_flushes),
+            barrier_array,
+            False,
+        ))
+        return {
+            'writes_applied': writes_applied,
+            'fault_injected': bool(engine.LastFaultEncountered),
+            'fault_address': int(engine.LastFaultAddress),
+            'discarded': int(engine.LastWritebackDiscarded),
+        }
+    except Exception as exc:
+        raise NativeWritebackReplayError(str(exc))
+
+
 def decode_multi_fault_stages_local(encoded):
     # 'mf:<fault_at>[@<code>]:...' -> ([fault_at, ...], [code, ...]).
     # A stage without '@<code>' is power loss.
@@ -23971,10 +24107,16 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
                 "fault_sweep.mram_torn_word 'uncorrectable' is not supported in writeback trace replay"
             )
         # Writeback mode: only committed writes go to flash.
-        writes_applied, fault_injected, fault_address, _wb_discarded = \
-            writeback_apply_to_trace_snapshot(
+        try:
+            writes_applied, fault_injected, fault_address, _wb_discarded = (
+                writeback_apply_to_trace_snapshot(
                 flash_ref, trace_data_loaded, erase_trace_loaded,
                 fault_at, flash_base_addr, page_size,
+                )
+            )
+        except NativeWritebackReplayError as exc:
+            return _native_writeback_replay_failure_result(
+                fault_at, fault_type, str(exc)
             )
         if torn_word_explicit and backend['kind'] != 'mram':
             import System
