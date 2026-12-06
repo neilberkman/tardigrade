@@ -390,6 +390,14 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Exported standalone reproducer bundles now record per-cycle
+  `signals.uncorrectable_read` (`read_observed`, `word_addresses`, clearing the
+  read log between boot cycles) and `signals.uncorrectable_words_at_fault` in
+  `reproduce_recovery.py`, preserve the row's cut address in bundle inputs, and
+  recompute `_annotate_uncorrectable_cut_word()` in `repro_bundle_checks.py` to
+  verify `uncorrectable_read_of_cut_word` presence, `finding_address`, and
+  per-cycle attribution against the report row (or list it in
+  `unchecked_failures` when read-address logging is unavailable).
 - `reference_state_atomicity` `repeat: append_once` now reports only the cut
   violation when an unreadable or unexpected cut cycle is followed by a valid
   repeat progression consistent with 0 or 1 cut applications

@@ -2922,6 +2922,179 @@ def _live_marked_offsets(target, method_name, fallback_offsets):
     return sorted(set(offsets))
 
 
+def _parse_uncorrectable_words_table(raw_text, bus_base=0):
+    entries = []
+    if not raw_text:
+        return entries
+    for raw_line in str(raw_text).splitlines():
+        line = raw_line.strip()
+        if not line or ':' not in line:
+            continue
+        parts = line.split(':', 1)
+        try:
+            offset = int(parts[0], 0)
+            addr_val = int(parts[1], 0)
+            if addr_val == offset and bus_base:
+                addr_val = int(bus_base) + offset
+            entries.append({
+                'offset': offset,
+                'address': _fmt_u32(addr_val),
+                'address_int': addr_val,
+            })
+        except Exception:
+            continue
+    return entries
+
+
+def _parse_uncorrectable_reads_table(raw_text, bus_base=0):
+    entries = []
+    if not raw_text:
+        return entries
+    for raw_line in str(raw_text).splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(':')
+        if len(parts) < 6:
+            continue
+        try:
+            word_offset = int(parts[1], 0)
+            word_addr = int(parts[2], 0)
+            access_addr = int(parts[3], 0)
+            width = int(parts[4], 0)
+            pc = int(parts[5], 0)
+            if word_addr == word_offset and bus_base:
+                word_addr = int(bus_base) + word_offset
+            if access_addr < int(bus_base) and bus_base:
+                access_addr = int(bus_base) + access_addr
+            entries.append({
+                'index': int(parts[0], 0),
+                'word_offset': word_offset,
+                'word_address': _fmt_u32(word_addr),
+                'access_address': _fmt_u32(access_addr),
+                'width': width,
+                'pc': _fmt_u32(pc),
+            })
+        except Exception:
+            continue
+    return entries
+
+
+def _snapshot_uncorrectable_addresses(target, bus_base=0, fallback_words=None):
+    live_target = target
+    if live_target is not None and not hasattr(live_target, 'UncorrectableWordsToString'):
+        live_target = getattr(live_target, 'Nvm', None)
+    if live_target is not None and hasattr(live_target, 'UncorrectableWordsToString'):
+        try:
+            raw_text = live_target.UncorrectableWordsToString()
+        except Exception:
+            raw_text = ''
+        return [
+            entry['address']
+            for entry in _parse_uncorrectable_words_table(raw_text, bus_base=bus_base)
+        ]
+    return list(fallback_words or ())
+
+
+def _collect_uncorrectable_read_observation(
+    target, bus_base, boot_outcome, stop_reason, marked_at_fault
+):
+    live_target = target
+    if live_target is not None and not hasattr(live_target, 'UncorrectableReadsToString'):
+        live_target = getattr(live_target, 'Nvm', None)
+    if (
+        live_target is None
+        or not hasattr(live_target, 'UncorrectableReadsToString')
+        or not hasattr(live_target, 'UncorrectableReadCount')
+    ):
+        return False, None
+    try:
+        read_count = int(getattr(live_target, 'UncorrectableReadCount', 0) or 0)
+    except Exception:
+        read_count = 0
+    try:
+        raw_reads = live_target.UncorrectableReadsToString()
+    except Exception:
+        raw_reads = ''
+    reads = _parse_uncorrectable_reads_table(raw_reads, bus_base=bus_base)
+    remaining_words = _snapshot_uncorrectable_addresses(live_target, bus_base=bus_base)
+    marked_list = list(marked_at_fault or ())
+    if read_count <= 0 and not reads:
+        return True, {
+            'read_observed': False,
+            'read_count': 0,
+            'word_address': None,
+            'word_addresses': [],
+            'reads': [],
+            'remaining_marked_words': remaining_words,
+            'cleared_by_recovery': False,
+        }
+    word_addresses = []
+    for entry in reads:
+        waddr = entry.get('word_address')
+        if waddr and waddr not in word_addresses:
+            word_addresses.append(waddr)
+    if not word_addresses:
+        last_word = int(getattr(live_target, 'LastUncorrectableReadWordAddress', 0) or 0)
+        if last_word:
+            word_addresses.append(_fmt_u32(last_word))
+        elif marked_list:
+            word_addresses.append(marked_list[0])
+    outcome_norm = str(boot_outcome or '').strip().lower()
+    reason_norm = str(stop_reason or '').strip().lower()
+    if outcome_norm == 'success':
+        disposition = 'recovered'
+    elif outcome_norm in ('hard_fault', 'bus_fault'):
+        disposition = 'faulted'
+    elif outcome_norm in ('no_boot', 'timeout') or any(
+        tok in reason_norm for tok in ('stall', 'timeout', 'budget', 'no_progress', 'no_boot')
+    ):
+        disposition = 'stalled'
+    else:
+        disposition = 'failed'
+    cleared_by_recovery = bool(
+        word_addresses and all(addr not in remaining_words for addr in word_addresses)
+    )
+    return True, {
+        'read_observed': True,
+        'read_count': max(read_count, len(reads)),
+        'word_address': word_addresses[0] if word_addresses else None,
+        'word_addresses': word_addresses,
+        'reads': [
+            {
+                'word_address': entry['word_address'],
+                'access_address': entry['access_address'],
+                'width': entry['width'],
+                'pc': entry['pc'],
+            }
+            for entry in reads[:16]
+        ],
+        'outcome': disposition,
+        'handled': disposition == 'recovered',
+        'remaining_marked_words': remaining_words,
+        'cleared_by_recovery': cleared_by_recovery,
+    }
+
+
+def _attach_uncorrectable_read_signals(
+    signals_dict, target, bus_base, boot_outcome, stop_reason, marked_at_fault,
+    torn_word_mode=None,
+):
+    marked_list = list(marked_at_fault or ())
+    remaining = _snapshot_uncorrectable_addresses(target, bus_base=bus_base)
+    if marked_list:
+        signals_dict['uncorrectable_words_at_fault'] = marked_list
+        signals_dict['uncorrectable_words_remaining'] = remaining
+        if torn_word_mode:
+            signals_dict['mram_torn_word_mode'] = torn_word_mode
+    logging_available, obs = _collect_uncorrectable_read_observation(
+        target, bus_base, boot_outcome, stop_reason, marked_list
+    )
+    if obs is not None and (obs.get('read_observed') or marked_list):
+        signals_dict['uncorrectable_read'] = obs
+    return logging_available
+
+
 class ProbeMemory(object):
     """CPU-independent reads and model metadata for bundle state probes."""
     def __init__(self, bus, backend_dev, backend_kind, nvm_base, nvm_size, pstate):
@@ -3356,6 +3529,9 @@ def run_standalone_reproducer():
             mram_target.MarkWordUncorrectable(int(off))
         if hasattr(mram_target, 'ClearUncorrectableReadLog'):
             mram_target.ClearUncorrectableReadLog()
+    cycle0_marked_at_fault = _snapshot_uncorrectable_addresses(
+        mram_target, nvm_base, pstate.get('uncorrectable_words')
+    )
 
     probe_helpers = _probe_memory_context(
         bus, backend_dev, backend_kind, nvm_base, nvm_size, pstate
@@ -3905,7 +4081,17 @@ def run_standalone_reproducer():
     if matched_image is not None:
         check_signals['matched_image'] = matched_image
         check_signals['matched_allowed_image'] = matched_image
+    cycle0_read_logging_available = _attach_uncorrectable_read_signals(
+        check_signals,
+        mram_target,
+        nvm_base,
+        observed_outcome,
+        stop_reason,
+        cycle0_marked_at_fault,
+        torn_word_mode=pstate.get('mram_torn_word'),
+    )
     result_payload['signals'] = check_signals
+    result_payload['uncorrectable_read_logging_available'] = bool(cycle0_read_logging_available)
     try:
         probe_state = _collect_probe_state(
             meta, cwd, bus, 'post_boot', observed_outcome, boot_slot, check_signals,
@@ -3929,6 +4115,7 @@ def run_standalone_reproducer():
         'stop_reason': stop_reason,
         'success_checks': check_results,
         'failed_memory_checks': failed_mem_checks,
+        'signals': dict(check_signals),
         'semantic_state': result_payload.get('semantic_state'),
         'stimulus': first_cycle_events,
         'stimulus_event_bounds': {
@@ -4006,8 +4193,17 @@ def run_standalone_reproducer():
                     mram_target.ClearUncorrectableWords()
                 for marked_offset in live_uncorrectable_offsets:
                     mram_target.MarkWordUncorrectable(int(marked_offset))
+                if hasattr(mram_target, 'ClearUncorrectableReadLog'):
+                    mram_target.ClearUncorrectableReadLog()
         finally:
             stimulus.release_delivery()
+        cycle_marked_at_fault = _snapshot_uncorrectable_addresses(
+            mram_target,
+            nvm_base,
+            [_fmt_u32(nvm_base + int(off)) for off in live_uncorrectable_offsets]
+            if live_uncorrectable_offsets
+            else pstate.get('uncorrectable_words'),
+        )
 
         next_sp = _as_int(bus.ReadDoubleWord(boot_entry))
         next_pc = _as_int(bus.ReadDoubleWord(boot_entry + 4))
@@ -4136,6 +4332,15 @@ def run_standalone_reproducer():
         if cycle_image is not None:
             cycle_signals['matched_image'] = cycle_image
             cycle_signals['matched_allowed_image'] = cycle_image
+        _attach_uncorrectable_read_signals(
+            cycle_signals,
+            mram_target,
+            nvm_base,
+            cycle_outcome,
+            local_stop,
+            cycle_marked_at_fault,
+            torn_word_mode=pstate.get('mram_torn_word'),
+        )
         cycle_state = None
         try:
             cycle_state = _collect_probe_state(
@@ -4677,6 +4882,8 @@ def _readme_check_lines(bundle_checks: BundleChecks | None) -> list[str]:
     if config.get("check_semantic_observations"):
         evaluated.append("state probe contract")
     evaluated.append("memory checks")
+    if config.get("check_uncorrectable_cut_word"):
+        evaluated.append("uncorrectable cut-word read attribution")
     lines.extend(["Evaluated: " + ", ".join(evaluated) + ".", ""])
     for item in config.get("skipped_checks") or ():
         lines.append(f"- Not evaluated: {item.get('check')} ({item.get('reason')})")

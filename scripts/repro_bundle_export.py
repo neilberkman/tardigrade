@@ -415,6 +415,97 @@ def _json_safe(value: Any) -> Any:
     return json.loads(json.dumps(value, default=str))
 
 
+def _platform_supports_uncorrectable_read_log(
+    profile: Any, repo_root: Path
+) -> bool:
+    """Return True when the profile's platform includes uncorrectable read logging."""
+    platform = getattr(profile, "platform", None)
+    if not platform or not hasattr(profile, "resolve_path"):
+        return False
+    try:
+        main_repl = Path(profile.resolve_path(repo_root, platform)).resolve()
+    except Exception:
+        return False
+    if not main_repl.is_file():
+        return False
+
+    from peripheral_sources import (
+        PeripheralSourceError,
+        PeripheralSources,
+        platform_description_files,
+        referenced_identifiers,
+        resolve_platform_peripherals,
+    )
+
+    try:
+        repl_files = platform_description_files(main_repl, repo_root)
+    except Exception:
+        return False
+    combined_repl_text = [
+        repl.read_text(encoding="utf-8", errors="ignore") for repl in repl_files
+    ]
+    script_types: List[str] = []
+    if getattr(profile, "otp_peripheral", None):
+        script_types.append("OTPMemory")
+    if getattr(profile, "nvm_controller", None):
+        script_types.append("GenericNvmController")
+
+    peripherals_dir = (repo_root / "peripherals").resolve()
+    extra_paths: List[Path] = []
+    for extra in getattr(profile, "extra_peripherals", None) or ():
+        try:
+            extra_path = Path(profile.resolve_path(repo_root, extra)).resolve()
+        except Exception:
+            continue
+        if extra_path.is_file() and extra_path not in extra_paths:
+            extra_paths.append(extra_path)
+
+    cs_paths: List[Path] = []
+    if peripherals_dir.is_dir():
+        try:
+            sources = PeripheralSources.scan(peripherals_dir)
+            needed = resolve_platform_peripherals(sources, combined_repl_text, script_types)
+            tracked = set(needed.include)
+            untracked_extras: List[Path] = []
+            for extra_path in extra_paths:
+                if extra_path.parent == peripherals_dir and extra_path.name in sources.declares:
+                    tracked.add(extra_path.name)
+                else:
+                    untracked_extras.append(extra_path)
+                    tracked.update(
+                        sources.files_used_by(
+                            extra_path.read_text(encoding="utf-8", errors="replace")
+                        )
+                    )
+            include_names = [
+                name for name in sources.closure(tracked)
+                if name not in needed.platform_included
+            ]
+            cs_paths.extend(
+                peripherals_dir / cs_name
+                for cs_name in (*include_names, *needed.platform_included)
+            )
+            cs_paths.extend(untracked_extras)
+        except PeripheralSourceError:
+            cs_paths.extend(extra_paths)
+    else:
+        cs_paths.extend(extra_paths)
+
+    required = {"UncorrectableReadsToString", "UncorrectableReadCount"}
+    for cs_path in cs_paths:
+        if not cs_path.is_file():
+            continue
+        try:
+            ids = referenced_identifiers(
+                cs_path.read_text(encoding="utf-8", errors="replace")
+            )
+        except OSError:
+            continue
+        if required.issubset(ids):
+            return True
+    return False
+
+
 def _row_inputs(row: Dict[str, Any], report_data: Optional[Dict[str, Any]], profile: Any) -> Dict[str, Any]:
     inputs: Dict[str, Any] = {
         "fault_at": int(row.get("fault_at") or 0),
@@ -422,6 +513,65 @@ def _row_inputs(row: Dict[str, Any], report_data: Optional[Dict[str, Any]], prof
     }
     if row.get("operation_kind"):
         inputs["operation_kind"] = row["operation_kind"]
+    if "fault_address" in row and isinstance(row["fault_address"], (int, str)) and not isinstance(row["fault_address"], bool):
+        inputs["fault_address"] = row["fault_address"]
+    if isinstance(row.get("mram_fault_evidence"), dict):
+        inputs["mram_fault_evidence"] = dict(row["mram_fault_evidence"])
+    search = row.get("recovery_state_search")
+    if isinstance(search, dict):
+        chain = search.get("chain")
+        cuts = chain.get("cuts") if isinstance(chain, dict) else None
+        if isinstance(cuts, list) and cuts and isinstance(cuts[-1], dict):
+            last_cut = {
+                key: value
+                for key, value in cuts[-1].items()
+                if key in ("address", "fault_address")
+            }
+            if last_cut:
+                inputs["recovery_state_search"] = {"chain": {"cuts": [last_cut]}}
+        elif (
+            "fault_address" not in inputs
+            and isinstance(search.get("cuts"), list)
+            and search["cuts"]
+            and isinstance(search["cuts"][-1], dict)
+        ):
+            cand = search["cuts"][-1].get("address")
+            if cand is None:
+                cand = search["cuts"][-1].get("fault_address")
+            if isinstance(cand, (int, str)) and not isinstance(cand, bool):
+                inputs["fault_address"] = cand
+    if (
+        "fault_address" not in inputs
+        and "mram_fault_evidence" not in inputs
+        and "recovery_state_search" not in inputs
+        and checks.uncorrectable_cut_word_failures(row)
+    ):
+        finding_addr = row.get("finding_address")
+        if finding_addr is None and isinstance(row.get("boot_cycles"), list):
+            for cycle in row["boot_cycles"]:
+                if isinstance(cycle, dict) and cycle.get("finding_address") is not None:
+                    finding_addr = cycle["finding_address"]
+                    break
+        if isinstance(finding_addr, (int, str)) and not isinstance(finding_addr, bool):
+            inputs["fault_address"] = finding_addr
+    marked_words: List[Any] = []
+    row_signals = row.get("signals") if isinstance(row.get("signals"), dict) else {}
+    for value in row_signals.get("uncorrectable_words_at_fault") or ():
+        if value not in marked_words:
+            marked_words.append(value)
+    if isinstance(row.get("boot_cycles"), list):
+        for cycle in row["boot_cycles"]:
+            if isinstance(cycle, dict) and isinstance(cycle.get("signals"), dict):
+                for value in cycle["signals"].get("uncorrectable_words_at_fault") or ():
+                    if value not in marked_words:
+                        marked_words.append(value)
+    pre_recovery = row.get("_pre_recovery_state")
+    if isinstance(pre_recovery, dict):
+        for value in pre_recovery.get("uncorrectable_words") or ():
+            if value not in marked_words:
+                marked_words.append(value)
+    if marked_words:
+        inputs["uncorrectable_words_at_fault"] = marked_words
     control = None
     if isinstance(report_data, dict):
         control = report_data.get("control_result")
@@ -516,6 +666,7 @@ def prepare_bundle_checks(
     repo_root = Path(repo_root).resolve()
 
     memory_failures = checks.cycle_memory_check_failures(row)
+    recorded_cut_word = checks.uncorrectable_cut_word_failures(row)
     recorded_invariants = checks.invariant_failures(row.get("invariant_violations"))
     recorded_assertions = checks.semantic_failures(
         {"semantic_assertion_failures": row.get("semantic_assertion_failures")}
@@ -531,6 +682,32 @@ def prepare_bundle_checks(
                     violation.get("field"), violation.get("finding_category")
                 )
             )
+
+    from result_checks import _resolve_uncorrectable_cut_address
+
+    inputs = _json_safe(_row_inputs(row, report_data, profile))
+    read_logging_available = _platform_supports_uncorrectable_read_log(profile, repo_root)
+    resolved_cut_addr = _resolve_uncorrectable_cut_address(inputs)
+    expected_cut_word: List[Dict[str, Any]] = []
+    if recorded_cut_word:
+        if read_logging_available and resolved_cut_addr is not None:
+            expected_cut_word = list(recorded_cut_word)
+            check_uncorrectable_cut_word = True
+        else:
+            check_uncorrectable_cut_word = False
+            reason_detail = (
+                "uncorrectable read-address logging is unavailable for this platform"
+                if not read_logging_available
+                else "the report row does not identify an unambiguous cut word address"
+            )
+            for item in recorded_cut_word:
+                prepared.unchecked_failures.append(
+                    "{}: {}".format(checks.describe_failure(item), reason_detail)
+                )
+    else:
+        check_uncorrectable_cut_word = bool(
+            read_logging_available and resolved_cut_addr is not None
+        )
 
     configured = [str(name).strip() for name in getattr(profile, "invariants", None) or () if str(name).strip()]
     assertions = _json_safe(getattr(profile, "semantic_assertions", None) or {})
@@ -551,12 +728,16 @@ def prepare_bundle_checks(
     if not (configured or has_assertions or probe_script):
         if recorded_evaluated:
             raise refuse(recorded_evaluated, "the profile configures no check that produces them")
-        prepared.expected_failures = memory_failures
+        prepared.expected_failures = memory_failures + expected_cut_word
         criteria = [getattr(profile, "success_criteria", None)]
         criteria.append(getattr(getattr(profile, "faulted_update_phase", None), "success_criteria", None))
         has_memory_checks = any(getattr(item, "memory_checks", None) for item in criteria)
-        if memory_failures or prepared.unchecked_failures or has_memory_checks:
-            prepared.config = {"schema_version": 1}
+        if memory_failures or expected_cut_word or prepared.unchecked_failures or has_memory_checks:
+            prepared.config = {
+                "schema_version": 1,
+                "check_uncorrectable_cut_word": check_uncorrectable_cut_word,
+                "row_inputs": inputs,
+            }
             prepared.stage_dir = _stage_root() / checks.CHECKS_DIR_NAME
             stage_check_sources(
                 [SCRIPT_DIR / "repro_bundle_checks.py", SCRIPT_DIR / "result_checks.py"],
@@ -578,7 +759,6 @@ def prepare_bundle_checks(
             seeds.append(probe_path)
         placed = stage_check_sources(seeds, stage_dir, repo_root)
 
-        inputs = _json_safe(_row_inputs(row, report_data, profile))
         required_paths = list(getattr(probe, "required_paths", None) or ()) if probe is not None else None
         memory = profile.memory
         config: Dict[str, Any] = {
@@ -601,6 +781,7 @@ def prepare_bundle_checks(
             "state_probe": placed[probe_path] if probe_path is not None else None,
             "state_probe_required_paths": required_paths,
             "check_semantic_observations": False,
+            "check_uncorrectable_cut_word": check_uncorrectable_cut_word,
             "row_inputs": inputs,
             "skipped_checks": [],
         }
@@ -644,7 +825,7 @@ def prepare_bundle_checks(
         raise
 
     prepared.config = config
-    prepared.expected_failures = recorded_evaluated + memory_failures
+    prepared.expected_failures = recorded_evaluated + memory_failures + expected_cut_word
     return prepared
 
 
