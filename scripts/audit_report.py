@@ -149,6 +149,35 @@ def complete_state_search_policy_reason(
     )
     if error:
         return error
+    if "states_reused_exact" in search or "states_reused_by_read_set" in search:
+        reused_exact, error = _count(
+            search, "states_reused_exact", "recovery_state_search"
+        )
+        if error:
+            return error
+        reused_read_set, error = _count(
+            search, "states_reused_by_read_set", "recovery_state_search"
+        )
+        if error:
+            return error
+        if reused_exact + reused_read_set != states_reused:
+            return (
+                "recovery_state_search.states_reused must equal "
+                "states_reused_exact plus states_reused_by_read_set "
+                "({} != {} + {})"
+            ).format(states_reused, reused_exact, reused_read_set)
+    read_set_report = search.get("read_set_reuse")
+    if isinstance(read_set_report, dict):
+        failed_verifications = read_set_report.get("verifications_failed", 0)
+        if (
+            not isinstance(failed_verifications, int)
+            or isinstance(failed_verifications, bool)
+            or failed_verifications != 0
+        ):
+            return (
+                "recovery_state_search.read_set_reuse.verifications_failed "
+                "must be zero, got {!r}"
+            ).format(failed_verifications)
 
     for field in (
         "first_cuts_out_of_range",

@@ -425,6 +425,9 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
                 "measured_boot_s": self._boot_times[position],
             })
             self.summary["states_reused"] += reused
+            self.summary["states_reused_exact"] = (
+                int(self.summary.get("states_reused_exact", 0)) + reused
+            )
             kind = "erase" if row["first_cut"]["operation"] == "erase" else "program"
             self.summary[kind + "_first_states_reused"] += reused
 

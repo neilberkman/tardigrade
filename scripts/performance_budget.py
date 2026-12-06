@@ -175,7 +175,7 @@ def _state_search_metrics(search: Mapping[str, Any]) -> Dict[str, Any]:
     stopped_reason = search.get("stopped_reason")
     if stopped_reason is not None and not isinstance(stopped_reason, str):
         raise PerformanceError("recovery_state_search.stopped_reason must be a string")
-    return {
+    metrics = {
         "complete": complete,
         "stopped_reason": stopped_reason,
         **{
@@ -188,6 +188,15 @@ def _state_search_metrics(search: Mapping[str, Any]) -> Dict[str, Any]:
             )
         },
     }
+    for optional_key in ("states_reused_exact", "states_reused_by_read_set"):
+        if optional_key in search:
+            metrics[optional_key] = _optional_count(
+                search, optional_key, "recovery_state_search"
+            )
+    read_set_report = search.get("read_set_reuse")
+    if isinstance(read_set_report, Mapping):
+        metrics["read_set_reuse"] = dict(read_set_report)
+    return metrics
 
 
 def _calibration_counts(report: Mapping[str, Any]) -> Dict[str, int | None]:

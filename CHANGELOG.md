@@ -8,6 +8,19 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Recovery state search supports read-set outcome reuse
+  (`state_search.read_set_reuse`): peripherals with complete read observability
+  (`NVMemory`, non-XIP `MappedMRAMTracker`, internal `SPINORFlash`, `I2CEEPROM`,
+  `CFIFlash`, plus state-probe and boot-cycle-hook reads) record exact read and
+  write byte spans during each boot, allowing later states with the same
+  stimulus and setup that match on every read byte and overlapping ECC mark to
+  reuse the recorded outcome without booting. Reuse is gated on determinism
+  preflight passing and complete read observability across all persistent
+  regions (refusing unobserved read paths and reporting why), reports
+  `states_reused_by_read_set` separately from `states_reused_exact`, preserves
+  unread bytes when expanding deeper cuts, and verifies a sampled fraction via
+  real boots comparing boot results, probe output, recovery operations, and
+  final persistent state.
 - Per-boot wall-time breakdowns are recorded for every booted state in audit
   reports (`boot_time_breakdown`) and performance records
   (`audit.boot_time_breakdown`), separating emulator startup and machine load,
