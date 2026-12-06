@@ -349,6 +349,191 @@ def _row_breakdowns(row: Mapping[str, Any]) -> Iterable[Mapping[str, Any]]:
                 yield value
 
 
+def _optional_nonneg_float(value: Any) -> float | None:
+    if (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not math.isfinite(float(value))
+        or float(value) < 0.0
+    ):
+        return None
+    return float(value)
+
+
+def _campaign_wall_time_breakdown(
+    report: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    boot_time_summary: Mapping[str, Any],
+    cal_boot_bd: Mapping[str, Any] | None,
+    calibration_breakdown: Mapping[str, Any] | None,
+    runtime: Mapping[str, Any],
+    search: Mapping[str, Any],
+) -> Dict[str, Any]:
+    calibration = report.get("calibration")
+    calibration_s = 0.0
+    cal_emu_start_s = 0.0
+    if isinstance(calibration, dict) and calibration.get("performed") is True:
+        cal_elapsed = _optional_nonneg_float(calibration.get("elapsed_s"))
+        cal_bd_measured = (
+            _optional_nonneg_float(cal_boot_bd.get("measured_boot_wall_s"))
+            if isinstance(cal_boot_bd, Mapping)
+            else None
+        )
+        if cal_bd_measured is not None and cal_elapsed is not None:
+            calibration_s = max(cal_bd_measured, cal_elapsed)
+        elif cal_bd_measured is not None:
+            calibration_s = cal_bd_measured
+        elif cal_elapsed is not None:
+            calibration_s = cal_elapsed
+        elif isinstance(calibration_breakdown, Mapping):
+            calibration_s = (
+                (_optional_nonneg_float(calibration_breakdown.get("run_for_s")) or 0.0)
+                + (_optional_nonneg_float(calibration_breakdown.get("outside_run_for_s")) or 0.0)
+            )
+        if isinstance(cal_boot_bd, Mapping):
+            cal_details = cal_boot_bd.get("details")
+            if isinstance(cal_details, Mapping):
+                cal_emu_start_s = _optional_nonneg_float(cal_details.get("emulator_start_s")) or 0.0
+
+    control_s = 0.0
+    corpus_replay_s = 0.0
+    exploration_s = 0.0
+    saw_corpus_row_bd = False
+    for row in rows:
+        bd = row.get("boot_time_breakdown")
+        if not isinstance(bd, Mapping):
+            continue
+        measured = _optional_nonneg_float(bd.get("measured_boot_wall_s")) or 0.0
+        if row.get("is_control") is True:
+            control_s += measured
+        elif row.get("corpus_replay_step") is True:
+            corpus_replay_s += measured
+            saw_corpus_row_bd = True
+        else:
+            exploration_s += measured
+    if not saw_corpus_row_bd:
+        corpus_info = search.get("corpus")
+        if isinstance(corpus_info, Mapping):
+            corpus_replay_s = _optional_nonneg_float(corpus_info.get("replay_elapsed_s")) or 0.0
+
+    determinism_preflight_s = (
+        _optional_nonneg_float(search.get("determinism_preflight_wall_s")) or 0.0
+    )
+    live_cross_checks_s = _optional_nonneg_float(search.get("cross_check_wall_s")) or 0.0
+    checkpoint_saves = search.get("checkpoint_saves")
+    checkpoint_writes_s = (
+        (_optional_nonneg_float(checkpoint_saves.get("write_s")) or 0.0)
+        if isinstance(checkpoint_saves, Mapping)
+        else 0.0
+    )
+    snapshot_start = search.get("snapshot_start")
+    snapshot_capture_s = (
+        (_optional_nonneg_float(snapshot_start.get("capture_wall_s")) or 0.0)
+        if isinstance(snapshot_start, Mapping)
+        else 0.0
+    )
+
+    row_startup = boot_time_summary.get("session_startup")
+    row_emu_start_s = (
+        (_optional_nonneg_float(row_startup.get("total_s")) or 0.0)
+        if isinstance(row_startup, Mapping)
+        else 0.0
+    )
+    session_startup_s = round(cal_emu_start_s + row_emu_start_s, 6)
+
+    workers_raw = search.get("workers")
+    workers = (
+        int(workers_raw)
+        if isinstance(workers_raw, int) and not isinstance(workers_raw, bool) and workers_raw >= 1
+        else 1
+    )
+    shards_raw = search.get("shard_count")
+    shards = (
+        int(shards_raw)
+        if isinstance(shards_raw, int) and not isinstance(shards_raw, bool) and shards_raw >= 1
+        else 1
+    )
+    if isinstance(report.get("state_search_shards"), list) and len(report["state_search_shards"]) > 1:
+        shards = max(shards, len(report["state_search_shards"]))
+    parallel_workers = max(workers, shards)
+
+    accounted_s = round(
+        calibration_s
+        + control_s
+        + determinism_preflight_s
+        + corpus_replay_s
+        + exploration_s
+        + live_cross_checks_s
+        + checkpoint_writes_s
+        + snapshot_capture_s,
+        6,
+    )
+
+    sweep_wall_s = _optional_nonneg_float(runtime.get("wall_time_s"))
+    search_elapsed_s = _optional_nonneg_float(search.get("elapsed_s"))
+    if sweep_wall_s is not None:
+        observed_wall_s: float | None = round(calibration_s + sweep_wall_s, 6)
+        observed_wall_source: str | None = "calibration_plus_runtime_sweep"
+    elif search_elapsed_s is not None:
+        observed_wall_s = round(calibration_s + control_s + search_elapsed_s, 6)
+        observed_wall_source = "calibration_plus_state_search"
+    else:
+        observed_wall_s = None
+        observed_wall_source = None
+
+    if observed_wall_s is not None:
+        residual_s: float | None = round(observed_wall_s - accounted_s, 6)
+        report_and_other_s: float | None = (
+            round(max(0.0, observed_wall_s - accounted_s), 6)
+            if parallel_workers <= 1
+            else None
+        )
+    else:
+        residual_s = None
+        report_and_other_s = None
+
+    phases_s: Dict[str, float | None] = {
+        "calibration_s": round(calibration_s, 6),
+        "control_s": round(control_s, 6),
+        "determinism_preflight_s": round(determinism_preflight_s, 6),
+        "corpus_replay_s": round(corpus_replay_s, 6),
+        "exploration_s": round(exploration_s, 6),
+        "live_cross_checks_s": round(live_cross_checks_s, 6),
+        "checkpoint_writes_s": round(checkpoint_writes_s, 6),
+        "snapshot_capture_s": round(snapshot_capture_s, 6),
+        "report_and_other_s": report_and_other_s,
+    }
+
+    if observed_wall_s is not None and observed_wall_s > 0.0 and parallel_workers <= 1:
+        denom = observed_wall_s
+    elif accounted_s > 0.0:
+        denom = accounted_s
+    else:
+        denom = 0.0
+
+    shares: Dict[str, float | None] = {}
+    for phase_key, value in phases_s.items():
+        share_key = phase_key[:-2] if phase_key.endswith("_s") else phase_key
+        if value is None:
+            shares[share_key] = None
+        elif denom > 0.0:
+            shares[share_key] = round(value / denom, 6)
+        else:
+            shares[share_key] = 0.0
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "observed_wall_s": observed_wall_s,
+        "observed_wall_source": observed_wall_source,
+        "parallel_workers": parallel_workers,
+        "phases_s": phases_s,
+        "session_startup_s": session_startup_s,
+        "accounted_s": accounted_s,
+        "residual_s": residual_s,
+        "shares": shares,
+    }
+
+
 def analyze_audit_report(report: Mapping[str, Any]) -> Dict[str, Any]:
     rows_value = report.get("runtime_sweep_results")
     if not isinstance(rows_value, list):
@@ -427,6 +612,15 @@ def analyze_audit_report(report: Mapping[str, Any]) -> Dict[str, Any]:
     cal_boot_bd = _calibration_boot_time_breakdown(report)
     if cal_boot_bd is not None:
         _validate_boot_time_breakdown_entry(cal_boot_bd, "calibration.boot_time_breakdown")
+    campaign_wall_bd = _campaign_wall_time_breakdown(
+        report=report,
+        rows=rows,
+        boot_time_summary=boot_time_summary,
+        cal_boot_bd=cal_boot_bd,
+        calibration_breakdown=calibration_breakdown,
+        runtime=runtime,
+        search=search,
+    )
 
     audit_summary: Dict[str, Any] = {
         "profile": report.get("profile"),
@@ -461,6 +655,7 @@ def analyze_audit_report(report: Mapping[str, Any]) -> Dict[str, Any]:
             ),
         },
         "boot_time_breakdown": boot_time_summary,
+        "campaign_wall_time_breakdown": campaign_wall_bd,
     }
     if cal_boot_bd is not None:
         audit_summary["calibration_boot_time_breakdown"] = dict(cal_boot_bd)

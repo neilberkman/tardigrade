@@ -1416,6 +1416,64 @@ def test_explorer_cross_checks_erase_first_two_cut_state_with_typed_chain():
     assert summary["cross_checks_passed"] == 1
 
 
+def test_explorer_accumulates_cross_check_wall_s_across_checkpoint_restore():
+    baseline = PersistentState.from_bytes(b"\xff\xff")
+    calibration = merge_operation_traces([_write(1, 0, 1)], [])
+    now = [0.0]
+
+    def clock():
+        return now[0]
+
+    def boot_state(_state, _chain, generation):
+        now[0] += 0.25
+        ops = (
+            merge_operation_traces([_write(1, 0, 2), _write(2, 1, 3), _write(3, 1, 4)], [])
+            if generation == 1
+            else ()
+        )
+        return ({"fault_injected": True, "signals": {}}, ops)
+
+    def cross_check(_state, _chain, _generation, _operation):
+        now[0] += 1.5
+        return {"matched": True}
+
+    inputs = {"profile": "cross_check_wall"}
+    first = RecoveryStateExplorer(
+        baseline,
+        calibration,
+        first_cuts=(0,),
+        max_cuts=2,
+        max_new_states=2,
+        max_wall_time_s=60,
+        clock=clock,
+        boot_state=boot_state,
+        cross_check_every=1,
+        cross_check=cross_check,
+    )
+    _res1, sum1 = first.run()
+    assert sum1["cross_checks_run"] == 1
+    assert sum1["cross_check_wall_s"] == pytest.approx(1.5, abs=1e-6)
+    ckpt = first.checkpoint(inputs)
+    assert ckpt is not None
+
+    resumed = RecoveryStateExplorer(
+        baseline,
+        calibration,
+        first_cuts=(0,),
+        max_cuts=2,
+        max_new_states=2,
+        max_wall_time_s=60,
+        clock=clock,
+        boot_state=boot_state,
+        cross_check_every=1,
+        cross_check=cross_check,
+    )
+    resumed.restore(ckpt, inputs)
+    _res2, sum2 = resumed.run()
+    assert sum2["cross_checks_run"] == 2
+    assert sum2["cross_check_wall_s"] == pytest.approx(3.0, abs=1e-6)
+
+
 def test_explorer_cross_check_error_names_the_cut_chain():
     baseline = PersistentState.from_bytes(b"\xff")
     calibration = merge_operation_traces([_write(1, 0, 1)], [])

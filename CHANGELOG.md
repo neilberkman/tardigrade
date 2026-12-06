@@ -27,6 +27,16 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Campaign-level wall-time reconciliation (`audit.campaign_wall_time_breakdown`)
+  in `tardigrade perf analyze`, breaking observed wall time down across
+  `calibration_s`, `control_s`, `determinism_preflight_s`, `corpus_replay_s`,
+  `exploration_s`, `live_cross_checks_s`, `checkpoint_writes_s`,
+  `snapshot_capture_s`, and `report_and_other_s`. Also preserves Phase 1 coarse
+  calibration wall time when Phase 2 fine-trace calibration reruns, records
+  `determinism_preflight_wall_s` and `cross_check_wall_s` in
+  `recovery_state_search`, and reports `boot_time_breakdown.session_startup`
+  and `boot_time_breakdown.steady_state` percentiles separately from one-time
+  session startups.
 - Declared persistent-range observation (`memory.persistent_ranges`, or
   XIP-disjoint `state_search.address_ranges`) on memory-mapped NVM peripherals:
   `PersistentReadObserver` and `PersistentReadSetTracker` scope read tracking

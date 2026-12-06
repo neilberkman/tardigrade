@@ -1465,6 +1465,7 @@ class RecoveryStateExplorer(object):
         self._prior_elapsed = 0.0
         self._resumed = False
         self._deeper_cross_check_candidates = 0
+        self._cross_check_wall_s = 0.0
         self._seen_coverage = set(self.initial_coverage)
         self._recovery_coverage_seen = set()
         self._unit_first_boot = {}
@@ -1589,6 +1590,7 @@ class RecoveryStateExplorer(object):
             "unexpanded_states_at_coverage_plateau": 0,
             "cross_checks_run": 0,
             "cross_checks_passed": 0,
+            "cross_check_wall_s": 0.0,
             "coverage_units_reached": 0,
             "boots_reaching_new_coverage": 0,
             "consecutive_boots_without_new_coverage": 0,
@@ -2034,6 +2036,7 @@ class RecoveryStateExplorer(object):
             return None
         self.budget.require_time("cross_check")
         self.summary["cross_checks_run"] += 1
+        cross_check_started = self.budget.clock()
         try:
             outcome = self.budget.measure(
                 "cross_check", self.cross_check, state, chain, generation, operation
@@ -2046,6 +2049,12 @@ class RecoveryStateExplorer(object):
                     format_chain(chain)["text"], exc
                 )
             )
+        finally:
+            self._cross_check_wall_s = (
+                float(getattr(self, "_cross_check_wall_s", 0.0))
+                + max(0.0, self.budget.clock() - cross_check_started)
+            )
+            self.summary["cross_check_wall_s"] = round(self._cross_check_wall_s, 6)
         self.summary["cross_checks_passed"] += 1
         return outcome
 
@@ -4542,6 +4551,8 @@ class RecoveryStateExplorer(object):
         self._computed_frontier = dict(((parent, index), snapshots[key])
                                        for parent, index, key in checkpoint["computed_frontier"])
         self._deeper_cross_check_candidates = checkpoint["cross_check_position"]
+        self._cross_check_wall_s = float(self.summary.get("cross_check_wall_s", 0.0) or 0.0)
+        self.summary["cross_check_wall_s"] = round(self._cross_check_wall_s, 6)
         self.budget.max_new_states += checkpoint["limits"]["max_new_states"]
         self.budget.max_wall_time_s += checkpoint["limits"]["max_wall_time_s"]
         self.budget.booted = self.summary["states_booted"]
