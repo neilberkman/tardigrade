@@ -4442,7 +4442,7 @@ class RecoveryStateExplorer(object):
             raise RecoverySearchError("checkpoint must be a dict")
         self._deserialize_coverage_state(checkpoint)
 
-    def checkpoint(self, inputs, elapsed_s=None, compact_traces=False):
+    def checkpoint(self, inputs, elapsed_s=None, compact_traces=False, snapshot_writer=None):
         """Return the resumable search state.
 
         Traces are plain operation lists unless ``compact_traces`` is set, in
@@ -4451,7 +4451,7 @@ class RecoveryStateExplorer(object):
         """
         if self.plan_only or self.replay_only or (not self._pending and not self._frames):
             return None
-        snapshots = SnapshotWriter()
+        snapshots = snapshot_writer if snapshot_writer is not None else SnapshotWriter()
         visits = [[parent, index, snapshots.reference(state)]
                   for parent, index, state in self._pending]
         frames = [[parent, index, snapshots.reference(prefix), erases]
@@ -4508,6 +4508,8 @@ class RecoveryStateExplorer(object):
             }
         if self._chain_corpus_write is not None:
             data["chain_corpus_write"] = self._chain_corpus_write
+        if snapshot_writer is not None:
+            data["_snapshot_order"] = list(snapshots._state_order)
         return data
 
     def restore(self, checkpoint, inputs):

@@ -18,6 +18,12 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Changed
 
+- Periodic state-search checkpoints write append-only incremental deltas
+  (`IncrementalCheckpointWriter`, reusing a persistent `SnapshotWriter` so
+  already-encoded NVM chunks, result rows, and recovery traces are never
+  re-serialized inside IronPython) and compact cleanly into a canonical
+  version-1 JSON checkpoint on the CPython host after the sweep finishes, while
+  keeping uncompacted crash-interrupted journals directly resumable.
 - Recovery-search corpus replay suppresses unused recovery-trace capture and
   export on terminal cuts (`depth == max_cuts` when not needed for deeper
   entries or `best_first` shallow promotion) and deduplicates shared

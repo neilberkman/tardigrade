@@ -49,7 +49,12 @@ from profile_loader import (  # noqa: E402
     _resolve_profile_input_path,
     load_profile,
 )
-from recovery_checkpoint import restore_snapshots, select_snapshot  # noqa: E402
+from recovery_checkpoint import (  # noqa: E402
+    JOURNAL_FORMAT,
+    load_checkpoint_file,
+    restore_snapshots,
+    select_snapshot,
+)
 from recovery_explanation import explain_profile_recovery_failures  # noqa: E402
 from recovery_state import PersistentState  # noqa: E402
 from renode_runner import (  # noqa: E402
@@ -1404,6 +1409,8 @@ def _is_state_search_checkpoint(data: Any) -> bool:
         return False
     if data.get("final") is True and set(data.keys()) <= {"version", "final"}:
         return True
+    if data.get("format") == JOURNAL_FORMAT and "inputs" in data and "journal" in data:
+        return True
     return (
         "inputs" in data
         and "results" in data
@@ -2067,6 +2074,8 @@ def _resolve_debug_target(
 
     # Check if --report is a state-search checkpoint file (*.checkpoint.json)
     if _is_state_search_checkpoint(report_data):
+        if isinstance(report_data, dict) and report_data.get("format") == JOURNAL_FORMAT:
+            report_data = load_checkpoint_file(report_path)
         return _resolve_target_from_checkpoint(
             report_data,
             report_path,

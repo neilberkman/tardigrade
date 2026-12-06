@@ -71,7 +71,11 @@ from audit_report import (
     report_skip_reasons,
     summarize_runtime_sweep,
 )
-from recovery_checkpoint import json_digest, validate_checkpoint
+from recovery_checkpoint import (
+    compact_checkpoint_file,
+    json_digest,
+    validate_checkpoint,
+)
 from chain_corpus import (
     CorpusSizeLimitError,
     corpus_history_refusals,
@@ -3808,6 +3812,17 @@ def _main_single() -> int:
             profile_strict=args.strict_profile,
             profile_strict_root=strict_root,
         )
+        # Compact any incremental journal_v1 checkpoint in CPython so the
+        # persisted artifact is a single canonical version-1 JSON file.
+        for _rv in robot_vars:
+            if isinstance(_rv, str) and _rv.startswith("STATE_SEARCH_CHECKPOINT:"):
+                _ckpt_dest = _rv.split(":", 1)[1].strip()
+                if _ckpt_dest and os.path.isfile(_ckpt_dest):
+                    try:
+                        compact_checkpoint_file(_ckpt_dest)
+                    except Exception:
+                        pass
+                break
         if point_mode_map:
             mode_field = (
                 "torn_word"

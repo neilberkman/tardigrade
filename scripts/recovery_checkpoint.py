@@ -7,6 +7,7 @@ import base64
 import hashlib
 import itertools
 import json
+import os
 
 from compact_trace import CompactTrace
 from recovery_state import PersistentState, RegionState
@@ -58,8 +59,10 @@ def write_checkpoint_json(stream, data, default=None):
     stream.write("{")
     separator = ""
     for key, value in data.items():
+        if key == "_snapshot_order":
+            continue
         stream.write(separator + encoder.encode(key) + ":")
-        if key == "recovery_traces":
+        if key in ("recovery_traces", "new_traces"):
             stream.write("[")
             for index, trace in enumerate(value):
                 if index:
@@ -199,6 +202,7 @@ class SnapshotWriter(object):
     def __init__(self):
         self.states = {}
         self.chunks = []
+        self._state_order = []
         self._chunk_objects = {}
         self._chunk_texts = {}
 
@@ -231,6 +235,7 @@ class SnapshotWriter(object):
                     for name, value in state.persistent_values
                 ),
             }
+            self._state_order.append(identity)
         return identity
 
 
@@ -278,3 +283,321 @@ def restore_snapshots(data):
             raise ValueError("state search checkpoint snapshot mismatch: " + identity)
         states[identity] = state
     return states
+
+
+JOURNAL_FORMAT = "journal_v1"
+_JOURNAL_META_KEYS = frozenset((
+    "record_type",
+    "version",
+    "inputs",
+    "chunks_start",
+    "new_chunks",
+    "new_snapshots",
+    "results_start",
+    "new_results",
+    "updated_results",
+    "traces_start",
+    "new_traces",
+))
+
+
+def checkpoint_journal_path(checkpoint_path):
+    """Return the append-only delta journal sidecar path for a checkpoint."""
+    return str(checkpoint_path) + ".journal.jsonl"
+
+
+def cleanup_checkpoint_journal(checkpoint_path):
+    """Remove any incremental journal sidecar associated with checkpoint_path."""
+    journal_path = checkpoint_journal_path(checkpoint_path)
+    if os.path.isfile(journal_path):
+        try:
+            os.unlink(journal_path)
+        except OSError:
+            pass
+
+
+def checkpoint_total_size_bytes(checkpoint_path):
+    """Return total serialized bytes for a monolithic or journaled checkpoint."""
+    path_str = str(checkpoint_path)
+    total = os.path.getsize(path_str) if os.path.isfile(path_str) else 0
+    journal_path = checkpoint_journal_path(path_str)
+    if os.path.isfile(journal_path):
+        total += os.path.getsize(journal_path)
+    return total
+
+
+def _atomic_write_checkpoint_file(path, payload, default=None):
+    path_str = str(path)
+    temporary = path_str + ".tmp." + str(os.getpid())
+    try:
+        with open(temporary, "w") as stream:
+            write_checkpoint_json(stream, payload, default=default)
+        if hasattr(os, "replace"):
+            os.replace(temporary, path_str)
+        else:
+            from System.IO import File
+            if os.path.isfile(path_str):
+                File.Replace(temporary, path_str, None)
+            else:
+                File.Move(temporary, path_str)
+    finally:
+        if os.path.isfile(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def _result_row_signature(row):
+    if not isinstance(row, dict):
+        return (0, 0, 0)
+    rss = row.get("recovery_state_search")
+    if not isinstance(rss, dict):
+        return (0, 0, len(row))
+    eq = rss.get("equivalent_chains")
+    eq_len = len(eq) if isinstance(eq, (list, tuple)) else 0
+    eq_count = rss.get("equivalent_chain_count", eq_len)
+    return (eq_len, eq_count, len(row), "_sibling_snapshot_comparison" in row)
+
+
+class IncrementalCheckpointWriter(object):
+    """Append only newly added chunks, snapshots, rows, and traces per save.
+
+    Eliminates O(N^2) full-document JSON re-serialization inside IronPython
+    while keeping the checkpoint file atomically resumable after any crash.
+    """
+
+    def __init__(self, checkpoint_path, default=None, write_stub=None):
+        self.checkpoint_path = str(checkpoint_path)
+        self.journal_path = checkpoint_journal_path(self.checkpoint_path)
+        self.default = default
+        self._write_stub = write_stub
+        self.snapshot_writer = SnapshotWriter()
+        self._initialized = False
+        self._flushed_chunks = 0
+        self._flushed_states = 0
+        self._known_snapshots = set()
+        self._flushed_results = 0
+        self._flushed_traces = 0
+        self._row_signatures = []
+        self._journal_bytes = 0
+
+    def write_delta(self, data):
+        chunks = data.get("chunks") or []
+        if len(chunks) < self._flushed_chunks:
+            raise ValueError("checkpoint chunks shrank across incremental saves")
+        new_chunks = chunks[self._flushed_chunks:]
+
+        snapshots = data.get("snapshots") or {}
+        state_order = data.get("_snapshot_order")
+        if isinstance(state_order, list) and len(state_order) >= self._flushed_states:
+            new_state_ids = state_order[self._flushed_states:]
+            new_snapshots = dict(
+                (sid, snapshots[sid]) for sid in new_state_ids if sid in snapshots
+            )
+            next_flushed_states = len(state_order)
+        else:
+            new_snapshots = dict(
+                (sid, entry)
+                for sid, entry in snapshots.items()
+                if sid not in self._known_snapshots
+            )
+            next_flushed_states = len(snapshots)
+
+        results = data.get("results") or []
+        if len(results) < self._flushed_results:
+            raise ValueError("checkpoint results shrank across incremental saves")
+        updated_results = {}
+        for idx in range(self._flushed_results):
+            sig = _result_row_signature(results[idx])
+            if sig != self._row_signatures[idx]:
+                updated_results[str(idx)] = results[idx]
+                self._row_signatures[idx] = sig
+        new_results = results[self._flushed_results:]
+
+        traces = data.get("recovery_traces") or []
+        if len(traces) < self._flushed_traces:
+            raise ValueError("checkpoint recovery_traces shrank across incremental saves")
+        new_traces = traces[self._flushed_traces:]
+
+        record = {
+            "record_type": "delta" if self._initialized else "base",
+            "version": 1,
+            "chunks_start": self._flushed_chunks,
+            "new_chunks": new_chunks,
+            "new_snapshots": new_snapshots,
+            "results_start": self._flushed_results,
+            "new_results": new_results,
+            "traces_start": self._flushed_traces,
+            "new_traces": new_traces,
+        }
+        if not self._initialized:
+            record["inputs"] = data["inputs"]
+        if updated_results:
+            record["updated_results"] = updated_results
+
+        excluded = frozenset((
+            "version",
+            "inputs",
+            "results",
+            "recovery_traces",
+            "chunks",
+            "snapshots",
+            "_snapshot_order",
+        ))
+        for key, value in data.items():
+            if key not in excluded:
+                record[key] = value
+
+        mode = "a" if self._initialized else "w"
+        with open(self.journal_path, mode) as stream:
+            write_checkpoint_json(stream, record, default=self.default)
+            stream.write("\n")
+            stream.flush()
+            journal_bytes = stream.tell()
+
+        self._initialized = True
+        self._flushed_chunks = len(chunks)
+        self._flushed_states = next_flushed_states
+        self._known_snapshots.update(new_snapshots.keys())
+        for row in new_results:
+            self._row_signatures.append(_result_row_signature(row))
+        self._flushed_results = len(results)
+        self._flushed_traces = len(traces)
+        self._journal_bytes = journal_bytes
+
+        stub = {
+            "version": 1,
+            "format": JOURNAL_FORMAT,
+            "journal": os.path.basename(self.journal_path),
+            "journal_bytes": journal_bytes,
+            "inputs": data["inputs"],
+            "elapsed_s": data["elapsed_s"],
+            "limits": data["limits"],
+            "counters": data["counters"],
+            "checkpoint_write_s": data.get("checkpoint_write_s", 0.0),
+        }
+        if "chain_corpus_write" in data:
+            stub["chain_corpus_write"] = data["chain_corpus_write"]
+        if "shard" in data:
+            stub["shard"] = data["shard"]
+
+        if self._write_stub is not None:
+            self._write_stub(self.checkpoint_path, stub)
+        else:
+            _atomic_write_checkpoint_file(
+                self.checkpoint_path, stub, default=self.default
+            )
+        return stub
+
+
+def load_checkpoint_file(path):
+    """Load a canonical version-1 checkpoint, folding any incremental journal."""
+    path_str = str(path)
+    with open(path_str, "r") as stream:
+        data = json.load(stream)
+    if not isinstance(data, dict) or data.get("format") != JOURNAL_FORMAT:
+        return data
+
+    journal_name = data.get("journal")
+    if not journal_name:
+        raise ValueError("journal checkpoint is missing 'journal' filename")
+    journal_path = os.path.join(
+        os.path.dirname(os.path.abspath(path_str)), str(journal_name)
+    )
+    if not os.path.isfile(journal_path):
+        raise ValueError(
+            "checkpoint journal file not found: {}".format(journal_path)
+        )
+
+    limit_bytes = data.get("journal_bytes")
+    if isinstance(limit_bytes, int) and limit_bytes >= 0:
+        with open(journal_path, "rb") as raw_stream:
+            raw_bytes = raw_stream.read(limit_bytes)
+        lines = raw_bytes.decode("utf-8").splitlines()
+    else:
+        with open(journal_path, "r") as text_stream:
+            lines = text_stream.read().splitlines()
+
+    merged = {
+        "version": 1,
+        "inputs": data.get("inputs"),
+        "results": [],
+        "recovery_traces": [],
+        "chunks": [],
+        "snapshots": {},
+    }
+    records_applied = 0
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            # Ignore a torn trailing record if the process died mid-append
+            # before the stub updated journal_bytes.
+            break
+        if not isinstance(rec, dict):
+            raise ValueError("checkpoint journal record must be a JSON object")
+        if "inputs" in rec:
+            merged["inputs"] = rec["inputs"]
+        chunks_start = int(rec.get("chunks_start", len(merged["chunks"])))
+        if chunks_start != len(merged["chunks"]):
+            raise ValueError(
+                "checkpoint journal chunk offset mismatch ({} != {})".format(
+                    chunks_start, len(merged["chunks"])
+                )
+            )
+        merged["chunks"].extend(rec.get("new_chunks") or ())
+        new_snaps = rec.get("new_snapshots")
+        if isinstance(new_snaps, dict):
+            merged["snapshots"].update(new_snaps)
+
+        results_start = int(rec.get("results_start", len(merged["results"])))
+        if results_start != len(merged["results"]):
+            raise ValueError(
+                "checkpoint journal results offset mismatch ({} != {})".format(
+                    results_start, len(merged["results"])
+                )
+            )
+        merged["results"].extend(rec.get("new_results") or ())
+        updated = rec.get("updated_results")
+        if isinstance(updated, dict):
+            for idx_str, row in updated.items():
+                idx = int(idx_str)
+                if 0 <= idx < len(merged["results"]):
+                    merged["results"][idx] = row
+
+        traces_start = int(rec.get("traces_start", len(merged["recovery_traces"])))
+        if traces_start != len(merged["recovery_traces"]):
+            raise ValueError(
+                "checkpoint journal trace offset mismatch ({} != {})".format(
+                    traces_start, len(merged["recovery_traces"])
+                )
+            )
+        merged["recovery_traces"].extend(rec.get("new_traces") or ())
+
+        for key, value in rec.items():
+            if key not in _JOURNAL_META_KEYS:
+                merged[key] = value
+        records_applied += 1
+
+    if records_applied == 0:
+        raise ValueError("checkpoint journal contained no valid records")
+    return merged
+
+
+def compact_checkpoint_file(path, default=None):
+    """Compact a journal_v1 checkpoint into a single canonical version-1 JSON."""
+    path_str = str(path)
+    if not os.path.isfile(path_str):
+        return False
+    with open(path_str, "r") as stream:
+        header = json.load(stream)
+    if not isinstance(header, dict) or header.get("format") != JOURNAL_FORMAT:
+        return False
+    merged = load_checkpoint_file(path_str)
+    _atomic_write_checkpoint_file(path_str, merged, default=default)
+    cleanup_checkpoint_journal(path_str)
+    return True

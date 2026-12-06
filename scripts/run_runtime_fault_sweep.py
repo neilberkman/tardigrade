@@ -63,6 +63,10 @@ from compact_trace import configure_spill as configure_trace_spill
 from compact_trace import discard_spill as discard_trace_spill
 from recovery_checkpoint import (
     CheckpointCadence,
+    IncrementalCheckpointWriter,
+    checkpoint_total_size_bytes,
+    cleanup_checkpoint_journal,
+    load_checkpoint_file,
     partial_report,
     restore_snapshots,
     resume_allowance_s,
@@ -28812,7 +28816,7 @@ def run_recovery_state_search():
             return max(guard_floor_s, 3 * cadence.write_s)
         if kind == 'resume':
             # Parsing and restoring run before any boot can report progress.
-            return resume_allowance_s(os.path.getsize(resume_path), guard_floor_s)
+            return resume_allowance_s(checkpoint_total_size_bytes(resume_path), guard_floor_s)
         allowance_s = max(guard_floor_s, 3 * observed_s.get(kind, max(observed_s.values())))
         if kind in observed_s:
             phase_wall_s = phase2_wall_timeout_s * _recovery_coverage_preflight_budget_scale()
@@ -29057,12 +29061,24 @@ def run_recovery_state_search():
     checkpoint_path = get_optional_var('state_search_checkpoint', '').strip()
     partial_path = get_optional_var('state_search_partial_report', '').strip()
     resume_path = get_optional_var('state_search_resume', '').strip()
+    incremental_writer = (
+        IncrementalCheckpointWriter(
+            checkpoint_path,
+            default=_json_safe,
+            write_stub=_write_state_search_json,
+        )
+        if checkpoint_path
+        else None
+    )
 
     def write_snapshot(checkpoint, elapsed_s, started, recurring=True):
         # Carry the cost of the previous write so that a resumed search
         # starts with a fitting watchdog allowance and save interval.
         checkpoint['checkpoint_write_s'] = cadence.write_s
-        _write_state_search_json(checkpoint_path, checkpoint)
+        if incremental_writer is not None:
+            incremental_writer.write_delta(checkpoint)
+        else:
+            _write_state_search_json(checkpoint_path, checkpoint)
         booted = len(explorer.results)
         if partial_path:
             # The rows stay in the checkpoint, which is replaced atomically.
@@ -29080,7 +29096,16 @@ def run_recovery_state_search():
         if not cadence.due(now, len(explorer.results)):
             return
         begin_work('checkpoint')
-        checkpoint = explorer.checkpoint(inputs, elapsed_s, compact_traces=True)
+        checkpoint = explorer.checkpoint(
+            inputs,
+            elapsed_s,
+            compact_traces=True,
+            snapshot_writer=(
+                incremental_writer.snapshot_writer
+                if incremental_writer is not None
+                else None
+            ),
+        )
         if checkpoint is not None:
             write_snapshot(checkpoint, elapsed_s, now)
 
@@ -29096,20 +29121,19 @@ def run_recovery_state_search():
         inputs['calibration_trace_sha256'] = trace_json_digest(calibration_operations)
         if resume_path:
             begin_work('resume')
-            with open(resume_path) as stream:
-                try:
-                    restored = json.load(stream)
-                    explorer.restore(restored, inputs)
-                    cadence.write_s = float(restored.get('checkpoint_write_s', 0.0))
-                    # The explorer keeps its own compact traces; release the
-                    # loaded document instead of holding it for the search.
-                    restored = None
-                except ValueError as exc:
-                    # Carry the named mismatch through the batch protocol even
-                    # when renode-test suppresses the monitor's output.
-                    return [{'fault_at': 0, 'fault_requested': 0, 'fault_type': 'rs',
-                             'fault_injected': False, 'boot_outcome': 'infra_error',
-                             'infrastructure_error': True, 'error': str(exc), 'signals': {}}]
+            try:
+                restored = load_checkpoint_file(resume_path)
+                explorer.restore(restored, inputs)
+                cadence.write_s = float(restored.get('checkpoint_write_s', 0.0))
+                # The explorer keeps its own compact traces; release the
+                # loaded document instead of holding it for the search.
+                restored = None
+            except ValueError as exc:
+                # Carry the named mismatch through the batch protocol even
+                # when renode-test suppresses the monitor's output.
+                return [{'fault_at': 0, 'fault_requested': 0, 'fault_type': 'rs',
+                         'fault_injected': False, 'boot_outcome': 'infra_error',
+                         'infrastructure_error': True, 'error': str(exc), 'signals': {}}]
         save_progress(explorer._prior_elapsed)
     # The explorer normalizes its own copy. Keep this one, needed only by the
     # final checkpoint, in column form for the rest of the search.
@@ -29195,7 +29219,15 @@ def run_recovery_state_search():
     if checkpoint_path and not explorer.plan_only and not explorer.replay_only:
         begin_work('checkpoint')
         assemble_started = clock()
-        checkpoint = explorer.checkpoint(inputs, compact_traces=True)
+        checkpoint = explorer.checkpoint(
+            inputs,
+            compact_traces=True,
+            snapshot_writer=(
+                incremental_writer.snapshot_writer
+                if incremental_writer is not None
+                else None
+            ),
+        )
         if checkpoint is not None:
             checkpoint['results'] = [dict(row) for row in checkpoint['results']]
         assemble_s = clock() - assemble_started
@@ -29227,7 +29259,10 @@ def run_recovery_state_search():
             begin_work('report')
         elif guard_floor_s <= 0 and os.path.isfile(checkpoint_path):
             # Reusing the report path replaces an old continuation atomically.
+            cleanup_checkpoint_journal(checkpoint_path)
             _write_state_search_json(checkpoint_path, {'version': 1, 'final': True})
+        elif checkpoint is None:
+            cleanup_checkpoint_journal(checkpoint_path)
         summary['checkpoint_saves'] = cadence.report()
     if not results and explorer.replay_only:
         # Carry a replay report even when every entry missed its first cut.
