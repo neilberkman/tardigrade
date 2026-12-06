@@ -2456,6 +2456,11 @@ unsigned 32-bit values, so sentinel values such as `-1` are rejected.
 Control rows also validate the ordinary reference contract before any fault
 points run: reference key consistency, `must_change`, `verify_only`, and
 `append_once` errors fail the campaign even if every faulted boot later fails.
+On multi-cycle control rows, every earlier boot cycle (`boot_cycles[:-1]`) is
+also validated for untouched path preservation, absence of unexpected or
+forbidden leaves, `verify_only` integrity, coherent non-append changed paths
+(all `before` or all `after`), and per-cycle `append_once` progression
+(`before + delta * (k + 1)`).
 `forbidden_reference_paths` is a list of dotted prefixes or shell-style
 patterns; a matching leaf in either clean reference is rejected even when its
 value is false or null.

@@ -2488,6 +2488,120 @@ def check_reference_state_atomicity(
                 )
             )
     if is_control:
+        if outcome_cycles is not None and not isinstance(outcome_cycles, list):
+            raise ValueError(
+                "reference_state_atomicity control boot_cycles must be a list"
+            )
+        if isinstance(outcome_cycles, list) and len(outcome_cycles) >= 2:
+            for cycle_index, cycle_record in enumerate(outcome_cycles[:-1]):
+                cycle_label = "control boot cycle {}".format(cycle_index)
+                cycle_state = _reference_atomicity_record_state(
+                    cycle_record, cycle_label
+                )
+                cycle_flat = _reference_atomicity_flatten(cycle_state)
+                for path in sorted(cycle_flat):
+                    for pattern in forbidden_reference_paths:
+                        if any(character in pattern for character in "*?["):
+                            matched = fnmatch.fnmatchcase(path, pattern)
+                        else:
+                            matched = path == pattern or path.startswith(pattern + ".")
+                        if matched:
+                            raise ValueError(
+                                "reference_state_atomicity forbidden reference path {!r} "
+                                "matched {} leaf {!r}".format(
+                                    pattern, cycle_label, path
+                                )
+                            )
+                for path in sorted(set(cycle_flat) - reference_paths):
+                    if _reference_atomicity_ignored(path, ignored) or verified_content(path):
+                        continue
+                    raise ValueError(
+                        "reference_state_atomicity {} observed unexpected leaf "
+                        "{!r} = {!r}".format(cycle_label, path, cycle_flat[path])
+                    )
+                non_append_changed_phases: Dict[str, str] = {}
+                for path in tracked_paths:
+                    actual = _lookup_dotted_state_path(
+                        cycle_state, path, "reference_state_atomicity " + cycle_label
+                    )
+                    if path in verification_specs_by_check:
+                        verification = verification_specs_by_check[path]
+                        if not _reference_atomicity_valid_value(
+                            actual, verification["valid_values"]
+                        ):
+                            raise ValueError(
+                                "reference_state_atomicity {} verify_only check "
+                                "{!r} observed invalid value {!r}".format(
+                                    cycle_label, path, actual
+                                )
+                            )
+                    elif path in append_once_specs:
+                        spec = append_once_specs[path]
+                        expected = spec["before"] + spec["delta"] * (cycle_index + 1)
+                        if type(actual) is not type(expected) or actual != expected:
+                            raise ValueError(
+                                "reference_state_atomicity {} append_once path "
+                                "{!r} expected {!r}, observed {!r}".format(
+                                    cycle_label, path, expected, actual
+                                )
+                            )
+                    elif path in unchanged_paths:
+                        expected = before_flat[path]
+                        if type(actual) is not type(expected) or actual != expected:
+                            raise ValueError(
+                                "reference_state_atomicity {} untouched path "
+                                "{!r} expected {!r}, observed {!r}".format(
+                                    cycle_label, path, expected, actual
+                                )
+                            )
+                    else:
+                        repeat_rule = _reference_atomicity_repeat_rule(path, repeat_rules)
+                        if repeat_rule == "append_only":
+                            before_val = before_flat[path]
+                            after_val = after_flat[path]
+                            if (
+                                not isinstance(before_val, list)
+                                or not isinstance(actual, list)
+                                or actual[:len(before_val)] != before_val
+                                or (
+                                    isinstance(after_val, list)
+                                    and after_val[:len(actual)] != actual
+                                )
+                            ):
+                                raise ValueError(
+                                    "reference_state_atomicity {} append_only path "
+                                    "{!r} observed invalid progression {!r}".format(
+                                        cycle_label, path, actual
+                                    )
+                                )
+                        elif type(actual) is type(before_flat[path]) and actual == before_flat[path]:
+                            non_append_changed_phases[path] = "before"
+                        elif type(actual) is type(after_flat[path]) and actual == after_flat[path]:
+                            non_append_changed_phases[path] = "after"
+                        else:
+                            raise ValueError(
+                                "reference_state_atomicity {} changed path {!r} "
+                                "observed {!r}, expected before {!r} or after {!r}".format(
+                                    cycle_label,
+                                    path,
+                                    actual,
+                                    before_flat[path],
+                                    after_flat[path],
+                                )
+                            )
+                if len(set(non_append_changed_phases.values())) > 1:
+                    raise ValueError(
+                        "reference_state_atomicity {} observed mixed changed "
+                        "paths: {}".format(
+                            cycle_label,
+                            ", ".join(
+                                "{}={}".format(path, phase)
+                                for path, phase in sorted(
+                                    non_append_changed_phases.items()
+                                )
+                            ),
+                        )
+                    )
         return
     written_flat: Dict[str, Any] = {}
     if accept_rules:
