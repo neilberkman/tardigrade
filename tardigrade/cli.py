@@ -494,15 +494,18 @@ def main(argv=None):
         if args.command == "corpus":
             sys.path.insert(0, str(RUNTIME / "scripts"))
             from chain_corpus import (
+                ChainCorpusError,
                 CorpusPublishRefused,
                 CorpusSizeLimitError,
                 load_corpus,
+                load_corpus_snapshot,
                 load_delta,
                 load_key_chain_spec,
                 merge_deltas,
                 publish_deltas,
                 supersede_corpus_entry,
                 write_corpus_atomic,
+                write_corpus_atomic_if_unchanged,
             )
             if args.corpus_command == "supersede":
                 working = args.working.expanduser().resolve()
@@ -607,22 +610,30 @@ def main(argv=None):
                         raise ValueError("--summary and --output must use different paths")
                     if args.working and summary_path == args.working.resolve():
                         raise ValueError("--summary and --working must use different paths")
-                if profile_settings is not None:
-                    missing_report = _missing_replay_shard_report(
-                        args.deltas,
-                        profile_settings["replay_shard"],
-                        profile_settings["shard_count"],
-                    )
-                    if missing_report is not None:
-                        if args.summary:
-                            _write_json_atomic(args.summary, missing_report)
-                        _print_corpus_refusal(missing_report)
-                        return 1
-                deltas = [load_delta(path) for path in args.deltas]
                 try:
+                    deltas = [load_delta(path) for path in args.deltas]
+                    provenance_options = {
+                        # Every publication path is fail-closed. Legacy shard
+                        # deltas cannot prove that their audit completed.
+                        "require_provenance": True,
+                        "expected_shard_count": (
+                            profile_settings["shard_count"]
+                            if profile_settings is not None
+                            else None
+                        ),
+                        "expected_replay_shard": (
+                            profile_settings["replay_shard"]
+                            if profile_settings is not None
+                            else None
+                        ),
+                    }
+                    working_snapshot = None
                     if args.working:
+                        working_corpus, working_snapshot = load_corpus_snapshot(
+                            args.working
+                        )
                         merged, summary = publish_deltas(
-                            load_corpus(args.working),
+                            working_corpus,
                             deltas,
                             seeds=args.seed_chain,
                             retain_not_found_runs=args.retain_not_found_runs,
@@ -636,21 +647,46 @@ def main(argv=None):
                                     else None
                                 )
                             ),
+                            **provenance_options,
                         )
                     else:
                         merged, summary = merge_deltas(
                             deltas,
                             retain_not_found_runs=args.retain_not_found_runs,
                             max_entries=args.max_entries,
+                            **provenance_options,
                         )
+                    if args.summary:
+                        _write_json_atomic(args.summary, summary)
+                    if (
+                        args.working
+                        and args.output.resolve() == args.working.resolve()
+                    ):
+                        write_corpus_atomic_if_unchanged(
+                            args.output, merged, working_snapshot
+                        )
+                    else:
+                        write_corpus_atomic(args.output, merged)
                 except (CorpusPublishRefused, CorpusSizeLimitError) as exc:
                     if args.summary:
                         _write_json_atomic(args.summary, exc.report)
                     _print_corpus_refusal(exc.report)
                     return 1
-                if args.summary:
-                    _write_json_atomic(args.summary, summary)
-                write_corpus_atomic(args.output, merged)
+                except ChainCorpusError as exc:
+                    report = {
+                        "status": "refused",
+                        "added": [],
+                        "retired": [],
+                        "kept": [],
+                        "refused": [{
+                            "rule": "invalid_delta",
+                            "reason": str(exc),
+                        }],
+                    }
+                    if args.summary:
+                        _write_json_atomic(args.summary, report)
+                    _print_corpus_refusal(report)
+                    return 1
                 retired = summary.get("retired", ())
                 if retired and not isinstance(retired[0], dict):
                     details = {
