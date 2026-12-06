@@ -2146,8 +2146,6 @@ class RecoveryStateExplorer(object):
         refused = None
         if self.plan_only or self.replay_only:
             refused = "unsupported_in_plan_or_replay_only"
-        elif getattr(self, "shard_count", 1) > 1:
-            refused = "sharded_state_search_unsupported"
         elif not self._read_set_tracking_complete:
             refused = (
                 self._read_set_tracking_incomplete_reason
@@ -2377,10 +2375,7 @@ class RecoveryStateExplorer(object):
         )
         check_ops = bool(
             entry.has_recovery_trace
-            and (
-                self._verify_read_set_reuse is not None
-                or int(generation) < self.max_cuts
-            )
+            and int(generation) < self.max_cuts
         )
         comparison = compare_read_set_verification(
             donor_result=donor_result,
@@ -4635,7 +4630,9 @@ class RecoveryStateExplorer(object):
             chains[id(row)] = booted_entry.get("chain") or ()
             parent = booted_entry.get("parent")
             parent_ops[id(row)] = (
-                self.calibration_operations if parent is None else self._traces[parent]
+                self.calibration_operations
+                if parent is None
+                else self._parent_trace(parent)
             )
         for row, sibling, chosen_index in passing_siblings(records):
             if sibling is not None:
