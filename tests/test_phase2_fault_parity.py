@@ -588,6 +588,60 @@ def test_pair_cross_check_reports_missed_computed_cut_as_infrastructure() -> Non
     assert "cut 2" in status["error"]
 
 
+def test_matched_pair_cross_check_defers_recovery_boot_to_explorer() -> None:
+    runtime = _Phase2Runtime()
+    expected = SimpleNamespace(identity_hex=lambda: "computed-state")
+    runtime.ns["first_persistent_difference"] = lambda *_args: None
+    runtime.ns["_snapshot_mram_uncorrectable_offsets"] = runtime._fault_offsets
+    runtime.ns["_state_search_begin_live_trace"] = lambda _diagnostic: object()
+    runtime.ns["_state_search_finish_live_trace"] = (
+        lambda _diagnostic, _observation, _cut=None: ("start", (), "base")
+    )
+
+    result = runtime.ns["run_phase2_fault"](
+        0,
+        1,
+        cross_check_expected=expected,
+        diagnostic={},
+    )
+
+    assert result == {
+        "phase2_fault": {
+            "cross_check_persistent_state": {
+                "matched": True,
+                "state_identity": "computed-state",
+            }
+        }
+    }
+    assert "p2fault_p3_0_1" not in runtime.marks_seen_by_boot
+
+
+def test_matched_chain_cross_check_defers_final_boot_to_explorer() -> None:
+    runtime = _Phase2Runtime()
+    expected = SimpleNamespace(identity_hex=lambda: "computed-state")
+    runtime.ns["first_persistent_difference"] = lambda *_args: None
+    runtime.ns["_state_search_begin_live_trace"] = lambda _diagnostic: object()
+    runtime.ns["_state_search_finish_live_trace"] = (
+        lambda _diagnostic, _observation, _cut=None: ("start", (), "base")
+    )
+
+    result = runtime.ns["run_phase2_fault_chain"](
+        [(0, "w"), (1, "w"), (2, "w")],
+        cross_check_expected=expected,
+        diagnostic={},
+    )
+
+    assert result == {
+        "phase2_fault_chain": {
+            "cross_check_persistent_state": {
+                "matched": True,
+                "state_identity": "computed-state",
+            }
+        }
+    }
+    assert "pchain_final_3" not in runtime.marks_seen_by_boot
+
+
 def test_deferred_state_search_pair_cross_check_reuses_tracking_gate() -> None:
     runtime = _Phase2Runtime()
     runtime.miss_pair_second = True
