@@ -1406,6 +1406,175 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
         self.assertIn("_writeback_trace_validation_result", text)
         self.assertIn("error_kind': 'writeback_trace_validation'", text)
 
+    def test_native_writeback_capability_is_narrow_and_cached(self) -> None:
+        tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))
+        function = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "_native_writeback_replay_capability"
+        )
+        safety_calls: list[str] = []
+        with tempfile.NamedTemporaryFile() as trace:
+            namespace: dict[str, object] = {
+                "_native_writeback_replay_eligibility": None,
+                "backend": {"kind": "fast"},
+                "torn_word_explicit": False,
+                "writeback_capacity": lambda: 2,
+                "trace_file_bin_path": trace.name,
+                "erase_trace_file_path": "",
+                "erase_trace_file_bin_path": "",
+                "_writeback_barriers": {0x08000010},
+                "_native_write_trace_is_safe": lambda: safety_calls.append("write"),
+                "_native_erase_trace_is_safe": lambda: safety_calls.append("erase"),
+                "ensure_trace_replay_engine": lambda: SimpleNamespace(
+                    ReplayWriteback=lambda *_args: None
+                ),
+                "os": os,
+            }
+            exec(
+                compile(
+                    ast.Module(body=[function], type_ignores=[]),
+                    str(PY_PATH),
+                    "exec",
+                ),
+                namespace,
+            )
+            self.assertEqual(
+                namespace["_native_writeback_replay_capability"](), (True, "")
+            )
+            self.assertEqual(
+                namespace["_native_writeback_replay_capability"](), (True, "")
+            )
+        self.assertEqual(safety_calls, ["write"])
+
+        namespace["_native_writeback_replay_eligibility"] = None
+        namespace["backend"] = {"kind": "mram"}
+        eligible, reason = namespace["_native_writeback_replay_capability"]()
+        self.assertFalse(eligible)
+        self.assertIn("not fixed-width fast flash", reason)
+        self.assertEqual(safety_calls, ["write"])
+
+    def test_native_writeback_executor_never_falls_back_after_invocation(self) -> None:
+        tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))
+        wanted = {"NativeWritebackReplayError", "_native_writeback_replay"}
+        nodes = [
+            node
+            for node in tree.body
+            if (
+                isinstance(node, ast.FunctionDef)
+                and node.name == "_native_writeback_replay"
+            )
+            or (
+                isinstance(node, ast.ClassDef)
+                and node.name == "NativeWritebackReplayError"
+            )
+        ]
+        self.assertEqual({node.name for node in nodes}, wanted)
+
+        class FakeArray:
+            @staticmethod
+            def CreateInstance(_kind: object, length: int) -> list[int | None]:
+                return [None] * length
+
+        class Engine:
+            LastFaultEncountered = True
+            LastFaultAddress = 0x08000008
+            LastWritebackDiscarded = 2
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def ReplayWriteback(self, *_args: object) -> int:
+                self.calls += 1
+                return 7
+
+        fake_system = SimpleNamespace(Array=FakeArray, UInt32=int)
+        previous_system = sys.modules.get("System")
+        sys.modules["System"] = fake_system
+        try:
+            engine = Engine()
+            namespace: dict[str, object] = {
+                "_native_writeback_replay_capability": lambda: (True, ""),
+                "_writeback_barriers": set(),
+                "ensure_trace_replay_engine": lambda: engine,
+                "trace_file_bin_path": "write.bin",
+                "erase_trace_file_path": "",
+                "erase_trace_file_bin_path": "",
+                "writeback_capacity": lambda: 2,
+                "writeback_erase_flushes": False,
+                "_runtime_erase_fill_byte": lambda: 0xFF,
+                "log": lambda _message: None,
+            }
+            exec(
+                compile(
+                    ast.Module(body=nodes, type_ignores=[]),
+                    str(PY_PATH),
+                    "exec",
+                ),
+                namespace,
+            )
+            self.assertIsNone(namespace["_native_writeback_replay"](-1, 16))
+            result = namespace["_native_writeback_replay"](8, 16)
+            self.assertEqual(
+                result,
+                {
+                    "writes_applied": 7,
+                    "fault_injected": True,
+                    "fault_address": 0x08000008,
+                    "discarded": 2,
+                },
+            )
+            self.assertEqual(engine.calls, 1)
+
+            class BrokenEvidenceEngine(Engine):
+                @property
+                def LastFaultEncountered(self) -> bool:
+                    raise RuntimeError("evidence unavailable")
+
+            broken = BrokenEvidenceEngine()
+            namespace["ensure_trace_replay_engine"] = lambda: broken
+            with self.assertRaisesRegex(
+                namespace["NativeWritebackReplayError"], "evidence unavailable"
+            ):
+                namespace["_native_writeback_replay"](8, 16)
+            self.assertEqual(broken.calls, 1)
+        finally:
+            if previous_system is None:
+                del sys.modules["System"]
+            else:
+                sys.modules["System"] = previous_system
+
+    def test_native_writeback_failure_row_is_explicit_infrastructure(self) -> None:
+        tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))
+        function = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "_native_writeback_replay_failure_result"
+        )
+        namespace: dict[str, object] = {}
+        exec(
+            compile(
+                ast.Module(body=[function], type_ignores=[]),
+                str(PY_PATH),
+                "exec",
+            ),
+            namespace,
+        )
+        result = namespace["_native_writeback_replay_failure_result"](
+            17, "w", "target write failed"
+        )
+        self.assertTrue(result["infrastructure_error"])
+        self.assertEqual(result["boot_outcome"], "infra_error")
+        self.assertEqual(result["error_kind"], "native_writeback_replay")
+        self.assertEqual(
+            result["signals"]["trace_replay_mode"], "native_writeback_failed"
+        )
+        self.assertEqual(
+            result["writeback_snapshot_reconstruction"]["status"], "disabled"
+        )
+
     def test_writeback_control_dispatch_runs_without_replay_provenance(self) -> None:
         """A clean control must reach execute mode even when writeback is on."""
         tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))

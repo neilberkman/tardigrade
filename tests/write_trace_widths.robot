@@ -410,3 +410,76 @@ SPINORFlash And I2CEEPROM Emit Explicit Chunk Widths In Write Trace
     ${i2c_trace}=    Execute Command    i2cEeprom WriteTraceToString
     Should Contain    ${i2c_trace}    1:32:3721182122:4
     Should Contain    ${i2c_trace}    2:36:30702:2
+
+Native Writeback Replay Preserves FIFO Barrier And Erase Boundaries
+    Create NRF52 Fast Machine
+    ${writes}=    Set Variable    ${OUTPUT DIR}/native_writeback_writes.bin
+    ${erases}=    Set Variable    ${OUTPUT DIR}/native_writeback_erases.bin
+    Execute Command    python "import struct; f=open(r'${writes}', 'wb'); f.write(b''.join(struct.pack('<III', *row) for row in ((1,0,0x11111111),(2,4,0x22222222),(3,8,0x33333333),(4,12,0x44444444),(5,16,0x55555555),(6,20,0x66666666)))); f.close()"
+    Execute Command    python "import struct; f=open(r'${erases}', 'wb'); f.write(struct.pack('<III', 3, 4, 8)); f.close()"
+    Execute Command    sysbus WriteDoubleWord 0x0000C000 0xFFFFFFFF
+    Execute Command    sysbus WriteDoubleWord 0x0000C004 0xFFFFFFFF
+    Execute Command    sysbus WriteDoubleWord 0x0000C008 0xFFFFFFFF
+    Execute Command    sysbus WriteDoubleWord 0x0000C00C 0xFFFFFFFF
+    Execute Command    sysbus WriteDoubleWord 0x0000C010 0xFFFFFFFF
+    Execute Command    sysbus WriteDoubleWord 0x0000C014 0xFFFFFFFF
+    Execute Command    python "import System; e=monitor.Machine['sysbus.trace_replay']; b=System.Array.CreateInstance(System.UInt32,1); b[0]=0x0000C010; n=e.ReplayWriteback(r'${writes}',r'${erases}',6,16,0xFF,2,False,b,True); assert int(n)==3; assert e.LastFaultEncountered and int(e.LastFaultAddress)==0x0000C014; assert int(e.LastFaultWordValue)==0; assert int(e.LastWritebackDiscarded)==0; assert len(e.LastWritebackPending)==0; ev=list(e.LastWritebackEvents); assert len(ev)==2; assert str(ev[0].Trigger)=='capacity' and int(ev[0].WriteIndex)==1 and int(ev[0].Address)==0x0000C000 and int(ev[0].FlushedCount)==1; assert str(ev[1].Trigger)=='address' and int(ev[1].WriteIndex)==5 and int(ev[1].Address)==0x0000C010 and int(ev[1].FlushedCount)==2"
+    ${word0}=    Execute Command    sysbus ReadDoubleWord 0x0000C000
+    ${word1}=    Execute Command    sysbus ReadDoubleWord 0x0000C004
+    ${word2}=    Execute Command    sysbus ReadDoubleWord 0x0000C008
+    ${word3}=    Execute Command    sysbus ReadDoubleWord 0x0000C00C
+    ${word4}=    Execute Command    sysbus ReadDoubleWord 0x0000C010
+    ${word5}=    Execute Command    sysbus ReadDoubleWord 0x0000C014
+    Should Be Equal As Numbers    ${word0}    0x11111111
+    Should Be Equal As Numbers    ${word1}    0xFFFFFFFF
+    Should Be Equal As Numbers    ${word2}    0xFFFFFFFF
+    Should Be Equal As Numbers    ${word3}    0x44444444
+    Should Be Equal As Numbers    ${word4}    0x55555555
+    Should Be Equal As Numbers    ${word5}    0xFFFFFFFF
+
+Native Writeback Capacity Zero Commits Every Pre-Fault Write
+    Create NRF52 Fast Machine
+    ${writes}=    Set Variable    ${OUTPUT DIR}/native_writeback_capacity_zero.bin
+    Execute Command    python "import struct; f=open(r'${writes}', 'wb'); f.write(b''.join(struct.pack('<III', *row) for row in ((1,0,0x11111111),(2,4,0x22222222),(3,8,0x33333333)))); f.close()"
+    Execute Command    python "import System; e=monitor.Machine['sysbus.trace_replay']; b=System.Array.CreateInstance(System.UInt32,0); n=e.ReplayWriteback(r'${writes}','',3,16,0xFF,0,False,b,True); assert int(n)==2; assert e.LastFaultEncountered; assert int(e.LastWritebackDiscarded)==0; assert len(e.LastWritebackPending)==0; assert [str(x.Trigger) for x in e.LastWritebackEvents]==['capacity','capacity']"
+    ${word0}=    Execute Command    sysbus ReadDoubleWord 0x0000C000
+    ${word1}=    Execute Command    sysbus ReadDoubleWord 0x0000C004
+    ${word2}=    Execute Command    sysbus ReadDoubleWord 0x0000C008
+    Should Be Equal As Numbers    ${word0}    0x11111111
+    Should Be Equal As Numbers    ${word1}    0x22222222
+    Should Be Equal As Numbers    ${word2}    0x00000000
+    Execute Command    python "e=monitor.Machine['sysbus.trace_replay']; e.Replay(r'${writes}',2); assert len(e.LastWritebackPending)==0 and len(e.LastWritebackEvents)==0 and int(e.LastWritebackDiscarded)==0"
+
+Native Writeback Rejects Malformed And Sparse-Boundary Input Safely
+    Create NRF52 Fast Machine
+    ${bad_length}=    Set Variable    ${OUTPUT DIR}/native_writeback_bad_length.bin
+    ${bad_order}=    Set Variable    ${OUTPUT DIR}/native_writeback_bad_order.bin
+    ${sparse}=    Set Variable    ${OUTPUT DIR}/native_writeback_sparse.bin
+    ${late_erase}=    Set Variable    ${OUTPUT DIR}/native_writeback_late_erase.bin
+    Execute Command    python "f=open(r'${bad_length}', 'wb'); f.write(b'bad'); f.close()"
+    Execute Command    python "import struct; f=open(r'${bad_order}', 'wb'); f.write(struct.pack('<IIIIII',2,0,1,1,4,2)); f.close()"
+    Execute Command    python "import struct; f=open(r'${sparse}', 'wb'); f.write(struct.pack('<IIIIII',1,0,0x11111111,100,4,0x22222222)); f.close()"
+    Execute Command    python "import struct; f=open(r'${late_erase}', 'wb'); f.write(struct.pack('<III',50,0,4)); f.close()"
+    Execute Command    sysbus WriteDoubleWord 0x0000C000 0xAABBCCDD
+    Run Keyword And Expect Error    *    Execute Command    python "import System; e=monitor.Machine['sysbus.trace_replay']; b=System.Array.CreateInstance(System.UInt32,0); e.ReplayWriteback(r'${bad_length}','',2,16,0xFF,1,False,b,True)"
+    Execute Command    python "e=monitor.Machine['sysbus.trace_replay']; assert not e.LastFaultEncountered and int(e.LastWritesApplied)==0 and int(e.LastWritebackDiscarded)==0 and len(e.LastWritebackPending)==0 and len(e.LastWritebackEvents)==0"
+    Run Keyword And Expect Error    *    Execute Command    python "import System; e=monitor.Machine['sysbus.trace_replay']; b=System.Array.CreateInstance(System.UInt32,0); e.ReplayWriteback(r'${bad_order}','',3,16,0xFF,1,False,b,True)"
+    ${unchanged}=    Execute Command    sysbus ReadDoubleWord 0x0000C000
+    Should Be Equal As Numbers    ${unchanged}    0xAABBCCDD
+    Execute Command    python "import System; e=monitor.Machine['sysbus.trace_replay']; b=System.Array.CreateInstance(System.UInt32,0); n=e.ReplayWriteback(r'${sparse}',r'${late_erase}',2,16,0xFF,1,False,b,True); assert int(n)==0; assert not e.LastFaultEncountered; assert int(e.LastWritebackDiscarded)==1"
+    ${late_erase_unchanged}=    Execute Command    sysbus ReadDoubleWord 0x0000C000
+    Should Be Equal As Numbers    ${late_erase_unchanged}    0xAABBCCDD
+
+Native Writeback Erase Flushes All Pending Writes Before Erase
+    Create NRF52 Fast Machine
+    ${writes}=    Set Variable    ${OUTPUT DIR}/native_writeback_erase_flush_writes.bin
+    ${erases}=    Set Variable    ${OUTPUT DIR}/native_writeback_erase_flush_erases.bin
+    Execute Command    python "import struct; f=open(r'${writes}', 'wb'); f.write(b''.join(struct.pack('<III', *row) for row in ((1,0,0x11111111),(2,8,0x22222222),(3,12,0x33333333)))); f.close()"
+    Execute Command    python "import struct; f=open(r'${erases}', 'wb'); f.write(struct.pack('<III', 2, 0, 4)); f.close()"
+    Execute Command    python "import System; e=monitor.Machine['sysbus.trace_replay']; b=System.Array.CreateInstance(System.UInt32,0); n=e.ReplayWriteback(r'${writes}',r'${erases}',3,16,0xFF,8,True,b,True); assert int(n)==2; assert e.LastFaultEncountered and int(e.LastFaultAddress)==0x0000C00C; assert int(e.LastWritebackDiscarded)==0; assert len(e.LastWritebackPending)==0; ev=list(e.LastWritebackEvents); assert len(ev)==1; assert str(ev[0].Trigger)=='erase_flush' and int(ev[0].WriteIndex)==2 and int(ev[0].Address)==0x0000C000 and int(ev[0].FlushedCount)==2"
+    ${erased}=    Execute Command    sysbus ReadDoubleWord 0x0000C000
+    ${persisted}=    Execute Command    sysbus ReadDoubleWord 0x0000C008
+    ${interrupted}=    Execute Command    sysbus ReadDoubleWord 0x0000C00C
+    Should Be Equal As Numbers    ${erased}    0xFFFFFFFF
+    Should Be Equal As Numbers    ${persisted}    0x22222222
+    Should Be Equal As Numbers    ${interrupted}    0x00000000
