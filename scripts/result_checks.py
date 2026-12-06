@@ -63,6 +63,80 @@ def _uncorrectable_read_addresses(signals: Any) -> set[int]:
     }
 
 
+def _resolve_uncorrectable_cut_address(result: Dict[str, Any]) -> Optional[int]:
+    """Return the single unambiguous cut word address for a result, or None."""
+    def declared_address(value: Any) -> Optional[int]:
+        if not isinstance(value, (int, str)) or isinstance(value, bool):
+            return None
+        return _address_int(value)
+
+    evidence = result.get("mram_fault_evidence")
+    if "mram_fault_evidence" in result and not isinstance(evidence, dict):
+        return None
+    evidence_address = None
+    if isinstance(evidence, dict) and "uncorrectable_word_address" in evidence:
+        evidence_address = declared_address(evidence["uncorrectable_word_address"])
+        if evidence_address is None:
+            return None
+    result_address = None
+    if "fault_address" in result:
+        result_address = declared_address(result["fault_address"])
+        if result_address is None:
+            return None
+    search = result.get("recovery_state_search")
+    if "recovery_state_search" in result and not isinstance(search, dict):
+        return None
+    chain = search.get("chain") if isinstance(search, dict) else None
+    if isinstance(search, dict) and "chain" in search and not isinstance(chain, dict):
+        return None
+    cuts = chain.get("cuts") if isinstance(chain, dict) else None
+    if isinstance(chain, dict) and "cuts" in chain and (
+        not isinstance(cuts, list) or not cuts
+    ):
+        return None
+    cut_address = None
+    if isinstance(cuts, list) and cuts:
+        if not isinstance(cuts[-1], dict):
+            return None
+        final_cut = cuts[-1]
+        cut_addresses = []
+        for cut_address_field in ("address", "fault_address"):
+            if cut_address_field not in final_cut:
+                continue
+            parsed = declared_address(final_cut[cut_address_field])
+            if parsed is None:
+                return None
+            cut_addresses.append(parsed)
+        if len(set(cut_addresses)) > 1:
+            return None
+        if cut_addresses:
+            cut_address = cut_addresses[0]
+    declared_addresses = {
+        value for value in (evidence_address, result_address, cut_address)
+        if value is not None
+    }
+    if len(declared_addresses) > 1:
+        return None
+    fault_address = evidence_address
+    if fault_address is None:
+        fault_address = result_address
+    if fault_address is None and isinstance(evidence, dict):
+        fallback_field = (
+            "program_address" if "program_address" in evidence
+            else "erase_address" if "erase_address" in evidence
+            else None
+        )
+        if fallback_field is not None:
+            fault_address = declared_address(evidence[fallback_field])
+            if fault_address is None:
+                return None
+    if fault_address is None:
+        fault_address = cut_address
+    if cut_address is not None and fault_address != cut_address:
+        return None
+    return fault_address
+
+
 def _annotate_uncorrectable_cut_word(result: Dict[str, Any]) -> None:
     def declared_address(value: Any) -> Optional[int]:
         if not isinstance(value, (int, str)) or isinstance(value, bool):
@@ -90,70 +164,7 @@ def _annotate_uncorrectable_cut_word(result: Dict[str, Any]) -> None:
         )
         if parsed is not None
     }
-    evidence = result.get("mram_fault_evidence")
-    if "mram_fault_evidence" in result and not isinstance(evidence, dict):
-        return
-    evidence_address = None
-    if isinstance(evidence, dict) and "uncorrectable_word_address" in evidence:
-        evidence_address = declared_address(evidence["uncorrectable_word_address"])
-        if evidence_address is None:
-            return
-    result_address = None
-    if "fault_address" in result:
-        result_address = declared_address(result["fault_address"])
-        if result_address is None:
-            return
-    search = result.get("recovery_state_search")
-    if "recovery_state_search" in result and not isinstance(search, dict):
-        return
-    chain = search.get("chain") if isinstance(search, dict) else None
-    if isinstance(search, dict) and "chain" in search and not isinstance(chain, dict):
-        return
-    cuts = chain.get("cuts") if isinstance(chain, dict) else None
-    if isinstance(chain, dict) and "cuts" in chain and (
-        not isinstance(cuts, list) or not cuts
-    ):
-        return
-    cut_address = None
-    if isinstance(cuts, list) and cuts:
-        if not isinstance(cuts[-1], dict):
-            return
-        final_cut = cuts[-1]
-        cut_addresses = []
-        for cut_address_field in ("address", "fault_address"):
-            if cut_address_field not in final_cut:
-                continue
-            parsed = declared_address(final_cut[cut_address_field])
-            if parsed is None:
-                return
-            cut_addresses.append(parsed)
-        if len(set(cut_addresses)) > 1:
-            return
-        if cut_addresses:
-            cut_address = cut_addresses[0]
-    declared_addresses = {
-        value for value in (evidence_address, result_address, cut_address)
-        if value is not None
-    }
-    if len(declared_addresses) > 1:
-        return
-    fault_address = evidence_address
-    if fault_address is None:
-        fault_address = result_address
-    if fault_address is None and isinstance(evidence, dict):
-        fallback_field = (
-            "program_address" if "program_address" in evidence
-            else "erase_address" if "erase_address" in evidence
-            else None
-        )
-        if fallback_field is not None:
-            fault_address = declared_address(evidence[fallback_field])
-            if fault_address is None:
-                return
-    if fault_address is None:
-        fault_address = cut_address
-    if cut_address is not None and fault_address != cut_address:
-        return
+    fault_address = _resolve_uncorrectable_cut_address(result)
     if fault_address is None or fault_address not in marked:
         return
 

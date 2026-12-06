@@ -37,13 +37,22 @@ CHECKS_DIR_NAME = "checks"
 _IDENTITY_DETAIL_FIELDS = ("relation", "group", "field", "path", "slot", "check")
 _MEMORY_CHECK_IDENTITY_FIELDS = ("index", "address", "op", "expected", "mask", "symbol", "image")
 # Signals of a sweep row that a bundle's recovery boot also records.
-BUNDLE_SIGNAL_FIELDS = ("success_checks", "matched_image", "matched_allowed_image")
+BUNDLE_SIGNAL_FIELDS = (
+    "success_checks",
+    "matched_image",
+    "matched_allowed_image",
+    "uncorrectable_read",
+    "uncorrectable_words_at_fault",
+)
 
 KIND_INVARIANT = "invariant"
 KIND_STATE_RELATION = "state_relation"
 KIND_SEMANTIC_ASSERTION = "semantic_assertion"
 KIND_SEMANTIC_OBSERVATION = "semantic_observation"
 KIND_MEMORY_CHECK = "memory_check"
+KIND_UNCORRECTABLE_CUT_WORD = "uncorrectable_cut_word"
+
+UNCORRECTABLE_CUT_WORD_FINDING = "uncorrectable_read_of_cut_word"
 
 _KIND_LABELS = {
     KIND_INVARIANT: "invariant",
@@ -51,6 +60,7 @@ _KIND_LABELS = {
     KIND_SEMANTIC_ASSERTION: "semantic assertion",
     KIND_SEMANTIC_OBSERVATION: "semantic observation",
     KIND_MEMORY_CHECK: "memory check",
+    KIND_UNCORRECTABLE_CUT_WORD: "uncorrectable cut-word read",
 }
 
 
@@ -204,12 +214,89 @@ def _is_unspecific_memory_failure(failure: Dict[str, Any]) -> bool:
     return failure.get("kind") == KIND_MEMORY_CHECK and "index" not in failure and "address" not in failure
 
 
+def _format_cut_word_address(value: Any) -> Optional[str]:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    try:
+        parsed = int(value, 0) if isinstance(value, str) else int(value)
+    except (TypeError, ValueError):
+        return None
+    return "0x{:08X}".format(parsed)
+
+
+def uncorrectable_cut_word_failures(row: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Per-cycle uncorrectable cut-word read attribution recorded on a row."""
+    cycles = row.get("boot_cycles")
+    per_cycle: Dict[int, Optional[str]] = {}
+    row_address = _format_cut_word_address(row.get("finding_address"))
+    row_has_finding = (
+        row.get("finding_class") == UNCORRECTABLE_CUT_WORD_FINDING
+        or UNCORRECTABLE_CUT_WORD_FINDING in (row.get("finding_codes") or ())
+    )
+    if isinstance(cycles, list) and cycles:
+        for index, cycle in enumerate(cycles):
+            if not isinstance(cycle, dict):
+                continue
+            if (
+                cycle.get("finding_class") == UNCORRECTABLE_CUT_WORD_FINDING
+                or UNCORRECTABLE_CUT_WORD_FINDING in (cycle.get("finding_codes") or ())
+            ):
+                cycle_idx = int(cycle.get("cycle", index))
+                addr = _format_cut_word_address(cycle.get("finding_address")) or row_address
+                per_cycle[cycle_idx] = addr
+        raw_cycles = row.get("uncorrectable_cut_word_cycles")
+        if isinstance(raw_cycles, list):
+            for raw_cycle in raw_cycles:
+                if isinstance(raw_cycle, int) and not isinstance(raw_cycle, bool):
+                    per_cycle.setdefault(raw_cycle, row_address)
+        if not per_cycle and row_has_finding:
+            executed = [
+                int(cycle.get("cycle", index))
+                for index, cycle in enumerate(cycles)
+                if isinstance(cycle, dict)
+                and str(cycle.get("boot_outcome") or "").strip().lower()
+                not in {"skipped", "unreached", ""}
+            ]
+            for cycle_idx in (executed or [0]):
+                per_cycle[cycle_idx] = row_address
+    else:
+        raw_cycles = row.get("uncorrectable_cut_word_cycles")
+        if isinstance(raw_cycles, list) and raw_cycles:
+            for raw_cycle in raw_cycles:
+                if isinstance(raw_cycle, int) and not isinstance(raw_cycle, bool):
+                    per_cycle[raw_cycle] = row_address
+        elif row_has_finding:
+            per_cycle[0] = row_address
+
+    failures: List[Dict[str, Any]] = []
+    for cycle_idx, addr in sorted(per_cycle.items()):
+        failure: Dict[str, Any] = {
+            "kind": KIND_UNCORRECTABLE_CUT_WORD,
+            "finding": UNCORRECTABLE_CUT_WORD_FINDING,
+            "boot_cycle": cycle_idx,
+        }
+        if addr is not None:
+            failure["observed"] = addr
+            failure["description"] = (
+                "hard_fault after reading cut word {} (boot cycle {})".format(
+                    addr, cycle_idx
+                )
+            )
+        else:
+            failure["description"] = (
+                "hard_fault after reading cut word (boot cycle {})".format(cycle_idx)
+            )
+        failures.append(failure)
+    return failures
+
+
 def recorded_failures(row: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Every failure of one row that a bundle is asked to observe again."""
     return (
         invariant_failures(row.get("invariant_violations"))
         + semantic_failures(row)
         + cycle_memory_check_failures(row)
+        + uncorrectable_cut_word_failures(row)
     )
 
 
@@ -219,6 +306,12 @@ def describe_failure(failure: Dict[str, Any]) -> str:
         subject = "[{}] @ {}".format(failure.get("index"), failure.get("address"))
         if failure.get("image"):
             subject += " (image {})".format(failure["image"])
+        if failure.get("boot_cycle") is not None:
+            subject += " (boot cycle {})".format(failure["boot_cycle"])
+    elif failure.get("kind") == KIND_UNCORRECTABLE_CUT_WORD:
+        subject = str(failure.get("finding") or UNCORRECTABLE_CUT_WORD_FINDING)
+        if failure.get("observed"):
+            subject += " @ {}".format(failure["observed"])
         if failure.get("boot_cycle") is not None:
             subject += " (boot cycle {})".format(failure["boot_cycle"])
     elif failure.get("kind") == KIND_STATE_RELATION:
@@ -299,6 +392,12 @@ def bundle_observation(source: Dict[str, Any], inputs: Dict[str, Any]) -> Dict[s
     }
     if inputs.get("operation_kind"):
         observation["operation_kind"] = inputs["operation_kind"]
+    if "fault_address" in inputs:
+        observation["fault_address"] = inputs["fault_address"]
+    if isinstance(inputs.get("mram_fault_evidence"), dict):
+        observation["mram_fault_evidence"] = dict(inputs["mram_fault_evidence"])
+    if isinstance(inputs.get("recovery_state_search"), dict):
+        observation["recovery_state_search"] = inputs["recovery_state_search"]
     if isinstance(inputs.get("pre_state"), dict):
         observation["pre_state"] = inputs["pre_state"]
     if isinstance(inputs.get("control_state"), dict):
@@ -306,7 +405,33 @@ def bundle_observation(source: Dict[str, Any], inputs: Dict[str, Any]) -> Dict[s
     if isinstance(inputs.get("update_sequence"), dict):
         observation["update_sequence"] = inputs["update_sequence"]
     if cycles:
-        observation["boot_cycles"] = cycles
+        copied_cycles = []
+        for cycle in cycles:
+            if isinstance(cycle, dict):
+                copied = dict(cycle)
+                if isinstance(cycle.get("signals"), dict):
+                    copied["signals"] = dict(cycle["signals"])
+                copied_cycles.append(copied)
+            else:
+                copied_cycles.append(cycle)
+        observation["boot_cycles"] = copied_cycles
+    has_marked_in_signals = (
+        "uncorrectable_words_at_fault" in signals
+        or any(
+            isinstance(cycle, dict)
+            and isinstance(cycle.get("signals"), dict)
+            and "uncorrectable_words_at_fault" in cycle["signals"]
+            for cycle in cycles
+        )
+    )
+    if not has_marked_in_signals:
+        if isinstance(source.get("uncorrectable_words"), list) and source["uncorrectable_words"]:
+            signals["uncorrectable_words_at_fault"] = list(source["uncorrectable_words"])
+        elif (
+            isinstance(inputs.get("uncorrectable_words_at_fault"), list)
+            and inputs["uncorrectable_words_at_fault"]
+        ):
+            signals["uncorrectable_words_at_fault"] = list(inputs["uncorrectable_words_at_fault"])
     for stage in ("semantic_state", "fault_semantic_state"):
         if isinstance(source.get(stage), dict):
             observation[stage] = source[stage]
@@ -359,9 +484,86 @@ def evaluate_checks(
     return evaluated
 
 
-def observed_failures(result: Dict[str, Any], config: Dict[str, Any], root: Path) -> List[Dict[str, Any]]:
-    """Failures of a bundle run: evaluated checks plus the reproducer's memory checks."""
-    observation = bundle_observation(result, config.get("row_inputs") or {})
+def _annotate_bundle_cut_word(
+    observation: Dict[str, Any],
+    result: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Recompute uncorrectable cut-word attribution from observed replay signals."""
+    from result_checks import _annotate_uncorrectable_cut_word
+
+    def _strip_cut_word_fields(target: Dict[str, Any]) -> None:
+        if target.get("finding_class") == UNCORRECTABLE_CUT_WORD_FINDING:
+            target.pop("finding_class", None)
+            target.pop("finding_address", None)
+        target.pop("uncorrectable_cut_word_cycles", None)
+        if isinstance(target.get("finding_codes"), list):
+            remaining_codes = [
+                code for code in target["finding_codes"]
+                if code != UNCORRECTABLE_CUT_WORD_FINDING
+            ]
+            if remaining_codes:
+                target["finding_codes"] = remaining_codes
+            else:
+                target.pop("finding_codes", None)
+
+    working = dict(observation)
+    if isinstance(working.get("signals"), dict):
+        working["signals"] = dict(working["signals"])
+    _strip_cut_word_fields(working)
+    if isinstance(working.get("boot_cycles"), list):
+        clean_cycles = []
+        for cycle in working["boot_cycles"]:
+            if isinstance(cycle, dict):
+                copied = dict(cycle)
+                if isinstance(copied.get("signals"), dict):
+                    copied["signals"] = dict(copied["signals"])
+                _strip_cut_word_fields(copied)
+                clean_cycles.append(copied)
+            else:
+                clean_cycles.append(cycle)
+        working["boot_cycles"] = clean_cycles
+
+    _annotate_uncorrectable_cut_word(working)
+
+    _strip_cut_word_fields(result)
+    if working.get("finding_class") == UNCORRECTABLE_CUT_WORD_FINDING:
+        result["finding_class"] = working["finding_class"]
+        if working.get("finding_address") is not None:
+            result["finding_address"] = working["finding_address"]
+        codes = list(result.get("finding_codes") or ())
+        if UNCORRECTABLE_CUT_WORD_FINDING not in codes:
+            codes.append(UNCORRECTABLE_CUT_WORD_FINDING)
+        result["finding_codes"] = codes
+    if working.get("uncorrectable_cut_word_cycles"):
+        result["uncorrectable_cut_word_cycles"] = list(working["uncorrectable_cut_word_cycles"])
+    if isinstance(result.get("boot_cycles"), list) and isinstance(working.get("boot_cycles"), list):
+        for res_cycle, ann_cycle in zip(result["boot_cycles"], working["boot_cycles"]):
+            if not isinstance(res_cycle, dict) or not isinstance(ann_cycle, dict):
+                continue
+            _strip_cut_word_fields(res_cycle)
+            if ann_cycle.get("finding_class") == UNCORRECTABLE_CUT_WORD_FINDING:
+                res_cycle["finding_class"] = ann_cycle["finding_class"]
+                if ann_cycle.get("finding_address") is not None:
+                    res_cycle["finding_address"] = ann_cycle["finding_address"]
+                cycle_codes = list(res_cycle.get("finding_codes") or ())
+                if UNCORRECTABLE_CUT_WORD_FINDING not in cycle_codes:
+                    cycle_codes.append(UNCORRECTABLE_CUT_WORD_FINDING)
+                res_cycle["finding_codes"] = cycle_codes
+    return working
+
+
+def observed_failures(
+    result: Dict[str, Any],
+    config: Dict[str, Any],
+    root: Path,
+    *,
+    default_marked_words: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Failures of a bundle run: evaluated checks, memory checks, and cut-word attribution."""
+    inputs = dict(config.get("row_inputs") or {})
+    if default_marked_words and "uncorrectable_words_at_fault" not in inputs:
+        inputs["uncorrectable_words_at_fault"] = list(default_marked_words)
+    observation = bundle_observation(result, inputs)
     evaluated = evaluate_checks(observation, config, root)
     result["invariant_violations"] = evaluated["invariant_violations"]
     failures = invariant_failures(evaluated["invariant_violations"])
@@ -372,7 +574,11 @@ def observed_failures(result: Dict[str, Any], config: Dict[str, Any], root: Path
         if enabled:
             result[field] = evaluated[field]
             failures += semantic_failures({field: evaluated[field]})
-    return failures + cycle_memory_check_failures(result)
+    cut_word_failures: List[Dict[str, Any]] = []
+    if config.get("check_uncorrectable_cut_word", True):
+        annotated = _annotate_bundle_cut_word(observation, result)
+        cut_word_failures = uncorrectable_cut_word_failures(annotated)
+    return failures + cycle_memory_check_failures(result) + cut_word_failures
 
 
 def compare_failures(
@@ -482,8 +688,30 @@ def verify_bundle(bundle: Path, out=sys.stdout) -> int:
                         index, observed_cycle_outcome, expected_cycle_outcome
                     )
                 )
-    observed = observed_failures(result, config, bundle / CHECKS_DIR_NAME)
+    pstate_marked = (meta.get("persistent_state") or {}).get("uncorrectable_words")
+    default_marked = list(pstate_marked) if isinstance(pstate_marked, list) else None
+    observed = observed_failures(
+        result,
+        config,
+        bundle / CHECKS_DIR_NAME,
+        default_marked_words=default_marked,
+    )
     comparison = compare_failures(expected, observed)
+    unchecked_failures = list(meta.get("unchecked_failures") or ())
+    expected_cut_word = [
+        item for item in expected if item.get("kind") == KIND_UNCORRECTABLE_CUT_WORD
+    ]
+    if expected_cut_word and result.get("uncorrectable_read_logging_available") is False:
+        problems.append(
+            "uncorrectable cut-word read attribution could not be verified: "
+            "read-address logging was unavailable during replay"
+        )
+        for item in expected_cut_word:
+            note = "{}: read-address logging was unavailable during replay".format(
+                describe_failure(item)
+            )
+            if note not in unchecked_failures:
+                unchecked_failures.append(note)
     if comparison["changed"]:
         problems.append(
             "{} recorded failure(s) recurred on other values".format(len(comparison["changed"]))
@@ -503,7 +731,7 @@ def verify_bundle(bundle: Path, out=sys.stdout) -> int:
     result["changed_failures"] = comparison["changed"]
     result["missing_failures"] = comparison["missing"]
     result["unrecorded_failures"] = comparison["unrecorded"]
-    result["unchecked_failures"] = list(meta.get("unchecked_failures") or ())
+    result["unchecked_failures"] = unchecked_failures
     result["matches_report"] = reproduced
     result_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
