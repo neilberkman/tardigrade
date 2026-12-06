@@ -2608,6 +2608,9 @@ stimulus_scheduler_state_symbol = get_optional_var(
 setup_once_per_machine = get_optional_var(
     'setup_once_per_machine', 'false'
 ).strip().lower() in ('1', 'true', 'yes')
+skip_followup_on_terminal_fault = get_optional_var(
+    'skip_followup_on_terminal_fault', 'false'
+).strip().lower() in ('1', 'true', 'yes')
 
 
 def _decode_profile_json_variable(name, default, expected_type):
@@ -2629,6 +2632,11 @@ declarative_stimulus_frames = _decode_profile_json_variable(
 )
 state_probe_config = _decode_profile_json_variable(
     'state_probe_config_b64', {}, dict
+)
+fault_handler_early_stop_config = _decode_profile_json_variable(
+    'fault_handler_early_stop_b64',
+    {'mode': 'off', 'symbols': [], 'addresses': []},
+    dict,
 )
 expected_rollback_at_cycle = get_optional_int_var('expected_rollback_at_cycle')
 try:
@@ -4697,6 +4705,102 @@ def _provable_terminal_self_branch(cpu_ref, pc_value):
             fmt_u32(symbol.get('start')) if symbol is not None else None
         ),
     }
+
+
+def _read_halfword_safe(address):
+    addr = int(address) & ~1
+    try:
+        return as_int(bus.ReadWord(addr)) & 0xFFFF
+    except Exception:
+        try:
+            return (
+                ((as_int(bus.ReadByte(addr + 1)) & 0xFF) << 8)
+                | (as_int(bus.ReadByte(addr)) & 0xFF)
+            )
+        except Exception:
+            return None
+
+
+def _resolve_provable_fault_self_branch_target(start_addr, max_hops=8):
+    """Follow unconditional Thumb branches from a fault handler to a provable self-branch."""
+    cur = int(start_addr) & ~1
+    seen = set()
+    for _ in range(max(1, int(max_hops))):
+        if cur in seen:
+            return cur, 'loop'
+        seen.add(cur)
+        hw1 = _read_halfword_safe(cur)
+        if hw1 is None:
+            return None
+        # Thumb-16 B . (0xE7FE)
+        if hw1 == 0xE7FE:
+            return cur, '0xE7FE'
+        # Thumb-16 unconditional branch B <imm11>: 11100xxxxxxxxxxx
+        if (hw1 & 0xF800) == 0xE000:
+            imm11 = (hw1 & 0x07FF) << 1
+            if imm11 & 0x0800:
+                imm11 -= 0x1000
+            nxt = (cur + 4 + imm11) & 0xFFFFFFFF
+            if nxt == cur:
+                return cur, '0x{:04X}'.format(hw1)
+            cur = nxt
+            continue
+        # Thumb-32 unconditional branch B.W <imm24>: hw1=11110Sxxxxxxxxxx, hw2=10J1xJ2xxxxxxxxxxx
+        if (hw1 & 0xF800) == 0xF000:
+            hw2 = _read_halfword_safe(cur + 2)
+            if hw2 is not None and (hw2 & 0xD000) == 0x9000:
+                s_bit = (hw1 >> 10) & 1
+                j1 = (hw2 >> 13) & 1
+                j2 = (hw2 >> 11) & 1
+                i1 = (~(j1 ^ s_bit)) & 1
+                i2 = (~(j2 ^ s_bit)) & 1
+                imm25 = (
+                    (s_bit << 24)
+                    | (i1 << 23)
+                    | (i2 << 22)
+                    | ((hw1 & 0x03FF) << 12)
+                    | ((hw2 & 0x07FF) << 1)
+                )
+                if s_bit:
+                    imm25 -= (1 << 25)
+                nxt = (cur + 4 + imm25) & 0xFFFFFFFF
+                if nxt == cur:
+                    return cur, '0x{:04X}{:04X}'.format(hw1, hw2)
+                cur = nxt
+                continue
+        return None
+    return None
+
+
+def _is_unrecoverable_terminal_fault_for_followup_skip(
+    boot_outcome, fault_class, signals, p2_status, actual_writes
+):
+    """Return True when cycle 0 hit an unrecoverable terminal fault with unchanged NVM."""
+    if boot_outcome in ('success', 'success_wrong_slot'):
+        return False
+    if int(actual_writes or 0) != 0:
+        return False
+    if isinstance(p2_status, dict) and int(p2_status.get('erases', 0) or 0) != 0:
+        return False
+    if globals().get('boot_cycle_hook'):
+        return False
+    if isinstance(p2_status, dict):
+        p2_reason = str(p2_status.get('reason') or '')
+        if p2_reason in ('cpu_lockup', 'lockup_erased_vector') or p2_reason.startswith(
+            'fault_handler_early_stop'
+        ):
+            return True
+        if p2_status.get('terminal_self_branch_observation') is not None:
+            return True
+        fhes = p2_status.get('fault_handler_early_stop')
+        if isinstance(fhes, dict) and fhes.get('detected') is True:
+            return True
+    if isinstance(signals, dict):
+        if signals.get('cpu_lockup') is True or signals.get('erased_vector_lockup') is True:
+            return True
+        if signals.get('phase2_terminal_self_branch_observation') is not None:
+            return True
+    return False
 
 def _is_glob_pattern(query):
     for ch in ('*', '?', '['):
@@ -15215,6 +15319,91 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         'interrupt_hook_installed': False,
         'evaluating': False,
     }
+    _fhes_raw = globals().get('fault_handler_early_stop_config')
+    _fhes_cfg = _fhes_raw if isinstance(_fhes_raw, dict) else {}
+    _fhes_mode = str(_fhes_cfg.get('mode', 'off') or 'off').strip().lower()
+    _fhes_symbols = list(_fhes_cfg.get('symbols') or ())
+    _fhes_addresses = list(_fhes_cfg.get('addresses') or ())
+    _fhes_active = bool(
+        (not calibration_mode)
+        and (not stop_on_fault)
+        and (_fhes_mode in ('self_branch', 'any') or _fhes_symbols or _fhes_addresses)
+    )
+    fault_early_stop_state = {
+        'detected': False,
+        'rule': None,
+        'pc': None,
+        'ipsr': None,
+        'exception': None,
+        'instruction': None,
+        'symbol': None,
+        'instructions': None,
+        'self_branch': False,
+    }
+    fault_early_stop_hooks = {}
+
+    def _trigger_fault_early_stop(
+        c_ref, hook_addr, rule, exc_num=None, insn_text=None, is_sb=False, require_fault_ipsr=True
+    ):
+        if fault_early_stop_state['detected'] or lockup_state['detected']:
+            return
+        ipsr_here = _read_cpu_ipsr(c_ref)
+        locked_here = False
+        try:
+            locked_here = bool(getattr(c_ref, 'IsLockedUp', False))
+        except Exception:
+            locked_here = False
+        if require_fault_ipsr and ipsr_here not in (2, 3, 4, 5, 6) and not locked_here:
+            return
+        _allow_post_fault = bool(
+            (effective_criteria or {}).get(
+                'allow_fault_after_success',
+                globals().get('success_allow_fault_after_success', False),
+            )
+        )
+        if _allow_post_fault:
+            _ft_here = _build_fault_timing_snapshot(current_ipsr_now=ipsr_here)
+            if (
+                _ft_here.get('checks_held_before_fault') is True
+                and not _ft_here.get('uncorrectable_read_triggered_fault')
+            ):
+                return
+        sym_ctx = _elf_symbol_context(int(hook_addr) & ~1)
+        fault_early_stop_state['detected'] = True
+        fault_early_stop_state['rule'] = str(rule)
+        fault_early_stop_state['pc'] = fmt_u32(int(hook_addr) & ~1)
+        fault_early_stop_state['ipsr'] = int(ipsr_here)
+        fault_early_stop_state['exception'] = (
+            int(exc_num) if exc_num is not None else int(ipsr_here)
+        )
+        fault_early_stop_state['instruction'] = insn_text
+        fault_early_stop_state['symbol'] = (
+            sym_ctx.get('name') if isinstance(sym_ctx, dict) else None
+        )
+        fault_early_stop_state['instructions'] = int(_current_instructions_now())
+        fault_early_stop_state['self_branch'] = bool(is_sb)
+        try:
+            c_ref.IsHalted = True
+        except Exception:
+            pass
+
+    def _install_fault_early_stop_hook(
+        hook_addr, rule, exc_num=None, insn_text=None, is_sb=False, require_fault_ipsr=True
+    ):
+        addr_norm = int(hook_addr) & ~1
+        if addr_norm in fault_early_stop_hooks or not hasattr(cpu_ref, 'AddHook'):
+            return
+        def _cb(c_ref, _pc_arg, _addr=addr_norm, _rule=rule, _exc=exc_num,
+                _insn=insn_text, _sb=is_sb, _req_ipsr=require_fault_ipsr):
+            _trigger_fault_early_stop(
+                c_ref, _addr, _rule, exc_num=_exc, insn_text=_insn,
+                is_sb=_sb, require_fault_ipsr=_req_ipsr,
+            )
+        try:
+            cpu_ref.AddHook(addr_norm, _cb)
+            fault_early_stop_hooks[addr_norm] = _cb
+        except Exception:
+            pass
     timing_counters = {
         'emulated_s': 0.0,
         'instructions_executed': 0,
@@ -15359,6 +15548,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             pending = int(raw_pending)
         except Exception:
             return
+        target_vec = None
         if 0 < pending < 256 and not lockup_state['detected']:
             target_vec = None
             vtor_irq = 0
@@ -15415,6 +15605,30 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             return
         current_ipsr = _read_cpu_ipsr(cpu_ref)
         if current_ipsr in (3, 4, 5, 6):
+            if (
+                _fhes_active
+                and not lockup_state['detected']
+                and pending in (2, 3)
+                and current_ipsr in (2, 3)
+            ):
+                lockup_state['detected'] = True
+                lockup_state['erased_vector_lockup'] = False
+                lockup_state['architectural_lockup'] = True
+                lockup_state['exception'] = int(pending)
+                lockup_state['vector'] = (
+                    fmt_u32(target_vec) if target_vec is not None else None
+                )
+                lockup_state['vtor'] = fmt_u32(
+                    as_int(bus.ReadDoubleWord(0xE000ED08)) & 0xFFFFFFFF
+                )
+                lockup_state['pc'] = fmt_u32(_read_cpu_pc_fast(cpu_ref))
+                lockup_state['ipsr'] = int(current_ipsr)
+                lockup_state['instructions'] = int(_current_instructions_now())
+                lockup_state['source'] = 'interrupt_begin_lockup_escalation'
+                try:
+                    cpu_ref.IsHalted = True
+                except Exception:
+                    pass
             return
         now_s = _current_timing_emulated_s()
         now_insns = _current_instructions_now()
@@ -15469,6 +15683,59 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             'uncorrectable_read_triggered': uncorr_triggered,
         }
         fault_timing_state['uncorrectable_read_triggered_fault'] = uncorr_triggered
+        if (
+            _fhes_active
+            and _fhes_mode in ('self_branch', 'any')
+            and not fault_early_stop_state['detected']
+            and target_vec is not None
+            and (target_vec & 0xFFFFFFF0) != 0xFFFFFFF0
+        ):
+            _allow_pf_irq = bool(
+                (effective_criteria or {}).get(
+                    'allow_fault_after_success',
+                    globals().get('success_allow_fault_after_success', False),
+                )
+            )
+            if not (_allow_pf_irq and checks_held_at_entry and not uncorr_triggered):
+                if (int(target_vec) & 1) == 0 and pending == 3 and not lockup_state['detected']:
+                    lockup_state['detected'] = True
+                    lockup_state['erased_vector_lockup'] = False
+                    lockup_state['architectural_lockup'] = True
+                    lockup_state['exception'] = int(pending)
+                    lockup_state['vector'] = fmt_u32(target_vec)
+                    lockup_state['vtor'] = fmt_u32(
+                        as_int(bus.ReadDoubleWord(0xE000ED08)) & 0xFFFFFFFF
+                    )
+                    lockup_state['pc'] = fmt_u32(_read_cpu_pc_fast(cpu_ref))
+                    lockup_state['ipsr'] = int(current_ipsr)
+                    lockup_state['instructions'] = int(now_insns)
+                    lockup_state['source'] = 'interrupt_begin_invalid_hardfault_vector'
+                    try:
+                        cpu_ref.IsHalted = True
+                    except Exception:
+                        pass
+                else:
+                    _handler_addr = int(target_vec) & ~1
+                    _sb_fn = globals().get('_resolve_provable_fault_self_branch_target')
+                    _sb_res = _sb_fn(_handler_addr) if callable(_sb_fn) else None
+                    if _sb_res is not None:
+                        _install_fault_early_stop_hook(
+                            _sb_res[0],
+                            'fault_handler_self_branch',
+                            exc_num=pending,
+                            insn_text=_sb_res[1],
+                            is_sb=True,
+                            require_fault_ipsr=True,
+                        )
+                    elif _fhes_mode == 'any':
+                        _install_fault_early_stop_hook(
+                            _handler_addr,
+                            'fault_handler_entry',
+                            exc_num=pending,
+                            insn_text=None,
+                            is_sb=False,
+                            require_fault_ipsr=True,
+                        )
 
     def _record_slice_fault_timing(iter_index, sample_emulated_s, vtor_val, pc_val):
         ipsr_now = _read_cpu_ipsr(cpu_ref)
@@ -15806,6 +16073,26 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             fault_timing_state['interrupt_hook_installed'] = True
         except Exception:
             pass
+    if _fhes_active:
+        for _cfg_addr in _fhes_addresses:
+            _sb_static = _resolve_provable_fault_self_branch_target(_cfg_addr)
+            _install_fault_early_stop_hook(
+                _cfg_addr,
+                'configured_halt_address',
+                insn_text=_sb_static[1] if _sb_static is not None else None,
+                is_sb=_sb_static is not None,
+                require_fault_ipsr=False,
+            )
+        for _cfg_sym in _fhes_symbols:
+            for _sym_addr in _resolve_elf_symbol_addresses(_cfg_sym):
+                _sb_static = _resolve_provable_fault_self_branch_target(_sym_addr)
+                _install_fault_early_stop_hook(
+                    _sym_addr,
+                    'configured_halt_symbol',
+                    insn_text=_sb_static[1] if _sb_static is not None else None,
+                    is_sb=_sb_static is not None,
+                    require_fault_ipsr=False,
+                )
     _fpr_begin_fn = globals().get('_begin_first_persistent_read_observation')
     _fpr_snap_fn = globals().get('_snapshot_first_persistent_read_observation')
     _fpr_stop_fn = globals().get('_stop_first_persistent_read_observation')
@@ -15953,6 +16240,43 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     'lockup_erased_vector'
                     if lockup_state.get('erased_vector_lockup')
                     else 'cpu_lockup'
+                )
+                break
+            if fault_early_stop_state.get('detected'):
+                pc_now_es = as_int(cpu_ref.GetRegisterUnsafe(15))
+                vtor_now_es = as_int(bus.ReadDoubleWord(0xE000ED08))
+                _record_slice_fault_timing(iters, emulated_s, vtor_now_es, pc_now_es)
+                if fault_early_stop_state.get('self_branch') and terminal_self_branch_observation is None:
+                    terminal_self_branch_observation = {
+                        'rule': fault_early_stop_state.get('rule') or 'fault_handler_self_branch',
+                        'pc': fault_early_stop_state.get('pc') or fmt_u32(pc_now_es & ~1),
+                        'instruction': fault_early_stop_state.get('instruction') or '0xE7FE',
+                        'ipsr': int(fault_early_stop_state.get('ipsr') or _read_cpu_ipsr(cpu_ref)),
+                        'symbol': fault_early_stop_state.get('symbol'),
+                        'observed_at_emulated_s': round(emulated_s, 6),
+                        'observed_at_elapsed_s': round(max(0.0, _time.time() - t0), 6),
+                        'observed_at_instructions': int(instructions_executed),
+                    }
+                if approved_dwell_state is not None and approved_dwell_state.get('started'):
+                    approved_dwell_state['end_emulated_s'] = round(emulated_s, 6)
+                    approved_dwell_state['end_iter'] = iters + 1
+                    approved_dwell_state['observed_dwell_s'] = round(
+                        max(0.0, emulated_s - float(approved_dwell_state['start_emulated_s'] or 0.0)),
+                        6,
+                    )
+                    approved_dwell_state['dwell_failure_reason'] = 'fault_handler_early_stop'
+                    approved_dwell_state['dwell_failure_detail'] = (
+                        'Fault handler early stop ({}) observed {:.6f}s after approved image entry'.format(
+                            fault_early_stop_state.get('rule') or 'fault_handler',
+                            approved_dwell_state['observed_dwell_s'],
+                        )
+                    )
+                try:
+                    cpu_ref.IsHalted = True
+                except Exception:
+                    pass
+                reason = 'fault_handler_early_stop({})'.format(
+                    fault_early_stop_state.get('rule') or 'fault_handler'
                 )
                 break
             pc_now = as_int(cpu_ref.GetRegisterUnsafe(15))
@@ -16696,6 +17020,11 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             _fpr_stop_fn(_fpr_target)
         if _observer_slot is not None and fault_timing_state.get('interrupt_hook_installed'):
             _observer_slot[0] = _prev_interrupt_observer
+        for _es_addr, _es_cb in list(fault_early_stop_hooks.items()):
+            try:
+                cpu_ref.RemoveHook(_es_addr, _es_cb)
+            except Exception:
+                pass
         for hook_address in pc_handoff_hook_addresses:
             try:
                 cpu_ref.RemoveHook(hook_address, capture_pc_handoff)
@@ -16840,6 +17169,8 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         'fault_timing': _build_fault_timing_snapshot(),
         'terminal_self_branch_observation': terminal_self_branch_observation,
     }
+    if fault_early_stop_state.get('detected'):
+        status['fault_handler_early_stop'] = dict(fault_early_stop_state)
     if runfor_infrastructure_error is not None:
         status['infrastructure_error'] = True
         status['error_kind'] = runfor_infrastructure_error.get(
@@ -18894,6 +19225,17 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
         if (_active_boot_ctx is not None and callable(_snap_counters_fn))
         else None
     )
+    if (
+        not skip_followup_if_failed
+        and bool(globals().get('skip_followup_on_terminal_fault', False))
+        and int(globals().get('boot_cycles', 1) or 1) > 1
+        and _is_unrecoverable_terminal_fault_for_followup_skip(
+            boot_outcome, fault_class, signals, p2_status, actual_writes
+        )
+    ):
+        skip_followup_if_failed = True
+        signals['followup_skipped_on_terminal_fault'] = True
+        signals['followup_skipped_reason'] = 'terminal_fault_no_nvm_change'
     boot_cycle_records, multi_boot_analysis, followup_ms = run_followup_boot_cycles(
         boot_outcome,
         boot_slot,

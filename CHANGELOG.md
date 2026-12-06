@@ -27,6 +27,13 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Optional `fault_sweep.fault_handler_early_stop` (`self_branch`, `any`, or
+  `{mode, symbols, addresses}`) and `fault_sweep.skip_followup_on_terminal_fault`:
+  halts faulting boots immediately upon entering a provably terminal fault
+  handler self-branch (or configured halt handler) instead of spinning through
+  long `phase2_time_slice` slices, and skips follow-up `boot_cycles` when
+  cycle 0 terminates in an unrecoverable fault/lockup with zero persistent
+  writes or erases.
 - Campaign-level wall-time reconciliation (`audit.campaign_wall_time_breakdown`)
   in `tardigrade perf analyze`, breaking observed wall time down across
   `calibration_s`, `control_s`, `determinism_preflight_s`, `corpus_replay_s`,

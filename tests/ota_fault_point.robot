@@ -86,6 +86,8 @@ ${PHASE1_WALL_TIMEOUT_S}       ${EMPTY}
 ${PHASE2_WALL_TIMEOUT_S}       30
 ${RUNFOR_WATCHDOG_TIMEOUT_S}   300
 ${TEST_RUNFOR_ERROR_LABEL}     ${EMPTY}
+${FAULT_HANDLER_EARLY_STOP_B64}    ${EMPTY}
+${SKIP_FOLLOWUP_ON_TERMINAL_FAULT}    false
 ${VOLATILE_REGIONS_B64}        ${EMPTY}
 ${VOLATILE_REGIONS_AUTO}       false
 ${RETAINED_REGIONS_B64}        ${EMPTY}
@@ -365,6 +367,8 @@ Run Runtime Fault Point
     Execute Command    $phase2_wall_timeout_s="${PHASE2_WALL_TIMEOUT_S}"
     Execute Command    $runfor_watchdog_timeout_s="${RUNFOR_WATCHDOG_TIMEOUT_S}"
     Execute Command    $test_runfor_error_label="${TEST_RUNFOR_ERROR_LABEL}"
+    Execute Command    $fault_handler_early_stop_b64="${FAULT_HANDLER_EARLY_STOP_B64}"
+    Execute Command    $skip_followup_on_terminal_fault="${SKIP_FOLLOWUP_ON_TERMINAL_FAULT}"
     Execute Command    $zero_point_execute_control="${ZERO_POINT_EXECUTE_CONTROL}"
     Run Keyword If    '${BOOT_CYCLE_HOOK}' != ''    Execute Command    $boot_cycle_hook="${BOOT_CYCLE_HOOK}"
     Execute Command    $firmware_reset_symbol="${FIRMWARE_RESET_SYMBOL}"

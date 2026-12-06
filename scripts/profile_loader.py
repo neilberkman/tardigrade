@@ -3107,6 +3107,8 @@ class FaultSweepConfig:
         "_driver_functions",
         "recovery_coverage",
         "marginal_operations",
+        "fault_handler_early_stop",
+        "skip_followup_on_terminal_fault",
     )
 
     def __init__(
@@ -3183,6 +3185,8 @@ class FaultSweepConfig:
         driver_functions: Optional[List[str]] = None,
         recovery_coverage: Optional["RecoveryCoverageConfig"] = None,
         marginal_operations: Optional["MarginalOperationsConfig"] = None,
+        fault_handler_early_stop: Optional[Dict[str, Any]] = None,
+        skip_followup_on_terminal_fault: bool = False,
     ) -> None:
         self._driver_functions: Tuple[str, ...] = tuple(driver_functions or ())
         self.mode = mode
@@ -3345,6 +3349,12 @@ class FaultSweepConfig:
             else None
         )
         self.setup_once_per_machine = bool(setup_once_per_machine)
+        self.fault_handler_early_stop = (
+            dict(fault_handler_early_stop)
+            if isinstance(fault_handler_early_stop, dict)
+            else {"mode": "off", "symbols": [], "addresses": []}
+        )
+        self.skip_followup_on_terminal_fault = bool(skip_followup_on_terminal_fault)
         self._raw_boot_cycle_hook = self.boot_cycle_hook
         self._resolved_boot_cycle_hook = self.boot_cycle_hook
         self.expected_rollback_at_cycle = (
@@ -5776,6 +5786,18 @@ class ProfileConfig:
                 fs.runfor_watchdog_timeout_s
             )
         )
+        fhes = fs.fault_handler_early_stop if isinstance(fs.fault_handler_early_stop, dict) else {}
+        if (
+            fhes.get("mode", "off") != "off"
+            or fhes.get("symbols")
+            or fhes.get("addresses")
+        ):
+            encoded_fhes = base64.b64encode(
+                json.dumps(fhes, sort_keys=True).encode("utf-8")
+            ).decode("ascii")
+            vars_list.append("FAULT_HANDLER_EARLY_STOP_B64:{}".format(encoded_fhes))
+        if fs.skip_followup_on_terminal_fault:
+            vars_list.append("SKIP_FOLLOWUP_ON_TERMINAL_FAULT:true")
         if fs.boot_cycle_hook:
             vars_list.append(
                 "BOOT_CYCLE_HOOK:{}".format(
@@ -7712,6 +7734,68 @@ def _parse_calibration_stop(
     return config
 
 
+def _parse_fault_handler_early_stop(raw: Any) -> Dict[str, Any]:
+    if raw is None or raw is False:
+        return {"mode": "off", "symbols": [], "addresses": []}
+    if raw is True:
+        return {"mode": "self_branch", "symbols": [], "addresses": []}
+    if isinstance(raw, str):
+        mode = raw.strip().lower()
+        if mode in ("off", "false", "none", ""):
+            return {"mode": "off", "symbols": [], "addresses": []}
+        if mode in ("self_branch", "any"):
+            return {"mode": mode, "symbols": [], "addresses": []}
+        raise ProfileError(
+            "fault_sweep.fault_handler_early_stop: expected boolean, 'off', "
+            "'self_branch', 'any', or a mapping, got {!r}".format(raw)
+        )
+    if not isinstance(raw, dict):
+        raise ProfileError(
+            "fault_sweep.fault_handler_early_stop: expected boolean, string, or mapping"
+        )
+    allowed = {"mode", "symbols", "addresses"}
+    unknown = set(raw.keys()) - allowed
+    if unknown:
+        raise ProfileError(
+            "fault_sweep.fault_handler_early_stop: unknown key(s): {}".format(
+                ", ".join(sorted(unknown))
+            )
+        )
+    mode_raw = raw.get("mode", "self_branch")
+    if isinstance(mode_raw, bool):
+        mode = "self_branch" if mode_raw else "off"
+    elif isinstance(mode_raw, str):
+        mode = mode_raw.strip().lower()
+    else:
+        raise ProfileError(
+            "fault_sweep.fault_handler_early_stop.mode: expected 'off', 'self_branch', or 'any'"
+        )
+    if mode not in ("off", "self_branch", "any"):
+        raise ProfileError(
+            "fault_sweep.fault_handler_early_stop.mode: expected 'off', 'self_branch', or 'any', got {!r}".format(
+                mode_raw
+            )
+        )
+    symbols_raw = raw.get("symbols") or []
+    if not isinstance(symbols_raw, list) or any(
+        not isinstance(item, str) or not item.strip() for item in symbols_raw
+    ):
+        raise ProfileError(
+            "fault_sweep.fault_handler_early_stop.symbols: expected list of non-empty strings"
+        )
+    symbols = [item.strip() for item in symbols_raw]
+    addresses_raw = raw.get("addresses") or []
+    if not isinstance(addresses_raw, list):
+        raise ProfileError(
+            "fault_sweep.fault_handler_early_stop.addresses: expected list of addresses"
+        )
+    addresses = [
+        _parse_int(item, "fault_sweep.fault_handler_early_stop.addresses[{}]".format(idx)) & ~1
+        for idx, item in enumerate(addresses_raw)
+    ]
+    return {"mode": mode, "symbols": symbols, "addresses": addresses}
+
+
 def _parse_fault_sweep(
     raw: Optional[Dict[str, Any]],
     *,
@@ -8098,6 +8182,13 @@ def _parse_fault_sweep(
         ),
         marginal_operations=_parse_marginal_operations(
             raw.get("marginal_operations")
+        ),
+        fault_handler_early_stop=_parse_fault_handler_early_stop(
+            raw.get("fault_handler_early_stop")
+        ),
+        skip_followup_on_terminal_fault=_parse_bool(
+            raw.get("skip_followup_on_terminal_fault", False),
+            "fault_sweep.skip_followup_on_terminal_fault",
         ),
     )
     fs_cfg._raw_boot_cycle_hook = raw_boot_cycle_hook
@@ -13323,6 +13414,8 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "driver_functions",
         "recovery_coverage",
         "marginal_operations",
+        "fault_handler_early_stop",
+        "skip_followup_on_terminal_fault",
     }
 )
 
@@ -15129,6 +15222,8 @@ def main() -> int:
             profile.fault_sweep.stimulus_scheduler_state_symbol
         ),
         "setup_once_per_machine": profile.fault_sweep.setup_once_per_machine,
+        "fault_handler_early_stop": dict(profile.fault_sweep.fault_handler_early_stop),
+        "skip_followup_on_terminal_fault": profile.fault_sweep.skip_followup_on_terminal_fault,
         "tracking_start_symbol": profile.fault_sweep.tracking_start_symbol,
         "tracking_start_address": profile.fault_sweep.tracking_start_address,
         "recovery_tracking_start_symbol": (
