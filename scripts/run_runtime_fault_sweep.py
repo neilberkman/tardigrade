@@ -9,6 +9,7 @@ import os
 import struct
 import sys
 import time as _time
+_SCRIPT_IMPORT_STARTED_EPOCH_S = _time.time()
 from collections import deque
 
 from Antmicro.Renode.Peripherals.CPU import RegisterValue
@@ -85,6 +86,243 @@ from replay_cross_check import (
 )
 from stimulus import StimulusAPI
 from chain_corpus_command import validate_chain_corpus_symbol_command
+from boot_time_breakdown import (
+    add_emulator_start_to_breakdown,
+    build_boot_time_breakdown,
+)
+
+
+_TIMING_COUNTERS = {
+    'state_probe_s': 0.0,
+    'state_probe_calls': 0,
+    'state_probe_stages': {},
+    'setup_script_s': 0.0,
+    'boot_cycle_hook_s': 0.0,
+}
+
+
+def _stimulus_wall_time_s():
+    api = globals().get('stimulus')
+    if api is None:
+        return 0.0
+    try:
+        val = float(getattr(api, 'wall_time_s', 0.0) or 0.0)
+        return val if val > 0.0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _snapshot_timing_counters():
+    return {
+        'state_probe_s': float(_TIMING_COUNTERS['state_probe_s']),
+        'state_probe_calls': int(_TIMING_COUNTERS['state_probe_calls']),
+        'state_probe_stages': dict(_TIMING_COUNTERS['state_probe_stages']),
+        'setup_script_s': float(_TIMING_COUNTERS['setup_script_s']),
+        'boot_cycle_hook_s': float(_TIMING_COUNTERS['boot_cycle_hook_s']),
+        'stimulus_wall_s': _stimulus_wall_time_s(),
+    }
+
+
+def _diff_timing_counters(before, after):
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return {
+            'state_probe_s': 0.0,
+            'state_probe_calls': 0,
+            'state_probe_stages': {},
+            'setup_script_s': 0.0,
+            'boot_cycle_hook_s': 0.0,
+            'stimulus_wall_s': 0.0,
+        }
+    stages_before = before.get('state_probe_stages') or {}
+    stages_after = after.get('state_probe_stages') or {}
+    stage_deltas = {}
+    for stage_name, val_after in stages_after.items():
+        delta = max(0.0, float(val_after) - float(stages_before.get(stage_name, 0.0)))
+        if delta > 0.0:
+            stage_deltas[str(stage_name)] = round(delta, 6)
+    return {
+        'state_probe_s': max(0.0, float(after.get('state_probe_s', 0.0)) - float(before.get('state_probe_s', 0.0))),
+        'state_probe_calls': max(0, int(after.get('state_probe_calls', 0)) - int(before.get('state_probe_calls', 0))),
+        'state_probe_stages': stage_deltas,
+        'setup_script_s': max(0.0, float(after.get('setup_script_s', 0.0)) - float(before.get('setup_script_s', 0.0))),
+        'boot_cycle_hook_s': max(0.0, float(after.get('boot_cycle_hook_s', 0.0)) - float(before.get('boot_cycle_hook_s', 0.0))),
+        'stimulus_wall_s': max(0.0, float(after.get('stimulus_wall_s', 0.0)) - float(before.get('stimulus_wall_s', 0.0))),
+    }
+
+
+def _special_timing_sum(delta):
+    return (
+        float(delta.get('state_probe_s', 0.0))
+        + float(delta.get('setup_script_s', 0.0))
+        + float(delta.get('boot_cycle_hook_s', 0.0))
+        + float(delta.get('stimulus_wall_s', 0.0))
+    )
+
+
+def _start_boot_timing_context(started_t=None, pre_boot_fault_generation_s=0.0):
+    now = _time.time() if started_t is None else float(started_t)
+    return {
+        'started_t': now,
+        'counters_start': _snapshot_timing_counters(),
+        'machine_load_s': 0.0,
+        'boot_run_started_t': None,
+        'boot_run_ended_t': None,
+        'counters_at_boot_run_end': None,
+        'trace_export_s': 0.0,
+        'pre_boot_fault_generation_s': max(0.0, float(pre_boot_fault_generation_s or 0.0)),
+    }
+
+
+def _record_boot_machine_load_end(boot_ctx, ended_t=None):
+    if not isinstance(boot_ctx, dict):
+        return
+    now = _time.time() if ended_t is None else float(ended_t)
+    boot_ctx['boot_run_started_t'] = now
+    delta = _diff_timing_counters(boot_ctx.get('counters_start'), _snapshot_timing_counters())
+    elapsed = max(0.0, now - float(boot_ctx.get('started_t', now)))
+    boot_ctx['machine_load_s'] = max(0.0, elapsed - _special_timing_sum(delta))
+
+
+def _record_boot_run_end(boot_ctx, ended_t=None):
+    if not isinstance(boot_ctx, dict):
+        return
+    boot_ctx['boot_run_ended_t'] = _time.time() if ended_t is None else float(ended_t)
+    boot_ctx['counters_at_boot_run_end'] = _snapshot_timing_counters()
+
+
+def _first_persistent_read_target():
+    b = globals().get('backend')
+    if not isinstance(b, dict):
+        return None, None, False, 'backend_unavailable'
+    data = b.get('data')
+    if data is None:
+        return None, None, False, 'backend_data_unavailable'
+    if hasattr(data, 'BeginFirstReadObservation') and hasattr(data, 'ReadObserver'):
+        obs = getattr(data, 'ReadObserver', None)
+        if obs is not None:
+            return data, obs, True, None
+    return None, None, False, 'backend_read_observation_unsupported'
+
+
+def _begin_first_persistent_read_observation(cpu_ref):
+    target, obs, observable, reason = _first_persistent_read_target()
+    if not observable or target is None or obs is None:
+        return None, None, False, reason
+    try:
+        target.BeginFirstReadObservation(cpu_ref)
+    except Exception as exc:
+        return None, None, False, 'begin_failed:{}'.format(exc)
+    return target, obs, True, None
+
+
+def _maybe_record_xip_first_read(observer, cpu_ref):
+    if observer is None or cpu_ref is None:
+        return
+    try:
+        if not observer.Enabled or observer.Observed:
+            return
+        b = globals().get('backend')
+        if not isinstance(b, dict):
+            return
+        if b.get('kind') not in ('fast', 'mram', 'slow'):
+            return
+        data = b.get('data')
+        type_name = str(type(data))
+        if 'SPINORFlash' in type_name or 'I2CEEPROM' in type_name:
+            return
+        geom_fn = globals().get('flash_geometry')
+        if not callable(geom_fn):
+            return
+        flash_base, flash_size = geom_fn()
+        pc_val = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
+        if flash_size > 0 and flash_base <= pc_val < (flash_base + flash_size):
+            observer.Record(
+                int(pc_val - flash_base),
+                int(pc_val),
+                2,
+                int(pc_val),
+                'insn_fetch',
+                cpu_ref,
+            )
+    except Exception:
+        pass
+
+
+def _snapshot_first_persistent_read_observation(observer, observable, unobservable_reason):
+    if not observable or observer is None:
+        return {
+            'observable': False,
+            'observed': False,
+            'status': 'unobservable',
+            'reason': str(unobservable_reason or 'backend_read_observation_unsupported'),
+        }
+    try:
+        observed = bool(observer.Observed)
+    except Exception:
+        observed = False
+    if not observed:
+        return {
+            'observable': True,
+            'observed': False,
+            'status': 'not_observed',
+            'reason': 'no_persistent_read_during_boot',
+        }
+    try:
+        wall_s = round(max(0.0, float(observer.WallMicroseconds) / 1000000.0), 6)
+    except Exception:
+        wall_s = 0.0
+    try:
+        virtual_s = round(max(0.0, float(observer.VirtualMicroseconds) / 1000000.0), 6)
+    except Exception:
+        virtual_s = 0.0
+    try:
+        addr = fmt_u32(int(observer.Address))
+    except Exception:
+        addr = None
+    try:
+        offset = int(observer.Offset)
+    except Exception:
+        offset = None
+    try:
+        width = int(observer.Width)
+    except Exception:
+        width = None
+    try:
+        pc_str = fmt_u32(int(observer.PC))
+    except Exception:
+        pc_str = None
+    try:
+        operation = str(observer.Operation or 'read')
+    except Exception:
+        operation = 'read'
+    try:
+        insns = int(observer.Instructions)
+    except Exception:
+        insns = 0
+    return {
+        'observable': True,
+        'observed': True,
+        'status': 'observed',
+        'reason': None,
+        'wall_s': wall_s,
+        'virtual_s': virtual_s,
+        'address': addr,
+        'offset': offset,
+        'width': width,
+        'pc': pc_str,
+        'operation': operation,
+        'instructions': insns,
+    }
+
+
+def _stop_first_persistent_read_observation(target):
+    if target is None:
+        return
+    try:
+        if hasattr(target, 'StopFirstReadObservation'):
+            target.StopFirstReadObservation()
+    except Exception:
+        pass
 
 
 class NativeWritebackReplayError(RuntimeError):
@@ -3417,12 +3655,23 @@ def _include_phase_setup(path, phase_key):
     if setup_once_per_machine and key in _phase_setup_runs:
         return False
     _publish_setup_hook_context()
-    monitor.Parse('include @' + script_path)
-    _install_reset_hook = globals().get('_install_firmware_reset_hook')
-    if callable(_install_reset_hook):
-        # A setup script may be responsible for loading the ELF that owns the
-        # configured firmware-reset symbol.  Resolve it only after include.
-        _install_reset_hook(required=True)
+    _time_mod = globals().get('_time')
+    _setup_t0 = _time_mod.time() if _time_mod is not None else 0.0
+    _stim_fn = globals().get('_stimulus_wall_time_s')
+    _stim_before = _stim_fn() if callable(_stim_fn) else 0.0
+    try:
+        monitor.Parse('include @' + script_path)
+        _install_reset_hook = globals().get('_install_firmware_reset_hook')
+        if callable(_install_reset_hook):
+            # A setup script may be responsible for loading the ELF that owns the
+            # configured firmware-reset symbol.  Resolve it only after include.
+            _install_reset_hook(required=True)
+    finally:
+        _setup_dt = max(0.0, (_time_mod.time() - _setup_t0) if _time_mod is not None else 0.0)
+        _stim_dt = max(0.0, (_stim_fn() if callable(_stim_fn) else 0.0) - _stim_before)
+        _counters = globals().get('_TIMING_COUNTERS')
+        if isinstance(_counters, dict):
+            _counters['setup_script_s'] = float(_counters.get('setup_script_s', 0.0)) + max(0.0, _setup_dt - _stim_dt)
     if setup_once_per_machine:
         _phase_setup_runs.add(key)
     return True
@@ -6753,10 +7002,22 @@ def collect_semantic_state(context):
     _enrich_fn = globals().get('_enrich_context_with_boot_role')
     if callable(_enrich_fn):
         probe_context = _enrich_fn(probe_context)
+    _time_mod = globals().get('_time')
+    _probe_t0 = _time_mod.time() if _time_mod is not None else 0.0
     try:
-        state = collect_fn(bus=bus, monitor=monitor, context=probe_context)
-    except TypeError:
-        state = collect_fn(bus, monitor, probe_context)
+        try:
+            state = collect_fn(bus=bus, monitor=monitor, context=probe_context)
+        except TypeError:
+            state = collect_fn(bus, monitor, probe_context)
+    finally:
+        _probe_dt = max(0.0, (_time_mod.time() - _probe_t0) if _time_mod is not None else 0.0)
+        _counters = globals().get('_TIMING_COUNTERS')
+        if isinstance(_counters, dict):
+            _counters['state_probe_s'] = float(_counters.get('state_probe_s', 0.0)) + _probe_dt
+            _counters['state_probe_calls'] = int(_counters.get('state_probe_calls', 0)) + 1
+            _stage_key = str(probe_context.get('stage') or 'unknown')
+            _stages = _counters.setdefault('state_probe_stages', {})
+            _stages[_stage_key] = float(_stages.get(_stage_key, 0.0)) + _probe_dt
     if state is None:
         return None
     if not isinstance(state, dict):
@@ -6852,6 +7113,10 @@ def merge_stop_status_signals(signals, prefix, status):
     if status.get('wall_time_breakdown') is not None:
         signals[prefix + '_wall_time_breakdown'] = dict(
             status.get('wall_time_breakdown')
+        )
+    if status.get('first_persistent_read') is not None:
+        signals[prefix + '_first_persistent_read'] = dict(
+            status.get('first_persistent_read')
         )
     signals[prefix + '_instruction_limit'] = status.get('instruction_limit')
     signals[prefix + '_instruction_limit_configured'] = status.get(
@@ -6967,10 +7232,32 @@ def run_boot_cycle_hook(next_cycle_index, cycle_records):
             })
         with open(hook_path, 'r') as hook_file:
             source = hook_file.read()
-        exec(compile(source, hook_path, 'exec'), hook_globals, hook_globals)
+        _time_mod = globals().get('_time')
+        _hook_t0 = _time_mod.time() if _time_mod is not None else 0.0
+        _hook_stim_fn = globals().get('_stimulus_wall_time_s')
+        _hook_stim_before = _hook_stim_fn() if callable(_hook_stim_fn) else 0.0
+        try:
+            exec(compile(source, hook_path, 'exec'), hook_globals, hook_globals)
+        finally:
+            _hook_dt = max(0.0, (_time_mod.time() - _hook_t0) if _time_mod is not None else 0.0)
+            _hook_stim_dt = max(0.0, (_hook_stim_fn() if callable(_hook_stim_fn) else 0.0) - _hook_stim_before)
+            _counters = globals().get('_TIMING_COUNTERS')
+            if isinstance(_counters, dict):
+                _counters['boot_cycle_hook_s'] = float(_counters.get('boot_cycle_hook_s', 0.0)) + max(0.0, _hook_dt - _hook_stim_dt)
         log('boot_cycle_hook: ran {} before cycle {}'.format(hook_path, next_cycle_index))
         return
-    monitor.Parse('include @{}'.format(hook_path))
+    _time_mod = globals().get('_time')
+    _hook_t0 = _time_mod.time() if _time_mod is not None else 0.0
+    _hook_stim_fn = globals().get('_stimulus_wall_time_s')
+    _hook_stim_before = _hook_stim_fn() if callable(_hook_stim_fn) else 0.0
+    try:
+        monitor.Parse('include @{}'.format(hook_path))
+    finally:
+        _hook_dt = max(0.0, (_time_mod.time() - _hook_t0) if _time_mod is not None else 0.0)
+        _hook_stim_dt = max(0.0, (_hook_stim_fn() if callable(_hook_stim_fn) else 0.0) - _hook_stim_before)
+        _counters = globals().get('_TIMING_COUNTERS')
+        if isinstance(_counters, dict):
+            _counters['boot_cycle_hook_s'] = float(_counters.get('boot_cycle_hook_s', 0.0)) + max(0.0, _hook_dt - _hook_stim_dt)
     log('boot_cycle_hook: included {} before cycle {}'.format(hook_path, next_cycle_index))
 
 
@@ -7274,6 +7561,12 @@ def restore_boundary_persistent_snapshot(path):
 def _boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=None, wall_timeout=None):
     if wall_timeout is None:
         wall_timeout = phase2_wall_timeout_s
+    _time_mod = globals().get('_time')
+    _snap_fn = globals().get('_snapshot_timing_counters')
+    _diff_fn = globals().get('_diff_timing_counters')
+    _spec_fn = globals().get('_special_timing_sum')
+    _cycle_load_extra_t0 = _time_mod.time() if _time_mod is not None else 0.0
+    _cycle_load_extra_counters0 = _snap_fn() if callable(_snap_fn) else None
     cpu_ref = monitor.Machine['sysbus.cpu']
     marked_addresses = (
         _snapshot_mram_uncorrectable_addresses()
@@ -7285,6 +7578,17 @@ def _boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=
     )
     reset_nvmc_for_recovery()
     arm_vtor_watchpoint()
+    _cycle_run_t0 = _time_mod.time() if _time_mod is not None else 0.0
+    _cycle_load_extra_delta = (
+        _diff_fn(_cycle_load_extra_counters0, _snap_fn())
+        if (callable(_snap_fn) and callable(_diff_fn))
+        else {}
+    )
+    _cycle_load_extra_s = max(
+        0.0,
+        (_cycle_run_t0 - _cycle_load_extra_t0)
+        - (_spec_fn(_cycle_load_extra_delta) if callable(_spec_fn) else 0.0),
+    )
     status = globals().get('_run_recovery_boot_until_done', run_until_done)(
         cpu_ref,
         label='{}_{}'.format(label, cycle_index),
@@ -7299,6 +7603,8 @@ def _boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=
         fault_injected=fault_injected,
         followup_cycle=True,
     )
+    _cycle_post_t0 = _time_mod.time() if _time_mod is not None else 0.0
+    _cycle_post_counters0 = _snap_fn() if callable(_snap_fn) else None
     disarm_vtor_watchpoint()
     vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
     pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
@@ -7321,7 +7627,10 @@ def _boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=
     signals['followup_cycle'] = int(cycle_index)
     signals['phase_followup_stop_reason'] = status.get('reason')
     signals['phase_followup_emulated_s'] = status.get('emulated_s')
-    return build_cycle_record(
+    _merge_stop_fn = globals().get('merge_stop_status_signals')
+    if callable(_merge_stop_fn):
+        _merge_stop_fn(signals, 'phase_followup', status)
+    record = build_cycle_record(
         cycle_index,
         boot_outcome,
         boot_slot,
@@ -7329,6 +7638,25 @@ def _boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=
         stop_status=status,
         fault_injected=fault_injected,
     )
+    _cycle_post_t1 = _time_mod.time() if _time_mod is not None else 0.0
+    _cycle_post_delta = (
+        _diff_fn(_cycle_post_counters0, _snap_fn())
+        if (callable(_snap_fn) and callable(_diff_fn))
+        else {}
+    )
+    _cycle_post_eval_s = max(
+        0.0,
+        (_cycle_post_t1 - _cycle_post_t0)
+        - (_spec_fn(_cycle_post_delta) if callable(_spec_fn) else 0.0),
+    )
+    if _time_mod is not None:
+        record['_followup_timing'] = {
+            'load_extra_s': _cycle_load_extra_s,
+            'post_eval_s': _cycle_post_eval_s,
+            'wall_time_breakdown': dict(status.get('wall_time_breakdown') or {}) if isinstance(status, dict) else {},
+            'first_persistent_read': dict(status.get('first_persistent_read') or {}) if isinstance(status, dict) and isinstance(status.get('first_persistent_read'), dict) else None,
+        }
+    return record
 
 
 def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injected, label, effective_criteria=None, cycle_wall_timeout=None):
@@ -7346,9 +7674,14 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
     _get_role_fn = globals().get('get_boot_role')
     _set_role_fn = globals().get('_set_boot_role')
     _saved_role = _get_role_fn() if callable(_get_role_fn) else None
+    _snap_fn = globals().get('_snapshot_timing_counters')
+    _diff_fn = globals().get('_diff_timing_counters')
+    _spec_fn = globals().get('_special_timing_sum')
 
     try:
         for cycle_index in range(int(start_cycle_index), int(boot_cycles)):
+            _cyc_t0 = _time.time()
+            _cyc_counters0 = _snap_fn() if callable(_snap_fn) else None
             _stimulus_api = globals().get('stimulus')
             if (
                 _stimulus_api is not None
@@ -7387,6 +7720,17 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                 _restore_mram_uncorrectable_offsets(followup_uncorr)
             if _hash_bypass_active:
                 apply_hash_bypass()
+            _cyc_load_t1 = _time.time()
+            _cyc_load_delta = (
+                _diff_fn(_cyc_counters0, _snap_fn())
+                if (callable(_snap_fn) and callable(_diff_fn))
+                else {}
+            )
+            _cyc_pre_load_s = max(
+                0.0,
+                (_cyc_load_t1 - _cyc_t0)
+                - (_spec_fn(_cyc_load_delta) if callable(_spec_fn) else 0.0),
+            )
             cycle_record = _boot_followup_cycle(
                 cycle_index,
                 fault_injected,
@@ -7394,6 +7738,62 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                 effective_criteria=effective_criteria,
                 wall_timeout=cycle_wall_timeout,
             )
+            _cyc_t1 = _time.time()
+            _cyc_total_delta = (
+                _diff_fn(_cyc_counters0, _snap_fn())
+                if (callable(_snap_fn) and callable(_diff_fn))
+                else {}
+            )
+            _ft = cycle_record.pop('_followup_timing', None) or {}
+            _c_wt = _ft.get('wall_time_breakdown') or {}
+            _c_machine_load_s = _cyc_pre_load_s + float(_ft.get('load_extra_s', 0.0))
+            _c_pre_first_read_s = float(_c_wt.get('pre_first_persistent_read_s', 0.0))
+            _c_boot_exec_s = float(_c_wt.get('cut_boot_s', 0.0))
+            _c_boot_wall_s = _c_machine_load_s + _c_pre_first_read_s + _c_boot_exec_s
+            _c_outside_rf_s = float(_c_wt.get('outside_run_for_s', 0.0))
+            _c_non_stim_settle_s = float(
+                _c_wt.get(
+                    'non_stim_settle_s',
+                    max(
+                        0.0,
+                        float(_c_wt.get('settle_run_for_s', 0.0))
+                        - float(_c_wt.get('stimulus_in_settle_s', 0.0)),
+                    ),
+                )
+            )
+            _c_post_eval_s = float(_ft.get('post_eval_s', 0.0))
+            _c_probe_s = float(_cyc_total_delta.get('state_probe_s', 0.0))
+            _c_hook_s = float(_cyc_total_delta.get('boot_cycle_hook_s', 0.0))
+            _c_setup_s = float(_cyc_total_delta.get('setup_script_s', 0.0))
+            _c_stim_s = float(_cyc_total_delta.get('stimulus_wall_s', 0.0))
+            _c_harness_s = (
+                _c_hook_s
+                + _c_setup_s
+                + _c_stim_s
+                + _c_outside_rf_s
+                + _c_non_stim_settle_s
+                + _c_post_eval_s
+            )
+            _c_measured_s = max(0.0, _cyc_t1 - _cyc_t0)
+            cycle_record['boot_time_breakdown'] = {
+                'cycle': int(cycle_index),
+                'measured_wall_s': round(_c_measured_s, 6),
+                'boot_wall_s': round(_c_boot_wall_s, 6),
+                'machine_load_s': round(_c_machine_load_s, 6),
+                'pre_first_persistent_read_s': round(_c_pre_first_read_s, 6),
+                'boot_execution_s': round(_c_boot_exec_s, 6),
+                'state_probe_s': round(_c_probe_s, 6),
+                'harness_and_stimulus_waits_s': round(_c_harness_s, 6),
+                'first_persistent_read': _ft.get('first_persistent_read'),
+                'details': {
+                    'outside_run_for_s': round(_c_outside_rf_s, 6),
+                    'non_stim_settle_s': round(_c_non_stim_settle_s, 6),
+                    'evaluate_and_record_s': round(_c_post_eval_s, 6),
+                    'boot_cycle_hook_s': round(_c_hook_s, 6),
+                    'setup_script_s': round(_c_setup_s, 6),
+                    'stimulus_callbacks_s': round(_c_stim_s, 6),
+                },
+            }
             cycle_records.append(cycle_record)
             if (
                 cycle_record.get('infrastructure_error')
@@ -13962,6 +14362,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                    reset_already_observed=False, effective_criteria=None,
                    enforce_content_criteria=True, fault_injected=False,
                    followup_cycle=False):
+    t0 = _time.time()
     # Run CPU in continuous mode until it settles or budget exhausted.
     #
     # Uses `emulation RunFor` which runs in continuous mode — much faster
@@ -14019,6 +14420,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         'performance_mips': None,
     }
     if _recovery_zero_vector_guard:
+        _guard_t0 = _time.time()
         try:
             cpu_ref.IsHalted = True
         except Exception:
@@ -14027,13 +14429,40 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         erases_now = get_total_erases()
         pc_now = as_int(cpu_ref.GetRegisterUnsafe(15))
         console_state = capture_console_state(include_recent=False)
+        _guard_elapsed = max(0.0, _time.time() - _guard_t0)
         log('run_done [{}]: reason=no_boot_zero_vectors iters=0 writes={} pc={} elapsed=0.0s'.format(
             label, writes_now, fmt_u32(pc_now)))
         return {
             'iters': 0,
             'reason': 'no_boot_zero_vectors',
-            'elapsed_s': 0.0,
+            'elapsed_s': round(_guard_elapsed, 6),
             'emulated_s': 0.0,
+            'wall_time_breakdown': {
+                'run_for_s': 0.0,
+                'run_for_calls': 0,
+                'settle_run_for_s': 0.0,
+                'settle_run_for_calls': 0,
+                'setup_before_first_slice_s': round(_guard_elapsed, 6),
+                'per_slice_overhead_s': 0.0,
+                'per_slice_overhead_avg_s': 0.0,
+                'outside_run_for_s': round(_guard_elapsed, 6),
+                'post_decision_s': 0.0,
+                'post_decision_emulated_s': 0.0,
+                'post_decision_instructions': 0,
+                'pre_first_persistent_read_s': 0.0,
+                'cut_boot_s': 0.0,
+                'stimulus_in_runfor_s': 0.0,
+                'stimulus_in_non_settle_s': 0.0,
+                'stimulus_in_settle_s': 0.0,
+                'non_stim_settle_s': 0.0,
+                'harness_and_stimulus_s': round(_guard_elapsed, 6),
+            },
+            'first_persistent_read': {
+                'observable': True,
+                'observed': False,
+                'status': 'not_executed',
+                'reason': 'no_boot_zero_vectors',
+            },
             'writes': writes_now,
             'erases': erases_now,
             'pc': fmt_u32(pc_now),
@@ -14049,6 +14478,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         }
     _erased_lockup_boot = globals().get('_recovery_erased_vector_lockup')
     if isinstance(_erased_lockup_boot, dict) and _erased_lockup_boot.get('detected'):
+        _guard_t0 = _time.time()
         try:
             cpu_ref.IsHalted = True
         except Exception:
@@ -14057,13 +14487,40 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         erases_now = get_total_erases()
         pc_now = as_int(cpu_ref.GetRegisterUnsafe(15))
         console_state = capture_console_state(include_recent=False)
+        _guard_elapsed = max(0.0, _time.time() - _guard_t0)
         log('run_done [{}]: reason=lockup_erased_vector iters=0 writes={} pc={} elapsed=0.0s'.format(
             label, writes_now, fmt_u32(pc_now)))
         return {
             'iters': 0,
             'reason': 'lockup_erased_vector',
-            'elapsed_s': 0.0,
+            'elapsed_s': round(_guard_elapsed, 6),
             'emulated_s': 0.0,
+            'wall_time_breakdown': {
+                'run_for_s': 0.0,
+                'run_for_calls': 0,
+                'settle_run_for_s': 0.0,
+                'settle_run_for_calls': 0,
+                'setup_before_first_slice_s': round(_guard_elapsed, 6),
+                'per_slice_overhead_s': 0.0,
+                'per_slice_overhead_avg_s': 0.0,
+                'outside_run_for_s': round(_guard_elapsed, 6),
+                'post_decision_s': 0.0,
+                'post_decision_emulated_s': 0.0,
+                'post_decision_instructions': 0,
+                'pre_first_persistent_read_s': 0.0,
+                'cut_boot_s': 0.0,
+                'stimulus_in_runfor_s': 0.0,
+                'stimulus_in_non_settle_s': 0.0,
+                'stimulus_in_settle_s': 0.0,
+                'non_stim_settle_s': 0.0,
+                'harness_and_stimulus_s': round(_guard_elapsed, 6),
+            },
+            'first_persistent_read': {
+                'observable': True,
+                'observed': False,
+                'status': 'not_executed',
+                'reason': 'lockup_erased_vector',
+            },
             'writes': writes_now,
             'erases': erases_now,
             'pc': fmt_u32(pc_now),
@@ -14090,7 +14547,6 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         _enable_th_fn()
     if time_slice is None:
         time_slice = phase1_time_slice
-    t0 = _time.time()
     prev_writes = -1
     zero_writes_count = 0
     no_boot_zero_write_count = 0
@@ -14940,6 +15396,49 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             fault_timing_state['interrupt_hook_installed'] = True
         except Exception:
             pass
+    _fpr_begin_fn = globals().get('_begin_first_persistent_read_observation')
+    _fpr_snap_fn = globals().get('_snapshot_first_persistent_read_observation')
+    _fpr_stop_fn = globals().get('_stop_first_persistent_read_observation')
+    _fpr_xip_fn = globals().get('_maybe_record_xip_first_read')
+    _stim_time_fn = globals().get('_stimulus_wall_time_s')
+    if callable(_fpr_begin_fn):
+        _fpr_target, _fpr_observer, _fpr_observable, _fpr_unobservable_reason = _fpr_begin_fn(cpu_ref)
+    else:
+        _fpr_target, _fpr_observer, _fpr_observable, _fpr_unobservable_reason = (
+            None, None, False, 'observer_unavailable'
+        )
+    stimulus_in_non_settle_s = 0.0
+    stimulus_in_settle_s = 0.0
+    stimulus_before_first_read_s = 0.0
+    _fpr_snapshot = None
+
+    def _run_for_tracked(duration, call_label, is_settle=False):
+        _stim0 = _stim_time_fn() if callable(_stim_time_fn) else 0.0
+        _was_obs = bool(_fpr_observer is not None and getattr(_fpr_observer, 'Observed', False))
+        if _fpr_observer is not None and not _was_obs and not is_settle:
+            try:
+                _fpr_observer.EnterRunFor()
+            except Exception:
+                pass
+        _rf_t0 = _time.time()
+        try:
+            _err = runfor_guard(
+                cpu_ref,
+                duration,
+                runfor_watchdog_s,
+                label=call_label,
+            )
+        finally:
+            _rf_dt = max(0.0, _time.time() - _rf_t0)
+            if _fpr_observer is not None and not is_settle:
+                try:
+                    _fpr_observer.ExitRunFor()
+                except Exception:
+                    pass
+        _stim1 = _stim_time_fn() if callable(_stim_time_fn) else 0.0
+        _stim_dt = max(0.0, _stim1 - _stim0)
+        return _err, _rf_dt, _stim_dt, _was_obs
+
     try:
         setup_before_first_slice_s = max(0.0, _time.time() - t0)
         for iters in range(max_iters):
@@ -14960,14 +15459,21 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         label
                     ),
                 }
+                run_for_wall_s += max(0.0, _time.time() - _run_for_started)
             else:
-                runfor_infrastructure_error = runfor_guard(
-                    cpu_ref,
-                    active_slice_arg,
-                    runfor_watchdog_s,
-                    label=label,
-                )
-            run_for_wall_s += max(0.0, _time.time() - _run_for_started)
+                (
+                    runfor_infrastructure_error,
+                    _slice_rf_dt,
+                    _slice_stim_dt,
+                    _slice_was_obs,
+                ) = _run_for_tracked(active_slice_arg, label, is_settle=False)
+                run_for_wall_s += _slice_rf_dt
+                stimulus_in_non_settle_s += _slice_stim_dt
+                if _fpr_observer is not None and not _slice_was_obs:
+                    if not getattr(_fpr_observer, 'Observed', False) and callable(_fpr_xip_fn):
+                        _fpr_xip_fn(_fpr_observer, cpu_ref)
+                    if not getattr(_fpr_observer, 'Observed', False):
+                        stimulus_before_first_read_s += _slice_stim_dt
             run_for_calls += 1
             if runfor_infrastructure_error is not None:
                 reason = 'runfor_infrastructure_error'
@@ -15457,20 +15963,21 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     # First capture.
                     if vtor_settle_iters == 0:
                         # Immediate stop (default/sweep behavior).
-                        _settle_run_for_started = _time.time()
-                        runfor_infrastructure_error = runfor_guard(
-                            cpu_ref,
+                        (
+                            runfor_infrastructure_error,
+                            _settle_run_for_elapsed,
+                            _settle_stim_dt,
+                            _,
+                        ) = _run_for_tracked(
                             '0.005',
-                            runfor_watchdog_s,
-                            label='{}_post_vtor'.format(label),
-                        )
-                        _settle_run_for_elapsed = max(
-                            0.0, _time.time() - _settle_run_for_started
+                            '{}_post_vtor'.format(label),
+                            is_settle=True,
                         )
                         run_for_wall_s += _settle_run_for_elapsed
                         run_for_calls += 1
                         settle_run_for_wall_s += _settle_run_for_elapsed
                         settle_run_for_calls += 1
+                        stimulus_in_settle_s += _settle_stim_dt
                         if runfor_infrastructure_error is not None:
                             reason = 'runfor_infrastructure_error'
                             break
@@ -15502,20 +16009,21 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                                 sticky_vtor['value'] = vtor_final
                                 sticky_vtor['slot'] = sn
                                 break
-                    _settle_run_for_started = _time.time()
-                    runfor_infrastructure_error = runfor_guard(
-                        cpu_ref,
+                    (
+                        runfor_infrastructure_error,
+                        _settle_run_for_elapsed,
+                        _settle_stim_dt,
+                        _,
+                    ) = _run_for_tracked(
                         '0.005',
-                        runfor_watchdog_s,
-                        label='{}_post_vtor_settle'.format(label),
-                    )
-                    _settle_run_for_elapsed = max(
-                        0.0, _time.time() - _settle_run_for_started
+                        '{}_post_vtor_settle'.format(label),
+                        is_settle=True,
                     )
                     run_for_wall_s += _settle_run_for_elapsed
                     run_for_calls += 1
                     settle_run_for_wall_s += _settle_run_for_elapsed
                     settle_run_for_calls += 1
+                    stimulus_in_settle_s += _settle_stim_dt
                     if runfor_infrastructure_error is not None:
                         reason = 'runfor_infrastructure_error'
                         break
@@ -15725,20 +16233,21 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         sticky_vtor['value'] = vtor_final
                         sticky_vtor['slot'] = sn
                         break
-            _settle_run_for_started = _time.time()
-            runfor_infrastructure_error = runfor_guard(
-                cpu_ref,
+            (
+                runfor_infrastructure_error,
+                _settle_run_for_elapsed,
+                _settle_stim_dt,
+                _,
+            ) = _run_for_tracked(
                 '0.005',
-                runfor_watchdog_s,
-                label='{}_post_budget_vtor'.format(label),
-            )
-            _settle_run_for_elapsed = max(
-                0.0, _time.time() - _settle_run_for_started
+                '{}_post_budget_vtor'.format(label),
+                is_settle=True,
             )
             run_for_wall_s += _settle_run_for_elapsed
             run_for_calls += 1
             settle_run_for_wall_s += _settle_run_for_elapsed
             settle_run_for_calls += 1
+            stimulus_in_settle_s += _settle_stim_dt
             if runfor_infrastructure_error is not None:
                 reason = 'runfor_infrastructure_error'
             elif _post_vtor_fault_active():
@@ -15762,6 +16271,19 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             reset_observation['budget_exhausted_reason'] = reason
             reason = 'post_reset_checks_unmet'
     finally:
+        if callable(_fpr_snap_fn):
+            _fpr_snapshot = _fpr_snap_fn(
+                _fpr_observer, _fpr_observable, _fpr_unobservable_reason
+            )
+        else:
+            _fpr_snapshot = {
+                'observable': False,
+                'observed': False,
+                'status': 'unobservable',
+                'reason': str(_fpr_unobservable_reason or 'observer_unavailable'),
+            }
+        if callable(_fpr_stop_fn):
+            _fpr_stop_fn(_fpr_target)
         if _observer_slot is not None and fault_timing_state.get('interrupt_hook_installed'):
             _observer_slot[0] = _prev_interrupt_observer
         for hook_address in pc_handoff_hook_addresses:
@@ -15786,10 +16308,34 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 machine_ref.PeripheralReset -= peripheral_reset_delegate
             except Exception:
                 pass
-    elapsed = _time.time() - t0
+    writes_now = get_total_writes()
+    erases_now = get_total_erases()
+    pc_now = as_int(cpu_ref.GetRegisterUnsafe(15))
+    console_state = capture_console_state(include_recent=bool(console_fatal))
+    elapsed = max(0.0, _time.time() - t0)
     outside_run_for_s = max(0.0, elapsed - run_for_wall_s)
     per_slice_overhead_s = max(
         0.0, outside_run_for_s - setup_before_first_slice_s
+    )
+    non_settle_run_for_s = max(0.0, run_for_wall_s - settle_run_for_wall_s)
+    effective_non_settle_s = max(0.0, non_settle_run_for_s - stimulus_in_non_settle_s)
+    non_stim_settle_s = max(0.0, settle_run_for_wall_s - stimulus_in_settle_s)
+    if _fpr_snapshot.get('observable'):
+        if _fpr_snapshot.get('observed'):
+            _raw_pre_s = max(0.0, float(_fpr_snapshot.get('wall_s', 0.0)))
+            pre_first_persistent_read_s = max(
+                0.0,
+                min(effective_non_settle_s, _raw_pre_s - stimulus_before_first_read_s),
+            )
+            cut_boot_s = max(0.0, effective_non_settle_s - pre_first_persistent_read_s)
+        else:
+            pre_first_persistent_read_s = effective_non_settle_s
+            cut_boot_s = 0.0
+    else:
+        pre_first_persistent_read_s = 0.0
+        cut_boot_s = effective_non_settle_s
+    harness_and_stimulus_run_s = (
+        outside_run_for_s + settle_run_for_wall_s + stimulus_in_non_settle_s
     )
     post_decision_wall_s = 0.0
     post_decision_emulated_s = 0.0
@@ -15818,13 +16364,9 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 'observed_at_instructions', instructions_executed
             )),
         )
-    writes_now = get_total_writes()
-    erases_now = get_total_erases()
-    pc_now = as_int(cpu_ref.GetRegisterUnsafe(15))
     log('run_done [{}]: reason={} iters={} writes={} pc={} elapsed={:.1f}s'.format(
         label, reason, iters + 1, writes_now,
         fmt_u32(pc_now), elapsed))
-    console_state = capture_console_state(include_recent=bool(console_fatal))
     status = {
         'iters': iters + 1,
         'reason': reason,
@@ -15844,7 +16386,15 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             'post_decision_s': round(post_decision_wall_s, 6),
             'post_decision_emulated_s': round(post_decision_emulated_s, 6),
             'post_decision_instructions': int(post_decision_instructions),
+            'pre_first_persistent_read_s': round(pre_first_persistent_read_s, 6),
+            'cut_boot_s': round(cut_boot_s, 6),
+            'stimulus_in_runfor_s': round(stimulus_in_non_settle_s + stimulus_in_settle_s, 6),
+            'stimulus_in_non_settle_s': round(stimulus_in_non_settle_s, 6),
+            'stimulus_in_settle_s': round(stimulus_in_settle_s, 6),
+            'non_stim_settle_s': round(non_stim_settle_s, 6),
+            'harness_and_stimulus_s': round(harness_and_stimulus_run_s, 6),
         },
+        'first_persistent_read': _fpr_snapshot,
         'executed_instructions': instructions_executed,
         'instruction_limit': max_step_limit,
         'instruction_limit_configured': limit_resolution.get(
@@ -17720,6 +18270,142 @@ def _operation_kind_for_fault_type(fault_type):
     return None
 
 
+def _assemble_boot_time_breakdown(
+    boot_ctx,
+    p2_status,
+    followup_boots,
+    seg1_harness_s,
+    seg2_harness_s,
+    seg3_harness_s,
+    build_entered_t,
+    counters_build_entered,
+    build_finished_t,
+    counters_build_finished,
+):
+    if not isinstance(boot_ctx, dict):
+        return None
+    build_fn = globals().get('build_boot_time_breakdown')
+    if not callable(build_fn):
+        return None
+    started_t = float(boot_ctx.get('started_t', build_entered_t))
+    measured_boot_wall_s = max(0.0, float(build_finished_t) - started_t)
+    total_delta = _diff_timing_counters(
+        boot_ctx.get('counters_start'), counters_build_finished
+    )
+    machine_load_s = max(0.0, float(boot_ctx.get('machine_load_s', 0.0)))
+    wt = (
+        p2_status.get('wall_time_breakdown')
+        if isinstance(p2_status, dict) and isinstance(p2_status.get('wall_time_breakdown'), dict)
+        else {}
+    )
+    pre_first_read_s = max(0.0, float(wt.get('pre_first_persistent_read_s', 0.0)))
+    cut_boot_s = max(0.0, float(wt.get('cut_boot_s', 0.0)))
+    cut_outside_rf_s = max(0.0, float(wt.get('outside_run_for_s', 0.0)))
+    cut_non_stim_settle_s = max(
+        0.0,
+        float(
+            wt.get(
+                'non_stim_settle_s',
+                max(
+                    0.0,
+                    float(wt.get('settle_run_for_s', 0.0))
+                    - float(wt.get('stimulus_in_settle_s', 0.0)),
+                ),
+            )
+        ),
+    )
+
+    boot_run_ended_t = boot_ctx.get('boot_run_ended_t')
+    counters_at_boot_run_end = boot_ctx.get('counters_at_boot_run_end')
+    post_cut_harness_s = 0.0
+    if boot_run_ended_t is not None:
+        post_cut_delta = _diff_timing_counters(
+            counters_at_boot_run_end, counters_build_entered
+        )
+        post_cut_harness_s = max(
+            0.0,
+            max(0.0, float(build_entered_t) - float(boot_run_ended_t))
+            - _special_timing_sum(post_cut_delta),
+        )
+
+    followup_boots_list = list(followup_boots or ())
+    followup_boots_s = 0.0
+    followup_non_special_harness_s = 0.0
+    for cycle in followup_boots_list:
+        if not isinstance(cycle, dict):
+            continue
+        followup_boots_s += max(0.0, float(cycle.get('boot_wall_s', 0.0)))
+        c_details = cycle.get('details') if isinstance(cycle.get('details'), dict) else {}
+        followup_non_special_harness_s += (
+            max(0.0, float(c_details.get('outside_run_for_s', 0.0)))
+            + max(0.0, float(c_details.get('non_stim_settle_s', 0.0)))
+            + max(0.0, float(c_details.get('evaluate_and_record_s', 0.0)))
+        )
+
+    state_probe_s = max(0.0, float(total_delta.get('state_probe_s', 0.0)))
+    epilogue_harness_s = (
+        max(0.0, float(seg1_harness_s))
+        + max(0.0, float(seg2_harness_s))
+        + max(0.0, float(seg3_harness_s))
+    )
+    harness_and_stimulus_waits_s = (
+        max(0.0, float(total_delta.get('setup_script_s', 0.0)))
+        + max(0.0, float(total_delta.get('boot_cycle_hook_s', 0.0)))
+        + max(0.0, float(total_delta.get('stimulus_wall_s', 0.0)))
+        + cut_outside_rf_s
+        + cut_non_stim_settle_s
+        + post_cut_harness_s
+        + followup_non_special_harness_s
+        + epilogue_harness_s
+    )
+
+    first_persistent_read = (
+        dict(p2_status.get('first_persistent_read'))
+        if isinstance(p2_status, dict)
+        and isinstance(p2_status.get('first_persistent_read'), dict)
+        else {
+            'observable': False,
+            'observed': False,
+            'status': 'unobservable',
+            'reason': 'status_missing_first_persistent_read',
+        }
+    )
+
+    details = {
+        'emulator_start_s': 0.0,
+        'machine_load_s': round(machine_load_s, 6),
+        'cut_boot_run_for_s': round(max(0.0, float(wt.get('run_for_s', 0.0))), 6),
+        'cut_boot_settle_s': round(max(0.0, float(wt.get('settle_run_for_s', 0.0))), 6),
+        'cut_boot_outside_run_for_s': round(cut_outside_rf_s, 6),
+        'setup_script_s': round(max(0.0, float(total_delta.get('setup_script_s', 0.0))), 6),
+        'boot_cycle_hook_s': round(max(0.0, float(total_delta.get('boot_cycle_hook_s', 0.0))), 6),
+        'stimulus_callbacks_s': round(max(0.0, float(total_delta.get('stimulus_wall_s', 0.0))), 6),
+        'trace_export_s': round(max(0.0, float(boot_ctx.get('trace_export_s', 0.0))), 6),
+        'post_boot_harness_s': round(post_cut_harness_s + epilogue_harness_s, 6),
+        'state_probe_calls': int(total_delta.get('state_probe_calls', 0)),
+        'state_probe_stages': dict(total_delta.get('state_probe_stages') or {}),
+    }
+    if float(boot_ctx.get('pre_boot_fault_generation_s', 0.0)) > 0.0:
+        details['pre_boot_fault_generation_s'] = round(
+            float(boot_ctx.get('pre_boot_fault_generation_s', 0.0)), 6
+        )
+
+    return build_fn(
+        measured_boot_wall_s=measured_boot_wall_s,
+        components={
+            'emulator_start_and_load_s': machine_load_s,
+            'pre_first_persistent_read_s': pre_first_read_s,
+            'cut_boot_s': cut_boot_s,
+            'followup_boots_s': followup_boots_s,
+            'state_probe_s': state_probe_s,
+            'harness_and_stimulus_waits_s': harness_and_stimulus_waits_s,
+        },
+        first_persistent_read=first_persistent_read,
+        followup_boots=followup_boots_list,
+        details=details,
+    )
+
+
 def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
                         actual_writes, signals, boot_outcome=None,
                         boot_slot=None, eff_criteria=None,
@@ -17729,7 +18415,8 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
                         fault_semantic_state=None,
                         persist_snapshot=False, cycle_wall_timeout=None,
                         skip_followup_if_failed=False,
-                        fault_uncorrectable_words=None):
+                        fault_uncorrectable_words=None,
+                        boot_timing_context=None):
     # Shared epilogue for all fault runners.
     #
     # Handles: classify_fault_result, run_followup_boot_cycles, semantic state
@@ -17739,6 +18426,20 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
     # Callers must have already called evaluate_boot_outcome() and populated
     # signals with timing/phase data BEFORE calling this.
     global _writeback_snapshot_reconstruction_status
+    _active_boot_ctx = (
+        boot_timing_context
+        if isinstance(boot_timing_context, dict)
+        else globals().pop('_pending_boot_timing_context', None)
+    )
+    _snap_counters_fn = globals().get('_snapshot_timing_counters')
+    _diff_counters_fn = globals().get('_diff_timing_counters')
+    _special_sum_fn = globals().get('_special_timing_sum')
+    _build_entered_t = _time.time() if _active_boot_ctx is not None else 0.0
+    _counters_build_entered = (
+        _snap_counters_fn()
+        if (_active_boot_ctx is not None and callable(_snap_counters_fn))
+        else None
+    )
     fault_class = classify_fault_result(
         boot_outcome, boot_slot, signals, effective_criteria=eff_criteria
     )
@@ -17774,6 +18475,12 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
             _md_violations, _md_delta_signals = evaluate_metadata_delta(
                 metadata_delta_pre_snapshot, _md_post_snapshot, _md_marker_written
             )
+    _fu_t0 = _time.time() if _active_boot_ctx is not None else 0.0
+    _counters_fu_start = (
+        _snap_counters_fn()
+        if (_active_boot_ctx is not None and callable(_snap_counters_fn))
+        else None
+    )
     boot_cycle_records, multi_boot_analysis, followup_ms = run_followup_boot_cycles(
         boot_outcome,
         boot_slot,
@@ -17784,6 +18491,12 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
         effective_criteria=eff_criteria,
         cycle_wall_timeout=cycle_wall_timeout,
         skip_if_initial_failed=skip_followup_if_failed,
+    )
+    _fu_t1 = _time.time() if _active_boot_ctx is not None else 0.0
+    _counters_fu_end = (
+        _snap_counters_fn()
+        if (_active_boot_ctx is not None and callable(_snap_counters_fn))
+        else None
     )
     signals['followup_ms'] = int(followup_ms)
     set_multiboot_cycles_run(signals, boot_cycle_records)
@@ -18088,6 +18801,70 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
         )
         if _encoded_pre_state is not None:
             result['_pre_recovery_state'] = _encoded_pre_state
+    if (
+        _active_boot_ctx is not None
+        and callable(_snap_counters_fn)
+        and callable(_diff_counters_fn)
+        and callable(_special_sum_fn)
+    ):
+        _build_finished_t = _time.time()
+        _counters_build_finished = _snap_counters_fn()
+        _seg1_delta = _diff_counters_fn(_counters_build_entered, _counters_fu_start)
+        _seg1_harness_s = max(
+            0.0,
+            max(0.0, _fu_t0 - _build_entered_t) - _special_sum_fn(_seg1_delta),
+        )
+        _followup_boots = []
+        if isinstance(boot_cycle_records, list):
+            for _cycle_rec in boot_cycle_records[1:]:
+                if isinstance(_cycle_rec, dict) and isinstance(
+                    _cycle_rec.get('boot_time_breakdown'), dict
+                ):
+                    _followup_boots.append(dict(_cycle_rec['boot_time_breakdown']))
+        _fu_total_delta = _diff_counters_fn(_counters_fu_start, _counters_fu_end)
+        _fu_cycles_measured_s = sum(
+            max(0.0, float(_cb.get('measured_wall_s', 0.0)))
+            for _cb in _followup_boots
+        )
+        _fu_cycles_special_s = 0.0
+        for _cb in _followup_boots:
+            _cb_det = _cb.get('details') if isinstance(_cb.get('details'), dict) else {}
+            _fu_cycles_special_s += (
+                max(0.0, float(_cb.get('state_probe_s', 0.0)))
+                + max(0.0, float(_cb_det.get('boot_cycle_hook_s', 0.0)))
+                + max(0.0, float(_cb_det.get('setup_script_s', 0.0)))
+                + max(0.0, float(_cb_det.get('stimulus_callbacks_s', 0.0)))
+            )
+        _fu_non_cycle_special_s = max(
+            0.0, _special_sum_fn(_fu_total_delta) - _fu_cycles_special_s
+        )
+        _seg2_harness_s = max(
+            0.0,
+            max(0.0, _fu_t1 - _fu_t0)
+            - _fu_cycles_measured_s
+            - _fu_non_cycle_special_s,
+        )
+        _seg3_delta = _diff_counters_fn(_counters_fu_end, _counters_build_finished)
+        _seg3_harness_s = max(
+            0.0,
+            max(0.0, _build_finished_t - _fu_t1) - _special_sum_fn(_seg3_delta),
+        )
+        _assemble_fn = globals().get('_assemble_boot_time_breakdown')
+        if callable(_assemble_fn):
+            _boot_bd = _assemble_fn(
+                _active_boot_ctx,
+                p2_status,
+                _followup_boots,
+                _seg1_harness_s,
+                _seg2_harness_s,
+                _seg3_harness_s,
+                _build_entered_t,
+                _counters_build_entered,
+                _build_finished_t,
+                _counters_build_finished,
+            )
+            if isinstance(_boot_bd, dict):
+                result['boot_time_breakdown'] = _boot_bd
     return result
 
 
@@ -19271,6 +20048,12 @@ def run_execute_fault(
     cpu_ref = monitor.Machine['sysbus.cpu']
     if int(fault_at) < 0:
         fp_t0 = _time.time()
+        _start_ctx_fn = globals().get('_start_boot_timing_context')
+        _load_end_fn = globals().get('_record_boot_machine_load_end')
+        _run_end_fn = globals().get('_record_boot_run_end')
+        _control_boot_ctx = (
+            _start_ctx_fn(started_t=fp_t0) if callable(_start_ctx_fn) else None
+        )
         phase1_ms = 0
         phase1_status = None
 
@@ -19313,6 +20096,8 @@ def run_execute_fault(
             probe = storage.TimingCalibration
             probe.Counts.Clear()
             probe.Enabled = True
+        if callable(_load_end_fn) and _control_boot_ctx is not None:
+            _load_end_fn(_control_boot_ctx)
         try:
             phase1_status = run_control_phase1(
                 cpu_ref,
@@ -19320,6 +20105,8 @@ def run_execute_fault(
                 vtor_settle_iters=_copy_on_boot_vtor_settle_iters(),
             )
         finally:
+            if callable(_run_end_fn) and _control_boot_ctx is not None:
+                _run_end_fn(_control_boot_ctx)
             if probe is not None:
                 probe.Enabled = False
             if callable(_stop_cov_fn):
@@ -19405,15 +20192,20 @@ def run_execute_fault(
             control_fault_address = signals.get('pc')
         if control_fault_address is None:
             control_fault_address = fmt_u32(pc_value)
-        control_result = _build_fault_result(
-            fault_at, 'control', False, control_fault_address,
-            actual_writes, signals,
-            boot_outcome=boot_outcome, boot_slot=boot_slot,
-            eff_criteria=eff_criteria, p2_status=phase1_status,
-            followup_label='control_followup',
-            fault_snapshot_bytes=control_snapshot_bytes,
-            persist_snapshot=(control_snapshot_bytes is not None),
-        )
+        if _control_boot_ctx is not None:
+            globals()['_pending_boot_timing_context'] = _control_boot_ctx
+        try:
+            control_result = _build_fault_result(
+                fault_at, 'control', False, control_fault_address,
+                actual_writes, signals,
+                boot_outcome=boot_outcome, boot_slot=boot_slot,
+                eff_criteria=eff_criteria, p2_status=phase1_status,
+                followup_label='control_followup',
+                fault_snapshot_bytes=control_snapshot_bytes,
+                persist_snapshot=(control_snapshot_bytes is not None),
+            )
+        finally:
+            globals().pop('_pending_boot_timing_context', None)
         if wear_run:
             wear, wear_evidence = wear_run
             _complete_flash_wear(wear, wear_evidence, wear_inputs, phase1_status)
@@ -19431,6 +20223,10 @@ def run_execute_fault(
         return control_result
 
     fp_t0 = _time.time()
+    _start_ctx_fn = globals().get('_start_boot_timing_context')
+    _load_end_fn = globals().get('_record_boot_machine_load_end')
+    _run_end_fn = globals().get('_record_boot_run_end')
+    _exec_boot_ctx = _start_ctx_fn(started_t=fp_t0) if callable(_start_ctx_fn) else None
     phase1_ms = 0
     phase2_ms = 0
     recovery_writes = None
@@ -19530,6 +20326,8 @@ def run_execute_fault(
     p1_wall_timeout = phase1_wall_timeout(default_s=4.0)
     p1_max_iters = phase1_max_iters(default_s=4.0)
     phase1_run_started = _time.time()
+    if callable(_load_end_fn) and _exec_boot_ctx is not None:
+        _load_end_fn(_exec_boot_ctx, ended_t=phase1_run_started)
     try:
         phase1_status = run_until_done(
             cpu_ref,
@@ -19542,6 +20340,8 @@ def run_execute_fault(
             fault_injected=True,
         )
     finally:
+        if callable(_run_end_fn) and _exec_boot_ctx is not None:
+            _run_end_fn(_exec_boot_ctx)
         if replay_check_trace_context is not None:
             replay_check_live_trace = _finish_replay_cross_check_live_trace(
                 replay_check_trace_context
@@ -19809,6 +20609,11 @@ def run_execute_fault(
             _begin_tree_fn = globals().get('_begin_boot_tree')
             if callable(_begin_tree_fn):
                 _begin_tree_fn()
+            if callable(_start_ctx_fn):
+                _exec_boot_ctx = _start_ctx_fn(
+                    started_t=phase2_t0,
+                    pre_boot_fault_generation_s=float(phase1_ms) / 1000.0,
+                )
             _set_role_fn = globals().get('_set_boot_role')
             if callable(_set_role_fn):
                 _exec_cut = {
@@ -19854,6 +20659,8 @@ def run_execute_fault(
             log('fp={} phase2_step'.format(fault_at))
             arm_vtor_watchpoint()
             phase2_run_started = _time.time()
+            if callable(_load_end_fn) and _exec_boot_ctx is not None:
+                _load_end_fn(_exec_boot_ctx, ended_t=phase2_run_started)
             phase2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
                 cpu_ref,
                 label='fp{}_p2'.format(fault_at),
@@ -19866,6 +20673,8 @@ def run_execute_fault(
                 effective_criteria=eff_criteria,
                 fault_injected=fault_injected,
             )
+            if callable(_run_end_fn) and _exec_boot_ctx is not None:
+                _run_end_fn(_exec_boot_ctx)
             if isinstance(phase2_status, dict):
                 _phase2_breakdown = phase2_status.setdefault(
                     'wall_time_breakdown', {}
@@ -19922,6 +20731,11 @@ def run_execute_fault(
         _begin_tree_fn = globals().get('_begin_boot_tree')
         if callable(_begin_tree_fn):
             _begin_tree_fn()
+        if callable(_start_ctx_fn):
+            _exec_boot_ctx = _start_ctx_fn(
+                started_t=phase2_t0,
+                pre_boot_fault_generation_s=float(phase1_ms) / 1000.0,
+            )
         _set_role_fn = globals().get('_set_boot_role')
         if callable(_set_role_fn):
             _slow_cut = {
@@ -19988,6 +20802,8 @@ def run_execute_fault(
 
         log('fp={} phase2_step (slow path)'.format(fault_at))
         arm_vtor_watchpoint()
+        if callable(_load_end_fn) and _exec_boot_ctx is not None:
+            _load_end_fn(_exec_boot_ctx)
         phase2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
             cpu_ref,
             label='fp{}_p2'.format(fault_at),
@@ -20000,6 +20816,8 @@ def run_execute_fault(
             effective_criteria=eff_criteria,
             fault_injected=fault_injected,
         )
+        if callable(_run_end_fn) and _exec_boot_ctx is not None:
+            _run_end_fn(_exec_boot_ctx)
         disarm_vtor_watchpoint()
         recovery_writes = get_total_writes()
         phase2_ms = int((_time.time() - phase2_t0) * 1000)
@@ -20113,24 +20931,29 @@ def run_execute_fault(
     if mram_fault_evidence is not None:
         extras['mram_fault_evidence'] = mram_fault_evidence
 
-    result = _build_fault_result(
-        fault_at, fault_type, fault_injected, fault_address,
-        actual_writes, signals, boot_outcome=boot_outcome,
-        boot_slot=boot_slot, eff_criteria=eff_criteria,
-        p2_status=initial_observation_status,
-        followup_label='fp{}_followup'.format(fault_at),
-        saved_flash=saved_flash if is_power_loss_fault else None,
-        fault_snapshot_bytes=fault_snapshot_bytes,
-        extra_fields=extras,
-        metadata_delta_pre_snapshot=md_pre_snapshot,
-        fault_semantic_state=fault_semantic_state,
-        persist_snapshot=bool(
-            (backend['kind'] == 'mram' or mram_fault_evidence is not None)
-            and fault_injected
-            and fault_snapshot_bytes is not None
-        ),
-        fault_uncorrectable_words=fault_uncorrectable_addresses,
-    )
+    if _exec_boot_ctx is not None:
+        globals()['_pending_boot_timing_context'] = _exec_boot_ctx
+    try:
+        result = _build_fault_result(
+            fault_at, fault_type, fault_injected, fault_address,
+            actual_writes, signals, boot_outcome=boot_outcome,
+            boot_slot=boot_slot, eff_criteria=eff_criteria,
+            p2_status=initial_observation_status,
+            followup_label='fp{}_followup'.format(fault_at),
+            saved_flash=saved_flash if is_power_loss_fault else None,
+            fault_snapshot_bytes=fault_snapshot_bytes,
+            extra_fields=extras,
+            metadata_delta_pre_snapshot=md_pre_snapshot,
+            fault_semantic_state=fault_semantic_state,
+            persist_snapshot=bool(
+                (backend['kind'] == 'mram' or mram_fault_evidence is not None)
+                and fault_injected
+                and fault_snapshot_bytes is not None
+            ),
+            fault_uncorrectable_words=fault_uncorrectable_addresses,
+        )
+    finally:
+        globals().pop('_pending_boot_timing_context', None)
 
     if (
         mram_fault_evidence is not None
@@ -24071,6 +24894,17 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
     _begin_tree_fn = globals().get('_begin_boot_tree')
     if callable(_begin_tree_fn):
         _begin_tree_fn()
+    _start_ctx_fn = globals().get('_start_boot_timing_context')
+    _load_end_fn = globals().get('_record_boot_machine_load_end')
+    _run_end_fn = globals().get('_record_boot_run_end')
+    _native_boot_ctx = (
+        _start_ctx_fn(
+            started_t=t_reset,
+            pre_boot_fault_generation_s=float(phase1_ms) / 1000.0,
+        )
+        if callable(_start_ctx_fn)
+        else None
+    )
     _cal_pc_fn = globals().get('_get_calibration_op_pc')
     _native_cal_pc = (
         _cal_pc_fn(fault_type, fault_at)
@@ -24130,6 +24964,8 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
         _enable_th_fn()
     arm_vtor_watchpoint()
     t_emu = _time.time()
+    if callable(_load_end_fn) and _native_boot_ctx is not None:
+        _load_end_fn(_native_boot_ctx, ended_t=t_emu)
     p2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
         cpu_ref,
         label='fp{}_native_replay_p2'.format(fault_at),
@@ -24141,6 +24977,8 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
         effective_criteria=eff_criteria,
         fault_injected=fault_injected,
     )
+    if callable(_run_end_fn) and _native_boot_ctx is not None:
+        _run_end_fn(_native_boot_ctx)
     if isinstance(p2_status, dict):
         _native_breakdown = p2_status.setdefault('wall_time_breakdown', {})
         _native_breakdown['boot_setup_s'] = round(
@@ -24204,16 +25042,20 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
         cal_ctx = _cal_ctx_fn(fault_type, fault_at) if callable(_cal_ctx_fn) else None
         if cal_ctx:
             native_extra_fields['fault_call_context'] = cal_ctx
-    result = _build_fault_result(
-        fault_at, fault_type, fault_injected, fault_address,
-        actual_writes, signals, boot_outcome=boot_outcome,
-        boot_slot=boot_slot, eff_criteria=eff_criteria, p2_status=p2_status,
-        followup_label='fp{}_native_followup'.format(fault_at),
-        saved_flash=faulted_flash, fault_snapshot_bytes=fault_snapshot_bytes,
-        extra_fields=native_extra_fields,
-        metadata_delta_pre_snapshot=md_pre_snapshot,
-        fault_semantic_state=fault_semantic_state,
-    )
+    globals()['_pending_boot_timing_context'] = _native_boot_ctx
+    try:
+        result = _build_fault_result(
+            fault_at, fault_type, fault_injected, fault_address,
+            actual_writes, signals, boot_outcome=boot_outcome,
+            boot_slot=boot_slot, eff_criteria=eff_criteria, p2_status=p2_status,
+            followup_label='fp{}_native_followup'.format(fault_at),
+            saved_flash=faulted_flash, fault_snapshot_bytes=fault_snapshot_bytes,
+            extra_fields=native_extra_fields,
+            metadata_delta_pre_snapshot=md_pre_snapshot,
+            fault_semantic_state=fault_semantic_state,
+        )
+    finally:
+        globals().pop('_pending_boot_timing_context', None)
     if replay_cross_check is not None:
         result['trace_replay_cross_check'] = replay_cross_check
     return result
@@ -24558,6 +25400,17 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
     _begin_tree_fn = globals().get('_begin_boot_tree')
     if callable(_begin_tree_fn):
         _begin_tree_fn()
+    _start_ctx_fn = globals().get('_start_boot_timing_context')
+    _load_end_fn = globals().get('_record_boot_machine_load_end')
+    _run_end_fn = globals().get('_record_boot_run_end')
+    _py_replay_boot_ctx = (
+        _start_ctx_fn(
+            started_t=t_reset,
+            pre_boot_fault_generation_s=float(phase1_ms) / 1000.0,
+        )
+        if callable(_start_ctx_fn)
+        else None
+    )
     _cal_pc_fn = globals().get('_get_calibration_op_pc')
     _replay_cal_pc = (
         mram_fault_evidence.get('fault_pc')
@@ -24635,6 +25488,8 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
         _enable_th_fn()
     arm_vtor_watchpoint()
     t_emu = _time.time()
+    if callable(_load_end_fn) and _py_replay_boot_ctx is not None:
+        _load_end_fn(_py_replay_boot_ctx, ended_t=t_emu)
     p2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
         cpu_ref,
         label='fp{}_replay_p2'.format(fault_at),
@@ -24646,6 +25501,8 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
         effective_criteria=eff_criteria,
         fault_injected=fault_injected,
     )
+    if callable(_run_end_fn) and _py_replay_boot_ctx is not None:
+        _run_end_fn(_py_replay_boot_ctx)
     if isinstance(p2_status, dict):
         _replay_breakdown = p2_status.setdefault('wall_time_breakdown', {})
         _replay_breakdown['boot_setup_s'] = round(
@@ -24735,17 +25592,21 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
         cal_ctx = _cal_ctx_fn(fault_type, fault_at) if callable(_cal_ctx_fn) else None
         if cal_ctx:
             extra_fields['fault_call_context'] = cal_ctx
-    result = _build_fault_result(
-        fault_at, fault_type, fault_injected, fault_address,
-        actual_writes, signals, boot_outcome=boot_outcome,
-        boot_slot=boot_slot, eff_criteria=eff_criteria, p2_status=p2_status,
-        followup_label='fp{}_python_followup'.format(fault_at),
-        saved_flash=faulted_flash, fault_snapshot_bytes=fault_snapshot_bytes,
-        extra_fields=extra_fields,
-        metadata_delta_pre_snapshot=md_pre_snapshot,
-        fault_semantic_state=fault_semantic_state,
-        fault_uncorrectable_words=fault_uncorrectable_addresses,
-    )
+    globals()['_pending_boot_timing_context'] = _py_replay_boot_ctx
+    try:
+        result = _build_fault_result(
+            fault_at, fault_type, fault_injected, fault_address,
+            actual_writes, signals, boot_outcome=boot_outcome,
+            boot_slot=boot_slot, eff_criteria=eff_criteria, p2_status=p2_status,
+            followup_label='fp{}_python_followup'.format(fault_at),
+            saved_flash=faulted_flash, fault_snapshot_bytes=fault_snapshot_bytes,
+            extra_fields=extra_fields,
+            metadata_delta_pre_snapshot=md_pre_snapshot,
+            fault_semantic_state=fault_semantic_state,
+            fault_uncorrectable_words=fault_uncorrectable_addresses,
+        )
+    finally:
+        globals().pop('_pending_boot_timing_context', None)
     if replay_cross_check is not None:
         result['trace_replay_cross_check'] = replay_cross_check
     return result
@@ -25686,6 +26547,12 @@ def _state_search_boot_state(
         _begin_tree_fn()
     _recovery_marker_precondition = None
     started = _time.time()
+    _start_ctx_fn = globals().get('_start_boot_timing_context')
+    _load_end_fn = globals().get('_record_boot_machine_load_end')
+    _run_end_fn = globals().get('_record_boot_run_end')
+    _state_boot_ctx = (
+        _start_ctx_fn(started_t=started) if callable(_start_ctx_fn) else None
+    )
     snapshot_copy_started = _time.time()
     state_bytes = state.materialize()['nvm']
     state_marks = [
@@ -25759,6 +26626,8 @@ def _state_search_boot_state(
     eff_criteria = get_effective_criteria('p2')
     arm_vtor_watchpoint()
     boot_started = _time.time()
+    if callable(_load_end_fn) and _state_boot_ctx is not None:
+        _load_end_fn(_state_boot_ctx, ended_t=boot_started)
     try:
         p2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
             cpu_ref,
@@ -25773,6 +26642,8 @@ def _state_search_boot_state(
             fault_injected=True,
         )
     finally:
+        if callable(_run_end_fn) and _state_boot_ctx is not None:
+            _run_end_fn(_state_boot_ctx)
         if trace_clock is not None:
             trace_clock.End()
         disarm_vtor_watchpoint()
@@ -25818,9 +26689,10 @@ def _state_search_boot_state(
     _site_enrich = globals().get('_write_site_enrich_operations')
     if callable(_site_enrich):
         recovery_operations = _site_enrich(recovery_operations)
-    _state_breakdown['trace_export_s'] = round(
-        max(0.0, _time.time() - trace_export_started), 6
-    )
+    _trace_export_s = max(0.0, _time.time() - trace_export_started)
+    _state_breakdown['trace_export_s'] = round(_trace_export_s, 6)
+    if isinstance(_state_boot_ctx, dict):
+        _state_boot_ctx['trace_export_s'] = _trace_export_s
     _state_breakdown['operation_trace_mode'] = operation_trace_mode
     if deferred_tracking_gate_reached is not None:
         _state_breakdown['deferred_tracking_gate_reached'] = bool(
@@ -25882,24 +26754,28 @@ def _state_search_boot_state(
         )
     merge_stop_status_signals(signals, 'phase2', p2_status)
     fault_address = int(str(chain[-1]['address']), 0) if chain else 0
-    result = _build_fault_result(
-        int(chain[0]['operation_index']) if chain else 0,
-        'rs',
-        True,
-        fault_address,
-        recovery_writes,
-        signals,
-        boot_outcome=boot_outcome,
-        boot_slot=boot_slot,
-        eff_criteria=eff_criteria,
-        p2_status=p2_status,
-        followup_label='recovery_state_{}_followup'.format(generation),
-        saved_flash=state_restore_bytes,
-        fault_snapshot_bytes=bytearray(state_bytes),
-        extra_fields=state_search_extra_fields,
-        fault_semantic_state=fault_semantic_state,
-        fault_uncorrectable_words=marked_addresses,
-    )
+    globals()['_pending_boot_timing_context'] = _state_boot_ctx
+    try:
+        result = _build_fault_result(
+            int(chain[0]['operation_index']) if chain else 0,
+            'rs',
+            True,
+            fault_address,
+            recovery_writes,
+            signals,
+            boot_outcome=boot_outcome,
+            boot_slot=boot_slot,
+            eff_criteria=eff_criteria,
+            p2_status=p2_status,
+            followup_label='recovery_state_{}_followup'.format(generation),
+            saved_flash=state_restore_bytes,
+            fault_snapshot_bytes=bytearray(state_bytes),
+            extra_fields=state_search_extra_fields,
+            fault_semantic_state=fault_semantic_state,
+            fault_uncorrectable_words=marked_addresses,
+        )
+    finally:
+        globals().pop('_pending_boot_timing_context', None)
     result = annotate_boot_span_result(
         annotate_update_sequence_result(
             _finalize_recovery_marker_precondition_result(result)
@@ -29052,6 +29928,21 @@ def run_debug_session(fault_at, fault_type='w'):
     )
 
 
+_host_launch_raw = get_optional_var('host_launch_epoch_s', '').strip()
+_script_ready_epoch_s = _time.time()
+try:
+    _host_launch_epoch_s = float(_host_launch_raw) if _host_launch_raw else None
+except Exception:
+    _host_launch_epoch_s = None
+if _host_launch_epoch_s is not None and _host_launch_epoch_s <= _script_ready_epoch_s:
+    _session_emulator_start_and_load_s = max(
+        0.0, _script_ready_epoch_s - _host_launch_epoch_s
+    )
+else:
+    _session_emulator_start_and_load_s = max(
+        0.0, _script_ready_epoch_s - _SCRIPT_IMPORT_STARTED_EPOCH_S
+    )
+
 if calibration_mode:
     _begin_fault_point()
     if evaluation_mode == 'state':
@@ -29067,6 +29958,7 @@ if calibration_mode:
             result['writeback_barriers'] = len(_writeback_barriers)
             result['writeback_erase_flushes'] = writeback_erase_flushes
     else:
+        _cal_boot_ctx = _start_boot_timing_context()
         calibration_trace_target = _calibration_trace_target()
         cpu_ref = monitor.Machine['sysbus.cpu']
         disarm_fault()
@@ -29136,11 +30028,13 @@ if calibration_mode:
         cal_settle = _copy_on_boot_vtor_settle_iters()
         log('calibration phase 1: coarse detection (slice={}s, max_iters={})'.format(
             coarse_slice_s, coarse_max_iters))
+        _record_boot_machine_load_end(_cal_boot_ctx)
         phase1_status = run_until_done(cpu_ref, label='calibration_p1',
                                        wall_timeout=coarse_wall_timeout,
                                        max_iters=coarse_max_iters,
                                        time_slice=str(coarse_slice_s),
                                        vtor_settle_iters=cal_settle)
+        _record_boot_run_end(_cal_boot_ctx)
         phase1_reason = phase1_status.get('reason', 'unknown')
         phase1_emulated_s = phase1_status.get('emulated_time_s', coarse_budget_s)
         log('calibration phase 1: reason={}, emulated={}s, writes={}'.format(
@@ -29179,6 +30073,7 @@ if calibration_mode:
             fine_wall_timeout = timing_wall or max(600, int(fine_budget_s * 300))
             log('calibration phase 2: fine trace (slice={}s, budget={}s, max_iters={})'.format(
                 calibration_time_slice, fine_budget_s, fine_max_iters))
+            _cal_boot_ctx = _start_boot_timing_context()
             _reset_trial_boot_history('power_on')
             _machine_reset()
             reload_images()
@@ -29191,11 +30086,13 @@ if calibration_mode:
                 _enable_fine_trace(calibration_trace_target)
             base_writes = get_total_writes()
             base_erases = get_total_erases()
+            _record_boot_machine_load_end(_cal_boot_ctx)
             cal_status = run_until_done(cpu_ref, label='calibration_p2',
                                         wall_timeout=fine_wall_timeout,
                                         max_iters=fine_max_iters,
                                         time_slice=calibration_time_slice,
                                         vtor_settle_iters=cal_settle)
+            _record_boot_run_end(_cal_boot_ctx)
         else:
             # No trace needed or boot didn't complete — use phase 1 result as-is.
             cal_status = phase1_status
@@ -29754,6 +30651,24 @@ if calibration_mode:
             cal_exec_hash = compute_exec_slot_hash()
             result['calibration_exec_hash'] = cal_exec_hash
             log('calibration: exec slot hash = {}'.format(cal_exec_hash[:16]))
+        _cal_finished_t = _time.time()
+        _cal_finished_counters = _snapshot_timing_counters()
+        _cal_bd = _assemble_boot_time_breakdown(
+            _cal_boot_ctx,
+            cal_status,
+            (),
+            0.0,
+            0.0,
+            0.0,
+            _cal_finished_t,
+            _cal_finished_counters,
+            _cal_finished_t,
+            _cal_finished_counters,
+        )
+        if isinstance(_cal_bd, dict):
+            result['boot_time_breakdown'] = add_emulator_start_to_breakdown(
+                _cal_bd, _session_emulator_start_and_load_s
+            )
     result = annotate_boot_span_result(result)
     result['calibration_boot_outcome'] = result.get('final_boot_outcome') or result.get('boot_outcome')
     result['image_loads'] = image_load_provenance()
@@ -29918,6 +30833,18 @@ else:
             _result_row['resolved_volatile_regions'] = [
                 dict(_region) for _region in _resolved_volatile_report
             ]
+
+    # Attribute one-time Renode process startup and platform load to the
+    # session's first booted state so campaign totals capture every millisecond.
+    for _result_row in results:
+        if isinstance(_result_row, dict) and isinstance(
+            _result_row.get('boot_time_breakdown'), dict
+        ):
+            _result_row['boot_time_breakdown'] = add_emulator_start_to_breakdown(
+                _result_row['boot_time_breakdown'],
+                _session_emulator_start_and_load_s,
+            )
+            break
 
     # Record session-wide provenance once per batch.
     if results:

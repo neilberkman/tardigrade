@@ -190,6 +190,7 @@ ${DEBUG_TIMEOUT_S}             300
 ${DEBUG_EXPECTED_STATE_ID}     ${EMPTY}
 ${DEBUG_EXPECTED_STATE_FILE}    ${EMPTY}
 ${DEBUG_STATE_SEARCH_GATED}    false
+${HOST_LAUNCH_EPOCH_S}         ${EMPTY}
 ${TEST_TIMEOUT}                2 minutes
 
 *** Keywords ***
@@ -432,6 +433,7 @@ Run Runtime Fault Point
     Execute Command    $debug_expected_state_id="${DEBUG_EXPECTED_STATE_ID}"
     Execute Command    $debug_expected_state_file="${DEBUG_EXPECTED_STATE_FILE}"
     Execute Command    $debug_state_search_gated="${DEBUG_STATE_SEARCH_GATED}"
+    Execute Command    $host_launch_epoch_s="${HOST_LAUNCH_EPOCH_S}"
 
     Execute Script    ${ROOT}/scripts/run_runtime_fault_sweep.resc
 

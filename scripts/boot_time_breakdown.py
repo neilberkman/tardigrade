@@ -1,0 +1,323 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2026 Neil Berkman
+# SPDX-License-Identifier: Apache-2.0
+
+"""Per-boot wall-time breakdown builder and campaign aggregator.
+
+Compatible with both Renode's IronPython 2.7 runtime and CPython 3.
+"""
+
+import math
+
+
+BOOT_TIME_BREAKDOWN_SCHEMA_VERSION = 1
+
+BOOT_TIME_COMPONENT_KEYS = (
+    'emulator_start_and_load_s',
+    'pre_first_persistent_read_s',
+    'cut_boot_s',
+    'followup_boots_s',
+    'state_probe_s',
+    'harness_and_stimulus_waits_s',
+)
+
+BOOT_TIME_SHARE_KEYS = (
+    ('emulator_start_and_load_s', 'emulator_start_and_load'),
+    ('pre_first_persistent_read_s', 'pre_first_persistent_read'),
+    ('cut_boot_s', 'cut_boot'),
+    ('followup_boots_s', 'followup_boots'),
+    ('state_probe_s', 'state_probe'),
+    ('harness_and_stimulus_waits_s', 'harness_and_stimulus_waits'),
+)
+
+# Stated reconciliation tolerance between sum(components) and independently
+# measured boot wall time: max(50 ms, 2% of measured boot wall time).
+BOOT_TIME_TOLERANCE_ABS_S = 0.05
+BOOT_TIME_TOLERANCE_REL = 0.02
+
+
+def _coerce_nonneg_float(value):
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if math.isnan(numeric) or math.isinf(numeric) or numeric < 0.0:
+        return 0.0
+    return numeric
+
+
+def boot_time_tolerance_s(measured_s):
+    """Return the stated reconciliation tolerance in seconds for a wall duration."""
+    measured = _coerce_nonneg_float(measured_s)
+    return round(
+        max(BOOT_TIME_TOLERANCE_ABS_S, BOOT_TIME_TOLERANCE_REL * measured),
+        6,
+    )
+
+
+def _compute_shares(components, denominator):
+    denom = _coerce_nonneg_float(denominator)
+    shares = {}
+    for comp_key, share_key in BOOT_TIME_SHARE_KEYS:
+        value = _coerce_nonneg_float(components.get(comp_key, 0.0))
+        shares[share_key] = round(value / denom, 6) if denom > 0.0 else 0.0
+    return shares
+
+
+def build_boot_time_breakdown(
+    measured_boot_wall_s,
+    components,
+    first_persistent_read=None,
+    followup_boots=None,
+    details=None,
+):
+    """Build a canonical per-boot wall-time breakdown dictionary."""
+    measured = round(_coerce_nonneg_float(measured_boot_wall_s), 6)
+    comp_map = components if isinstance(components, dict) else {}
+    normalized_components = {}
+    components_sum = 0.0
+    for key in BOOT_TIME_COMPONENT_KEYS:
+        val = round(_coerce_nonneg_float(comp_map.get(key, 0.0)), 6)
+        normalized_components[key] = val
+        components_sum += val
+    components_sum = round(components_sum, 6)
+    residual = round(measured - components_sum, 6)
+    tolerance = boot_time_tolerance_s(measured)
+    within_tolerance = bool(abs(residual) <= tolerance + 1e-9)
+
+    first_read = (
+        dict(first_persistent_read)
+        if isinstance(first_persistent_read, dict)
+        else {
+            'observable': False,
+            'observed': False,
+            'status': 'unobservable',
+            'reason': 'not_recorded',
+        }
+    )
+
+    followup_list = []
+    if isinstance(followup_boots, (list, tuple)):
+        for entry in followup_boots:
+            if isinstance(entry, dict):
+                followup_list.append(dict(entry))
+
+    record = {
+        'schema_version': BOOT_TIME_BREAKDOWN_SCHEMA_VERSION,
+        'measured_boot_wall_s': measured,
+        'components_sum_s': components_sum,
+        'residual_s': residual,
+        'tolerance_s': tolerance,
+        'within_tolerance': within_tolerance,
+        'components': normalized_components,
+        'shares': _compute_shares(normalized_components, measured),
+        'first_persistent_read': first_read,
+        'followup_boots': followup_list,
+    }
+    if isinstance(details, dict) and details:
+        record['details'] = dict(details)
+    return record
+
+
+def add_emulator_start_to_breakdown(breakdown, emulator_start_s):
+    """Attribute one-time Renode process start/load time to a boot breakdown."""
+    if not isinstance(breakdown, dict):
+        return breakdown
+    extra = _coerce_nonneg_float(emulator_start_s)
+    if extra <= 0.0:
+        return breakdown
+    components = dict(breakdown.get('components') or {})
+    components['emulator_start_and_load_s'] = round(
+        _coerce_nonneg_float(components.get('emulator_start_and_load_s', 0.0)) + extra,
+        6,
+    )
+    measured = round(
+        _coerce_nonneg_float(breakdown.get('measured_boot_wall_s', 0.0)) + extra,
+        6,
+    )
+    details = dict(breakdown.get('details') or {})
+    details['emulator_start_s'] = round(
+        _coerce_nonneg_float(details.get('emulator_start_s', 0.0)) + extra,
+        6,
+    )
+    return build_boot_time_breakdown(
+        measured_boot_wall_s=measured,
+        components=components,
+        first_persistent_read=breakdown.get('first_persistent_read'),
+        followup_boots=breakdown.get('followup_boots'),
+        details=details,
+    )
+
+
+def _percentile(sorted_values, fraction):
+    count = len(sorted_values)
+    if count == 0:
+        return None
+    if count == 1:
+        return round(float(sorted_values[0]), 6)
+    pos = float(fraction) * float(count - 1)
+    lower = int(math.floor(pos))
+    upper = int(math.ceil(pos))
+    if lower == upper:
+        return round(float(sorted_values[lower]), 6)
+    weight = pos - float(lower)
+    interpolated = sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
+    return round(float(interpolated), 6)
+
+
+def compute_percentiles(values):
+    """Compute min, p50, p90, p95, p99, max, mean for a list of non-negative floats."""
+    cleaned = sorted(_coerce_nonneg_float(v) for v in values)
+    count = len(cleaned)
+    if count == 0:
+        return {
+            'count': 0,
+            'min': None,
+            'p50': None,
+            'p90': None,
+            'p95': None,
+            'p99': None,
+            'max': None,
+            'mean': None,
+        }
+    return {
+        'count': count,
+        'min': round(cleaned[0], 6),
+        'p50': _percentile(cleaned, 0.50),
+        'p90': _percentile(cleaned, 0.90),
+        'p95': _percentile(cleaned, 0.95),
+        'p99': _percentile(cleaned, 0.99),
+        'max': round(cleaned[-1], 6),
+        'mean': round(sum(cleaned) / float(count), 6),
+    }
+
+
+def summarize_boot_time_breakdowns(rows):
+    """Summarize per-boot wall-time breakdowns across a campaign's booted states."""
+    breakdowns = []
+    if isinstance(rows, (list, tuple)):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            bd = row.get('boot_time_breakdown')
+            if isinstance(bd, dict) and isinstance(bd.get('components'), dict):
+                breakdowns.append(bd)
+
+    measured_values = []
+    component_values = {}
+    for key in BOOT_TIME_COMPONENT_KEYS:
+        component_values[key] = []
+
+    followup_cycle_values = []
+    observable_states = 0
+    observed_states = 0
+    unobserved_states = 0
+    unobservable_states = 0
+    unobservable_reasons = {}
+
+    max_state_abs_residual = 0.0
+    states_within_tolerance = 0
+    states_outside_tolerance = 0
+
+    for bd in breakdowns:
+        measured = _coerce_nonneg_float(bd.get('measured_boot_wall_s', 0.0))
+        measured_values.append(measured)
+        comps = bd.get('components') or {}
+        comp_sum = 0.0
+        for key in BOOT_TIME_COMPONENT_KEYS:
+            val = _coerce_nonneg_float(comps.get(key, 0.0))
+            component_values[key].append(val)
+            comp_sum += val
+        residual = measured - comp_sum
+        abs_residual = abs(residual)
+        if abs_residual > max_state_abs_residual:
+            max_state_abs_residual = abs_residual
+        tol = boot_time_tolerance_s(measured)
+        if abs_residual <= tol + 1e-9:
+            states_within_tolerance += 1
+        else:
+            states_outside_tolerance += 1
+
+        for cycle in bd.get('followup_boots') or ():
+            if not isinstance(cycle, dict):
+                continue
+            if 'boot_wall_s' in cycle:
+                followup_cycle_values.append(_coerce_nonneg_float(cycle.get('boot_wall_s')))
+            elif 'measured_wall_s' in cycle:
+                followup_cycle_values.append(_coerce_nonneg_float(cycle.get('measured_wall_s')))
+
+        fpr = bd.get('first_persistent_read')
+        if isinstance(fpr, dict):
+            if fpr.get('observable') is True:
+                observable_states += 1
+                if fpr.get('observed') is True:
+                    observed_states += 1
+                else:
+                    unobserved_states += 1
+            else:
+                unobservable_states += 1
+                reason = str(fpr.get('reason') or 'unknown')
+                unobservable_reasons[reason] = unobservable_reasons.get(reason, 0) + 1
+
+    total_measured = round(sum(measured_values), 6)
+    totals_components = {}
+    total_components_sum = 0.0
+    for key in BOOT_TIME_COMPONENT_KEYS:
+        total_val = round(sum(component_values[key]), 6)
+        totals_components[key] = total_val
+        total_components_sum += total_val
+    total_components_sum = round(total_components_sum, 6)
+    campaign_residual = round(total_measured - total_components_sum, 6)
+    campaign_tolerance = boot_time_tolerance_s(total_measured)
+    campaign_within_tolerance = bool(abs(campaign_residual) <= campaign_tolerance + 1e-9)
+
+    totals_s = {
+        'measured_boot_wall_s': total_measured,
+        'components_sum_s': total_components_sum,
+        'residual_s': campaign_residual,
+    }
+    for key in BOOT_TIME_COMPONENT_KEYS:
+        totals_s[key] = totals_components[key]
+
+    percentiles_s = {
+        'measured_boot_wall_s': compute_percentiles(measured_values),
+    }
+    for key in BOOT_TIME_COMPONENT_KEYS:
+        percentiles_s[key] = compute_percentiles(component_values[key])
+
+    return {
+        'schema_version': BOOT_TIME_BREAKDOWN_SCHEMA_VERSION,
+        'booted_states': len(breakdowns),
+        'totals_s': totals_s,
+        'shares': _compute_shares(totals_components, total_measured),
+        'percentiles_s': percentiles_s,
+        'followup_boot_cycles': {
+            'count': len(followup_cycle_values),
+            'total_s': round(sum(followup_cycle_values), 6),
+            'percentiles_s': compute_percentiles(followup_cycle_values),
+        },
+        'first_persistent_read': {
+            'observable_states': observable_states,
+            'observed_states': observed_states,
+            'unobserved_states': unobserved_states,
+            'unobservable_states': unobservable_states,
+            'unobservable_reasons': unobservable_reasons,
+        },
+        'accounting': {
+            'tolerance_abs_s': BOOT_TIME_TOLERANCE_ABS_S,
+            'tolerance_rel': BOOT_TIME_TOLERANCE_REL,
+            'campaign_tolerance_s': campaign_tolerance,
+            'campaign_residual_s': campaign_residual,
+            'campaign_within_tolerance': campaign_within_tolerance,
+            'max_state_abs_residual_s': round(max_state_abs_residual, 6),
+            'states_within_tolerance': states_within_tolerance,
+            'states_outside_tolerance': states_outside_tolerance,
+            'all_states_within_tolerance': bool(
+                len(breakdowns) > 0
+                and states_outside_tolerance == 0
+                and campaign_within_tolerance
+            ),
+        },
+    }

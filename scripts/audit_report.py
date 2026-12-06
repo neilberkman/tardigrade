@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION, PREVIOUS_IMAGE_VERDICT_NOTE
+from boot_time_breakdown import summarize_boot_time_breakdowns
 from fault_classification import (
     _effective_boot_result,
     _effective_boot_signals,
@@ -3246,6 +3247,10 @@ def summarize_runtime_sweep(
             "averages": {k: timing_sums.get(k, 0) // timing_count for k in timing_keys},
             "maximums": {k: timing_maxes.get(k, 0) for k in timing_keys},
         }
+
+    boot_time_summary = summarize_boot_time_breakdowns(results)
+    if boot_time_summary.get("booted_states", 0) > 0:
+        summary["boot_time_breakdown"] = boot_time_summary
 
     # Metadata fault region breakdown.
     regions = metadata_regions or []

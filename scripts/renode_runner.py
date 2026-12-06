@@ -1086,6 +1086,7 @@ def run_single_point(
         "--variable", "TRACE_FILE_BIN:{}".format(trace_file_bin or ""),
         "--variable", "ERASE_TRACE_FILE_BIN:{}".format(erase_trace_file_bin or ""),
         "--variable", "TEST_TIMEOUT:{} minutes".format(single_point_timeout_m),
+        "--variable", "HOST_LAUNCH_EPOCH_S:{:.6f}".format(time.time()),
     ]
     if renode_remote_server_dir:
         cmd.extend(["--robot-framework-remote-server-full-directory", renode_remote_server_dir])
@@ -1196,6 +1197,7 @@ class CalibrationResult:
     pc: Optional[str] = None
     executed_instructions: Optional[int] = None
     wall_time_breakdown: Optional[Dict[str, Any]] = None
+    boot_time_breakdown: Optional[Dict[str, Any]] = None
     setup_writes: int = 0
     total_i2c_transactions: int = 0
     total_otp_blows: int = 0
@@ -1435,6 +1437,7 @@ def run_calibration(
         pc=data.get("calibration_pc"),
         executed_instructions=data.get("calibration_executed_instructions"),
         wall_time_breakdown=data.get("calibration_wall_time_breakdown"),
+        boot_time_breakdown=data.get("boot_time_breakdown"),
         setup_writes=int(data.get("setup_writes", 0)),
         total_i2c_transactions=int(data.get("total_i2c_transactions", 0)),
         total_otp_blows=int(data.get("total_otp_blows", 0)),
@@ -1591,6 +1594,7 @@ def run_batch(
         "--variable", "FAULT_TYPES:{}".format(fault_types_mode),
         "--variable", "FAULT_TYPE_CSV:{}".format(ft_csv),
         "--variable", "TEST_TIMEOUT:{}".format(test_timeout),
+        "--variable", "HOST_LAUNCH_EPOCH_S:{:.6f}".format(time.time()),
     ]
     if renode_remote_server_dir:
         cmd.extend(["--robot-framework-remote-server-full-directory", renode_remote_server_dir])

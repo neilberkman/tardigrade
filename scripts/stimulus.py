@@ -1,5 +1,7 @@
 """Boot-indexed host stimulus delivery for Renode setup and hook scripts."""
 
+import time as _time
+
 
 class StimulusError(RuntimeError):
     """Raised when a queued stimulus cannot be configured or delivered."""
@@ -66,6 +68,28 @@ class StimulusAPI:
         self._pending_reset_kind = None
         self._delivery_hold_depth = 0
         self._reported_event_count = 0
+        self._wall_time_s = 0.0
+        self._timing_depth = 0
+        self._timing_started = 0.0
+
+    @property
+    def wall_time_s(self):
+        """Total host wall-clock seconds spent inside StimulusAPI operations."""
+        return float(self._wall_time_s)
+
+    def _enter_timing(self):
+        if self._timing_depth == 0:
+            self._timing_started = _time.time()
+        self._timing_depth += 1
+
+    def _exit_timing(self):
+        if self._timing_depth <= 0:
+            return
+        self._timing_depth -= 1
+        if self._timing_depth == 0:
+            delta = _time.time() - self._timing_started
+            if delta > 0.0:
+                self._wall_time_s += delta
 
     @property
     def boot_index(self):
@@ -146,6 +170,44 @@ class StimulusAPI:
         return callback
 
     def queue_frame(
+        self,
+        peripheral,
+        frame,
+        boot_index=None,
+        idle_symbol=None,
+        quiet_gap=1,
+        response_predicate=None,
+        line_idle=None,
+        label=None,
+        tick_counter=None,
+        not_before_tick=None,
+        scheduler_gate=None,
+        scheduler_running_value=None,
+        require_previous_reset_kind=None,
+        handoff=None,
+    ):
+        self._enter_timing()
+        try:
+            return self._queue_frame_impl(
+                peripheral,
+                frame,
+                boot_index=boot_index,
+                idle_symbol=idle_symbol,
+                quiet_gap=quiet_gap,
+                response_predicate=response_predicate,
+                line_idle=line_idle,
+                label=label,
+                tick_counter=tick_counter,
+                not_before_tick=not_before_tick,
+                scheduler_gate=scheduler_gate,
+                scheduler_running_value=scheduler_running_value,
+                require_previous_reset_kind=require_previous_reset_kind,
+                handoff=handoff,
+            )
+        finally:
+            self._exit_timing()
+
+    def _queue_frame_impl(
         self,
         peripheral,
         frame,
@@ -406,6 +468,13 @@ class StimulusAPI:
 
     def pump(self, idle_symbol=None):
         """Advance quiet ticks and deliver at most one eligible frame."""
+        self._enter_timing()
+        try:
+            return self._pump_impl(idle_symbol=idle_symbol)
+        finally:
+            self._exit_timing()
+
+    def _pump_impl(self, idle_symbol=None):
         if self._delivery_hold_depth:
             return None
         if not self._complete_pending_reset():
@@ -560,6 +629,13 @@ class StimulusAPI:
 
     def observe_response(self, response):
         """Record every delivered frame whose caller predicate accepts a response."""
+        self._enter_timing()
+        try:
+            return self._observe_response_impl(response)
+        finally:
+            self._exit_timing()
+
+    def _observe_response_impl(self, response):
         matched = []
         completed = []
         current_boot = self.boot_index
@@ -622,37 +698,45 @@ class StimulusAPI:
                 item["last_tick"] = None
 
     def after_machine_reset(self):
-        if self._delivery_hold_depth:
-            self._reset_completion_observed = True
-            return False
-        reset_was_pending = self._reset_pending
-        self._complete_pending_reset(force=True)
-        if not reset_was_pending and self._observed_reset_kind is None:
-            self._observed_reset_kind = str(self._reset_kind() or "warm")
-        while self.pump(None) is not None:
-            pass
-        self._refresh_idle_hooks()
-        self._reset_completion_observed = False
-        return True
+        self._enter_timing()
+        try:
+            if self._delivery_hold_depth:
+                self._reset_completion_observed = True
+                return False
+            reset_was_pending = self._reset_pending
+            self._complete_pending_reset(force=True)
+            if not reset_was_pending and self._observed_reset_kind is None:
+                self._observed_reset_kind = str(self._reset_kind() or "warm")
+            while self.pump(None) is not None:
+                pass
+            self._refresh_idle_hooks()
+            self._reset_completion_observed = False
+            return True
+        finally:
+            self._exit_timing()
 
     def begin_machine_reset(self, reset_kind=None):
         """Hold newly queued frames until the pending machine reset completes."""
-        current = self.boot_index
-        kind = str(reset_kind or "warm")
-        if not self._reset_pending:
-            for callback in list(self._reset_callbacks):
-                callback(current, kind)
-            self._reset_completion_observed = False
-        self.before_machine_reset()
-        # Preserve the historical late provider lookup for callers that do
-        # not know the reset kind until the machine-reset event completes.
-        self._pending_reset_kind = (
-            str(reset_kind) if reset_kind is not None else None
-        )
-        if not self._reset_pending:
-            self._observed_boot_index = current + 1
-        self._pending_reset_generation = self._reset_generation_value()
-        self._reset_pending = True
+        self._enter_timing()
+        try:
+            current = self.boot_index
+            kind = str(reset_kind or "warm")
+            if not self._reset_pending:
+                for callback in list(self._reset_callbacks):
+                    callback(current, kind)
+                self._reset_completion_observed = False
+            self.before_machine_reset()
+            # Preserve the historical late provider lookup for callers that do
+            # not know the reset kind until the machine-reset event completes.
+            self._pending_reset_kind = (
+                str(reset_kind) if reset_kind is not None else None
+            )
+            if not self._reset_pending:
+                self._observed_boot_index = current + 1
+            self._pending_reset_generation = self._reset_generation_value()
+            self._reset_pending = True
+        finally:
+            self._exit_timing()
 
     def observe_reset(self, reset_kind="firmware_requested"):
         """Advance the boot index when firmware resets inside an active run."""
@@ -682,6 +766,9 @@ class StimulusAPI:
         self._pending_reset_kind = None
         self._delivery_hold_depth = 0
         self._reported_event_count = 0
+        self._wall_time_s = 0.0
+        self._timing_depth = 0
+        self._timing_started = 0.0
 
     def report(self, boot_index=None):
         events = self._events

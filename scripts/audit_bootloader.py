@@ -4557,6 +4557,9 @@ def _main_single() -> int:
             "wall_time_breakdown": (
                 cal.wall_time_breakdown if cal is not None else None
             ),
+            "boot_time_breakdown": (
+                cal.boot_time_breakdown if cal is not None else None
+            ),
             "program_trace_file": program_trace_file,
             "barrier_audit": cal.barrier_audit if cal is not None else None,
         }
