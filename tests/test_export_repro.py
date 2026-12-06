@@ -1755,3 +1755,484 @@ def test_bundle_auto_volatile_discovery_excludes_persistent_aliases(
 
     assert discovered == []
 
+
+def test_reproduce_recovery_honors_phase2_time_slice_without_image_hash(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Acceptance Tests 1 & 3 (Item 73): honor phase2_time_slice_s without 0.05s clamp."""
+    import ast
+    import re
+
+    source = export_repro._render_reproduce_recovery_py()
+    tree = ast.parse(source)
+    body = [
+        node for node in tree.body
+        if not isinstance(node, ast.ImportFrom)
+        and not (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and getattr(node.value.func, "id", None) == "run_standalone_reproducer"
+        )
+    ]
+
+    def run_bundle(
+        *,
+        phase2_time_slice_s: float | None,
+        boot_cycles: int,
+        image_hash: bool = False,
+        tick_addr: int = 0x20000010,
+    ) -> tuple[dict, list[list[str]]]:
+        bundle_dir = tmp_path / "case_{}_{}_{}".format(
+            phase2_time_slice_s, boot_cycles, image_hash
+        )
+        state_dir = bundle_dir / "state"
+        state_dir.mkdir(parents=True)
+        nvm = bytearray(b"\x11" * 4096)
+        (state_dir / "persistent_state.bin").write_bytes(nvm)
+        exec_sha = hashlib.sha256(bytes(nvm)).hexdigest()
+
+        rcfg: dict = {
+            "bootloader_entry": "0x08000000",
+            "page_size": 2048,
+            "boot_cycles": boot_cycles,
+            "sram_start": "0x20000000",
+            "sram_end": "0x20002000",
+            "slots": {
+                "app": {"base": "0x08000000", "size": 4096},
+            },
+            "success_criteria": {
+                "pc_in_slot": "app",
+                "image_hash": image_hash,
+                **(
+                    {
+                        "image_hash_slot": "app",
+                        "expected_exec_sha256": exec_sha,
+                    }
+                    if image_hash
+                    else {}
+                ),
+                "memory_checks": [
+                    {
+                        "address": hex(tick_addr),
+                        "expected_value": 20,
+                        "op": "ge",
+                        "symbol": "tick_counter",
+                    }
+                ],
+            },
+        }
+        if phase2_time_slice_s is not None:
+            rcfg["phase2_time_slice_s"] = phase2_time_slice_s
+
+        meta = {
+            "profile": "test_time_slice",
+            "point_name": "w[0]",
+            "expected_outcome": "success",
+            "persistent_state": {
+                "binary_file": "state/persistent_state.bin",
+                "base_address": "0x08000000",
+                "size": len(nvm),
+                "sha256": exec_sha,
+                "state_identity": "bb" * 32,
+                "backend_kind": "fast",
+                "flash_backend": "faultFlash",
+            },
+            "recovery_config": rcfg,
+        }
+        (state_dir / "persistent_state.json").write_text(
+            json.dumps(meta), encoding="utf-8"
+        )
+
+        cycle_slices: list[list[str]] = [[]]
+        cycle_virt_s = [0.0]
+
+        class FakeBus:
+            def WriteBytes(self, data, addr):
+                pass
+
+            def WriteDoubleWord(self, addr, val):
+                pass
+
+            def ReadBytes(self, addr, count):
+                off = int(addr) - 0x08000000
+                return nvm[off : off + int(count)]
+
+            def ReadDoubleWord(self, addr):
+                a = int(addr)
+                if a == 0xE000ED08:
+                    return 0x08000000
+                if a == tick_addr:
+                    # tick_counter reaches 20 at 0.25s (80 ticks/s)
+                    return int(cycle_virt_s[0] * 80.0)
+                return 0
+
+        class FakeCpu:
+            IsHalted = False
+            PC = 0x08000101
+            ExecutedInstructions = 100
+
+            def SetRegisterUnsafe(self, reg, val):
+                pass
+
+            def GetRegisterUnsafe(self, reg):
+                return 0x08000101
+
+        class FakeElapsed:
+            @property
+            def TotalSeconds(self):
+                return cycle_virt_s[0]
+
+        class FakeTimeSource:
+            @property
+            def ElapsedVirtualTime(self):
+                return FakeElapsed()
+
+        class FakeMachine:
+            SystemBus = FakeBus()
+            LocalTimeSource = FakeTimeSource()
+
+            def __getitem__(self, key):
+                if key == "sysbus.cpu":
+                    return FakeCpu()
+                return None
+
+        class FakeMonitor:
+            Machine = FakeMachine()
+
+            def Parse(self, cmd):
+                text = str(cmd)
+                m = re.match(r'^emulation RunFor "([^"]+)"$', text)
+                if m:
+                    dur = m.group(1)
+                    cycle_slices[-1].append(dur)
+                    cycle_virt_s[0] += float(dur)
+                elif text == "machine Reset":
+                    if cycle_slices[-1]:
+                        cycle_slices.append([])
+                    cycle_virt_s[0] = 0.0
+
+        monkeypatch.setenv("REPRO_BUNDLE_DIR", str(bundle_dir))
+        namespace = {
+            "RegisterValue": type("RV", (), {"Create": staticmethod(lambda v, w: v)}),
+            "Array": type("Arr", (), {"CreateInstance": staticmethod(lambda t, n: bytearray(n))}),
+            "Byte": int,
+            "Convert": type("Conv", (), {}),
+            "NetFile": type("NF", (), {"ReadAllBytes": staticmethod(lambda p: Path(p).read_bytes())}),
+            "monitor": FakeMonitor(),
+        }
+        exec(
+            compile(ast.Module(body=body, type_ignores=[]), "reproduce_recovery.py", "exec"),
+            namespace,
+        )
+        namespace["run_standalone_reproducer"]()
+        res = json.loads((bundle_dir / "result.json").read_text(encoding="utf-8"))
+        return res, [c for c in cycle_slices if c]
+
+    # Acceptance Test 1: phase2_time_slice = 3.5, boot_cycles = 2, no image_hash
+    res_large, slices_large = run_bundle(
+        phase2_time_slice_s=3.5, boot_cycles=2, image_hash=False
+    )
+    assert res_large["observed_outcome"] == "success"
+    assert res_large["stop_reason"] == "success_checks_held"
+    assert len(slices_large) == 2
+    assert slices_large[0] == ["3.500"]
+    assert slices_large[1] == ["3.500"]
+
+    # Acceptance Test 3: default omitted phase2_time_slice stays 0.020s (and 0.050s when set)
+    res_default, slices_default = run_bundle(
+        phase2_time_slice_s=None, boot_cycles=1, image_hash=False
+    )
+    assert res_default["observed_outcome"] == "success"
+    assert res_default["stop_reason"] == "success_checks_held"
+    assert all(s == "0.020" for s in slices_default[0])
+    assert len(slices_default[0]) == 13  # 13 * 0.02s = 0.26s >= 0.25s
+
+    res_small, slices_small = run_bundle(
+        phase2_time_slice_s=0.05, boot_cycles=1, image_hash=False
+    )
+    assert res_small["observed_outcome"] == "success"
+    assert res_small["stop_reason"] == "success_checks_held"
+    assert all(s == "0.050" for s in slices_small[0])
+    assert len(slices_small[0]) == 5  # 5 * 0.05s = 0.25s
+
+
+def test_standalone_run_sh_completes_queued_multiframe_stimulus_across_cycles(
+    tmp_path: Path,
+) -> None:
+    """Acceptance Test 2 (Item 73): 12 queued frames (2.0s) finish in 3.5s slice across 2 cycles."""
+    import os
+    import stat
+    import subprocess
+
+    # Build a self-contained profile with phase2_time_slice: "3.5", boot_cycles: 2,
+    # memory_checks on tick_counter >= 20, a state probe reading host_exchange + bad_state,
+    # and two state_relations: one asserting host_exchange == "complete" and one recording
+    # a known state failure (bad_state == 0xAA).
+    work = tmp_path / "workspace"
+    work.mkdir()
+    platform_path = work / "plat.repl"
+    platform_path.write_text("// stub platform\n", encoding="utf-8")
+    elf_path = work / "fw.elf"
+    elf_path.write_bytes(b"\x7fELF" + b"\x00" * 60)
+    app_bin = work / "app.bin"
+    app_bin.write_bytes(b"\x11" * 4096)
+
+    probe_path = work / "probe.py"
+    probe_path.write_text(
+        """
+def collect_state(bus=None, monitor=None, context=None):
+    frames_done = int(bus.ReadDoubleWord(0x20000014))
+    bad_state = int(bus.ReadDoubleWord(0x20000018))
+    status = "complete" if frames_done >= 12 else "pending: {} of 12".format(frames_done)
+    return {
+        "host_exchange": status,
+        "frames_done": frames_done,
+        "bad_state": bad_state,
+    }
+""",
+        encoding="utf-8",
+    )
+
+    profile_path = work / "profile.yaml"
+    profile_path.write_text(
+        f"""schema_version: 1
+name: repro_multiframe_stimulus
+platform: {platform_path}
+flash_backend: faultFlash
+bootloader:
+  elf: {elf_path}
+  entry: 0x08000000
+memory:
+  sram: {{start: 0x20000000, end: 0x20002000}}
+  slots:
+    app: {{base: 0x08000000, size: 0x1000}}
+images:
+  app: {app_bin}
+success_criteria:
+  pc_in_slot: app
+  memory_checks:
+    - address: 0x20000010
+      expected_value: 20
+      op: ge
+state_probe:
+  script: {probe_path}
+semantic_assertions:
+  always:
+    semantic_state.host_exchange: complete
+invariants: [state_relations]
+invariant_config:
+  state_relations:
+    - name: host_exchange_completed
+      compare:
+        left: {{source: post, path: host_exchange}}
+        op: eq
+        right: {{value: complete}}
+    - name: expected_clean_state
+      compare:
+        left: {{source: post, path: bad_state}}
+        op: eq
+        right: {{value: 0}}
+fault_sweep:
+  evaluation_mode: execute
+  run_duration: 2.0
+  phase2_time_slice: "3.5"
+  boot_cycles: 2
+""",
+        encoding="utf-8",
+    )
+
+    # Verify _build_recovery_config_dict records phase2_time_slice_s = 3.5
+    nvm_bytes = b"\x11" * 4096
+    nvm_sha = hashlib.sha256(nvm_bytes).hexdigest()
+    snap_path = tmp_path / "fault_snap.bin"
+    snap_path.write_bytes(nvm_bytes)
+
+    # Recorded audit row: both cycles completed all 12 frames (host_exchange == "complete")
+    # while expected_clean_state failed because bad_state == 0xAA.
+    from profile_loader import load_profile as _load_profile
+    from result_checks import annotate_result_checks as _annotate_result_checks
+
+    loaded_profile = _load_profile(profile_path)
+    report_row = {
+        "fault_at": 0,
+        "fault_requested": 0,
+        "fault_type": "w",
+        "fault_injected": True,
+        "fault_address": "0x08000000",
+        "boot_outcome": "success",
+        "boot_slot": "app",
+        "fault_class": "semantic_issue",
+        "fault_snapshot_file": str(snap_path),
+        "fault_snapshot_sha256": nvm_sha,
+        "fault_semantic_state": {"host_exchange": "pending: 0 of 12", "frames_done": 0, "bad_state": 0xAA},
+        "semantic_state": {"host_exchange": "complete", "frames_done": 12, "bad_state": 0xAA},
+        "boot_cycles": [
+            {
+                "cycle": 0,
+                "boot_outcome": "success",
+                "boot_slot": "app",
+                "semantic_state": {"host_exchange": "complete", "frames_done": 12, "bad_state": 0xAA},
+            },
+            {
+                "cycle": 1,
+                "boot_outcome": "success",
+                "boot_slot": "app",
+                "semantic_state": {"host_exchange": "complete", "frames_done": 12, "bad_state": 0xAA},
+            },
+        ],
+        "signals": {},
+    }
+    _annotate_result_checks([report_row], loaded_profile)
+    assert len(report_row["invariant_violations"]) == 1
+    report = {
+        "schema_version": 2,
+        "profile": "repro_multiframe_stimulus",
+        "profile_path": str(profile_path),
+        "runtime_sweep_results": [report_row],
+        "summary": {"runtime_sweep": {}},
+        "verdict": "FAIL",
+    }
+    report_path = tmp_path / "audit_report.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+
+    bundle_dir = tmp_path / "bundle"
+    export_repro.export_reproducer(
+        report=report_path,
+        point="w[0]",
+        profile=profile_path,
+        output=bundle_dir,
+        repo_root=ROOT,
+    )
+
+    state_meta = json.loads(
+        (bundle_dir / "state" / "persistent_state.json").read_text(encoding="utf-8")
+    )
+    assert state_meta["recovery_config"]["phase2_time_slice_s"] == pytest.approx(3.5)
+
+    # Create a lightweight fake `renode` executable that runs the bundle's
+    # exported `reproduce_recovery.py` against a 2-cycle mock where:
+    # - tick_counter reaches 20 at 0.25s (80 ticks/s)
+    # - 12 queued host stimulus frames advance at 6 frames/s, finishing at 2.0s
+    # - bad_state is 0xAA (the known failing invariant)
+    fake_renode = tmp_path / "fake_renode"
+    fake_renode.write_text(
+        f"""#!{sys.executable}
+import ast, os, re, sys
+from pathlib import Path
+
+if "--version" in sys.argv:
+    print("Renode, version 1.17.1")
+    sys.exit(0)
+
+bundle = Path(os.environ["REPRO_BUNDLE_DIR"])
+source = (bundle / "reproduce_recovery.py").read_text(encoding="utf-8")
+tree = ast.parse(source)
+body = [
+    node for node in tree.body
+    if not isinstance(node, ast.ImportFrom)
+    and not (
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and getattr(node.value.func, "id", None) == "run_standalone_reproducer"
+    )
+]
+nvm = bytearray((bundle / "state" / "persistent_state.bin").read_bytes())
+cycle_virt_s = [0.0]
+
+class FakeBus:
+    def WriteBytes(self, data, addr):
+        pass
+    def WriteDoubleWord(self, addr, val):
+        pass
+    def ReadBytes(self, addr, count):
+        off = int(addr) - 0x08000000
+        return nvm[off : off + int(count)]
+    def ReadDoubleWord(self, addr):
+        a = int(addr)
+        if a == 0xE000ED08:
+            return 0x08000000
+        if a == 0x20000010:
+            return int(cycle_virt_s[0] * 80.0)  # >= 20 at 0.25s
+        if a == 0x20000014:
+            return min(12, int(cycle_virt_s[0] * 6.0))  # 12 frames at 2.0s
+        if a == 0x20000018:
+            return 0xAA
+        return 0
+
+class FakeCpu:
+    IsHalted = False
+    PC = 0x08000101
+    ExecutedInstructions = 100
+    def SetRegisterUnsafe(self, reg, val):
+        pass
+    def GetRegisterUnsafe(self, reg):
+        return 0x08000101
+
+class FakeElapsed:
+    @property
+    def TotalSeconds(self):
+        return cycle_virt_s[0]
+
+class FakeTimeSource:
+    @property
+    def ElapsedVirtualTime(self):
+        return FakeElapsed()
+
+class FakeMachine:
+    SystemBus = FakeBus()
+    LocalTimeSource = FakeTimeSource()
+    def __getitem__(self, key):
+        return FakeCpu() if key == "sysbus.cpu" else None
+
+class FakeMonitor:
+    Machine = FakeMachine()
+    def Parse(self, cmd):
+        text = str(cmd)
+        m = re.match(r'^emulation RunFor "([^"]+)"$', text)
+        if m:
+            cycle_virt_s[0] += float(m.group(1))
+        elif text == "machine Reset":
+            cycle_virt_s[0] = 0.0
+
+namespace = {{
+    "RegisterValue": type("RV", (), {{"Create": staticmethod(lambda v, w: v)}}),
+    "Array": type("Arr", (), {{"CreateInstance": staticmethod(lambda t, n: bytearray(n))}}),
+    "Byte": int,
+    "Convert": type("Conv", (), {{}}),
+    "NetFile": type("NF", (), {{"ReadAllBytes": staticmethod(lambda p: Path(p).read_bytes())}}),
+    "monitor": FakeMonitor(),
+}}
+exec(compile(ast.Module(body=body, type_ignores=[]), "reproduce_recovery.py", "exec"), namespace)
+namespace["run_standalone_reproducer"]()
+""",
+        encoding="utf-8",
+    )
+    fake_renode.chmod(fake_renode.stat().st_mode | stat.S_IXUSR)
+
+    env = dict(os.environ)
+    env["RENODE"] = str(fake_renode)
+    env["PYTHON"] = sys.executable
+    proc = subprocess.run(
+        ["bash", str(bundle_dir / "run.sh")],
+        cwd=str(bundle_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, "run.sh failed:\nSTDOUT:\n{}\nSTDERR:\n{}".format(
+        proc.stdout, proc.stderr
+    )
+    result = json.loads((bundle_dir / "result.json").read_text(encoding="utf-8"))
+    assert result["observed_outcome"] == "success"
+    assert len(result["boot_cycles"]) == 2
+    for cyc in result["boot_cycles"]:
+        assert cyc["semantic_state"]["frames_done"] == 12
+        assert cyc["semantic_state"]["host_exchange"] == "complete"
+    assert result["semantic_state"]["host_exchange"] == "complete"
+    assert result["matches_report"] is True
+    assert result["unrecorded_failures"] == []
+    assert result["missing_failures"] == []
+    assert len(result["recurred_failures"]) == 1
+    assert result["recurred_failures"][0]["relation"] == "expected_clean_state"
+
+

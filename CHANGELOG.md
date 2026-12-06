@@ -390,6 +390,12 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Exported standalone reproducers (`reproduce_recovery.py`) now honor the
+  profile's recorded `phase2_time_slice_s` (`max(0.001, time_slice_s)`) without
+  clamping it to `0.05` s when `image_scoped_checks` is false, matching
+  `run_runtime_fault_sweep.py`'s `run_until_done()` so queued post-boot host
+  stimulus can complete across all boot cycles before `memory_checks` stop the
+  boot.
 - Standalone reproducers compare expected and observed memory-check failures
   within the boot cycle that produced them, while retaining top-level
   comparison for older single-boot reports.

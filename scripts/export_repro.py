@@ -3513,10 +3513,7 @@ def run_standalone_reproducer():
         )
 
     time_slice_s = float(rcfg.get('phase2_time_slice_s', 0.02) or 0.02)
-    if image_scoped_checks:
-        time_slice_s = max(0.001, time_slice_s)
-    else:
-        time_slice_s = max(0.002, min(0.05, time_slice_s))
+    time_slice_s = max(0.001, time_slice_s)
     slice_str = '{:.3f}'.format(time_slice_s)
     run_duration_s = float(rcfg.get('run_duration_s', 2.0) or 2.0)
     wall_timeout_s = max(10.0, float(rcfg.get('phase2_wall_timeout_s', 30.0) or 30.0))
