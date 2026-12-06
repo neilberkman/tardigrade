@@ -2343,7 +2343,16 @@ invariant_config:
     accept:
       records.generation: written
     verify_only:
-      records.payload: records.checksum_valid
+      records.payload:
+        check: records.checksum_status
+        category: rewritten
+        valid_values: [valid, recreated]
+    check_names:
+      untouched: preserved_items_intact
+      rewritten_cut: updated_item_atomic
+      rewritten_repeat: repeat_update_completes
+    extra_path_categories:
+      "records.*_error": rewritten
     repeat:
       log.entries: append_only
       faults.last: any
@@ -2356,12 +2365,14 @@ all `after`. `tolerated` accepts additional values for individual paths;
 every changed path, using `$before`, `$after`, or a literal value. An `ignore`
 entry excludes that path and its descendants.
 
-`verify_only` maps a mutable container to a boolean integrity leaf. Descendant
-values may change without being compared literally, while the named integrity
-leaf must still match its valid reference value on the cut and repeat boots.
-This is useful for checksummed payloads whose contents are allowed to change
-but whose checksum must remain valid. The verification leaf cannot be ignored,
-tolerated, or covered by a non-exact repeat rule.
+`verify_only` maps a mutable container to an integrity leaf. Its compact form
+maps the container directly to a boolean leaf that must remain `true`. The
+structured form names `check`, can classify its failures as `rewritten` or
+`untouched`, and can declare non-boolean `valid_values`. Descendant values may
+change without being compared literally, while the integrity leaf must match a
+valid value on cut and repeat boots. A value listed under top-level `tolerated`
+is accepted only on the cut boot; repeats still require a valid value. The
+verification leaf cannot be ignored or covered by a non-exact repeat rule.
 
 Every subsequent judged boot is a repeat: changed paths must equal `after`,
 and unchanged paths must equal their common reference value. A `must_change`
@@ -2381,6 +2392,18 @@ control rewrote the path or left it untouched. Its optional `rewritten` and
 `untouched` values override `finding_code` for the applicable violation, and
 all applied codes are exposed to known-finding matching. Each violation also
 records the code selected for its path.
+
+`check_names` optionally preserves separate failed-check identities for
+`untouched`, `rewritten_cut`, and `rewritten_repeat` failures. When more than
+one class fails in a row, each configured name is emitted as its own invariant
+violation, so exact failed-check matchers and corpus signatures remain usable.
+Unconfigured classes retain the `reference_state_atomicity` name.
+
+Unexpected probe leaves default to `untouched`. `extra_path_categories` can
+attribute them explicitly with either a dotted-path prefix or a shell-style
+pattern. The most-specific matching rule wins; rewritten extras are reported
+through `written_path_values` and use the rewritten finding code and check
+name.
 
 For a rewritten leaf whose value varies from run to run, `accept` may set the
 path to `written`. The invariant then reads that path from the faulted run's

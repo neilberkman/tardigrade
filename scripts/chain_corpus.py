@@ -604,8 +604,26 @@ def replay_order(entries: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     return [copy.deepcopy(dict(entry)) for entry in sorted(entries, key=priority)]
 
 
+def _result_finding_codes(value: Any, context: str) -> List[str]:
+    """Return finding codes without treating scalar text as a code list."""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple, set)):
+        raise ChainCorpusError("{} must be a list of finding-code strings".format(context))
+    codes: List[str] = []
+    for index, code in enumerate(value):
+        if not isinstance(code, str) or not code.strip():
+            raise ChainCorpusError(
+                "{}[{}] must be a non-empty finding-code string".format(
+                    context, index
+                )
+            )
+        codes.append(code)
+    return codes
+
+
 def result_signature(row: Mapping[str, Any], expected_outcome: str = "success") -> Dict[str, Any]:
-    findings = set()
+    findings = set(_result_finding_codes(row.get("finding_codes"), "row.finding_codes"))
     failed_checks = set()
     for evidence in row.get("fault_evidence") or ():
         if not isinstance(evidence, dict):
@@ -621,6 +639,18 @@ def result_signature(row: Mapping[str, Any], expected_outcome: str = "success") 
                 failed_checks.add(str(violation["name"]))
             if violation.get("finding"):
                 findings.add(str(violation["finding"]))
+            findings.update(_result_finding_codes(
+                violation.get("finding_codes"),
+                "invariant_violations.finding_codes",
+            ))
+            details = violation.get("details")
+            if isinstance(details, dict):
+                findings.update(_result_finding_codes(
+                    details.get("finding_codes"),
+                    "invariant_violations.details.finding_codes",
+                ))
+                if details.get("finding_code"):
+                    findings.add(str(details["finding_code"]))
         elif violation:
             failed_checks.add(str(violation))
     signature = {

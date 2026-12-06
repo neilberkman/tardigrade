@@ -1163,6 +1163,7 @@ def summarize_known_findings(
             violations = details.get("violations")
             if isinstance(violations, list):
                 changed_paths = set(details.get("changed_paths") or ())
+                changed_paths.update(details.get("rewritten_paths") or ())
                 candidates.append([
                     item for item in violations
                     if isinstance(item, dict)
