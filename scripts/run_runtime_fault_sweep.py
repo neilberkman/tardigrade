@@ -901,7 +901,16 @@ def _base_fault_type_code(fault_type):
     raw = str(fault_type or '').strip()
     return raw.split(':', 1)[0] if ':' in raw else raw
 
+_SESSION_VAR_OVERRIDES = {}
+
+
 def get_optional_var(name, default=''):
+    if name in _SESSION_VAR_OVERRIDES:
+        override = _SESSION_VAR_OVERRIDES[name]
+        if override is None:
+            return default
+        text = str(override).strip()
+        return text if text else default
     try:
         value = monitor.GetVariable(name)
     except Exception:
@@ -30144,7 +30153,9 @@ def _dispatch_fault_point(fp, ft, default_run_fn):
 # by LoadBinary need the fill.  Reload images after fill to restore them.
 # ---------------------------------------------------------------------------
 _writeback_preflight_before_machine_writes = None
-if (not calibration_mode and not debug_mode and writeback_active()
+if (not calibration_mode and not debug_mode
+        and not get_optional_var('audit_session_dir', '').strip()
+        and writeback_active()
         and _writeback_preflight_needed(fault_points)):
     # Reject provenance before the first runtime reload/write.  Dispatch also
     # checks this defensively, but a bad trace must not reach execute fallback
@@ -32292,926 +32303,1154 @@ else:
         0.0, _script_ready_epoch_s - _SCRIPT_IMPORT_STARTED_EPOCH_S
     )
 
-if calibration_mode:
-    _begin_fault_point()
-    if evaluation_mode == 'state':
-        result = {
-            'calibration': True,
-            'total_writes': total_copy_writes,
-            'base_writes': get_total_writes(),
-            'setup_writes': pre_boot_write_count,
-            'durability_model': durability_model,
-        }
-        if writeback_active():
-            result['writeback_capacity'] = writeback_capacity()
-            result['writeback_barriers'] = len(_writeback_barriers)
-            result['writeback_erase_flushes'] = writeback_erase_flushes
-    else:
-        _cal_boot_ctx = _start_boot_timing_context()
-        calibration_trace_target = _calibration_trace_target()
-        cpu_ref = monitor.Machine['sysbus.cpu']
-        disarm_fault()
-        if update_sequence_enabled:
-            restore_phase1_baseline()
+def _execute_main_dispatch():
+    global progress_stall_timeout_s
+    if calibration_mode:
+        _begin_fault_point()
+        if evaluation_mode == 'state':
+            result = {
+                'calibration': True,
+                'total_writes': total_copy_writes,
+                'base_writes': get_total_writes(),
+                'setup_writes': pre_boot_write_count,
+                'durability_model': durability_model,
+            }
+            if writeback_active():
+                result['writeback_capacity'] = writeback_capacity()
+                result['writeback_barriers'] = len(_writeback_barriers)
+                result['writeback_erase_flushes'] = writeback_erase_flushes
         else:
-            _reset_trial_boot_history('power_on')
-            _machine_reset()
-            reload_images()
-            apply_pre_boot_state()
-            if _hash_bypass_active:
-                apply_hash_bypass()
-        # Force per-program diff for calibration so the count matches sweep.
-        # NOTE: Write/erase trace is NOT enabled in phase 1 (coarse detection).
-        # It's enabled in phase 2 only if trace replay is needed. The write
-        # count from get_total_writes() uses the peripheral counter, not trace.
-        reset_nvmc_for_sweep()
-        _prepare_calibration_stop()
-        bounded_calibration = bool(
-            calibration_stop_address or calibration_stop_on_success
-        )
-        if (
-            backend['kind'] in ('mram', 'slow')
-            and calibration_trace_target is not None
-            and hasattr(calibration_trace_target, 'WriteTraceToString')
-        ):
-            # Direct memory interceptors can record the coarse calibration
-            # cheaply.  Keeping this active also covers successful boots that
-            # do not require the optional fine rerun.
-            _enable_fine_trace(calibration_trace_target)
-        elif bounded_calibration and backend['kind'] == 'fast':
-            _enable_fine_trace(backend['data'])
-        elif (
-            (fault_types_mode in ('erase', 'both') or include_erase_fault_points)
-            and hasattr(backend['data'], 'EraseTraceEnabled')
-        ):
-            if hasattr(backend['data'], 'EraseTraceClear'):
-                backend['data'].EraseTraceClear()
-            backend['data'].EraseTraceEnabled = True
-        log('calibration: starting step (fault_types={})'.format(fault_types_mode))
-        base_writes = get_total_writes()
-        base_erases = get_total_erases()
-        # Disable progress-stall for calibration — the full swap must complete.
-        # Long CPU-only phases (hash validation, header parsing) between write
-        # bursts can exceed progress_stall_timeout_s in wall time without any
-        # write/erase progress, causing premature exit.
-        saved_stall = progress_stall_timeout_s
-        progress_stall_timeout_s = 0
-
-        # --- Two-phase adaptive calibration ---
-        # Phase 1: Fast boot-completion detection with coarse time slices.
-        # This finds WHEN the boot completes without wasting time on 20ms
-        # precision. For bootloaders that boot in <1 emulated second, this
-        # takes ~5 iterations instead of 1,500.
-        coarse_slice_s = (
-            float(calibration_time_slice) if bounded_calibration else 1.0
-        )
-        coarse_budget_s = float(run_duration)
-        coarse_max_iters = max(
-            3,
-            int(coarse_budget_s / max(0.001, coarse_slice_s)) + 1,
-        )
-        coarse_wall_timeout = max(300, int(coarse_budget_s * 60))
-        timing_wall = int(get_optional_var('flash_timing_phase_wall_s', '0'))
-        if timing_wall:
-            coarse_wall_timeout = timing_wall
-        cal_settle = _copy_on_boot_vtor_settle_iters()
-        log('calibration phase 1: coarse detection (slice={}s, max_iters={})'.format(
-            coarse_slice_s, coarse_max_iters))
-        _record_boot_machine_load_end(_cal_boot_ctx)
-        phase1_status = run_until_done(cpu_ref, label='calibration_p1',
-                                       wall_timeout=coarse_wall_timeout,
-                                       max_iters=coarse_max_iters,
-                                       time_slice=str(coarse_slice_s),
-                                       vtor_settle_iters=cal_settle)
-        _record_boot_run_end(_cal_boot_ctx)
-        phase1_reason = phase1_status.get('reason', 'unknown')
-        phase1_emulated_s = phase1_status.get('emulated_time_s', coarse_budget_s)
-        log('calibration phase 1: reason={}, emulated={}s, writes={}'.format(
-            phase1_reason, phase1_emulated_s, get_total_writes() - base_writes))
-
-        # If boot completed in phase 1, re-run with fine slices bounded to the
-        # known boot time. This gives write-level trace precision for trace
-        # replay while keeping calibration fast. For targets where phase 1
-        # already takes the full budget (slow swap), this is a no-op.
-        trace_capable = (
-            backend['kind'] in ('fast', 'mram', 'slow')
-            and calibration_trace_target is not None
-            and bool(getattr(
-                calibration_trace_target, 'WriteTraceWidthExplicit', False
-            ))
-            and all(hasattr(calibration_trace_target, member) for member in (
-                'WriteTraceClear', 'WriteTraceEnabled', 'WriteTraceCount',
-                'WriteTraceToString',
-            ))
-        )
-
-        semantic_trace_required = (
-            writeback_active()
-            or fault_types_mode in ('erase', 'both')
-            or (heuristic_trace_required and backend['kind'] == 'fast')
-            or calibration_trace_required
-        )
-        if (not bounded_calibration) and _calibration_phase2_trace_allowed(
-                phase1_reason, trace_capable, semantic_trace_required):
-            # Phase 2: Reset and re-run with fine slices, bounded by phase 1 time.
-            fine_margin_s = max(1.0, phase1_emulated_s * 0.2)
-            fine_budget_s = phase1_emulated_s + fine_margin_s
-            if timing_wall:
-                fine_budget_s = max(coarse_budget_s, fine_budget_s)
-            fine_max_iters = max(200, int(fine_budget_s / float(calibration_time_slice)) + 1)
-            fine_wall_timeout = timing_wall or max(600, int(fine_budget_s * 300))
-            log('calibration phase 2: fine trace (slice={}s, budget={}s, max_iters={})'.format(
-                calibration_time_slice, fine_budget_s, fine_max_iters))
-            _cal_phase1_end_t = _time.time()
-            _cal_phase1_wall_s = (
-                max(0.0, _cal_phase1_end_t - float(_cal_boot_ctx.get('started_t', _cal_phase1_end_t)))
-                if isinstance(_cal_boot_ctx, dict) else 0.0
-            )
-            _cal_boot_ctx = _start_boot_timing_context(started_t=_cal_phase1_end_t)
-            _cal_boot_ctx['calibration_phase1_wall_s'] = _cal_phase1_wall_s
-            _reset_trial_boot_history('power_on')
-            _machine_reset()
-            reload_images()
-            apply_pre_boot_state()
-            if _hash_bypass_active:
-                apply_hash_bypass()
+            _cal_boot_ctx = _start_boot_timing_context()
+            calibration_trace_target = _calibration_trace_target()
+            cpu_ref = monitor.Machine['sysbus.cpu']
+            disarm_fault()
+            if update_sequence_enabled:
+                restore_phase1_baseline()
+            else:
+                _reset_trial_boot_history('power_on')
+                _machine_reset()
+                reload_images()
+                apply_pre_boot_state()
+                if _hash_bypass_active:
+                    apply_hash_bypass()
+            # Force per-program diff for calibration so the count matches sweep.
+            # NOTE: Write/erase trace is NOT enabled in phase 1 (coarse detection).
+            # It's enabled in phase 2 only if trace replay is needed. The write
+            # count from get_total_writes() uses the peripheral counter, not trace.
             reset_nvmc_for_sweep()
             _prepare_calibration_stop()
-            if trace_capable:
+            bounded_calibration = bool(
+                calibration_stop_address or calibration_stop_on_success
+            )
+            if (
+                backend['kind'] in ('mram', 'slow')
+                and calibration_trace_target is not None
+                and hasattr(calibration_trace_target, 'WriteTraceToString')
+            ):
+                # Direct memory interceptors can record the coarse calibration
+                # cheaply.  Keeping this active also covers successful boots that
+                # do not require the optional fine rerun.
                 _enable_fine_trace(calibration_trace_target)
+            elif bounded_calibration and backend['kind'] == 'fast':
+                _enable_fine_trace(backend['data'])
+            elif (
+                (fault_types_mode in ('erase', 'both') or include_erase_fault_points)
+                and hasattr(backend['data'], 'EraseTraceEnabled')
+            ):
+                if hasattr(backend['data'], 'EraseTraceClear'):
+                    backend['data'].EraseTraceClear()
+                backend['data'].EraseTraceEnabled = True
+            log('calibration: starting step (fault_types={})'.format(fault_types_mode))
             base_writes = get_total_writes()
             base_erases = get_total_erases()
+            # Disable progress-stall for calibration — the full swap must complete.
+            # Long CPU-only phases (hash validation, header parsing) between write
+            # bursts can exceed progress_stall_timeout_s in wall time without any
+            # write/erase progress, causing premature exit.
+            saved_stall = progress_stall_timeout_s
+            progress_stall_timeout_s = 0
+
+            # --- Two-phase adaptive calibration ---
+            # Phase 1: Fast boot-completion detection with coarse time slices.
+            # This finds WHEN the boot completes without wasting time on 20ms
+            # precision. For bootloaders that boot in <1 emulated second, this
+            # takes ~5 iterations instead of 1,500.
+            coarse_slice_s = (
+                float(calibration_time_slice) if bounded_calibration else 1.0
+            )
+            coarse_budget_s = float(run_duration)
+            coarse_max_iters = max(
+                3,
+                int(coarse_budget_s / max(0.001, coarse_slice_s)) + 1,
+            )
+            coarse_wall_timeout = max(300, int(coarse_budget_s * 60))
+            timing_wall = int(get_optional_var('flash_timing_phase_wall_s', '0'))
+            if timing_wall:
+                coarse_wall_timeout = timing_wall
+            cal_settle = _copy_on_boot_vtor_settle_iters()
+            log('calibration phase 1: coarse detection (slice={}s, max_iters={})'.format(
+                coarse_slice_s, coarse_max_iters))
             _record_boot_machine_load_end(_cal_boot_ctx)
-            cal_status = run_until_done(cpu_ref, label='calibration_p2',
-                                        wall_timeout=fine_wall_timeout,
-                                        max_iters=fine_max_iters,
-                                        time_slice=calibration_time_slice,
-                                        vtor_settle_iters=cal_settle)
+            phase1_status = run_until_done(cpu_ref, label='calibration_p1',
+                                           wall_timeout=coarse_wall_timeout,
+                                           max_iters=coarse_max_iters,
+                                           time_slice=str(coarse_slice_s),
+                                           vtor_settle_iters=cal_settle)
             _record_boot_run_end(_cal_boot_ctx)
-        else:
-            # No trace needed or boot didn't complete — use phase 1 result as-is.
-            cal_status = phase1_status
+            phase1_reason = phase1_status.get('reason', 'unknown')
+            phase1_emulated_s = phase1_status.get('emulated_time_s', coarse_budget_s)
+            log('calibration phase 1: reason={}, emulated={}s, writes={}'.format(
+                phase1_reason, phase1_emulated_s, get_total_writes() - base_writes))
 
-        progress_stall_timeout_s = saved_stall
-        log('calibration: stop_reason={}'.format(cal_status.get('reason', '?')))
-        if _calibration_stop_state.get('success_before_address'):
-            log(
-                'WARNING: calibration success criteria stopped execution before '
-                'configured address {} was reached'.format(
-                    fmt_u32(calibration_stop_address)
+            # If boot completed in phase 1, re-run with fine slices bounded to the
+            # known boot time. This gives write-level trace precision for trace
+            # replay while keeping calibration fast. For targets where phase 1
+            # already takes the full budget (slow swap), this is a no-op.
+            trace_capable = (
+                backend['kind'] in ('fast', 'mram', 'slow')
+                and calibration_trace_target is not None
+                and bool(getattr(
+                    calibration_trace_target, 'WriteTraceWidthExplicit', False
+                ))
+                and all(hasattr(calibration_trace_target, member) for member in (
+                    'WriteTraceClear', 'WriteTraceEnabled', 'WriteTraceCount',
+                    'WriteTraceToString',
+                ))
+            )
+
+            semantic_trace_required = (
+                writeback_active()
+                or fault_types_mode in ('erase', 'both')
+                or (heuristic_trace_required and backend['kind'] == 'fast')
+                or calibration_trace_required
+            )
+            if (not bounded_calibration) and _calibration_phase2_trace_allowed(
+                    phase1_reason, trace_capable, semantic_trace_required):
+                # Phase 2: Reset and re-run with fine slices, bounded by phase 1 time.
+                fine_margin_s = max(1.0, phase1_emulated_s * 0.2)
+                fine_budget_s = phase1_emulated_s + fine_margin_s
+                if timing_wall:
+                    fine_budget_s = max(coarse_budget_s, fine_budget_s)
+                fine_max_iters = max(200, int(fine_budget_s / float(calibration_time_slice)) + 1)
+                fine_wall_timeout = timing_wall or max(600, int(fine_budget_s * 300))
+                log('calibration phase 2: fine trace (slice={}s, budget={}s, max_iters={})'.format(
+                    calibration_time_slice, fine_budget_s, fine_max_iters))
+                _cal_phase1_end_t = _time.time()
+                _cal_phase1_wall_s = (
+                    max(0.0, _cal_phase1_end_t - float(_cal_boot_ctx.get('started_t', _cal_phase1_end_t)))
+                    if isinstance(_cal_boot_ctx, dict) else 0.0
+                )
+                _cal_boot_ctx = _start_boot_timing_context(started_t=_cal_phase1_end_t)
+                _cal_boot_ctx['calibration_phase1_wall_s'] = _cal_phase1_wall_s
+                _reset_trial_boot_history('power_on')
+                _machine_reset()
+                reload_images()
+                apply_pre_boot_state()
+                if _hash_bypass_active:
+                    apply_hash_bypass()
+                reset_nvmc_for_sweep()
+                _prepare_calibration_stop()
+                if trace_capable:
+                    _enable_fine_trace(calibration_trace_target)
+                base_writes = get_total_writes()
+                base_erases = get_total_erases()
+                _record_boot_machine_load_end(_cal_boot_ctx)
+                cal_status = run_until_done(cpu_ref, label='calibration_p2',
+                                            wall_timeout=fine_wall_timeout,
+                                            max_iters=fine_max_iters,
+                                            time_slice=calibration_time_slice,
+                                            vtor_settle_iters=cal_settle)
+                _record_boot_run_end(_cal_boot_ctx)
+            else:
+                # No trace needed or boot didn't complete — use phase 1 result as-is.
+                cal_status = phase1_status
+
+            progress_stall_timeout_s = saved_stall
+            log('calibration: stop_reason={}'.format(cal_status.get('reason', '?')))
+            if _calibration_stop_state.get('success_before_address'):
+                log(
+                    'WARNING: calibration success criteria stopped execution before '
+                    'configured address {} was reached'.format(
+                        fmt_u32(calibration_stop_address)
+                    )
+                )
+            total_writes = _calibration_counter_at_stop(
+                'writes', get_total_writes(), base_writes
+            )
+            total_erases = _calibration_counter_at_stop(
+                'erases', get_total_erases(), base_erases
+            )
+            cpu_ref.IsHalted = True
+
+            # Calibration stops with the CPU halted.  Capture the resulting boot
+            # evidence from that state without advancing emulation.  Trigger
+            # discovery uses this only as a trace-less fallback; keeping the
+            # observation here means marker/hash criteria remain authoritative
+            # even when phase 1 reaches VTOR before trace capture begins.
+            calibration_vtor = as_int(bus.ReadDoubleWord(0xE000ED08))
+            calibration_pc = as_int(cpu_ref.GetRegisterUnsafe(15))
+            calibration_boot_outcome, calibration_boot_slot, calibration_signals = (
+                evaluate_boot_outcome(
+                    calibration_vtor,
+                    calibration_pc,
+                    fault_injected=False,
+                    p2_status=cal_status,
                 )
             )
-        total_writes = _calibration_counter_at_stop(
-            'writes', get_total_writes(), base_writes
-        )
-        total_erases = _calibration_counter_at_stop(
-            'erases', get_total_erases(), base_erases
-        )
-        cpu_ref.IsHalted = True
-
-        # Calibration stops with the CPU halted.  Capture the resulting boot
-        # evidence from that state without advancing emulation.  Trigger
-        # discovery uses this only as a trace-less fallback; keeping the
-        # observation here means marker/hash criteria remain authoritative
-        # even when phase 1 reaches VTOR before trace capture begins.
-        calibration_vtor = as_int(bus.ReadDoubleWord(0xE000ED08))
-        calibration_pc = as_int(cpu_ref.GetRegisterUnsafe(15))
-        calibration_boot_outcome, calibration_boot_slot, calibration_signals = (
-            evaluate_boot_outcome(
-                calibration_vtor,
-                calibration_pc,
-                fault_injected=False,
-                p2_status=cal_status,
-            )
-        )
-        if cal_status.get('reset_observation') is not None:
-            calibration_signals['phase1_reset_observation'] = cal_status.get(
-                'reset_observation'
-            )
-
-        # Export write trace if available.
-        trace_file = None
-        trace_file_bin = None
-        program_trace_file = None
-        tracking_base_file = None
-        tracking_base_state = None
-        tracking_base_header = None
-        calibration_last_program = None
-        if trace_capable and calibration_trace_target.WriteTraceEnabled:
-            calibration_trace_target.WriteTraceEnabled = False
-            trace_count = calibration_trace_target.WriteTraceCount
-            if trace_count > 0:
-                trace_file = result_file.replace('.json', '_trace.csv')
-                trace_data = calibration_trace_target.WriteTraceToString()
-                parsed_trace = []
-                trace_has_width = False
-                trace_has_pc = False
-                for line in trace_data.strip().split('\n'):
-                    if not line.strip():
-                        continue
-                    # FaultTracker emits colon records; CFIFlash emits
-                    # comma records.  Normalize both before writing CSV.
-                    event = parse_write_trace_record(line)
-                    if event is None:
-                        continue
-                    # Preserve the exported integers exactly in CSV.  The
-                    # optional uint32 native companion performs its own
-                    # bounds checks; wrapping a negative/oversized value here
-                    # could otherwise turn malformed provenance into a
-                    # different apparently valid event.
-                    write_idx = int(event[0])
-                    flash_off = int(event[1])
-                    # Keep the full integer in CSV; width-aware 8-byte
-                    # events must not be truncated to the legacy word mask.
-                    value = int(event[2])
-                    width = int(event[3]) if len(event) >= 4 else None
-                    pc = int(event[4]) if len(event) >= 5 and int(event[4]) > 0 else None
-                    if not _calibration_event_within_stop(
-                        write_index=write_idx
-                    ):
-                        continue
-                    if width is not None:
-                        trace_has_width = True
-                    if pc is not None:
-                        trace_has_pc = True
-                    parsed_trace.append((write_idx, flash_off, value, width, pc))
-
-                # The native replay format has no width field.  Emit it only
-                # when every event is demonstrably a four-byte write; a
-                # partial binary made by silently dropping narrow/wide rows
-                # is not a faithful companion to the CSV trace.
-                legacy_trace_width = _writeback_legacy_trace_width()
-                native_trace_safe = bool(parsed_trace) and all(
-                    width == 4 or (width is None and legacy_trace_width == 4)
-                    for _write_idx, _flash_off, _value, width, _pc in parsed_trace
+            if cal_status.get('reset_observation') is not None:
+                calibration_signals['phase1_reset_observation'] = cal_status.get(
+                    'reset_observation'
                 )
-                if native_trace_safe:
-                    trace_file_bin = result_file.replace('.json', '_trace.bin')
 
-                with open(trace_file, 'w') as tf:
-                    tf.write(
-                        write_trace_csv_header(
-                            has_width=trace_has_width,
-                            has_pc=trace_has_pc,
+            # Export write trace if available.
+            trace_file = None
+            trace_file_bin = None
+            program_trace_file = None
+            tracking_base_file = None
+            tracking_base_state = None
+            tracking_base_header = None
+            calibration_last_program = None
+            if trace_capable and calibration_trace_target.WriteTraceEnabled:
+                calibration_trace_target.WriteTraceEnabled = False
+                trace_count = calibration_trace_target.WriteTraceCount
+                if trace_count > 0:
+                    trace_file = result_file.replace('.json', '_trace.csv')
+                    trace_data = calibration_trace_target.WriteTraceToString()
+                    parsed_trace = []
+                    trace_has_width = False
+                    trace_has_pc = False
+                    for line in trace_data.strip().split('\n'):
+                        if not line.strip():
+                            continue
+                        # FaultTracker emits colon records; CFIFlash emits
+                        # comma records.  Normalize both before writing CSV.
+                        event = parse_write_trace_record(line)
+                        if event is None:
+                            continue
+                        # Preserve the exported integers exactly in CSV.  The
+                        # optional uint32 native companion performs its own
+                        # bounds checks; wrapping a negative/oversized value here
+                        # could otherwise turn malformed provenance into a
+                        # different apparently valid event.
+                        write_idx = int(event[0])
+                        flash_off = int(event[1])
+                        # Keep the full integer in CSV; width-aware 8-byte
+                        # events must not be truncated to the legacy word mask.
+                        value = int(event[2])
+                        width = int(event[3]) if len(event) >= 4 else None
+                        pc = int(event[4]) if len(event) >= 5 and int(event[4]) > 0 else None
+                        if not _calibration_event_within_stop(
+                            write_index=write_idx
+                        ):
+                            continue
+                        if width is not None:
+                            trace_has_width = True
+                        if pc is not None:
+                            trace_has_pc = True
+                        parsed_trace.append((write_idx, flash_off, value, width, pc))
+
+                    # The native replay format has no width field.  Emit it only
+                    # when every event is demonstrably a four-byte write; a
+                    # partial binary made by silently dropping narrow/wide rows
+                    # is not a faithful companion to the CSV trace.
+                    legacy_trace_width = _writeback_legacy_trace_width()
+                    native_trace_safe = bool(parsed_trace) and all(
+                        width == 4 or (width is None and legacy_trace_width == 4)
+                        for _write_idx, _flash_off, _value, width, _pc in parsed_trace
+                    )
+                    if native_trace_safe:
+                        trace_file_bin = result_file.replace('.json', '_trace.bin')
+
+                    with open(trace_file, 'w') as tf:
+                        tf.write(
+                            write_trace_csv_header(
+                                has_width=trace_has_width,
+                                has_pc=trace_has_pc,
+                            ) + '\n'
+                        )
+                        for write_idx, flash_off, value, width, pc in parsed_trace:
+                            pc_field = '' if pc is None else fmt_u32(pc)
+                            if trace_has_width and trace_has_pc:
+                                width_field = '' if width is None else str(width)
+                                tf.write('{},{},{},{},{}\n'.format(
+                                    write_idx, flash_off, value, width_field, pc_field
+                                ))
+                            elif trace_has_width:
+                                width_field = '' if width is None else str(width)
+                                tf.write('{},{},{},{}\n'.format(
+                                    write_idx, flash_off, value, width_field
+                                ))
+                            elif trace_has_pc:
+                                tf.write('{},{},{},{}\n'.format(write_idx, flash_off, value, pc_field))
+                            else:
+                                tf.write('{},{},{}\n'.format(write_idx, flash_off, value))
+                    log('calibration: wrote {} trace entries to {}'.format(
+                        len(parsed_trace), trace_file
+                    ))
+                    if hasattr(calibration_trace_target, 'WriteCallContextToString'):
+                        raw_w_ctx = ''
+                        try:
+                            raw_w_ctx = str(calibration_trace_target.WriteCallContextToString() or '').strip()
+                        except Exception:
+                            raw_w_ctx = ''
+                        w_ctx_file = trace_file[:-4] + '_call_context.txt' if trace_file.endswith('.csv') else trace_file + '_call_context.txt'
+                        _write_calibration_call_context_file(
+                            w_ctx_file,
+                            raw_w_ctx,
+                            [item[0] for item in parsed_trace],
+                            'write',
+                        )
+                    if trace_file_bin:
+                        with open(trace_file_bin, 'wb') as tfb:
+                            for write_idx, flash_off, value, _width, _pc in parsed_trace:
+                                tfb.write(struct.pack(
+                                    '<III', write_idx, flash_off, value & 0xFFFFFFFF
+                                ))
+                        log('calibration: wrote {} binary trace entries to {}'.format(
+                            len(parsed_trace), trace_file_bin))
+                    else:
+                        log('calibration: mixed-width trace; native binary replay disabled')
+
+            if backend['kind'] == 'mram' and (
+                hasattr(backend['data'], 'DrainProgramTraceContexts')
+                or hasattr(backend['data'], 'ProgramTraceToString')
+            ):
+                if backend.get('bus_base') is None:
+                    raise RuntimeError(
+                        'MRAM calibration cannot export exact program addresses: '
+                        'backend bus base is unknown'
+                    )
+                program_trace_file = result_file.replace(
+                    '.json', '_program_trace.csv'
+                )
+                native_program_stream = hasattr(
+                    backend['data'], 'DrainProgramTraceContexts'
+                )
+                if native_program_stream:
+                    raw_program_trace = _iter_native_mram_program_trace(
+                        backend['data'],
+                        int(backend['data'].Size),
+                        int(backend['bus_base']),
+                    )
+                    program_trace_has_pc = True
+                else:
+                    raw_program_trace = parse_mram_program_trace(
+                        backend['data'].ProgramTraceToString(),
+                        int(backend['data'].Size),
+                        int(backend['bus_base']),
+                    )
+                    if len(raw_program_trace) != int(backend['data'].ProgramTraceCount):
+                        raise RuntimeError(
+                            'MRAM calibration program trace count disagrees with exported trace'
+                        )
+                    program_trace_has_pc = any(
+                        bool(event.get('pc')) for event in raw_program_trace
+                    )
+                program_trace_count = 0
+                program_trace_indices = []
+                program_trace_contexts = []
+                p_ctx_file = (
+                    program_trace_file[:-4] + '_call_context.txt'
+                    if program_trace_file.endswith('.csv')
+                    else program_trace_file + '_call_context.txt'
+                )
+                with open(program_trace_file, 'w') as program_file:
+                    program_file.write(
+                        exact_program_trace_csv_header(
+                            has_pc=program_trace_has_pc
                         ) + '\n'
                     )
-                    for write_idx, flash_off, value, width, pc in parsed_trace:
-                        pc_field = '' if pc is None else fmt_u32(pc)
-                        if trace_has_width and trace_has_pc:
-                            width_field = '' if width is None else str(width)
-                            tf.write('{},{},{},{},{}\n'.format(
-                                write_idx, flash_off, value, width_field, pc_field
-                            ))
-                        elif trace_has_width:
-                            width_field = '' if width is None else str(width)
-                            tf.write('{},{},{},{}\n'.format(
-                                write_idx, flash_off, value, width_field
-                            ))
-                        elif trace_has_pc:
-                            tf.write('{},{},{},{}\n'.format(write_idx, flash_off, value, pc_field))
+                    for event in raw_program_trace:
+                        if not _calibration_event_within_stop(
+                            write_index=event['write_index']
+                        ):
+                            continue
+                        program_trace_count += 1
+                        program_trace_indices.append(int(event['write_index']))
+                        calibration_last_program = dict(event)
+                        if program_trace_has_pc:
+                            program_file.write(
+                                '{},{},{},{},{},{},{},{},{}\n'.format(
+                                    event['write_index'],
+                                    event['program_address'],
+                                    event['offset'],
+                                    event['program_width'],
+                                    event['intended_bytes'],
+                                    event['pre_program_bytes'],
+                                    event['post_program_bytes'],
+                                    'true' if event['faulted'] else 'false',
+                                    event.get('pc') or '',
+                                )
+                            )
                         else:
-                            tf.write('{},{},{}\n'.format(write_idx, flash_off, value))
-                log('calibration: wrote {} trace entries to {}'.format(
-                    len(parsed_trace), trace_file
-                ))
-                if hasattr(calibration_trace_target, 'WriteCallContextToString'):
-                    raw_w_ctx = ''
-                    try:
-                        raw_w_ctx = str(calibration_trace_target.WriteCallContextToString() or '').strip()
-                    except Exception:
-                        raw_w_ctx = ''
-                    w_ctx_file = trace_file[:-4] + '_call_context.txt' if trace_file.endswith('.csv') else trace_file + '_call_context.txt'
-                    _write_calibration_call_context_file(
-                        w_ctx_file,
-                        raw_w_ctx,
-                        [item[0] for item in parsed_trace],
-                        'write',
-                    )
-                if trace_file_bin:
-                    with open(trace_file_bin, 'wb') as tfb:
-                        for write_idx, flash_off, value, _width, _pc in parsed_trace:
-                            tfb.write(struct.pack(
-                                '<III', write_idx, flash_off, value & 0xFFFFFFFF
+                            program_file.write(
+                                '{},{},{},{},{},{},{},{}\n'.format(
+                                    event['write_index'],
+                                    event['program_address'],
+                                    event['offset'],
+                                    event['program_width'],
+                                    event['intended_bytes'],
+                                    event['pre_program_bytes'],
+                                    event['post_program_bytes'],
+                                    'true' if event['faulted'] else 'false',
+                                )
+                            )
+                        if native_program_stream and event.get('call_context'):
+                            program_trace_contexts.append('{}:{}'.format(
+                                event['write_index'], event['call_context']
                             ))
-                    log('calibration: wrote {} binary trace entries to {}'.format(
-                        len(parsed_trace), trace_file_bin))
-                else:
-                    log('calibration: mixed-width trace; native binary replay disabled')
-
-        if backend['kind'] == 'mram' and (
-            hasattr(backend['data'], 'DrainProgramTraceContexts')
-            or hasattr(backend['data'], 'ProgramTraceToString')
-        ):
-            if backend.get('bus_base') is None:
-                raise RuntimeError(
-                    'MRAM calibration cannot export exact program addresses: '
-                    'backend bus base is unknown'
-                )
-            program_trace_file = result_file.replace(
-                '.json', '_program_trace.csv'
-            )
-            native_program_stream = hasattr(
-                backend['data'], 'DrainProgramTraceContexts'
-            )
-            if native_program_stream:
-                raw_program_trace = _iter_native_mram_program_trace(
-                    backend['data'],
-                    int(backend['data'].Size),
-                    int(backend['bus_base']),
-                )
-                program_trace_has_pc = True
-            else:
-                raw_program_trace = parse_mram_program_trace(
-                    backend['data'].ProgramTraceToString(),
-                    int(backend['data'].Size),
-                    int(backend['bus_base']),
-                )
-                if len(raw_program_trace) != int(backend['data'].ProgramTraceCount):
-                    raise RuntimeError(
-                        'MRAM calibration program trace count disagrees with exported trace'
-                    )
-                program_trace_has_pc = any(
-                    bool(event.get('pc')) for event in raw_program_trace
-                )
-            program_trace_count = 0
-            program_trace_indices = []
-            program_trace_contexts = []
-            p_ctx_file = (
-                program_trace_file[:-4] + '_call_context.txt'
-                if program_trace_file.endswith('.csv')
-                else program_trace_file + '_call_context.txt'
-            )
-            with open(program_trace_file, 'w') as program_file:
-                program_file.write(
-                    exact_program_trace_csv_header(
-                        has_pc=program_trace_has_pc
-                    ) + '\n'
-                )
-                for event in raw_program_trace:
-                    if not _calibration_event_within_stop(
-                        write_index=event['write_index']
-                    ):
-                        continue
-                    program_trace_count += 1
-                    program_trace_indices.append(int(event['write_index']))
-                    calibration_last_program = dict(event)
-                    if program_trace_has_pc:
-                        program_file.write(
-                            '{},{},{},{},{},{},{},{},{}\n'.format(
-                                event['write_index'],
-                                event['program_address'],
-                                event['offset'],
-                                event['program_width'],
-                                event['intended_bytes'],
-                                event['pre_program_bytes'],
-                                event['post_program_bytes'],
-                                'true' if event['faulted'] else 'false',
-                                event.get('pc') or '',
-                            )
-                        )
-                    else:
-                        program_file.write(
-                            '{},{},{},{},{},{},{},{}\n'.format(
-                                event['write_index'],
-                                event['program_address'],
-                                event['offset'],
-                                event['program_width'],
-                                event['intended_bytes'],
-                                event['pre_program_bytes'],
-                                event['post_program_bytes'],
-                                'true' if event['faulted'] else 'false',
-                            )
-                        )
-                    if native_program_stream and event.get('call_context'):
-                        program_trace_contexts.append('{}:{}'.format(
-                            event['write_index'], event['call_context']
-                        ))
-            log('calibration: wrote {} exact MRAM program entries to {}'.format(
-                program_trace_count, program_trace_file
-            ))
-            if native_program_stream:
-                _write_calibration_call_context_file(
-                    p_ctx_file,
-                    '\n'.join(program_trace_contexts),
-                    program_trace_indices,
-                    'exact program',
-                )
-            elif hasattr(backend['data'], 'WriteCallContextToString'):
-                raw_p_ctx = ''
-                try:
-                    raw_p_ctx = str(backend['data'].WriteCallContextToString() or '').strip()
-                except Exception:
-                    raw_p_ctx = ''
-                _write_calibration_call_context_file(
-                    p_ctx_file,
-                    raw_p_ctx,
-                    program_trace_indices,
-                    'exact program',
-                )
-            if int(tracking_start_address_config or 0):
-                tracking_base = _write_tracking_base_artifact(program_trace_file)
-            else:
-                tracking_base = None
-            if tracking_base is not None:
-                (
-                    tracking_base_file,
-                    tracking_base_state,
-                    tracking_base_header,
-                ) = tracking_base
-                log(
-                    'calibration: wrote deferred tracking base state {} to {}'.format(
-                        tracking_base_state.identity_hex(), tracking_base_file
-                    )
-                )
-
-        # Export erase trace — captured across fast, mram, and slow backends when supported.
-        erase_trace_file = None
-        erase_trace_file_bin = None
-        if (
-            calibration_trace_target is not None
-            and hasattr(calibration_trace_target, 'EraseTraceToString')
-            and hasattr(calibration_trace_target, 'EraseTraceCount')
-        ):
-            if hasattr(calibration_trace_target, 'EraseTraceEnabled'):
-                calibration_trace_target.EraseTraceEnabled = False
-            erase_count = int(calibration_trace_target.EraseTraceCount)
-            if erase_count > 0:
-                erase_trace_file = result_file.replace('.json', '_erase_trace.csv')
-                erase_data = calibration_trace_target.EraseTraceToString()
-                parsed_erases = []
-                erase_has_pc = False
-                for line in erase_data.strip().split('\n'):
-                    parts = line.split(':')
-                    if len(parts) >= 4:
-                        erase_idx = int(parts[0]) & 0xFFFFFFFF
-                        flash_off = int(parts[1]) & 0xFFFFFFFF
-                        writes_at = int(parts[2]) & 0xFFFFFFFF
-                        erase_sz = int(parts[3]) & 0xFFFFFFFF
-                        erase_pc = int(parts[4], 0) if len(parts) >= 5 and parts[4].strip() else 0
-                        if not _calibration_event_within_stop(
-                            write_index=writes_at,
-                            erase_index=erase_idx,
-                        ):
-                            continue
-                        if erase_pc > 0:
-                            erase_has_pc = True
-                        parsed_erases.append((erase_idx, flash_off, writes_at, erase_sz, erase_pc))
-                    elif len(parts) >= 3:
-                        # Legacy format without erase_size — use PageSize.
-                        erase_idx = int(parts[0]) & 0xFFFFFFFF
-                        flash_off = int(parts[1]) & 0xFFFFFFFF
-                        writes_at = int(parts[2]) & 0xFFFFFFFF
-                        fallback_sz = int(getattr(calibration_trace_target, 'PageSize', 0) or effective_page_size()) & 0xFFFFFFFF
-                        if not _calibration_event_within_stop(
-                            write_index=writes_at,
-                            erase_index=erase_idx,
-                        ):
-                            continue
-                        parsed_erases.append((erase_idx, flash_off, writes_at, fallback_sz, 0))
-                erase_trace_file_bin, erase_bin_count = (
-                    _write_calibration_erase_trace_artifacts(
-                        erase_trace_file, parsed_erases, erase_has_pc
-                    )
-                )
-                log('calibration: wrote {} erase trace entries to {}'.format(erase_bin_count, erase_trace_file))
-                if erase_trace_file_bin:
-                    log('calibration: wrote {} binary erase entries to {}'.format(erase_bin_count, erase_trace_file_bin))
-                log('calibration: {} total erases'.format(total_erases))
-                if hasattr(calibration_trace_target, 'EraseCallContextToString'):
-                    raw_e_ctx = ''
-                    try:
-                        raw_e_ctx = str(calibration_trace_target.EraseCallContextToString() or '').strip()
-                    except Exception:
-                        raw_e_ctx = ''
-                    e_ctx_file = erase_trace_file[:-4] + '_call_context.txt' if erase_trace_file.endswith('.csv') else erase_trace_file + '_call_context.txt'
+                log('calibration: wrote {} exact MRAM program entries to {}'.format(
+                    program_trace_count, program_trace_file
+                ))
+                if native_program_stream:
                     _write_calibration_call_context_file(
-                        e_ctx_file,
-                        raw_e_ctx,
-                        [item[0] for item in parsed_erases],
-                        'erase',
+                        p_ctx_file,
+                        '\n'.join(program_trace_contexts),
+                        program_trace_indices,
+                        'exact program',
+                    )
+                elif hasattr(backend['data'], 'WriteCallContextToString'):
+                    raw_p_ctx = ''
+                    try:
+                        raw_p_ctx = str(backend['data'].WriteCallContextToString() or '').strip()
+                    except Exception:
+                        raw_p_ctx = ''
+                    _write_calibration_call_context_file(
+                        p_ctx_file,
+                        raw_p_ctx,
+                        program_trace_indices,
+                        'exact program',
+                    )
+                if int(tracking_start_address_config or 0):
+                    tracking_base = _write_tracking_base_artifact(program_trace_file)
+                else:
+                    tracking_base = None
+                if tracking_base is not None:
+                    (
+                        tracking_base_file,
+                        tracking_base_state,
+                        tracking_base_header,
+                    ) = tracking_base
+                    log(
+                        'calibration: wrote deferred tracking base state {} to {}'.format(
+                            tracking_base_state.identity_hex(), tracking_base_file
+                        )
                     )
 
-        total_i2c_transactions = get_total_i2c_transactions()
-        total_otp_blows = get_total_otp_blows()
-        calibration_sp = as_int(cpu_ref.GetRegisterUnsafe(13))
-        calibration_lr = as_int(cpu_ref.GetRegisterUnsafe(14))
-
-        result = {
-            'calibration': True,
-            'total_writes': int(total_writes),
-            'total_erases': int(total_erases),
-            'total_i2c_transactions': int(total_i2c_transactions),
-            'total_otp_blows': int(total_otp_blows),
-            'base_writes': int(base_writes),
-            'setup_writes': int(pre_boot_write_count),
-            'calibration_stop_reason': cal_status.get('reason', '?'),
-            'instruction_limit': cal_status.get('instruction_limit'),
-            'instruction_limit_configured': cal_status.get(
-                'instruction_limit_configured'
-            ),
-            'instruction_limit_source': cal_status.get(
-                'instruction_limit_source'
-            ),
-            'cpu_performance_mips': cal_status.get('cpu_performance_mips'),
-            'calibration_emulated_s': float(cal_status.get('emulated_s', 0)),
-            'calibration_elapsed_s': float(cal_status.get('elapsed_s', 0)),
-            'calibration_executed_instructions': int(
-                cal_status.get('executed_instructions', 0) or 0
-            ),
-            'calibration_wall_time_breakdown': dict(
-                cal_status.get('wall_time_breakdown') or {}
-            ),
-            'calibration_pc': cal_status.get('pc', '0x00000000'),
-            'pc_handoff_observation': cal_status.get(
-                'pc_handoff_observation', {}
-            ),
-            'boot_outcome': calibration_boot_outcome,
-            'boot_slot': calibration_boot_slot,
-            'signals': calibration_signals,
-            'calibration_lr': fmt_u32(calibration_lr),
-            'calibration_sp': fmt_u32(calibration_sp),
-            'calibration_backend_kind': backend['kind'],
-            'tracking_gate': {
-                'requested': fmt_u32(tracking_start_address_config),
-                'actual': fmt_u32(getattr(backend['data'], 'TrackingStartAddress', 0)),
-                'started': bool(getattr(backend['data'], 'TrackingStarted', False)),
-                'start_hook_installed': bool(getattr(backend['data'], 'StartHookInstalled', False)),
-                'memory_hook_installed': bool(getattr(backend['data'], 'MemoryAccessHookInstalled', False)),
-            },
-            'hash_bypass_active': bool(_hash_bypass_active),
-            'hash_bypass_symbols_raw': _hash_bypass_symbols_raw,
-            'hash_bypass_symbols_resolved': list(dict.fromkeys(sym for _addr, sym in _hash_bypass_patches)),
-            'durability_model': durability_model,
-        }
-        calibration_matched_image = calibration_signals.get('matched_image')
-        if calibration_matched_image is not None:
-            result['calibration_matched_image'] = calibration_matched_image
-        calibration_actual_hash = calibration_signals.get('image_hash_actual')
-        if calibration_actual_hash is not None:
-            result['calibration_image_hash_actual'] = calibration_actual_hash
-        if (
-            _calibration_stop_state.get('triggered')
-            and _calibration_stop_state.get('matched_image') is None
-        ):
-            _calibration_stop_state['matched_image'] = calibration_matched_image
-            _calibration_stop_state['image_hash_actual'] = calibration_actual_hash
-        result['calibration_stop'] = {
-            'configured': bounded_calibration,
-            'address': (
-                fmt_u32(calibration_stop_address)
-                if calibration_stop_address
-                else None
-            ),
-            'success_criteria': bool(calibration_stop_on_success),
-            'triggered': bool(_calibration_stop_state.get('triggered')),
-            'reason': _calibration_stop_state.get('reason'),
-            'address_reached': bool(
-                _calibration_stop_state.get('address_reached')
-            ),
-            'success_before_address': bool(
-                _calibration_stop_state.get('success_before_address')
-            ),
-            'success_reset_gate_required': bool(
-                _calibration_stop_state.get('success_reset_gate_required')
-            ),
-            'success_reset_gate_satisfied': bool(
-                _calibration_stop_state.get('success_reset_gate_satisfied')
-            ),
-            'writes': _calibration_stop_state.get('writes'),
-            'erases': _calibration_stop_state.get('erases'),
-            'matched_image': _calibration_stop_state.get('matched_image'),
-            'image_hash_actual': _calibration_stop_state.get('image_hash_actual'),
-            'last_program': calibration_last_program,
-            'reset_observation': cal_status.get('reset_observation'),
-        }
-        if 0x20000000 <= calibration_sp < 0x30000000:
-            try:
-                result['calibration_stack_words'] = [
-                    fmt_u32(as_int(bus.ReadDoubleWord(calibration_sp + (idx * 4))))
-                    for idx in range(4)
-                ]
-            except Exception:
-                pass
-        if writeback_active():
-            result['writeback_capacity'] = writeback_capacity()
-            result['writeback_barriers'] = len(_writeback_barriers)
-            result['writeback_erase_flushes'] = writeback_erase_flushes
-
-            # Barrier audit: analyze write timeline for phase boundaries and
-            # barrier coverage.  Phases are detected by domain switches — when
-            # writes move from one slot's domain to another.
-            if trace_file and total_writes > 0:
-                try:
-                    _ba_trace = load_trace_data(trace_file)
-                    _ba_erase = []
-                    if erase_trace_file:
-                        import os as _ba_os
-                        if _ba_os.path.exists(erase_trace_file):
-                            _ba_erase = load_erase_trace_data(
-                                erase_trace_file,
-                                require_replay_metadata=writeback_active())
-                    _ba_flash_base, _ = flash_geometry()
-                    _ba_page_size = effective_page_size()
-
-                    # Run full simulation with event recording.
-                    _, _, _ba_events = writeback_simulate_buffer(
-                        _ba_trace, _ba_erase, total_writes - 1,
-                        _ba_flash_base, _ba_page_size, record_events=True,
+            # Export erase trace — captured across fast, mram, and slow backends when supported.
+            erase_trace_file = None
+            erase_trace_file_bin = None
+            if (
+                calibration_trace_target is not None
+                and hasattr(calibration_trace_target, 'EraseTraceToString')
+                and hasattr(calibration_trace_target, 'EraseTraceCount')
+            ):
+                if hasattr(calibration_trace_target, 'EraseTraceEnabled'):
+                    calibration_trace_target.EraseTraceEnabled = False
+                erase_count = int(calibration_trace_target.EraseTraceCount)
+                if erase_count > 0:
+                    erase_trace_file = result_file.replace('.json', '_erase_trace.csv')
+                    erase_data = calibration_trace_target.EraseTraceToString()
+                    parsed_erases = []
+                    erase_has_pc = False
+                    for line in erase_data.strip().split('\n'):
+                        parts = line.split(':')
+                        if len(parts) >= 4:
+                            erase_idx = int(parts[0]) & 0xFFFFFFFF
+                            flash_off = int(parts[1]) & 0xFFFFFFFF
+                            writes_at = int(parts[2]) & 0xFFFFFFFF
+                            erase_sz = int(parts[3]) & 0xFFFFFFFF
+                            erase_pc = int(parts[4], 0) if len(parts) >= 5 and parts[4].strip() else 0
+                            if not _calibration_event_within_stop(
+                                write_index=writes_at,
+                                erase_index=erase_idx,
+                            ):
+                                continue
+                            if erase_pc > 0:
+                                erase_has_pc = True
+                            parsed_erases.append((erase_idx, flash_off, writes_at, erase_sz, erase_pc))
+                        elif len(parts) >= 3:
+                            # Legacy format without erase_size — use PageSize.
+                            erase_idx = int(parts[0]) & 0xFFFFFFFF
+                            flash_off = int(parts[1]) & 0xFFFFFFFF
+                            writes_at = int(parts[2]) & 0xFFFFFFFF
+                            fallback_sz = int(getattr(calibration_trace_target, 'PageSize', 0) or effective_page_size()) & 0xFFFFFFFF
+                            if not _calibration_event_within_stop(
+                                write_index=writes_at,
+                                erase_index=erase_idx,
+                            ):
+                                continue
+                            parsed_erases.append((erase_idx, flash_off, writes_at, fallback_sz, 0))
+                    erase_trace_file_bin, erase_bin_count = (
+                        _write_calibration_erase_trace_artifacts(
+                            erase_trace_file, parsed_erases, erase_has_pc
+                        )
                     )
+                    log('calibration: wrote {} erase trace entries to {}'.format(erase_bin_count, erase_trace_file))
+                    if erase_trace_file_bin:
+                        log('calibration: wrote {} binary erase entries to {}'.format(erase_bin_count, erase_trace_file_bin))
+                    log('calibration: {} total erases'.format(total_erases))
+                    if hasattr(calibration_trace_target, 'EraseCallContextToString'):
+                        raw_e_ctx = ''
+                        try:
+                            raw_e_ctx = str(calibration_trace_target.EraseCallContextToString() or '').strip()
+                        except Exception:
+                            raw_e_ctx = ''
+                        e_ctx_file = erase_trace_file[:-4] + '_call_context.txt' if erase_trace_file.endswith('.csv') else erase_trace_file + '_call_context.txt'
+                        _write_calibration_call_context_file(
+                            e_ctx_file,
+                            raw_e_ctx,
+                            [item[0] for item in parsed_erases],
+                            'erase',
+                        )
 
-                    # Detect phases by scanning writes for domain switches.
-                    _ba_phases = []
-                    _ba_cur_domain = None
-                    _ba_phase_start = 0
-                    _ba_phase_writes = 0
-                    for _ba_wi, _ba_foff, _ba_val, _ba_width in _validated_writeback_trace(_ba_trace):
-                        _ba_addr = _ba_foff + _ba_flash_base
-                        _ba_dom = writeback_domain_for_address(_ba_addr)
-                        if _ba_dom is not None and _ba_dom != _ba_cur_domain:
-                            if _ba_cur_domain is not None:
-                                # Phase boundary: domain switch.
-                                # Check if a barrier event occurred between
-                                # the previous phase's last write and this one.
-                                _ba_has_barrier = False
-                                for _ba_ev in _ba_events:
-                                    if _ba_phase_start <= _ba_ev['write_index'] <= _ba_wi:
-                                        _ba_has_barrier = True
-                                        break
-                                _ba_phases.append({
-                                    'domain': _ba_cur_domain,
-                                    'start_write': _ba_phase_start,
-                                    'end_write': _ba_wi - 1,
-                                    'write_count': _ba_phase_writes,
-                                    'barrier_at_end': _ba_has_barrier,
-                                })
-                            _ba_cur_domain = _ba_dom
-                            _ba_phase_start = _ba_wi
-                            _ba_phase_writes = 0
-                        if _ba_dom is not None:
-                            _ba_phase_writes += 1
-                    # Final phase.
-                    if _ba_cur_domain is not None and _ba_phase_writes > 0:
-                        _ba_phases.append({
-                            'domain': _ba_cur_domain,
-                            'start_write': _ba_phase_start,
-                            'end_write': _ba_phase_start + _ba_phase_writes - 1,
-                            'write_count': _ba_phase_writes,
-                            'barrier_at_end': True,  # end of trace is implicit barrier
-                        })
-                    _ba_missing = sum(1 for p in _ba_phases if not p.get('barrier_at_end'))
-                    barrier_audit = {
-                        'total_phases': len(_ba_phases),
-                        'phases': _ba_phases,
-                        'total_barrier_events': len(_ba_events),
-                        'missing_barriers': _ba_missing,
-                        'verdict': 'ok' if _ba_missing == 0 else 'missing_barriers',
-                    }
-                    result['barrier_audit'] = barrier_audit
-                    log('calibration: barrier_audit phases={} missing={} verdict={}'.format(
-                        len(_ba_phases), _ba_missing, barrier_audit['verdict']))
-                except Exception as _ba_exc:
-                    log('calibration: barrier_audit failed: {}'.format(_ba_exc))
-                    result['barrier_audit'] = {'error': str(_ba_exc)}
+            total_i2c_transactions = get_total_i2c_transactions()
+            total_otp_blows = get_total_otp_blows()
+            calibration_sp = as_int(cpu_ref.GetRegisterUnsafe(13))
+            calibration_lr = as_int(cpu_ref.GetRegisterUnsafe(14))
 
-        if trace_file:
-            result['trace_file'] = trace_file
-        if trace_file_bin:
-            result['trace_file_bin'] = trace_file_bin
-        if program_trace_file:
-            result['program_trace_file'] = program_trace_file
-        if tracking_base_file:
-            result['tracking_base_file'] = tracking_base_file
-            result['tracking_base_state'] = {
-                'state_identity': tracking_base_state.identity_hex(),
-                'backend_bytes': len(
-                    tracking_base_state.materialize()['nvm']
+            result = {
+                'calibration': True,
+                'total_writes': int(total_writes),
+                'total_erases': int(total_erases),
+                'total_i2c_transactions': int(total_i2c_transactions),
+                'total_otp_blows': int(total_otp_blows),
+                'base_writes': int(base_writes),
+                'setup_writes': int(pre_boot_write_count),
+                'calibration_stop_reason': cal_status.get('reason', '?'),
+                'instruction_limit': cal_status.get('instruction_limit'),
+                'instruction_limit_configured': cal_status.get(
+                    'instruction_limit_configured'
                 ),
-                'uncorrectable_words': len(
-                    tracking_base_state.uncorrectable_words
+                'instruction_limit_source': cal_status.get(
+                    'instruction_limit_source'
                 ),
-                'persistent_values': len(
-                    tracking_base_state.persistent_values
+                'cpu_performance_mips': cal_status.get('cpu_performance_mips'),
+                'calibration_emulated_s': float(cal_status.get('emulated_s', 0)),
+                'calibration_elapsed_s': float(cal_status.get('elapsed_s', 0)),
+                'calibration_executed_instructions': int(
+                    cal_status.get('executed_instructions', 0) or 0
                 ),
-                'components': list(tracking_base_header['components']),
+                'calibration_wall_time_breakdown': dict(
+                    cal_status.get('wall_time_breakdown') or {}
+                ),
+                'calibration_pc': cal_status.get('pc', '0x00000000'),
+                'pc_handoff_observation': cal_status.get(
+                    'pc_handoff_observation', {}
+                ),
+                'boot_outcome': calibration_boot_outcome,
+                'boot_slot': calibration_boot_slot,
+                'signals': calibration_signals,
+                'calibration_lr': fmt_u32(calibration_lr),
+                'calibration_sp': fmt_u32(calibration_sp),
+                'calibration_backend_kind': backend['kind'],
+                'tracking_gate': {
+                    'requested': fmt_u32(tracking_start_address_config),
+                    'actual': fmt_u32(getattr(backend['data'], 'TrackingStartAddress', 0)),
+                    'started': bool(getattr(backend['data'], 'TrackingStarted', False)),
+                    'start_hook_installed': bool(getattr(backend['data'], 'StartHookInstalled', False)),
+                    'memory_hook_installed': bool(getattr(backend['data'], 'MemoryAccessHookInstalled', False)),
+                },
+                'hash_bypass_active': bool(_hash_bypass_active),
+                'hash_bypass_symbols_raw': _hash_bypass_symbols_raw,
+                'hash_bypass_symbols_resolved': list(dict.fromkeys(sym for _addr, sym in _hash_bypass_patches)),
+                'durability_model': durability_model,
             }
-        if erase_trace_file:
-            result['erase_trace_file'] = erase_trace_file
-        if erase_trace_file_bin:
-            result['erase_trace_file_bin'] = erase_trace_file_bin
-        # In image_hash mode, compute the exec slot hash after the unfaulted
-        # calibration run.  This is the ground-truth hash of what a successful
-        # operation produces (bootloaders modify headers/trailers during swap,
-        # so the result won't match the original binary file).
-        if success_image_hash or approved_image_running_config is not None:
-            cal_exec_hash = compute_exec_slot_hash()
-            result['calibration_exec_hash'] = cal_exec_hash
-            log('calibration: exec slot hash = {}'.format(cal_exec_hash[:16]))
-        _cal_finished_t = _time.time()
-        _cal_finished_counters = _snapshot_timing_counters()
-        _cal_bd = _assemble_boot_time_breakdown(
-            _cal_boot_ctx,
-            cal_status,
-            (),
-            0.0,
-            0.0,
-            0.0,
-            _cal_finished_t,
-            _cal_finished_counters,
-            _cal_finished_t,
-            _cal_finished_counters,
-        )
-        if isinstance(_cal_bd, dict):
-            result['boot_time_breakdown'] = add_emulator_start_to_breakdown(
-                _cal_bd, _session_emulator_start_and_load_s
+            calibration_matched_image = calibration_signals.get('matched_image')
+            if calibration_matched_image is not None:
+                result['calibration_matched_image'] = calibration_matched_image
+            calibration_actual_hash = calibration_signals.get('image_hash_actual')
+            if calibration_actual_hash is not None:
+                result['calibration_image_hash_actual'] = calibration_actual_hash
+            if (
+                _calibration_stop_state.get('triggered')
+                and _calibration_stop_state.get('matched_image') is None
+            ):
+                _calibration_stop_state['matched_image'] = calibration_matched_image
+                _calibration_stop_state['image_hash_actual'] = calibration_actual_hash
+            result['calibration_stop'] = {
+                'configured': bounded_calibration,
+                'address': (
+                    fmt_u32(calibration_stop_address)
+                    if calibration_stop_address
+                    else None
+                ),
+                'success_criteria': bool(calibration_stop_on_success),
+                'triggered': bool(_calibration_stop_state.get('triggered')),
+                'reason': _calibration_stop_state.get('reason'),
+                'address_reached': bool(
+                    _calibration_stop_state.get('address_reached')
+                ),
+                'success_before_address': bool(
+                    _calibration_stop_state.get('success_before_address')
+                ),
+                'success_reset_gate_required': bool(
+                    _calibration_stop_state.get('success_reset_gate_required')
+                ),
+                'success_reset_gate_satisfied': bool(
+                    _calibration_stop_state.get('success_reset_gate_satisfied')
+                ),
+                'writes': _calibration_stop_state.get('writes'),
+                'erases': _calibration_stop_state.get('erases'),
+                'matched_image': _calibration_stop_state.get('matched_image'),
+                'image_hash_actual': _calibration_stop_state.get('image_hash_actual'),
+                'last_program': calibration_last_program,
+                'reset_observation': cal_status.get('reset_observation'),
+            }
+            if 0x20000000 <= calibration_sp < 0x30000000:
+                try:
+                    result['calibration_stack_words'] = [
+                        fmt_u32(as_int(bus.ReadDoubleWord(calibration_sp + (idx * 4))))
+                        for idx in range(4)
+                    ]
+                except Exception:
+                    pass
+            if writeback_active():
+                result['writeback_capacity'] = writeback_capacity()
+                result['writeback_barriers'] = len(_writeback_barriers)
+                result['writeback_erase_flushes'] = writeback_erase_flushes
+
+                # Barrier audit: analyze write timeline for phase boundaries and
+                # barrier coverage.  Phases are detected by domain switches — when
+                # writes move from one slot's domain to another.
+                if trace_file and total_writes > 0:
+                    try:
+                        _ba_trace = load_trace_data(trace_file)
+                        _ba_erase = []
+                        if erase_trace_file:
+                            import os as _ba_os
+                            if _ba_os.path.exists(erase_trace_file):
+                                _ba_erase = load_erase_trace_data(
+                                    erase_trace_file,
+                                    require_replay_metadata=writeback_active())
+                        _ba_flash_base, _ = flash_geometry()
+                        _ba_page_size = effective_page_size()
+
+                        # Run full simulation with event recording.
+                        _, _, _ba_events = writeback_simulate_buffer(
+                            _ba_trace, _ba_erase, total_writes - 1,
+                            _ba_flash_base, _ba_page_size, record_events=True,
+                        )
+
+                        # Detect phases by scanning writes for domain switches.
+                        _ba_phases = []
+                        _ba_cur_domain = None
+                        _ba_phase_start = 0
+                        _ba_phase_writes = 0
+                        for _ba_wi, _ba_foff, _ba_val, _ba_width in _validated_writeback_trace(_ba_trace):
+                            _ba_addr = _ba_foff + _ba_flash_base
+                            _ba_dom = writeback_domain_for_address(_ba_addr)
+                            if _ba_dom is not None and _ba_dom != _ba_cur_domain:
+                                if _ba_cur_domain is not None:
+                                    # Phase boundary: domain switch.
+                                    # Check if a barrier event occurred between
+                                    # the previous phase's last write and this one.
+                                    _ba_has_barrier = False
+                                    for _ba_ev in _ba_events:
+                                        if _ba_phase_start <= _ba_ev['write_index'] <= _ba_wi:
+                                            _ba_has_barrier = True
+                                            break
+                                    _ba_phases.append({
+                                        'domain': _ba_cur_domain,
+                                        'start_write': _ba_phase_start,
+                                        'end_write': _ba_wi - 1,
+                                        'write_count': _ba_phase_writes,
+                                        'barrier_at_end': _ba_has_barrier,
+                                    })
+                                _ba_cur_domain = _ba_dom
+                                _ba_phase_start = _ba_wi
+                                _ba_phase_writes = 0
+                            if _ba_dom is not None:
+                                _ba_phase_writes += 1
+                        # Final phase.
+                        if _ba_cur_domain is not None and _ba_phase_writes > 0:
+                            _ba_phases.append({
+                                'domain': _ba_cur_domain,
+                                'start_write': _ba_phase_start,
+                                'end_write': _ba_phase_start + _ba_phase_writes - 1,
+                                'write_count': _ba_phase_writes,
+                                'barrier_at_end': True,  # end of trace is implicit barrier
+                            })
+                        _ba_missing = sum(1 for p in _ba_phases if not p.get('barrier_at_end'))
+                        barrier_audit = {
+                            'total_phases': len(_ba_phases),
+                            'phases': _ba_phases,
+                            'total_barrier_events': len(_ba_events),
+                            'missing_barriers': _ba_missing,
+                            'verdict': 'ok' if _ba_missing == 0 else 'missing_barriers',
+                        }
+                        result['barrier_audit'] = barrier_audit
+                        log('calibration: barrier_audit phases={} missing={} verdict={}'.format(
+                            len(_ba_phases), _ba_missing, barrier_audit['verdict']))
+                    except Exception as _ba_exc:
+                        log('calibration: barrier_audit failed: {}'.format(_ba_exc))
+                        result['barrier_audit'] = {'error': str(_ba_exc)}
+
+            if trace_file:
+                result['trace_file'] = trace_file
+            if trace_file_bin:
+                result['trace_file_bin'] = trace_file_bin
+            if program_trace_file:
+                result['program_trace_file'] = program_trace_file
+            if tracking_base_file:
+                result['tracking_base_file'] = tracking_base_file
+                result['tracking_base_state'] = {
+                    'state_identity': tracking_base_state.identity_hex(),
+                    'backend_bytes': len(
+                        tracking_base_state.materialize()['nvm']
+                    ),
+                    'uncorrectable_words': len(
+                        tracking_base_state.uncorrectable_words
+                    ),
+                    'persistent_values': len(
+                        tracking_base_state.persistent_values
+                    ),
+                    'components': list(tracking_base_header['components']),
+                }
+            if erase_trace_file:
+                result['erase_trace_file'] = erase_trace_file
+            if erase_trace_file_bin:
+                result['erase_trace_file_bin'] = erase_trace_file_bin
+            # In image_hash mode, compute the exec slot hash after the unfaulted
+            # calibration run.  This is the ground-truth hash of what a successful
+            # operation produces (bootloaders modify headers/trailers during swap,
+            # so the result won't match the original binary file).
+            if success_image_hash or approved_image_running_config is not None:
+                cal_exec_hash = compute_exec_slot_hash()
+                result['calibration_exec_hash'] = cal_exec_hash
+                log('calibration: exec slot hash = {}'.format(cal_exec_hash[:16]))
+            _cal_finished_t = _time.time()
+            _cal_finished_counters = _snapshot_timing_counters()
+            _cal_bd = _assemble_boot_time_breakdown(
+                _cal_boot_ctx,
+                cal_status,
+                (),
+                0.0,
+                0.0,
+                0.0,
+                _cal_finished_t,
+                _cal_finished_counters,
+                _cal_finished_t,
+                _cal_finished_counters,
             )
-    result = annotate_boot_span_result(result)
-    result['calibration_boot_outcome'] = result.get('final_boot_outcome') or result.get('boot_outcome')
-    result['image_loads'] = image_load_provenance()
-    with open(result_file, 'w') as f:
-        f.write(_json_dump_text(result))
-    log('calibration done: total_writes={}'.format(result.get('total_writes', '?')))
+            if isinstance(_cal_bd, dict):
+                result['boot_time_breakdown'] = add_emulator_start_to_breakdown(
+                    _cal_bd, _session_emulator_start_and_load_s
+                )
+        result = annotate_boot_span_result(result)
+        result['calibration_boot_outcome'] = result.get('final_boot_outcome') or result.get('boot_outcome')
+        result['image_loads'] = image_load_provenance()
+        with open(result_file, 'w') as f:
+            f.write(_json_dump_text(result))
+        log('calibration done: total_writes={}'.format(result.get('total_writes', '?')))
 
-elif debug_mode:
-    _begin_fault_point()
-    fp = fault_points[0] if fault_points else int(monitor.GetVariable('fault_at'))
-    ft = fault_type_list[0] if fault_type_list else 'w'
-    if ft == 'f':
-        ensure_read_fault_preflight()
-    point_torn_word = _select_point_mram_torn_word(fp, ft)
-    point_flash_torn_word = _select_point_torn_word(fp, ft)
-    result = run_debug_session(fp, ft)
-    result = annotate_boot_span_result(
-        annotate_update_sequence_result(
-            _finalize_recovery_marker_precondition_result(result)
-        )
-    )
-    _record_point_mram_torn_word(result, point_torn_word)
-    _record_point_torn_word(result, point_flash_torn_word)
-    result['image_loads'] = image_load_provenance()
-    with open(result_file, 'w') as f:
-        f.write(_json_dump_text(result))
-    log('debug session done: outcome={} class={}'.format(
-        result.get('boot_outcome'), result.get('fault_class')
-    ))
-
-else:
-    # -------------------------------------------------------------------
-    # Fault sweep (batch or single)
-    # -------------------------------------------------------------------
-    results = []
-
-    # Select run function: trace replay eliminates Phase 1 emulation.
-    import os as _os
-    trace_source_exists = (
-        (trace_file_bin_path and _os.path.exists(trace_file_bin_path))
-        or (trace_file_path and _os.path.exists(trace_file_path))
-        or (
-            program_trace_file_path
-            and _os.path.exists(program_trace_file_path)
-        )
-    )
-    use_trace_replay = (
-        backend['kind'] in ('fast', 'mram')
-        and evaluation_mode == 'execute'
-        and trace_source_exists
-        and not retained_regions
-        and vbat_present_config is None
-    )
-
-    if use_trace_replay:
-        run_fn = run_trace_replay_fault
-        if (trace_file_bin_path and _os.path.exists(trace_file_bin_path)
-                and not writeback_active()):
-            log('sweep: using native trace replay mode ({})'.format(trace_file_bin_path))
-        else:
-            log('sweep: using python trace replay mode ({})'.format(trace_file_path))
-    elif evaluation_mode == 'state':
-        run_fn = run_state_fault
-    else:
-        run_fn = run_execute_fault
-
-    for idx, fp in enumerate(fault_points):
+    elif debug_mode:
         _begin_fault_point()
-        if idx > 0 and evaluation_mode == 'state' and not use_trace_replay:
-            reload_images()
-            apply_pre_boot_state()
-        # Determine fault type for this point.
-        ft = 'w'
-        if idx < len(fault_type_list):
-            ft = fault_type_list[idx]
+        fp = fault_points[0] if fault_points else int(monitor.GetVariable('fault_at'))
+        ft = fault_type_list[0] if fault_type_list else 'w'
         if ft == 'f':
             ensure_read_fault_preflight()
         point_torn_word = _select_point_mram_torn_word(fp, ft)
         point_flash_torn_word = _select_point_torn_word(fp, ft)
-        dispatched = _dispatch_fault_point(fp, ft, run_fn)
-        if isinstance(dispatched, list):
-            results.extend(dispatched)
-            continue
+        result = run_debug_session(fp, ft)
         result = annotate_boot_span_result(
             annotate_update_sequence_result(
-                _finalize_recovery_marker_precondition_result(dispatched)
+                _finalize_recovery_marker_precondition_result(result)
             )
         )
         _record_point_mram_torn_word(result, point_torn_word)
         _record_point_torn_word(result, point_flash_torn_word)
-        results.append(result)
-
-        # Force .NET GC periodically to prevent memory exhaustion.
-        # Every-iteration GC is wasteful; every 10th iteration is sufficient
-        # since the main allocations (flash snapshots) are reused via cache.
-        if backend['kind'] == 'fast' and idx % 10 == 9:
-            import System
-            System.GC.Collect()
-
-    # Aggregate timing summary for batch runs.
-    if batch_mode and results:
-        timing_keys = ['reload_ms', 'replay_ms', 'reset_ms', 'setup_ms', 'emulation_ms', 'followup_ms', 'total_ms', 'p2_iters']
-        sums = {}
-        maxes = {}
-        count = 0
-        for r in results:
-            s = r.get('signals', {})
-            if 'total_ms' not in s:
-                continue
-            count += 1
-            for k in timing_keys:
-                v = s.get(k, 0)
-                sums[k] = sums.get(k, 0) + v
-                maxes[k] = max(maxes.get(k, 0), v)
-        if count > 0:
-            log('=== TIMING SUMMARY ({} points) ==='.format(count))
-            _ms_labels = [
-                ('total',     'total_ms'),
-                ('reload',    'reload_ms'),
-                ('replay',    'replay_ms'),
-                ('reset',     'reset_ms'),
-                ('setup',     'setup_ms'),
-                ('emulation', 'emulation_ms'),
-                ('followup',  'followup_ms'),
-            ]
-            for label, key in _ms_labels:
-                log('  {:<10s} sum={}ms  avg={}ms  max={}ms'.format(
-                    label + ':', sums.get(key, 0), sums.get(key, 0) // count, maxes.get(key, 0)))
-            log('  {:<10s} sum={}    avg={}    max={}'.format(
-                'p2_iters:', sums.get('p2_iters', 0), sums.get('p2_iters', 0) // count, maxes.get('p2_iters', 0)))
-
-    # Per-batch read-fault accounting. Written as a sidecar so the
-    # primary result file keeps its existing list/dict shape.
-    # `requested` must reflect whether the sweep plan actually asked for
-    # read faults, NOT whether read_fault_regions happened to be configured.
-    # Deriving it from the region config hides the exact failure the warning
-    # exists to catch: a profile that enables read_bit_flip but supplies no
-    # regions plans 'f' points that all skip with no_regions_configured, yet
-    # read_fault_regions is empty so the old flag reported not-requested and
-    # suppressed the warning. Use the dispatched plan ('f' in the type list);
-    # planned > 0 is strictly implied by that ('f' is the only path that calls
-    # record_planned), so it adds nothing.
-    _read_fault_requested = (
-        bool(read_fault_requested)
-        or ('f' in fault_type_list)
-    )
-    _read_fault_payload = {
-        'stats': read_fault_stats.as_dict(),
-        'requested': bool(_read_fault_requested),
-    }
-    try:
-        _sidecar_path = result_file + '.read_fault_summary.json' if isinstance(
-            result_file, str) else str(result_file) + '.read_fault_summary.json'
-        with open(_sidecar_path, 'w') as f:
-            f.write(_json_dump_text(_read_fault_payload))
-    except Exception as _sidecar_exc:
-        log('WARNING: could not write read-fault sidecar: {}'.format(_sidecar_exc))
-
-    if volatile_regions_auto_enabled:
-        _resolved_volatile_report = _volatile_regions_report()
-        for _result_row in results:
-            _result_row['resolved_volatile_regions'] = [
-                dict(_region) for _region in _resolved_volatile_report
-            ]
-
-    # Attribute one-time Renode process startup and platform load to the
-    # session's first booted state so campaign totals capture every millisecond.
-    for _result_row in results:
-        if isinstance(_result_row, dict) and isinstance(
-            _result_row.get('boot_time_breakdown'), dict
-        ):
-            _result_row['boot_time_breakdown'] = add_emulator_start_to_breakdown(
-                _result_row['boot_time_breakdown'],
-                _session_emulator_start_and_load_s,
-            )
-            break
-
-    # Record session-wide provenance once per batch.
-    if results:
-        results[0]['image_loads'] = image_load_provenance()
-    if batch_mode:
+        result['image_loads'] = image_load_provenance()
         with open(result_file, 'w') as f:
-            f.write(_json_dump_text(results))
+            f.write(_json_dump_text(result))
+        log('debug session done: outcome={} class={}'.format(
+            result.get('boot_outcome'), result.get('fault_class')
+        ))
+
     else:
-        with open(result_file, 'w') as f:
-            f.write(_json_dump_text(results[0]))
+        # -------------------------------------------------------------------
+        # Fault sweep (batch or single)
+        # -------------------------------------------------------------------
+        results = []
 
-    log('sweep done: {} fault points'.format(len(results)))
+        # Select run function: trace replay eliminates Phase 1 emulation.
+        import os as _os
+        trace_source_exists = (
+            (trace_file_bin_path and _os.path.exists(trace_file_bin_path))
+            or (trace_file_path and _os.path.exists(trace_file_path))
+            or (
+                program_trace_file_path
+                and _os.path.exists(program_trace_file_path)
+            )
+        )
+        use_trace_replay = (
+            backend['kind'] in ('fast', 'mram')
+            and evaluation_mode == 'execute'
+            and trace_source_exists
+            and not retained_regions
+            and vbat_present_config is None
+        )
+
+        if use_trace_replay:
+            run_fn = run_trace_replay_fault
+            if (trace_file_bin_path and _os.path.exists(trace_file_bin_path)
+                    and not writeback_active()):
+                log('sweep: using native trace replay mode ({})'.format(trace_file_bin_path))
+            else:
+                log('sweep: using python trace replay mode ({})'.format(trace_file_path))
+        elif evaluation_mode == 'state':
+            run_fn = run_state_fault
+        else:
+            run_fn = run_execute_fault
+
+        for idx, fp in enumerate(fault_points):
+            _begin_fault_point()
+            if idx > 0 and evaluation_mode == 'state' and not use_trace_replay:
+                reload_images()
+                apply_pre_boot_state()
+            # Determine fault type for this point.
+            ft = 'w'
+            if idx < len(fault_type_list):
+                ft = fault_type_list[idx]
+            if ft == 'f':
+                ensure_read_fault_preflight()
+            point_torn_word = _select_point_mram_torn_word(fp, ft)
+            point_flash_torn_word = _select_point_torn_word(fp, ft)
+            dispatched = _dispatch_fault_point(fp, ft, run_fn)
+            if isinstance(dispatched, list):
+                results.extend(dispatched)
+                continue
+            result = annotate_boot_span_result(
+                annotate_update_sequence_result(
+                    _finalize_recovery_marker_precondition_result(dispatched)
+                )
+            )
+            _record_point_mram_torn_word(result, point_torn_word)
+            _record_point_torn_word(result, point_flash_torn_word)
+            results.append(result)
+
+            # Force .NET GC periodically to prevent memory exhaustion.
+            # Every-iteration GC is wasteful; every 10th iteration is sufficient
+            # since the main allocations (flash snapshots) are reused via cache.
+            if backend['kind'] == 'fast' and idx % 10 == 9:
+                import System
+                System.GC.Collect()
+
+        # Aggregate timing summary for batch runs.
+        if batch_mode and results:
+            timing_keys = ['reload_ms', 'replay_ms', 'reset_ms', 'setup_ms', 'emulation_ms', 'followup_ms', 'total_ms', 'p2_iters']
+            sums = {}
+            maxes = {}
+            count = 0
+            for r in results:
+                s = r.get('signals', {})
+                if 'total_ms' not in s:
+                    continue
+                count += 1
+                for k in timing_keys:
+                    v = s.get(k, 0)
+                    sums[k] = sums.get(k, 0) + v
+                    maxes[k] = max(maxes.get(k, 0), v)
+            if count > 0:
+                log('=== TIMING SUMMARY ({} points) ==='.format(count))
+                _ms_labels = [
+                    ('total',     'total_ms'),
+                    ('reload',    'reload_ms'),
+                    ('replay',    'replay_ms'),
+                    ('reset',     'reset_ms'),
+                    ('setup',     'setup_ms'),
+                    ('emulation', 'emulation_ms'),
+                    ('followup',  'followup_ms'),
+                ]
+                for label, key in _ms_labels:
+                    log('  {:<10s} sum={}ms  avg={}ms  max={}ms'.format(
+                        label + ':', sums.get(key, 0), sums.get(key, 0) // count, maxes.get(key, 0)))
+                log('  {:<10s} sum={}    avg={}    max={}'.format(
+                    'p2_iters:', sums.get('p2_iters', 0), sums.get('p2_iters', 0) // count, maxes.get('p2_iters', 0)))
+
+        # Per-batch read-fault accounting. Written as a sidecar so the
+        # primary result file keeps its existing list/dict shape.
+        # `requested` must reflect whether the sweep plan actually asked for
+        # read faults, NOT whether read_fault_regions happened to be configured.
+        # Deriving it from the region config hides the exact failure the warning
+        # exists to catch: a profile that enables read_bit_flip but supplies no
+        # regions plans 'f' points that all skip with no_regions_configured, yet
+        # read_fault_regions is empty so the old flag reported not-requested and
+        # suppressed the warning. Use the dispatched plan ('f' in the type list);
+        # planned > 0 is strictly implied by that ('f' is the only path that calls
+        # record_planned), so it adds nothing.
+        _read_fault_requested = (
+            bool(read_fault_requested)
+            or ('f' in fault_type_list)
+        )
+        _read_fault_payload = {
+            'stats': read_fault_stats.as_dict(),
+            'requested': bool(_read_fault_requested),
+        }
+        try:
+            _sidecar_path = result_file + '.read_fault_summary.json' if isinstance(
+                result_file, str) else str(result_file) + '.read_fault_summary.json'
+            with open(_sidecar_path, 'w') as f:
+                f.write(_json_dump_text(_read_fault_payload))
+        except Exception as _sidecar_exc:
+            log('WARNING: could not write read-fault sidecar: {}'.format(_sidecar_exc))
+
+        if volatile_regions_auto_enabled:
+            _resolved_volatile_report = _volatile_regions_report()
+            for _result_row in results:
+                _result_row['resolved_volatile_regions'] = [
+                    dict(_region) for _region in _resolved_volatile_report
+                ]
+
+        # Attribute one-time Renode process startup and platform load to the
+        # session's first booted state so campaign totals capture every millisecond.
+        for _result_row in results:
+            if isinstance(_result_row, dict) and isinstance(
+                _result_row.get('boot_time_breakdown'), dict
+            ):
+                _result_row['boot_time_breakdown'] = add_emulator_start_to_breakdown(
+                    _result_row['boot_time_breakdown'],
+                    _session_emulator_start_and_load_s,
+                )
+                break
+
+        # Record session-wide provenance once per batch.
+        if results:
+            results[0]['image_loads'] = image_load_provenance()
+        if batch_mode:
+            with open(result_file, 'w') as f:
+                f.write(_json_dump_text(results))
+        else:
+            with open(result_file, 'w') as f:
+                f.write(_json_dump_text(results[0]))
+
+        log('sweep done: {} fault points'.format(len(results)))
+
+
+_SESSION_SAVED_HASH_BYPASS_PATCHES = list(_hash_bypass_patches)
+_SESSION_SAVED_HASH_BYPASS_ACTIVE = bool(_hash_bypass_active)
+
+
+def _set_session_hash_bypass(enabled):
+    global _hash_bypass_active
+    global _cached_phase1_snapshot_path
+    global _cached_recovery_snapshot_path
+    global _cached_initial_flash
+    desired = bool(enabled) and bool(_SESSION_SAVED_HASH_BYPASS_PATCHES)
+    if desired != bool(_hash_bypass_active):
+        _hash_bypass_active = desired
+        _cached_phase1_snapshot_path = None
+        _cached_recovery_snapshot_path = None
+        _cached_initial_flash = None
+
+
+def _apply_audit_session_request(cmd, req):
+    global calibration_mode, debug_mode, batch_mode, result_file
+    global fault_points, fault_type_list
+    global expected_exec_sha256
+    global trace_file_path, program_trace_file_path, erase_trace_file_path
+    global trace_file_bin_path, erase_trace_file_bin_path
+    global trace_data_loaded, _validated_trace_data_loaded, erase_trace_loaded
+    global trace_replay_engine, trace_replay_engine_attempted
+    global _native_writeback_replay_eligibility, tracking_base_state_loaded
+    global phase2_state_search, chain_corpus_file, chain_corpus
+    global chain_corpus_symbol_command, recovery_coverage_config
+    global heuristic_trace_required, calibration_trace_required
+    global torn_word_point_modes, trace_replay_cross_check_every
+    global read_fault_stats, _writeback_preflight_before_machine_writes
+
+    _SESSION_VAR_OVERRIDES.clear()
+    raw_overrides = req.get('var_overrides')
+    if isinstance(raw_overrides, dict):
+        for k, v in raw_overrides.items():
+            _SESSION_VAR_OVERRIDES[str(k).strip().lower()] = v
+
+    result_file = str(req['result_file'])
+    if req.get('expected_exec_sha256'):
+        expected_exec_sha256 = str(req['expected_exec_sha256']).strip()
+
+    trace_file_path = str(req.get('trace_file') or '').strip()
+    program_trace_file_path = str(req.get('program_trace_file') or '').strip()
+    erase_trace_file_path = str(req.get('erase_trace_file') or '').strip()
+    trace_file_bin_path = str(req.get('trace_file_bin') or '').strip()
+    erase_trace_file_bin_path = str(req.get('erase_trace_file_bin') or '').strip()
+    trace_data_loaded = None
+    _validated_trace_data_loaded = None
+    erase_trace_loaded = None
+    trace_replay_engine = None
+    trace_replay_engine_attempted = False
+    _native_writeback_replay_eligibility = None
+    tracking_base_state_loaded = None
+    _writeback_preflight_before_machine_writes = None
+    read_fault_stats = ReadFaultStats()
+
+    heuristic_trace_required = get_optional_var(
+        'heuristic_trace_required', 'false'
+    ).strip().lower() in ('1', 'true', 'yes')
+    calibration_trace_required = get_optional_var(
+        'calibration_trace_required', 'false'
+    ).strip().lower() in ('1', 'true', 'yes')
+
+    if 'phase2_state_search_file' in _SESSION_VAR_OVERRIDES and 'phase2_state_search_b64' not in _SESSION_VAR_OVERRIDES:
+        _SESSION_VAR_OVERRIDES['phase2_state_search_b64'] = ''
+    elif 'phase2_state_search_b64' in _SESSION_VAR_OVERRIDES and 'phase2_state_search_file' not in _SESSION_VAR_OVERRIDES:
+        _SESSION_VAR_OVERRIDES['phase2_state_search_file'] = ''
+    if 'phase2_state_search_b64' in _SESSION_VAR_OVERRIDES or 'phase2_state_search_file' in _SESSION_VAR_OVERRIDES:
+        phase2_state_search = _load_runtime_json_payload(
+            'phase2_state_search_b64', 'phase2_state_search_file', 'phase2 state search'
+        )
+    if 'chain_corpus_file' in _SESSION_VAR_OVERRIDES:
+        chain_corpus_file = get_optional_var('chain_corpus_file', '').strip()
+        if chain_corpus_file:
+            with open(chain_corpus_file, 'r') as _cc_stream:
+                chain_corpus = json.load(_cc_stream)
+            if not isinstance(chain_corpus, dict) or not isinstance(chain_corpus.get('entries'), list):
+                raise RuntimeError('chain corpus configuration is malformed')
+        else:
+            chain_corpus = None
+    if 'chain_corpus_symbol_command_b64' in _SESSION_VAR_OVERRIDES:
+        _cc_sym_raw = get_optional_var('chain_corpus_symbol_command_b64', '').strip()
+        if _cc_sym_raw:
+            chain_corpus_symbol_command = validate_chain_corpus_symbol_command(
+                json.loads(base64.b64decode(_cc_sym_raw).decode('utf-8'))
+            )
+        else:
+            chain_corpus_symbol_command = None
+    if 'recovery_coverage_file' in _SESSION_VAR_OVERRIDES and 'recovery_coverage_b64' not in _SESSION_VAR_OVERRIDES:
+        _SESSION_VAR_OVERRIDES['recovery_coverage_b64'] = ''
+    elif 'recovery_coverage_b64' in _SESSION_VAR_OVERRIDES and 'recovery_coverage_file' not in _SESSION_VAR_OVERRIDES:
+        _SESSION_VAR_OVERRIDES['recovery_coverage_file'] = ''
+    if 'recovery_coverage_b64' in _SESSION_VAR_OVERRIDES or 'recovery_coverage_file' in _SESSION_VAR_OVERRIDES:
+        recovery_coverage_config = _load_runtime_json_payload(
+            'recovery_coverage_b64', 'recovery_coverage_file', 'recovery coverage'
+        )
+    if 'torn_word_point_modes_b64' in _SESSION_VAR_OVERRIDES:
+        torn_word_point_modes = _parse_torn_word_point_modes(
+            get_optional_var('torn_word_point_modes_b64', '')
+        )
+    if 'trace_replay_cross_check_every' in _SESSION_VAR_OVERRIDES:
+        trace_replay_cross_check_every = get_optional_int_var(
+            'trace_replay_cross_check_every', 100
+        )
+
+    debug_mode = False
+    if cmd == 'calibrate':
+        calibration_mode = True
+        batch_mode = False
+        fault_points = [0]
+        fault_type_list = ['w']
+        _set_session_hash_bypass(False)
+    elif cmd == 'control':
+        calibration_mode = False
+        batch_mode = False
+        fault_points = [int(req['fault_at'])]
+        fault_type_list = ['w']
+        _set_session_hash_bypass(False)
+    elif cmd == 'batch':
+        calibration_mode = False
+        batch_mode = True
+        fault_points = [int(x) for x in (req.get('fault_points') or ())]
+        fault_type_list = [str(x) for x in (req.get('fault_types') or ())]
+        _set_session_hash_bypass(bool(req.get('hash_bypass', True)))
+    else:
+        raise RuntimeError('unknown audit session command: {!r}'.format(cmd))
+
+
+def _cleanup_after_audit_session_command(cmd):
+    global calibration_mode
+    calibration_mode = False
+    try:
+        _prepare_calibration_stop()
+    except Exception:
+        pass
+    try:
+        disarm_fault()
+    except Exception:
+        pass
+    for _t_obj in (_calibration_trace_target(), backend.get('data')):
+        if _t_obj is None:
+            continue
+        if hasattr(_t_obj, 'WriteTraceEnabled'):
+            try:
+                _t_obj.WriteTraceEnabled = False
+            except Exception:
+                pass
+        if hasattr(_t_obj, 'EraseTraceEnabled'):
+            try:
+                _t_obj.EraseTraceEnabled = False
+            except Exception:
+                pass
+    try:
+        monitor.Machine['sysbus.cpu'].IsHalted = True
+    except Exception:
+        pass
+
+
+def _run_persistent_audit_session(session_dir):
+    global _session_emulator_start_and_load_s
+    import traceback as _session_tb
+    from System.Threading import Thread as _SessionThread
+
+    # Start clean (hash bypass disabled) so calibration/control never see
+    # pre-patched images cached at startup.
+    _set_session_hash_bypass(False)
+    remaining_startup_s = float(_session_emulator_start_and_load_s)
+    ready_path = os.path.join(session_dir, 'ready.json')
+    _write_state_search_json(ready_path, {
+        'ok': True,
+        'startup_s': round(remaining_startup_s, 6),
+    })
+
+    seq = 0
+    while True:
+        seq += 1
+        req_path = os.path.join(session_dir, 'req_{}.json'.format(seq))
+        resp_path = os.path.join(session_dir, 'resp_{}.json'.format(seq))
+        while not os.path.isfile(req_path):
+            _SessionThread.Sleep(10)
+        with open(req_path, 'r') as _rf:
+            req = json.load(_rf)
+        cmd = str(req.get('cmd') or '')
+        if cmd == 'shutdown':
+            _write_state_search_json(resp_path, {'ok': True, 'seq': seq})
+            try:
+                os.unlink(req_path)
+            except Exception:
+                pass
+            break
+        _session_emulator_start_and_load_s = remaining_startup_s
+        remaining_startup_s = 0.0
+        try:
+            _apply_audit_session_request(cmd, req)
+            _execute_main_dispatch()
+            _cleanup_after_audit_session_command(cmd)
+            _write_state_search_json(resp_path, {
+                'ok': True,
+                'seq': seq,
+                'cmd': cmd,
+                'result_file': result_file,
+            })
+        except Exception as exc:
+            _cleanup_after_audit_session_command(cmd)
+            _write_state_search_json(resp_path, {
+                'ok': False,
+                'seq': seq,
+                'cmd': cmd,
+                'error': str(exc),
+                'traceback': _session_tb.format_exc(),
+            })
+        finally:
+            try:
+                os.unlink(req_path)
+            except Exception:
+                pass
+
+
+_audit_session_dir = get_optional_var('audit_session_dir', '').strip()
+if _audit_session_dir:
+    _run_persistent_audit_session(_audit_session_dir)
+else:
+    _execute_main_dispatch()
 
 # Halt CPU so Renode exits promptly.
 try:

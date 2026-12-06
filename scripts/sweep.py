@@ -1547,6 +1547,7 @@ def run_runtime_sweep(
     profile_initial_state_name: Optional[str] = None,
     profile_strict: bool = False,
     profile_strict_root: Optional[Path] = None,
+    audit_session: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Run the full runtime fault sweep.
 
@@ -1578,18 +1579,32 @@ def run_runtime_sweep(
     if include_control:
         max_fp = max(fault_points) if fault_points else 999999
         control_at = max(999999, max_fp) + 1
-        control_result = run_single_point(
-            repo_root=repo_root,
-            renode_test=renode_test,
-            robot_suite=robot_suite,
-            profile=profile,
-            fault_at=control_at,
-            robot_vars=control_robot_vars,
-            work_dir=work_dir,
-            renode_remote_server_dir=renode_remote_server_dir,
-            is_control=True,
-            keep_run_artifacts=keep_run_artifacts,
-        )
+        if audit_session is not None:
+            expected_hash = next(
+                (
+                    v.split(":", 1)[1]
+                    for v in control_robot_vars
+                    if isinstance(v, str) and v.startswith("EXPECTED_EXEC_SHA256:")
+                ),
+                None,
+            )
+            control_result = audit_session.run_control(
+                fault_at=control_at,
+                expected_exec_sha256=expected_hash,
+            )
+        else:
+            control_result = run_single_point(
+                repo_root=repo_root,
+                renode_test=renode_test,
+                robot_suite=robot_suite,
+                profile=profile,
+                fault_at=control_at,
+                robot_vars=control_robot_vars,
+                work_dir=work_dir,
+                renode_remote_server_dir=renode_remote_server_dir,
+                is_control=True,
+                keep_run_artifacts=keep_run_artifacts,
+            )
         control_result["is_control"] = True
         wear = control_result.get("flash_wear") or {}
         failure = wear.get("first_failure") or {}
@@ -1709,6 +1724,38 @@ def run_runtime_sweep(
                 error=_relative_tool_diagnostic(str(exc)),
                 timeout=verified_timeout,
                 error_kind=error_kind,
+            )
+    elif (
+        audit_session is not None
+        and execute_fault_points
+        and num_workers == 1
+        and execute_fault_types_list == ["rs"]
+    ):
+        try:
+            batch_results = audit_session.run_batch(
+                fault_points=execute_fault_points,
+                fault_types=execute_fault_types_list,
+                robot_vars=fault_robot_vars,
+                trace_file=trace_file,
+                program_trace_file=program_trace_file,
+                erase_trace_file=erase_trace_file,
+                trace_file_bin=trace_file_bin,
+                erase_trace_file_bin=erase_trace_file_bin,
+                hash_bypass=not no_hash_bypass,
+            )
+        except Exception as exc:
+            verified_timeout = isinstance(exc, RenodeTimeoutError)
+            _progress(
+                "Persistent audit session batch failed; recording an infrastructure error. {}".format(
+                    exc
+                )
+            )
+            batch_results = _synthetic_failed_batch_results(
+                fault_points=execute_fault_points,
+                fault_types_list=execute_fault_types_list,
+                error=_relative_tool_diagnostic(str(exc)),
+                timeout=verified_timeout,
+                error_kind="wall_timeout" if verified_timeout else "runner_error",
             )
     elif execute_fault_points and num_workers > 1:
         # Interleave fault points across workers for load balancing.

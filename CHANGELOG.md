@@ -18,6 +18,11 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Changed
 
+- Single-worker (`workers: 1`) execute-mode state-search audits reuse one
+  persistent Renode process (`PersistentAuditSession`) across calibration,
+  clean control (with hash bypass disabled and fail-closed control validation
+  before fault dispatch), and state search, avoiding redundant `.NET`/Renode
+  cold starts, `extra_peripherals` compilations, and multi-phase setup reruns.
 - Periodic state-search checkpoints write append-only incremental deltas
   (`IncrementalCheckpointWriter`, reusing a persistent `SnapshotWriter` so
   already-encoded NVM chunks, result rows, and recovery traces are never

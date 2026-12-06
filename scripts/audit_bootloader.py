@@ -123,8 +123,10 @@ from fault_types import (
 from security_state_layout import analyze_persistent_state_layout
 from finding_validator import validate_runtime_findings
 from authorization_review_analyzer import analyze_authorization_review, load_trace
+from audit_session import PersistentAuditSession
 from sweep import (
     MultiFaultPhaseResult,
+    build_fault_robot_vars,
     evaluate_config_checks,
     run_multi_component_sweep,
     run_multi_fault_phase,
@@ -132,6 +134,40 @@ from sweep import (
     run_runtime_sweep,
     validate_runtime_fault_mode_compat,
 )
+
+_ORIG_RUN_CALIBRATION = run_calibration
+_ORIG_RUN_RUNTIME_SWEEP = run_runtime_sweep
+
+
+def _should_reuse_single_worker_audit_session(
+    profile: ProfileConfig,
+    eval_mode: str,
+    args: argparse.Namespace,
+    effective_workers: int,
+) -> bool:
+    if effective_workers != 1 or eval_mode != "execute":
+        return False
+    search_cfg = getattr(
+        getattr(getattr(profile, "fault_sweep", None), "phase2_fault", None),
+        "state_search",
+        None,
+    )
+    if search_cfg is None or not getattr(search_cfg, "enabled", False):
+        return False
+    if getattr(search_cfg, "plan_only", False) or getattr(search_cfg, "replay_only", False):
+        return False
+    if getattr(args, "explain_multi_fault_plan", False):
+        return False
+    if os.environ.get("TARDIGRADE_DISABLE_SESSION_REUSE", "").strip().lower() in (
+        "1", "true", "yes"
+    ):
+        return False
+    if (
+        run_calibration is not _ORIG_RUN_CALIBRATION
+        or run_runtime_sweep is not _ORIG_RUN_RUNTIME_SWEEP
+    ):
+        return False
+    return True
 from profile_loader import (
     ExpectConfig,
     HeuristicConfig,
@@ -3405,6 +3441,61 @@ def _main_single() -> int:
                         "HASH_BYPASS_ADDRS:{}".format(",".join(addr_parts))
                     )
 
+        _session_search_cfg = profile.fault_sweep.phase2_fault.state_search
+        _session_workers = (
+            args.workers
+            if getattr(args, "_workers_explicit", False) or not _session_search_cfg.enabled
+            else max(1, int(getattr(_session_search_cfg, "workers", 1) or 1))
+        )
+        _use_persistent_session = _should_reuse_single_worker_audit_session(
+            profile, eval_mode, args, _session_workers
+        )
+        audit_session: Optional[PersistentAuditSession] = None
+
+        def _ensure_audit_session(extra_mount_vars: Optional[List[str]] = None) -> PersistentAuditSession:
+            nonlocal audit_session
+            if audit_session is not None:
+                return audit_session
+            mount_vars: List[str] = []
+            if args.output:
+                report_out = Path(args.output).resolve()
+                mount_vars.append(
+                    "STATE_SEARCH_CHECKPOINT:{}".format(
+                        report_out.with_name(report_out.stem + ".checkpoint.json")
+                    )
+                )
+                mount_vars.append(
+                    "STATE_SEARCH_PARTIAL_REPORT:{}".format(
+                        report_out.with_name(report_out.stem + ".partial.json")
+                    )
+                )
+            if args.resume_state_search:
+                mount_vars.append(
+                    "STATE_SEARCH_RESUME:{}".format(
+                        Path(args.resume_state_search).resolve()
+                    )
+                )
+            if extra_mount_vars:
+                mount_vars.extend(extra_mount_vars)
+            session_startup_vars = build_fault_robot_vars(
+                robot_vars,
+                profile,
+                no_hash_bypass=effective_no_hash_bypass,
+            )
+            audit_session = PersistentAuditSession(
+                repo_root=repo_root,
+                renode_test=renode_test,
+                robot_suite=robot_suite,
+                profile=profile,
+                robot_vars=session_startup_vars,
+                work_dir=work_dir,
+                renode_remote_server_dir=args.renode_remote_server_dir,
+                mount_vars=mount_vars,
+                keep_run_artifacts=args.keep_run_artifacts,
+            )
+            audit_session.start()
+            return audit_session
+
         if max_writes == "auto":
             if zero_point_execute_request:
                 max_writes = int(profile.fault_sweep.max_writes_cap)
@@ -3446,16 +3537,22 @@ def _main_single() -> int:
                 if cal is None:
                     print("Calibrating write count for '{}'...".format(profile.name), file=sys.stderr)
                     try:
-                        cal = run_calibration(
-                            repo_root=repo_root,
-                            renode_test=renode_test,
-                            robot_suite=robot_suite,
-                            profile=profile,
-                            robot_vars=_without_hash_bypass(robot_vars),
-                            work_dir=work_dir,
-                            renode_remote_server_dir=args.renode_remote_server_dir,
-                            keep_run_artifacts=args.keep_run_artifacts,
-                        )
+                        if _use_persistent_session:
+                            cal = _ensure_audit_session().run_calibration(
+                                profile=profile,
+                                robot_vars=_without_hash_bypass(robot_vars),
+                            )
+                        else:
+                            cal = run_calibration(
+                                repo_root=repo_root,
+                                renode_test=renode_test,
+                                robot_suite=robot_suite,
+                                profile=profile,
+                                robot_vars=_without_hash_bypass(robot_vars),
+                                work_dir=work_dir,
+                                renode_remote_server_dir=args.renode_remote_server_dir,
+                                keep_run_artifacts=args.keep_run_artifacts,
+                            )
                         calibration_performed = True
                     except RuntimeError as exc:
                         if not _can_fallback_to_control_only_calibration(profile, exc):
@@ -3552,16 +3649,22 @@ def _main_single() -> int:
                         file=sys.stderr,
                     )
                     try:
-                        cal = run_calibration(
-                            repo_root=repo_root,
-                            renode_test=renode_test,
-                            robot_suite=robot_suite,
-                            profile=profile,
-                            robot_vars=_without_hash_bypass(robot_vars),
-                            work_dir=work_dir,
-                            renode_remote_server_dir=args.renode_remote_server_dir,
-                            keep_run_artifacts=args.keep_run_artifacts,
-                        )
+                        if _use_persistent_session:
+                            cal = _ensure_audit_session().run_calibration(
+                                profile=profile,
+                                robot_vars=_without_hash_bypass(robot_vars),
+                            )
+                        else:
+                            cal = run_calibration(
+                                repo_root=repo_root,
+                                renode_test=renode_test,
+                                robot_suite=robot_suite,
+                                profile=profile,
+                                robot_vars=_without_hash_bypass(robot_vars),
+                                work_dir=work_dir,
+                                renode_remote_server_dir=args.renode_remote_server_dir,
+                                keep_run_artifacts=args.keep_run_artifacts,
+                            )
                         calibration_performed = True
                     except RuntimeError as exc:
                         if not _can_fallback_to_control_only_calibration(profile, exc):
@@ -3783,35 +3886,54 @@ def _main_single() -> int:
             if getattr(args, "_workers_explicit", False) or not search_config.enabled
             else max(1, int(getattr(search_config, "workers", 1) or 1))
         )
-        sweep_results = run_runtime_sweep(
-            repo_root=repo_root,
-            renode_test=renode_test,
-            robot_suite=robot_suite,
-            profile=profile,
-            fault_points=fault_points,
-            robot_vars=robot_vars,
-            work_dir=work_dir,
-            renode_remote_server_dir=args.renode_remote_server_dir,
-            include_control=not args.no_control,
-            num_workers=effective_workers,
-            evaluation_mode=eval_mode,
-            max_batch_points=args.max_batch_points,
-            trace_file=trace_file if use_calibration_traces else None,
-            program_trace_file=program_trace_file if use_calibration_traces else None,
-            erase_trace_file=erase_trace_file if use_calibration_traces else None,
-            trace_file_bin=trace_file_bin if use_calibration_traces else None,
-            erase_trace_file_bin=erase_trace_file_bin if use_calibration_traces else None,
-            fault_types_list=fault_types_list,
-            keep_run_artifacts=args.keep_run_artifacts,
-            no_hash_bypass=effective_no_hash_bypass,
-            # The MCUboot state evaluator is experimental and requires an
-            # explicit CLI opt-in. Direct API callers retain their existing
-            # ``allow_state_evaluator`` default for focused tools/tests.
-            allow_state_evaluator=bool(args.allow_mcuboot_state_evaluator),
-            profile_initial_state_name=args.initial_state or None,
-            profile_strict=args.strict_profile,
-            profile_strict_root=strict_root,
-        )
+        _active_audit_session = None
+        if _use_persistent_session and not zero_point_execute_request and effective_workers == 1:
+            _trace_mount_vars = []
+            for _mk, _mv in (
+                ("TRACE_FILE", trace_file if use_calibration_traces else None),
+                ("PROGRAM_TRACE_FILE", program_trace_file if use_calibration_traces else None),
+                ("ERASE_TRACE_FILE", erase_trace_file if use_calibration_traces else None),
+                ("TRACE_FILE_BIN", trace_file_bin if use_calibration_traces else None),
+                ("ERASE_TRACE_FILE_BIN", erase_trace_file_bin if use_calibration_traces else None),
+            ):
+                if _mv:
+                    _trace_mount_vars.append("{}:{}".format(_mk, _mv))
+            _active_audit_session = _ensure_audit_session(extra_mount_vars=_trace_mount_vars)
+        try:
+            sweep_results = run_runtime_sweep(
+                repo_root=repo_root,
+                renode_test=renode_test,
+                robot_suite=robot_suite,
+                profile=profile,
+                fault_points=fault_points,
+                robot_vars=robot_vars,
+                work_dir=work_dir,
+                renode_remote_server_dir=args.renode_remote_server_dir,
+                include_control=not args.no_control,
+                num_workers=effective_workers,
+                evaluation_mode=eval_mode,
+                max_batch_points=args.max_batch_points,
+                trace_file=trace_file if use_calibration_traces else None,
+                program_trace_file=program_trace_file if use_calibration_traces else None,
+                erase_trace_file=erase_trace_file if use_calibration_traces else None,
+                trace_file_bin=trace_file_bin if use_calibration_traces else None,
+                erase_trace_file_bin=erase_trace_file_bin if use_calibration_traces else None,
+                fault_types_list=fault_types_list,
+                keep_run_artifacts=args.keep_run_artifacts,
+                no_hash_bypass=effective_no_hash_bypass,
+                # The MCUboot state evaluator is experimental and requires an
+                # explicit CLI opt-in. Direct API callers retain their existing
+                # ``allow_state_evaluator`` default for focused tools/tests.
+                allow_state_evaluator=bool(args.allow_mcuboot_state_evaluator),
+                profile_initial_state_name=args.initial_state or None,
+                profile_strict=args.strict_profile,
+                profile_strict_root=strict_root,
+                audit_session=_active_audit_session,
+            )
+        finally:
+            if audit_session is not None:
+                audit_session.close()
+                audit_session = None
         # Compact any incremental journal_v1 checkpoint in CPython so the
         # persisted artifact is a single canonical version-1 JSON file.
         for _rv in robot_vars:
@@ -4723,6 +4845,12 @@ def _main_single() -> int:
         traceback.print_exc(file=sys.stderr)
         return EXIT_INFRA_FAILURE
     finally:
+        active_session = locals().get("audit_session")
+        if active_session is not None:
+            try:
+                active_session.close()
+            except Exception:
+                pass
         generated_robot_vars = locals().get("robot_vars")
         if isinstance(generated_robot_vars, list):
             _cleanup_generated_robot_files(generated_robot_vars)

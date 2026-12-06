@@ -3750,6 +3750,14 @@ fault_sweep:
 - **CLI precedence**: Passing `--workers N` on the CLI overrides
   `state_search.workers` from the profile (including `--workers 1` to force a
   serial run).
+- **Single-worker session reuse**: When `workers: 1` runs an execute-mode state
+  search (`plan_only: false`, `replay_only: false`), Tardigrade reuses one
+  persistent Renode process (and its compiled `extra_peripherals`, platform
+  load, and prepared multi-phase baseline) across calibration, clean control
+  (with hash bypass disabled and validated fail-closed before fault dispatch),
+  and the state-search batch instead of launching three separate processes. Set
+  `TARDIGRADE_DISABLE_SESSION_REUSE=1` to force separate processes for
+  troubleshooting.
 
 ###### Preflight time budget
 
