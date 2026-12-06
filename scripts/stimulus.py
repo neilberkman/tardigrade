@@ -71,6 +71,71 @@ class StimulusAPI:
         self._wall_time_s = 0.0
         self._timing_depth = 0
         self._timing_started = 0.0
+        self._completion_observer = None
+        self._queue_observer = None
+        self._last_completion_marker = None
+
+    def set_completion_observer(self, callback):
+        """Register an internal observer invoked when a boot's stimulus completes."""
+        if callback is not None and not callable(callback):
+            raise StimulusError("completion observer must be callable or None")
+        previous = self._completion_observer
+        self._completion_observer = callback
+        return previous
+
+    def set_queue_observer(self, callback):
+        """Register an internal observer invoked whenever a new frame is queued."""
+        if callback is not None and not callable(callback):
+            raise StimulusError("queue observer must be callable or None")
+        previous = self._queue_observer
+        self._queue_observer = callback
+        return previous
+
+    def has_items_for_boot(self, boot_index=None):
+        """Return whether any frame was queued for ``boot_index`` (default current)."""
+        target_boot = self.boot_index if boot_index is None else int(boot_index)
+        return any(item.get("boot_index") == target_boot for item in self._queued)
+
+    def pending_count(self, boot_index=None):
+        """Return count of undelivered or response-awaiting frames for ``boot_index``."""
+        target_boot = self.boot_index if boot_index is None else int(boot_index)
+        return sum(
+            1
+            for item in self._queued
+            if item.get("boot_index") == target_boot
+            and not self._item_complete(item)
+        )
+
+    def has_pending(self, boot_index=None):
+        """Return whether ``boot_index`` still has incomplete stimulus frames."""
+        return self.pending_count(boot_index) > 0
+
+    def is_complete_for_boot(self, boot_index=None):
+        """Return True once all frames queued for ``boot_index`` have completed."""
+        if self._delivery_hold_depth or self._reset_pending:
+            return False
+        target_boot = self.boot_index if boot_index is None else int(boot_index)
+        return self.has_items_for_boot(target_boot) and self.pending_count(target_boot) == 0
+
+    def event_count(self, boot_index=None):
+        """Return total recorded stimulus events (optionally filtered by boot)."""
+        if boot_index is None:
+            return len(self._events)
+        target_boot = int(boot_index)
+        return sum(1 for event in self._events if event.get("boot_index") == target_boot)
+
+    def _maybe_notify_boot_complete(self, boot_index, trigger_event=None):
+        observer = self._completion_observer
+        if observer is None or not callable(observer):
+            return
+        if not self.is_complete_for_boot(boot_index):
+            return
+        marker = (int(boot_index), len(self._events))
+        if marker == self._last_completion_marker:
+            return
+        self._last_completion_marker = marker
+        event_copy = dict(trigger_event) if isinstance(trigger_event, dict) else None
+        observer(int(boot_index), event_copy)
 
     @property
     def wall_time_s(self):
@@ -284,6 +349,9 @@ class StimulusAPI:
             "handoff": normalized_handoff,
         }
         self._queued.append(item)
+        queue_observer = self._queue_observer
+        if queue_observer is not None and callable(queue_observer):
+            queue_observer(int(target_boot), int(frame_id))
         if not symbol and target_boot == self.boot_index:
             self.pump(None)
         self._refresh_idle_hooks()
@@ -344,12 +412,17 @@ class StimulusAPI:
         """Cancel undelivered frames without clearing boot-tree history."""
         selected_boot = None if boot_index is None else int(boot_index)
         cancelled = []
+        affected_boots = set()
         for item in self._queued:
             if selected_boot is not None and item.get("boot_index") != selected_boot:
                 continue
             if self._cancel_item(item, reason):
                 cancelled.append(int(item["id"]))
+                affected_boots.add(int(item["boot_index"]))
         self._refresh_idle_hooks()
+        last_event = self._events[-1] if self._events else None
+        for b_idx in sorted(affected_boots):
+            self._maybe_notify_boot_complete(b_idx, last_event)
         return cancelled
 
     def _notify_boot(self):
@@ -494,6 +567,9 @@ class StimulusAPI:
             self._deliver(item)
             self._reset_next_frame_tracking(item)
             self._refresh_idle_hooks()
+            if self._item_complete(item):
+                last_event = self._events[-1] if self._events else None
+                self._maybe_notify_boot_complete(current_boot, last_event)
             return int(item["id"])
         scheduler_gate = item.get("scheduler_gate")
         if scheduler_gate is not None:
@@ -546,6 +622,9 @@ class StimulusAPI:
         self._deliver(item)
         self._reset_next_frame_tracking(item)
         self._refresh_idle_hooks()
+        if self._item_complete(item):
+            last_event = self._events[-1] if self._events else None
+            self._maybe_notify_boot_complete(current_boot, last_event)
         return int(item["id"])
 
     def _deliver(self, item, handoff=None):
@@ -554,9 +633,8 @@ class StimulusAPI:
         frame = _frame_bytes(source() if callable(source) else source)
         if peripheral is None:
             raise StimulusError("stimulus peripheral was not found")
-        if callable(peripheral):
-            peripheral(frame)
-        else:
+        writer = None
+        if not callable(peripheral):
             writer = next(
                 (
                     getattr(peripheral, method)
@@ -570,9 +648,6 @@ class StimulusAPI:
                     "stimulus peripheral must be callable or expose WriteChar, "
                     "ReceiveByte, or InjectByte"
                 )
-            for value in bytearray(frame):
-                writer(value)
-        item["delivered"] = True
         event = {
             "id": int(item["id"]),
             "label": item.get("label"),
@@ -593,7 +668,19 @@ class StimulusAPI:
         }
         if handoff is not None:
             event["handoff"] = str(handoff)
+        item["delivered"] = True
+        event_index = len(self._events)
         self._events.append(event)
+        try:
+            if callable(peripheral):
+                peripheral(frame)
+            else:
+                for value in bytearray(frame):
+                    writer(value)
+        except Exception:
+            item["delivered"] = False
+            del self._events[event_index:]
+            raise
 
     def _response_handoff(self, completed_item):
         """Deliver the next eligible response-handoff frame in this FIFO."""
@@ -685,6 +772,8 @@ class StimulusAPI:
         while self.pump(None) is not None:
             pass
         self._refresh_idle_hooks()
+        last_event = self._events[-1] if self._events else None
+        self._maybe_notify_boot_complete(current_boot, last_event)
         return matched
 
     def before_machine_reset(self):
@@ -769,6 +858,7 @@ class StimulusAPI:
         self._wall_time_s = 0.0
         self._timing_depth = 0
         self._timing_started = 0.0
+        self._last_completion_marker = None
 
     def report(self, boot_index=None):
         events = self._events
@@ -801,6 +891,7 @@ class StimulusAPI:
             "pending_reset_kind": self._pending_reset_kind,
             "delivery_hold_depth": int(self._delivery_hold_depth),
             "reported_event_count": int(self._reported_event_count),
+            "last_completion_marker": self._last_completion_marker,
         }
 
     def restore_state(self, saved):
@@ -823,3 +914,4 @@ class StimulusAPI:
         self._pending_reset_kind = saved.get("pending_reset_kind")
         self._delivery_hold_depth = int(saved.get("delivery_hold_depth", 0))
         self._reported_event_count = int(saved.get("reported_event_count", 0))
+        self._last_completion_marker = saved.get("last_completion_marker")

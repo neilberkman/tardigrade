@@ -64,6 +64,15 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Optional `fault_sweep.stimulus_early_stop` (`off`, `slice`, `immediate` /
+  `true`, or `{mode, settle_s}`): defers premature success termination
+  (`pc_captured`, `vtor_captured`, `success_terminal`, `approved_image_running`)
+  across short `phase2_time_slice` windows while `stimulus` still has
+  undelivered frames or unmatched `response_predicate` entries for the current
+  boot, and in `immediate` mode halts the CPU mid-slice once the final queued
+  stimulus completes and `success_criteria` hold (re-enabling automatically if
+  a callback dynamically queues another frame), eliminating worst-case idle
+  tails on passing recovery and follow-up boots.
 - Warm-reset pre-first-read snapshot starts for follow-up boot cycles
   (`boot_cycles > 1`) under `state_search.snapshot_start` (enabled by default
   via `followup_cycles: true`, `scope: "cycle_0_and_followup"`, or set
