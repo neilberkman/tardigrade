@@ -177,6 +177,29 @@ def memory_check_failures(row: Dict[str, Any]) -> List[Dict[str, Any]]:
     return failures
 
 
+def cycle_memory_check_failures(row: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Failed memory checks, attributed to their boot cycle when available.
+
+    Older reports and single-boot results have no ``boot_cycles`` list.  Keep
+    their established top-level interpretation.  Multi-boot rows must not use
+    the top-level fields because the audit and standalone reproducer expose
+    different cycles there.
+    """
+    if "boot_cycles" not in row:
+        return memory_check_failures(row)
+    cycles = row["boot_cycles"]
+    if not isinstance(cycles, list):
+        raise ValueError("boot_cycles must be a list when present")
+
+    failures: List[Dict[str, Any]] = []
+    for index, cycle in enumerate(cycles):
+        if not isinstance(cycle, dict):
+            raise ValueError("boot_cycles[{}] must be a mapping".format(index))
+        for failure in memory_check_failures(cycle):
+            failures.append(dict(failure, boot_cycle=index))
+    return failures
+
+
 def _is_unspecific_memory_failure(failure: Dict[str, Any]) -> bool:
     return failure.get("kind") == KIND_MEMORY_CHECK and "index" not in failure and "address" not in failure
 
@@ -186,7 +209,7 @@ def recorded_failures(row: Dict[str, Any]) -> List[Dict[str, Any]]:
     return (
         invariant_failures(row.get("invariant_violations"))
         + semantic_failures(row)
-        + memory_check_failures(row)
+        + cycle_memory_check_failures(row)
     )
 
 
@@ -196,6 +219,8 @@ def describe_failure(failure: Dict[str, Any]) -> str:
         subject = "[{}] @ {}".format(failure.get("index"), failure.get("address"))
         if failure.get("image"):
             subject += " (image {})".format(failure["image"])
+        if failure.get("boot_cycle") is not None:
+            subject += " (boot cycle {})".format(failure["boot_cycle"])
     elif failure.get("kind") == KIND_STATE_RELATION:
         subject = str(failure.get("relation") or failure.get("check") or failure.get("name"))
     elif failure.get("kind") == KIND_INVARIANT:
@@ -347,7 +372,7 @@ def observed_failures(result: Dict[str, Any], config: Dict[str, Any], root: Path
         if enabled:
             result[field] = evaluated[field]
             failures += semantic_failures({field: evaluated[field]})
-    return failures + memory_check_failures(result)
+    return failures + cycle_memory_check_failures(result)
 
 
 def compare_failures(
@@ -394,10 +419,27 @@ def compare_failures(
     # A row that says only "one or more memory checks failed" is met by any
     # failed memory check, and accounts for all of them.
     unspecific = [item for item in missing if _is_unspecific_memory_failure(item)]
-    if unspecific and any(item.get("kind") == KIND_MEMORY_CHECK for item in unrecorded):
-        missing = [item for item in missing if not _is_unspecific_memory_failure(item)]
-        unrecorded = [item for item in unrecorded if item.get("kind") != KIND_MEMORY_CHECK]
-        recurred += unspecific
+    no_cycle = object()
+    for item in unspecific:
+        cycle = item.get("boot_cycle", no_cycle)
+        matching = [
+            other
+            for other in unrecorded
+            if other.get("kind") == KIND_MEMORY_CHECK
+            and other.get("boot_cycle", no_cycle) == cycle
+        ]
+        if not matching:
+            continue
+        missing.remove(item)
+        unrecorded = [
+            other
+            for other in unrecorded
+            if not (
+                other.get("kind") == KIND_MEMORY_CHECK
+                and other.get("boot_cycle", no_cycle) == cycle
+            )
+        ]
+        recurred.append(item)
     return {"recurred": recurred, "changed": changed, "missing": missing, "unrecorded": unrecorded}
 
 
@@ -440,18 +482,6 @@ def verify_bundle(bundle: Path, out=sys.stdout) -> int:
                         index, observed_cycle_outcome, expected_cycle_outcome
                     )
                 )
-            expected_cycle_memory = memory_check_failures(expected_cycle)
-            observed_cycle_memory = memory_check_failures(observed_cycle)
-            cycle_comparison = compare_failures(
-                expected_cycle_memory, observed_cycle_memory
-            )
-            if any(cycle_comparison[key] for key in ("changed", "missing", "unrecorded")):
-                problems.append(
-                    "boot cycle {} memory-check failures do not match the report".format(
-                        index
-                    )
-                )
-
     observed = observed_failures(result, config, bundle / CHECKS_DIR_NAME)
     comparison = compare_failures(expected, observed)
     if comparison["changed"]:
