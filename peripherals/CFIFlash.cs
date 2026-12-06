@@ -148,6 +148,18 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
 
         public PersistentReadObserver ReadObserver => readObserver;
         private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+        public PersistentReadSetTracker ReadSetTracker => readSetTracker;
+        private readonly PersistentReadSetTracker readSetTracker = new PersistentReadSetTracker();
+
+        public void BeginReadSetTracking(ICPU cpu = null)
+        {
+            readSetTracker.Begin(size);
+        }
+
+        public void StopReadSetTracking(ICPU cpu = null)
+        {
+            readSetTracker.Stop();
+        }
 
         public void BeginFirstReadObservation(ICPU cpu = null)
         {
@@ -175,7 +187,9 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
 
         private void ObserveCpuRead(long offset, int width)
         {
-            if(!readObserver.Enabled || readObserver.Observed)
+            var wantFirstRead = readObserver.Enabled && !readObserver.Observed;
+            var wantReadSet = readSetTracker.Enabled && readSetTracker.Complete;
+            if(!wantFirstRead && !wantReadSet)
             {
                 return;
             }
@@ -198,16 +212,23 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
             {
                 return;
             }
-            ulong pc = 0;
-            try
+            if(wantReadSet)
             {
-                pc = cpu.PC.RawValue;
+                readSetTracker.RecordRead(offset, width);
             }
-            catch
+            if(wantFirstRead)
             {
+                ulong pc = 0;
+                try
+                {
+                    pc = cpu.PC.RawValue;
+                }
+                catch
+                {
+                }
+                var busAddr = (ulong)(FlashBaseAddress + offset);
+                readObserver.Record(offset, busAddr, width, pc, "read", cpu);
             }
-            var busAddr = (ulong)(FlashBaseAddress + offset);
-            readObserver.Record(offset, busAddr, width, pc, "read", cpu);
         }
 
         public byte[] ReadBytes(long offset, int count, IPeripheral context = null)
@@ -472,6 +493,10 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
             // NOR flash: can only clear bits (AND with existing data)
             if (offset >= 0 && offset + 3 < size)
             {
+                if (readSetTracker.Enabled && readSetTracker.Complete)
+                {
+                    readSetTracker.RecordWrite(offset, 4, true);
+                }
                 flash[offset] &= (byte)(value & 0xFF);
                 flash[offset + 1] &= (byte)((value >> 8) & 0xFF);
                 flash[offset + 2] &= (byte)((value >> 16) & 0xFF);
@@ -539,12 +564,20 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
 
             if(worn)
             {
+                if (readSetTracker.Enabled && readSetTracker.Complete)
+                {
+                    readSetTracker.RecordWrite(sectorStart, length, false);
+                }
                 var data = Wear.ErasedBytes(sectorStart, length, 0xFF);
                 Array.Copy(data, 0, flash, sectorStart, length);
                 wearStatus |= 1 << 5;
             }
             else
             {
+                if (readSetTracker.Enabled && readSetTracker.Complete)
+                {
+                    readSetTracker.RecordWrite(sectorStart, length, false);
+                }
                 for (long i = sectorStart; i < sectorStart + sectorSize && i < size; i++)
                     flash[i] = 0xFF;
             }

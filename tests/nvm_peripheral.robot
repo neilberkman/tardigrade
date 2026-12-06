@@ -446,3 +446,94 @@ MappedMRAMTracker First Persistent Read Observer Captures Read And Detaches Hook
     ${hook_after}=     Read Normalized Bool    mramTracker MemoryAccessHookInstalled
     Should Be Equal As Strings    ${hook_after}    false
     Execute Command    python "monitor.Machine['sysbus.mramTracker'].StopFirstReadObservation()"
+
+NVMemory Read Set Tracker Captures Exact Spans And Ignores Tooling
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/NVMemoryController.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${CURDIR}/../platforms/cortex_m0_mram.repl
+    Execute Command    mram ProgramAddressBase 0x10100000
+    Execute Command    sysbus WriteDoubleWord 0x10100004 0x11111111
+    Execute Command    sysbus WriteDoubleWord 0x10100020 0x22222222
+    Execute Command    sysbus WriteDoubleWord 0x10100100 0x33333333
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x10000000, 0x20002000); b.WriteDoubleWord(0x10000004, 0x10000041); b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x10000041)"
+    # ROM program at 0x40:
+    #   ldr r0, [pc, #16] -> 0x10100004; ldr r1, [r0]
+    #   ldr r0, [pc, #16] -> 0x10100020; ldr r2, [r0]
+    #   ldr r0, [pc, #16] -> 0x10100040; str r1, [r0]; str r2, [r0, #4]
+    #   b .
+    # Offsets: 0x40:4804(pc+20=0x58), 0x42:6801, 0x44:4804(pc+20=0x5C), 0x46:6802,
+    #          0x48:4804(pc+20=0x60), 0x4A:6001, 0x4C:6042, 0x4E:E7FE
+    # Wait: 0x40: aligned pc=0x44, +0x14=0x58 (imm8=5 -> 0x4805); 0x44: aligned pc=0x48, +0x14=0x5C (0x4805); 0x48: aligned pc=0x4C, +0x14=0x60 (0x4805).
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4805),(0x42,0x6801),(0x44,0x4805),(0x46,0x6802),(0x48,0x4805),(0x4A,0x6001),(0x4C,0x6042),(0x4E,0xE7FE),(0x58,0x0004),(0x5A,0x1010),(0x5C,0x0020),(0x5E,0x1010),(0x60,0x0040),(0x62,0x1010)]; [b.WriteWord(0x10000000+o, v) for o,v in code]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    cpu SP 0x20002000
+    Execute Command    cpu PC 0x10000041
+    Execute Command    python "m=monitor.Machine['sysbus.mram']; c=monitor.Machine['sysbus.cpu']; m.BeginReadSetTracking(c)"
+    # Tooling read at 0x10100100 must NOT be recorded in read set.
+    Execute Command    sysbus ReadDoubleWord 0x10100100
+    Execute Command    emulation RunFor "0.005"
+    Execute Command    python "m=monitor.Machine['sysbus.mram']; c=monitor.Machine['sysbus.cpu']; m.StopReadSetTracking(c)"
+    ${complete}=       Execute Command    python "print(str(monitor.Machine['sysbus.mram'].ReadSetTracker.Complete).lower())"
+    ${complete}=       Strip String    ${complete}
+    Should Be Equal As Strings    ${complete}    true
+    ${read_spans}=     Execute Command    python "print('|'.join(monitor.Machine['sysbus.mram'].ReadSetTracker.ReadSpansToString().strip().splitlines()))"
+    ${read_spans}=     Strip String    ${read_spans}
+    # Default TrackPartialUnitSiblingReads=true marks unwritten sibling bytes of the 8-byte word as read (first 4B write leaves 68..71, second leaves 64..67).
+    Should Be Equal As Strings    ${read_spans}    4:4|32:4|64:8
+    ${write_spans}=    Execute Command    python "print('|'.join(monitor.Machine['sysbus.mram'].ReadSetTracker.WriteSpansToString().strip().splitlines()))"
+    ${write_spans}=    Strip String    ${write_spans}
+    Should Be Equal As Strings    ${write_spans}    64:8
+    # With TrackPartialUnitSiblingReads=false (terminal generation), overwritten words are not added to read spans at all.
+    Execute Command    cpu Reset
+    Execute Command    cpu SP 0x20002000
+    Execute Command    cpu PC 0x10000041
+    Execute Command    python "m=monitor.Machine['sysbus.mram']; c=monitor.Machine['sysbus.cpu']; m.BeginReadSetTracking(c); m.ReadSetTracker.TrackPartialUnitSiblingReads = False"
+    Execute Command    emulation RunFor "0.005"
+    Execute Command    python "m=monitor.Machine['sysbus.mram']; c=monitor.Machine['sysbus.cpu']; m.StopReadSetTracking(c)"
+    ${term_reads}=     Execute Command    python "print('|'.join(monitor.Machine['sysbus.mram'].ReadSetTracker.ReadSpansToString().strip().splitlines()))"
+    ${term_reads}=     Strip String    ${term_reads}
+    Should Be Equal As Strings    ${term_reads}    4:4|32:4
+    ${term_writes}=    Execute Command    python "print('|'.join(monitor.Machine['sysbus.mram'].ReadSetTracker.WriteSpansToString().strip().splitlines()))"
+    ${term_writes}=    Strip String    ${term_writes}
+    Should Be Equal As Strings    ${term_writes}    64:8
+
+MappedMRAMTracker Read Set Tracker Captures Data Reads And Refuses XIP
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/MappedMRAMTracker.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${CURDIR}/../platforms/cortex_m0_self_update.repl
+    Execute Command    mramTracker ProgramAddressBase 0x10100000
+    Execute Command    mramTracker TrackingStartAddress 0x10009999
+    Execute Command    sysbus WriteDoubleWord 0x10100008 0x12345678
+    Execute Command    sysbus WriteDoubleWord 0x10100010 0x87654321
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x00000041)"
+    # ROM program at 0x40: read 0x10100008 and 0x10100010, then spin.
+    # 0x40: aligned=0x44, +0x0C=0x50 (4803); 0x44: aligned=0x48, +0x0C=0x54 (4803)
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4803),(0x42,0x6801),(0x44,0x4803),(0x46,0x6802),(0x48,0xE7FE),(0x50,0x0008),(0x52,0x1010),(0x54,0x0010),(0x56,0x1010)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    cpu SP 0x20002000
+    Execute Command    cpu PC 0x00000041
+    Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; t.BeginReadSetTracking(c)"
+    Execute Command    emulation RunFor "0.005"
+    Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; t.StopReadSetTracking(c)"
+    ${complete}=       Execute Command    python "print(str(monitor.Machine['sysbus.mramTracker'].ReadSetTracker.Complete).lower())"
+    ${complete}=       Strip String    ${complete}
+    Should Be Equal As Strings    ${complete}    true
+    ${read_spans}=     Execute Command    python "print('|'.join(monitor.Machine['sysbus.mramTracker'].ReadSetTracker.ReadSpansToString().strip().splitlines()))"
+    ${read_spans}=     Strip String    ${read_spans}
+    Should Be Equal As Strings    ${read_spans}    8:4|16:4
+    # Now place PC inside BackingMemory (XIP): tracker must mark incomplete with mapped_memory_xip_unobserved.
+    Execute Command    python "monitor.Machine.SystemBus.WriteWord(0x10100040, 0xE7FE)"
+    Execute Command    cpu PC 0x10100041
+    Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; t.BeginReadSetTracking(c)"
+    Execute Command    emulation RunFor "0.002"
+    Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; t.StopReadSetTracking(c)"
+    ${xip_complete}=   Execute Command    python "print(str(monitor.Machine['sysbus.mramTracker'].ReadSetTracker.Complete).lower())"
+    ${xip_complete}=   Strip String    ${xip_complete}
+    Should Be Equal As Strings    ${xip_complete}    false
+    ${xip_reason}=     Execute Command    python "print(monitor.Machine['sysbus.mramTracker'].ReadSetTracker.IncompleteReason)"
+    ${xip_reason}=     Strip String    ${xip_reason}
+    Should Be Equal As Strings    ${xip_reason}    mapped_memory_xip_unobserved
