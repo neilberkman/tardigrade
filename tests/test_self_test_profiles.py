@@ -23,8 +23,10 @@ from self_test import (
     build_detailed_result,
     check_verdict,
     discover_profiles,
+    load_ci_shard_profile_names,
     load_self_test_profile_names,
     load_runtime_manifest,
+    partition_profiles_by_name,
     partition_profiles_by_estimated_cost,
     partition_profiles_round_robin,
     run_audit,
@@ -255,6 +257,51 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
             max(weighted_costs) - min(weighted_costs),
             default_cost_s,
         )
+
+    def test_ci_shards_partition_profiles_exactly_once(self):
+        profiles = discover_profiles(ROOT)
+        shard_profile_names = load_ci_shard_profile_names(ROOT)
+        self.assertIsNotNone(shard_profile_names)
+        self.assertEqual(len(shard_profile_names), 5)
+        shards = partition_profiles_by_name(profiles, shard_profile_names)
+
+        flattened = [profile for shard in shards for profile in shard]
+        self.assertCountEqual(flattened, profiles)
+        self.assertEqual(len(flattened), len(profiles))
+        self.assertEqual(
+            shards,
+            partition_profiles_by_name(profiles, shard_profile_names),
+        )
+        default_cost_s, profile_costs = load_runtime_manifest(ROOT)
+        estimated_costs = shard_costs_s(shards, profile_costs, default_cost_s)
+        self.assertLessEqual(max(estimated_costs) - min(estimated_costs), default_cost_s)
+
+    def test_ci_shard_manifest_rejects_duplicates_and_omissions(self):
+        cases = (
+            (
+                [["one.yaml"], ["one.yaml", "two.yaml"]],
+                "contains duplicate one.yaml",
+            ),
+            (
+                [["one.yaml"]],
+                "must partition self_test_profiles exactly",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            manifest_path = Path(td) / "runtime_manifest.json"
+            for ci_shards, message in cases:
+                with self.subTest(ci_shards=ci_shards):
+                    manifest_path.write_text(
+                        json.dumps(
+                            {
+                                "self_test_profiles": ["one.yaml", "two.yaml"],
+                                "ci_shards": ci_shards,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaisesRegex(ValueError, message):
+                        load_ci_shard_profile_names(ROOT, str(manifest_path))
 
     def test_weighted_ci_shards_leave_headroom_for_timeout(self):
         profiles = discover_profiles(ROOT)
