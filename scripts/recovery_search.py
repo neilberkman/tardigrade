@@ -1513,8 +1513,11 @@ class RecoveryStateExplorer(object):
             else float(corpus_replay_max_wall_time_s)
         )
         self._corpus_replayed = False
+        self._corpus_replay_active = False
+        self._corpus_replay_needs_trace = True
         self._chain_corpus_write = None
         self._corpus_prior_states_booted = 0
+        self._determinism_verified = bool(determinism_verified is True)
         if isinstance(read_set_reuse, dict):
             self._read_set_requested = bool(read_set_reuse.get("enabled", True))
             self.read_set_verify_every = max(
@@ -1712,17 +1715,23 @@ class RecoveryStateExplorer(object):
             ),
         }, {"kind": kind, "index_hint": operation_index}
 
-    def _corpus_boot(self, state, chain, operation):
+    def set_determinism_verified(self, verified):
+        """Record whether determinism preflight passed for this search."""
+        self._determinism_verified = bool(verified)
+
+    def _corpus_boot(self, state, chain, operation, needs_trace=True):
         """Boot one replay step without consulting computed verdict caches."""
         generation = len(chain)
         self.budget.booted += 1
         self._corpus_replay_active = True
+        self._corpus_replay_needs_trace = bool(needs_trace)
         try:
             booted = self.budget.measure(
                 "boot", self.boot_state, state, chain, generation
             )
         finally:
             self._corpus_replay_active = False
+            self._corpus_replay_needs_trace = True
         if len(booted) == 2:
             result, operations = booted
             trace_base_state = state
@@ -1776,6 +1785,7 @@ class RecoveryStateExplorer(object):
             "entries_not_found": 0,
             "entries_deferred": 0,
             "replay_boots": 0,
+            "prefix_boots_reused": 0,
             "exploration_boots": 0,
             "replay_elapsed_s": 0.0,
             "records": [],
@@ -1783,6 +1793,23 @@ class RecoveryStateExplorer(object):
         started = self.budget.clock()
         replay_boots_before = self.budget.booted
         records = self.summary["corpus"]["records"]
+        prefix_dedup_enabled = bool(self._determinism_verified)
+        prefix_cache = {}
+        prefix_boots_reused = 0
+        # Identify proper prefixes shared with deeper entries in the replay
+        # window so a shorter entry booted before a longer entry captures the
+        # recovery trace once instead of forcing a second boot.
+        deeper_key_prefixes = set()
+        deeper_point_prefixes = set()
+        if prefix_dedup_enabled:
+            window = self.corpus_entries[:self.corpus_replay_max_entries]
+            for planned_entry in window:
+                p_keys = planned_entry.get("keys") or ()
+                for depth in range(1, len(p_keys)):
+                    deeper_key_prefixes.add(chain_entry_id(p_keys[:depth]))
+                p_points = planned_entry.get("point_ids") or ()
+                for depth in range(1, len(p_points)):
+                    deeper_point_prefixes.add(tuple(p_points[:depth]))
 
         def defer_entries(entries, reason):
             for deferred in entries:
@@ -1854,6 +1881,50 @@ class RecoveryStateExplorer(object):
                     program_unit=self.program_unit,
                 )
                 chain = chain + (format_cut(operation, self.flash_base),)
+                is_final_cut = (cut_index + 1 == expected_cuts)
+                generation = cut_index + 1
+                configured_prefix = (entry.get("keys") or ())[:cut_index + 1]
+                prefix_id = chain_entry_id(
+                    configured_prefix or record["resolved_keys"]
+                )
+                point_prefix = tuple((entry.get("point_ids") or ())[:cut_index + 1])
+                shared_deeper = bool(
+                    prefix_dedup_enabled
+                    and (
+                        prefix_id in deeper_key_prefixes
+                        or (point_prefix and point_prefix in deeper_point_prefixes)
+                    )
+                )
+                if not is_final_cut or shared_deeper:
+                    needs_trace = True
+                elif self.replay_only or not self._reuse_corpus_states:
+                    needs_trace = False
+                elif self.order == "best_first":
+                    needs_trace = True
+                else:
+                    needs_trace = generation < self.max_cuts
+                prefix_key = None
+                if prefix_dedup_enabled:
+                    prefix_key = (
+                        candidate.identity_hex(),
+                        tuple(
+                            (
+                                str(c.get("operation", "")),
+                                int(c.get("operation_index", 0)),
+                                int(c.get("trace_sequence", 0)),
+                                str(c.get("address", "")),
+                            )
+                            for c in chain
+                        ),
+                    )
+                if prefix_dedup_enabled and not is_final_cut:
+                    cached = prefix_cache.get(prefix_key)
+                    if cached is not None and (not needs_trace or cached["has_trace"]):
+                        final_result = cached["result"]
+                        operations = cached["operations"]
+                        trace_base = cached["trace_base"]
+                        prefix_boots_reused += 1
+                        continue
                 if self.corpus_replay_max_wall_time_s is not None:
                     elapsed_s = self.budget.clock() - started
                     if not self.budget.work_fits("boot", self.corpus_replay_max_wall_time_s - elapsed_s):
@@ -1861,20 +1932,27 @@ class RecoveryStateExplorer(object):
                         self.summary["corpus"]["entries_deferred"] += 1
                         break
                 final_result, operations, trace_base = self._corpus_boot(
-                    candidate, chain, operation
+                    candidate, chain, operation, needs_trace=needs_trace
                 )
+                if prefix_dedup_enabled and prefix_key is not None:
+                    prev_cached = prefix_cache.get(prefix_key)
+                    if prev_cached is None or (
+                        needs_trace and not prev_cached["has_trace"]
+                    ):
+                        prefix_cache[prefix_key] = {
+                            "result": final_result,
+                            "operations": operations,
+                            "trace_base": trace_base,
+                            "has_trace": bool(needs_trace),
+                        }
                 # Every physical replay boot carries its configured prefix
                 # identity and accumulated resolution evidence. Without this,
                 # intermediate rows look like live exploration and can
                 # incorrectly use positional matching.
                 prefix_resolutions = copy.deepcopy(record["resolutions"])
-                prefix_keys = copy.deepcopy(record["resolved_keys"])
-                configured_prefix = (entry.get("keys") or ())[:cut_index + 1]
                 final_result["corpus_replay"] = {
                     "entry_id": record["entry_id"],
-                    "prefix_entry_id": chain_entry_id(
-                        configured_prefix or prefix_keys
-                    ),
+                    "prefix_entry_id": prefix_id,
                     "final": False,
                     "previous_outcome": entry.get("last_outcome"),
                     "previous_signature": copy.deepcopy(entry.get("signature")),
@@ -1917,6 +1995,7 @@ class RecoveryStateExplorer(object):
                 break
         replay_boots = self.budget.booted - replay_boots_before
         self.summary["corpus"]["replay_boots"] = replay_boots
+        self.summary["corpus"]["prefix_boots_reused"] = prefix_boots_reused
         replay_elapsed = max(0.0, self.budget.clock() - started)
         self.summary["corpus"]["replay_elapsed_s"] = round(replay_elapsed, 3)
         # Exploration has an independent count budget. Replayed boots remain
@@ -2134,6 +2213,7 @@ class RecoveryStateExplorer(object):
             self._read_set_refused_reason = None
             return False
         if determinism_verified is not None:
+            self._determinism_verified = bool(determinism_verified)
             self._read_set_determinism_verified = bool(determinism_verified)
         if read_tracking_complete is not None:
             self._read_set_tracking_complete = bool(read_tracking_complete)
