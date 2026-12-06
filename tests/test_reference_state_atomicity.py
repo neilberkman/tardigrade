@@ -2503,3 +2503,215 @@ def test_recovered_first_boot_fault_skips_transient_untouched_extra_leaves() -> 
         "config.target_err"
     ]
     assert "after_repeat" not in rewritten.value.details
+
+
+def _check_control_cycles(before, cycles, config):
+    after = cycles[-1]["semantic_state"]
+    result_dict = {
+        "semantic_state": after,
+        "boot_cycles": cycles,
+        "update_sequence": {"phase_records": [
+            {
+                "phase_name": "prepare",
+                "fault_injection": False,
+                "semantic_state": before,
+            },
+            {
+                "phase_name": "operation",
+                "fault_injection": True,
+                "semantic_state": after,
+            },
+        ]},
+    }
+    check_reference_state_atomicity(
+        _control_result(after),
+        invariant_config={"reference_state_atomicity": config},
+        result_dict=result_dict,
+        boot_cycles=cycles,
+    )
+
+
+def test_multi_cycle_control_rejects_torn_or_unexpected_earlier_cycle() -> None:
+    before = {"device": {"serial": "OLD-1", "token": "AAA"}, "untouched": 7}
+    after = {"device": {"serial": "NEW-2", "token": "BBB"}, "untouched": 7}
+    config = {"must_change": ["device.serial", "device.token"]}
+
+    # Coherent all-before or all-after on cycle 0 passes.
+    for cycle0 in (before, after):
+        _check_control_cycles(
+            before,
+            [
+                {"cycle": 0, "boot_outcome": "success", "semantic_state": cycle0},
+                {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+            ],
+            config,
+        )
+
+    # 1. Torn multi-field write on control cycle 0 fails closed.
+    mixed = {"device": {"serial": "NEW-2", "token": "AAA"}, "untouched": 7}
+    with pytest.raises(ValueError, match="control boot cycle 0 observed mixed changed paths"):
+        _check_control_cycles(
+            before,
+            [
+                {"cycle": 0, "boot_outcome": "success", "semantic_state": mixed},
+                {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+            ],
+            config,
+        )
+
+    # Unexpected intermediate value on a changed path also fails closed.
+    bogus = {"device": {"serial": "CORRUPT", "token": "BBB"}, "untouched": 7}
+    with pytest.raises(ValueError, match="control boot cycle 0 changed path 'device.serial'"):
+        _check_control_cycles(
+            before,
+            [
+                {"cycle": 0, "boot_outcome": "success", "semantic_state": bogus},
+                {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+            ],
+            config,
+        )
+
+
+def test_multi_cycle_control_enforces_per_cycle_append_once_progression() -> None:
+    before = {"queue": {"items": ["hdr", "a"]}}
+    cycle0_ok = {"queue": {"items": ["hdr", "a", "b"]}}
+    after = {"queue": {"items": ["hdr", "a", "b", "b"]}}
+    config = {"repeat": {"queue.items": "append_once"}}
+
+    _check_control_cycles(
+        before,
+        [
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": cycle0_ok},
+            {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+        ],
+        config,
+    )
+
+    for bad_cycle0 in (
+        {"queue": {"items": ["hdr", "a"]}},
+        {"queue": {"items": "unreadable"}},
+        {"queue": {"items": ["hdr", "a", "b", "b"]}},
+    ):
+        with pytest.raises(ValueError, match="control boot cycle 0 append_once path 'queue.items'"):
+            _check_control_cycles(
+                before,
+                [
+                    {"cycle": 0, "boot_outcome": "success", "semantic_state": bad_cycle0},
+                    {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+                ],
+                config,
+            )
+
+
+def test_multi_cycle_control_rejects_earlier_cycle_untouched_extra_forbidden_and_verify_only() -> None:
+    before = {
+        "device": {"serial": "OLD-1"},
+        "untouched": {"value": 7},
+        "store": {"payload": "old", "valid": True},
+    }
+    after = {
+        "device": {"serial": "NEW-2"},
+        "untouched": {"value": 7},
+        "store": {"payload": "new", "valid": True},
+    }
+    config = {
+        "must_change": ["device.serial"],
+        "verify_only": {"store.payload": {"check": "store.valid", "valid_values": [True]}},
+        "forbidden_reference_paths": ["diag.*_err"],
+    }
+
+    # Valid cycle 0 (even with different verify_only content while valid=True) passes.
+    _check_control_cycles(
+        before,
+        [
+            {
+                "cycle": 0,
+                "boot_outcome": "success",
+                "semantic_state": {
+                    "device": {"serial": "NEW-2"},
+                    "untouched": {"value": 7},
+                    "store": {"payload": "mid", "valid": True},
+                },
+            },
+            {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+        ],
+        config,
+    )
+
+    # Dropped untouched leaf on cycle 0 fails closed.
+    dropped_untouched = {
+        "device": {"serial": "NEW-2"},
+        "untouched": {},
+        "store": {"payload": "new", "valid": True},
+    }
+    with pytest.raises(ValueError, match="untouched.value"):
+        _check_control_cycles(
+            before,
+            [
+                {"cycle": 0, "boot_outcome": "success", "semantic_state": dropped_untouched},
+                {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+            ],
+            config,
+        )
+
+    # Mutated untouched leaf on cycle 0 fails closed.
+    mutated_untouched = {
+        "device": {"serial": "NEW-2"},
+        "untouched": {"value": 99},
+        "store": {"payload": "new", "valid": True},
+    }
+    with pytest.raises(ValueError, match="control boot cycle 0 untouched path 'untouched.value'"):
+        _check_control_cycles(
+            before,
+            [
+                {"cycle": 0, "boot_outcome": "success", "semantic_state": mutated_untouched},
+                {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+            ],
+            config,
+        )
+
+    # Unexpected extra leaf on cycle 0 fails closed.
+    extra_leaf = {
+        **after,
+        "orphan": {"note": "bad"},
+    }
+    with pytest.raises(ValueError, match="control boot cycle 0 observed unexpected leaf 'orphan.note'"):
+        _check_control_cycles(
+            before,
+            [
+                {"cycle": 0, "boot_outcome": "success", "semantic_state": extra_leaf},
+                {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+            ],
+            config,
+        )
+
+    # Forbidden reference path on cycle 0 fails closed.
+    forbidden_leaf = {
+        **after,
+        "diag": {"read_err": False},
+    }
+    with pytest.raises(ValueError, match="forbidden reference path"):
+        _check_control_cycles(
+            before,
+            [
+                {"cycle": 0, "boot_outcome": "success", "semantic_state": forbidden_leaf},
+                {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+            ],
+            config,
+        )
+
+    # Failed verify_only check on cycle 0 fails closed.
+    bad_verify = {
+        "device": {"serial": "NEW-2"},
+        "untouched": {"value": 7},
+        "store": {"payload": "torn", "valid": False},
+    }
+    with pytest.raises(ValueError, match="control boot cycle 0 verify_only check 'store.valid'"):
+        _check_control_cycles(
+            before,
+            [
+                {"cycle": 0, "boot_outcome": "success", "semantic_state": bad_verify},
+                {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+            ],
+            config,
+        )

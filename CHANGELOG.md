@@ -390,6 +390,12 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- `reference_state_atomicity` now validates every earlier boot cycle
+  (`boot_cycles[:-1]`) on multi-cycle control rows for untouched preservation,
+  unexpected or `forbidden_reference_paths` leaves, `verify_only` integrity,
+  coherent non-append changed paths (all `before` or all `after`), and
+  per-cycle `append_once` progression (`before + delta * (k + 1)`), failing
+  closed instead of returning after checking only the final control cycle.
 - `reference_state_atomicity` with `first_boot_fault.skip_untouched: true` now
   skips transient cycle-0 extra leaves classified as `untouched` on recovered
   faulting boots (recording `phase = "skipped_fault_cycle"`), while continuing
