@@ -236,6 +236,9 @@ def _merge_worker_snapshot_summaries(
     ver_pass = sum(int(s.get("verifications_passed", 0) or 0) for s in active_list)
     ver_fail = sum(int(s.get("verifications_failed", 0) or 0) for s in active_list)
     capture_wall_s = sum(float(s.get("capture_wall_s", 0.0) or 0.0) for s in active_list)
+    verification_wall_s = sum(
+        float(s.get("verification_wall_s", 0.0) or 0.0) for s in active_list
+    )
     fallback_any = any(bool(s.get("fallback_to_cold")) for s in active_list)
     fallback_reason = next(
         (s.get("fallback_reason") for s in active_list if s.get("fallback_reason")),
@@ -278,6 +281,7 @@ def _merge_worker_snapshot_summaries(
         "verifications_passed": ver_pass,
         "verifications_failed": ver_fail,
         "capture_wall_s": round(capture_wall_s, 6),
+        "verification_wall_s": round(verification_wall_s, 6),
     }
     if first.get("observed_persistent_ranges"):
         merged["observed_persistent_ranges"] = copy.deepcopy(

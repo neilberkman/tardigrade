@@ -449,6 +449,11 @@ def _campaign_wall_time_breakdown(
         if isinstance(snapshot_start, Mapping)
         else 0.0
     )
+    snapshot_verification_s = (
+        (_optional_nonneg_float(snapshot_start.get("verification_wall_s")) or 0.0)
+        if isinstance(snapshot_start, Mapping)
+        else 0.0
+    )
 
     row_startup = boot_time_summary.get("session_startup")
     row_emu_start_s = (
@@ -482,7 +487,8 @@ def _campaign_wall_time_breakdown(
         + exploration_s
         + live_cross_checks_s
         + checkpoint_writes_s
-        + snapshot_capture_s,
+        + snapshot_capture_s
+        + snapshot_verification_s,
         6,
     )
 
@@ -518,6 +524,7 @@ def _campaign_wall_time_breakdown(
         "live_cross_checks_s": round(live_cross_checks_s, 6),
         "checkpoint_writes_s": round(checkpoint_writes_s, 6),
         "snapshot_capture_s": round(snapshot_capture_s, 6),
+        "snapshot_verification_s": round(snapshot_verification_s, 6),
         "report_and_other_s": report_and_other_s,
     }
 
@@ -678,6 +685,17 @@ def analyze_audit_report(report: Mapping[str, Any]) -> Dict[str, Any]:
                 row_bd, "runtime_sweep_results[{}].boot_time_breakdown".format(idx)
             )
     boot_time_summary = summarize_boot_time_breakdowns(rows)
+    snapshot_start_summary = search.get("snapshot_start")
+    if isinstance(snapshot_start_summary, Mapping) and snapshot_start_summary.get("requested"):
+        snap_cap_s = _optional_nonneg_float(snapshot_start_summary.get("capture_wall_s")) or 0.0
+        snap_ver_s = (
+            _optional_nonneg_float(snapshot_start_summary.get("verification_wall_s")) or 0.0
+        )
+        boot_time_summary["snapshot_overhead"] = {
+            "capture_wall_s": round(snap_cap_s, 6),
+            "verification_wall_s": round(snap_ver_s, 6),
+            "total_s": round(snap_cap_s + snap_ver_s, 6),
+        }
     cal_boot_bd = _calibration_boot_time_breakdown(report)
     if cal_boot_bd is not None:
         _validate_boot_time_breakdown_entry(cal_boot_bd, "calibration.boot_time_breakdown")

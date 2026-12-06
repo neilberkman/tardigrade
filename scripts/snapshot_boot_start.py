@@ -77,6 +77,7 @@ class SnapshotBootManager(object):
         self.verifications_passed = 0
         self.verifications_failed = 0
         self.capture_wall_s = 0.0
+        self.verification_wall_s = 0.0
 
     def should_use_snapshot(self, variant_key):
         if not self.requested or not self.active or self.fallback_to_cold:
@@ -131,6 +132,15 @@ class SnapshotBootManager(object):
         self.cold_boots += 1
         return self.cold_boots
 
+    def note_verification_wall(self, wall_s):
+        try:
+            delta = float(wall_s)
+        except (TypeError, ValueError):
+            delta = 0.0
+        if delta > 0.0:
+            self.verification_wall_s += delta
+        return self.verification_wall_s
+
     def should_verify_boot(self, snapshot_boot_ordinal):
         if self.verify_every <= 0:
             return False
@@ -146,9 +156,12 @@ class SnapshotBootManager(object):
         cold_final_state,
         check_operations=True,
         chain=None,
+        verification_wall_s=0.0,
     ):
         """Verify snapshot-started boot matches cold boot; fall back on mismatch."""
         self.verifications_run += 1
+        if verification_wall_s:
+            self.note_verification_wall(verification_wall_s)
         comparison = compare_read_set_verification(
             donor_result=cold_result,
             donor_operations=cold_operations,
@@ -233,6 +246,7 @@ class SnapshotBootManager(object):
             "verifications_passed": self.verifications_passed,
             "verifications_failed": self.verifications_failed,
             "capture_wall_s": round(self.capture_wall_s, 6),
+            "verification_wall_s": round(self.verification_wall_s, 6),
         }
         if self.observed_persistent_ranges:
             payload["observed_persistent_ranges"] = copy.deepcopy(

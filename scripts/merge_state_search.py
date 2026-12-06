@@ -1048,6 +1048,73 @@ def _merge_read_set_reuse_summaries(local_summaries, states, merged_summary):
     return merged
 
 
+def _merge_snapshot_start_summaries(local_summaries):
+    raw = [
+        s.get("snapshot_start")
+        for s in local_summaries
+        if isinstance(s.get("snapshot_start"), dict)
+        and s["snapshot_start"].get("requested")
+    ]
+    if not raw:
+        return None
+    first = copy.deepcopy(raw[0])
+    fallback_any = any(bool(s.get("fallback_to_cold")) for s in raw)
+    fallback_reason = next(
+        (s.get("fallback_reason") for s in raw if s.get("fallback_reason")),
+        None,
+    )
+    refused_reason = next(
+        (s.get("refused_reason") for s in raw if s.get("refused_reason")),
+        None,
+    )
+    earliest_read = next(
+        (s.get("earliest_read") for s in raw if s.get("earliest_read") is not None),
+        None,
+    )
+    snapshot_point = next(
+        (s.get("snapshot_point") for s in raw if s.get("snapshot_point") is not None),
+        None,
+    )
+    last_mismatch = next(
+        (s.get("last_mismatch") for s in raw if s.get("last_mismatch") is not None),
+        None,
+    )
+    merged = {
+        "requested": True,
+        "active": bool(any(bool(s.get("active")) for s in raw) and not fallback_any),
+        "mode": first.get("mode", "auto"),
+        "configured_address": first.get("configured_address"),
+        "fallback_to_cold": fallback_any,
+        "fallback_reason": fallback_reason,
+        "refused_reason": refused_reason,
+        "earliest_read": copy.deepcopy(earliest_read),
+        "snapshot_point": copy.deepcopy(snapshot_point),
+        "variants_captured": max(int(s.get("variants_captured", 0) or 0) for s in raw),
+        "variants_refused": max(int(s.get("variants_refused", 0) or 0) for s in raw),
+        "snapshot_boots": sum(int(s.get("snapshot_boots", 0) or 0) for s in raw),
+        "cold_boots": sum(int(s.get("cold_boots", 0) or 0) for s in raw),
+        "verify_every": int(first.get("verify_every", 10) or 10),
+        "verifications_run": sum(int(s.get("verifications_run", 0) or 0) for s in raw),
+        "verifications_passed": sum(int(s.get("verifications_passed", 0) or 0) for s in raw),
+        "verifications_failed": sum(int(s.get("verifications_failed", 0) or 0) for s in raw),
+        "capture_wall_s": round(
+            sum(float(s.get("capture_wall_s", 0.0) or 0.0) for s in raw), 6
+        ),
+        "verification_wall_s": round(
+            sum(float(s.get("verification_wall_s", 0.0) or 0.0) for s in raw), 6
+        ),
+    }
+    if first.get("observed_persistent_ranges"):
+        merged["observed_persistent_ranges"] = copy.deepcopy(
+            first["observed_persistent_ranges"]
+        )
+    if first.get("immutable_region_sha256"):
+        merged["immutable_region_sha256"] = str(first["immutable_region_sha256"])
+    if last_mismatch is not None:
+        merged["last_mismatch"] = copy.deepcopy(last_mismatch)
+    return merged
+
+
 def merge_reports(reports):
     reports, inputs = ordered_shards(reports)
     first = reports[0]
@@ -1085,6 +1152,9 @@ def merge_reports(reports):
     merged_read_set = _merge_read_set_reuse_summaries(local, states, summary)
     if merged_read_set is not None:
         summary["read_set_reuse"] = merged_read_set
+    merged_snapshot_start = _merge_snapshot_start_summaries(local)
+    if merged_snapshot_start is not None:
+        summary["snapshot_start"] = merged_snapshot_start
     if states:
         states[0]["recovery_state_search_summary"] = summary
     if any("is_control" in r for r in states):

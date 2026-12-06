@@ -27584,6 +27584,11 @@ def _overlay_persistent_state_on_loaded_machine(
     _clear_mram_uncorrectable_words()
     if state_marks:
         _restore_mram_uncorrectable_offsets(state_marks)
+    _pending_otp = globals().pop('_pending_recovery_otp_snapshot', None)
+    if _pending_otp is not None:
+        _otp_dev = b.get('otp')
+        if _otp_dev is not None and hasattr(_otp_dev, 'TestRestore'):
+            _otp_dev.TestRestore(_pending_otp)
 
 
 def _resolve_snapshot_start_address(raw_addr):
@@ -27742,9 +27747,109 @@ def _restore_pre_first_read_snapshot_state(
     }
 
 
+def _evaluate_snapshot_start_safety(sample_state):
+    """Gate snapshot_start on the same multi-region/OTP/multi-CPU/DMA checks as read-set reuse."""
+    fpr_target, fpr_obs, fpr_ok, fpr_err = _first_persistent_read_target()
+    if not fpr_ok or fpr_target is None or fpr_obs is None:
+        return False, str(fpr_err or 'backend_read_observation_unsupported')
+    type_name = type(fpr_target).__name__
+    try:
+        clr_type_name = (
+            str(fpr_target.GetType().Name)
+            if hasattr(fpr_target, 'GetType')
+            else type_name
+        )
+    except Exception:
+        clr_type_name = type_name
+    if 'SPINORFlash' in clr_type_name:
+        if getattr(fpr_target, 'Flash', None) is not None and 'MappedMemory' in str(
+            type(getattr(fpr_target, 'Flash', None))
+        ):
+            return False, 'spinor_mapped_backing_unobserved'
+    if 'MappedMRAMTracker' in clr_type_name:
+        if (
+            globals().get('flash_timing_active')
+            or globals().get('flash_timing_peripheral') is not None
+        ):
+            return False, 'memory_access_hook_conflict'
+        try:
+            mram_base = int(getattr(fpr_target, 'FlashBaseAddress', 0))
+            mram_size = int(getattr(fpr_target, 'Size', 0))
+            boot_entry_val = globals().get('bootloader_entry')
+            if boot_entry_val is None:
+                boot_entry_val = globals().get('boot_entry')
+            br_bounds = _parse_bootloader_region_bounds()
+            obs_spans, _obs_source = _resolve_declared_persistent_ranges(
+                mram_base, mram_size, include_state_search_ranges=True
+            )
+            check_spans = obs_spans if obs_spans else ((0, mram_size),)
+            if boot_entry_val is not None and _ranges_overlap_address(
+                mram_base, check_spans, boot_entry_val
+            ):
+                return False, 'mapped_memory_xip_unobserved'
+            if br_bounds is not None and _ranges_overlap_interval(
+                mram_base, check_spans, br_bounds[0], br_bounds[1]
+            ):
+                return False, 'mapped_memory_xip_unobserved'
+        except Exception:
+            pass
+    try:
+        cpus = list(bus.GetCPUs())
+    except Exception:
+        cpus = []
+    if len(cpus) > 1:
+        return False, 'multi_cpu_unobserved'
+    try:
+        machine_peripherals = _enumerate_machine_peripherals()
+    except Exception as exc:
+        return False, 'peripheral_enumeration_failed:{}'.format(exc)
+    for pname, periph in machine_peripherals:
+        try:
+            pt_full = (
+                str(periph.GetType().FullName)
+                if hasattr(periph, 'GetType')
+                else ''
+            )
+        except Exception:
+            continue
+        if any(tok in pt_full for tok in ('.DMA.', 'DMAController', 'STM32DMA', 'IDMA')):
+            return False, 'non_cpu_bus_master:{}'.format(pname)
+    if sample_state is not None:
+        for region_obj in sample_state.regions:
+            rname = region_obj.name
+            if rname != 'nvm':
+                return False, 'untracked_persistent_region:{}'.format(rname)
+        if sample_state.persistent_values:
+            return False, 'untracked_persistent_values'
+    if isinstance(backend, dict) and backend.get('otp') is not None:
+        return False, 'untracked_persistent_peripheral:otp'
+    active_nvm = getattr(fpr_target, 'Nvm', fpr_target)
+    for pname, periph in machine_peripherals:
+        if _same_peripheral(periph, fpr_target) or _same_peripheral(periph, active_nvm):
+            continue
+        alias_target = getattr(periph, 'AliasTarget', None)
+        if alias_target is not None and _same_peripheral(alias_target, active_nvm):
+            continue
+        try:
+            pt_name = str(periph.GetType().Name) if hasattr(periph, 'GetType') else ''
+        except Exception:
+            continue
+        if pt_name in ('OTPMemory', 'NVMemory', 'SPINORFlash', 'I2CEEPROM', 'CFIFlash'):
+            return False, 'untracked_persistent_peripheral:{}:{}'.format(pname, pt_name)
+    return True, None
+
+
 def _capture_pre_first_read_snapshot(variant_key, sample_state, chain, generation, snap_cfg):
     """Capture a machine snapshot immediately before the first persistent read."""
     capture_t0 = _time.time()
+    safety_ok, safety_err = _evaluate_snapshot_start_safety(sample_state)
+    if not safety_ok:
+        return {
+            'ok': False,
+            'refused_reason': str(safety_err or 'snapshot_safety_gate_refused'),
+            'earliest_read': None,
+            'capture_wall_s': max(0.0, _time.time() - capture_t0),
+        }
     fpr_target, fpr_obs, fpr_ok, fpr_err = _first_persistent_read_target()
     if not fpr_ok or fpr_target is None or fpr_obs is None:
         return {
@@ -29098,6 +29203,7 @@ def run_recovery_state_search():
         if snap_rec is not None:
             ordinal = snapshot_mgr.note_snapshot_boot()
             if snapshot_mgr.should_verify_boot(ordinal):
+                _snap_boot_t0 = _time.time()
                 snap_res, snap_ops, snap_base = _state_search_boot_state(
                     state,
                     chain,
@@ -29108,9 +29214,11 @@ def run_recovery_state_search():
                     capture_final_state=True,
                     snapshot_record=snap_rec,
                 )
+                _snap_boot_wall_s = max(0.0, _time.time() - _snap_boot_t0)
                 snap_obs = snap_res.get('_read_set_observation') or {}
                 snap_final = snap_obs.get('final_state')
                 begin_work('boot')
+                _cold_boot_t0 = _time.time()
                 cold_res, cold_ops, cold_base = _state_search_boot_state(
                     state,
                     chain,
@@ -29121,6 +29229,7 @@ def run_recovery_state_search():
                     capture_final_state=True,
                     snapshot_record=None,
                 )
+                _cold_boot_wall_s = max(0.0, _time.time() - _cold_boot_t0)
                 cold_obs = cold_res.get('_read_set_observation') or {}
                 cold_final = cold_obs.get('final_state')
                 capture_trace_now = _state_search_should_capture_trace(
@@ -29128,6 +29237,7 @@ def run_recovery_state_search():
                     corpus_replay=corpus_replay_active,
                     corpus_replay_needs_trace=corpus_needs_trace,
                 )
+                _cmp_t0 = _time.time()
                 verdict = snapshot_mgr.verify_against_cold_boot(
                     snapshot_result=snap_res,
                     snapshot_operations=snap_ops,
@@ -29138,7 +29248,9 @@ def run_recovery_state_search():
                     check_operations=capture_trace_now,
                     chain=chain,
                 )
+                _cmp_wall_s = max(0.0, _time.time() - _cmp_t0)
                 if not verdict.get('matched'):
+                    snapshot_mgr.note_verification_wall(_snap_boot_wall_s + _cmp_wall_s)
                     log(
                         'snapshot_start: cold-boot verification mismatch at '
                         'ordinal={}; falling back to cold boots ({})'.format(
@@ -29150,6 +29262,7 @@ def run_recovery_state_search():
                     elif isinstance(cold_res.get('_read_set_observation'), dict):
                         cold_res['_read_set_observation'].pop('final_state', None)
                     return cold_res, cold_ops, cold_base
+                snapshot_mgr.note_verification_wall(_cold_boot_wall_s + _cmp_wall_s)
                 if not record_rs:
                     snap_res.pop('_read_set_observation', None)
                 elif isinstance(snap_res.get('_read_set_observation'), dict):
@@ -29907,6 +30020,7 @@ def run_recovery_state_search_worker():
             if snap_rec is not None:
                 ordinal = snapshot_mgr.note_snapshot_boot()
                 if snapshot_mgr.should_verify_boot(ordinal):
+                    _snap_boot_t0 = _time.time()
                     snap_res, snap_ops, snap_base = _state_search_boot_state(
                         state,
                         chain,
@@ -29918,8 +30032,10 @@ def run_recovery_state_search_worker():
                         capture_final_state=True,
                         snapshot_record=snap_rec,
                     )
+                    _snap_boot_wall_s = max(0.0, _time.time() - _snap_boot_t0)
                     snap_obs = snap_res.get('_read_set_observation') or {}
                     snap_final = snap_obs.get('final_state')
+                    _cold_boot_t0 = _time.time()
                     cold_res, cold_ops, cold_base = _state_search_boot_state(
                         state,
                         chain,
@@ -29931,6 +30047,7 @@ def run_recovery_state_search_worker():
                         capture_final_state=True,
                         snapshot_record=None,
                     )
+                    _cold_boot_wall_s = max(0.0, _time.time() - _cold_boot_t0)
                     cold_obs = cold_res.get('_read_set_observation') or {}
                     cold_final = cold_obs.get('final_state')
                     capture_trace_now = _state_search_should_capture_trace(
@@ -29938,6 +30055,7 @@ def run_recovery_state_search_worker():
                         corpus_replay=corpus_replay,
                         corpus_replay_needs_trace=corpus_replay_needs_trace,
                     )
+                    _cmp_t0 = _time.time()
                     verdict = snapshot_mgr.verify_against_cold_boot(
                         snapshot_result=snap_res,
                         snapshot_operations=snap_ops,
@@ -29948,13 +30066,16 @@ def run_recovery_state_search_worker():
                         check_operations=capture_trace_now,
                         chain=chain,
                     )
+                    _cmp_wall_s = max(0.0, _time.time() - _cmp_t0)
                     if not verdict.get('matched'):
+                        snapshot_mgr.note_verification_wall(_snap_boot_wall_s + _cmp_wall_s)
                         if not capture_final and isinstance(cold_res.get('_read_set_observation'), dict):
                             if not record_rs:
                                 cold_res.pop('_read_set_observation', None)
                             else:
                                 cold_res['_read_set_observation'].pop('final_state', None)
                         return cold_res, cold_ops, cold_base
+                    snapshot_mgr.note_verification_wall(_cold_boot_wall_s + _cmp_wall_s)
                     if not capture_final and isinstance(snap_res.get('_read_set_observation'), dict):
                         if not record_rs:
                             snap_res.pop('_read_set_observation', None)
