@@ -1180,13 +1180,31 @@ class _OperationTiers(object):
 class _PrefixWalker(object):
     """Fast random-access completed-prefix evaluator over an operation trace."""
 
-    def __init__(self, base_state, operations, erase_fill, stride=256):
+    def __init__(
+        self,
+        base_state,
+        operations,
+        erase_fill,
+        stride=256,
+        start_index=0,
+        completed_erases=0,
+    ):
         self.base_state = base_state
         self.operations = operations
         self.erase_fill = int(erase_fill) & 0xFF
         self.stride = max(16, int(stride))
-        self._checkpoints = [(0, base_state, 0)]
-        self._last = (0, base_state, 0)
+        self.start_index = int(start_index)
+        self.completed_erases = int(completed_erases)
+        if self.start_index < 0 or self.start_index > len(self.operations):
+            raise RecoverySearchError(
+                "prefix walker start index is outside the trace"
+            )
+        if self.completed_erases < 0:
+            raise RecoverySearchError("completed erase count must be non-negative")
+        self._checkpoints = [
+            (self.start_index, base_state, self.completed_erases)
+        ]
+        self._last = (self.start_index, base_state, self.completed_erases)
 
     def _advance_batch(self, state, erases, start_idx, end_idx):
         if start_idx >= end_idx or state is None:
@@ -1235,8 +1253,12 @@ class _PrefixWalker(object):
 
     def prefix_at(self, target_index):
         target_index = int(target_index)
-        if self.base_state is None or target_index <= 0:
-            return self.base_state, 0
+        if target_index < self.start_index or target_index > len(self.operations):
+            raise RecoverySearchError(
+                "prefix walker target index is outside its trace range"
+            )
+        if self.base_state is None or target_index == self.start_index:
+            return self.base_state, self.completed_erases
         last_idx, last_state, last_erases = self._last
         if target_index == last_idx:
             return last_state, last_erases
@@ -1247,8 +1269,8 @@ class _PrefixWalker(object):
             self._last = (target_index, state, erases)
             return state, erases
 
-        # Ensure stride checkpoints exist up to target_index // stride.
-        target_cp = target_index // self.stride
+        # Ensure stride checkpoints exist from this walker's explicit anchor.
+        target_cp = (target_index - self.start_index) // self.stride
         while len(self._checkpoints) - 1 < target_cp:
             cp_idx, cp_state, cp_erases = self._checkpoints[-1]
             next_idx = min(len(self.operations), cp_idx + self.stride)
@@ -1289,6 +1311,7 @@ class RecoveryStateExplorer(object):
     _reuse_corpus_states = True
     _PREFIX_WALKERS_RETAINED = 8
     _PREFIX_WALKER_STRIDE = 512
+    _PREFIX_BATCH_OPERATIONS = 256
 
     # Retained traces are column-stored; each read returns an equal operation
     # dictionary. See docs/writing-profiles.md "State search memory".
@@ -1453,6 +1476,8 @@ class RecoveryStateExplorer(object):
         self._bf_gen1_state_to_index = None
         self._last_expanded_parent = None
         self._last_expanded_index = None
+        self._last_expand_batched = False
+        self._last_skipped_exclusions = {}
         self._site_reset()
         self.corpus_entries = tuple(corpus_entries or ())
         self.corpus_configured = bool(corpus_configured)
@@ -2510,14 +2535,18 @@ class RecoveryStateExplorer(object):
     def _expand(self, frames, selected, counts, preview=False):
         self._last_expanded_parent = None
         self._last_expanded_index = None
+        self._last_expand_batched = False
+        self._last_skipped_exclusions = {}
         if self.order == "write_site" and not self.plan_only:
             return self._expand_write_site(frames, selected, counts, preview)
-        if self.order != "best_first" or self.plan_only:
+        if self.plan_only or (self.order != "best_first" and preview):
             parent, index, prefix, erases = frames.popleft()
             self._last_expanded_parent = parent
             operations, chain = self._source(parent)
             if len(chain) >= self.max_cuts:
-                counts["recovery_operations_excluded_by_max_cuts"] += self._eligible_count(operations)
+                counts[
+                    "recovery_operations_excluded_by_max_cuts"
+                ] += self._eligible_count(operations)
                 return
             self._last_expanded_index = index
             op = operations[index]
@@ -2542,6 +2571,126 @@ class RecoveryStateExplorer(object):
             if not preview:
                 self._computed_frontier.pop(key, None)
             return parent, index, candidate
+
+        if self.order != "best_first":
+            self._last_expand_batched = True
+            parent, index, prefix, erases = frames.popleft()
+            self._last_expanded_parent = parent
+            operations, chain = self._source(parent)
+            if len(chain) >= self.max_cuts:
+                counts[
+                    "recovery_operations_excluded_by_max_cuts"
+                ] += self._eligible_count(operations)
+                return None
+
+            target = index
+            batch_start = index
+            progressed = False
+            while target < len(operations):
+                # The ordinary loop checks the wall deadline before every
+                # logical operation. Keep that bound while coalescing the
+                # completed prefix, and retain the first unconsumed cursor so
+                # a checkpoint can resume without recounting shard evidence.
+                if progressed and self.budget.wall_expired():
+                    if target != batch_start:
+                        walker = _PrefixWalker(
+                            prefix,
+                            operations,
+                            self.erase_fill,
+                            stride=self._PREFIX_WALKER_STRIDE,
+                            start_index=batch_start,
+                            completed_erases=erases,
+                        )
+                        prefix, erases = walker.state_at(target)
+                    frames.appendleft((parent, target, prefix, erases))
+                    return None
+
+                op = operations[target]
+                self._last_expanded_index = target
+                if self._selected(op, parent is None, selected, counts):
+                    break
+                if parent is not None:
+                    exclusion = _recovery_exclusion(
+                        op,
+                        self.recovery_operation_kinds,
+                        self.flash_base,
+                        self.address_ranges,
+                    )
+                    if exclusion is not None:
+                        self._last_skipped_exclusions[exclusion] = (
+                            int(self._last_skipped_exclusions.get(exclusion, 0))
+                            + 1
+                        )
+                target += 1
+                progressed = True
+
+                # Bound the work done after a deadline check. Re-anchoring
+                # also releases intermediate prefix checkpoints on very long
+                # excluded spans.
+                if (
+                    target < len(operations)
+                    and target - batch_start >= self._PREFIX_BATCH_OPERATIONS
+                ):
+                    walker = _PrefixWalker(
+                        prefix,
+                        operations,
+                        self.erase_fill,
+                        stride=self._PREFIX_WALKER_STRIDE,
+                        start_index=batch_start,
+                        completed_erases=erases,
+                    )
+                    prefix, erases = walker.state_at(target)
+                    batch_start = target
+            if target >= len(operations):
+                if parent is not None and parent in self._parent_cov:
+                    psig = self._parent_cov[parent]["entry"].get(
+                        "coverage_signature", ()
+                    )
+                    if psig:
+                        self._expanded_signatures.add(psig)
+                return None
+
+            op = operations[target]
+            if target != batch_start:
+                walker = _PrefixWalker(
+                    prefix,
+                    operations,
+                    self.erase_fill,
+                    stride=self._PREFIX_WALKER_STRIDE,
+                    start_index=batch_start,
+                    completed_erases=erases,
+                )
+                prefix, erases = walker.state_at(target)
+            if target + 1 < len(operations):
+                next_prefix = apply_completed_operation(
+                    prefix, op, self.erase_fill
+                )
+                next_erases = erases + (op["kind"] == "erase")
+                frames.appendleft((parent, target + 1, next_prefix, next_erases))
+            elif parent is not None and parent in self._parent_cov:
+                psig = self._parent_cov[parent]["entry"].get(
+                    "coverage_signature", ()
+                )
+                if psig:
+                    self._expanded_signatures.add(psig)
+
+            key = (parent, target)
+            candidate = self._computed_frontier.get(key)
+            if candidate is None:
+                candidate = apply_interrupted_operation(
+                    prefix,
+                    op,
+                    "power_loss",
+                    self.backend_kind,
+                    self._mode_for_cut(op, len(chain) + 1, chain),
+                    self.erase_fill,
+                    self.corruption_seed,
+                    erases,
+                    self.page_size,
+                    self.program_unit,
+                )
+            self._computed_frontier.pop(key, None)
+            return parent, target, candidate
 
         parent, cursor, base_state, _ = frames.popleft()
         self._last_expanded_parent = parent

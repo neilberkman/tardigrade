@@ -8,6 +8,9 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Recovery-state breadth-first and coverage-guided searches batch completed
+  prefixes across excluded operations, while preserving wall-time deadlines,
+  resumable cursors, and exact shard evidence.
 - Shard corpus deltas now carry passing-audit, campaign, firmware, and shard
   identities. Corpus publication refuses interrupted, failed, legacy,
   tampered, or cross-build delta sets atomically, and a rerun invalidates
