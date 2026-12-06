@@ -782,3 +782,44 @@ class StimulusAPI:
         end = len(self._events)
         self._reported_event_count = end
         return [dict(event) for event in self._events[start:end]], start, end
+
+    def snapshot_state(self):
+        """Return a shallow checkpoint of boot-tree stimulus state for safe rollback."""
+        return {
+            "queued": [dict(item) for item in self._queued],
+            "events": [dict(event) for event in self._events],
+            "once_keys": set(self._once_keys),
+            "boot_callbacks": list(self._boot_callbacks),
+            "reset_callbacks": list(self._reset_callbacks),
+            "notified_boots": set(self._notified_boots),
+            "next_id": int(self._next_id),
+            "observed_boot_index": self._observed_boot_index,
+            "observed_reset_kind": self._observed_reset_kind,
+            "reset_pending": bool(self._reset_pending),
+            "reset_completion_observed": bool(self._reset_completion_observed),
+            "pending_reset_generation": self._pending_reset_generation,
+            "pending_reset_kind": self._pending_reset_kind,
+            "delivery_hold_depth": int(self._delivery_hold_depth),
+            "reported_event_count": int(self._reported_event_count),
+        }
+
+    def restore_state(self, saved):
+        """Restore a checkpoint created by :meth:`snapshot_state`."""
+        self.before_machine_reset()
+        self._queued = [dict(item) for item in saved.get("queued", ())]
+        self._events = [dict(event) for event in saved.get("events", ())]
+        self._once_keys = set(saved.get("once_keys", ()))
+        self._boot_callbacks = list(saved.get("boot_callbacks", ()))
+        self._reset_callbacks = list(saved.get("reset_callbacks", ()))
+        self._notified_boots = set(saved.get("notified_boots", ()))
+        self._next_id = int(saved.get("next_id", 1))
+        self._observed_boot_index = saved.get("observed_boot_index")
+        self._observed_reset_kind = saved.get("observed_reset_kind")
+        self._reset_pending = bool(saved.get("reset_pending", False))
+        self._reset_completion_observed = bool(
+            saved.get("reset_completion_observed", False)
+        )
+        self._pending_reset_generation = saved.get("pending_reset_generation")
+        self._pending_reset_kind = saved.get("pending_reset_kind")
+        self._delivery_hold_depth = int(saved.get("delivery_hold_depth", 0))
+        self._reported_event_count = int(saved.get("reported_event_count", 0))

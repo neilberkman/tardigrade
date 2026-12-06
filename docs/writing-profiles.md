@@ -3686,6 +3686,9 @@ fault_sweep:
       snapshot_start:
         enabled: true
         verify_every: 10
+        # Accelerate warm-reset follow-up boot cycles (boot_cycles > 1) as well
+        # as cycle 0 (default: true). Set false for cycle-0-only snapshot starts.
+        followup_cycles: true
         # Optional explicit snapshot PC (integer, hex string, or ELF symbol).
         # Omit to discover the instruction immediately before the first
         # persistent read automatically.
@@ -3693,26 +3696,56 @@ fault_sweep:
 ```
 
 - **Pre-read safety gate**: Snapshot capture runs with persistent first-read
-  observation active. If early boot reads or writes persistent memory before or
-  at the snapshot point (including XIP execution out of persistent flash, or an
-  explicit `address` reached after an earlier persistent read), snapshot starts
-  are refused and `recovery_state_search.snapshot_start` reports
-  `refused_reason` and `earliest_read` (`address`, `offset`, `width`, `pc`,
-  `operation`, `virtual_us`, `wall_us`, `instructions`). On XIP-from-NVM chips
-  that declare `memory.persistent_ranges` (or XIP-disjoint
-  `state_search.address_ranges`), first-read observation is scoped to those
-  persistent subranges so snapshot capture stops immediately before the first
-  read of persistent records and overlays only the persistent subranges on
-  restore (falling back to a cold boot for any candidate whose immutable code
-  region digest differs from `immutable_region_sha256`).
-- **Sampled cold-boot verification and automatic fallback**: Starting on the
-  first snapshot-started boot and every `verify_every` snapshot boots
-  thereafter, the harness runs a cold boot of the exact same state and compares
-  boot outcome, slot, fault class, recovery write count, follow-up cycles,
-  probe output, recovery operations, and exact final persistent state. If any
-  verification disagrees, the cold boot's result is used and snapshot starts
-  automatically fall back to cold boots for the remainder of the campaign
-  (`fallback_to_cold: true`, `fallback_reason: snapshot_cold_boot_mismatch`).
+  observation active and enforces the same multi-region safety checks as
+  `read_set_reuse`: targets with secondary untracked persistent peripherals
+  (`OTPMemory`, secondary `NVMemory`, `SPINORFlash`, `I2CEEPROM`, `CFIFlash`,
+  or declared `backend.otp`), non-`nvm` regions or `persistent_values`,
+  multi-CPU targets, non-CPU DMA bus masters, or stimulus events delivered
+  before the snapshot point are refused up front. If early boot reads or writes
+  persistent memory before or at the snapshot point (including XIP execution
+  overlapping observed persistent ranges, or an explicit `address` reached
+  after an earlier persistent read), snapshot starts are refused and
+  `recovery_state_search.snapshot_start` reports `refused_reason` and
+  `earliest_read` (`address`, `offset`, `width`, `pc`, `operation`,
+  `virtual_us`, `wall_us`, `instructions`). On XIP-from-NVM chips that declare
+  `memory.persistent_ranges` (or XIP-disjoint `state_search.address_ranges`),
+  first-read observation is scoped to those persistent subranges so snapshot
+  capture stops immediately before the first read of persistent records and
+  overlays only the persistent subranges on restore (falling back to a cold
+  boot for any candidate whose immutable code region digest differs from
+  `immutable_region_sha256`).
+- **Recovery `setup_script` and host-stimulus re-arming**: Because `Load @`
+  deserializes a fresh `Machine` instance and drops non-serialized IronPython
+  peripheral delegates (such as UART `CharReceived` callbacks), snapshot-started
+  boots hold `stimulus` delivery across `load_machine_snapshot()` and
+  persistent-memory overlay, re-queue fault-phase declarative stimulus frames,
+  re-run the active recovery `setup_script`, and then release delivery and call
+  `stimulus.after_machine_reset()`. Profiles whose `setup_script` is safe to
+  re-attach listeners and queue per-boot frames at the snapshot point work
+  seamlessly; if a `setup_script` alters mid-boot state in a way that disagrees
+  with cold boot, boot-1 cold verification catches the mismatch and falls back
+  cleanly to cold boots.
+- **Cycle-0 and follow-up cycle scope**: By default (`followup_cycles: true`,
+  reported as `scope: "cycle_0_and_followup"`), `snapshot_start` captures a
+  warm-reset pre-first-read snapshot variant for follow-up boot cycles
+  (`boot_cycles > 1`) in addition to cycle 0, subject to the same pre-read
+  safety gate and sampled `verify_every` cold-boot verification against
+  `restore_flash_and_boot(current_flash)`. Set `followup_cycles: false`
+  (`scope: "cycle_0_only"`) to accelerate cycle 0 only.
+- **Sampled cold-boot verification, fallback, and wall-time accounting**:
+  Starting on the first snapshot-started boot and every `verify_every` snapshot
+  boots thereafter, the harness runs a cold boot of the exact same state and
+  compares boot outcome, slot, fault class, recovery write count, follow-up
+  cycles, probe output, recovery operations, and exact final persistent state.
+  Follow-up snapshot boots on non-outer-verified states are similarly verified
+  every `verify_every` follow-up boots. If any verification disagrees, the cold
+  boot's result is used and snapshot starts automatically fall back to cold
+  boots (`fallback_to_cold: true` / `followup_fallback_to_cold: true`).
+  `recovery_state_search.snapshot_start` records both `capture_wall_s` and
+  `verification_wall_s` (the wall time of discarded verification boots), which
+  `tardigrade perf analyze` reconciles under
+  `audit.campaign_wall_time_breakdown.phases_s` (`snapshot_capture_s`,
+  `snapshot_verification_s`) and `audit.boot_time_breakdown.snapshot_overhead`.
 - **Virtual-time continuity**: Operation timestamps (`virtual_us_since_reset`)
   and `boot_entry_hits` are offset by the captured snapshot's elapsed virtual
   time and pre-snapshot boot entry so recovery trace timing and reset detection
