@@ -283,6 +283,86 @@ def load_self_test_profile_names(
     return names
 
 
+def load_ci_shard_profile_names(
+    repo_root: Path,
+    manifest_path: Optional[str] = None,
+) -> Optional[List[List[str]]]:
+    """Load an optional explicit partition for the default CI shard count."""
+    path = Path(manifest_path or DEFAULT_SELF_TEST_RUNTIME_MANIFEST)
+    if not path.is_absolute():
+        path = (repo_root / path).resolve()
+    if not path.exists():
+        return None
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    raw_shards = payload.get("ci_shards")
+    if raw_shards is None:
+        return None
+    if not isinstance(raw_shards, list) or not raw_shards:
+        raise ValueError("self-test runtime manifest ci_shards must be a non-empty list")
+
+    shards: List[List[str]] = []
+    seen: set[str] = set()
+    for shard_idx, raw_shard in enumerate(raw_shards):
+        if not isinstance(raw_shard, list) or not raw_shard:
+            raise ValueError(
+                "self-test runtime manifest ci_shards[{}] must be a non-empty list".format(
+                    shard_idx
+                )
+            )
+        shard: List[str] = []
+        for profile_idx, raw_name in enumerate(raw_shard):
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise ValueError(
+                    "self-test runtime manifest ci_shards[{}][{}] must be a non-empty string".format(
+                        shard_idx, profile_idx
+                    )
+                )
+            name = raw_name.strip()
+            if "/" in name or "\\" in name or not name.endswith(".yaml"):
+                raise ValueError(
+                    "self-test runtime manifest ci_shards[{}][{}] must be a profile filename".format(
+                        shard_idx, profile_idx
+                    )
+                )
+            if name in seen:
+                raise ValueError(
+                    "self-test runtime manifest ci_shards contains duplicate {}".format(name)
+                )
+            seen.add(name)
+            shard.append(name)
+        shards.append(shard)
+
+    expected = load_self_test_profile_names(repo_root, str(path))
+    if expected is not None and seen != expected:
+        missing = sorted(expected - seen)
+        extra = sorted(seen - expected)
+        raise ValueError(
+            "self-test runtime manifest ci_shards must partition self_test_profiles "
+            "exactly (missing: {}; extra: {})".format(missing, extra)
+        )
+    return shards
+
+
+def partition_profiles_by_name(
+    profiles: List[Path],
+    shard_profile_names: List[List[str]],
+) -> List[List[Path]]:
+    """Resolve an explicit shard partition against discovered profiles."""
+    profiles_by_name = {profile.name: profile for profile in profiles}
+    flattened_names = [name for shard in shard_profile_names for name in shard]
+    if (
+        len(profiles_by_name) != len(profiles)
+        or len(flattened_names) != len(profiles)
+        or set(flattened_names) != set(profiles_by_name)
+    ):
+        raise ValueError("CI shard partition must include every discovered profile exactly once")
+    return [
+        [profiles_by_name[name] for name in shard]
+        for shard in shard_profile_names
+    ]
+
+
 def estimate_profile_cost(
     profile_path: Path,
     profile_costs: Dict[str, float],
@@ -738,9 +818,20 @@ def main() -> int:
     shard_estimate_s: Optional[float] = None
     if args.shard:
         shard_idx, shard_total = (int(x) for x in args.shard.split("/"))
-        shards = partition_profiles_by_estimated_cost(
-            profiles, shard_total, profile_costs, default_cost_s
+        ci_shard_profile_names = (
+            None
+            if args.profile
+            else load_ci_shard_profile_names(repo_root, args.runtime_manifest)
         )
+        if (
+            ci_shard_profile_names is not None
+            and len(ci_shard_profile_names) == shard_total
+        ):
+            shards = partition_profiles_by_name(profiles, ci_shard_profile_names)
+        else:
+            shards = partition_profiles_by_estimated_cost(
+                profiles, shard_total, profile_costs, default_cost_s
+            )
         profiles = shards[shard_idx - 1]
         shard_estimate_s = shard_costs_s(shards, profile_costs, default_cost_s)[shard_idx - 1]
 
