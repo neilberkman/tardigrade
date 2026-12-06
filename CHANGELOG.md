@@ -225,6 +225,10 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Changed
 
+- Reference-derived atomicity checks now validate their reference contract on
+  control rows, cover every non-fault setup phase and control boot cycle,
+  record real control fault-entry telemetry, accept probe-selected or
+  regex-extracted expected-fault PCs, and reject forbidden reference leaves.
 - Successful recovery-state live cross-checks stop after proving the exact
   persistent state, leaving the explorer's computed-state result as the
   authoritative verdict. Unreached cuts still execute a live recovery boot to

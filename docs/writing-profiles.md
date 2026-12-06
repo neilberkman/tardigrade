@@ -2353,6 +2353,8 @@ invariant_config:
       rewritten_repeat: repeat_update_completes
     extra_path_categories:
       "records.*_error": rewritten
+    forbidden_reference_paths:
+      - "config.*_error"
     repeat:
       log.entries: append_only
       queue.pending: append_once
@@ -2362,14 +2364,19 @@ invariant_config:
       fault_record_paths: [crash_log]
     control:
       baseline:
-        phase: setup
-        state:
-          ready: true
+        - phase: setup
+          state:
+            ready: true
+        - phase: prepare
+          state:
+            armed: true
       clean_state:
         crash_log: ""
       fault_site:
         phase: expected_fault
         outcomes: [hard_fault]
+        address_path: crash.stacked_pc
+        address_pattern: "pc=(0x[0-9a-fA-F]+)"
         ranges:
           - {start: 0x08012000, end: 0x080120ff}
 ```
@@ -2419,22 +2426,29 @@ does not activate these exceptions. Runner infrastructure failures and timeouts
 never activate them either.
 
 The optional `control` mapping makes reference construction fail closed.
-`baseline` compares the declared state leaves with exactly one named update
-sequence phase. `clean_state` compares declared leaves with the control's final
-semantic state, which is useful for requiring an empty crash log. `fault_site`
-checks an optional named phase (or the top-level control row) for an allowed
-outcome and an inclusive fault-address range. Missing, duplicate, malformed,
-or mismatched evidence becomes an invariant evaluation error. A named
-`fault_site` is transported to the update-sequence runner: that phase records
-its initial and final outcomes plus its observed stop PC, and it may end
-non-successfully only when the declared outcome and address range match. This
-allows an intentional expected-fault setup phase without weakening other clean
-phases. A named phase must be a non-fault-injection `update_sequence` phase and
-requires `reference_state_atomicity` in `invariants`. State expectations must
-contain at least one scalar leaf and comparisons are type-sensitive. Fault
-addresses and range endpoints must be unsigned 32-bit values, so sentinel
-values such as `-1` are rejected. Profiles without `control` retain the prior
-no-op behavior on control rows.
+`baseline` accepts one phase assertion or a list of assertions for distinct
+update-sequence phases. `clean_state` checks every non-fault setup phase
+(excluding a phase declared as `fault_site.phase`), every reported control boot
+cycle, and the control's final semantic state. `fault_site` checks an optional
+named phase (including the fault-injection phase) or the top-level control row
+for an allowed outcome and an inclusive address range. By default it uses
+runtime fault-site telemetry (preferring the captured fault-entry PC over the
+stop PC); `address_path` instead selects an authoritative dotted leaf from that
+record's semantic state, such as a stacked exception PC saved by firmware, and
+optional `address_pattern` extracts an address from a string leaf using a regex
+with at most one capture group. Missing, duplicate, malformed, out-of-range, or
+mismatched evidence becomes an invariant evaluation error. The fault phase
+record retains its outcome, runtime address, optional fault PC, and semantic
+probe state. State expectations must contain at least one scalar leaf and
+comparisons are type-sensitive. Fault addresses and range endpoints must be
+unsigned 32-bit values, so sentinel values such as `-1` are rejected.
+
+Control rows also validate the ordinary reference contract before any fault
+points run: reference key consistency, `must_change`, `verify_only`, and
+`append_once` errors fail the campaign even if every faulted boot later fails.
+`forbidden_reference_paths` is a list of dotted prefixes or shell-style
+patterns; a matching leaf in either clean reference is rejected even when its
+value is false or null.
 
 `finding_codes` can classify violations according to whether the clean
 control rewrote the path or left it untouched. Its optional `rewritten` and

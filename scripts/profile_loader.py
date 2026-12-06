@@ -12080,6 +12080,7 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
             "must_change", "tolerated", "tolerated_states", "ignore",
             "finding_code", "finding_codes", "repeat", "accept", "verify_only",
             "check_names", "extra_path_categories", "first_boot_fault", "control",
+            "forbidden_reference_paths",
         }
     )
     if unknown:
@@ -12091,6 +12092,10 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
     )
     ignored = _reference_atomicity_path_list(
         raw.get("ignore"), context + ".ignore"
+    )
+    _reference_atomicity_path_list(
+        raw.get("forbidden_reference_paths"),
+        context + ".forbidden_reference_paths",
     )
     overlap = sorted(set(must_change) & set(ignored))
     if overlap:
@@ -12227,24 +12232,45 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
             )
         baseline = control.get("baseline")
         if baseline is not None:
-            baseline_context = control_context + ".baseline"
-            if not isinstance(baseline, dict) or set(baseline) != {"phase", "state"}:
+            baselines = baseline if isinstance(baseline, list) else [baseline]
+            if not baselines:
                 raise ProfileError(
-                    "{}: expected exactly phase and state".format(baseline_context)
-                )
-            if not isinstance(baseline.get("phase"), str) or not baseline["phase"].strip():
-                raise ProfileError(
-                    "{}.phase: expected non-empty string".format(baseline_context)
-                )
-            if (
-                not isinstance(baseline.get("state"), dict)
-                or not _reference_atomicity_mapping_has_leaf(baseline["state"])
-            ):
-                raise ProfileError(
-                    "{}.state: expected mapping with at least one leaf".format(
-                        baseline_context
+                    "{}.baseline: expected non-empty mapping or list".format(
+                        control_context
                     )
                 )
+            phases = set()
+            for index, item in enumerate(baselines):
+                baseline_context = (
+                    control_context + ".baseline"
+                    if len(baselines) == 1
+                    else "{}.baseline[{}]".format(control_context, index)
+                )
+                if not isinstance(item, dict) or set(item) != {"phase", "state"}:
+                    raise ProfileError(
+                        "{}: expected exactly phase and state".format(baseline_context)
+                    )
+                if not isinstance(item.get("phase"), str) or not item["phase"].strip():
+                    raise ProfileError(
+                        "{}.phase: expected non-empty string".format(baseline_context)
+                    )
+                phase = item["phase"].strip()
+                if phase in phases:
+                    raise ProfileError(
+                        "{}.phase: duplicate phase {!r}".format(
+                            baseline_context, phase
+                        )
+                    )
+                phases.add(phase)
+                if (
+                    not isinstance(item.get("state"), dict)
+                    or not _reference_atomicity_mapping_has_leaf(item["state"])
+                ):
+                    raise ProfileError(
+                        "{}.state: expected mapping with at least one leaf".format(
+                            baseline_context
+                        )
+                    )
         clean_state = control.get("clean_state")
         if clean_state is not None and (
             not isinstance(clean_state, dict)
@@ -12260,7 +12286,11 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
             fault_context = control_context + ".fault_site"
             if not isinstance(fault_site, dict):
                 raise ProfileError("{}: expected mapping".format(fault_context))
-            unknown = sorted(set(fault_site) - {"phase", "outcomes", "ranges"})
+            unknown = sorted(
+                set(fault_site) - {
+                    "phase", "outcomes", "ranges", "address_path", "address_pattern",
+                }
+            )
             if unknown:
                 raise ProfileError(
                     "{}: unknown field(s): {}".format(
@@ -12274,6 +12304,43 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                 raise ProfileError(
                     "{}.phase: expected non-empty string".format(fault_context)
                 )
+            address_path = fault_site.get("address_path")
+            if address_path is not None and (
+                not isinstance(address_path, str) or not address_path.strip()
+            ):
+                raise ProfileError(
+                    "{}.address_path: expected non-empty string".format(
+                        fault_context
+                    )
+                )
+            address_pattern = fault_site.get("address_pattern")
+            if address_pattern is not None:
+                if address_path is None:
+                    raise ProfileError(
+                        "{}.address_pattern: requires address_path".format(
+                            fault_context
+                        )
+                    )
+                if not isinstance(address_pattern, str) or not address_pattern:
+                    raise ProfileError(
+                        "{}.address_pattern: expected non-empty regex".format(
+                            fault_context
+                        )
+                    )
+                try:
+                    compiled_pattern = re.compile(address_pattern)
+                except re.error as exc:
+                    raise ProfileError(
+                        "{}.address_pattern: invalid regex: {}".format(
+                            fault_context, exc
+                        )
+                    )
+                if compiled_pattern.groups > 1:
+                    raise ProfileError(
+                        "{}.address_pattern: expected at most one capture group".format(
+                            fault_context
+                        )
+                    )
             outcomes = fault_site.get("outcomes")
             if not isinstance(outcomes, list) or not outcomes or not all(
                 isinstance(value, str) and value.strip() for value in outcomes
@@ -14284,6 +14351,33 @@ def _load_profile(
         if isinstance(atomicity_config, dict)
         else {}
     )
+    atomicity_baseline = (
+        atomicity_control.get("baseline")
+        if isinstance(atomicity_control, dict)
+        else None
+    )
+    if atomicity_baseline is not None:
+        if "reference_state_atomicity" not in invariants:
+            raise ProfileError(
+                "invariant_config.reference_state_atomicity.control.baseline "
+                "requires reference_state_atomicity in invariants"
+            )
+        baseline_entries = (
+            atomicity_baseline
+            if isinstance(atomicity_baseline, list)
+            else [atomicity_baseline]
+        )
+        phase_names = {phase.name for phase in update_sequence}
+        for entry in baseline_entries:
+            if isinstance(entry, dict) and isinstance(entry.get("phase"), str):
+                baseline_phase = entry["phase"].strip()
+                if baseline_phase not in phase_names:
+                    raise ProfileError(
+                        "invariant_config.reference_state_atomicity.control.baseline "
+                        "phase {!r} must name an update_sequence phase".format(
+                            baseline_phase
+                        )
+                    )
     atomicity_fault_site = (
         atomicity_control.get("fault_site")
         if isinstance(atomicity_control, dict)
@@ -14309,11 +14403,6 @@ def _load_profile(
             raise ProfileError(
                 "invariant_config.reference_state_atomicity.control.fault_site.phase "
                 "must name an update_sequence phase"
-            )
-        if matching_phases[0].fault_injection:
-            raise ProfileError(
-                "invariant_config.reference_state_atomicity.control.fault_site.phase "
-                "must name a non-fault-injection update_sequence phase"
             )
     effect_contracts = invariant_config.get("success_implies_effect") or []
     probe_captures = {
