@@ -24,7 +24,14 @@ The measurement records:
 - child user and system CPU time where the host exposes `getrusage`;
 - peak aggregate RSS sampled across the live process tree;
 - total, fault, control, failed-infrastructure, timed-out, and skipped points;
-- reported recovery-state and outcome boot counts;
+- unit-consistent outcome and calibration boot counts under `audit.boots`:
+  `outcome` and `total_observed` (`boot_cycles` / `total_boot_cycles`) count
+  physical boot cycles consistently across control, fault, state-search
+  exploration, and corpus-replay rows, while `booted_states`,
+  `total_booted_states`, `state_search`, `state_search_cycles`, and
+  `corpus_replay` report state- and cycle-level coverage separately (including
+  sharded `corpus.replay_boots` when `replay_boots_counted_in_states_booted` is
+  `false` and excluding reused states);
 - the sum of Renode `RunFor` time and time spent outside `RunFor` from every
   available phase breakdown; and
 - per-boot wall-time breakdowns summarized across the campaign under

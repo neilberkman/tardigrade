@@ -8,6 +8,15 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- `tardigrade perf analyze` now reports unit-consistent boot counts under
+  `audit.boots` instead of mixing control `boot_cycles` with state-search
+  `states_booted` or dropping sharded corpus-replay boots when
+  `replay_boots_counted_in_states_booted` is `false`: `outcome` and
+  `total_observed` (`boot_cycles` / `total_boot_cycles`, `unit: "boot_cycles"`)
+  count physical boot cycles across control, fault, exploration, and
+  corpus-replay rows, while `booted_states`, `total_booted_states`,
+  `state_search`, `state_search_cycles`, and `corpus_replay` expose state and
+  cycle counts separately and exclude reused rows.
 - `tardigrade perf check` fails closed on `pre_first_persistent_read` budgets
   whenever `first_persistent_read.unobservable_states > 0` (or calibration
   first-read observation is unobservable), and `summarize_boot_time_breakdowns`
