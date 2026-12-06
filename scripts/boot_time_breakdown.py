@@ -210,10 +210,15 @@ def summarize_boot_time_breakdowns(rows):
                 breakdowns.append(bd)
 
     measured_values = []
+    steady_measured_values = []
     component_values = {}
+    steady_component_values = {}
     for key in BOOT_TIME_COMPONENT_KEYS:
         component_values[key] = []
+        steady_component_values[key] = []
 
+    session_starts = 0
+    session_startup_s = 0.0
     followup_cycle_values = []
     observable_states = 0
     observed_states = 0
@@ -229,10 +234,22 @@ def summarize_boot_time_breakdowns(rows):
         measured = _coerce_nonneg_float(bd.get('measured_boot_wall_s', 0.0))
         measured_values.append(measured)
         comps = bd.get('components') or {}
+        details = bd.get('details') if isinstance(bd.get('details'), dict) else {}
+        emu_load = _coerce_nonneg_float(comps.get('emulator_start_and_load_s', 0.0))
+        raw_emu_start = _coerce_nonneg_float(details.get('emulator_start_s', 0.0))
+        emu_start = min(raw_emu_start, measured, emu_load)
+        if emu_start > 0.0:
+            session_starts += 1
+            session_startup_s += emu_start
+        steady_measured_values.append(max(0.0, measured - emu_start))
         comp_sum = 0.0
         for key in BOOT_TIME_COMPONENT_KEYS:
             val = _coerce_nonneg_float(comps.get(key, 0.0))
             component_values[key].append(val)
+            if key == 'emulator_start_and_load_s':
+                steady_component_values[key].append(max(0.0, val - emu_start))
+            else:
+                steady_component_values[key].append(val)
             comp_sum += val
         residual = measured - comp_sum
         abs_residual = abs(residual)
@@ -298,10 +315,36 @@ def summarize_boot_time_breakdowns(rows):
     for key in BOOT_TIME_COMPONENT_KEYS:
         percentiles_s[key] = compute_percentiles(component_values[key])
 
+    total_steady_measured = round(sum(steady_measured_values), 6)
+    steady_totals_components = {}
+    total_steady_components_sum = 0.0
+    for key in BOOT_TIME_COMPONENT_KEYS:
+        total_val = round(sum(steady_component_values[key]), 6)
+        steady_totals_components[key] = total_val
+        total_steady_components_sum += total_val
+    total_steady_components_sum = round(total_steady_components_sum, 6)
+    steady_residual = round(total_steady_measured - total_steady_components_sum, 6)
+    steady_totals_s = {
+        'measured_boot_wall_s': total_steady_measured,
+        'components_sum_s': total_steady_components_sum,
+        'residual_s': steady_residual,
+    }
+    for key in BOOT_TIME_COMPONENT_KEYS:
+        steady_totals_s[key] = steady_totals_components[key]
+    steady_shares = _compute_shares(steady_totals_components, total_steady_measured)
+    steady_percentiles_s = {
+        'measured_boot_wall_s': compute_percentiles(steady_measured_values),
+    }
+    for key in BOOT_TIME_COMPONENT_KEYS:
+        steady_percentiles_s[key] = compute_percentiles(steady_component_values[key])
+
     if unobservable_states > 0:
         totals_s['pre_first_persistent_read_s'] = None
         shares['pre_first_persistent_read'] = None
         percentiles_s['pre_first_persistent_read_s'] = compute_percentiles([])
+        steady_totals_s['pre_first_persistent_read_s'] = None
+        steady_shares['pre_first_persistent_read'] = None
+        steady_percentiles_s['pre_first_persistent_read_s'] = compute_percentiles([])
 
     return {
         'schema_version': BOOT_TIME_BREAKDOWN_SCHEMA_VERSION,
@@ -309,6 +352,15 @@ def summarize_boot_time_breakdowns(rows):
         'totals_s': totals_s,
         'shares': shares,
         'percentiles_s': percentiles_s,
+        'session_startup': {
+            'sessions': session_starts,
+            'total_s': round(session_startup_s, 6),
+        },
+        'steady_state': {
+            'totals_s': steady_totals_s,
+            'shares': steady_shares,
+            'percentiles_s': steady_percentiles_s,
+        },
         'followup_boot_cycles': {
             'count': len(followup_cycle_values),
             'total_s': round(sum(followup_cycle_values), 6),

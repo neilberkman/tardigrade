@@ -18698,7 +18698,8 @@ def _assemble_boot_time_breakdown(
     if not callable(build_fn):
         return None
     started_t = float(boot_ctx.get('started_t', build_entered_t))
-    measured_boot_wall_s = max(0.0, float(build_finished_t) - started_t)
+    cal_phase1_wall_s = max(0.0, float(boot_ctx.get('calibration_phase1_wall_s', 0.0)))
+    measured_boot_wall_s = max(0.0, float(build_finished_t) - started_t) + cal_phase1_wall_s
     total_delta = _diff_timing_counters(
         boot_ctx.get('counters_start'), counters_build_finished
     )
@@ -18709,7 +18710,7 @@ def _assemble_boot_time_breakdown(
         else {}
     )
     pre_first_read_s = max(0.0, float(wt.get('pre_first_persistent_read_s', 0.0)))
-    cut_boot_s = max(0.0, float(wt.get('cut_boot_s', 0.0)))
+    cut_boot_s = max(0.0, float(wt.get('cut_boot_s', 0.0))) + cal_phase1_wall_s
     cut_outside_rf_s = max(0.0, float(wt.get('outside_run_for_s', 0.0)))
     cut_non_stim_settle_s = max(
         0.0,
@@ -18799,6 +18800,8 @@ def _assemble_boot_time_breakdown(
         details['pre_boot_fault_generation_s'] = round(
             float(boot_ctx.get('pre_boot_fault_generation_s', 0.0)), 6
         )
+    if cal_phase1_wall_s > 0.0:
+        details['calibration_phase1_wall_s'] = round(cal_phase1_wall_s, 6)
 
     return build_fn(
         measured_boot_wall_s=measured_boot_wall_s,
@@ -28800,12 +28803,14 @@ def run_recovery_state_search():
     except SearchWallTimeReached:
         preflight, coverage_selection, failure = [], None, None
         preflight_exhausted = True
+    preflight_wall_s = max(0.0, clock() - preflight_started)
     if failure is not None:
         row = failure.result()
         row['determinism_preflight'] = preflight
         if coverage_selection is not None:
             row['recovery_coverage_mechanism_selection'] = coverage_selection
         row['recovery_state_search_summary'] = {'complete': False, 'states_booted': 0, 'cross_checks_run': 0,
+                                                'determinism_preflight_wall_s': round(preflight_wall_s, 6),
                                                 'stopped_reason': 'determinism_preflight'}
         return [row]
     if preflight or preflight_exhausted:
@@ -28816,7 +28821,7 @@ def run_recovery_state_search():
                 item['mechanism'] for item in coverage_selection['candidates']
             ])
         explorer._prior_elapsed += (
-            max(0.0, clock() - preflight_started) / charged_scale
+            preflight_wall_s / charged_scale
         )
     determinism_ok = bool(
         not preflight_exhausted and failure is None and len(preflight) >= 1
@@ -28837,6 +28842,8 @@ def run_recovery_state_search():
         return _state_search_mismatch_results(explorer, exc, preflight)
     if preflight:
         summary['determinism_preflight'] = preflight
+    if preflight or preflight_exhausted or samples > 0:
+        summary['determinism_preflight_wall_s'] = round(preflight_wall_s, 6)
     if coverage_selection is not None:
         summary['recovery_coverage_mechanism_selection'] = coverage_selection
     if snapshot_mgr.requested:
@@ -32038,7 +32045,13 @@ if calibration_mode:
             fine_wall_timeout = timing_wall or max(600, int(fine_budget_s * 300))
             log('calibration phase 2: fine trace (slice={}s, budget={}s, max_iters={})'.format(
                 calibration_time_slice, fine_budget_s, fine_max_iters))
-            _cal_boot_ctx = _start_boot_timing_context()
+            _cal_phase1_end_t = _time.time()
+            _cal_phase1_wall_s = (
+                max(0.0, _cal_phase1_end_t - float(_cal_boot_ctx.get('started_t', _cal_phase1_end_t)))
+                if isinstance(_cal_boot_ctx, dict) else 0.0
+            )
+            _cal_boot_ctx = _start_boot_timing_context(started_t=_cal_phase1_end_t)
+            _cal_boot_ctx['calibration_phase1_wall_s'] = _cal_phase1_wall_s
             _reset_trial_boot_history('power_on')
             _machine_reset()
             reload_images()

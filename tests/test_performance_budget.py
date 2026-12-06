@@ -235,6 +235,122 @@ def test_analyze_rejects_boot_time_breakdown_missing_measured_boot_wall():
         analyze_audit_report(report)
 
 
+def _row_bd(measured_s, emu_start_s=0.0):
+    cut_s = max(0.0, measured_s - emu_start_s)
+    return {
+        "schema_version": 1,
+        "measured_boot_wall_s": measured_s,
+        "components_sum_s": measured_s,
+        "residual_s": 0.0,
+        "tolerance_s": 0.05,
+        "within_tolerance": True,
+        "components": {
+            "emulator_start_and_load_s": emu_start_s,
+            "pre_first_persistent_read_s": 0.0,
+            "cut_boot_s": cut_s,
+            "followup_boots_s": 0.0,
+            "state_probe_s": 0.0,
+            "harness_and_stimulus_waits_s": 0.0,
+        },
+        "first_persistent_read": {"observable": True, "observed": False, "status": "not_observed"},
+        "details": {"emulator_start_s": emu_start_s},
+    }
+
+
+def test_campaign_wall_time_breakdown_reconciles_all_phases():
+    report = {
+        "profile": "campaign_reconcile",
+        "verdict": "PASS",
+        "calibration": {
+            "performed": True,
+            "writes": 10,
+            "erases": 0,
+            "elapsed_s": 25.0,
+            "boot_time_breakdown": _row_bd(25.0, emu_start_s=15.0),
+        },
+        "summary": {
+            "runtime_sweep": {
+                "wall_time_s": 100.0,
+                "recovery_state_search": {
+                    "complete": True,
+                    "stopped_reason": "complete",
+                    "states_booted": 3,
+                    "states_computed": 5,
+                    "states_reused": 2,
+                    "first_cuts_selected": 2,
+                    "recovery_operations_considered": 4,
+                    "determinism_preflight_wall_s": 6.5,
+                    "cross_check_wall_s": 4.5,
+                    "checkpoint_saves": {"count": 2, "write_s": 12.0, "longest_write_s": 6.5},
+                    "snapshot_start": {"requested": True, "active": True, "capture_wall_s": 3.0},
+                    "workers": 1,
+                },
+            }
+        },
+        "runtime_sweep_results": [
+            {
+                "fault_type": "control",
+                "fault_at": -1,
+                "is_control": True,
+                "boot_time_breakdown": _row_bd(20.0, emu_start_s=16.0),
+            },
+            {
+                "fault_type": "rs",
+                "fault_at": 0,
+                "corpus_replay_step": True,
+                "boot_time_breakdown": _row_bd(22.0, emu_start_s=17.0),
+            },
+            {
+                "fault_type": "rs",
+                "fault_at": 1,
+                "boot_time_breakdown": _row_bd(14.0, emu_start_s=0.0),
+            },
+            {
+                "fault_type": "rs",
+                "fault_at": 2,
+                "boot_time_breakdown": _row_bd(10.0, emu_start_s=0.0),
+            },
+        ],
+    }
+
+    analyzed = analyze_audit_report(report)
+    camp = analyzed["campaign_wall_time_breakdown"]
+    assert camp["observed_wall_s"] == pytest.approx(125.0, abs=1e-6)
+    assert camp["observed_wall_source"] == "calibration_plus_runtime_sweep"
+    assert camp["parallel_workers"] == 1
+    assert camp["phases_s"] == {
+        "calibration_s": 25.0,
+        "control_s": 20.0,
+        "determinism_preflight_s": 6.5,
+        "corpus_replay_s": 22.0,
+        "exploration_s": 24.0,
+        "live_cross_checks_s": 4.5,
+        "checkpoint_writes_s": 12.0,
+        "snapshot_capture_s": 3.0,
+        "report_and_other_s": 8.0,
+    }
+    assert camp["accounted_s"] == pytest.approx(117.0, abs=1e-6)
+    assert camp["residual_s"] == pytest.approx(8.0, abs=1e-6)
+    # Informational startup subtotal: 15 (cal) + 16 (control) + 17 (first batch row) = 48.
+    assert camp["session_startup_s"] == pytest.approx(48.0, abs=1e-6)
+    assert sum(camp["shares"].values()) == pytest.approx(1.0, abs=1e-5)
+
+    # Parallel workers omit report_and_other_s because row boot sums exceed wall clock.
+    report["summary"]["runtime_sweep"]["recovery_state_search"]["workers"] = 4
+    parallel_camp = analyze_audit_report(report)["campaign_wall_time_breakdown"]
+    assert parallel_camp["parallel_workers"] == 4
+    assert parallel_camp["phases_s"]["report_and_other_s"] is None
+    assert parallel_camp["shares"]["report_and_other"] is None
+
+    # When calibration.elapsed_s only covers run_until_done while calibration.boot_time_breakdown
+    # includes Renode startup, calibration_s uses the full measured_boot_wall_s.
+    report["summary"]["runtime_sweep"]["recovery_state_search"]["workers"] = 1
+    report["calibration"]["elapsed_s"] = 0.05
+    cal_full_camp = analyze_audit_report(report)["campaign_wall_time_breakdown"]
+    assert cal_full_camp["phases_s"]["calibration_s"] == pytest.approx(25.0, abs=1e-6)
+    assert cal_full_camp["observed_wall_s"] == pytest.approx(125.0, abs=1e-6)
+
+
 def test_check_budget_rejects_unknown_contract_keys():
     with pytest.raises(PerformanceError, match="unknown keys"):
         check_budget(

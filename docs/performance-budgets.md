@@ -54,6 +54,27 @@ Each booted state records six mutually exclusive wall-time components under
   stimulus callbacks, settle slices, slice-polling overhead, and post-boot
   harness work.
 
+Because one-time Renode process startup (`details.emulator_start_s`) is
+attributed to the first booted row of each session so campaign totals capture
+every second, `audit.boot_time_breakdown` also reports:
+
+- `session_startup`: count of sessions (`sessions`) and combined startup wall
+  time (`total_s`);
+- `steady_state`: `totals_s`, `shares`, and `percentiles_s` computed after
+  subtracting `details.emulator_start_s` from each row's `measured_boot_wall_s`
+  and `emulator_start_and_load_s`, so per-boot `p95`/`max` budgets stay
+  independent of campaign size and cold-start overhead.
+
+`tardigrade perf analyze` also emits `audit.campaign_wall_time_breakdown`,
+which reconciles campaign-level wall time across non-row and row phases:
+`calibration_s`, `control_s`, `determinism_preflight_s`, `corpus_replay_s`,
+`exploration_s`, `live_cross_checks_s`, `checkpoint_writes_s`,
+`snapshot_capture_s`, and `report_and_other_s` against `observed_wall_s`
+(reporting `session_startup_s` separately as an informational subtotal without
+double-counting it). When `parallel_workers > 1`, row boot totals sum across
+workers while `observed_wall_s` reflects wall clock, so `report_and_other_s` is
+omitted (`null`).
+
 Logical-coverage metrics include the point ledger's requested, run, evaluated,
 reused, and missing totals; candidate, distinct, planned, tested, duplicate,
 and capped first-cut states; state-search completion and stop reason; computed

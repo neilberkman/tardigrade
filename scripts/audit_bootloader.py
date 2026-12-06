@@ -4062,7 +4062,7 @@ def _main_single() -> int:
             not_requested_expected_points=not_requested_expected_points,
             require_expected_points=bool(args.require_expected_points),
         )
-        sweep_summary["wall_time_s"] = round(sweep_wall_s, 1)
+        sweep_summary["wall_time_s"] = round(sweep_wall_s, 3)
 
         report_skip_reasons(sweep_summary, _progress)
 

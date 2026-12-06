@@ -1538,14 +1538,19 @@ def run_concurrent_state_search(
         preflight: List[Any] = []
         coverage_selection = None
         preflight_exhausted = False
+        preflight_wall_s = 0.0
+        preflight_ran = False
         if samples > 0:
             pf_samples = list(explorer.preflight_states(samples))
             if pf_samples:
+                preflight_ran = True
                 remaining_wall_s = max(
                     0.0,
                     explorer.budget.max_wall_time_s - explorer._prior_elapsed,
                 )
+                pf_wall_t0 = time.monotonic()
                 pf_resp = workers[0].run_preflight(pf_samples, remaining_wall_s)
+                preflight_wall_s = max(0.0, time.monotonic() - pf_wall_t0)
                 preflight = list(pf_resp.get("preflight") or ())
                 coverage_selection = pf_resp.get("coverage_selection")
                 preflight_exhausted = bool(pf_resp.get("preflight_exhausted", False))
@@ -1564,6 +1569,7 @@ def run_concurrent_state_search(
                         "complete": False,
                         "states_booted": 0,
                         "cross_checks_run": 0,
+                        "determinism_preflight_wall_s": round(preflight_wall_s, 6),
                         "stopped_reason": "determinism_preflight",
                         "workers": n_workers,
                     }
@@ -1594,6 +1600,8 @@ def run_concurrent_state_search(
 
         if preflight:
             summary["determinism_preflight"] = preflight
+        if preflight_ran or preflight or preflight_exhausted:
+            summary["determinism_preflight_wall_s"] = round(preflight_wall_s, 6)
         if coverage_selection is not None:
             summary["recovery_coverage_mechanism_selection"] = coverage_selection
 

@@ -503,3 +503,59 @@ def test_unobservable_first_persistent_read_emits_null_and_fails_closed(tmp_path
         "audit.boot_time_breakdown.shares.pre_first_persistent_read"
     )
     assert legacy_check["violations"][0]["reason"] == "first_persistent_read_unobservable"
+
+
+def test_steady_state_percentiles_exclude_one_time_session_startup():
+    rows = [
+        _make_booted_row(
+            i,
+            emulator_start_and_load_s=0.04,
+            pre_first_persistent_read_s=1.0,
+            cut_boot_s=1.0,
+            followup_boots_s=0.0,
+            state_probe_s=0.1,
+            harness_and_stimulus_waits_s=0.06,
+        )
+        for i in range(20)
+    ]
+    # Simulate two cold Renode session startups (e.g. control + first batch row).
+    rows[0]["is_control"] = True
+    rows[0]["boot_time_breakdown"] = add_emulator_start_to_breakdown(
+        rows[0]["boot_time_breakdown"], 18.0
+    )
+    rows[1]["boot_time_breakdown"] = add_emulator_start_to_breakdown(
+        rows[1]["boot_time_breakdown"], 18.0
+    )
+
+    summary = summarize_boot_time_breakdowns(rows)
+    assert summary["session_startup"] == {"sessions": 2, "total_s": pytest.approx(36.0, abs=1e-6)}
+    # Raw p95 is heavily skewed by the two 18s cold starts.
+    assert summary["percentiles_s"]["emulator_start_and_load_s"]["p95"] > 15.0
+    assert summary["percentiles_s"]["measured_boot_wall_s"]["p95"] > 15.0
+    # Steady-state percentiles isolate per-boot speed cleanly.
+    steady = summary["steady_state"]
+    assert steady["totals_s"]["measured_boot_wall_s"] == pytest.approx(20 * 2.2, abs=1e-6)
+    assert steady["totals_s"]["emulator_start_and_load_s"] == pytest.approx(20 * 0.04, abs=1e-6)
+    assert steady["percentiles_s"]["emulator_start_and_load_s"]["p95"] == pytest.approx(0.04, abs=1e-6)
+    assert steady["percentiles_s"]["measured_boot_wall_s"]["p95"] == pytest.approx(2.2, abs=1e-6)
+    assert steady["percentiles_s"]["measured_boot_wall_s"]["max"] == pytest.approx(2.2, abs=1e-6)
+    # Campaign totals still preserve full wall time including cold starts.
+    assert summary["totals_s"]["measured_boot_wall_s"] == pytest.approx(20 * 2.2 + 36.0, abs=1e-6)
+    assert summary["accounting"]["all_states_within_tolerance"] is True
+
+    # Perf budget can gate steady-state p95 directly without cold-start inflation.
+    measurement = {
+        "schema_version": 1,
+        "audit": {"boot_time_breakdown": summary},
+    }
+    checked = check_budget(
+        measurement,
+        {
+            "schema_version": 1,
+            "max": {
+                "audit.boot_time_breakdown.steady_state.percentiles_s.measured_boot_wall_s.p95": 2.5,
+                "audit.boot_time_breakdown.session_startup.total_s": 40.0,
+            },
+        },
+    )
+    assert checked["passed"] is True

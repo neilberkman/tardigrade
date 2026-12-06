@@ -1074,6 +1074,14 @@ def merge_reports(reports):
                                      and "max_new_states" not in search.stops.values()
                                      else "max_new_states")
     summary["elapsed_s"] = max(s["elapsed_s"] for s in local)
+    summary["cross_check_wall_s"] = round(
+        sum(float(s.get("cross_check_wall_s", 0.0) or 0.0) for s in local), 6
+    )
+    if any("determinism_preflight_wall_s" in s for s in local):
+        summary["determinism_preflight_wall_s"] = round(
+            sum(float(s.get("determinism_preflight_wall_s", 0.0) or 0.0) for s in local),
+            6,
+        )
     merged_read_set = _merge_read_set_reuse_summaries(local, states, summary)
     if merged_read_set is not None:
         summary["read_set_reuse"] = merged_read_set
