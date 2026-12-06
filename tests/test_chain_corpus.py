@@ -231,7 +231,8 @@ def row(keys, *, outcome="wrong_image", state="a" * 64, new_coverage=False,
     if new_coverage:
         result["recovery_coverage"] = {"executed_pcs": [0x2000]}
     if entry:
-        result["corpus_replay"] = {"entry_id": entry}
+        result["corpus_replay_step"] = True
+        result["corpus_replay"] = {"entry_id": entry, "final": True}
     return result
 
 
@@ -1971,7 +1972,7 @@ def test_point_seed_without_resolutions_is_not_rekeyed() -> None:
     by_id = {entry["id"]: entry for entry in updated["entries"]}
     assert seed["id"] in by_id
     assert by_id[seed["id"]].get("point_ids") == ["w[4]"]
-    assert seed["id"] not in by_id[entry_id(keys)].get("seed_ids", [])
+    assert entry_id(keys) not in by_id
 
 
 def test_profile_loads_selected_corpus_replay_shard(tmp_path):
@@ -2111,25 +2112,285 @@ def test_exact_replay_adds_stability_hints_without_replacing_recorded_index():
     assert corpus_history_refusals(base, updated, [record]) == []
 
 
-def test_exact_replay_refreshes_group_size_after_unrelated_write_is_added():
-    recorded_trace = _same_target_keys(["stable"])
-    current_trace = _same_target_keys(["stable", "other"])
-    existing = corpus_entry([recorded_trace[0]])
+def test_same_target_group_growth_prevents_exact_replay_and_hint_refresh():
+    recorded_trace = _same_target_keys(["stable"] * 4)
+    current_trace = _same_target_keys(["stable"] * 5)
+    existing = corpus_entry([recorded_trace[1]])
     base = dict(empty_corpus(), entries=[existing])
     resolution = TraceKeys(current_trace).resolve(existing["keys"][0])
-    assert resolution["status"] == "exact"
-    replay = row([current_trace[0]], outcome="success", entry=existing["id"])
+    assert resolution["status"] == "approximate"
+    assert resolution["differences"] == ["occurrence"]
+    replay = row([current_trace[1]], outcome="success", entry=existing["id"])
     record = {
         "entry_id": existing["id"],
         "status": "replayed",
-        "resolved_keys": [current_trace[0]],
-        "resolutions": [dict(resolution, observed_key=current_trace[0])],
+        "resolved_keys": [current_trace[1]],
+        "resolutions": [dict(resolution, observed_key=current_trace[1])],
     }
 
-    updated, _ = update_corpus(base, [replay], [record])
+    updated, summary = update_corpus(
+        base, [replay], [record], exact_replay_keys_only=True
+    )
 
-    assert updated["entries"][0]["keys"][0]["group_size_hint"] == 2
+    assert updated["entries"][0]["keys"][0]["group_size_hint"] == 4
+    assert updated["entries"][0]["last_outcome"] == existing["last_outcome"]
     assert corpus_history_refusals(base, updated, [record]) == []
+    assert "approximate resolution" in corpus_policy_failure(
+        summary, {"error_on_approximate": True}, [record]
+    )
+
+
+def test_unrelated_target_group_keeps_exact_replay():
+    recorded = _same_target_keys(["stable"])[0]
+    unrelated = cut_keys(
+        [operation(1, offset=0xF80)],
+        [("fill", "other")],
+        0x1000,
+        (("store", 0x1000, 0x3000),),
+    )[0]
+
+    resolution = TraceKeys([recorded, unrelated]).resolve(recorded)
+
+    assert resolution["status"] == "exact"
+
+
+def test_approximate_protected_replay_does_not_poison_committed_history():
+    original_keys = _same_target_keys(["stable"])
+    substitute_keys = _same_target_keys(["inserted", "stable"])[1:]
+    original = corpus_entry(
+        original_keys, outcome="fail", purposes=["seed", "boundary"]
+    )
+    original["signature"]["fault_class"] = "unrecoverable"
+    base = dict(empty_corpus(), entries=[original])
+    replay = row(substitute_keys, outcome="success", entry=original["id"])
+    record = {
+        "entry_id": original["id"],
+        "status": "replayed",
+        "resolved_keys": substitute_keys,
+        "resolutions": [{
+            "status": "approximate",
+            "differences": ["occurrence"],
+            "observed_key": substitute_keys[0],
+        }],
+    }
+
+    updated, summary = update_corpus(base, [replay], [record])
+
+    stored = updated["entries"][0]
+    assert stored["keys"] == original_keys
+    for field in (
+        "signature", "last_outcome", "last_classification", "ever_passed",
+        "pass_streak", "failure_streak",
+    ):
+        assert stored[field] == original[field]
+    assert summary["classifications"] == {"approximate_replay": 1}
+
+    exact_replay = row(original_keys, outcome="wrong_image", entry=original["id"])
+    exact_record = {
+        "entry_id": original["id"],
+        "status": "replayed",
+        "resolved_keys": original_keys,
+        "resolutions": [{
+            "status": "exact", "observed_key": original_keys[0]
+        }],
+    }
+    exact, exact_summary = update_corpus(
+        updated, [exact_replay], [exact_record]
+    )
+    assert exact_summary["classifications"] == {"fails_the_same_way": 1}
+    assert exact["entries"][0]["last_classification"] == "fails_the_same_way"
+
+    exact_replay["corpus_replay_step"] = True
+    exact_replay["corpus_replay"].update(
+        final=True, resolutions=exact_record["resolutions"]
+    )
+    published, report = publish_deltas(
+        updated,
+        [make_delta(updated, [exact_replay], [exact_record])],
+        policy={
+            "error_on_regression": True,
+            "error_on_different_failure": True,
+        },
+    )
+    assert report["status"] == "published"
+    assert published["entries"][0]["last_classification"] == "fails_the_same_way"
+
+
+def test_approximate_protected_replay_survives_bounded_corpus():
+    original_keys = _same_target_keys(["stable"])
+    substitute_keys = _same_target_keys(["inserted", "stable"])[1:]
+    original = corpus_entry(
+        original_keys, outcome="fail", purposes=["seed", "boundary"]
+    )
+    base = dict(empty_corpus(), entries=[original])
+    replay = row(substitute_keys, outcome="success", entry=original["id"])
+    record = {
+        "entry_id": original["id"],
+        "status": "replayed",
+        "resolved_keys": substitute_keys,
+        "resolutions": [{
+            "status": "approximate",
+            "differences": ["occurrence"],
+            "observed_key": substitute_keys[0],
+        }],
+    }
+
+    updated, _ = update_corpus(
+        base,
+        [replay],
+        [record],
+        max_entries=1,
+        refuse_protected_overflow=False,
+    )
+
+    assert [entry["id"] for entry in updated["entries"]] == [original["id"]]
+    assert updated["retired"] == []
+
+
+def test_publish_refuses_completed_replay_without_final_row():
+    keys = key_chain(function="boundary", indices=(2,))
+    entry = corpus_entry(keys, outcome="pass", ever_passed=True)
+    base = dict(empty_corpus(), entries=[entry])
+    record = {
+        "entry_id": entry["id"],
+        "status": "replayed",
+        "resolved_keys": keys,
+        "resolutions": [{"status": "exact", "observed_key": keys[0]}],
+    }
+    orphan = make_delta(base, [], [record])
+
+    for policy in ({}, {"error_on_regression": True, "error_on_deferred": False}):
+        with pytest.raises(CorpusPublishRefused) as refused:
+            publish_deltas(base, [orphan], policy=policy)
+        assert refused.value.report["refused"] == [{
+            "rule": "missing_final_replay_row",
+            "entry_ids": [entry["id"]],
+            "reason": "completed replay records require matching final replay rows",
+        }]
+        assert base["entries"][0]["last_outcome"] == "pass"
+
+    discovered = row(
+        key_chain(function="new_failure", indices=(8,)), state="8" * 64
+    )
+    exploration = make_delta(base, [discovered], [])
+    for deltas in ([orphan, exploration], [exploration, orphan]):
+        with pytest.raises(CorpusPublishRefused, match="matching final replay rows"):
+            publish_deltas(base, deltas)
+
+
+@pytest.mark.parametrize("counterfeit", ["prefix", "not_replay_step"])
+def test_publish_does_not_accept_counterfeit_final_replay_row(counterfeit):
+    keys = key_chain(function="boundary", indices=(2,))
+    entry = corpus_entry(keys, outcome="pass", ever_passed=True)
+    base = dict(empty_corpus(), entries=[entry])
+    record = {
+        "entry_id": entry["id"],
+        "status": "replayed",
+        "resolved_keys": keys,
+        "resolutions": [{"status": "exact", "observed_key": keys[0]}],
+    }
+    replay = row(keys, outcome="success", entry=entry["id"])
+    replay["corpus_replay"].update(
+        final=counterfeit != "prefix",
+        resolutions=record["resolutions"],
+    )
+    if counterfeit == "not_replay_step":
+        replay.pop("corpus_replay_step")
+
+    with pytest.raises(CorpusPublishRefused, match="matching final replay rows"):
+        publish_deltas(base, [make_delta(base, [replay], [record])])
+
+
+def test_publish_classifies_completed_replay_with_final_row():
+    keys = key_chain(function="boundary", indices=(2,))
+    entry = corpus_entry(keys, outcome="pass", ever_passed=True)
+    base = dict(empty_corpus(), entries=[entry])
+    record = {
+        "entry_id": entry["id"],
+        "status": "replayed",
+        "resolved_keys": keys,
+        "resolutions": [{"status": "exact", "observed_key": keys[0]}],
+    }
+    replay = row(keys, outcome="wrong_image", entry=entry["id"])
+    replay["corpus_replay_step"] = True
+    replay["corpus_replay"].update(
+        final=True, resolutions=record["resolutions"]
+    )
+    delta = make_delta(base, [replay], [record])
+
+    with pytest.raises(CorpusPublishRefused) as refused:
+        publish_deltas(
+            base, [delta], policy={"error_on_regression": True}
+        )
+    assert refused.value.report["refused"] == [{
+        "rule": "error_on_regression",
+        "reason": "fails again after passing",
+    }]
+
+    published, report = publish_deltas(base, [delta])
+    assert report["merge_summary"]["classifications"] == {
+        "fails_again_after_passing": 1
+    }
+    assert published["entries"][0]["last_outcome"] == "fail"
+
+
+def test_publish_does_not_pair_selected_replay_with_stale_final_row():
+    original_keys = key_chain(function="boundary", indices=(2,))
+    current_keys = key_chain(function="moved_boundary", indices=(2,))
+    entry = corpus_entry(original_keys, outcome="pass", ever_passed=True)
+    base = dict(empty_corpus(), entries=[entry])
+    stale = row(original_keys, outcome="success", entry=entry["id"])
+    stale["corpus_replay"]["resolutions"] = [{
+        "status": "exact", "observed_key": original_keys[0],
+    }]
+    weak_record = {"entry_id": entry["id"], "status": "not_found"}
+    selected_record = {
+        "entry_id": entry["id"],
+        "status": "replayed",
+        "resolved_keys": current_keys,
+        "resolutions": [{
+            "status": "exact", "observed_key": current_keys[0],
+        }],
+    }
+
+    with pytest.raises(CorpusPublishRefused) as refused:
+        publish_deltas(base, [
+            make_delta(base, [stale], [weak_record]),
+            make_delta(base, [], [selected_record]),
+        ])
+
+    assert refused.value.report["refused"][0]["rule"] == (
+        "missing_final_replay_row"
+    )
+
+
+def test_publish_refuses_conflicting_final_rows_for_one_entry():
+    keys = key_chain(function="boundary", indices=(2,))
+    entry = corpus_entry(keys, outcome="pass", ever_passed=True)
+    base = dict(empty_corpus(), entries=[entry])
+    resolutions = [{"status": "exact", "observed_key": keys[0]}]
+    record = {
+        "entry_id": entry["id"],
+        "status": "replayed",
+        "resolved_keys": keys,
+        "resolutions": resolutions,
+    }
+    passing = row(keys, outcome="success", entry=entry["id"])
+    passing["corpus_replay"]["resolutions"] = resolutions
+    failing = row(keys, outcome="wrong_image", entry=entry["id"])
+    failing["corpus_replay"]["resolutions"] = resolutions
+
+    with pytest.raises(CorpusPublishRefused) as refused:
+        publish_deltas(base, [
+            make_delta(base, [passing], [record]),
+            make_delta(base, [failing], [record]),
+        ])
+
+    assert refused.value.report["refused"] == [{
+        "rule": "conflicting_final_replay_rows",
+        "entry_ids": [entry["id"]],
+        "reason": "completed replay rows disagree for the same corpus entry",
+    }]
 
 
 def test_replay_only_refreshes_all_exact_keys_without_changing_entry_id():
@@ -2916,6 +3177,95 @@ def test_corpus_merge_profile_matches_explicit_publication_options(tmp_path):
     assert load_corpus(profile_working) == load_corpus(explicit_output)
 
 
+def test_corpus_merge_profile_forwards_all_replay_policy_guards(tmp_path):
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
+
+    settings = cli._corpus_profile_settings(profile)
+    corpus = load_profile(profile).fault_sweep.phase2_fault.state_search.corpus
+
+    assert settings["policy"] == {
+        "error_on_regression": corpus.error_on_regression,
+        "error_on_different_failure": corpus.error_on_different_failure,
+        "error_on_not_found": corpus.error_on_not_found,
+        "error_on_deferred": corpus.error_on_deferred,
+        "error_on_approximate": corpus.error_on_approximate,
+    }
+    assert settings["policy"]["error_on_regression"] is True
+    assert settings["policy"]["error_on_different_failure"] is True
+
+
+@pytest.mark.parametrize(
+    ("prior_outcome", "ever_passed", "replay_outcome", "rule"),
+    [
+        ("pass", True, "wrong_image", "error_on_regression"),
+        ("fail", False, "hard_fault", "error_on_different_failure"),
+    ],
+)
+def test_corpus_merge_profile_refuses_history_loss_before_joint_publication(
+    tmp_path, prior_outcome, ever_passed, replay_outcome, rule
+):
+    from tardigrade import cli
+
+    keys = key_chain(function="committed", indices=(3,))
+    committed = corpus_entry(
+        keys,
+        outcome=prior_outcome,
+        ever_passed=ever_passed,
+        purposes=["boundary"],
+    )
+    if prior_outcome == "pass":
+        committed["signature"] = {
+            "outcome": "success", "issue_reasons": [], "fault_class": "recoverable"
+        }
+    base = dict(empty_corpus(), entries=[committed])
+    working = tmp_path / "working.yaml"
+    write_corpus_atomic(working, base)
+    original = working.read_bytes()
+
+    replay_row = row(
+        keys, outcome=replay_outcome, entry=committed["id"]
+    )
+    replay_row["corpus_replay_step"] = True
+    replay_row["corpus_replay"].update(
+        final=True,
+        resolutions=[{"status": "exact", "observed_key": keys[0]}],
+    )
+    replay_record = {
+        "entry_id": committed["id"],
+        "status": "replayed",
+        "resolved_keys": keys,
+        "resolutions": [{"status": "exact", "observed_key": keys[0]}],
+    }
+    replay_delta = tmp_path / "chains.yaml.shard-1.delta.yaml"
+    write_delta_atomic(
+        replay_delta, make_delta(base, [replay_row], [replay_record])
+    )
+    new_keys = key_chain(function="new_finding", indices=(9,))
+    exploration_delta = tmp_path / "chains.yaml.shard-0.delta.yaml"
+    write_delta_atomic(
+        exploration_delta,
+        make_delta(base, [row(new_keys, outcome="wrong_image")], []),
+    )
+    profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
+    summary = tmp_path / "publication.json"
+
+    assert cli.main([
+        "corpus", "merge", str(exploration_delta), str(replay_delta),
+        "--profile", str(profile), "--summary", str(summary),
+    ]) == 1
+
+    publication = json.loads(summary.read_text())
+    assert publication["status"] == "refused"
+    assert {item["rule"] for item in publication["refused"]} == {rule}
+    assert working.read_bytes() == original
+    assert entry_id(new_keys) not in {
+        entry["id"] for entry in load_corpus(working)["entries"]
+    }
+
+
 def test_corpus_merge_profile_can_stage_output_without_touching_working(tmp_path):
     from tardigrade import cli
 
@@ -2923,12 +3273,24 @@ def test_corpus_merge_profile_can_stage_output_without_touching_working(tmp_path
     staged = tmp_path / "staged" / "chains.yaml"
     summary = tmp_path / "staged" / "publish.json"
     delta = tmp_path / "chains.yaml.shard-1.delta.yaml"
-    base = dict(empty_corpus(), entries=[corpus_entry(key_chain(function="old"))])
+    base = dict(empty_corpus(), entries=[corpus_entry(
+        key_chain(function="old"), outcome="pass", ever_passed=True,
+    )])
     write_corpus_atomic(working, base)
-    write_delta_atomic(delta, make_delta(base, [], [{
+    replay = row(
+        base["entries"][0]["keys"],
+        entry=base["entries"][0]["id"],
+        outcome="success",
+    )
+    resolutions = [{
+        "status": "exact", "observed_key": base["entries"][0]["keys"][0],
+    }]
+    replay["corpus_replay"]["resolutions"] = resolutions
+    write_delta_atomic(delta, make_delta(base, [replay], [{
         "entry_id": base["entries"][0]["id"],
         "status": "replayed",
-        "resolutions": [{"status": "exact"}],
+        "resolved_keys": base["entries"][0]["keys"],
+        "resolutions": resolutions,
     }]))
     profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
     original = working.read_bytes()

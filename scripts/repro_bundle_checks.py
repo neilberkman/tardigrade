@@ -102,6 +102,21 @@ def invariant_failures(violations: Any) -> List[Dict[str, Any]]:
         for field in ("observed_operands", "observed_tuple"):
             if name == "state_relations" and field in details:
                 failure["observed"] = details[field]
+        staged_evidence = {}
+        for field in ("after_cut", "after_repeat"):
+            values = details.get(field)
+            if not isinstance(values, list):
+                continue
+            normalized = [
+                dict(sorted(value.items())) if isinstance(value, dict) else value
+                for value in values
+            ]
+            staged_evidence[field] = sorted(
+                normalized,
+                key=lambda value: json.dumps(value, sort_keys=True),
+            )
+        if staged_evidence:
+            failure["observed"] = staged_evidence
         failure["description"] = str(item.get("description") or "")
         failures.append(failure)
     return failures
@@ -236,12 +251,24 @@ def bundle_observation(source: Dict[str, Any], inputs: Dict[str, Any]) -> Dict[s
         for name in BUNDLE_SIGNAL_FIELDS
         if source_signals.get(name) is not None
     }
+    cycles = source.get("boot_cycles") if isinstance(source.get("boot_cycles"), list) else []
+    first_cycle = cycles[0] if cycles and isinstance(cycles[0], dict) else {}
+    last_cycle = cycles[-1] if cycles and isinstance(cycles[-1], dict) else {}
+    boot_outcome = source.get("boot_outcome")
+    if boot_outcome is None:
+        boot_outcome = first_cycle.get("boot_outcome", source.get("observed_outcome"))
+    final_boot_outcome = source.get("final_boot_outcome")
+    if final_boot_outcome is None:
+        final_boot_outcome = last_cycle.get(
+            "boot_outcome", source.get("observed_outcome", boot_outcome)
+        )
     observation: Dict[str, Any] = {
         "fault_at": inputs.get("fault_at", 0),
         "fault_type": inputs.get("fault_type"),
         "is_control": False,
         "fault_injected": True,
-        "boot_outcome": source.get("observed_outcome", source.get("boot_outcome")),
+        "boot_outcome": boot_outcome,
+        "final_boot_outcome": final_boot_outcome,
         "boot_slot": source.get("boot_slot"),
         "signals": signals,
     }
@@ -253,8 +280,8 @@ def bundle_observation(source: Dict[str, Any], inputs: Dict[str, Any]) -> Dict[s
         observation["control_state"] = inputs["control_state"]
     if isinstance(inputs.get("update_sequence"), dict):
         observation["update_sequence"] = inputs["update_sequence"]
-    if isinstance(source.get("boot_cycles"), list):
-        observation["boot_cycles"] = source["boot_cycles"]
+    if cycles:
+        observation["boot_cycles"] = cycles
     for stage in ("semantic_state", "fault_semantic_state"):
         if isinstance(source.get(stage), dict):
             observation[stage] = source[stage]
@@ -355,8 +382,12 @@ def compare_failures(
             missing.append(item)
             continue
         other = candidates.pop(0)
-        if "observed" in item and "observed" in other:
-            changed.append(dict(item, observed_now=other["observed"], description_now=other.get("description")))
+        if "observed" in item or "observed" in other:
+            changed.append(dict(
+                item,
+                observed_now=other.get("observed"),
+                description_now=other.get("description"),
+            ))
         else:
             recurred.append(item)
     unrecorded = [item for items in pool.values() for item in items]

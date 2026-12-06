@@ -834,6 +834,35 @@ def test_reset_handler_entry_waits_for_stimulus_delivery_hold() -> None:
     assert delivered == [b"boot-one"]
 
 
+def test_firmware_reset_symbol_installs_boot_entry_observer_without_terminal_gate() -> None:
+    source = RUNTIME.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(RUNTIME))
+    run_point = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "run_until_done"
+    )
+    condition = next(
+        node.test for node in ast.walk(run_point)
+        if isinstance(node, ast.If)
+        and any(
+            isinstance(child, ast.Name) and child.id == "approved_dwell_state"
+            for child in ast.walk(node.test)
+        )
+        and any(
+            isinstance(child, ast.Constant)
+            and child.value == "firmware_reset_symbol"
+            for child in ast.walk(node.test)
+        )
+    )
+
+    namespace = {
+        "terminal_after_reset": False,
+        "approved_dwell_state": None,
+        "firmware_reset_symbol": "request_reset",
+    }
+    assert eval(compile(ast.Expression(condition), str(RUNTIME), "eval"), namespace)
+
+
 def test_unsolicited_machine_reset_advances_boot_and_isolates_responses() -> None:
     delivered: list[bytes] = []
     api = StimulusAPI(

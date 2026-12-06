@@ -25,7 +25,11 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from export_repro import ExportReproError, export_reproducer  # noqa: E402
+from export_repro import (  # noqa: E402
+    ExportReproError,
+    _render_reproduce_recovery_py,
+    export_reproducer,
+)
 from profile_loader import load_profile  # noqa: E402
 from recovery_state import PersistentState  # noqa: E402
 from repro_bundle_checks import bundle_observation  # noqa: E402
@@ -418,6 +422,8 @@ def test_bundle_carries_recovery_setup_and_boot_cycle_hook(tmp_path):
     assert symbol_addresses["Reset_Handler"] == ["0x10000028"]
 
     source = (bundle / "reproduce_recovery.py").read_text(encoding="utf-8")
+    assert "cpu_ref.AddHook(init_pc & ~1, _reset_entry_observed)" in source
+    assert "if stimulus.reset_pending:" in source
     tree = ast.parse(source)
     resolver = next(
         node for node in tree.body
@@ -437,6 +443,60 @@ def test_bundle_carries_recovery_setup_and_boot_cycle_hook(tmp_path):
     assert namespace["_standalone_symbol_addresses"](
         LoadedBootloaderBus(), meta["recovery_config"], "cut_fence"
     ) == [0x10000014]
+
+
+def test_standalone_reset_gate_and_logical_cycle_preserve_reset_context() -> None:
+    source = _render_reproduce_recovery_py()
+    tree = ast.parse(source)
+    functions = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name in {
+            "_reset_gate_satisfied",
+            "_clear_sticky_after_reset",
+            "_enrich_probe_context_with_boot_role",
+        }
+    }
+    namespace = {
+        "terminal_after_reset": True,
+        "boot_role": {"cycle": 0, "reset_kind": "power_on"},
+        "reset_completion": {"observed": False},
+        "sticky_vtor": {"captured": True, "value": 7, "slot": "exec"},
+        "sticky_pc": {"captured": True, "value": 9, "slot": "exec"},
+    }
+    exec(
+        compile(
+            ast.Module(body=list(functions.values()), type_ignores=[]),
+            "reproduce_recovery.py",
+            "exec",
+        ),
+        namespace,
+    )
+
+    assert namespace["_reset_gate_satisfied"]() is False
+    namespace["boot_role"].update(cycle=1, reset_kind="firmware_requested")
+    assert namespace["_reset_gate_satisfied"]() is False
+    namespace["reset_completion"]["observed"] = True
+    assert namespace["_reset_gate_satisfied"]() is True
+    namespace["_clear_sticky_after_reset"]()
+    assert namespace["sticky_vtor"] == {
+        "captured": False, "value": 0, "slot": None,
+    }
+    assert namespace["sticky_pc"] == {
+        "captured": False, "value": 0, "slot": None,
+    }
+
+    context = {}
+    namespace["_enrich_probe_context_with_boot_role"](
+        context,
+        {"cycle": 1, "reset_kind": "firmware_requested"},
+        0,
+    )
+    assert context["boot_role"]["cycle"] == context["cycle"] == 0
+    assert context["boot_role"]["reset_kind"] == "firmware_requested"
+    assert "cycle=0, boot_role=boot_role" in source
+    assert "'reset_kind': str(boot_role.get('reset_kind') or 'power_on')" in source
 
 
 def test_bundle_uses_the_audits_resolved_auto_volatile_regions(tmp_path):
@@ -666,6 +726,70 @@ def test_bundle_observation_carries_reference_atomicity_telemetry() -> None:
 
     assert observed["boot_cycles"] == cycles
     assert observed["update_sequence"] == sequence
+
+
+def test_bundle_observation_preserves_initial_and_final_boot_outcomes() -> None:
+    cycles = [
+        {"cycle": 0, "boot_outcome": "hard_fault"},
+        {"cycle": 1, "boot_outcome": "success"},
+    ]
+
+    dry_run = bundle_observation(
+        {"boot_outcome": "hard_fault", "boot_cycles": cycles}, {}
+    )
+    standalone = bundle_observation(
+        {
+            "observed_outcome": "success",
+            "boot_outcome": "hard_fault",
+            "final_boot_outcome": "success",
+            "boot_cycles": cycles,
+        },
+        {},
+    )
+
+    assert dry_run["boot_outcome"] == standalone["boot_outcome"] == "hard_fault"
+    assert dry_run["final_boot_outcome"] == standalone["final_boot_outcome"] == "success"
+
+
+def test_reference_atomicity_failure_comparison_keeps_stage_evidence() -> None:
+    import repro_bundle_checks as bundle_checks
+
+    def failure(after_cut, after_repeat):
+        return bundle_checks.invariant_failures([{
+            "name": "reference_state_atomicity",
+            "details": {
+                "after_cut": after_cut,
+                "after_repeat": after_repeat,
+            },
+        }])[0]
+
+    recorded = failure(
+        [{"path": "config.alpha", "actual": 1}],
+        [{"path": "config.beta", "actual": 2}],
+    )
+    same = failure(
+        [{"actual": 1, "path": "config.alpha"}],
+        [{"actual": 2, "path": "config.beta"}],
+    )
+    other_path = failure(
+        [{"path": "config.gamma", "actual": 1}],
+        [{"path": "config.beta", "actual": 2}],
+    )
+    other_value = failure(
+        [{"path": "config.alpha", "actual": 9}],
+        [{"path": "config.beta", "actual": 2}],
+    )
+
+    assert bundle_checks.compare_failures([recorded], [same])["recurred"] == [recorded]
+    assert bundle_checks.compare_failures([recorded], [other_path])["changed"]
+    assert bundle_checks.compare_failures([recorded], [other_value])["changed"]
+    missing_evidence = bundle_checks.invariant_failures([{
+        "name": "reference_state_atomicity",
+        "details": {},
+    }])[0]
+    comparison = bundle_checks.compare_failures([recorded], [missing_evidence])
+    assert comparison["recurred"] == []
+    assert comparison["changed"][0]["observed_now"] is None
 
 
 def test_bundle_without_declared_dynamic_import_reports_the_missing_module(tmp_path):

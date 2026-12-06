@@ -1565,6 +1565,21 @@ def check_reference_state_atomicity(
     result_dict = result_dict or {}
     if result_dict.get("fault_injected") is False:
         return
+    outcome_cycles = boot_cycles
+    if outcome_cycles is None:
+        outcome_cycles = result_dict.get("boot_cycles")
+    final_outcome = result_dict.get("final_boot_outcome")
+    if (
+        final_outcome is None
+        and isinstance(outcome_cycles, list)
+        and outcome_cycles
+        and isinstance(outcome_cycles[-1], dict)
+    ):
+        final_outcome = outcome_cycles[-1].get("boot_outcome")
+    if final_outcome is None:
+        final_outcome = result.boot_outcome
+    if str(final_outcome or "") != "success":
+        return
     sequence = result_dict.get("update_sequence")
     phase_records = sequence.get("phase_records") if isinstance(sequence, dict) else None
     if not isinstance(phase_records, list) or not phase_records:
@@ -1605,6 +1620,19 @@ def check_reference_state_atomicity(
 
     raw_ignored = raw_config.get("ignore", [])
     raw_must_change = raw_config.get("must_change", [])
+    raw_verify_only = raw_config.get("verify_only", {}) or {}
+    if not isinstance(raw_verify_only, dict):
+        raise ValueError("reference_state_atomicity verify_only must be a mapping")
+    verify_only: Dict[str, str] = {}
+    for raw_path, raw_check in raw_verify_only.items():
+        path = raw_path.strip() if isinstance(raw_path, str) else ""
+        check = raw_check.strip() if isinstance(raw_check, str) else ""
+        if not path or not check:
+            raise ValueError(
+                "reference_state_atomicity verify_only must map non-empty paths "
+                "to non-empty verification paths"
+            )
+        verify_only[path] = check
     finding_code = raw_config.get(
         "finding_code", "REFERENCE_STATE_ATOMICITY_VIOLATION"
     )
@@ -1693,6 +1721,48 @@ def check_reference_state_atomicity(
     before_flat = _reference_atomicity_flatten(before_state)
     after_flat = _reference_atomicity_flatten(after_state)
     reference_paths = set(before_flat) | set(after_flat)
+    for path, check in verify_only.items():
+        if not any(
+            candidate == path or candidate.startswith(path + ".")
+            for candidate in reference_paths
+        ):
+            raise ValueError(
+                "reference_state_atomicity verify_only path {!r} is missing "
+                "from both references".format(path)
+            )
+        if check not in before_flat or check not in after_flat:
+            raise ValueError(
+                "reference_state_atomicity verify_only check {!r} is missing "
+                "from a reference".format(check)
+            )
+        if before_flat[check] is not True or after_flat[check] is not True:
+            raise ValueError(
+                "reference_state_atomicity verify_only check {!r} must be true "
+                "in both references".format(check)
+            )
+        if _reference_atomicity_ignored(check, ignored):
+            raise ValueError(
+                "reference_state_atomicity verify_only check {!r} is ignored".format(
+                    check
+                )
+            )
+        if check in tolerated:
+            raise ValueError(
+                "reference_state_atomicity verify_only check {!r} is tolerated".format(
+                    check
+                )
+            )
+        if _reference_atomicity_repeat_rule(check, repeat_rules) != "exact":
+            raise ValueError(
+                "reference_state_atomicity verify_only check {!r} must use "
+                "exact repeat verification".format(check)
+            )
+
+    def verified_content(path: str) -> bool:
+        return any(
+            (path == prefix or path.startswith(prefix + ".")) and path != check
+            for prefix, check in verify_only.items()
+        )
     for path in repeat_rules:
         if not any(
             candidate == path or candidate.startswith(path + ".")
@@ -1706,6 +1776,7 @@ def check_reference_state_atomicity(
     tracked_paths = sorted(
         path for path in reference_paths
         if not _reference_atomicity_ignored(path, ignored)
+        and not verified_content(path)
     )
     for path in tracked_paths:
         if path not in before_flat or path not in after_flat:
@@ -1794,6 +1865,7 @@ def check_reference_state_atomicity(
 
     cut_observations: List[Dict[str, Any]] = []
     cut_by_path: Dict[str, Dict[str, Any]] = {}
+    cut_flat = _reference_atomicity_flatten(cut_state)
     for path in tracked_paths:
         actual = _lookup_dotted_state_path(
             cut_state, path, "reference_state_atomicity cut"
@@ -1816,6 +1888,15 @@ def check_reference_state_atomicity(
             observation["written"] = written_flat[path]
         cut_observations.append(observation)
         cut_by_path[path] = observation
+    cut_extra_observations = [
+        _reference_atomicity_observation(
+            path, None, None, cut_flat[path], "cut", "unexpected"
+        )
+        for path in sorted(set(cut_flat) - reference_paths)
+        if not _reference_atomicity_ignored(path, ignored)
+        and not verified_content(path)
+    ]
+    cut_observations.extend(cut_extra_observations)
 
     tolerated_state_index = None
     for index, state in enumerate(tolerated_states):
@@ -1834,6 +1915,7 @@ def check_reference_state_atomicity(
             break
 
     violations: List[Dict[str, Any]] = []
+    violations.extend(cut_extra_observations)
     unchanged_failures = [
         cut_by_path[path] for path in unchanged_paths
         if cut_by_path[path]["phase"] not in {"before", "tolerated"}
@@ -1859,6 +1941,7 @@ def check_reference_state_atomicity(
 
     repeat_observations: List[Dict[str, Any]] = []
     for cycle_index, state in repeat_states:
+        repeat_flat = _reference_atomicity_flatten(state)
         for path in tracked_paths:
             actual = _lookup_dotted_state_path(
                 state, path, "reference_state_atomicity repeat"
@@ -1899,6 +1982,18 @@ def check_reference_state_atomicity(
             repeat_observations.append(observation)
             if phase == "unexpected":
                 violations.append(observation)
+        for path in sorted(set(repeat_flat) - reference_paths):
+            if (
+                _reference_atomicity_ignored(path, ignored)
+                or verified_content(path)
+            ):
+                continue
+            observation = _reference_atomicity_observation(
+                path, None, None, repeat_flat[path], "repeat", "unexpected"
+            )
+            observation["cycle"] = cycle_index
+            repeat_observations.append(observation)
+            violations.append(observation)
 
     if not violations:
         return
@@ -1930,6 +2025,55 @@ def check_reference_state_atomicity(
         "tolerated_state": tolerated_state_index,
         "fault_at": result.fault_at,
     }
+    for stage, key in (("cut", "after_cut"), ("repeat", "after_repeat")):
+        staged = []
+        for item in unique_violations:
+            if item["stage"] != stage:
+                continue
+            evidence = dict(item)
+            path = item["path"]
+            expected = (
+                after_flat.get(path)
+                if stage == "repeat" and path in changed_paths
+                else before_flat.get(path)
+            )
+            evidence["expected"] = expected
+            if item.get("actual") is None and expected is not None:
+                evidence["disposition"] = "lost"
+            elif item.get("actual") == expected:
+                evidence["disposition"] = "unchanged"
+            else:
+                evidence["disposition"] = "changed"
+            staged.append(evidence)
+        if staged:
+            details[key] = staged
+    written_path_values = {}
+    for stage, key in (("cut", "after_cut"), ("repeat", "after_repeat")):
+        staged_values = [
+            item
+            for item in unique_violations
+            if item["stage"] == stage and item["path"] in changed_paths
+        ]
+        if staged_values:
+            paths = [item["path"] for item in staged_values]
+            if len(paths) == len(set(paths)):
+                written_path_values[key] = {
+                    item["path"]: item.get("actual") for item in staged_values
+                }
+            else:
+                written_path_values[key] = [
+                    {
+                        "path": item["path"],
+                        "actual": item.get("actual"),
+                        **(
+                            {"cycle": item["cycle"]}
+                            if "cycle" in item else {}
+                        ),
+                    }
+                    for item in staged_values
+                ]
+    if written_path_values:
+        details["written_path_values"] = written_path_values
     if finding_codes:
         details["finding_codes"] = applied_finding_codes
         if len(applied_finding_codes) == 1:
