@@ -262,13 +262,30 @@ def _is_skipped(row: Mapping[str, Any]) -> bool:
     return bool(row.get("skip_reason") or row.get("boot_outcome") == "skipped")
 
 
-def _row_outcome_boots(row: Mapping[str, Any]) -> int:
-    cycles = row.get("boot_cycles")
-    if isinstance(cycles, list):
-        return len(cycles)
-    if _is_skipped(row) or _is_infrastructure(row):
+def _is_reused_state_row(row: Mapping[str, Any]) -> bool:
+    if row.get("reused") is True:
+        return True
+    rs = row.get("recovery_state_search")
+    return isinstance(rs, Mapping) and rs.get("reused") is True
+
+
+def _row_booted_states(row: Mapping[str, Any]) -> int:
+    if _is_skipped(row) or _is_infrastructure(row) or _is_reused_state_row(row):
         return 0
     return 1
+
+
+def _row_boot_cycles(row: Mapping[str, Any]) -> int:
+    if _is_skipped(row) or _is_infrastructure(row) or _is_reused_state_row(row):
+        return 0
+    cycles = row.get("boot_cycles")
+    if isinstance(cycles, list) and len(cycles) > 0:
+        return len(cycles)
+    return 1
+
+
+def _row_outcome_boots(row: Mapping[str, Any]) -> int:
+    return _row_boot_cycles(row)
 
 
 def _calibration_breakdown(report: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -552,15 +569,67 @@ def analyze_audit_report(report: Mapping[str, Any]) -> Dict[str, Any]:
     if not isinstance(states_booted, int) or isinstance(states_booted, bool) or states_booted < 0:
         states_booted = None
 
-    state_rows = [row for row in faults if row.get("fault_type") == "rs"]
+    corpus = search.get("corpus") if isinstance(search.get("corpus"), Mapping) else None
+    corpus_replay_boots: int | None = None
+    replay_counted_in_states_booted: bool | None = None
+    if isinstance(corpus, Mapping):
+        raw_replay = corpus.get("replay_boots")
+        if isinstance(raw_replay, int) and not isinstance(raw_replay, bool) and raw_replay >= 0:
+            corpus_replay_boots = raw_replay
+        raw_counted = corpus.get("replay_boots_counted_in_states_booted")
+        if isinstance(raw_counted, bool):
+            replay_counted_in_states_booted = raw_counted
+
+    state_rows = [row for row in rows if row.get("fault_type") == "rs"]
     other_rows = [row for row in rows if row.get("fault_type") != "rs"]
-    outcome_boots = sum(_row_outcome_boots(row) for row in other_rows)
+    other_booted_states = sum(_row_booted_states(row) for row in other_rows)
+    other_boot_cycles = sum(_row_boot_cycles(row) for row in other_rows)
+    row_state_booted_states = sum(_row_booted_states(row) for row in state_rows)
+    row_state_boot_cycles = sum(_row_boot_cycles(row) for row in state_rows)
+    row_corpus_replay_states = sum(
+        _row_booted_states(row)
+        for row in state_rows
+        if row.get("corpus_replay_step") is True
+    )
+    if corpus_replay_boots is None and row_corpus_replay_states > 0:
+        corpus_replay_boots = row_corpus_replay_states
+
+    summary_state_booted: int | None = None
     if states_booted is not None:
-        outcome_boots += states_booted
-        boot_source = "recovery_state_search.states_booted plus non-search outcome rows"
-    else:
-        outcome_boots += sum(_row_outcome_boots(row) for row in state_rows)
+        summary_state_booted = states_booted
+        if replay_counted_in_states_booted is False and corpus_replay_boots:
+            summary_state_booted += corpus_replay_boots
+
+    if summary_state_booted is not None:
+        state_search_booted_states: int | None = max(
+            summary_state_booted, row_state_booted_states
+        )
+        unrepresented_states = max(0, summary_state_booted - row_state_booted_states)
+        state_search_boot_cycles: int | None = (
+            row_state_boot_cycles + unrepresented_states
+        )
+        if row_state_booted_states >= summary_state_booted and row_state_booted_states > 0:
+            boot_source = "runtime result outcome records (state and cycle consistent)"
+        elif replay_counted_in_states_booted is False and corpus_replay_boots:
+            boot_source = (
+                "recovery_state_search.states_booted plus corpus.replay_boots "
+                "and runtime outcome records"
+            )
+        else:
+            boot_source = (
+                "recovery_state_search.states_booted plus runtime outcome records"
+            )
+    elif state_rows:
+        state_search_booted_states = row_state_booted_states
+        state_search_boot_cycles = row_state_boot_cycles
         boot_source = "runtime result outcome records"
+    else:
+        state_search_booted_states = None
+        state_search_boot_cycles = None
+        boot_source = "runtime result outcome records"
+
+    outcome_booted_states = other_booted_states + (state_search_booted_states or 0)
+    outcome_boot_cycles = other_boot_cycles + (state_search_boot_cycles or 0)
 
     calibration = report.get("calibration")
     calibration_boots = 0
@@ -634,10 +703,17 @@ def analyze_audit_report(report: Mapping[str, Any]) -> Dict[str, Any]:
             "skipped": sum(_is_skipped(row) for row in rows),
         },
         "boots": {
-            "outcome": outcome_boots,
+            "outcome": outcome_boot_cycles,
             "calibration": calibration_boots,
-            "total_observed": outcome_boots + calibration_boots,
-            "state_search": states_booted,
+            "total_observed": outcome_boot_cycles + calibration_boots,
+            "boot_cycles": outcome_boot_cycles,
+            "total_boot_cycles": outcome_boot_cycles + calibration_boots,
+            "booted_states": outcome_booted_states,
+            "total_booted_states": outcome_booted_states + calibration_boots,
+            "state_search": state_search_booted_states,
+            "state_search_cycles": state_search_boot_cycles,
+            "corpus_replay": corpus_replay_boots,
+            "unit": "boot_cycles",
             "source": boot_source,
         },
         "point_counts": _point_count_totals(runtime),

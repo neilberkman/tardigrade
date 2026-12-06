@@ -120,8 +120,14 @@ def test_analyze_audit_report_counts_points_boots_and_run_for():
         "skipped": 0,
     }
     assert result["boots"]["state_search"] == 2
+    assert result["boots"]["state_search_cycles"] == 2
     assert result["boots"]["outcome"] == 4
     assert result["boots"]["total_observed"] == 5
+    assert result["boots"]["boot_cycles"] == 4
+    assert result["boots"]["total_boot_cycles"] == 5
+    assert result["boots"]["booted_states"] == 3
+    assert result["boots"]["total_booted_states"] == 4
+    assert result["boots"]["unit"] == "boot_cycles"
     assert result["point_counts"] == {
         "requested": 11,
         "run": 5,
@@ -149,6 +155,182 @@ def test_analyze_audit_report_counts_points_boots_and_run_for():
         "measured_phase_s_sum": 6.5,
         "run_for_fraction": 0.769231,
     }
+
+
+def test_analyze_boots_consistent_units_for_multicycle_unsharded_search():
+    """Multi-cycle state search must not mix boot-cycle counts with state counts."""
+    rs_rows = [
+        {
+            "fault_type": "rs",
+            "fault_at": idx,
+            "boot_cycles": [{"cycle": 0}, {"cycle": 1}],
+            "boot_time_breakdown": _row_bd(2.0),
+        }
+        for idx in range(15)
+    ]
+    report = {
+        "profile": "multicycle_unsharded",
+        "verdict": "PASS",
+        "calibration": {"performed": True, "writes": 10, "erases": 0},
+        "summary": {
+            "runtime_sweep": {
+                "recovery_state_search": {
+                    "complete": True,
+                    "stopped_reason": "complete",
+                    "states_booted": 15,
+                    "states_computed": 15,
+                    "states_reused": 0,
+                    "first_cuts_selected": 15,
+                    "recovery_operations_considered": 15,
+                }
+            }
+        },
+        "runtime_sweep_results": [
+            {
+                "fault_type": "control",
+                "fault_at": -1,
+                "is_control": True,
+                "boot_cycles": [{"cycle": 0}, {"cycle": 1}],
+                "boot_time_breakdown": _row_bd(2.0),
+            },
+            *rs_rows,
+        ],
+    }
+
+    analyzed = analyze_audit_report(report)
+    boots = analyzed["boots"]
+    assert boots["unit"] == "boot_cycles"
+    # 1 control (2 cycles) + 15 fault states (30 cycles) = 32 outcome cycles, 16 booted states.
+    assert boots["booted_states"] == 16
+    assert boots["total_booted_states"] == 17
+    assert boots["boot_cycles"] == 32
+    assert boots["outcome"] == 32
+    assert boots["total_boot_cycles"] == 33
+    assert boots["total_observed"] == 33
+    assert boots["state_search"] == 15
+    assert boots["state_search_cycles"] == 30
+    assert analyzed["points"]["total"] == 16
+    assert analyzed["boot_time_breakdown"]["booted_states"] == 16
+
+
+def test_analyze_boots_includes_sharded_corpus_replay_and_excludes_reused_rows():
+    """Sharded searches with replay_boots_counted_in_states_booted=False must count replay boots."""
+    exploration_rows = [
+        {
+            "fault_type": "rs",
+            "fault_at": idx,
+            "boot_cycles": [{"cycle": 0}, {"cycle": 1}],
+            "boot_time_breakdown": _row_bd(1.5),
+        }
+        for idx in range(30)
+    ]
+    replay_rows = [
+        {
+            "fault_type": "rs",
+            "fault_at": 100 + idx,
+            "corpus_replay_step": True,
+            "boot_cycles": [{"cycle": 0}, {"cycle": 1}],
+            "boot_time_breakdown": _row_bd(1.2),
+        }
+        for idx in range(20)
+    ]
+    reused_row = {
+        "fault_type": "rs",
+        "fault_at": 999,
+        "recovery_state_search": {"reused": True},
+        "boot_cycles": [{"cycle": 0}, {"cycle": 1}],
+    }
+    report = {
+        "profile": "multicycle_sharded_replay",
+        "verdict": "PASS",
+        "calibration": {"performed": True, "writes": 10, "erases": 0},
+        "summary": {
+            "runtime_sweep": {
+                "recovery_state_search": {
+                    "complete": True,
+                    "stopped_reason": "complete",
+                    "states_booted": 30,
+                    "states_computed": 31,
+                    "states_reused": 1,
+                    "first_cuts_selected": 10,
+                    "recovery_operations_considered": 20,
+                    "corpus": {
+                        "replay_boots": 20,
+                        "replay_boots_counted_in_states_booted": False,
+                    },
+                }
+            }
+        },
+        "runtime_sweep_results": [
+            {
+                "fault_type": "control",
+                "fault_at": -1,
+                "is_control": True,
+                "boot_cycles": [{"cycle": 0}, {"cycle": 1}],
+                "boot_time_breakdown": _row_bd(1.5),
+            },
+            *exploration_rows,
+            *replay_rows,
+            reused_row,
+        ],
+    }
+
+    analyzed = analyze_audit_report(report)
+    boots = analyzed["boots"]
+    assert boots["booted_states"] == 51
+    assert boots["total_booted_states"] == 52
+    assert boots["boot_cycles"] == 102
+    assert boots["outcome"] == 102
+    assert boots["total_boot_cycles"] == 103
+    assert boots["total_observed"] == 103
+    assert boots["state_search"] == 50
+    assert boots["state_search_cycles"] == 100
+    assert boots["corpus_replay"] == 20
+    assert analyzed["boot_time_breakdown"]["booted_states"] == 51
+
+
+def test_analyze_boots_counts_unrepresented_sharded_replay_from_summary():
+    """Summary-only sharded report still adds corpus.replay_boots when uncounted in states_booted."""
+    report = {
+        "profile": "summary_only_sharded",
+        "verdict": "PASS",
+        "calibration": {"performed": False},
+        "summary": {
+            "runtime_sweep": {
+                "recovery_state_search": {
+                    "complete": True,
+                    "stopped_reason": "complete",
+                    "states_booted": 30,
+                    "states_computed": 30,
+                    "states_reused": 0,
+                    "first_cuts_selected": 10,
+                    "recovery_operations_considered": 10,
+                    "corpus": {
+                        "replay_boots": 20,
+                        "replay_boots_counted_in_states_booted": False,
+                    },
+                }
+            }
+        },
+        "runtime_sweep_results": [
+            {
+                "fault_type": "control",
+                "fault_at": -1,
+                "is_control": True,
+                "boot_cycles": [{"cycle": 0}, {"cycle": 1}],
+            }
+        ],
+    }
+
+    analyzed = analyze_audit_report(report)
+    boots = analyzed["boots"]
+    assert boots["booted_states"] == 51
+    assert boots["total_booted_states"] == 51
+    assert boots["boot_cycles"] == 52
+    assert boots["outcome"] == 52
+    assert boots["total_observed"] == 52
+    assert boots["state_search"] == 50
+    assert boots["corpus_replay"] == 20
 
 
 def test_check_budget_supports_exact_coverage_and_headroom_limits():
