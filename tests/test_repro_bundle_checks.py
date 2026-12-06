@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import io
 import json
 import os
 import stat
@@ -162,6 +163,88 @@ def _write_profile(tmp_path: Path, extra: str = "") -> Path:
         encoding="utf-8",
     )
     return profile
+
+
+def _write_memory_check_profile(tmp_path: Path) -> Path:
+    profile = tmp_path / "memory_check_profile.yaml"
+    profile.write_text(
+        f"base_profile: {BASE_PROFILE}\n"
+        "name: bundle_checks_per_boot_memory\n"
+        "success_criteria:\n"
+        "  memory_checks:\n"
+        "    - {address: 0x20001000, width: 4, op: ge, expected_value: 20}\n"
+        "fault_sweep:\n"
+        "  boot_cycles: 2\n",
+        encoding="utf-8",
+    )
+    return profile
+
+
+def _memory_cycle(index: int, actual: int) -> dict:
+    check = {
+        "index": 0,
+        "address": "0x20001000",
+        "op": "ge",
+        "expected": 20,
+        "actual": actual,
+        "ok": actual >= 20,
+    }
+    return {
+        "cycle": index,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "success_checks": {"memory_checks": [check]},
+        "failed_memory_checks": [] if check["ok"] else [check],
+        "signals": {},
+    }
+
+
+def _standalone_memory_result(cycles: list[dict]) -> dict:
+    final = cycles[-1]
+    return {
+        "observed_outcome": final["boot_outcome"],
+        "boot_outcome": cycles[0]["boot_outcome"],
+        "final_boot_outcome": final["boot_outcome"],
+        "boot_slot": final["boot_slot"],
+        "success_checks": final["success_checks"],
+        "failed_memory_checks": final["failed_memory_checks"],
+        "signals": final["signals"],
+        "boot_cycles": cycles,
+    }
+
+
+def _export_memory_check_bundle(
+    tmp_path: Path, report_cycles: list[dict]
+) -> Path:
+    profile = _write_memory_check_profile(tmp_path)
+    report, state_id = _write_report(
+        tmp_path,
+        profile,
+        annotate=False,
+        row_overrides={
+            "boot_cycles": report_cycles,
+            # Audit rows retain the first boot at the top level.
+            "failed_memory_checks": report_cycles[0]["failed_memory_checks"],
+            "success_checks": report_cycles[0]["success_checks"],
+            "signals": report_cycles[0]["signals"],
+        },
+    )
+    bundle = tmp_path / "bundle"
+    export_reproducer(
+        report=report, state=state_id[:12], output=bundle, repo_root=ROOT
+    )
+    return bundle
+
+
+def _verify_memory_result(bundle: Path, cycles: list[dict]) -> tuple[int, dict]:
+    result_path = bundle / "result.json"
+    result_path.write_text(
+        json.dumps(_standalone_memory_result(cycles)), encoding="utf-8"
+    )
+    import repro_bundle_checks as bundle_checks
+
+    status = bundle_checks.verify_bundle(bundle, out=io.StringIO())
+    return status, json.loads(result_path.read_text(encoding="utf-8"))
 
 
 def _write_report(tmp_path: Path, profile_path: Path, *, row_overrides: dict | None = None,
@@ -854,6 +937,71 @@ def test_multi_cycle_bundle_evaluates_checks_on_the_final_cycle(tmp_path):
     assert checks["skipped_checks"] == []
 
 
+def test_bundle_compares_first_boot_memory_failure_with_first_boot(tmp_path):
+    reported = [_memory_cycle(0, 3), _memory_cycle(1, 25)]
+    bundle = _export_memory_check_bundle(tmp_path, reported)
+    meta = json.loads(
+        (bundle / "state/persistent_state.json").read_text(encoding="utf-8")
+    )
+
+    assert [(item["boot_cycle"], item["observed"]) for item in meta["expected_failures"]] == [
+        (0, 3)
+    ]
+    status, result = _verify_memory_result(
+        bundle, [_memory_cycle(0, 3), _memory_cycle(1, 25)]
+    )
+
+    assert status == 0
+    assert result["matches_report"] is True
+    assert [(item["boot_cycle"], item["observed"]) for item in result["recurred_failures"]] == [
+        (0, 3)
+    ]
+
+
+@pytest.mark.parametrize(
+    "observed",
+    [
+        [_memory_cycle(0, 25), _memory_cycle(1, 1)],
+        [_memory_cycle(0, 25), _memory_cycle(1, 25)],
+    ],
+)
+def test_bundle_rejects_cross_cycle_or_missing_memory_failure(
+    tmp_path, observed
+):
+    bundle = _export_memory_check_bundle(
+        tmp_path, [_memory_cycle(0, 3), _memory_cycle(1, 25)]
+    )
+
+    status, result = _verify_memory_result(bundle, observed)
+
+    assert status != 0
+    assert result["matches_report"] is False
+    assert [item["boot_cycle"] for item in result["missing_failures"]] == [0]
+    if observed[1]["failed_memory_checks"]:
+        assert [item["boot_cycle"] for item in result["unrecorded_failures"]] == [1]
+
+
+def test_bundle_compares_repeat_boot_memory_failure_with_repeat_boot(tmp_path):
+    reported = [_memory_cycle(0, 25), _memory_cycle(1, 1)]
+    bundle = _export_memory_check_bundle(tmp_path, reported)
+
+    status, result = _verify_memory_result(
+        bundle, [_memory_cycle(0, 25), _memory_cycle(1, 1)]
+    )
+    assert status == 0
+    assert result["matches_report"] is True
+    assert [(item["boot_cycle"], item["observed"]) for item in result["recurred_failures"]] == [
+        (1, 1)
+    ]
+
+    status, result = _verify_memory_result(
+        bundle, [_memory_cycle(0, 25), _memory_cycle(1, 25)]
+    )
+    assert status != 0
+    assert result["matches_report"] is False
+    assert [item["boot_cycle"] for item in result["missing_failures"]] == [1]
+
+
 def test_failed_memory_checks_are_compared_with_the_row(tmp_path):
     import repro_bundle_checks as bundle_checks
 
@@ -882,3 +1030,61 @@ def test_failed_memory_checks_are_compared_with_the_row(tmp_path):
     met = bundle_checks.compare_failures(unspecific, other_check)
     assert (len(met["recurred"]), met["missing"], met["unrecorded"]) == (1, [], [])
     assert bundle_checks.compare_failures(unspecific, [])["missing"] == unspecific
+    cycle_zero = [dict(unspecific[0], boot_cycle=0)]
+    cycle_one = [dict(other_check[0], boot_cycle=1)]
+    cross_cycle = bundle_checks.compare_failures(cycle_zero, cycle_one)
+    assert cross_cycle["missing"] == cycle_zero
+    assert cross_cycle["unrecorded"] == cycle_one
+
+    # Reports from before per-cycle observations remain top-level compatible.
+    assert bundle_checks.cycle_memory_check_failures(
+        {"failed_memory_checks": [{"index": 3, "actual": 0}]}
+    ) == bundle_checks.memory_check_failures(
+        {"failed_memory_checks": [{"index": 3, "actual": 0}]}
+    )
+    assert bundle_checks.cycle_memory_check_failures(
+        {
+            "boot_cycles": [],
+            "failed_memory_checks": [{"index": 3, "actual": 0}],
+        }
+    ) == []
+
+
+@pytest.mark.parametrize("cycles", [None, {}, "cycle-zero"])
+def test_present_malformed_boot_cycles_do_not_use_legacy_fallback(cycles):
+    import repro_bundle_checks as bundle_checks
+
+    with pytest.raises(ValueError, match="boot_cycles must be a list"):
+        bundle_checks.cycle_memory_check_failures({
+            "boot_cycles": cycles,
+            "failed_memory_checks": [{"index": 3, "actual": 0}],
+        })
+
+
+def test_non_mapping_boot_cycle_fails_closed():
+    import repro_bundle_checks as bundle_checks
+
+    with pytest.raises(ValueError, match=r"boot_cycles\[1\] must be a mapping"):
+        bundle_checks.cycle_memory_check_failures({
+            "boot_cycles": [
+                _memory_cycle(0, 25),
+                None,
+            ],
+            "failed_memory_checks": [{"index": 3, "actual": 0}],
+        })
+
+
+def test_bundle_verification_surfaces_malformed_observed_cycles(tmp_path):
+    import repro_bundle_checks as bundle_checks
+
+    bundle = _export_memory_check_bundle(
+        tmp_path, [_memory_cycle(0, 3), _memory_cycle(1, 25)]
+    )
+    result = _standalone_memory_result([
+        _memory_cycle(0, 3), _memory_cycle(1, 25),
+    ])
+    result["boot_cycles"] = None
+    (bundle / "result.json").write_text(json.dumps(result), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="boot_cycles must be a list"):
+        bundle_checks.verify_bundle(bundle, out=io.StringIO())

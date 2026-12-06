@@ -329,6 +329,9 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Standalone reproducers compare expected and observed memory-check failures
+  within the boot cycle that produced them, while retaining top-level
+  comparison for older single-boot reports.
 - Profile-driven corpus publication now enforces regression and changed-failure
   guards, rejects group-size drift as an exact chain-key replay, and keeps an
   approximate substitute from changing the committed chain's result history.

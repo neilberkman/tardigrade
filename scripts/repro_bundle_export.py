@@ -515,7 +515,7 @@ def prepare_bundle_checks(
         return prepared
     repo_root = Path(repo_root).resolve()
 
-    memory_failures = checks.memory_check_failures(row)
+    memory_failures = checks.cycle_memory_check_failures(row)
     recorded_invariants = checks.invariant_failures(row.get("invariant_violations"))
     recorded_assertions = checks.semantic_failures(
         {"semantic_assertion_failures": row.get("semantic_assertion_failures")}
