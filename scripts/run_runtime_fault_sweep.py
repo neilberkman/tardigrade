@@ -26735,8 +26735,6 @@ def _enumerate_machine_peripherals():
 
 def _evaluate_read_set_observability(initial_state):
     """Determine whether every persistent read path is observable in this setup."""
-    if phase2_state_search.get('shard_count', 1) > 1:
-        return False, 'sharded_state_search_unsupported', []
     target = _state_search_trace_target()
     type_name = type(target).__name__ if target is not None else 'None'
     try:

@@ -25,7 +25,13 @@ from fault_classification import (
 )
 from fault_inject import MetadataFaultRegion
 from profile_loader import ExpectConfig
-from recovery_search import RecoveryStateExplorer
+from recovery_search import (
+    RecoveryStateExplorer,
+    _VIRTUAL_PARENT_BASE,
+    add_equivalent_chain,
+    format_chain,
+    format_cut,
+)
 from recovery_search_shard import (
     call_context_partition_key,
     chain_key,
@@ -152,6 +158,11 @@ class RecordedSearch(RecoveryStateExplorer):
         self.stops = {}
         self.incomplete_frontier = {}
         self.generation_two_owner = {}
+        self.read_set_reused = {}
+        self.read_set_chain_meta = {}
+        self.read_set_row_meta = {}
+        self._virtual_parent_traces = {}
+        self._pending_read_set_chains = defaultdict(list)
         self.shard_partition = reports[0]["state_search_shard"].get(
             "shard_partition", "state_identity"
         )
@@ -230,6 +241,8 @@ class RecordedSearch(RecoveryStateExplorer):
                     raise ValueError(f"shards disagree on first-cut trace counts for {identity}")
             for row in rows:
                 self.record(row, part, report["expect"]["control_outcome"])
+            for v_entry in part.get("read_set_expansions") or ():
+                self.record_read_set_expansion(v_entry, part)
         self.count = len(reports)
         if self.write_site_partition and not self.stops:
             expected_shards = set(range(self.count))
@@ -328,6 +341,12 @@ class RecordedSearch(RecoveryStateExplorer):
             self.rows[identity] = row
         if int(meta["generation"]) >= 2:
             self.record_chain_owner(part["shard_index"], meta["chain"]["cuts"])
+        if isinstance(meta.get("read_set"), dict):
+            prev_rs = self.read_set_row_meta.get(identity)
+            if prev_rs is None or (
+                not prev_rs.get("complete") and meta["read_set"].get("complete")
+            ):
+                self.read_set_row_meta[identity] = copy.deepcopy(meta["read_set"])
         for chain in [meta, *meta.get("equivalent_chains", [])]:
             chain_data = chain.get("chain", chain)
             cuts = chain_data.get("cuts")
@@ -340,124 +359,202 @@ class RecordedSearch(RecoveryStateExplorer):
             if "cross_check" in chain:
                 cuts = chain_data["cuts"]
                 self.record_check(part["shard_index"], chain_key(cuts), chain["cross_check"])
+            if chain is not meta and isinstance(chain, dict):
+                reuse_kind = chain.get("reuse_kind")
+                rs_state_id = chain.get("state_identity")
+                rs_donor_id = chain.get("donor_state_identity") or identity
+                if rs_state_id and reuse_kind in ("read_set", "exact"):
+                    rs_state_id = str(rs_state_id)
+                    rs_donor_id = str(rs_donor_id)
+                    if isinstance(cuts, list) and cuts:
+                        c_key = chain_key(cuts)
+                        existing_cm = self.read_set_chain_meta.get(c_key)
+                        cm = {
+                            "reuse_kind": str(reuse_kind),
+                            "state_identity": rs_state_id,
+                            "donor_state_identity": rs_donor_id,
+                        }
+                        if chain.get("read_bytes") is not None:
+                            cm["read_bytes"] = int(chain["read_bytes"])
+                        if isinstance(chain.get("read_set_verification"), dict):
+                            cm["read_set_verification"] = copy.deepcopy(
+                                chain["read_set_verification"]
+                            )
+                        if existing_cm is None or (
+                            "read_set_verification" not in existing_cm
+                            and "read_set_verification" in cm
+                        ):
+                            self.read_set_chain_meta[c_key] = cm
+                    existing_rs = self.read_set_reused.get(rs_state_id)
+                    if existing_rs is None or (
+                        reuse_kind == "read_set"
+                        and (
+                            existing_rs.get("read_bytes") is None
+                            or (
+                                "read_set_verification" not in existing_rs
+                                and isinstance(chain.get("read_set_verification"), dict)
+                            )
+                        )
+                    ):
+                        info = {
+                            "donor_state_identity": rs_donor_id,
+                        }
+                        if chain.get("read_bytes") is not None:
+                            info["read_bytes"] = int(chain["read_bytes"])
+                        elif existing_rs is not None and existing_rs.get("read_bytes") is not None:
+                            info["read_bytes"] = existing_rs["read_bytes"]
+                        if isinstance(chain.get("read_set_verification"), dict):
+                            info["read_set_verification"] = copy.deepcopy(
+                                chain["read_set_verification"]
+                            )
+                        elif existing_rs is not None and "read_set_verification" in existing_rs:
+                            info["read_set_verification"] = existing_rs["read_set_verification"]
+                        self.read_set_reused[rs_state_id] = info
         if "shard_depth_excluded" in row:
             self.terminal[identity] = row["shard_depth_excluded"]
         expansion = row.get("shard_expansion")
         if expansion is not None:
-            if meta["generation"] == 1:
-                for field, owned in (("edges", True), ("peer_edges", False)):
-                    for cut, child in expansion.get(field, ()):
-                        owner = state_owner(child, part["shard_count"])
-                        if self.shard_partition == "call_context":
-                            partition_key = cut.get("shard_partition_key")
-                            partition_owner = cut.get("shard_partition_owner")
-                            if (
-                                type(partition_owner) is not int
-                                or not 0 <= partition_owner < part["shard_count"]
-                                or partition_key_owner(
-                                    partition_key, part["shard_count"]
-                                ) != partition_owner
-                                or (partition_owner == part["shard_index"]) is not owned
-                            ):
-                                raise ValueError(
-                                    "invalid call_context partition edge in shard {}".format(
-                                        part["shard_index"]
-                                    )
-                                )
-                            candidate_key = call_context_partition_key([
-                                *meta["chain"]["cuts"], cut,
-                            ])
-                            self.partition_key_candidates[child].add(candidate_key)
-                            previous_key = self.generation_two_partition_key.setdefault(
-                                child, partition_key
-                            )
-                            if previous_key != partition_key:
-                                raise ValueError(
-                                    "shards disagree on call_context partition key for state {}".format(
-                                        child
-                                    )
-                                )
-                            previous_owner = self.generation_two_owner.setdefault(
-                                child, partition_owner
-                            )
-                            if previous_owner != partition_owner:
-                                raise ValueError(
-                                    "shards disagree on call_context owner for state {}".format(
-                                        child
-                                    )
-                                )
-                            owner = partition_owner
-                        if "write_site_partition_owner" in cut:
-                            owner = cut.get("write_site_partition_owner")
-                            rank = cut.get("write_site_partition_rank")
-                            if (
-                                type(owner) is not int
-                                or not 0 <= owner < part["shard_count"]
-                                or type(rank) is not int
-                                or rank < 0
-                                or (owner == part["shard_index"]) is not owned
-                            ):
-                                raise ValueError(
-                                    "invalid write_site partition edge in shard {}".format(
-                                        part["shard_index"]
-                                    )
-                                )
-                            previous_owner = self.generation_two_owner.setdefault(
-                                child, owner
-                            )
-                            if previous_owner != owner:
-                                raise ValueError(
-                                    "shards disagree on write_site owner for state {}".format(
-                                        child
-                                    )
-                                )
-                            key = (identity, int(cut["trace_sequence"]))
-                            partition = (rank, owner, child)
-                            previous = self.write_site_partition.setdefault(
-                                key, partition
-                            )
-                            if previous != partition:
-                                raise ValueError(
-                                    "shards disagree on write_site partition rank for {}".format(
-                                        key
-                                    )
-                                )
-                            observations = self.write_site_partition_observations[key]
-                            if part["shard_index"] in observations:
-                                raise ValueError(
-                                    "duplicate write_site partition edge in shard {}".format(
-                                        part["shard_index"]
-                                    )
-                                )
-                            observations[part["shard_index"]] = (owned, partition)
-                        elif (
-                            self.shard_partition == "state_identity"
-                            and owned
-                            and state_owner(child, part["shard_count"])
-                            != part["shard_index"]
+            self._record_expansion(
+                identity,
+                int(meta["generation"]),
+                meta["chain"]["cuts"],
+                expansion,
+                part,
+            )
+
+    def record_read_set_expansion(self, entry, part):
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"invalid read_set_expansion entry in shard {part['shard_index']}"
+            )
+        identity = str(entry["state_identity"])
+        donor_id = str(entry["donor_state_identity"])
+        generation = int(entry["generation"])
+        cuts = list((entry.get("chain") or {}).get("cuts") or ())
+        self.read_set_reused.setdefault(
+            identity, {"donor_state_identity": donor_id}
+        )
+        if "shard_depth_excluded" in entry:
+            self.terminal[identity] = entry["shard_depth_excluded"]
+        expansion = entry.get("shard_expansion")
+        if expansion is not None:
+            self._record_expansion(identity, generation, cuts, expansion, part)
+
+    def _record_expansion(self, identity, generation, cuts, expansion, part):
+        if generation == 1:
+            for field, owned in (("edges", True), ("peer_edges", False)):
+                for cut, child in expansion.get(field, ()):
+                    owner = state_owner(child, part["shard_count"])
+                    if self.shard_partition == "call_context":
+                        partition_key = cut.get("shard_partition_key")
+                        partition_owner = cut.get("shard_partition_owner")
+                        if (
+                            type(partition_owner) is not int
+                            or not 0 <= partition_owner < part["shard_count"]
+                            or partition_key_owner(
+                                partition_key, part["shard_count"]
+                            ) != partition_owner
+                            or (partition_owner == part["shard_index"]) is not owned
                         ):
                             raise ValueError(
-                                "foreign generation-two candidate in shard {}".format(
+                                "invalid call_context partition edge in shard {}".format(
                                     part["shard_index"]
                                 )
                             )
-                        self.record_chain_owner(
-                            owner, [*meta["chain"]["cuts"], cut]
+                        candidate_key = call_context_partition_key([
+                            *cuts, cut,
+                        ])
+                        self.partition_key_candidates[child].add(candidate_key)
+                        previous_key = self.generation_two_partition_key.setdefault(
+                            child, partition_key
                         )
-            collect_edges(
-                self.edges[identity], expansion["edges"],
-                include_corpus_key=self.shard_partition == "call_context",
-            )
-            collect_edges(
-                self.edges[identity], expansion.get("peer_edges", []),
-                include_corpus_key=self.shard_partition == "call_context",
-            )
-            self.terminal.setdefault(identity, len(self.edges[identity]))
-            # Overlapping boots see the same trace. A wall limit can leave
-            # one runner with a shorter prefix of that trace.
-            old_type, old_addr = self.filters.get(identity, (0, 0))
-            self.filters[identity] = (max(old_type, expansion["excluded_by_fault_type"]),
-                                      max(old_addr, expansion["excluded_by_address"]))
+                        if previous_key != partition_key:
+                            raise ValueError(
+                                "shards disagree on call_context partition key for state {}".format(
+                                    child
+                                )
+                            )
+                        previous_owner = self.generation_two_owner.setdefault(
+                            child, partition_owner
+                        )
+                        if previous_owner != partition_owner:
+                            raise ValueError(
+                                "shards disagree on call_context owner for state {}".format(
+                                    child
+                                )
+                            )
+                        owner = partition_owner
+                    if "write_site_partition_owner" in cut:
+                        owner = cut.get("write_site_partition_owner")
+                        rank = cut.get("write_site_partition_rank")
+                        if (
+                            type(owner) is not int
+                            or not 0 <= owner < part["shard_count"]
+                            or type(rank) is not int
+                            or rank < 0
+                            or (owner == part["shard_index"]) is not owned
+                        ):
+                            raise ValueError(
+                                "invalid write_site partition edge in shard {}".format(
+                                    part["shard_index"]
+                                )
+                            )
+                        previous_owner = self.generation_two_owner.setdefault(
+                            child, owner
+                        )
+                        if previous_owner != owner:
+                            raise ValueError(
+                                "shards disagree on write_site owner for state {}".format(
+                                    child
+                                )
+                            )
+                        key = (identity, int(cut["trace_sequence"]))
+                        partition = (rank, owner, child)
+                        previous = self.write_site_partition.setdefault(
+                            key, partition
+                        )
+                        if previous != partition:
+                            raise ValueError(
+                                "shards disagree on write_site partition rank for {}".format(
+                                    key
+                                )
+                            )
+                        observations = self.write_site_partition_observations[key]
+                        if part["shard_index"] in observations:
+                            raise ValueError(
+                                "duplicate write_site partition edge in shard {}".format(
+                                    part["shard_index"]
+                                )
+                            )
+                        observations[part["shard_index"]] = (owned, partition)
+                    elif (
+                        self.shard_partition == "state_identity"
+                        and owned
+                        and state_owner(child, part["shard_count"])
+                        != part["shard_index"]
+                    ):
+                        raise ValueError(
+                            "foreign generation-two candidate in shard {}".format(
+                                part["shard_index"]
+                            )
+                        )
+                    self.record_chain_owner(
+                        owner, [*cuts, cut]
+                    )
+        collect_edges(
+            self.edges[identity], expansion["edges"],
+            include_corpus_key=self.shard_partition == "call_context",
+        )
+        collect_edges(
+            self.edges[identity], expansion.get("peer_edges", []),
+            include_corpus_key=self.shard_partition == "call_context",
+        )
+        self.terminal.setdefault(identity, len(self.edges[identity]))
+        # Overlapping boots see the same trace. A wall limit can leave
+        # one runner with a shorter prefix of that trace.
+        old_type, old_addr = self.filters.get(identity, (0, 0))
+        self.filters[identity] = (max(old_type, expansion["excluded_by_fault_type"]),
+                                  max(old_addr, expansion["excluded_by_address"]))
 
     def read_boot(self, state, chain, generation):
         local_fields = {"recovery_state_search_summary", "recovery_state_search",
@@ -528,6 +625,148 @@ class RecordedSearch(RecoveryStateExplorer):
                 "candidates_examined": candidates,
             }
 
+    def _parent_trace(self, parent):
+        if parent in self._virtual_parent_traces:
+            return self._virtual_parent_traces[parent]
+        return super()._parent_trace(parent)
+
+    def _needs_boot(self, parent, state):
+        if state in self._seen or state in self._read_set_seen:
+            return False
+        if state not in self.rows and state in self.read_set_reused:
+            return False
+        return super()._needs_boot(parent, state)
+
+    def _attach_donor_chain(self, donor_id, chain, checked, extra):
+        donor_row = self._seen.get(donor_id)
+        if donor_row is not None:
+            add_equivalent_chain(donor_row, chain, checked, extra=extra)
+        else:
+            self._pending_read_set_chains[donor_id].append((chain, checked, extra))
+
+    def _enqueue_recorded_virtual_parent(
+        self, state, chain, generation, donor_id, parent=None, index=None
+    ):
+        if int(generation) >= self.max_cuts:
+            self.summary["recovery_operations_excluded_by_max_cuts"] += self.terminal.get(state, 0)
+            return False
+        if (
+            state not in self.filters
+            and state not in self.edges
+            and "max_wall_time_s" not in self.stops.values()
+            and not (self.order == "best_first" and self.stops)
+        ):
+            raise ValueError(f"missing expansion for read-set reused state {state}")
+        excluded_type, excluded_addr = self.filters.get(state, (0, 0))
+        self.summary["recovery_operations_excluded_by_fault_type"] += excluded_type
+        self.summary["recovery_operations_excluded_by_address"] += excluded_addr
+        self.summary["recovery_operations_seen"] += excluded_type + excluded_addr
+        ops = trace(self.edges[state]) if state in self.edges else ()
+        if not ops:
+            return False
+        vid = _VIRTUAL_PARENT_BASE + len(self._read_set_virtual_parents)
+        donor_idx = self._state_result_index.get(donor_id, -1)
+        self._read_set_virtual_parents[vid] = {
+            "donor_index": int(donor_idx),
+            "donor_identity": str(donor_id),
+            "generation": int(generation),
+            "state_identity": str(state),
+            "chain": format_chain(chain),
+            "reused": True,
+            "reuse_kind": "read_set",
+        }
+        self._virtual_parent_traces[vid] = ops
+        self._frames.append((vid, 0, None, 0))
+        if donor_idx in self._parent_cov:
+            donor_node = self._parent_cov[donor_idx]
+            self._parent_cov[vid] = {
+                "entry": dict(donor_node["entry"]),
+                "generation": int(generation),
+                "children_booted": 0,
+                "productive_children": 0,
+                "failure_children": 0,
+                "child_stall": 0,
+                "bf_stall": 0,
+            }
+        if self.order == "best_first" and index is not None:
+            self._state_tier[str(state)] = self._cut_region_tier(parent, index)
+        return True
+
+    def _visit(self, parent, index, state):
+        if state not in self._seen:
+            operations, prefix = self._source(parent)
+            operation = operations[index]
+            chain = prefix + (format_cut(operation, self.flash_base),)
+            generation = len(chain)
+            ordinal = None
+            if generation > 2:
+                ordinal = self._deeper_cross_check_candidates + 1
+            prior_rs = self._read_set_seen.get(state)
+            if prior_rs is not None:
+                donor_id = str(prior_rs["donor_identity"])
+                checked = None
+                if ordinal is not None:
+                    checked = self._maybe_cross_check(
+                        state, chain, generation, operation, ordinal
+                    )
+                    self._deeper_cross_check_candidates = ordinal
+                if generation < self.max_cuts and not prior_rs.get("expanded"):
+                    prior_rs["expanded"] = self._enqueue_recorded_virtual_parent(
+                        state, chain, generation, donor_id, parent, index
+                    )
+                self._count_reuse(self.summary, chain, reuse_kind="exact")
+                self._attach_donor_chain(
+                    donor_id,
+                    chain,
+                    checked,
+                    {
+                        "reuse_kind": "exact",
+                        "state_identity": str(state),
+                        "donor_state_identity": donor_id,
+                    },
+                )
+                return
+            if state not in self.rows and state in self.read_set_reused:
+                rs_info = self.read_set_reused[state]
+                donor_id = str(rs_info["donor_state_identity"])
+                if donor_id not in self.rows:
+                    raise ValueError(
+                        f"missing read-set donor state {donor_id} for {state}"
+                    )
+                checked = None
+                if ordinal is not None:
+                    checked = self._maybe_cross_check(
+                        state, chain, generation, operation, ordinal
+                    )
+                    self._deeper_cross_check_candidates = ordinal
+                self._count_reuse(self.summary, chain, reuse_kind="read_set")
+                expanded = self._enqueue_recorded_virtual_parent(
+                    state, chain, generation, donor_id, parent, index
+                )
+                self._read_set_seen[state] = {
+                    "donor_index": self._state_result_index.get(donor_id, -1),
+                    "donor_identity": donor_id,
+                    "generation": int(generation),
+                    "expanded": bool(expanded),
+                }
+                chain_meta = self.read_set_chain_meta.get(chain_key(chain)) or {}
+                extra = {
+                    "reuse_kind": "read_set",
+                    "state_identity": str(state),
+                    "donor_state_identity": donor_id,
+                }
+                read_bytes = chain_meta.get("read_bytes", rs_info.get("read_bytes"))
+                if read_bytes is not None:
+                    extra["read_bytes"] = int(read_bytes)
+                verif = chain_meta.get(
+                    "read_set_verification", rs_info.get("read_set_verification")
+                )
+                if isinstance(verif, dict):
+                    extra["read_set_verification"] = copy.deepcopy(verif)
+                self._attach_donor_chain(donor_id, chain, checked, extra)
+                return
+        return super()._visit(parent, index, state)
+
     def _boot(self, state, chain, generation, operation=None, cross_check_ordinal=None):
         if state not in self.rows:
             if (
@@ -555,7 +794,35 @@ class RecordedSearch(RecoveryStateExplorer):
                 self.summary[field] += 1
                 self.missing[state] = reason
             return None
-        return super()._boot(state, chain, generation, operation, cross_check_ordinal)
+        booted = super()._boot(state, chain, generation, operation, cross_check_ordinal)
+        row = self._seen.get(state)
+        if row is not None:
+            if state in self.read_set_row_meta:
+                row["recovery_state_search"]["read_set"] = copy.deepcopy(
+                    self.read_set_row_meta[state]
+                )
+            donor_idx = self._state_result_index.get(state, -1)
+            for rs_meta in self._read_set_seen.values():
+                if rs_meta.get("donor_identity") == state:
+                    rs_meta["donor_index"] = donor_idx
+            for v_meta in self._read_set_virtual_parents.values():
+                if v_meta.get("donor_identity") == state:
+                    v_meta["donor_index"] = donor_idx
+            for pending_chain, pending_check, pending_extra in self._pending_read_set_chains.pop(
+                state, ()
+            ):
+                add_equivalent_chain(
+                    row, pending_chain, pending_check, extra=pending_extra
+                )
+        return booted
+
+    def run(self, on_progress=None, preflight_exhausted=False):
+        states, summary = super().run(on_progress, preflight_exhausted)
+        if self._pending_read_set_chains and not self.stops:
+            raise ValueError(
+                f"missing read-set donor boot for {sorted(self._pending_read_set_chains)}"
+            )
+        return states, summary
 
     def _maybe_cross_check(self, state, chain, generation, operation, selection_ordinal=None):
         selected = (
@@ -682,6 +949,104 @@ def merged_search_corpus(corpus):
     }
 
 
+def _merge_read_set_reuse_summaries(local_summaries, states, merged_summary):
+    """Aggregate shard-local read_set_reuse summaries into the merged search summary."""
+    raw = [s.get("read_set_reuse") for s in local_summaries]
+    if all(item is None for item in raw):
+        return None
+    if any(not isinstance(item, dict) for item in raw):
+        raise ValueError("shards disagree on read_set_reuse")
+    requested_vals = {bool(item.get("requested", False)) for item in raw}
+    if len(requested_vals) != 1:
+        raise ValueError("shards disagree on read_set_reuse.requested")
+    verify_vals = {item.get("verify_every") for item in raw}
+    if len(verify_vals) != 1:
+        raise ValueError("shards disagree on read_set_reuse.verify_every")
+    untracked = []
+    seen_untracked = set()
+    for item in raw:
+        for entry in item.get("untracked_regions") or ():
+            key = json.dumps(entry, sort_keys=True)
+            if key not in seen_untracked:
+                seen_untracked.add(key)
+                untracked.append(copy.deepcopy(entry))
+    tracking_complete = all(bool(item.get("read_tracking_complete", True)) for item in raw)
+    tracking_reason = next(
+        (
+            item.get("read_tracking_incomplete_reason")
+            for item in raw
+            if item.get("read_tracking_incomplete_reason")
+        ),
+        None,
+    )
+    determinism_verified = all(
+        bool(item.get("determinism_verified", False)) for item in raw
+    )
+    active = all(bool(item.get("active", False)) for item in raw)
+    refused_reason = (
+        None
+        if active
+        else next(
+            (item.get("refused_reason") for item in raw if item.get("refused_reason")),
+            tracking_reason,
+        )
+    )
+    read_bytes_rows = [
+        int(row["recovery_state_search"]["read_set"]["read_bytes"])
+        for row in states
+        if isinstance(row.get("recovery_state_search", {}).get("read_set"), dict)
+        and row["recovery_state_search"]["read_set"].get("complete") is True
+        and row["recovery_state_search"]["read_set"].get("read_bytes") is not None
+    ]
+    if read_bytes_rows:
+        entries_recorded = len(read_bytes_rows)
+        total_read_bytes = sum(read_bytes_rows)
+        max_read_bytes = max(read_bytes_rows)
+    else:
+        entries_recorded = max(int(item.get("entries_recorded", 0)) for item in raw)
+        total_read_bytes = max(
+            int(item.get("total_read_bytes_recorded", 0)) for item in raw
+        )
+        max_read_bytes = max(
+            int(item.get("max_read_bytes_recorded", 0)) for item in raw
+        )
+    merged = {
+        "requested": requested_vals.pop(),
+        "active": active,
+        "refused_reason": refused_reason,
+        "read_tracking_complete": tracking_complete,
+        "read_tracking_incomplete_reason": tracking_reason,
+        "untracked_regions": untracked,
+        "determinism_verified": determinism_verified,
+        "verify_every": verify_vals.pop(),
+        "entries_recorded": entries_recorded,
+        "hits": int(merged_summary.get("states_reused_by_read_set", 0)),
+        "verifications_run": sum(int(item.get("verifications_run", 0)) for item in raw),
+        "verifications_passed": sum(
+            int(item.get("verifications_passed", 0)) for item in raw
+        ),
+        "verifications_failed": sum(
+            int(item.get("verifications_failed", 0)) for item in raw
+        ),
+        "total_read_bytes_recorded": total_read_bytes,
+        "max_read_bytes_recorded": max_read_bytes,
+    }
+    for optional_key in ("observed_persistent_ranges", "immutable_region_sha256"):
+        if any(optional_key in item for item in raw):
+            vals = [item.get(optional_key) for item in raw]
+            if any(v != vals[0] for v in vals[1:]):
+                raise ValueError(f"shards disagree on read_set_reuse.{optional_key}")
+            if vals[0] is not None:
+                merged[optional_key] = copy.deepcopy(vals[0])
+    last_mismatch = next(
+        (item.get("last_mismatch") for item in raw if item.get("last_mismatch")),
+        None,
+    )
+    if last_mismatch is not None:
+        merged["last_mismatch"] = copy.deepcopy(last_mismatch)
+    return merged
+
+
 def merge_reports(reports):
     reports, inputs = ordered_shards(reports)
     first = reports[0]
@@ -708,6 +1073,9 @@ def merge_reports(reports):
                                      and "max_new_states" not in search.stops.values()
                                      else "max_new_states")
     summary["elapsed_s"] = max(s["elapsed_s"] for s in local)
+    merged_read_set = _merge_read_set_reuse_summaries(local, states, summary)
+    if merged_read_set is not None:
+        summary["read_set_reuse"] = merged_read_set
     if states:
         states[0]["recovery_state_search_summary"] = summary
     if any("is_control" in r for r in states):

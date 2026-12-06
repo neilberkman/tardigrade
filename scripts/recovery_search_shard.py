@@ -6,6 +6,8 @@
 This module also runs inside Renode's IronPython.
 """
 
+import copy
+
 from recovery_search import (
     RecoveryStateExplorer,
     RecoverySearchError,
@@ -120,7 +122,7 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
                     self, frames, selected, counts, preview=True
                 )
             self._write_site_phase = "partition"
-            self._write_site_partition_seen = set(self._seen)
+            self._write_site_partition_seen = set(self._seen) | set(self._read_set_seen)
             return RecoveryStateExplorer._expand_write_site(
                 self, frames, selected, counts, preview=False
             )
@@ -204,7 +206,7 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
             })
             by_type = 0
             by_address = 0
-            for operation in self._traces[parent]:
+            for operation in self._parent_trace(parent):
                 exclusion = _recovery_exclusion(
                     operation,
                     self.recovery_operation_kinds,
@@ -264,12 +266,12 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
                 evidence["roots"].append([cut, visit[2].identity_hex()])
             return visit
 
-        generation = self.results[parent]["recovery_state_search"]["generation"]
+        generation = self._parent_meta(parent)["generation"]
         if generation == self.max_cuts:
             return None
         if preview and self.order == "write_site" and phase == "roots":
             return visit
-        op = self._traces[parent][index]
+        op = self._parent_trace(parent)[index]
         expansion = evidence["expansions"].setdefault(str(parent), {
             "edges": [], "excluded_by_fault_type": 0, "excluded_by_address": 0,
         })
@@ -340,6 +342,7 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
             parent is not None
             and state.identity_hex() in self._foreign
             and state.identity_hex() not in self._seen
+            and state.identity_hex() not in self._read_set_seen
         ):
             operations, prefix = self._source(parent)
             operation = operations[index]
@@ -352,7 +355,10 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
         if (
             self.order == "best_first"
             and parent is not None
-            and state.identity_hex() in self._seen
+            and (
+                state.identity_hex() in self._seen
+                or state.identity_hex() in self._read_set_seen
+            )
         ):
             operations, prefix = self._source(parent)
             operation = operations[index]
@@ -361,7 +367,10 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
                 check = self._maybe_cross_check(state, chain, 2, operation)
                 if check is not None:
                     self._evidence["cross_checks"].append([chain_key(chain), check])
-        return super(ShardedRecoveryStateExplorer, self)._visit(parent, index, state)
+        result = super(ShardedRecoveryStateExplorer, self)._visit(parent, index, state)
+        if parent is None:
+            self._second_seen.add(state.identity_hex())
+        return result
 
     def _maybe_cross_check(self, state, chain, generation, operation, selection_ordinal=None):
         # The merged replay can interleave roots and children differently from
@@ -545,6 +554,26 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
             owned = len(expansion["edges"])
             if owned + len(expansion.get("peer_edges", ())) == trace["generation_two_candidates"]:
                 trace["owned_generation_two_candidates"] = owned
+        read_set_expansions = []
+        for vid, vmeta in sorted(self._read_set_virtual_parents.items()):
+            v_gen = int(vmeta["generation"])
+            donor_idx = int(vmeta["donor_index"])
+            donor_id = str(
+                self.results[donor_idx]["recovery_state_search"]["state_identity"]
+            )
+            v_entry = {
+                "state_identity": str(vmeta["state_identity"]),
+                "donor_state_identity": donor_id,
+                "generation": v_gen,
+                "chain": copy.deepcopy(vmeta["chain"]),
+            }
+            if v_gen == self.max_cuts:
+                v_entry["shard_depth_excluded"] = self._eligible_count(
+                    self._parent_trace(vid)
+                )
+            else:
+                v_entry["shard_expansion"] = self._reported_expansion(vid)
+            read_set_expansions.append(v_entry)
         self.partition = {
             "shard_index": self.shard_index, "shard_count": self.shard_count,
             "shard_partition": self.shard_partition,
@@ -553,4 +582,6 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
             "roots": self._evidence["roots"] + (self._preview_evidence or {}).get("roots", []),
             "cross_checks": self._evidence["cross_checks"],
         }
+        if read_set_expansions:
+            self.partition["read_set_expansions"] = read_set_expansions
         return results, summary

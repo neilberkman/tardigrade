@@ -764,3 +764,293 @@ def test_read_set_reuse_checkpoint_and_restore_preserves_cache() -> None:
     assert summary2["read_set_reuse"]["verifications_run"] == 1
     assert summary2["read_set_reuse"]["verifications_passed"] == 1
     assert len(boot_calls) == 1
+
+
+def _build_sharded_read_set_fixture(*, order="breadth_first", shard_count=3, shard_index=None, max_cuts=3):
+    """Run an unsharded or sharded search with read_set_reuse active and unread-byte fallback."""
+    from audit_report import summarize_runtime_sweep
+    from recovery_search_shard import ShardedRecoveryStateExplorer
+
+    initial = _make_state(b"\x00" * 64)
+    # 3 first cuts: cut 0 writes offset 0 (read byte); cuts 1 & 2 write unread
+    # bytes at offset 16 (different values under corrupted mode).  Because
+    # gen-1 only reads offset 0..4 (when offset 0 != 0xFF), cuts 1 & 2 reuse
+    # cut 0 via read-set reuse while preserving their distinct offset-16 bytes!
+    # Recovery writes offset 0 = 0xFF (creating gen-2 states whose offset 0 is
+    # corrupted/0xFF so gen-2 triggers a fallback path that DOES read offset 16,
+    # exposing distinct outcomes for preserved unread bytes!), plus additional
+    # writes to unread offset 32 (so gen-2 states also hit shard-local read-set
+    # reuse!).
+    cal_ops = [
+        _write_op(0, 0, 0x11111111, width=4),
+        _write_op(1, 16, 0x22222222, width=4),
+        _write_op(2, 16, 0x33333333, width=4),
+    ]
+    boot_calls = []
+
+    def simulate(state, chain, generation, *, record_read_set=True):
+        raw = state.materialize()["nvm"]
+        w0 = int.from_bytes(raw[0:4], "little")
+        w16 = int.from_bytes(raw[16:20], "little")
+        if w0 == 0x11111111:
+            # Gen-1 branch: only reads offset 0..4, writes offset 0 = 0xDEAD0001
+            # and unread offset 32 = 0xAAAAAAAA / 0xBBBBBBBB.
+            read_spans = [(0, 4)]
+            ops = [
+                _write_op(0, 0, 0xDEAD0001, width=4),
+                _write_op(1, 32, 0xAAAAAAAA, width=4),
+                _write_op(2, 32, 0xBBBBBBBB, width=4),
+            ]
+            outcome = "success"
+            post_bytes = bytearray(raw)
+            post_bytes[0:4] = (0xDEAD0001).to_bytes(4, "little")
+            written_spans = [(0, 4)]
+        else:
+            # Gen-2 / fallback branch: reads BOTH offset 0..4 and offset 16..20!
+            # Different unread offset-16 bytes from read-set-reused gen-1 parents
+            # produce distinct outcomes here.
+            read_spans = [(0, 4), (16, 4)]
+            ops = [_write_op(0, 48, 0x44444444, width=4)] if generation < max_cuts else []
+            outcome = "no_boot" if w16 != 0 else "success"
+            post_bytes = bytearray(raw)
+            written_spans = []
+        res = _ok_result(outcome=outcome)
+        final_state = _make_state(bytes(post_bytes))
+        if record_read_set:
+            res["_read_set_observation"] = {
+                "complete": True,
+                "spans_by_region": {"nvm": read_spans},
+                "written_spans_by_region": {"nvm": written_spans},
+                "has_recovery_trace": generation < max_cuts,
+                "final_state_delta": compute_state_delta(
+                    state,
+                    final_state,
+                    written_spans_by_region={"nvm": written_spans},
+                ),
+            }
+        return res, ops, final_state
+
+    def boot_state(state, chain, generation):
+        boot_calls.append((generation, state.identity_hex()))
+        res, ops, _ = simulate(state, chain, generation, record_read_set=True)
+        return res, ops
+
+    def verify_boot(state, chain, generation, _donor):
+        res, ops, final_state = simulate(state, chain, generation, record_read_set=False)
+        return res, ops, final_state
+
+    kwargs = dict(
+        initial_state=initial,
+        calibration_operations=cal_ops,
+        first_cuts=[("write", 0), ("write", 1), ("write", 2)],
+        max_cuts=max_cuts,
+        max_new_states=100,
+        max_wall_time_s=60.0,
+        clock=lambda: 0.0,
+        boot_state=boot_state,
+        flash_base=0x10100000,
+        backend_kind="mram",
+        torn_word_mode="corrupted",
+        cross_check_every=1,
+        cross_check=lambda *_: {"matched": True},
+        order=order,
+        read_set_reuse={"enabled": True, "verify_every": 2},
+        determinism_verified=True,
+        read_tracking_complete=True,
+        verify_read_set_reuse=verify_boot,
+    )
+    if shard_index is None:
+        explorer = RecoveryStateExplorer(**kwargs)
+        rows, summary = explorer.run()
+        return rows, summary, len(boot_calls)
+
+    explorer = ShardedRecoveryStateExplorer(
+        shard_count=shard_count,
+        shard_index=shard_index,
+        **kwargs,
+    )
+    rows, summary = explorer.run()
+    summary["first_cuts_out_of_range"] = 0
+    summary["first_cut_programs_out_of_range"] = 0
+    summary["first_cut_erases_out_of_range"] = 0
+    summary["first_cuts_selected"] = 3
+    summary["calibration_operations"] = 3
+    if rows:
+        rows[0]["recovery_state_search_summary"] = dict(summary)
+    runtime = summarize_runtime_sweep(
+        rows, expected_fault_points=1, expected_control_points=0
+    )
+    expect = {
+        "control_outcome": "success",
+        "should_find_issues": True,
+        "mode": "regression",
+    }
+    report = {
+        "state_search_shard": {
+            **explorer.partition,
+            "firmware_sha256": "1" * 64,
+            "profile_sha256": "2" * 64,
+            "tardigrade_revision": "3" * 40,
+            "renode_version": "1.17.1",
+            "report_context": {
+                "expect": expect,
+                "page_size": 4096,
+                "slots": {},
+                "planned_fault_types": ["rs"],
+                "total_writes": 3,
+                "calibration_point_coverage": {},
+                "require_complete_state_search": True,
+            },
+        },
+        "summary": {"runtime_sweep": runtime},
+        "runtime_sweep_results": rows,
+        "expect": expect,
+        "profile": "sharded_read_set_model",
+        "calibrated_writes": 3,
+        "fault_points_tested": 1,
+    }
+    return report, summary, len(boot_calls)
+
+
+@pytest.mark.parametrize("order", ["breadth_first", "write_site"])
+def test_sharded_read_set_reuse_merges_with_unsharded_parity(order):
+    """Item 80: shard-local ReadSetCache activates, preserves unread bytes, and merges cleanly."""
+    from merge_state_search import merge_reports
+
+    unsharded_rows, unsharded_summary, _ = _build_sharded_read_set_fixture(
+        order=order, shard_index=None, max_cuts=3
+    )
+    assert unsharded_summary["read_set_reuse"]["active"] is True
+    assert unsharded_summary["states_reused_by_read_set"] > 0
+
+    shard_reports = []
+    for idx in range(3):
+        rep, shard_summary, _ = _build_sharded_read_set_fixture(
+            order=order, shard_count=3, shard_index=idx, max_cuts=3
+        )
+        assert shard_summary["read_set_reuse"]["active"] is True
+        assert shard_summary["read_set_reuse"]["refused_reason"] is None
+        assert shard_summary["read_set_reuse"]["read_tracking_complete"] is True
+        assert shard_summary["read_set_reuse"]["verifications_failed"] == 0
+        shard_reports.append(rep)
+
+    merged = merge_reports(shard_reports)
+    merged_sweep = merged["summary"]["runtime_sweep"]
+    merged_summary = merged_sweep["recovery_state_search"]
+
+    assert merged_summary["complete"] is True
+    assert merged_summary["stopped_reason"] == "complete"
+    assert merged_summary["unique_states_seen"] == unsharded_summary["unique_states_seen"]
+    assert merged_summary["states_reused"] == (
+        merged_summary["states_reused_exact"] + merged_summary["states_reused_by_read_set"]
+    )
+    assert merged_summary["states_reused_by_read_set"] > 0
+    assert merged_summary["read_set_reuse"]["active"] is True
+    assert merged_summary["read_set_reuse"]["refused_reason"] is None
+    assert merged_summary["read_set_reuse"]["read_tracking_complete"] is True
+    assert merged_summary["read_set_reuse"]["hits"] == merged_summary["states_reused_by_read_set"]
+    assert merged_summary["read_set_reuse"]["verifications_run"] >= 1
+    assert (
+        merged_summary["read_set_reuse"]["verifications_passed"]
+        == merged_summary["read_set_reuse"]["verifications_run"]
+    )
+    assert merged_summary["read_set_reuse"]["verifications_failed"] == 0
+    assert complete_state_search_policy_reason(
+        {**merged_sweep, "unclassified_findings": 0}
+    ) is None
+
+    # Preserved unread bytes from read-set-reused gen-1 parents must surface the
+    # exact same outcome for every reachable state identity and cut chain across
+    # booted rows and read-set equivalent_chains (shard-local caches may boot a
+    # donor on each shard that unsharded search reuses across shards).
+    def _state_and_chain_outcomes(rs_rows):
+        by_state = {}
+        by_chain = {}
+        for row in rs_rows:
+            outcome = row["boot_outcome"]
+            meta = row["recovery_state_search"]
+            by_state[meta["state_identity"]] = outcome
+            by_chain[meta["chain"]["text"]] = outcome
+            for eq in meta.get("equivalent_chains") or ():
+                if eq.get("state_identity"):
+                    by_state[eq["state_identity"]] = outcome
+                eq_chain = eq.get("chain") or eq
+                if eq_chain.get("text"):
+                    by_chain[eq_chain["text"]] = outcome
+        return by_state, by_chain
+
+    merged_rs_rows = [
+        r for r in merged["runtime_sweep_results"] if r.get("fault_type") == "rs"
+    ]
+    unsharded_states, unsharded_chains = _state_and_chain_outcomes(unsharded_rows)
+    merged_states, merged_chains = _state_and_chain_outcomes(merged_rs_rows)
+    assert "no_boot" in unsharded_states.values()
+    assert merged_states == unsharded_states
+    assert merged_chains == unsharded_chains
+
+
+def test_sharded_read_set_reuse_preserves_orthogonal_observability_diagnostics():
+    """Item 80: sharding and plan_only never mask backend read-observability diagnostics."""
+    from recovery_search_shard import ShardedRecoveryStateExplorer
+
+    initial = _make_state(b"\x00" * 32)
+    cal_ops = [_write_op(0, 0, 0x11111111, width=4)]
+    untracked = [{"region": "nvm", "backend": "CustomNvmModel", "reason": "backend_lacks_read_tracking"}]
+
+    # Sharded run with incomplete backend reports actual backend reason, not a sharding error.
+    sharded = ShardedRecoveryStateExplorer(
+        initial,
+        cal_ops,
+        first_cuts=[("write", 0)],
+        max_cuts=2,
+        max_new_states=10,
+        max_wall_time_s=60.0,
+        clock=lambda: 0.0,
+        boot_state=lambda s, c, g: (_ok_result(), ()),
+        flash_base=0x10100000,
+        backend_kind="mram",
+        torn_word_mode="corrupted",
+        shard_count=4,
+        shard_index=0,
+        read_set_reuse=True,
+        determinism_verified=True,
+        read_tracking_complete=False,
+        read_tracking_incomplete_reason="incomplete_read_tracking:region=nvm:backend_lacks_read_tracking",
+        untracked_regions=untracked,
+    )
+    rs = sharded.summary["read_set_reuse"]
+    assert rs["active"] is False
+    assert rs["refused_reason"] == "incomplete_read_tracking:region=nvm:backend_lacks_read_tracking"
+    assert rs["read_tracking_complete"] is False
+    assert rs["untracked_regions"] == untracked
+
+    # plan_only with incomplete backend still keeps read_tracking_complete and untracked_regions accurate.
+    planned = ShardedRecoveryStateExplorer(
+        initial,
+        cal_ops,
+        first_cuts=[("write", 0)],
+        max_cuts=2,
+        max_new_states=10,
+        max_wall_time_s=60.0,
+        clock=lambda: 0.0,
+        boot_state=lambda s, c, g: (_ok_result(), ()),
+        flash_base=0x10100000,
+        backend_kind="mram",
+        torn_word_mode="corrupted",
+        shard_count=4,
+        shard_index=0,
+        plan_only=True,
+        read_set_reuse=True,
+        determinism_verified=True,
+        read_tracking_complete=False,
+        read_tracking_incomplete_reason="incomplete_read_tracking:region=nvm:backend_lacks_read_tracking",
+        untracked_regions=untracked,
+    )
+    plan_rs = planned.summary["read_set_reuse"]
+    assert plan_rs["active"] is False
+    assert plan_rs["refused_reason"] == "unsupported_in_plan_or_replay_only"
+    assert plan_rs["read_tracking_complete"] is False
+    assert plan_rs["read_tracking_incomplete_reason"] == (
+        "incomplete_read_tracking:region=nvm:backend_lacks_read_tracking"
+    )
+    assert plan_rs["untracked_regions"] == untracked

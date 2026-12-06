@@ -3623,6 +3623,16 @@ fault_sweep:
 - **Deeper cuts**: A state reused by read set at depth `< max_cuts` still
   expands deeper cuts from its own persistent bytes so unread differences are
   preserved if a deeper cut triggers a fallback path that reads them.
+- **Sharded state search (`shard_count > 1`)**: Each shard runs a shard-local
+  read-set cache with the same determinism preflight, complete read
+  observability gate, sampled verification, and unread-byte preservation for
+  deeper cuts. Offline shard merging (`tardigrade merge-shards`) replays both
+  booted states and read-set-reused virtual parents across shards, preserving
+  merged parity and aggregating `read_set_reuse` verification and hit counts.
+  Read-tracking observability diagnostics (`read_tracking_complete`,
+  `read_tracking_incomplete_reason`, `untracked_regions`) are always evaluated
+  orthogonally to non-observability refusals such as `plan_only` or
+  `replay_only`.
 
 ##### Snapshot-before-first-persistent-read boot starts (`snapshot_start`)
 
