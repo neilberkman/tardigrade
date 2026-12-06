@@ -163,6 +163,18 @@ class RegionState(object):
         )
         return cls(name, base_address, chunks, chunk_size, length=len(raw))
 
+    @classmethod
+    def _from_trusted_update(cls, previous, chunks, levels):
+        """Build a derived region without revalidating immutable internals."""
+        region = cls.__new__(cls)
+        region.name = previous.name
+        region.base_address = previous.base_address
+        region.chunk_size = previous.chunk_size
+        region.chunks = chunks
+        region.length = previous.length
+        region.levels = levels
+        return region
+
     def _leaf_hash(self, index, data):
         return _tagged_hash(b"recovery-state-leaf\0", _u64(index), _u64(len(data)), data)
 
@@ -249,13 +261,10 @@ class RegionState(object):
                 )
             changed_at_level = parent_indices
 
-        return RegionState(
-            self.name,
-            self.base_address,
+        return self._from_trusted_update(
+            self,
             tuple(new_chunks),
-            self.chunk_size,
-            levels=tuple(tuple(level) for level in new_levels),
-            length=self.length,
+            tuple(tuple(level) for level in new_levels),
         )
 
     def materialize(self):
@@ -313,6 +322,16 @@ class PersistentState(object):
                 marks.append((name, int(item)))
         return cls(region_list_or_single(region), marks, persistent_values)
 
+    @classmethod
+    def _from_trusted_update(cls, previous, regions, uncorrectable_words):
+        """Build a derived state from already-normalized immutable values."""
+        state = cls.__new__(cls)
+        state.regions = tuple(regions)
+        state.uncorrectable_words = uncorrectable_words
+        state.persistent_values = previous.persistent_values
+        state._identity = None
+        return state
+
     def region(self, name="nvm"):
         name = str(name)
         for region in self.regions:
@@ -331,11 +350,7 @@ class PersistentState(object):
         marks = self.uncorrectable_words
         if clear_uncorrectable and raw:
             marks = _clear_marks_in_range(marks, region_name, int(offset), len(raw))
-        return PersistentState(
-            regions,
-            marks,
-            persistent_values=dict(self.persistent_values),
-        )
+        return self._from_trusted_update(self, regions, marks)
 
     def write_many(self, region_name, writes, clear_ranges=()):
         region_name = str(region_name)
@@ -344,11 +359,7 @@ class PersistentState(object):
         marks = self.uncorrectable_words
         for offset, length in clear_ranges:
             marks = _clear_marks_in_range(marks, region_name, int(offset), int(length))
-        return PersistentState(
-            regions,
-            marks,
-            persistent_values=dict(self.persistent_values),
-        )
+        return self._from_trusted_update(self, regions, marks)
 
     def with_uncorrectable_words(self, words):
         return PersistentState(
