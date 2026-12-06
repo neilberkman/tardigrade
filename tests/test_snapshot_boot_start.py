@@ -367,6 +367,117 @@ class TestSnapshotBootStart(unittest.TestCase):
         self.assertEqual(merged["observed_persistent_ranges"], ranges)
         self.assertEqual(merged["immutable_region_sha256"], imm_sha)
 
+    def test_snapshot_restore_holds_stimulus_reruns_setup_script_and_requeues_declarative_frames(self):
+        import ast
+        import time
+
+        runtime_path = os.path.join(SCRIPTS_DIR, "run_runtime_fault_sweep.py")
+        with open(runtime_path, "r", encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=runtime_path)
+        wanted = {
+            "_begin_boot_tree",
+            "_requeue_recovery_declarative_stimulus",
+            "_run_active_recovery_setup_script_for_snapshot",
+            "_restore_pre_first_read_snapshot_state",
+        }
+        selected = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in wanted
+        ]
+        self.assertEqual({node.name for node in selected}, wanted)
+
+        events = []
+
+        class _FakeStimulus(object):
+            def __init__(self):
+                self.hold_depth = 0
+
+            def clear(self):
+                events.append("stimulus.clear")
+                self.hold_depth = 0
+
+            def hold_delivery(self):
+                self.hold_depth += 1
+                events.append(("stimulus.hold_delivery", self.hold_depth))
+
+            def release_delivery(self):
+                self.hold_depth -= 1
+                events.append(("stimulus.release_delivery", self.hold_depth))
+
+            def after_machine_reset(self):
+                events.append(("stimulus.after_machine_reset", self.hold_depth))
+
+        class _FakeSnapCPU(object):
+            def __init__(self):
+                self.IsHalted = True
+
+        fake_cpu = _FakeSnapCPU()
+        fake_monitor = type("FakeMon", (), {"Machine": {"sysbus.cpu": fake_cpu}})()
+        stim = _FakeStimulus()
+        ns = {
+            "_time": time,
+            "monitor": fake_monitor,
+            "_phase_setup_runs": set(),
+            "_declarative_stimulus_runs": set(),
+            "stimulus": stim,
+            "update_sequence_enabled": True,
+            "update_sequence_fault_phase": {
+                "name": "fault_phase",
+                "setup_script": "examples/custom_uart_setup.resc",
+                "stimulus_frames": [{"peripheral": "usart0", "frames": ["aa"]}],
+            },
+            "setup_script": "base.resc",
+            "declarative_stimulus_frames": [],
+            "power_domain": None,
+            "_defer_stimulus_after_machine_reset": False,
+            "load_machine_snapshot": lambda path: events.append(
+                ("load_machine_snapshot", path, ns["_defer_stimulus_after_machine_reset"], stim.hold_depth)
+            ),
+            "_overlay_persistent_state_on_loaded_machine": lambda *_a, **_k: events.append(
+                ("overlay", stim.hold_depth)
+            ),
+            "_queue_declarative_stimulus_frames": lambda key="profile": events.append(
+                ("queue_declarative", key, list(ns["declarative_stimulus_frames"]), stim.hold_depth)
+            ),
+            "apply_boundary_setup_environment": lambda: events.append("apply_boundary_env"),
+            "_export_boot_role_to_monitor": lambda: events.append("export_boot_role"),
+            "_include_phase_setup": lambda path, phase_key: events.append(
+                ("include_phase_setup", path, phase_key, stim.hold_depth)
+            ),
+        }
+        exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns, ns)
+
+        ns["_begin_boot_tree"](hold_delivery=True)
+        detail = ns["_restore_pre_first_read_snapshot_state"](
+            {"path": "/tmp/pre_first_read.save"},
+            b"\x01\x02",
+            [],
+            state_bytes=b"\x01\x02",
+        )
+        stim.release_delivery()
+        stim.after_machine_reset()
+
+        self.assertEqual(detail["shell_mode"], "pre_first_read_snapshot")
+        self.assertFalse(fake_cpu.IsHalted)
+        self.assertEqual(ns["_current_boot_reset_kind"], "power_loss")
+        self.assertFalse(ns["_defer_stimulus_after_machine_reset"])
+        self.assertEqual(stim.hold_depth, 0)
+        # Verify exact ordering: load (with deferred reset & hold) -> overlay -> requeue declarative -> setup script -> release -> after_machine_reset.
+        load_idx = next(i for i, e in enumerate(events) if isinstance(e, tuple) and e[0] == "load_machine_snapshot")
+        overlay_idx = next(i for i, e in enumerate(events) if isinstance(e, tuple) and e[0] == "overlay")
+        requeue_idx = next(i for i, e in enumerate(events) if isinstance(e, tuple) and e[0] == "queue_declarative")
+        setup_idx = next(i for i, e in enumerate(events) if isinstance(e, tuple) and e[0] == "include_phase_setup")
+        final_after_idx = max(i for i, e in enumerate(events) if isinstance(e, tuple) and e[0] == "stimulus.after_machine_reset")
+        self.assertLess(load_idx, overlay_idx)
+        self.assertLess(overlay_idx, requeue_idx)
+        self.assertLess(requeue_idx, setup_idx)
+        self.assertLess(setup_idx, final_after_idx)
+        self.assertEqual(events[load_idx], ("load_machine_snapshot", "/tmp/pre_first_read.save", True, 2))
+        self.assertEqual(events[setup_idx], ("include_phase_setup", "examples/custom_uart_setup.resc", "profile", 2))
+        self.assertEqual(events[requeue_idx][1], "fault_phase")
+        self.assertEqual(events[final_after_idx], ("stimulus.after_machine_reset", 0))
+
 
 if __name__ == "__main__":
     unittest.main()

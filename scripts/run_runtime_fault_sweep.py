@@ -4016,12 +4016,14 @@ def _include_phase_setup(path, phase_key):
     return True
 
 
-def _begin_boot_tree():
+def _begin_boot_tree(hold_delivery=False):
     """Reset setup and stimulus state before an independent machine life."""
     _phase_setup_runs.clear()
     api = globals().get('stimulus')
     if api is not None and hasattr(api, 'clear'):
         api.clear()
+    if hold_delivery and api is not None and hasattr(api, 'hold_delivery'):
+        api.hold_delivery()
     queued = globals().get('_declarative_stimulus_runs')
     if isinstance(queued, set):
         queued.clear()
@@ -4029,6 +4031,22 @@ def _begin_boot_tree():
         queue_frames = globals().get('_queue_declarative_stimulus_frames')
         if callable(queue_frames):
             queue_frames('profile')
+
+
+def _requeue_recovery_declarative_stimulus():
+    """Ensure active recovery/fault-phase declarative stimulus frames are queued."""
+    queue_frames = globals().get('_queue_declarative_stimulus_frames')
+    if not callable(queue_frames):
+        return []
+    if globals().get('update_sequence_enabled', False):
+        fault_phase = globals().get('update_sequence_fault_phase')
+        if isinstance(fault_phase, dict):
+            phase_frames = list(fault_phase.get('stimulus_frames') or ())
+            if phase_frames:
+                globals()['declarative_stimulus_frames'] = phase_frames
+            phase_key = str(fault_phase.get('name', 'fault_phase') or 'fault_phase')
+            return queue_frames(phase_key)
+    return queue_frames('profile')
 
 
 def _begin_fault_point():
@@ -11367,6 +11385,10 @@ def _restore_flash_and_boot_contents(saved_flash):
         (_cur_role_fn().get('phase') if callable(_cur_role_fn) else globals().get('boot_phase'))
         or 'recovery'
     )
+    if _cur_phase == 'recovery' or not globals().get('update_sequence_enabled', False):
+        _requeue_fn = globals().get('_requeue_recovery_declarative_stimulus')
+        if callable(_requeue_fn):
+            _requeue_fn()
     _active_recovery_setup_script = globals().get('setup_script', '')
     if globals().get('update_sequence_enabled', False):
         _fault_phase = globals().get('update_sequence_fault_phase')
@@ -27586,20 +27608,25 @@ def _resolve_snapshot_start_address(raw_addr):
 def _state_search_snapshot_variant_key(chain, generation):
     """Canonical key for stimulus/setup variants that share one pre-first-read snapshot."""
     active_setup = str(globals().get('setup_script') or '').strip()
+    active_decl_frames = list(globals().get('declarative_stimulus_frames') or ())
     if globals().get('update_sequence_enabled', False):
         fault_phase = globals().get('update_sequence_fault_phase')
         active_setup = (
             str((fault_phase or {}).get('setup_script', '') or '').strip()
             or active_setup
         )
+        if isinstance(fault_phase, dict) and fault_phase.get('stimulus_frames'):
+            active_decl_frames = list(fault_phase.get('stimulus_frames') or ())
     base_key = (
         str(globals().get('stimulus_script') or ''),
         json.dumps(globals().get('stimulus_config') or {}, sort_keys=True),
+        json.dumps(active_decl_frames, sort_keys=True),
         active_setup,
         bool(globals().get('_hash_bypass_active', False)),
     )
     if (
         globals().get('stimulus_script')
+        or active_decl_frames
         or active_setup
         or globals().get('power_domain') is not None
     ):
@@ -27607,6 +27634,112 @@ def _state_search_snapshot_variant_key(chain, generation):
         reset_kind = 'power_loss' if gen > 1 else 'power_on'
         return base_key + (reset_kind, gen)
     return base_key
+
+
+def _run_active_recovery_setup_script_for_snapshot(cur_phase='recovery'):
+    """Re-run active recovery setup script on a freshly loaded snapshot machine."""
+    active_setup = str(globals().get('setup_script', '') or '').strip()
+    if globals().get('update_sequence_enabled', False):
+        fault_phase = globals().get('update_sequence_fault_phase')
+        active_setup = (
+            str((fault_phase or {}).get('setup_script', '') or '').strip()
+            or active_setup
+        )
+    if active_setup and (
+        cur_phase == 'recovery' or not globals().get('update_sequence_enabled', False)
+    ):
+        _apply_env_fn = globals().get('apply_boundary_setup_environment')
+        if callable(_apply_env_fn):
+            _apply_env_fn()
+        _export_role_fn = globals().get('_export_boot_role_to_monitor')
+        if callable(_export_role_fn):
+            _export_role_fn()
+        _setup_fn = globals().get('_include_phase_setup')
+        if callable(_setup_fn):
+            _setup_fn(active_setup, 'profile')
+        else:
+            monitor.Parse('include @' + active_setup)
+        return True
+    return False
+
+
+def _restore_pre_first_read_snapshot_state(
+    snapshot_record,
+    state_restore_bytes,
+    state_marks,
+    state_bytes=None,
+    reset_kind='power_loss',
+    is_followup=False,
+):
+    """Load pre-first-read snapshot, overlay persistent state, and re-arm setup/stimulus."""
+    _setup_started = _time.time()
+    _stimulus_api = globals().get('stimulus')
+    _delivery_held = bool(
+        _stimulus_api is not None
+        and hasattr(_stimulus_api, 'hold_delivery')
+        and hasattr(_stimulus_api, 'release_delivery')
+    )
+    if _delivery_held:
+        _stimulus_api.hold_delivery()
+    globals()['_defer_stimulus_after_machine_reset'] = True
+    _snap_load_s = 0.0
+    _overlay_s = 0.0
+    try:
+        _snap_load_started = _time.time()
+        load_machine_snapshot(snapshot_record['path'])
+        _snap_load_s = max(0.0, _time.time() - _snap_load_started)
+        _snap_rk = (
+            str(reset_kind or 'warm')
+            if is_followup
+            else str(globals().get('_next_reset_kind') or reset_kind or 'power_loss')
+        )
+        globals()['_current_boot_reset_kind'] = _snap_rk
+        _snap_hist = list(globals().get('_trial_boot_reset_kinds') or ())
+        _snap_hist.append(_snap_rk)
+        globals()['_trial_boot_reset_kinds'] = _snap_hist
+        globals()['_next_reset_kind'] = 'power_loss'
+        _sync_role_rk_fn = globals().get('_sync_boot_role_reset_kind')
+        if callable(_sync_role_rk_fn):
+            _sync_role_rk_fn(_snap_rk)
+        if (not is_followup) and globals().get('power_domain') is not None:
+            try:
+                power_domain.StartTrial()
+            except Exception:
+                pass
+        _overlay_started = _time.time()
+        _overlay_persistent_state_on_loaded_machine(
+            state_restore_bytes,
+            state_marks,
+            overlay_spans=snapshot_record.get('overlay_spans'),
+            state_bytes=state_bytes,
+        )
+        _overlay_s = max(0.0, _time.time() - _overlay_started)
+        _requeue_fn = globals().get('_requeue_recovery_declarative_stimulus')
+        if callable(_requeue_fn):
+            _requeue_fn()
+        _run_active_recovery_setup_script_for_snapshot(cur_phase='recovery')
+        _snap_cpu = monitor.Machine['sysbus.cpu'] if getattr(monitor, 'Machine', None) is not None else None
+        if _snap_cpu is not None:
+            _snap_cpu.IsHalted = False
+        _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
+        if callable(_enable_th_fn):
+            _enable_th_fn()
+    finally:
+        globals()['_defer_stimulus_after_machine_reset'] = False
+        if _delivery_held:
+            _stimulus_api.release_delivery()
+    if _stimulus_api is not None and hasattr(_stimulus_api, 'after_machine_reset'):
+        _stimulus_api.after_machine_reset()
+    return {
+        'shell_mode': (
+            'pre_first_read_followup_snapshot'
+            if is_followup
+            else 'pre_first_read_snapshot'
+        ),
+        'snapshot_load_s': round(_snap_load_s, 6),
+        'flash_overlay_s': round(_overlay_s, 6),
+        'total_s': round(max(0.0, _time.time() - _setup_started), 6),
+    }
 
 
 def _capture_pre_first_read_snapshot(variant_key, sample_state, chain, generation, snap_cfg):
@@ -27632,6 +27765,9 @@ def _capture_pre_first_read_snapshot(variant_key, sample_state, chain, generatio
     mode = 'address' if configured_address is not None else 'auto'
 
     def _prepare_cold_boot_for_capture():
+        _begin_tree_fn = globals().get('_begin_boot_tree')
+        if callable(_begin_tree_fn):
+            _begin_tree_fn()
         _gen_int = max(1, int(generation))
         globals()['_trial_boot_reset_kinds'] = ['power_on'] + (
             ['power_loss'] * max(0, _gen_int - 1)
@@ -27890,17 +28026,41 @@ def _capture_pre_first_read_snapshot(variant_key, sample_state, chain, generatio
             'earliest_read': None,
             'capture_wall_s': max(0.0, _time.time() - capture_t0),
         }
+    _stim_api_cap = globals().get('stimulus')
+    if (
+        _stim_api_cap is not None
+        and hasattr(_stim_api_cap, 'report')
+        and len(_stim_api_cap.report()) > 0
+    ):
+        return {
+            'ok': False,
+            'refused_reason': 'stimulus_delivered_before_snapshot_point',
+            'earliest_read': None,
+            'capture_wall_s': max(0.0, _time.time() - capture_t0),
+        }
 
     monitor.Machine.Pause()
     try:
         cpu_ref.RemoveAllHooks()
     except Exception:
         pass
+    try:
+        cpu_ref.ClearHookAtBlockBegin()
+    except Exception:
+        pass
     variant_digest = hashlib.sha256(
         json.dumps(variant_key, sort_keys=True, default=str).encode('utf-8')
     ).hexdigest()[:12]
     snap_path = get_machine_snapshot_path('pre_first_read_{}'.format(variant_digest))
-    save_machine_snapshot(snap_path)
+    try:
+        save_machine_snapshot(snap_path)
+    except Exception as exc:
+        return {
+            'ok': False,
+            'refused_reason': 'snapshot_save_failed:{}'.format(exc),
+            'earliest_read': None,
+            'capture_wall_s': max(0.0, _time.time() - capture_t0),
+        }
     log(
         'snapshot_start: captured pre-first-read snapshot pc={} virtual_us={:.3f} '
         'instructions={} mode={} path={}'.format(
@@ -27931,8 +28091,23 @@ def _state_search_boot_state(
         record_read_set=False, capture_final_state=False, snapshot_record=None):
     global _recovery_marker_precondition
     _begin_tree_fn = globals().get('_begin_boot_tree')
+    _outer_stim_api = globals().get('stimulus')
+    _outer_stim_held = False
     if callable(_begin_tree_fn):
-        _begin_tree_fn()
+        _bt_code = getattr(_begin_tree_fn, '__code__', None) or getattr(
+            _begin_tree_fn, 'func_code', None
+        )
+        _bt_vars = getattr(_bt_code, 'co_varnames', ()) if _bt_code is not None else ()
+        if (
+            'hold_delivery' in _bt_vars
+            and _outer_stim_api is not None
+            and hasattr(_outer_stim_api, 'hold_delivery')
+            and hasattr(_outer_stim_api, 'release_delivery')
+        ):
+            _begin_tree_fn(hold_delivery=True)
+            _outer_stim_held = True
+        else:
+            _begin_tree_fn()
     _recovery_marker_precondition = None
     started = _time.time()
     _start_ctx_fn = globals().get('_start_boot_timing_context')
@@ -27973,36 +28148,53 @@ def _state_search_boot_state(
             reset_kind='power_loss',
             cycle=0,
         )
-    if snapshot_record is not None:
-        globals()['_recovery_zero_vector_guard'] = False
-        globals()['_recovery_erased_vector_lockup'] = None
-        _snap_load_started = _time.time()
-        load_machine_snapshot(snapshot_record['path'])
-        if globals().get('power_domain') is not None:
-            try:
-                power_domain.StartTrial()
-            except Exception:
-                pass
-        _snap_load_s = max(0.0, _time.time() - _snap_load_started)
-        _overlay_started = _time.time()
-        _overlay_persistent_state_on_loaded_machine(
-            state_restore_bytes,
-            state_marks,
-            overlay_spans=snapshot_record.get('overlay_spans'),
-            state_bytes=state_bytes,
-        )
-        _overlay_s = max(0.0, _time.time() - _overlay_started)
-        globals()['_last_recovery_setup_detail'] = {
-            'shell_mode': 'pre_first_read_snapshot',
-            'snapshot_load_s': round(_snap_load_s, 6),
-            'flash_overlay_s': round(_overlay_s, 6),
-            'total_s': round(max(0.0, _time.time() - setup_started), 6),
-        }
-    else:
-        globals()['_pending_recovery_uncorrectable_offsets'] = list(state_marks)
-        restore_flash_and_boot(state_restore_bytes)
-        _clear_mram_uncorrectable_words()
-        _restore_mram_uncorrectable_offsets(state_marks)
+    try:
+        if snapshot_record is not None:
+            globals()['_recovery_zero_vector_guard'] = False
+            globals()['_recovery_erased_vector_lockup'] = None
+            _restore_snap_fn = globals().get('_restore_pre_first_read_snapshot_state')
+            if callable(_restore_snap_fn):
+                globals()['_last_recovery_setup_detail'] = _restore_snap_fn(
+                    snapshot_record,
+                    state_restore_bytes,
+                    state_marks,
+                    state_bytes=state_bytes,
+                    reset_kind=globals().get('_current_boot_reset_kind', 'power_loss'),
+                    is_followup=False,
+                )
+            else:
+                _snap_load_started = _time.time()
+                load_machine_snapshot(snapshot_record['path'])
+                if globals().get('power_domain') is not None:
+                    try:
+                        power_domain.StartTrial()
+                    except Exception:
+                        pass
+                _snap_load_s = max(0.0, _time.time() - _snap_load_started)
+                _overlay_started = _time.time()
+                _overlay_persistent_state_on_loaded_machine(
+                    state_restore_bytes,
+                    state_marks,
+                    overlay_spans=snapshot_record.get('overlay_spans'),
+                    state_bytes=state_bytes,
+                )
+                _overlay_s = max(0.0, _time.time() - _overlay_started)
+                globals()['_last_recovery_setup_detail'] = {
+                    'shell_mode': 'pre_first_read_snapshot',
+                    'snapshot_load_s': round(_snap_load_s, 6),
+                    'flash_overlay_s': round(_overlay_s, 6),
+                    'total_s': round(max(0.0, _time.time() - setup_started), 6),
+                }
+        else:
+            globals()['_pending_recovery_uncorrectable_offsets'] = list(state_marks)
+            restore_flash_and_boot(state_restore_bytes)
+            _clear_mram_uncorrectable_words()
+            _restore_mram_uncorrectable_offsets(state_marks)
+    finally:
+        if _outer_stim_held:
+            _outer_stim_api.release_delivery()
+            if hasattr(_outer_stim_api, 'after_machine_reset'):
+                _outer_stim_api.after_machine_reset()
     _rs_target = None
     _rs_cpu = None
     _rs_tracking_started = False
