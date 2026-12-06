@@ -224,6 +224,18 @@ shard reports stay beside it as `<mode>_<role>.shard-<n>.json`.
   `max_wall_time_s`, or finishes (`complete`). The cap permits up to 256
   recovery boots across a build. Four concurrent MCUboot shards stay within
   the scoring host's memory budget.
+- Shard zero writes its clean calibration into a private temporary cache and
+  continues directly into its control and recovery search. The other three
+  shards start as soon as the atomic cache appears, validate it, and still run
+  their own controls and assigned searches. Shard ownership is excluded from
+  the cache identity; firmware, images, platform code, runtime configuration,
+  and every other calibration input remain part of it.
+- If a valid calibration is too large to serialize into the bounded cache, the
+  benchmark falls back to independent per-shard calibration and retains the
+  complete control and recovery work.
+- Disposable shard repositories hard-link the retained files and omit known
+  generated caches, audit runs, logs, snapshots, and dependency checkouts.
+  Tracked benchmark firmware under `results/oss_validation` remains available.
 - Every shard boots the first-cut states itself; shards divide only the
   second-cut candidates (by the state identity hash). In the two orders that
   finish the first-cut pass before taking a second cut (`breadth_first` and

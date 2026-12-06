@@ -475,6 +475,36 @@ def test_calibration_key_includes_success_criteria() -> None:
     assert before != after
 
 
+def test_calibration_key_is_shared_only_across_state_search_shard_owners() -> None:
+    profile = load_profile(
+        ROOT / "examples/phase2_mram_parity/profile_state_search.yaml"
+    )
+    search = profile.fault_sweep.phase2_fault.state_search
+    search.shard_count = 4
+    search.shard_index = 0
+    first = _compute_calibration_cache_key(
+        profile,
+        ROOT,
+        robot_vars=profile.robot_vars(ROOT),
+    )
+
+    search.shard_index = 3
+    last = _compute_calibration_cache_key(
+        profile,
+        ROOT,
+        robot_vars=profile.robot_vars(ROOT),
+    )
+    assert last == first
+
+    profile.fault_sweep.run_duration = "0.125"
+    changed_runtime = _compute_calibration_cache_key(
+        profile,
+        ROOT,
+        robot_vars=profile.robot_vars(ROOT),
+    )
+    assert changed_runtime != first
+
+
 def test_calibration_key_uses_suite_contents_and_survives_checkout_move(tmp_path, monkeypatch):
     relative_suite = Path("tests/ota_fault_point.robot")
     profile_path = Path("examples/phase2_mram_parity/profile_state_search.yaml")

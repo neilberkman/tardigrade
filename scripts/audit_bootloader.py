@@ -1602,6 +1602,42 @@ def _compute_calibration_cache_key(
     legacy: bool = False,
 ) -> str:
     """Compute a cache key for calibration based on profile inputs."""
+    fault_sweep = copy.deepcopy(profile.fault_sweep)
+    state_search = fault_sweep.phase2_fault.state_search
+    # Shards differ only in ownership of generation-two recovery work.  The
+    # clean calibration boot and its operation trace are identical, so keep a
+    # single cache identity across the runners that consume that trace.
+    if state_search.shard_count > 1:
+        state_search.shard_index = 0
+
+    calibration_robot_vars = []
+    for value in robot_vars or []:
+        prefix = "PHASE2_STATE_SEARCH_B64:"
+        if not value.startswith(prefix):
+            calibration_robot_vars.append(value)
+            continue
+        encoded = value[len(prefix):]
+        try:
+            search = json.loads(base64.b64decode(encoded).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            calibration_robot_vars.append(value)
+            continue
+        try:
+            sharded = int(search.get("shard_count", 1)) > 1
+        except (TypeError, ValueError):
+            calibration_robot_vars.append(value)
+            continue
+        if sharded:
+            search["shard_index"] = 0
+        calibration_robot_vars.append(
+            prefix
+            + base64.b64encode(
+                json.dumps(
+                    search, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
+            ).decode("ascii")
+        )
+
     resolved_images = _resolved_image_files(profile, repo_root)
     setup_files: Dict[str, str] = {}
     hook_files: Dict[str, str] = {}
@@ -1682,7 +1718,7 @@ def _compute_calibration_cache_key(
             # Preserve the bundled suite's old identifier. The digest above
             # distinguishes suites without including their filenames.
             "robot_suite": robot_suite if legacy or not robot_suite else BUNDLED_ROBOT_SUITE,
-            "fault_sweep": profile.fault_sweep,
+            "fault_sweep": fault_sweep,
             # Keep the activation boundary explicit in the cache material even
             # when callers omit the generated Robot variable list.
             "tracking_start_address": profile.fault_sweep.tracking_start_address,
@@ -1723,7 +1759,8 @@ def _compute_calibration_cache_key(
                 for item in getattr(profile, "boundary_campaigns", [])
             ],
             "effective_calibration_robot_vars": _cache_robot_var_material(
-                robot_vars or [], checkout_root=None if legacy else repo_root,
+                calibration_robot_vars,
+                checkout_root=None if legacy else repo_root,
             ),
         },
     )
@@ -3114,6 +3151,7 @@ def _main_single() -> int:
         calibration_source_override: Optional[str] = (
             "trigger_discovery" if cal is not None else None
         )
+        calibration_performed = cal is not None
         control_only_calibration_fallback: Optional[str] = None
         # Determine whether erase-trace capture is needed during calibration.
         fault_types = profile.fault_sweep.fault_types
@@ -3229,6 +3267,9 @@ def _main_single() -> int:
                     _cal_cache_key, cal = _load_calibration_cache(
                         args, profile, repo_root, renode_test, robot_vars, work_dir,
                     )
+                    if cal is not None:
+                        calibration_source_override = "cache"
+                        calibration_performed = False
 
                 if cal is None:
                     print("Calibrating write count for '{}'...".format(profile.name), file=sys.stderr)
@@ -3243,6 +3284,7 @@ def _main_single() -> int:
                             renode_remote_server_dir=args.renode_remote_server_dir,
                             keep_run_artifacts=args.keep_run_artifacts,
                         )
+                        calibration_performed = True
                     except RuntimeError as exc:
                         if not _can_fallback_to_control_only_calibration(profile, exc):
                             raise
@@ -3326,6 +3368,9 @@ def _main_single() -> int:
                     _cal_cache_key, cal = _load_calibration_cache(
                         args, profile, repo_root, renode_test, robot_vars, work_dir,
                     )
+                    if cal is not None:
+                        calibration_source_override = "cache"
+                        calibration_performed = False
 
                 if cal is None:
                     print(
@@ -3345,6 +3390,7 @@ def _main_single() -> int:
                             renode_remote_server_dir=args.renode_remote_server_dir,
                             keep_run_artifacts=args.keep_run_artifacts,
                         )
+                        calibration_performed = True
                     except RuntimeError as exc:
                         if not _can_fallback_to_control_only_calibration(profile, exc):
                             raise
@@ -4327,7 +4373,7 @@ def _main_single() -> int:
             else:
                 calibration_source = "profile"
         payload["calibration"] = {
-            "performed": cal is not None,
+            "performed": calibration_performed,
             "source": calibration_source,
             "writes": reported_writes,
             "erases": total_erases,

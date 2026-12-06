@@ -9,6 +9,7 @@ import os
 import struct
 import sys
 import time as _time
+from collections import deque
 
 from Antmicro.Renode.Peripherals.CPU import RegisterValue
 
@@ -5517,6 +5518,13 @@ def _writeback_flash_size():
 
 def _validated_writeback_trace(trace_data):
     """Normalize writeback events while enforcing legacy-width capability."""
+    # Calibration traces do not change during a batch.  Once the active
+    # global trace has been normalized, keep it as an immutable tuple and
+    # reuse that exact validated object.  Large campaigns otherwise scan and
+    # allocate the full trace several times for every fault point.
+    cached = globals().get('_validated_trace_data_loaded')
+    if trace_data is cached:
+        return cached
     if (
         backend.get('kind') == 'mram'
         and globals().get('program_trace_file_path', '')
@@ -5553,12 +5561,17 @@ def _validated_writeback_trace(trace_data):
                     'backend program unit'
                 )
             normalized.append((write_index, offset, value, width))
-        return normalized
-    return validate_write_trace_width(
-        trace_data,
-        legacy_width=_writeback_legacy_trace_width(),
-        flash_size=_writeback_flash_size(),
-    )
+    else:
+        normalized = validate_write_trace_width(
+            trace_data,
+            legacy_width=_writeback_legacy_trace_width(),
+            flash_size=_writeback_flash_size(),
+        )
+    if trace_data is globals().get('trace_data_loaded'):
+        normalized = tuple(normalized)
+        globals()['trace_data_loaded'] = normalized
+        globals()['_validated_trace_data_loaded'] = normalized
+    return normalized
 
 
 def _writeback_unsupported_fault_result(fault_at, fault_type):
@@ -5656,22 +5669,31 @@ def writeback_simulate_buffer(trace_data, erase_trace, fault_at, flash_base_addr
     pending_erases.sort()
     erase_idx = 0
 
-    buffer = []  # (write_index, flash_offset, value, width)
+    buffer = deque()  # (write_index, flash_offset, value, width)
     committed = set()
     events = []
 
     def _flush(trigger, wi, addr):
-        for bi, boff, bval, _bwidth in buffer:
+        flushed_count = len(buffer)
+        while buffer:
+            bi, boff, bval, _bwidth = buffer.popleft()
             committed.add(bi)
-        if record_events and buffer:
+        if record_events and flushed_count:
             events.append({
                 'write_index': wi,
                 'trigger': trigger,
                 'domain': writeback_domain_for_address(addr) if addr else None,
                 'address': addr,
-                'flushed_count': len(buffer),
+                'flushed_count': flushed_count,
             })
-        buffer[:] = []
+
+    def _discard_overlapping(offset, size):
+        retained = [
+            event for event in buffer
+            if not (event[1] < offset + size and offset < event[1] + event[3])
+        ]
+        buffer.clear()
+        buffer.extend(retained)
 
     for write_idx, flash_off, value, width in trace_events:
         if write_idx > fault_at:
@@ -5683,10 +5705,7 @@ def writeback_simulate_buffer(trace_data, erase_trace, fault_at, flash_base_addr
             if writeback_erase_flushes:
                 _flush('erase_flush', e_wap, flash_base_addr + e_off)
             else:
-                buffer[:] = [
-                    (bi, boff, bval, bwidth) for bi, boff, bval, bwidth in buffer
-                    if not (boff < e_off + e_sz and e_off < boff + bwidth)
-                ]
+                _discard_overlapping(e_off, e_sz)
             erase_idx += 1
 
         if write_idx <= fault_at:
@@ -5696,7 +5715,7 @@ def writeback_simulate_buffer(trace_data, erase_trace, fault_at, flash_base_addr
                 _flush('address', write_idx, bus_addr)
             else:
                 while len(buffer) > cap:
-                    bi, boff, bval, _bwidth = buffer.pop(0)
+                    bi, boff, bval, _bwidth = buffer.popleft()
                     committed.add(bi)
                     if record_events:
                         events.append({
@@ -5716,10 +5735,7 @@ def writeback_simulate_buffer(trace_data, erase_trace, fault_at, flash_base_addr
         if writeback_erase_flushes:
             _flush('erase_flush', e_wap, flash_base_addr + e_off)
         else:
-            buffer[:] = [
-                (bi, boff, bval, bwidth) for bi, boff, bval, bwidth in buffer
-                if not (boff < e_off + e_sz and e_off < boff + bwidth)
-            ]
+            _discard_overlapping(e_off, e_sz)
         erase_idx += 1
 
     return committed, list(buffer), events
@@ -5795,8 +5811,10 @@ def writeback_apply_to_trace_snapshot(flash_ref, trace_data, erase_trace, fault_
     pending_erases.sort()
     erase_idx = [0]  # mutable container to allow mutation from helper scope
 
-    # Buffer: list of (write_index, flash_offset, value, width) for uncommitted writes.
-    buffer = []
+    # Buffer of (write_index, flash_offset, value, width) for uncommitted
+    # writes.  Capacity eviction is FIFO and must remain O(1) for large
+    # controller buffers.
+    buffer = deque()
     writes_applied = [0]  # mutable container for same reason
     fault_injected = False
     fault_address = 0
@@ -5811,12 +5829,20 @@ def writeback_apply_to_trace_snapshot(flash_ref, trace_data, erase_trace, fault_
     def _wb_flush_buffer(trigger='address', write_index=0, bus_addr=0):
         # Flush all buffered writes to physical flash.
         cnt = len(buffer)
-        for _bi, _boff, _bval, _bwidth in buffer:
+        while buffer:
+            _bi, _boff, _bval, _bwidth = buffer.popleft()
             _wb_write_event(_boff, _bval, _bwidth)
             writes_applied[0] += 1
-        buffer[:] = []
         if cnt > 0:
             writeback_record_barrier_event(write_index, trigger, cnt, bus_addr)
+
+    def _wb_discard_overlapping(offset, size):
+        retained = [
+            event for event in buffer
+            if not (event[1] < offset + size and offset < event[1] + event[3])
+        ]
+        buffer.clear()
+        buffer.extend(retained)
 
     def _wb_erase_region(e_off, e_sz, e_wap=0):
         # Apply a single erase to flash, handling buffer interactions.
@@ -5825,10 +5851,7 @@ def writeback_apply_to_trace_snapshot(flash_ref, trace_data, erase_trace, fault_
                              bus_addr=flash_base_addr + e_off)
         else:
             # Clear buffered writes that fall in the erased range.
-            buffer[:] = [
-                (bi, boff, bval, bwidth) for bi, boff, bval, bwidth in buffer
-                if not (boff < e_off + e_sz and e_off < boff + bwidth)
-            ]
+            _wb_discard_overlapping(e_off, e_sz)
         erase_buf = System.Array.CreateInstance(System.Byte, e_sz)
         fill = _runtime_erase_fill_byte()
         if fill != 0:
@@ -5858,7 +5881,7 @@ def writeback_apply_to_trace_snapshot(flash_ref, trace_data, erase_trace, fault_
             else:
                 # Evict oldest if buffer exceeds capacity.
                 while len(buffer) > cap:
-                    _bi, _boff, _bval, _bwidth = buffer.pop(0)
+                    _bi, _boff, _bval, _bwidth = buffer.popleft()
                     _wb_write_event(_boff, _bval, _bwidth)
                     writes_applied[0] += 1
                     writeback_record_barrier_event(
@@ -5877,7 +5900,7 @@ def writeback_apply_to_trace_snapshot(flash_ref, trace_data, erase_trace, fault_
     # Discard remaining buffer contents -- they represent uncommitted writes
     # lost on power failure.
     discarded = len(buffer)
-    buffer[:] = []
+    buffer.clear()
 
     return writes_applied[0], fault_injected, fault_address, discarded
 
@@ -21981,6 +22004,7 @@ erase_trace_file_path = str(monitor.GetVariable('erase_trace_file')).strip()
 trace_file_bin_path = str(monitor.GetVariable('trace_file_bin')).strip()
 erase_trace_file_bin_path = str(monitor.GetVariable('erase_trace_file_bin')).strip()
 trace_data_loaded = None
+_validated_trace_data_loaded = None
 erase_trace_loaded = None
 trace_replay_engine = None
 trace_replay_engine_attempted = False
