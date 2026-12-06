@@ -937,6 +937,7 @@ def merged_search_corpus(corpus):
         "entries_not_found",
         "entries_deferred",
         "replay_boots",
+        "prefix_boots_reused",
         "exploration_boots",
         "replay_elapsed_s",
         "records",

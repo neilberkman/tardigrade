@@ -158,6 +158,7 @@ def _boot_cache_key(
     generation: int,
     corpus_replay: bool,
     record_read_set: bool,
+    corpus_replay_needs_trace: Optional[bool] = None,
 ) -> Tuple[Any, ...]:
     chain_sig = tuple(
         (
@@ -171,6 +172,7 @@ def _boot_cache_key(
         state.identity_hex(),
         int(generation),
         bool(corpus_replay),
+        corpus_replay_needs_trace if corpus_replay else None,
         bool(record_read_set),
         chain_sig,
     )
@@ -422,6 +424,7 @@ class ConcurrentBootCoordinator:
         generation: int,
         observe_trace: bool = False,
         corpus_replay: bool = False,
+        corpus_replay_needs_trace: Optional[bool] = None,
         record_read_set: bool = False,
         capture_final_state: bool = False,
         allow_snapshot_start: bool = True,
@@ -429,16 +432,19 @@ class ConcurrentBootCoordinator:
         if self._started_at is None:
             self._started_at = self.clock()
         try:
-            seq = worker.submit_boot(
-                state=state,
-                chain=chain,
-                generation=generation,
-                observe_trace=observe_trace,
-                corpus_replay=corpus_replay,
-                record_read_set=record_read_set,
-                capture_final_state=capture_final_state,
-                allow_snapshot_start=allow_snapshot_start,
-            )
+            submit_kwargs: Dict[str, Any] = {
+                "state": state,
+                "chain": chain,
+                "generation": generation,
+                "observe_trace": observe_trace,
+                "corpus_replay": corpus_replay,
+                "record_read_set": record_read_set,
+                "capture_final_state": capture_final_state,
+                "allow_snapshot_start": allow_snapshot_start,
+            }
+            if corpus_replay_needs_trace is not None:
+                submit_kwargs["corpus_replay_needs_trace"] = corpus_replay_needs_trace
+            seq = worker.submit_boot(**submit_kwargs)
         except BaseException as exc:
             self._first_error = exc
             self._abort_all_workers()
@@ -485,6 +491,7 @@ class ConcurrentBootCoordinator:
         generation: int,
         *,
         corpus_replay: bool = False,
+        corpus_replay_needs_trace: Optional[bool] = None,
         record_read_set: bool = False,
         capture_final_state: bool = False,
         allow_snapshot_start: bool = True,
@@ -496,7 +503,12 @@ class ConcurrentBootCoordinator:
             self._started_at = self.clock()
         direct_mode = bool(capture_final_state or observe_trace or not allow_snapshot_start)
         key = _boot_cache_key(
-            state, chain, generation, corpus_replay, record_read_set
+            state,
+            chain,
+            generation,
+            corpus_replay,
+            record_read_set,
+            corpus_replay_needs_trace=corpus_replay_needs_trace,
         )
         if direct_mode:
             key = key + ("direct", id(state), self.clock())
@@ -524,6 +536,7 @@ class ConcurrentBootCoordinator:
                 generation=generation,
                 observe_trace=observe_trace,
                 corpus_replay=corpus_replay,
+                corpus_replay_needs_trace=corpus_replay_needs_trace,
                 record_read_set=record_read_set,
                 capture_final_state=capture_final_state,
                 allow_snapshot_start=allow_snapshot_start,
@@ -786,6 +799,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         generation: int,
         observe_trace: bool = False,
         corpus_replay: bool = False,
+        corpus_replay_needs_trace: Optional[bool] = None,
         record_read_set: bool = False,
         capture_final_state: bool = False,
         allow_snapshot_start: bool = True,
@@ -807,6 +821,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
             "generation": int(generation),
             "observe_trace": bool(observe_trace),
             "corpus_replay": bool(corpus_replay),
+            "corpus_replay_needs_trace": corpus_replay_needs_trace,
             "record_read_set": bool(record_read_set),
             "capture_final_state": bool(capture_final_state),
             "allow_snapshot_start": bool(allow_snapshot_start),
@@ -1370,11 +1385,18 @@ def run_concurrent_state_search(
         cadence = CheckpointCadence()
 
         def boot_state(state: PersistentState, chain: Any, generation: int):
+            replay_active = bool(getattr(explorer, "_corpus_replay_active", False))
+            replay_needs_trace = (
+                bool(getattr(explorer, "_corpus_replay_needs_trace", True))
+                if replay_active
+                else None
+            )
             return coordinator.boot_state(
                 state,
                 chain,
                 generation,
-                corpus_replay=bool(getattr(explorer, "_corpus_replay_active", False)),
+                corpus_replay=replay_active,
+                corpus_replay_needs_trace=replay_needs_trace,
                 record_read_set=bool(getattr(explorer, "_read_set_active", False)),
                 allow_snapshot_start=True,
             )
@@ -1549,8 +1571,9 @@ def run_concurrent_state_search(
                 if preflight or preflight_exhausted:
                     explorer._prior_elapsed += float(pf_resp.get("elapsed_s", 0.0) or 0.0)
 
+        determinism_ok = bool(not preflight_exhausted and len(preflight) >= 1)
+        explorer.set_determinism_verified(determinism_ok)
         if read_set_requested:
-            determinism_ok = bool(not preflight_exhausted and len(preflight) >= 1)
             explorer.configure_read_set_reuse(
                 determinism_verified=determinism_ok,
                 read_tracking_complete=rs_complete,

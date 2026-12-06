@@ -6,6 +6,15 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Recovery-search corpus replay suppresses unused recovery-trace capture and
+  export on terminal cuts (`depth == max_cuts` when not needed for deeper
+  entries or `best_first` shallow promotion) and deduplicates shared
+  intermediate `(state_identity, prefix_chain)` boots once determinism
+  preflight has passed, reporting saved prefix boots under
+  `recovery_state_search.corpus.prefix_boots_reused`.
+
 ### Added
 
 - Declared persistent-range observation (`memory.persistent_ranges`, or

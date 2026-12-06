@@ -2541,3 +2541,189 @@ def test_state_search_treats_previous_image_as_failure_for_sibling_comparison():
     comparison = prev["_sibling_snapshot_comparison"]
     assert comparison["sibling"] == good["recovery_state_search"]["state_identity"]
     assert comparison["comparison"]["ranges"]
+
+
+def test_corpus_replay_deduplicates_shared_prefixes_and_suppresses_terminal_traces():
+    """Item 82: shared corpus prefixes boot once after preflight; terminal replay cuts skip trace capture."""
+    from chain_corpus import empty_corpus, update_corpus
+    from chain_keys import cut_keys, entry_id as chain_entry_id
+
+    initial = PersistentState.from_bytes(b"\xff" * 16, base_address=0x1000)
+    cal_ops = merge_operation_traces([_write(1, 0, 0x11), _write(2, 1, 0x22)], [])
+    cal_keys = cut_keys(cal_ops, [("cal_a",), ("cal_b",)], 0x1000, ())
+    cal_ops = tuple(dict(op, corpus_key=k) for op, k in zip(cal_ops, cal_keys))
+
+    rec_ops_a = merge_operation_traces(
+        [_write(1, 2, 0xA1), _write(2, 3, 0xA2), _write(3, 4, 0xA3)], []
+    )
+    rec_keys_a = cut_keys(
+        rec_ops_a, [("rec_a1",), ("rec_a2",), ("rec_a3",)], 0x1000, ()
+    )
+    rec_ops_a = tuple(dict(op, corpus_key=k) for op, k in zip(rec_ops_a, rec_keys_a))
+
+    rec_ops_b = merge_operation_traces(
+        [_write(1, 5, 0xB1), _write(2, 6, 0xB2), _write(3, 7, 0xB3)], []
+    )
+    rec_keys_b = cut_keys(
+        rec_ops_b, [("rec_b1",), ("rec_b2",), ("rec_b3",)], 0x1000, ()
+    )
+    rec_ops_b = tuple(dict(op, corpus_key=k) for op, k in zip(rec_ops_b, rec_keys_b))
+
+    # 6 two-cut entries fanning out from just 2 distinct first-cut prefixes!
+    entries = []
+    for k0, rkeys in ((cal_keys[0], rec_keys_a), (cal_keys[1], rec_keys_b)):
+        for k1 in rkeys:
+            chain_ks = [k0, k1]
+            entries.append({
+                "id": chain_entry_id(chain_ks),
+                "keys": chain_ks,
+                "last_outcome": "pass",
+                "ever_passed": True,
+                "purposes": ["boundary"],
+            })
+
+    def _run_case(*, determinism_verified, order="breadth_first", replay_only=False):
+        boot_log = []
+        exp_holder = {}
+
+        def boot(state, chain, generation):
+            needs_trace = bool(exp_holder["exp"]._corpus_replay_needs_trace)
+            boot_log.append((generation, len(chain), needs_trace, chain[-1]["operation_index"]))
+            if generation == 1:
+                ops = rec_ops_a if chain[0]["operation_index"] == 0 else rec_ops_b
+                return {"fault_injected": True, "boot_outcome": "success", "signals": {}}, (
+                    ops if needs_trace else ()
+                )
+            return {"fault_injected": True, "boot_outcome": "success", "signals": {}}, ()
+
+        exp = RecoveryStateExplorer(
+            initial,
+            cal_ops,
+            first_cuts=(),
+            max_cuts=2,
+            max_new_states=0,
+            max_wall_time_s=30,
+            clock=lambda: 0.0,
+            boot_state=boot,
+            flash_base=0x1000,
+            backend_kind="mram",
+            torn_word_mode="programmed",
+            order=order,
+            replay_only=replay_only,
+            corpus_entries=entries,
+            corpus_configured=True,
+            corpus_replay_max_entries=len(entries),
+            determinism_verified=False,
+        )
+        exp.set_determinism_verified(determinism_verified)
+        exp_holder["exp"] = exp
+        rows, summary = exp.run()
+        return rows, summary, boot_log
+
+    # 1. With determinism_verified=True (breadth_first): 2 prefix boots + 6 final boots = 8 total!
+    rows_opt, sum_opt, log_opt = _run_case(determinism_verified=True)
+    assert sum_opt["corpus"]["entries_replayed"] == 6
+    assert sum_opt["corpus"]["replay_boots"] == 8
+    assert sum_opt["corpus"]["prefix_boots_reused"] == 4
+    # Intermediate cuts (gen 1) need trace; terminal cuts (gen 2 == max_cuts) do NOT!
+    assert [item[2] for item in log_opt if item[0] == 1] == [True, True]
+    assert [item[2] for item in log_opt if item[0] == 2] == [False] * 6
+
+    # Every replayed entry still has a valid corpus_replay.final == True row for chain_corpus!
+    final_rows = [
+        r for r in rows_opt
+        if isinstance(r.get("corpus_replay"), dict) and r["corpus_replay"].get("final") is True
+    ]
+    assert {r["corpus_replay"]["entry_id"] for r in final_rows} == {e["id"] for e in entries}
+    base_corpus = dict(empty_corpus(), entries=entries)
+    updated, corpus_summary = update_corpus(
+        base_corpus, rows_opt, sum_opt["corpus"]["records"], expected_outcome="success"
+    )
+    assert len(updated["entries"]) == 6
+    assert corpus_summary["classifications"].get("still_passes") == 6
+
+    # 2. Without determinism preflight passed: fail-closed, no prefix dedup (12 boots),
+    #    but terminal trace suppression still avoids unused trace exports on gen-2 cuts!
+    rows_unver, sum_unver, log_unver = _run_case(determinism_verified=False)
+    assert sum_unver["corpus"]["entries_replayed"] == 6
+    assert sum_unver["corpus"]["replay_boots"] == 12
+    assert sum_unver["corpus"]["prefix_boots_reused"] == 0
+    assert [item[2] for item in log_unver if item[0] == 2] == [False] * 6
+
+    # 3. best_first (non-replay_only) still captures traces on final cuts for shallow promotion.
+    _, sum_bf, log_bf = _run_case(determinism_verified=True, order="best_first")
+    assert sum_bf["corpus"]["replay_boots"] == 8
+    assert sum_bf["corpus"]["prefix_boots_reused"] == 4
+    assert [item[2] for item in log_bf if item[0] == 2] == [True] * 6
+
+    # 4. replay_only suppresses traces on all final cuts even under best_first.
+    _, sum_ro, log_ro = _run_case(
+        determinism_verified=True, order="best_first", replay_only=True
+    )
+    assert sum_ro["corpus"]["replay_boots"] == 8
+    assert [item[2] for item in log_ro if item[0] == 2] == [False] * 6
+
+
+def test_corpus_replay_short_entry_followed_by_deeper_entry_reuses_prefix_once():
+    """Item 82: a 1-cut entry before a 2-cut entry with the same prefix captures the trace once and keeps both final rows."""
+    from chain_keys import cut_keys, entry_id as chain_entry_id
+
+    initial = PersistentState.from_bytes(b"\xff" * 8, base_address=0x1000)
+    cal_ops = merge_operation_traces([_write(1, 0, 0x11)], [])
+    cal_keys = cut_keys(cal_ops, [("cal_0",)], 0x1000, ())
+    cal_ops = tuple(dict(op, corpus_key=k) for op, k in zip(cal_ops, cal_keys))
+
+    rec_ops = merge_operation_traces([_write(1, 2, 0x22)], [])
+    rec_keys = cut_keys(rec_ops, [("rec_0",)], 0x1000, ())
+    rec_ops = tuple(dict(op, corpus_key=k) for op, k in zip(rec_ops, rec_keys))
+
+    e1_keys = [cal_keys[0]]
+    e2_keys = [cal_keys[0], rec_keys[0]]
+    entries = [
+        {"id": chain_entry_id(e1_keys), "keys": e1_keys, "last_outcome": "pass"},
+        {"id": chain_entry_id(e2_keys), "keys": e2_keys, "last_outcome": "pass"},
+    ]
+
+    boots = []
+    holder = {}
+
+    def boot(state, chain, generation):
+        needs = bool(holder["exp"]._corpus_replay_needs_trace)
+        boots.append((generation, needs))
+        return {"fault_injected": True, "boot_outcome": "success", "signals": {}}, (
+            rec_ops if (generation == 1 and needs) else ()
+        )
+
+    exp = RecoveryStateExplorer(
+        initial,
+        cal_ops,
+        first_cuts=(),
+        max_cuts=2,
+        max_new_states=0,
+        max_wall_time_s=30,
+        clock=lambda: 0.0,
+        boot_state=boot,
+        flash_base=0x1000,
+        backend_kind="mram",
+        torn_word_mode="programmed",
+        replay_only=True,
+        corpus_entries=entries,
+        corpus_configured=True,
+        corpus_replay_max_entries=2,
+        determinism_verified=True,
+    )
+    holder["exp"] = exp
+    rows, summary = exp.run()
+    # Entry 1 captures trace (shared with Entry 2); Entry 2 reuses Entry 1's trace and only boots gen 2!
+    assert boots == [(1, True), (2, False)]
+    assert summary["corpus"]["entries_replayed"] == 2
+    assert summary["corpus"]["replay_boots"] == 2
+    assert summary["corpus"]["prefix_boots_reused"] == 1
+    finals = [
+        r for r in rows
+        if isinstance(r.get("corpus_replay"), dict) and r["corpus_replay"].get("final") is True
+    ]
+    assert [r["corpus_replay"]["entry_id"] for r in finals] == [
+        entries[0]["id"],
+        entries[1]["id"],
+    ]

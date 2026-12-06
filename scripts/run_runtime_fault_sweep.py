@@ -26879,11 +26879,17 @@ def _state_search_enable_operation_trace(target):
     return trace_mode
 
 
-def _state_search_should_capture_trace(generation, corpus_replay=False):
+def _state_search_should_capture_trace(
+    generation, corpus_replay=False, corpus_replay_needs_trace=None
+):
     # best_first interleaves generations, so a state can be booted at the
     # depth limit before a shorter chain reaches it.  The search then expands
     # that state from the trace of its first boot, so the trace must exist.
-    if corpus_replay or phase2_state_search.get('order') == 'best_first':
+    if corpus_replay:
+        if corpus_replay_needs_trace is not None:
+            return bool(corpus_replay_needs_trace)
+        return True
+    if phase2_state_search.get('order') == 'best_first':
         return True
     return int(generation) < int(phase2_state_search.get('max_cuts', 2))
 
@@ -27563,6 +27569,7 @@ def _capture_pre_first_read_snapshot(variant_key, sample_state, chain, generatio
 
 def _state_search_boot_state(
         state, chain, generation, observe_trace=False, corpus_replay=False,
+        corpus_replay_needs_trace=None,
         record_read_set=False, capture_final_state=False, snapshot_record=None):
     global _recovery_marker_precondition
     _begin_tree_fn = globals().get('_begin_boot_tree')
@@ -27657,7 +27664,9 @@ def _state_search_boot_state(
             )
             _rs_target.BeginReadSetTracking(_rs_cpu)
             _rs_capture_trace = _state_search_should_capture_trace(
-                generation, corpus_replay=corpus_replay
+                generation,
+                corpus_replay=corpus_replay,
+                corpus_replay_needs_trace=corpus_replay_needs_trace,
             )
             if hasattr(_rs_target.ReadSetTracker, 'TrackPartialUnitSiblingReads'):
                 _rs_target.ReadSetTracker.TrackPartialUnitSiblingReads = bool(_rs_capture_trace)
@@ -27686,7 +27695,9 @@ def _state_search_boot_state(
 
         target = _state_search_trace_target()
         capture_recovery_trace = _state_search_should_capture_trace(
-            generation, corpus_replay=corpus_replay
+            generation,
+            corpus_replay=corpus_replay,
+            corpus_replay_needs_trace=corpus_replay_needs_trace,
         )
         start_identity = None
         trace_clock = None
@@ -28508,6 +28519,11 @@ def run_recovery_state_search():
         corpus_replay_active = bool(
             getattr(explorer, '_corpus_replay_active', False)
         )
+        corpus_needs_trace = (
+            bool(getattr(explorer, '_corpus_replay_needs_trace', True))
+            if corpus_replay_active
+            else None
+        )
         record_rs = bool(getattr(explorer, '_read_set_active', False))
         snap_rec = None
         if snapshot_mgr.requested:
@@ -28537,6 +28553,7 @@ def run_recovery_state_search():
                     chain,
                     generation,
                     corpus_replay=corpus_replay_active,
+                    corpus_replay_needs_trace=corpus_needs_trace,
                     record_read_set=record_rs,
                     capture_final_state=True,
                     snapshot_record=snap_rec,
@@ -28549,6 +28566,7 @@ def run_recovery_state_search():
                     chain,
                     generation,
                     corpus_replay=corpus_replay_active,
+                    corpus_replay_needs_trace=corpus_needs_trace,
                     record_read_set=record_rs,
                     capture_final_state=True,
                     snapshot_record=None,
@@ -28556,7 +28574,9 @@ def run_recovery_state_search():
                 cold_obs = cold_res.get('_read_set_observation') or {}
                 cold_final = cold_obs.get('final_state')
                 capture_trace_now = _state_search_should_capture_trace(
-                    generation, corpus_replay=corpus_replay_active
+                    generation,
+                    corpus_replay=corpus_replay_active,
+                    corpus_replay_needs_trace=corpus_needs_trace,
                 )
                 verdict = snapshot_mgr.verify_against_cold_boot(
                     snapshot_result=snap_res,
@@ -28590,6 +28610,7 @@ def run_recovery_state_search():
                 chain,
                 generation,
                 corpus_replay=corpus_replay_active,
+                corpus_replay_needs_trace=corpus_needs_trace,
                 record_read_set=record_rs,
                 snapshot_record=snap_rec,
             )
@@ -28600,6 +28621,7 @@ def run_recovery_state_search():
             chain,
             generation,
             corpus_replay=corpus_replay_active,
+            corpus_replay_needs_trace=corpus_needs_trace,
             record_read_set=record_rs,
         )
 
@@ -28796,10 +28818,11 @@ def run_recovery_state_search():
         explorer._prior_elapsed += (
             max(0.0, clock() - preflight_started) / charged_scale
         )
+    determinism_ok = bool(
+        not preflight_exhausted and failure is None and len(preflight) >= 1
+    )
+    explorer.set_determinism_verified(determinism_ok)
     if read_set_requested:
-        determinism_ok = bool(
-            not preflight_exhausted and failure is None and len(preflight) >= 1
-        )
         explorer.configure_read_set_reuse(
             determinism_verified=determinism_ok,
             read_tracking_complete=rs_complete,
@@ -29275,7 +29298,7 @@ def run_recovery_state_search_worker():
             uncorrectable_words=marks,
         )
 
-    def _boot_with_optional_snapshot(state, chain, generation, observe_trace, corpus_replay, record_rs, capture_final, allow_snapshot):
+    def _boot_with_optional_snapshot(state, chain, generation, observe_trace, corpus_replay, corpus_replay_needs_trace, record_rs, capture_final, allow_snapshot):
         if allow_snapshot and snapshot_mgr.requested:
             snap_code_ok = True
             if _ss_obs_spans and _ss_imm_sha is not None:
@@ -29305,6 +29328,7 @@ def run_recovery_state_search_worker():
                         generation,
                         observe_trace=observe_trace,
                         corpus_replay=corpus_replay,
+                        corpus_replay_needs_trace=corpus_replay_needs_trace,
                         record_read_set=record_rs,
                         capture_final_state=True,
                         snapshot_record=snap_rec,
@@ -29317,6 +29341,7 @@ def run_recovery_state_search_worker():
                         generation,
                         observe_trace=observe_trace,
                         corpus_replay=corpus_replay,
+                        corpus_replay_needs_trace=corpus_replay_needs_trace,
                         record_read_set=record_rs,
                         capture_final_state=True,
                         snapshot_record=None,
@@ -29324,7 +29349,9 @@ def run_recovery_state_search_worker():
                     cold_obs = cold_res.get('_read_set_observation') or {}
                     cold_final = cold_obs.get('final_state')
                     capture_trace_now = _state_search_should_capture_trace(
-                        generation, corpus_replay=corpus_replay
+                        generation,
+                        corpus_replay=corpus_replay,
+                        corpus_replay_needs_trace=corpus_replay_needs_trace,
                     )
                     verdict = snapshot_mgr.verify_against_cold_boot(
                         snapshot_result=snap_res,
@@ -29355,6 +29382,7 @@ def run_recovery_state_search_worker():
                     generation,
                     observe_trace=observe_trace,
                     corpus_replay=corpus_replay,
+                    corpus_replay_needs_trace=corpus_replay_needs_trace,
                     record_read_set=record_rs,
                     capture_final_state=capture_final,
                     snapshot_record=snap_rec,
@@ -29366,6 +29394,7 @@ def run_recovery_state_search_worker():
             generation,
             observe_trace=observe_trace,
             corpus_replay=corpus_replay,
+            corpus_replay_needs_trace=corpus_replay_needs_trace,
             record_read_set=record_rs,
             capture_final_state=capture_final,
         )
@@ -29401,12 +29430,13 @@ def run_recovery_state_search_worker():
                 generation = int(req.get('generation', 1))
                 observe_trace = bool(req.get('observe_trace', False))
                 corpus_replay = bool(req.get('corpus_replay', False))
+                corpus_replay_needs_trace = req.get('corpus_replay_needs_trace')
                 record_rs = bool(req.get('record_read_set', False))
                 capture_final = bool(req.get('capture_final_state', False))
                 allow_snapshot = bool(req.get('allow_snapshot_start', True))
                 res, ops, trace_base = _boot_with_optional_snapshot(
                     st, chain, generation, observe_trace, corpus_replay,
-                    record_rs, capture_final, allow_snapshot,
+                    corpus_replay_needs_trace, record_rs, capture_final, allow_snapshot,
                 )
                 boots_executed += 1
                 raw_obs = res.pop('_read_set_observation', None)
