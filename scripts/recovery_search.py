@@ -1380,6 +1380,7 @@ class RecoveryStateExplorer(object):
         untracked_regions=(),
         stimulus_setup_key=None,
         verify_read_set_reuse=None,
+        prefetch_frontier=None,
     ):
         self.initial_state = initial_state
         self.calibration_operations = self._normalize_trace(calibration_operations)
@@ -1391,6 +1392,7 @@ class RecoveryStateExplorer(object):
         )
         self.max_cuts = int(max_cuts)
         self.boot_state = boot_state
+        self._prefetch_frontier = prefetch_frontier
         self.flash_base = int(flash_base)
         self.address_ranges = tuple(address_ranges or ())
         self.backend_kind = str(backend_kind)
@@ -4752,6 +4754,144 @@ class RecoveryStateExplorer(object):
                     omitted.add(identity)
         return results, len(omitted)
 
+    def _operation_is_selected_readonly(self, operation, first, selected):
+        """Pure read-only predicate matching _selected() without mutating counts."""
+        if first:
+            return (operation["kind"], operation["operation_index"]) in selected
+        exclusion = _recovery_exclusion(
+            operation,
+            self.recovery_operation_kinds,
+            self.flash_base,
+            self.address_ranges,
+        )
+        return not exclusion
+
+    def peek_independent_frontier_candidates(self, limit, selected):
+        """Non-destructively peek up to ``limit`` upcoming distinct boot candidates.
+
+        Never mutates ``_frames``, ``_pending``, ``_seen``, ``_read_set_seen``,
+        or any explorer counters. Candidates are returned in canonical next-boot
+        order as ``(state, chain, generation)`` tuples.
+        """
+        cap = int(limit or 0)
+        if cap <= 0:
+            return []
+        remaining_budget = max(
+            0, int(self.budget.max_new_states) - int(self.summary.get("states_booted", 0))
+        )
+        cap = min(cap, remaining_budget)
+        if cap <= 0:
+            return []
+
+        candidates = []
+        queued_identities = set()
+
+        def _consider(parent, index, candidate_state):
+            operations, prefix_chain = self._source(parent)
+            op = operations[index]
+            chain = prefix_chain + (format_cut(op, self.flash_base),)
+            generation = len(chain)
+            identity = candidate_state.identity_hex()
+            if identity in queued_identities:
+                return False
+            if identity in self._seen or identity in self._read_set_seen:
+                return False
+            if self._read_set_active:
+                if self._lookup_read_set_entry(candidate_state, chain, generation) is not None:
+                    return False
+            queued_identities.add(identity)
+            candidates.append((candidate_state, chain, generation))
+            return len(candidates) >= cap
+
+        for pending_parent, pending_index, pending_state in self._pending:
+            if _consider(pending_parent, pending_index, pending_state):
+                return candidates
+
+        if self.order == "best_first":
+            ordered_frames = sorted(
+                list(self._frames),
+                key=lambda frame: self._best_first_frame_priority_key(frame, selected),
+                reverse=True,
+            )
+            for frame in ordered_frames:
+                parent, cursor, base_prefix, _erases = frame
+                operations, chain = self._source(parent)
+                if len(chain) >= self.max_cuts:
+                    continue
+                schedule = self._bf_schedule(parent, selected)
+                walker = self._get_prefix_walker(parent, base_prefix)
+                pos = int(cursor)
+                while pos < len(schedule):
+                    trace_index = schedule[pos]
+                    pos += 1
+                    if parent is None and trace_index in self._bf_gen1_expanded:
+                        continue
+                    op = operations[trace_index]
+                    if not self._operation_is_selected_readonly(
+                        op, parent is None, selected
+                    ):
+                        continue
+                    key = (parent, trace_index)
+                    candidate = self._computed_frontier.get(key)
+                    if candidate is None:
+                        prefix_at, erases_at = walker.state_at(trace_index)
+                        candidate = apply_interrupted_operation(
+                            prefix_at,
+                            op,
+                            backend_kind=self.backend_kind,
+                            torn_word_mode=self._mode_for_cut(
+                                op, len(chain) + 1, chain
+                            ),
+                            erase_fill=self.erase_fill,
+                            corruption_seed=self.corruption_seed,
+                            total_erases=erases_at,
+                            page_size=self.page_size,
+                            program_unit=self.program_unit,
+                        )
+                    if _consider(parent, trace_index, candidate):
+                        return candidates
+            return candidates
+
+        for frame in list(self._frames):
+            parent, start_idx, prefix, erases = frame
+            operations, chain = self._source(parent)
+            if len(chain) >= self.max_cuts:
+                continue
+            cur_prefix = prefix
+            cur_erases = erases
+            taken_set = (
+                self._site_taken.get(parent, ())
+                if self.order == "write_site"
+                else ()
+            )
+            for idx in range(int(start_idx), len(operations)):
+                op = operations[idx]
+                if idx not in taken_set and self._operation_is_selected_readonly(
+                    op, parent is None, selected
+                ):
+                    key = (parent, idx)
+                    candidate = self._computed_frontier.get(key)
+                    if candidate is None:
+                        candidate = apply_interrupted_operation(
+                            cur_prefix,
+                            op,
+                            backend_kind=self.backend_kind,
+                            torn_word_mode=self._mode_for_cut(
+                                op, len(chain) + 1, chain
+                            ),
+                            erase_fill=self.erase_fill,
+                            corruption_seed=self.corruption_seed,
+                            total_erases=cur_erases,
+                            page_size=self.page_size,
+                            program_unit=self.program_unit,
+                        )
+                    if _consider(parent, idx, candidate):
+                        return candidates
+                cur_prefix = apply_completed_operation(cur_prefix, op, self.erase_fill)
+                if op["kind"] == "erase":
+                    cur_erases += 1
+        return candidates
+
     def run(self, on_progress=None, preflight_exhausted=False):
         self.budget.started_at = self.budget.clock() - self._prior_elapsed
         if not preflight_exhausted:
@@ -4776,6 +4916,8 @@ class RecoveryStateExplorer(object):
                     break
                 will_boot = self._needs_boot(parent, state)
                 previous_boots = self.summary["states_booted"]
+                if self._prefetch_frontier is not None and will_boot:
+                    self._prefetch_frontier(self, selected)
                 try:
                     self._visit(parent, index, state)
                 except SearchWallTimeReached:

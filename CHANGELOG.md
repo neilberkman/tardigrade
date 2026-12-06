@@ -8,6 +8,15 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Recovery state search supports concurrent multi-worker execution on one
+  machine (`state_search.workers` or `--workers N`): one host
+  `RecoveryStateExplorer` dispatches independent frontier states concurrently
+  across `N` persistent Renode worker processes and commits outcomes in
+  canonical serial order so report rows, exact and read-set reuse decisions,
+  and single-unsharded corpus updates are byte-identical to `workers: 1`.
+  Reports and performance summaries record `workers` and `worker_utilization`;
+  worker crashes and timeouts terminate peer workers and report infrastructure
+  failures identically to serial runs without dropping or duplicating states.
 - Recovery state search supports snapshot-before-first-persistent-read boot
   starts (`state_search.snapshot_start`): captures an emulator snapshot once per
   campaign or stimulus/setup variant immediately before the first CPU read of

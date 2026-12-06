@@ -1,0 +1,1695 @@
+# Copyright (c) 2026 Neil Berkman
+# SPDX-License-Identifier: Apache-2.0
+
+"""Concurrent multi-worker recovery state search coordinator.
+
+Runs N persistent Renode emulator workers concurrently under a single host
+RecoveryStateExplorer, dispatching independent frontier states in parallel
+and committing results strictly in canonical serial order so report rows,
+reuse decisions, and corpus deltas are byte-identical to a serial run.
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from boot_time_breakdown import add_emulator_start_to_breakdown
+from first_cut_states import compute_first_cut_states
+from read_set_reuse import _deserialize_delta
+from compact_trace import compact_trace
+from compact_trace import configure_spill as configure_trace_spill
+from compact_trace import discard_spill as discard_trace_spill
+from recovery_checkpoint import (
+    CheckpointCadence,
+    partial_report,
+    resume_allowance_s,
+    trace_json_digest,
+    write_checkpoint_json,
+)
+from recovery_search import (
+    RecoveryStateExplorer,
+    SearchWallTimeReached,
+    select_first_cut_operations,
+)
+from recovery_state import PersistentState
+from recovery_trace_comparison import RecoveryTraceMismatch
+from renode_runner import (
+    RenodeTimeoutError,
+    externalize_large_runtime_payloads,
+    merge_robot_vars,
+    parse_renode_point_timeout,
+    parse_renode_robot_timeout_minutes,
+    prepare_renode_command,
+    prepare_run_environment,
+    profile_robot_timeout_minutes,
+    timed_suite_minutes,
+)
+
+
+class WorkerInfrastructureError(RuntimeError):
+    """Raised when a concurrent state-search worker crashes, times out, or errors."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        worker_id: Optional[int] = None,
+        error_kind: str = "worker_crash",
+    ) -> None:
+        super().__init__(message)
+        self.worker_id = worker_id
+        self.error_kind = error_kind
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    tmp = path.with_name("{}.tmp.{}".format(path.name, os.getpid()))
+    try:
+        with open(tmp, "w", encoding="utf-8") as stream:
+            write_checkpoint_json(stream, payload, default=str)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _atomic_write_bytes(path: Path, raw: bytes) -> None:
+    tmp = path.with_name("{}.tmp.{}".format(path.name, os.getpid()))
+    try:
+        with open(tmp, "wb") as stream:
+            stream.write(raw)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _mram_torn_word_for_point(
+    fault_at: int,
+    choices: Sequence[Tuple[str, int]],
+    seed: int = 0,
+    operation_kind: str = "",
+) -> str:
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    x = (((int(seed) & 0xFFFFFFFF) << 32) | (int(fault_at) & 0xFFFFFFFF)) & mask64
+    normalized_kind = str(operation_kind or "").strip().lower()
+    if normalized_kind in ("erase", "e"):
+        x = x ^ 0xD6E8FEB86659FD93
+    elif normalized_kind in ("program", "write", "w"):
+        x = x ^ 0xA0761D6478BD642F
+    x = (x + 0x9E3779B97F4A7C15) & mask64
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & mask64
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & mask64
+    x = x ^ (x >> 31)
+    total = sum(weight for _, weight in choices)
+    pick = x % total
+    for mode, weight in choices:
+        if pick < weight:
+            return mode
+        pick -= weight
+    return choices[-1][0]
+
+
+def _generation_torn_word_mode(
+    operation: Dict[str, Any],
+    generation: int,
+    active_mode: str,
+    active_choices: Sequence[Tuple[str, int]],
+    active_seed: int,
+    point_modes: Dict[Tuple[str, int], str],
+) -> str:
+    operation_kind = str(
+        operation.get("kind") or operation.get("operation") or "write"
+    ).strip().lower()
+    lookup_kind = "erase" if operation_kind in ("erase", "e") else "program"
+    if int(generation) == 1:
+        planned = (point_modes or {}).get((lookup_kind, int(operation["operation_index"])))
+        if planned is not None:
+            return str(planned)
+    if not active_choices:
+        return active_mode
+    return _mram_torn_word_for_point(
+        int(operation["operation_index"]),
+        active_choices,
+        active_seed,
+        operation_kind,
+    )
+
+
+def _boot_cache_key(
+    state: PersistentState,
+    chain: Sequence[Dict[str, Any]],
+    generation: int,
+    corpus_replay: bool,
+    record_read_set: bool,
+) -> Tuple[Any, ...]:
+    chain_sig = tuple(
+        (
+            str(cut.get("operation", "")),
+            int(cut.get("operation_index", 0)),
+            str(cut.get("address", "")),
+        )
+        for cut in (chain or ())
+    )
+    return (
+        state.identity_hex(),
+        int(generation),
+        bool(corpus_replay),
+        bool(record_read_set),
+        chain_sig,
+    )
+
+
+def _deserialize_worker_read_set_obs(
+    raw_obs: Optional[Dict[str, Any]],
+    flash_base: int,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw_obs, dict):
+        return None
+    obs: Dict[str, Any] = {}
+    for key in ("complete", "incomplete_reason", "untracked_regions", "has_recovery_trace"):
+        if key in raw_obs:
+            obs[key] = raw_obs[key]
+    for span_key in ("spans_by_region", "written_spans_by_region"):
+        if raw_obs.get(span_key) is not None:
+            obs[span_key] = {
+                str(r): tuple((int(s), int(e)) for s, e in spans)
+                for r, spans in raw_obs[span_key].items()
+            }
+    if raw_obs.get("final_state_delta") is not None:
+        obs["final_state_delta"] = _deserialize_delta(raw_obs["final_state_delta"])
+    final_file = raw_obs.get("final_state_file")
+    if final_file:
+        fp = Path(final_file)
+        try:
+            raw_bytes = bytearray(fp.read_bytes())
+        finally:
+            try:
+                fp.unlink()
+            except OSError:
+                pass
+        marks = [
+            (str(item[0]), int(item[1]))
+            for item in (raw_obs.get("final_state_uncorrectable_words") or ())
+        ]
+        obs["final_state"] = PersistentState.from_bytes(
+            raw_bytes,
+            name="nvm",
+            base_address=int(flash_base),
+            uncorrectable_words=marks,
+        )
+    return obs
+
+
+def _merge_worker_snapshot_summaries(
+    summaries: Sequence[Optional[Dict[str, Any]]],
+) -> Optional[Dict[str, Any]]:
+    active_list = [s for s in summaries if isinstance(s, dict) and s.get("requested")]
+    if not active_list:
+        return None
+    first = copy.deepcopy(active_list[0])
+    snapshot_boots = sum(int(s.get("snapshot_boots", 0) or 0) for s in active_list)
+    cold_boots = sum(int(s.get("cold_boots", 0) or 0) for s in active_list)
+    ver_run = sum(int(s.get("verifications_run", 0) or 0) for s in active_list)
+    ver_pass = sum(int(s.get("verifications_passed", 0) or 0) for s in active_list)
+    ver_fail = sum(int(s.get("verifications_failed", 0) or 0) for s in active_list)
+    capture_wall_s = sum(float(s.get("capture_wall_s", 0.0) or 0.0) for s in active_list)
+    fallback_any = any(bool(s.get("fallback_to_cold")) for s in active_list)
+    fallback_reason = next(
+        (s.get("fallback_reason") for s in active_list if s.get("fallback_reason")),
+        None,
+    )
+    refused_reason = next(
+        (s.get("refused_reason") for s in active_list if s.get("refused_reason")),
+        None,
+    )
+    earliest_read = next(
+        (s.get("earliest_read") for s in active_list if s.get("earliest_read") is not None),
+        None,
+    )
+    snapshot_point = next(
+        (s.get("snapshot_point") for s in active_list if s.get("snapshot_point") is not None),
+        None,
+    )
+    last_mismatch = next(
+        (s.get("last_mismatch") for s in active_list if s.get("last_mismatch") is not None),
+        None,
+    )
+    merged = {
+        "requested": True,
+        "active": bool(
+            any(bool(s.get("active")) for s in active_list) and not fallback_any
+        ),
+        "mode": first.get("mode", "auto"),
+        "configured_address": first.get("configured_address"),
+        "fallback_to_cold": fallback_any,
+        "fallback_reason": fallback_reason,
+        "refused_reason": refused_reason,
+        "earliest_read": copy.deepcopy(earliest_read),
+        "snapshot_point": copy.deepcopy(snapshot_point),
+        "variants_captured": max(int(s.get("variants_captured", 0) or 0) for s in active_list),
+        "variants_refused": max(int(s.get("variants_refused", 0) or 0) for s in active_list),
+        "snapshot_boots": snapshot_boots,
+        "cold_boots": cold_boots,
+        "verify_every": int(first.get("verify_every", 10) or 10),
+        "verifications_run": ver_run,
+        "verifications_passed": ver_pass,
+        "verifications_failed": ver_fail,
+        "capture_wall_s": round(capture_wall_s, 6),
+    }
+    if last_mismatch is not None:
+        merged["last_mismatch"] = copy.deepcopy(last_mismatch)
+    return merged
+
+
+class StateSearchWorkerInterface:
+    """Minimal worker contract implemented by Renode workers and test fakes."""
+
+    worker_id: int
+    startup_s: float = 0.0
+
+    def is_busy(self) -> bool:
+        raise NotImplementedError
+
+    def submit_boot(
+        self,
+        *,
+        state: PersistentState,
+        chain: Sequence[Dict[str, Any]],
+        generation: int,
+        observe_trace: bool = False,
+        corpus_replay: bool = False,
+        record_read_set: bool = False,
+        capture_final_state: bool = False,
+        allow_snapshot_start: bool = True,
+    ) -> int:
+        raise NotImplementedError
+
+    def poll_boot(self) -> Optional[Tuple[int, Dict[str, Any], List[Dict[str, Any]], PersistentState, float]]:
+        """Return ``(seq, result, operations, trace_base, boot_wall_s)`` or None.
+
+        Raises ``WorkerInfrastructureError`` on worker crash, timeout, or IPC error.
+        """
+        raise NotImplementedError
+
+    def shutdown(self) -> Optional[Dict[str, Any]]:
+        return None
+
+    def terminate(self) -> None:
+        pass
+
+
+class ConcurrentBootCoordinator:
+    """Schedules independent frontier states across N workers with serial commit order.
+
+    Every boot committed into ``RecoveryStateExplorer`` is consumed in the
+    explorer's exact deterministic serial order. Speculative prefetches that
+    become unnecessary (e.g., due to read-set reuse or search limits) are
+    cleanly discarded without affecting report rows or reuse counts. Any worker
+    crash or infrastructure error aborts all workers and propagates immediately.
+    """
+
+    def __init__(
+        self,
+        workers: Sequence[StateSearchWorkerInterface],
+        *,
+        poll_interval_s: float = 0.005,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not workers:
+            raise ValueError("ConcurrentBootCoordinator requires at least one worker")
+        self.workers: List[StateSearchWorkerInterface] = list(workers)
+        self.poll_interval_s = float(poll_interval_s)
+        self.clock = clock
+        self._in_flight: Dict[int, Tuple[Tuple[Any, ...], int, float]] = {}
+        self._key_to_worker: Dict[Tuple[Any, ...], int] = {}
+        self._completed: Dict[
+            Tuple[Any, ...],
+            Tuple[int, Dict[str, Any], List[Dict[str, Any]], PersistentState],
+        ] = {}
+        self._per_worker: Dict[int, Dict[str, Any]] = {
+            w.worker_id: {
+                "worker_id": int(w.worker_id),
+                "startup_s": round(float(getattr(w, "startup_s", 0.0) or 0.0), 6),
+                "boots_completed": 0,
+                "boots_committed": 0,
+                "speculative_boots_discarded": 0,
+                "active_s": 0.0,
+            }
+            for w in self.workers
+        }
+        self._started_at: Optional[float] = None
+        self._first_error: Optional[BaseException] = None
+
+    def start_window(self) -> None:
+        self._started_at = self.clock()
+
+    def _abort_all_workers(self) -> None:
+        for worker in self.workers:
+            try:
+                worker.terminate()
+            except Exception:
+                pass
+
+    def _poll_all(self) -> None:
+        if self._first_error is not None:
+            raise self._first_error
+        for worker in self.workers:
+            wid = worker.worker_id
+            if wid not in self._in_flight:
+                continue
+            try:
+                done = worker.poll_boot()
+            except BaseException as exc:
+                self._first_error = exc
+                self._abort_all_workers()
+                raise
+            if done is None:
+                continue
+            seq, result, ops, trace_base, boot_s = done
+            key, expected_seq, started_t = self._in_flight.pop(wid)
+            self._key_to_worker.pop(key, None)
+            if seq != expected_seq:
+                err = WorkerInfrastructureError(
+                    "worker {} returned out-of-order response seq {} (expected {})".format(
+                        wid, seq, expected_seq
+                    ),
+                    worker_id=wid,
+                    error_kind="worker_protocol_error",
+                )
+                self._first_error = err
+                self._abort_all_workers()
+                raise err
+            elapsed_wall = max(0.0, self.clock() - started_t)
+            measured_active = float(boot_s) if boot_s and boot_s > 0 else elapsed_wall
+            stats = self._per_worker[wid]
+            stats["boots_completed"] += 1
+            stats["active_s"] += min(elapsed_wall, measured_active) if elapsed_wall > 0 else measured_active
+            self._completed[key] = (wid, result, ops, trace_base)
+
+    def _idle_workers(self) -> List[StateSearchWorkerInterface]:
+        return [w for w in self.workers if w.worker_id not in self._in_flight]
+
+    def _submit_to_worker(
+        self,
+        worker: StateSearchWorkerInterface,
+        key: Tuple[Any, ...],
+        *,
+        state: PersistentState,
+        chain: Sequence[Dict[str, Any]],
+        generation: int,
+        observe_trace: bool = False,
+        corpus_replay: bool = False,
+        record_read_set: bool = False,
+        capture_final_state: bool = False,
+        allow_snapshot_start: bool = True,
+    ) -> None:
+        if self._started_at is None:
+            self._started_at = self.clock()
+        try:
+            seq = worker.submit_boot(
+                state=state,
+                chain=chain,
+                generation=generation,
+                observe_trace=observe_trace,
+                corpus_replay=corpus_replay,
+                record_read_set=record_read_set,
+                capture_final_state=capture_final_state,
+                allow_snapshot_start=allow_snapshot_start,
+            )
+        except BaseException as exc:
+            self._first_error = exc
+            self._abort_all_workers()
+            raise
+        self._in_flight[worker.worker_id] = (key, seq, self.clock())
+        self._key_to_worker[key] = worker.worker_id
+
+    def prefetch(self, explorer: RecoveryStateExplorer, selected: Any) -> None:
+        """Dispatch up to N upcoming distinct frontier states onto idle workers."""
+        self._poll_all()
+        idle = self._idle_workers()
+        if not idle:
+            return
+        corpus_replay = bool(getattr(explorer, "_corpus_replay_active", False))
+        record_rs = bool(getattr(explorer, "_read_set_active", False))
+        candidates = explorer.peek_independent_frontier_candidates(
+            limit=len(self.workers) + len(self._completed) + len(self._in_flight),
+            selected=selected,
+        )
+        for cand_state, cand_chain, cand_gen in candidates:
+            if not idle:
+                break
+            key = _boot_cache_key(
+                cand_state, cand_chain, cand_gen, corpus_replay, record_rs
+            )
+            if key in self._completed or key in self._key_to_worker:
+                continue
+            worker = idle.pop(0)
+            self._submit_to_worker(
+                worker,
+                key,
+                state=cand_state,
+                chain=cand_chain,
+                generation=cand_gen,
+                corpus_replay=corpus_replay,
+                record_read_set=record_rs,
+                allow_snapshot_start=True,
+            )
+
+    def boot_state(
+        self,
+        state: PersistentState,
+        chain: Sequence[Dict[str, Any]],
+        generation: int,
+        *,
+        corpus_replay: bool = False,
+        record_read_set: bool = False,
+        capture_final_state: bool = False,
+        allow_snapshot_start: bool = True,
+        observe_trace: bool = False,
+        on_commit_wait: Optional[Callable[[], None]] = None,
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], PersistentState]:
+        """Return the boot result for ``(state, chain, generation)`` in serial order."""
+        if self._started_at is None:
+            self._started_at = self.clock()
+        direct_mode = bool(capture_final_state or observe_trace or not allow_snapshot_start)
+        key = _boot_cache_key(
+            state, chain, generation, corpus_replay, record_read_set
+        )
+        if direct_mode:
+            key = key + ("direct", id(state), self.clock())
+
+        self._poll_all()
+        if not direct_mode and key in self._completed:
+            wid, result, ops, trace_base = self._completed.pop(key)
+            self._per_worker[wid]["boots_committed"] += 1
+            return result, ops, trace_base
+
+        if key not in self._key_to_worker:
+            while not self._idle_workers():
+                self._poll_all()
+                if not direct_mode and key in self._completed:
+                    wid, result, ops, trace_base = self._completed.pop(key)
+                    self._per_worker[wid]["boots_committed"] += 1
+                    return result, ops, trace_base
+                time.sleep(self.poll_interval_s)
+            worker = self._idle_workers()[0]
+            self._submit_to_worker(
+                worker,
+                key,
+                state=state,
+                chain=chain,
+                generation=generation,
+                observe_trace=observe_trace,
+                corpus_replay=corpus_replay,
+                record_read_set=record_read_set,
+                capture_final_state=capture_final_state,
+                allow_snapshot_start=allow_snapshot_start,
+            )
+
+        while key not in self._completed:
+            self._poll_all()
+            if key not in self._completed:
+                if on_commit_wait is not None:
+                    on_commit_wait()
+                time.sleep(self.poll_interval_s)
+
+        wid, result, ops, trace_base = self._completed.pop(key)
+        self._per_worker[wid]["boots_committed"] += 1
+        return result, ops, trace_base
+
+    def wait_all_idle(self) -> None:
+        while self._in_flight:
+            self._poll_all()
+            if self._in_flight:
+                time.sleep(self.poll_interval_s)
+
+    def drain_and_summarize(self, wall_time_s: Optional[float] = None) -> Dict[str, Any]:
+        """Drain remaining speculative boots and compute utilization metrics."""
+        self.wait_all_idle()
+        for key in list(self._completed.keys()):
+            wid, _, _, _ = self._completed.pop(key)
+            self._per_worker[wid]["speculative_boots_discarded"] += 1
+        if wall_time_s is None:
+            wall_time_s = (
+                max(0.0, self.clock() - self._started_at)
+                if self._started_at is not None
+                else 0.0
+            )
+        wall_s = max(0.0, float(wall_time_s))
+        per_worker_report = []
+        total_active_s = 0.0
+        total_idle_s = 0.0
+        total_boots = 0
+        total_committed = 0
+        total_discarded = 0
+        workers_used = 0
+        for w in self.workers:
+            st = self._per_worker[w.worker_id]
+            active_s = min(wall_s, float(st["active_s"])) if wall_s > 0 else float(st["active_s"])
+            idle_s = max(0.0, wall_s - active_s)
+            util = (active_s / wall_s) if wall_s > 0 else 0.0
+            if st["boots_completed"] > 0:
+                workers_used += 1
+            total_active_s += active_s
+            total_idle_s += idle_s
+            total_boots += int(st["boots_completed"])
+            total_committed += int(st["boots_committed"])
+            total_discarded += int(st["speculative_boots_discarded"])
+            per_worker_report.append({
+                "worker_id": int(st["worker_id"]),
+                "startup_s": round(float(st["startup_s"]), 6),
+                "boots_completed": int(st["boots_completed"]),
+                "boots_committed": int(st["boots_committed"]),
+                "speculative_boots_discarded": int(st["speculative_boots_discarded"]),
+                "active_s": round(active_s, 6),
+                "idle_s": round(idle_s, 6),
+                "utilization": round(util, 4),
+            })
+        denom = len(self.workers) * wall_s
+        agg_util = (total_active_s / denom) if denom > 0 else 0.0
+        return {
+            "workers": len(self.workers),
+            "workers_used": workers_used,
+            "wall_time_s": round(wall_s, 6),
+            "total_active_s": round(total_active_s, 6),
+            "total_idle_s": round(total_idle_s, 6),
+            "aggregate_utilization": round(min(1.0, agg_util), 4),
+            "boots_completed": total_boots,
+            "boots_committed": total_committed,
+            "speculative_boots_discarded": total_discarded,
+            "per_worker": per_worker_report,
+        }
+
+
+class RenodeStateSearchWorker(StateSearchWorkerInterface):
+    """Persistent Renode subprocess serving state-search boots over atomic IPC files."""
+
+    def __init__(
+        self,
+        *,
+        worker_id: int,
+        repo_root: Path,
+        renode_test: str,
+        robot_suite: str,
+        profile: Any,
+        robot_vars: Sequence[str],
+        work_dir: Path,
+        renode_remote_server_dir: str,
+        trace_file: Optional[str] = None,
+        program_trace_file: Optional[str] = None,
+        erase_trace_file: Optional[str] = None,
+        trace_file_bin: Optional[str] = None,
+        erase_trace_file_bin: Optional[str] = None,
+        boot_timeout_s: float = 300.0,
+    ) -> None:
+        self.worker_id = int(worker_id)
+        self.repo_root = Path(repo_root)
+        self.boot_timeout_s = max(30.0, float(boot_timeout_s))
+        self.worker_dir = (Path(work_dir) / "state_search_worker_{}".format(self.worker_id)).resolve()
+        self.ipc_dir = (self.worker_dir / "ipc").resolve()
+        self.ipc_dir.mkdir(parents=True, exist_ok=True)
+        self.rf_results = self.worker_dir / "robot"
+        self.temp_root = self.worker_dir / ".tmp"
+        self.bundle_dir = self.worker_dir / ".dotnet_bundle"
+        self.bundle_dir.mkdir(parents=True, exist_ok=True)
+        self.result_file = self.worker_dir / "result.json"
+        self.renode_config = self.worker_dir / "renode.config"
+        self.stdout_log = self.worker_dir / "worker_stdout.log"
+        self.stderr_log = self.worker_dir / "worker_stderr.log"
+
+        filtered_vars = [
+            v for v in robot_vars
+            if not v.startswith((
+                "TEST_TIMEOUT:",
+                "STATE_SEARCH_CHECKPOINT:",
+                "STATE_SEARCH_RESUME:",
+                "STATE_SEARCH_PARTIAL_REPORT:",
+                "STATE_SEARCH_GUARD_TIMEOUT_S:",
+                "STATE_SEARCH_WORKER_DIR:",
+            ))
+        ]
+        filtered_vars = merge_robot_vars(
+            filtered_vars,
+            ["STATE_SEARCH_WORKER_DIR:{}".format(self.ipc_dir)],
+        )
+        filtered_vars = externalize_large_runtime_payloads(filtered_vars, self.worker_dir)
+
+        env = prepare_run_environment(os.environ.copy(), self.bundle_dir, self.temp_root)
+        cmd = [
+            renode_test,
+            "--renode-config", str(self.renode_config),
+            robot_suite,
+            "--results-dir", str(self.rf_results),
+            "--variable", "FAULT_POINTS_CSV:0",
+            "--variable", "FAULT_AT:0",
+            "--variable", "RESULT_FILE:{}".format(self.result_file),
+            "--variable", "CALIBRATION_MODE:false",
+            "--variable", "TRACE_FILE:{}".format(trace_file or ""),
+            "--variable", "PROGRAM_TRACE_FILE:{}".format(program_trace_file or ""),
+            "--variable", "ERASE_TRACE_FILE:{}".format(erase_trace_file or ""),
+            "--variable", "TRACE_FILE_BIN:{}".format(trace_file_bin or ""),
+            "--variable", "ERASE_TRACE_FILE_BIN:{}".format(erase_trace_file_bin or ""),
+            "--variable", "FAULT_TYPES:write",
+            "--variable", "FAULT_TYPE_CSV:rs_worker",
+            "--variable", "TEST_TIMEOUT:NONE",
+            "--variable", "HOST_LAUNCH_EPOCH_S:{:.6f}".format(time.time()),
+        ]
+        if renode_remote_server_dir:
+            cmd.extend([
+                "--robot-framework-remote-server-full-directory",
+                renode_remote_server_dir,
+            ])
+        for rv in filtered_vars:
+            cmd.extend(["--variable", rv])
+        self._cmd = prepare_renode_command(renode_test, cmd, self.repo_root, env)
+        self._env = env
+        self._proc: Optional[subprocess.Popen] = None
+        self._stdout_fp = None
+        self._stderr_fp = None
+        self._seq = 0
+        self._pending_seq: Optional[int] = None
+        self._pending_state: Optional[PersistentState] = None
+        self._pending_record_rs: bool = False
+        self._pending_started_t: float = 0.0
+        self.ready_info: Optional[Dict[str, Any]] = None
+        self.flash_base: int = 0
+        self.startup_s: float = 0.0
+        self._launch_t: float = 0.0
+
+    def start(self) -> None:
+        self._launch_t = time.monotonic()
+        self._stdout_fp = open(self.stdout_log, "w", encoding="utf-8")
+        self._stderr_fp = open(self.stderr_log, "w", encoding="utf-8")
+        self._proc = subprocess.Popen(
+            self._cmd,
+            cwd=str(self.repo_root),
+            env=self._env,
+            stdout=self._stdout_fp,
+            stderr=self._stderr_fp,
+            start_new_session=True,
+        )
+
+    def _read_tail_logs(self) -> str:
+        snippets = []
+        for label, path in (("STDOUT", self.stdout_log), ("STDERR", self.stderr_log)):
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+                if text.strip():
+                    snippets.append("{}:\n{}".format(label, text[-1500:]))
+            except OSError:
+                pass
+        return "\n".join(snippets)
+
+    def wait_ready(self, timeout_s: float = 180.0) -> Dict[str, Any]:
+        ready_path = self.ipc_dir / "ready.json"
+        deadline = time.monotonic() + float(timeout_s)
+        while True:
+            if ready_path.is_file():
+                try:
+                    info = json.loads(ready_path.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    raise WorkerInfrastructureError(
+                        "worker {} wrote malformed ready.json: {}".format(self.worker_id, exc),
+                        worker_id=self.worker_id,
+                        error_kind="worker_protocol_error",
+                    )
+                if not info.get("ok"):
+                    raise WorkerInfrastructureError(
+                        "worker {} startup failed: {}\n{}".format(
+                            self.worker_id,
+                            info.get("error", "unknown error"),
+                            info.get("traceback", ""),
+                        ),
+                        worker_id=self.worker_id,
+                        error_kind="worker_startup_error",
+                    )
+                self.ready_info = info
+                self.flash_base = int(info["flash_base"])
+                self.startup_s = max(
+                    float(info.get("startup_s", 0.0) or 0.0),
+                    max(0.0, time.monotonic() - self._launch_t),
+                )
+                return info
+            if self._proc is not None and self._proc.poll() is not None:
+                raise WorkerInfrastructureError(
+                    "worker {} exited prematurely during startup (rc={})\n{}".format(
+                        self.worker_id, self._proc.returncode, self._read_tail_logs()
+                    ),
+                    worker_id=self.worker_id,
+                    error_kind="worker_crash",
+                )
+            if time.monotonic() >= deadline:
+                raise WorkerInfrastructureError(
+                    "worker {} timed out waiting for startup after {:.1f}s\n{}".format(
+                        self.worker_id, timeout_s, self._read_tail_logs()
+                    ),
+                    worker_id=self.worker_id,
+                    error_kind="worker_timeout",
+                )
+            time.sleep(0.02)
+
+    def is_busy(self) -> bool:
+        return self._pending_seq is not None
+
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def submit_boot(
+        self,
+        *,
+        state: PersistentState,
+        chain: Sequence[Dict[str, Any]],
+        generation: int,
+        observe_trace: bool = False,
+        corpus_replay: bool = False,
+        record_read_set: bool = False,
+        capture_final_state: bool = False,
+        allow_snapshot_start: bool = True,
+    ) -> int:
+        if self._pending_seq is not None:
+            raise RuntimeError("worker {} already has an in-flight request".format(self.worker_id))
+        seq = self._next_seq()
+        state_file = self.ipc_dir / "state_{}.bin".format(seq)
+        _atomic_write_bytes(state_file, bytes(state.materialize()["nvm"]))
+        req_file = self.ipc_dir / "req_{}.json".format(seq)
+        _atomic_write_json(req_file, {
+            "cmd": "boot",
+            "seq": seq,
+            "state_file": str(state_file),
+            "uncorrectable_words": [
+                [str(r), int(o)] for r, o in sorted(state.uncorrectable_words)
+            ],
+            "chain": list(chain),
+            "generation": int(generation),
+            "observe_trace": bool(observe_trace),
+            "corpus_replay": bool(corpus_replay),
+            "record_read_set": bool(record_read_set),
+            "capture_final_state": bool(capture_final_state),
+            "allow_snapshot_start": bool(allow_snapshot_start),
+        })
+        self._pending_seq = seq
+        self._pending_state = state
+        self._pending_record_rs = bool(record_read_set or capture_final_state)
+        self._pending_started_t = time.monotonic()
+        return seq
+
+    def poll_boot(
+        self,
+    ) -> Optional[Tuple[int, Dict[str, Any], List[Dict[str, Any]], PersistentState, float]]:
+        if self._pending_seq is None:
+            return None
+        seq = self._pending_seq
+        resp_file = self.ipc_dir / "resp_{}.json".format(seq)
+        if resp_file.is_file():
+            try:
+                resp = json.loads(resp_file.read_text(encoding="utf-8"))
+            except Exception as exc:
+                self._pending_seq = None
+                raise WorkerInfrastructureError(
+                    "worker {} returned malformed response JSON for seq {}: {}".format(
+                        self.worker_id, seq, exc
+                    ),
+                    worker_id=self.worker_id,
+                    error_kind="worker_protocol_error",
+                )
+            finally:
+                try:
+                    resp_file.unlink()
+                except OSError:
+                    pass
+            input_state = self._pending_state
+            attach_obs = self._pending_record_rs
+            self._pending_seq = None
+            self._pending_state = None
+            self._pending_record_rs = False
+            if not resp.get("ok"):
+                raise WorkerInfrastructureError(
+                    "worker {} boot error on seq {}: {}\n{}".format(
+                        self.worker_id,
+                        seq,
+                        resp.get("error", "unknown error"),
+                        resp.get("traceback", ""),
+                    ),
+                    worker_id=self.worker_id,
+                    error_kind="worker_boot_error",
+                )
+            result = resp["result"]
+            ops = resp.get("recovery_operations") or []
+            if resp.get("trace_base_same_as_input", True) or not resp.get("trace_base_file"):
+                trace_base = input_state
+            else:
+                tb_path = Path(resp["trace_base_file"])
+                try:
+                    tb_bytes = bytearray(tb_path.read_bytes())
+                finally:
+                    try:
+                        tb_path.unlink()
+                    except OSError:
+                        pass
+                tb_marks = [
+                    (str(item[0]), int(item[1]))
+                    for item in (resp.get("trace_base_uncorrectable_words") or ())
+                ]
+                trace_base = PersistentState.from_bytes(
+                    tb_bytes,
+                    name="nvm",
+                    base_address=self.flash_base,
+                    uncorrectable_words=tb_marks,
+                )
+            if attach_obs and resp.get("read_set_observation") is not None:
+                result["_read_set_observation"] = _deserialize_worker_read_set_obs(
+                    resp["read_set_observation"], self.flash_base
+                )
+            boot_s = float(resp.get("worker_boot_s", 0.0) or 0.0)
+            return seq, result, ops, trace_base, boot_s
+
+        if self._proc is not None and self._proc.poll() is not None:
+            self._pending_seq = None
+            raise WorkerInfrastructureError(
+                "worker {} crashed while executing boot seq {} (rc={})\n{}".format(
+                    self.worker_id, seq, self._proc.returncode, self._read_tail_logs()
+                ),
+                worker_id=self.worker_id,
+                error_kind="worker_crash",
+            )
+        if time.monotonic() - self._pending_started_t >= self.boot_timeout_s:
+            self._pending_seq = None
+            raise WorkerInfrastructureError(
+                "worker {} timed out executing boot seq {} after {:.1f}s\n{}".format(
+                    self.worker_id, seq, self.boot_timeout_s, self._read_tail_logs()
+                ),
+                worker_id=self.worker_id,
+                error_kind="worker_timeout",
+            )
+        return None
+
+    def run_preflight(
+        self,
+        samples: Sequence[Tuple[PersistentState, Sequence[Dict[str, Any]]]],
+        remaining_wall_s: float,
+    ) -> Dict[str, Any]:
+        if self._pending_seq is not None:
+            raise RuntimeError("worker {} is busy".format(self.worker_id))
+        seq = self._next_seq()
+        sample_payloads = []
+        for idx, (st, chain) in enumerate(samples):
+            sf = self.ipc_dir / "pf_{}_{}.bin".format(seq, idx)
+            _atomic_write_bytes(sf, bytes(st.materialize()["nvm"]))
+            sample_payloads.append({
+                "state_file": str(sf),
+                "uncorrectable_words": [
+                    [str(r), int(o)] for r, o in sorted(st.uncorrectable_words)
+                ],
+                "chain": list(chain),
+            })
+        req_file = self.ipc_dir / "req_{}.json".format(seq)
+        _atomic_write_json(req_file, {
+            "cmd": "preflight",
+            "seq": seq,
+            "samples": sample_payloads,
+            "remaining_wall_s": float(remaining_wall_s),
+        })
+        resp_file = self.ipc_dir / "resp_{}.json".format(seq)
+        deadline = time.monotonic() + max(self.boot_timeout_s, float(remaining_wall_s) + 60.0)
+        while True:
+            if resp_file.is_file():
+                try:
+                    resp = json.loads(resp_file.read_text(encoding="utf-8"))
+                finally:
+                    try:
+                        resp_file.unlink()
+                    except OSError:
+                        pass
+                if not resp.get("ok"):
+                    raise WorkerInfrastructureError(
+                        "worker {} preflight error: {}\n{}".format(
+                            self.worker_id,
+                            resp.get("error", "unknown"),
+                            resp.get("traceback", ""),
+                        ),
+                        worker_id=self.worker_id,
+                        error_kind="worker_preflight_error",
+                    )
+                return resp
+            if self._proc is not None and self._proc.poll() is not None:
+                raise WorkerInfrastructureError(
+                    "worker {} crashed during determinism preflight (rc={})\n{}".format(
+                        self.worker_id, self._proc.returncode, self._read_tail_logs()
+                    ),
+                    worker_id=self.worker_id,
+                    error_kind="worker_crash",
+                )
+            if time.monotonic() >= deadline:
+                raise WorkerInfrastructureError(
+                    "worker {} timed out during determinism preflight".format(self.worker_id),
+                    worker_id=self.worker_id,
+                    error_kind="worker_timeout",
+                )
+            time.sleep(0.01)
+
+    def run_cross_check(
+        self,
+        *,
+        state: PersistentState,
+        chain: Sequence[Dict[str, Any]],
+        generation: int,
+        operation: Dict[str, Any],
+        source_for: Optional[Callable[[Sequence[Dict[str, Any]]], Tuple[Any, int, Any, Any]]] = None,
+    ) -> Dict[str, Any]:
+        if self._pending_seq is not None:
+            raise RuntimeError("worker {} is busy".format(self.worker_id))
+        seq = self._next_seq()
+        sf = self.ipc_dir / "cc_{}.bin".format(seq)
+        _atomic_write_bytes(sf, bytes(state.materialize()["nvm"]))
+        sources: Dict[str, Any] = {}
+        if source_for is not None:
+            for depth in range(1, len(chain) + 1):
+                try:
+                    expected_ops, full_len, comp_start, comp_base = source_for(chain[:depth])
+                    sources[str(depth)] = {
+                        "operations": [dict(op) for op in expected_ops],
+                        "full_length": int(full_len),
+                        "computed_start": comp_start,
+                        "computed_base": comp_base,
+                    }
+                except Exception:
+                    pass
+        req_file = self.ipc_dir / "req_{}.json".format(seq)
+        _atomic_write_json(req_file, {
+            "cmd": "cross_check",
+            "seq": seq,
+            "state_file": str(sf),
+            "uncorrectable_words": [
+                [str(r), int(o)] for r, o in sorted(state.uncorrectable_words)
+            ],
+            "chain": list(chain),
+            "generation": int(generation),
+            "operation": dict(operation) if isinstance(operation, dict) else operation,
+            "sources": sources,
+        })
+        resp_file = self.ipc_dir / "resp_{}.json".format(seq)
+        deadline = time.monotonic() + self.boot_timeout_s * max(1, len(chain))
+        while True:
+            if resp_file.is_file():
+                try:
+                    resp = json.loads(resp_file.read_text(encoding="utf-8"))
+                finally:
+                    try:
+                        resp_file.unlink()
+                    except OSError:
+                        pass
+                if resp.get("ok"):
+                    return resp.get("status")
+                if isinstance(resp.get("mismatch"), dict):
+                    mm = resp["mismatch"]
+                    raise RecoveryTraceMismatch(
+                        mm.get("reason", "recovery state cross-check mismatch"),
+                        mm.get("comparison") or {},
+                        mm.get("kind", "recovery_state_cross_check_mismatch"),
+                    )
+                raise WorkerInfrastructureError(
+                    "worker {} cross-check error: {}\n{}".format(
+                        self.worker_id,
+                        resp.get("error", "unknown"),
+                        resp.get("traceback", ""),
+                    ),
+                    worker_id=self.worker_id,
+                    error_kind="worker_cross_check_error",
+                )
+            if self._proc is not None and self._proc.poll() is not None:
+                raise WorkerInfrastructureError(
+                    "worker {} crashed during cross-check (rc={})\n{}".format(
+                        self.worker_id, self._proc.returncode, self._read_tail_logs()
+                    ),
+                    worker_id=self.worker_id,
+                    error_kind="worker_crash",
+                )
+            if time.monotonic() >= deadline:
+                raise WorkerInfrastructureError(
+                    "worker {} timed out during cross-check".format(self.worker_id),
+                    worker_id=self.worker_id,
+                    error_kind="worker_timeout",
+                )
+            time.sleep(0.01)
+
+    def shutdown(self) -> Optional[Dict[str, Any]]:
+        snap_summary = None
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                seq = self._next_seq()
+                req_file = self.ipc_dir / "req_{}.json".format(seq)
+                _atomic_write_json(req_file, {"cmd": "shutdown", "seq": seq})
+                resp_file = self.ipc_dir / "resp_{}.json".format(seq)
+                deadline = time.monotonic() + 30.0
+                while time.monotonic() < deadline:
+                    if resp_file.is_file():
+                        resp = json.loads(resp_file.read_text(encoding="utf-8"))
+                        snap_summary = resp.get("snapshot_start")
+                        try:
+                            resp_file.unlink()
+                        except OSError:
+                            pass
+                        break
+                    if self._proc.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                self._proc.wait(timeout=15.0)
+            except Exception:
+                self.terminate()
+        self._close_logs()
+        return snap_summary
+
+    def terminate(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    self._proc.terminate()
+                except Exception:
+                    pass
+            try:
+                self._proc.wait(timeout=5.0)
+            except Exception:
+                try:
+                    os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        self._proc.kill()
+                    except Exception:
+                        pass
+        self._close_logs()
+
+    def _close_logs(self) -> None:
+        for attr in ("_stdout_fp", "_stderr_fp"):
+            fp = getattr(self, attr, None)
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+
+def _decode_robot_var_map(robot_vars: Sequence[str]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for item in robot_vars:
+        if ":" in item:
+            k, v = item.split(":", 1)
+            out[k] = v
+    return out
+
+
+def _load_phase2_state_search_config(var_map: Dict[str, str]) -> Dict[str, Any]:
+    file_path = str(var_map.get("PHASE2_STATE_SEARCH_FILE", "") or "").strip()
+    if file_path and os.path.isfile(file_path):
+        with open(file_path, "r", encoding="utf-8") as stream:
+            return json.load(stream)
+    b64 = str(var_map.get("PHASE2_STATE_SEARCH_B64", "") or "").strip()
+    if b64:
+        return json.loads(base64.b64decode(b64).decode("utf-8"))
+    return {}
+
+
+def _load_chain_corpus(var_map: Dict[str, str]) -> Optional[Dict[str, Any]]:
+    path = str(var_map.get("CHAIN_CORPUS_FILE", "") or "").strip()
+    if path and os.path.isfile(path):
+        with open(path, "r", encoding="utf-8") as stream:
+            return json.load(stream)
+    return None
+
+
+def _mismatch_results(
+    explorer: RecoveryStateExplorer,
+    mismatch: RecoveryTraceMismatch,
+    preflight: Any = None,
+) -> List[Dict[str, Any]]:
+    completed_replays = [
+        dict(result)
+        for result in getattr(explorer, "results", ())
+        if isinstance(result, dict)
+        and result.get("corpus_replay_step") is True
+        and isinstance(result.get("corpus_replay"), dict)
+        and result["corpus_replay"].get("final") is True
+    ]
+    row = mismatch.result()
+    row["recovery_state_search_summary"] = dict(
+        explorer.summary,
+        complete=False,
+        stopped_reason=mismatch.kind,
+    )
+    if preflight:
+        row["determinism_preflight"] = preflight
+    return completed_replays + [row]
+
+
+def run_concurrent_state_search(
+    *,
+    repo_root: Path,
+    renode_test: str,
+    robot_suite: str,
+    profile: Any,
+    robot_vars: Sequence[str],
+    work_dir: Path,
+    renode_remote_server_dir: str,
+    num_workers: int,
+    trace_file: Optional[str] = None,
+    program_trace_file: Optional[str] = None,
+    erase_trace_file: Optional[str] = None,
+    trace_file_bin: Optional[str] = None,
+    erase_trace_file_bin: Optional[str] = None,
+    keep_run_artifacts: bool = False,
+) -> List[Dict[str, Any]]:
+    """Run one recovery state search concurrently across ``num_workers`` Renode workers."""
+    n_workers = max(1, int(num_workers))
+    var_map = _decode_robot_var_map(robot_vars)
+    phase2_state_search = _load_phase2_state_search_config(var_map)
+    chain_corpus = _load_chain_corpus(var_map)
+    checkpoint_path = str(var_map.get("STATE_SEARCH_CHECKPOINT", "") or "").strip()
+    partial_path = str(var_map.get("STATE_SEARCH_PARTIAL_REPORT", "") or "").strip()
+    resume_path = str(var_map.get("STATE_SEARCH_RESUME", "") or "").strip()
+
+    env_timeout = parse_renode_point_timeout(os.environ)
+    profile_timeout_m = profile_robot_timeout_minutes(profile, include_state_search=False)
+    boot_timeout_s = max(
+        180.0,
+        float(env_timeout or 0.0),
+        float(profile_timeout_m or 0.0) * 60.0,
+    )
+
+    workers: List[RenodeStateSearchWorker] = []
+    for wid in range(n_workers):
+        w = RenodeStateSearchWorker(
+            worker_id=wid,
+            repo_root=repo_root,
+            renode_test=renode_test,
+            robot_suite=robot_suite,
+            profile=profile,
+            robot_vars=robot_vars,
+            work_dir=work_dir,
+            renode_remote_server_dir=renode_remote_server_dir,
+            trace_file=trace_file,
+            program_trace_file=program_trace_file,
+            erase_trace_file=erase_trace_file,
+            trace_file_bin=trace_file_bin,
+            erase_trace_file_bin=erase_trace_file_bin,
+            boot_timeout_s=boot_timeout_s,
+        )
+        workers.append(w)
+
+    spill_dir = tempfile.mkdtemp(prefix="state-search-traces-host-")
+    configure_trace_spill(spill_dir)
+    snapshot_summaries: List[Optional[Dict[str, Any]]] = []
+    started_workers = False
+    try:
+        # Start all N workers concurrently so startup costs overlap.
+        for w in workers:
+            w.start()
+        started_workers = True
+        ready_infos = [w.wait_ready(timeout_s=max(180.0, boot_timeout_s)) for w in workers]
+        r0 = ready_infos[0]
+        for wid, info in enumerate(ready_infos[1:], start=1):
+            if info.get("initial_state_identity") != r0.get("initial_state_identity"):
+                raise WorkerInfrastructureError(
+                    "worker {} initial_state_identity {} disagrees with worker 0 {}".format(
+                        wid, info.get("initial_state_identity"), r0.get("initial_state_identity")
+                    ),
+                    worker_id=wid,
+                    error_kind="worker_state_divergence",
+                )
+
+        flash_base = int(r0["flash_base"])
+        page_size = int(r0["page_size"])
+        erase_fill = int(r0["erase_fill"])
+        effective_backend_kind = str(r0["effective_backend_kind"])
+        effective_program_unit = int(r0["effective_program_unit"])
+        total_writes = int(r0["total_writes"])
+        total_erases = int(r0["total_erases"])
+        active_mode = str(r0["torn_word_mode"])
+        active_choices = [(str(m), int(w)) for m, w in (r0.get("torn_word_choices") or ())]
+        active_seed = int(r0.get("torn_word_seed", 0) or 0)
+        point_modes = {
+            (str(k0), int(k1)): str(v)
+            for k0, k1, v in (r0.get("torn_word_point_modes") or ())
+        }
+        slot_ranges = {
+            str(k): (int(v[0]), int(v[1]))
+            for k, v in (r0.get("slot_ranges") or {}).items()
+        }
+        metadata_regions = [
+            (int(item[0]), int(item[1]))
+            for item in (r0.get("metadata_regions") or ())
+            if isinstance(item, (list, tuple)) and len(item) >= 2
+        ]
+        bootloader_region = r0.get("bootloader_region")
+        initial_coverage = list(r0.get("initial_coverage") or ())
+
+        init_raw = bytearray(Path(r0["initial_state_file"]).read_bytes())
+        init_marks = [
+            (str(item[0]), int(item[1]))
+            for item in (r0.get("initial_state_uncorrectable_words") or ())
+        ]
+        initial_state = PersistentState.from_bytes(
+            init_raw,
+            name="nvm",
+            base_address=flash_base,
+            uncorrectable_words=init_marks,
+        )
+        raw_cal = json.loads(
+            Path(r0["calibration_operations_file"]).read_text(encoding="utf-8")
+        )
+        calibration_operations = (
+            raw_cal.get("operations", []) if isinstance(raw_cal, dict) else raw_cal
+        )
+
+        selected, excluded = select_first_cut_operations(
+            calibration_operations, phase2_state_search.get("first_cuts")
+        )
+        if not selected:
+            raise RuntimeError("recovery state search selected no in-range first cuts")
+
+        def torn_word_for_cut(operation: Dict[str, Any], generation: int, _chain: Any) -> str:
+            return _generation_torn_word_mode(
+                operation, generation, active_mode, active_choices, active_seed, point_modes
+            )
+
+        first_cuts_config = phase2_state_search.get("first_cuts") or {}
+        first_cut_mode = str(first_cuts_config.get("mode") or "").strip().lower()
+        use_distinct_first_cuts = first_cut_mode != "keys" and (
+            bool(first_cuts_config.get("distinct_states"))
+            or first_cut_mode == "distinct_states"
+        )
+        first_cut_analysis = None
+        if use_distinct_first_cuts:
+            first_cut_analysis = compute_first_cut_states(
+                initial_state,
+                calibration_operations,
+                include_writes=any(kind == "write" for kind, _ in selected),
+                include_erases=any(kind == "erase" for kind, _ in selected),
+                backend_kind=effective_backend_kind,
+                torn_word_mode=active_mode,
+                torn_word_choices=active_choices,
+                torn_word_seed=active_seed,
+                torn_word_modes=point_modes,
+                torn_word_overrides=point_modes,
+                erase_fill=erase_fill,
+                corruption_seed=active_seed,
+                page_size=page_size,
+                program_unit=effective_program_unit,
+                flash_base=flash_base,
+                cap=first_cuts_config.get("max_distinct_states"),
+                slots=dict(slot_ranges),
+                allowed_write_indices=[idx for kind, idx in selected if kind == "write"],
+                allowed_erase_indices=[idx for kind, idx in selected if kind == "erase"],
+            )
+            selected = tuple(
+                (rep["operation"], int(rep["operation_index"]))
+                for rep in first_cut_analysis.get("selected_representatives", ())
+            )
+
+        read_set_cfg = phase2_state_search.get("read_set_reuse") or {}
+        read_set_requested = bool(
+            isinstance(read_set_cfg, dict) and read_set_cfg.get("enabled")
+        )
+        rs_obs_info = r0.get("read_set_observability") or {}
+        rs_complete = bool(rs_obs_info.get("complete", True))
+        rs_incomplete_reason = rs_obs_info.get("incomplete_reason")
+        rs_untracked = list(rs_obs_info.get("untracked_regions") or ())
+
+        stim_static = tuple(r0.get("stimulus_setup_static_parts") or ())
+        stim_gen_sensitive = bool(r0.get("stimulus_setup_gen_sensitive", False))
+
+        def stimulus_setup_key(_state: Any, _chain: Any, generation: int) -> Tuple[Any, ...]:
+            gen = max(1, int(generation))
+            reset_kind = "power_loss" if gen > 1 else "power_on"
+            if stim_gen_sensitive:
+                return stim_static + (reset_kind, gen)
+            return stim_static + (reset_kind,)
+
+        search_t0 = time.monotonic()
+
+        def clock() -> float:
+            return max(0.0, time.monotonic() - search_t0)
+
+        coordinator = ConcurrentBootCoordinator(workers, clock=time.monotonic)
+        cadence = CheckpointCadence()
+
+        def boot_state(state: PersistentState, chain: Any, generation: int):
+            return coordinator.boot_state(
+                state,
+                chain,
+                generation,
+                corpus_replay=bool(getattr(explorer, "_corpus_replay_active", False)),
+                record_read_set=bool(getattr(explorer, "_read_set_active", False)),
+                allow_snapshot_start=True,
+            )
+
+        def verify_read_set_reuse(state: PersistentState, chain: Any, generation: int, _donor: Any):
+            real_res, real_ops, _ = coordinator.boot_state(
+                state,
+                chain,
+                generation,
+                corpus_replay=False,
+                record_read_set=False,
+                capture_final_state=True,
+                allow_snapshot_start=False,
+            )
+            real_obs = real_res.pop("_read_set_observation", None) or {}
+            return real_res, real_ops, real_obs.get("final_state")
+
+        def cross_check(state: PersistentState, chain: Any, generation: int, operation: Any):
+            if int(generation) < 2 or len(chain) < 2:
+                return False
+            coordinator.wait_all_idle()
+            return workers[0].run_cross_check(
+                state=state,
+                chain=chain,
+                generation=generation,
+                operation=operation,
+                source_for=explorer.cross_check_source,
+            )
+
+        explorer = RecoveryStateExplorer(
+            initial_state,
+            calibration_operations,
+            first_cuts=selected,
+            max_cuts=int(phase2_state_search.get("max_cuts", 2)),
+            max_new_states=int(phase2_state_search.get("max_new_states", 1000)),
+            max_wall_time_s=float(phase2_state_search.get("max_wall_time_s", 900)),
+            clock=clock,
+            boot_state=boot_state,
+            flash_base=flash_base,
+            address_ranges=phase2_state_search.get("address_ranges") or (),
+            backend_kind=effective_backend_kind,
+            torn_word_mode=active_mode,
+            torn_word_for_cut=torn_word_for_cut,
+            erase_fill=erase_fill,
+            corruption_seed=active_seed,
+            page_size=page_size,
+            program_unit=effective_program_unit,
+            recovery_fault_types=(
+                phase2_state_search.get("fault_types") or ("power_loss",)
+            ),
+            cross_check_every=int(phase2_state_search.get("cross_check_every", 100)),
+            cross_check=cross_check,
+            plan_only=False,
+            replay_only=False,
+            order=str(phase2_state_search.get("order", "breadth_first") or "breadth_first"),
+            max_boots_without_new_coverage=phase2_state_search.get(
+                "max_boots_without_new_coverage"
+            ),
+            initial_coverage=initial_coverage,
+            slot_ranges=dict(slot_ranges),
+            critical_regions=phase2_state_search.get("critical_regions") or (),
+            metadata_regions=metadata_regions,
+            bootloader_region=bootloader_region,
+            corpus_entries=(chain_corpus or {}).get("entries") or (),
+            corpus_configured=chain_corpus is not None,
+            corpus_replay_max_entries=int(
+                ((chain_corpus or {}).get("config") or {}).get("replay_max_entries", 0)
+            ),
+            corpus_replay_max_wall_time_s=(
+                ((chain_corpus or {}).get("config") or {}).get("replay_max_wall_time_s")
+            ),
+            read_set_reuse=read_set_cfg if read_set_requested else False,
+            determinism_verified=False,
+            read_tracking_complete=rs_complete,
+            read_tracking_incomplete_reason=rs_incomplete_reason,
+            untracked_regions=rs_untracked,
+            stimulus_setup_key=stimulus_setup_key if read_set_requested else None,
+            verify_read_set_reuse=verify_read_set_reuse if read_set_requested else None,
+            prefetch_frontier=coordinator.prefetch,
+        )
+
+        inputs: Dict[str, Any] = {}
+
+        def write_snapshot(checkpoint: Dict[str, Any], elapsed_s: float, started: float, recurring: bool = True) -> None:
+            checkpoint["checkpoint_write_s"] = cadence.write_s
+            _atomic_write_json(Path(checkpoint_path), checkpoint)
+            booted = len(explorer.results)
+            if partial_path:
+                name = os.path.relpath(checkpoint_path, os.path.dirname(partial_path) or ".")
+                _atomic_write_json(
+                    Path(partial_path),
+                    partial_report(
+                        explorer.summary, name, booted, elapsed_s, explorer.budget.longest_s
+                    ),
+                )
+            cadence.saved(started, clock(), booted if recurring else None)
+
+        def save_progress(elapsed_s: float) -> None:
+            if not checkpoint_path:
+                return
+            now = clock()
+            if not cadence.due(now, len(explorer.results)):
+                return
+            cp = explorer.checkpoint(inputs, elapsed_s, compact_traces=True)
+            if cp is not None:
+                write_snapshot(cp, elapsed_s, now)
+
+        if checkpoint_path:
+            inputs = dict(phase2_state_search.get("checkpoint_inputs") or {})
+            inputs["renode_version"] = str(r0.get("renode_version") or "")
+            inputs["initial_state_identity"] = initial_state.identity_hex()
+            inputs["calibration_trace_sha256"] = trace_json_digest(calibration_operations)
+            if resume_path:
+                with open(resume_path, "r", encoding="utf-8") as stream:
+                    try:
+                        restored = json.load(stream)
+                        explorer.restore(restored, inputs)
+                        cadence.write_s = float(restored.get("checkpoint_write_s", 0.0))
+                    except ValueError as exc:
+                        return [{
+                            "fault_at": 0,
+                            "fault_requested": 0,
+                            "fault_type": "rs",
+                            "fault_injected": False,
+                            "boot_outcome": "infra_error",
+                            "infrastructure_error": True,
+                            "error": str(exc),
+                            "signals": {},
+                        }]
+            save_progress(explorer._prior_elapsed)
+
+        calibration_operations = compact_trace(calibration_operations)
+
+        samples = int(phase2_state_search.get("determinism_preflight", 0))
+        coverage_parity_required = bool(r0.get("recovery_coverage_enabled", False))
+        if coverage_parity_required or (read_set_requested and rs_complete):
+            samples = max(1, samples)
+
+        preflight: List[Any] = []
+        coverage_selection = None
+        preflight_exhausted = False
+        if samples > 0:
+            pf_samples = list(explorer.preflight_states(samples))
+            if pf_samples:
+                remaining_wall_s = max(
+                    0.0,
+                    explorer.budget.max_wall_time_s - explorer._prior_elapsed,
+                )
+                pf_resp = workers[0].run_preflight(pf_samples, remaining_wall_s)
+                preflight = list(pf_resp.get("preflight") or ())
+                coverage_selection = pf_resp.get("coverage_selection")
+                preflight_exhausted = bool(pf_resp.get("preflight_exhausted", False))
+                if pf_resp.get("failure") is not None:
+                    fl = pf_resp["failure"]
+                    mismatch = RecoveryTraceMismatch(
+                        fl.get("reason", "determinism preflight failed"),
+                        fl.get("comparison") or {},
+                        fl.get("kind", "recovery_state_determinism_preflight"),
+                    )
+                    row = mismatch.result()
+                    row["determinism_preflight"] = preflight
+                    if coverage_selection is not None:
+                        row["recovery_coverage_mechanism_selection"] = coverage_selection
+                    row["recovery_state_search_summary"] = {
+                        "complete": False,
+                        "states_booted": 0,
+                        "cross_checks_run": 0,
+                        "stopped_reason": "determinism_preflight",
+                        "workers": n_workers,
+                    }
+                    return [row]
+                if preflight or preflight_exhausted:
+                    explorer._prior_elapsed += float(pf_resp.get("elapsed_s", 0.0) or 0.0)
+
+        if read_set_requested:
+            determinism_ok = bool(not preflight_exhausted and len(preflight) >= 1)
+            explorer.configure_read_set_reuse(
+                determinism_verified=determinism_ok,
+                read_tracking_complete=rs_complete,
+                read_tracking_incomplete_reason=rs_incomplete_reason,
+                untracked_regions=rs_untracked,
+            )
+
+        run_started = time.monotonic()
+        coordinator.start_window()
+        try:
+            results, summary = explorer.run(save_progress, preflight_exhausted)
+        except RecoveryTraceMismatch as exc:
+            return _mismatch_results(explorer, exc, preflight)
+        run_wall_s = max(0.0, time.monotonic() - run_started)
+        worker_util = coordinator.drain_and_summarize(wall_time_s=run_wall_s)
+
+        if preflight:
+            summary["determinism_preflight"] = preflight
+        if coverage_selection is not None:
+            summary["recovery_coverage_mechanism_selection"] = coverage_selection
+
+        # Shut down workers cleanly and collect snapshot_start summaries before report finalize.
+        for w in workers:
+            snapshot_summaries.append(w.shutdown())
+        started_workers = False
+
+        merged_snapshot_start = _merge_worker_snapshot_summaries(snapshot_summaries)
+        if merged_snapshot_start is not None:
+            summary["snapshot_start"] = merged_snapshot_start
+
+        checkpoint = None
+        assemble_s = 0.0
+        if checkpoint_path:
+            assemble_started = clock()
+            checkpoint = explorer.checkpoint(inputs, compact_traces=True)
+            if checkpoint is not None:
+                checkpoint["results"] = [dict(row) for row in checkpoint["results"]]
+            assemble_s = clock() - assemble_started
+
+        explorer.compare_boot_snapshots()
+
+        if checkpoint_path:
+            if checkpoint is not None:
+                write_started = clock() - assemble_s
+                checkpoint["calibration_operations"] = calibration_operations
+                comparison_evidence: Dict[str, Any] = {}
+                for saved, reported in zip(checkpoint["results"], results):
+                    search = reported["recovery_state_search"]
+                    equivalent = search.get("equivalent_chains", [])
+                    evidence: Dict[str, Any] = {}
+                    if equivalent != saved["recovery_state_search"].get("equivalent_chains", []):
+                        evidence["equivalent_chains"] = equivalent
+                    if "_sibling_snapshot_comparison" in reported:
+                        evidence["sibling_snapshot_comparison"] = reported["_sibling_snapshot_comparison"]
+                    if evidence:
+                        comparison_evidence[search["state_identity"]] = evidence
+                checkpoint["report_comparison_evidence"] = comparison_evidence
+                write_snapshot(checkpoint, explorer._elapsed, write_started, recurring=False)
+                summary["checkpoint"] = os.path.basename(checkpoint_path)
+            elif os.path.isfile(checkpoint_path):
+                _atomic_write_json(Path(checkpoint_path), {"version": 1, "final": True})
+            summary["checkpoint_saves"] = cadence.report()
+
+        if not results and summary.get("stopped_reason") == "max_wall_time_s":
+            results.append({
+                "fault_at": 0,
+                "fault_requested": 0,
+                "fault_type": "rs",
+                "fault_injected": False,
+                "boot_outcome": "skipped",
+                "skip_reason": "max_wall_time_s",
+                "signals": {},
+            })
+
+        if first_cut_analysis is not None:
+            summary["first_cut_strategy"] = "distinct_states"
+            summary["first_cut_cap"] = first_cut_analysis.get("cap")
+            for domain in ("program", "erase"):
+                domain_summary = first_cut_analysis.get(domain) or {}
+                for field in (
+                    "candidate_cuts",
+                    "distinct_states",
+                    "planned_states",
+                    "duplicate_cuts",
+                    "capped_states",
+                ):
+                    summary["first_cut_{}_{}".format(domain, field)] = int(
+                        domain_summary.get(field, 0)
+                    )
+            for field in (
+                "candidate_cuts",
+                "distinct_states",
+                "planned_states",
+                "duplicate_cuts",
+                "capped_states",
+            ):
+                summary["first_cut_{}".format(field)] = int(
+                    first_cut_analysis.get(field, 0)
+                )
+
+        if isinstance(summary.get("write_site"), dict):
+            summary["write_site"] = dict(summary["write_site"])
+            summary["write_site"].update(r0.get("write_site_status") or {})
+
+        summary["first_cut_programs_out_of_range"] = int(excluded.get("write", 0))
+        summary["first_cut_erases_out_of_range"] = int(excluded.get("erase", 0))
+        summary["first_cuts_out_of_range"] = sum(excluded.values())
+        summary["calibration_writes"] = int(total_writes)
+        summary["calibration_erases"] = int(total_erases)
+        summary["calibration_operations"] = len(calibration_operations)
+        if r0.get("deferred_tracking_base"):
+            summary["calibration_base_state_identity"] = initial_state.identity_hex()
+            summary["deferred_tracking_base"] = True
+        if r0.get("recovery_tracking_start_address") is not None:
+            summary["recovery_tracking_start_address"] = "0x{:08X}".format(
+                int(r0["recovery_tracking_start_address"]) & 0xFFFFFFFF
+            )
+        if r0.get("backend_kind") == "mram" and int(r0.get("recovery_tracking_start_effective") or 0):
+            summary["recovery_boots_reaching_deferred_gate"] = sum(
+                1 for row in results
+                if row.get("recovery_tracking_gate", {}).get("reached") is True
+            )
+            summary["recovery_boots_before_deferred_gate"] = sum(
+                1 for row in results
+                if row.get("recovery_tracking_gate", {}).get("reached") is False
+            )
+
+        summary["workers"] = n_workers
+        summary["worker_utilization"] = worker_util
+
+        resolved_vol = r0.get("resolved_volatile_regions")
+        if isinstance(resolved_vol, list):
+            for row in results:
+                row["resolved_volatile_regions"] = [dict(reg) for reg in resolved_vol]
+
+        startup_attr_s = float(r0.get("startup_s", 0.0) or 0.0)
+        for row in results:
+            if isinstance(row, dict) and isinstance(row.get("boot_time_breakdown"), dict):
+                row["boot_time_breakdown"] = add_emulator_start_to_breakdown(
+                    row["boot_time_breakdown"], startup_attr_s
+                )
+                break
+
+        if results:
+            results[0]["image_loads"] = r0.get("image_loads")
+            results[0]["recovery_state_search_summary"] = dict(summary)
+
+        return results
+    finally:
+        if started_workers:
+            for w in workers:
+                w.terminate()
+        discard_trace_spill()
+        if os.path.isdir(spill_dir):
+            shutil.rmtree(spill_dir, ignore_errors=True)
+        for w in workers:
+            shutil.rmtree(w.bundle_dir, ignore_errors=True)
+            if not keep_run_artifacts:
+                shutil.rmtree(w.worker_dir, ignore_errors=True)

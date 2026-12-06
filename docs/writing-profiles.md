@@ -3657,6 +3657,39 @@ fault_sweep:
   time and pre-snapshot boot entry so recovery trace timing and reset detection
   match cold boots.
 
+##### Concurrent multi-worker search (`workers`)
+
+By default, a single recovery state search boots one candidate state at a time
+in one emulator process. To scale across cores on one machine without sharding
+the search or running an offline delta merge, configure `state_search.workers`
+(from `1` through `64`) or pass `--workers N` on the CLI:
+
+```yaml
+fault_sweep:
+  phase2_fault:
+    enabled: true
+    state_search:
+      enabled: true
+      workers: 4
+```
+
+- **Deterministic commit order**: One authoritative `RecoveryStateExplorer` on
+  the host dispatches up to `N` independent frontier states concurrently across
+  `N` persistent Renode worker processes and commits outcomes strictly in
+  canonical serial order. Report rows, exact and read-set reuse decisions, and
+  single-unsharded corpus updates match a `workers: 1` run byte-for-byte.
+- **Utilization reporting**: `recovery_state_search` records `workers` and
+  `worker_utilization` (`workers`, `workers_used`, `wall_time_s`,
+  `total_active_s`, `total_idle_s`, `aggregate_utilization`, `boots_completed`,
+  `speculative_boots_discarded`, and `per_worker` breakdowns).
+- **Fail-closed crash handling**: If any emulator worker crashes, times out, or
+  encounters an IPC/protocol error, all peer workers are terminated immediately
+  and the infrastructure failure is reported identically to a serial boot
+  failure without dropping or duplicating any state.
+- **CLI precedence**: Passing `--workers N` on the CLI overrides
+  `state_search.workers` from the profile (including `--workers 1` to force a
+  serial run).
+
 ###### Preflight time budget
 
 The preflight deadline is the remaining `max_wall_time_s` multiplied by an

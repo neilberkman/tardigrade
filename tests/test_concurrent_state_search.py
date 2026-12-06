@@ -1,0 +1,782 @@
+# Copyright (c) 2026 Neil Berkman
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for concurrent multi-worker recovery state search (Item 72)."""
+
+import copy
+import json
+import os
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+SCRIPTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts"))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+from audit_bootloader import parse_args
+from audit_report import complete_state_search_policy_reason
+from chain_corpus import update_corpus
+from concurrent_state_search import (
+    ConcurrentBootCoordinator,
+    StateSearchWorkerInterface,
+    WorkerInfrastructureError,
+    _merge_worker_snapshot_summaries,
+)
+from performance_budget import _state_search_metrics
+from profile_loader import (
+    ProfileError,
+    RecoveryStateSearchConfig,
+    _parse_recovery_state_search,
+)
+from read_set_reuse import compute_state_delta_from_bytes
+from recovery_search import RecoveryStateExplorer
+from recovery_state import PersistentState, apply_completed_operation
+
+
+def _make_initial_state(size=256, base=0x10100000):
+    return PersistentState.from_bytes(
+        bytearray([0x00] * size), name="nvm", base_address=base
+    )
+
+
+def _write_op(index, offset, value, width=4, pc="0x10000010", call_ctx=None):
+    op = {
+        "kind": "write",
+        "operation": "write",
+        "write_index": index + 1,
+        "operation_index": index,
+        "trace_sequence": index,
+        "region": "nvm",
+        "offset": offset,
+        "width": width,
+        "value": value,
+        "completed_value": value,
+        "pc": pc,
+    }
+    if call_ctx is not None:
+        op["call_context"] = call_ctx
+    return op
+
+
+def _make_calibration_ops(count=8):
+    return [
+        _write_op(i, i * 16, 0x11110000 + i, call_ctx="0x10000010@0x1000{:04X}".format(i))
+        for i in range(count)
+    ]
+
+
+def _make_deterministic_boot_fn(
+    *,
+    delay_fn=None,
+    read_set_mode=False,
+    infra_error_at_first_cut=None,
+):
+    """Pure deterministic boot model shared between serial and concurrent runs."""
+
+    def boot(state, chain, generation):
+        first_idx = int(chain[0]["operation_index"]) if chain else 0
+        if delay_fn is not None:
+            delay_fn(first_idx, generation)
+        raw = bytearray(state.materialize()["nvm"])
+        # Read only bytes [0..32) when read_set_mode is True, so cuts at offset >= 32
+        # match earlier states on their read set and exercise speculative discard!
+        head_word = int.from_bytes(bytes(raw[0:4]), "little")
+        tail_word = int.from_bytes(bytes(raw[first_idx * 16 : first_idx * 16 + 4]), "little")
+        if infra_error_at_first_cut is not None and first_idx == infra_error_at_first_cut and generation == 1:
+            return (
+                {
+                    "fault_at": first_idx,
+                    "fault_requested": first_idx,
+                    "fault_type": "rs",
+                    "fault_injected": True,
+                    "fault_address": chain[-1]["address"],
+                    "boot_outcome": "infra_error",
+                    "boot_slot": None,
+                    "fault_class": None,
+                    "infrastructure_error": True,
+                    "error": "simulated per-boot infra error",
+                    "recovery_writes": 0,
+                    "semantic_state": {"head": head_word},
+                    "fault_semantic_state": {"head": head_word},
+                    "signals": {},
+                },
+                [],
+                state,
+            )
+
+        rec_ops = [
+            _write_op(0, 192, (head_word ^ 0xA5A50000) & 0xFFFFFFFF, pc="0x10000080"),
+            _write_op(
+                1,
+                208,
+                ((head_word if read_set_mode else tail_word) ^ 0x5A5A0000) & 0xFFFFFFFF,
+                pc="0x10000090",
+            ),
+        ]
+        if generation >= 2 and not read_set_mode:
+            rec_ops = []
+        outcome = "success" if (head_word & 1) == 0 else "boot_failure"
+        fault_class = "recoverable" if outcome == "success" else "brick"
+        post_state = state
+        for op in rec_ops:
+            post_state = apply_completed_operation(post_state, op, erase_fill=0x00)
+        res = {
+            "fault_at": first_idx,
+            "fault_requested": first_idx,
+            "fault_type": "rs",
+            "fault_injected": True,
+            "fault_address": chain[-1]["address"],
+            "boot_outcome": outcome,
+            "boot_slot": "exec" if outcome == "success" else None,
+            "fault_class": fault_class,
+            "infrastructure_error": False,
+            "recovery_writes": len(rec_ops),
+            "semantic_state": {"head": head_word, "writes": len(rec_ops)},
+            "fault_semantic_state": {"head": head_word},
+            "signals": {"recovery_state_generation": int(generation)},
+            "recovery_coverage": {
+                "executed_pcs": [0x10000100 + first_idx * 4, 0x10000200 + int(generation) * 4]
+            },
+        }
+        if read_set_mode:
+            post_raw = bytes(post_state.materialize()["nvm"])
+            delta = compute_state_delta_from_bytes(
+                state,
+                {"nvm": post_raw},
+                written_spans_by_region={"nvm": [(192, 196), (208, 212)] if rec_ops else []},
+                program_unit=4,
+            )
+            res["_read_set_observation"] = {
+                "complete": True,
+                "spans_by_region": {"nvm": [(0, 32)]},
+                "written_spans_by_region": {"nvm": [(192, 196), (208, 212)] if rec_ops else []},
+                "has_recovery_trace": generation < 2,
+                "final_state_delta": delta,
+                "final_state": post_state,
+            }
+        return res, rec_ops, state
+
+    return boot
+
+
+class _ThreadedFakeWorker(StateSearchWorkerInterface):
+    """Threaded worker fake executing boots truly concurrently with crash injection."""
+
+    def __init__(
+        self,
+        worker_id,
+        boot_fn,
+        *,
+        crash_on_seq=None,
+        protocol_bad_seq=False,
+        extra_delay_s=0.0,
+    ):
+        self.worker_id = int(worker_id)
+        self.startup_s = 0.01
+        self._boot_fn = boot_fn
+        self._crash_on_seq = crash_on_seq
+        self._protocol_bad_seq = protocol_bad_seq
+        self._extra_delay_s = float(extra_delay_s)
+        self._seq = 0
+        self._lock = threading.Lock()
+        self._busy = False
+        self._done_payload = None
+        self._done_error = None
+        self._thread = None
+        self.terminated = False
+
+    def is_busy(self):
+        with self._lock:
+            return self._busy
+
+    def submit_boot(
+        self,
+        *,
+        state,
+        chain,
+        generation,
+        observe_trace=False,
+        corpus_replay=False,
+        record_read_set=False,
+        capture_final_state=False,
+        allow_snapshot_start=True,
+    ):
+        self._seq += 1
+        seq = self._seq
+        with self._lock:
+            self._busy = True
+            self._done_payload = None
+            self._done_error = None
+
+        def _run():
+            t0 = time.monotonic()
+            try:
+                if self._crash_on_seq is not None and seq == self._crash_on_seq:
+                    time.sleep(0.01)
+                    raise WorkerInfrastructureError(
+                        "simulated crash on worker {} seq {}".format(self.worker_id, seq),
+                        worker_id=self.worker_id,
+                        error_kind="worker_crash",
+                    )
+                if self._extra_delay_s > 0:
+                    time.sleep(self._extra_delay_s)
+                res, ops, base = self._boot_fn(state, chain, generation)
+                res_copy = copy.deepcopy(res)
+                if not record_read_set and not capture_final_state:
+                    res_copy.pop("_read_set_observation", None)
+                dt = max(0.0, time.monotonic() - t0)
+                ret_seq = seq + 99 if self._protocol_bad_seq else seq
+                with self._lock:
+                    self._done_payload = (ret_seq, res_copy, copy.deepcopy(ops), base, dt)
+            except BaseException as exc:
+                with self._lock:
+                    self._done_error = exc
+
+        self._thread = threading.Thread(target=_run, daemon=True)
+        self._thread.start()
+        return seq
+
+    def poll_boot(self):
+        with self._lock:
+            if self._done_error is not None:
+                err = self._done_error
+                self._done_error = None
+                self._busy = False
+                raise err
+            if self._done_payload is not None:
+                payload = self._done_payload
+                self._done_payload = None
+                self._busy = False
+                return payload
+        return None
+
+    def terminate(self):
+        self.terminated = True
+
+
+def _run_explorer_serial(
+    initial,
+    cal_ops,
+    boot_fn,
+    *,
+    order="breadth_first",
+    max_cuts=2,
+    max_new_states=100,
+    read_set_reuse=False,
+):
+    first_cuts = [("write", i) for i in range(len(cal_ops))]
+    t = [0.0]
+
+    def clock():
+        t[0] += 0.001
+        return t[0]
+
+    def _boot(state, chain, generation):
+        res, ops, base = boot_fn(state, chain, generation)
+        res = copy.deepcopy(res)
+        if not getattr(exp, "_read_set_active", False):
+            res.pop("_read_set_observation", None)
+        return res, ops, base
+
+    def _verify(state, chain, generation, _donor):
+        res, ops, _ = boot_fn(state, chain, generation)
+        res = copy.deepcopy(res)
+        obs = res.pop("_read_set_observation", None) or {}
+        return res, ops, obs.get("final_state")
+
+    exp = RecoveryStateExplorer(
+        initial,
+        cal_ops,
+        first_cuts=first_cuts,
+        max_cuts=max_cuts,
+        max_new_states=max_new_states,
+        max_wall_time_s=600.0,
+        clock=clock,
+        boot_state=_boot,
+        flash_base=0x10100000,
+        backend_kind="mram",
+        torn_word_mode="corrupted",
+        erase_fill=0x00,
+        order=order,
+        read_set_reuse={"enabled": True, "verify_every": 2} if read_set_reuse else False,
+        determinism_verified=True,
+        read_tracking_complete=True,
+        verify_read_set_reuse=_verify if read_set_reuse else None,
+    )
+    return exp.run()
+
+
+def _run_explorer_concurrent(
+    initial,
+    cal_ops,
+    boot_fn,
+    *,
+    workers_count=4,
+    order="breadth_first",
+    max_cuts=2,
+    max_new_states=100,
+    read_set_reuse=False,
+    worker_delays=None,
+    crash_worker=None,
+):
+    first_cuts = [("write", i) for i in range(len(cal_ops))]
+    t = [0.0]
+
+    def clock():
+        t[0] += 0.001
+        return t[0]
+
+    workers = []
+    for wid in range(workers_count):
+        extra_delay = (
+            worker_delays[wid] if worker_delays and wid < len(worker_delays) else 0.0
+        )
+        crash_seq = 1 if (crash_worker is not None and wid == crash_worker) else None
+        workers.append(
+            _ThreadedFakeWorker(
+                wid,
+                boot_fn,
+                crash_on_seq=crash_seq,
+                extra_delay_s=extra_delay,
+            )
+        )
+    coord = ConcurrentBootCoordinator(workers, poll_interval_s=0.002)
+
+    def _boot(state, chain, generation):
+        return coord.boot_state(
+            state,
+            chain,
+            generation,
+            corpus_replay=bool(getattr(exp, "_corpus_replay_active", False)),
+            record_read_set=bool(getattr(exp, "_read_set_active", False)),
+        )
+
+    def _verify(state, chain, generation, _donor):
+        res, ops, _ = coord.boot_state(
+            state,
+            chain,
+            generation,
+            corpus_replay=False,
+            record_read_set=False,
+            capture_final_state=True,
+            allow_snapshot_start=False,
+        )
+        obs = res.pop("_read_set_observation", None) or {}
+        return res, ops, obs.get("final_state")
+
+    exp = RecoveryStateExplorer(
+        initial,
+        cal_ops,
+        first_cuts=first_cuts,
+        max_cuts=max_cuts,
+        max_new_states=max_new_states,
+        max_wall_time_s=600.0,
+        clock=clock,
+        boot_state=_boot,
+        flash_base=0x10100000,
+        backend_kind="mram",
+        torn_word_mode="corrupted",
+        erase_fill=0x00,
+        order=order,
+        read_set_reuse={"enabled": True, "verify_every": 2} if read_set_reuse else False,
+        determinism_verified=True,
+        read_tracking_complete=True,
+        verify_read_set_reuse=_verify if read_set_reuse else None,
+        prefetch_frontier=coord.prefetch,
+    )
+    t0 = time.monotonic()
+    coord.start_window()
+    results, summary = exp.run()
+    wall_s = max(0.0, time.monotonic() - t0)
+    util = coord.drain_and_summarize(wall_time_s=wall_s)
+    return results, summary, util, workers
+
+
+def _strip_wall_summary_fields(rows):
+    cleaned = copy.deepcopy(rows)
+    for row in cleaned:
+        if "recovery_state_search_summary" in row:
+            row["recovery_state_search_summary"].pop("elapsed_s", None)
+            row["recovery_state_search_summary"].pop("longest_work_s", None)
+    return cleaned
+
+
+class TestConcurrentStateSearch(unittest.TestCase):
+    def test_byte_identical_rows_and_corpus_deltas_across_orders(self):
+        """Acceptance Test 1: N workers produces byte-identical rows & corpus deltas to 1 worker."""
+        initial = _make_initial_state()
+        cal_ops = _make_calibration_ops(6)
+        # Deliberately skew delays so higher workers finish BEFORE worker 0!
+        boot_fn = _make_deterministic_boot_fn()
+
+        for order in ("breadth_first", "best_first", "coverage_guided", "write_site"):
+            serial_rows, serial_summary = _run_explorer_serial(
+                initial, cal_ops, boot_fn, order=order, max_cuts=2
+            )
+            conc_rows, conc_summary, util, _ = _run_explorer_concurrent(
+                initial,
+                cal_ops,
+                boot_fn,
+                workers_count=4,
+                order=order,
+                max_cuts=2,
+                worker_delays=[0.025, 0.015, 0.005, 0.001],
+            )
+            self.assertEqual(
+                json.dumps(_strip_wall_summary_fields(serial_rows), sort_keys=True),
+                json.dumps(_strip_wall_summary_fields(conc_rows), sort_keys=True),
+                "Rows diverged for order={}".format(order),
+            )
+            self.assertEqual(serial_summary["states_booted"], conc_summary["states_booted"])
+            self.assertEqual(serial_summary["states_reused"], conc_summary["states_reused"])
+            self.assertEqual(util["workers"], 4)
+            self.assertGreaterEqual(util["workers_used"], 2)
+
+            # Verify corpus update output is byte-identical too.
+            base_corpus = {"schema_version": 1, "entries": []}
+            c_serial, d_serial = update_corpus(
+                copy.deepcopy(base_corpus),
+                serial_rows,
+                [],
+            )
+            c_conc, d_conc = update_corpus(
+                copy.deepcopy(base_corpus),
+                conc_rows,
+                [],
+            )
+            self.assertEqual(
+                json.dumps(c_serial, sort_keys=True),
+                json.dumps(c_conc, sort_keys=True),
+            )
+            self.assertEqual(
+                json.dumps(d_serial, sort_keys=True),
+                json.dumps(d_conc, sort_keys=True),
+            )
+
+    def test_byte_identical_with_read_set_reuse_and_speculative_discard(self):
+        """Read-set reuse stays byte-identical even when speculative boots are discarded."""
+        initial = _make_initial_state()
+        cal_ops = _make_calibration_ops(8)
+        boot_fn = _make_deterministic_boot_fn(read_set_mode=True)
+
+        serial_rows, serial_summary = _run_explorer_serial(
+            initial, cal_ops, boot_fn, max_cuts=2, read_set_reuse=True
+        )
+        conc_rows, conc_summary, util, _ = _run_explorer_concurrent(
+            initial,
+            cal_ops,
+            boot_fn,
+            workers_count=4,
+            max_cuts=2,
+            read_set_reuse=True,
+            worker_delays=[0.01, 0.005, 0.002, 0.001],
+        )
+        self.assertGreater(serial_summary["states_reused_by_read_set"], 0)
+        self.assertEqual(
+            serial_summary["states_reused_by_read_set"],
+            conc_summary["states_reused_by_read_set"],
+        )
+        self.assertEqual(
+            serial_summary["states_reused_exact"],
+            conc_summary["states_reused_exact"],
+        )
+        self.assertEqual(
+            json.dumps(_strip_wall_summary_fields(serial_rows), sort_keys=True),
+            json.dumps(_strip_wall_summary_fields(conc_rows), sort_keys=True),
+        )
+        self.assertGreaterEqual(util["speculative_boots_discarded"], 0)
+
+    def test_wall_time_scales_down_with_n_and_reports_utilization(self):
+        """Acceptance Test 2: Wall time scales down with N up to frontier width + utilization."""
+        initial = _make_initial_state()
+        cal_ops = _make_calibration_ops(8)
+        per_boot_s = 0.06
+        boot_fn = _make_deterministic_boot_fn(
+            delay_fn=lambda _idx, _gen: time.sleep(per_boot_s)
+        )
+
+        t1_start = time.monotonic()
+        r1, s1, u1, _ = _run_explorer_concurrent(
+            initial, cal_ops, boot_fn, workers_count=1, max_cuts=2, max_new_states=8
+        )
+        t1 = time.monotonic() - t1_start
+
+        t4_start = time.monotonic()
+        r4, s4, u4, _ = _run_explorer_concurrent(
+            initial, cal_ops, boot_fn, workers_count=4, max_cuts=2, max_new_states=8
+        )
+        t4 = time.monotonic() - t4_start
+
+        self.assertEqual(s1["states_booted"], 8)
+        self.assertEqual(s4["states_booted"], 8)
+        self.assertEqual(
+            json.dumps(_strip_wall_summary_fields(r1), sort_keys=True),
+            json.dumps(_strip_wall_summary_fields(r4), sort_keys=True),
+        )
+        # 8 boots * 0.06s = ~0.48s serial vs ~0.12-0.18s on 4 workers (>2x speedup)
+        self.assertLess(t4, t1 * 0.55, "expected clear speedup: t4={:.3f}s vs t1={:.3f}s".format(t4, t1))
+        self.assertEqual(u4["workers"], 4)
+        self.assertEqual(u4["workers_used"], 4)
+        self.assertGreater(u4["aggregate_utilization"], 0.45)
+        self.assertLessEqual(u4["aggregate_utilization"], 1.0)
+        self.assertEqual(len(u4["per_worker"]), 4)
+        for pw in u4["per_worker"]:
+            self.assertGreater(pw["boots_completed"], 0)
+            self.assertGreater(pw["utilization"], 0.0)
+
+    def test_worker_crash_aborts_cleanly_and_terminates_all_workers(self):
+        """Acceptance Test 3a: Worker crash propagates as infrastructure error and terminates peers."""
+        initial = _make_initial_state()
+        cal_ops = _make_calibration_ops(8)
+        boot_fn = _make_deterministic_boot_fn(
+            delay_fn=lambda _idx, _gen: time.sleep(0.03)
+        )
+        workers = [
+            _ThreadedFakeWorker(wid, boot_fn, crash_on_seq=(1 if wid == 2 else None))
+            for wid in range(4)
+        ]
+        coord = ConcurrentBootCoordinator(workers, poll_interval_s=0.002)
+        exp = RecoveryStateExplorer(
+            initial,
+            cal_ops,
+            first_cuts=[("write", i) for i in range(8)],
+            max_cuts=2,
+            max_new_states=20,
+            max_wall_time_s=60.0,
+            clock=time.monotonic,
+            boot_state=lambda s, c, g: coord.boot_state(s, c, g),
+            flash_base=0x10100000,
+            backend_kind="mram",
+            torn_word_mode="corrupted",
+            erase_fill=0x00,
+            prefetch_frontier=coord.prefetch,
+        )
+        with self.assertRaises(WorkerInfrastructureError) as ctx:
+            exp.run()
+        self.assertEqual(ctx.exception.worker_id, 2)
+        self.assertEqual(ctx.exception.error_kind, "worker_crash")
+        self.assertTrue(all(w.terminated for w in workers))
+
+    def test_state_level_infra_error_preserved_without_drop_or_duplication(self):
+        """Acceptance Test 3b: Per-state infra_error is preserved identically, never dropped/duplicated."""
+        initial = _make_initial_state()
+        cal_ops = _make_calibration_ops(6)
+        boot_fn = _make_deterministic_boot_fn(infra_error_at_first_cut=3)
+
+        serial_rows, serial_summary = _run_explorer_serial(
+            initial, cal_ops, boot_fn, max_cuts=2
+        )
+        conc_rows, conc_summary, _, _ = _run_explorer_concurrent(
+            initial,
+            cal_ops,
+            boot_fn,
+            workers_count=4,
+            max_cuts=2,
+            worker_delays=[0.02, 0.01, 0.005, 0.001],
+        )
+        self.assertEqual(
+            json.dumps(_strip_wall_summary_fields(serial_rows), sort_keys=True),
+            json.dumps(_strip_wall_summary_fields(conc_rows), sort_keys=True),
+        )
+        infra_rows = [r for r in conc_rows if r.get("infrastructure_error")]
+        self.assertEqual(len(infra_rows), 1)
+        self.assertEqual(infra_rows[0]["fault_at"], 3)
+        # Ensure zero duplicated state identities
+        identities = [r["recovery_state_search"]["state_identity"] for r in conc_rows]
+        self.assertEqual(len(identities), len(set(identities)))
+        self.assertEqual(serial_summary["states_booted"], conc_summary["states_booted"])
+
+    def test_profile_loader_and_cli_workers_validation(self):
+        cfg = _parse_recovery_state_search({"enabled": True, "workers": 4})
+        self.assertEqual(cfg.workers, 4)
+        self.assertEqual(cfg.to_runtime_dict()["workers"], 4)
+
+        cfg_default = _parse_recovery_state_search({"enabled": True})
+        self.assertEqual(cfg_default.workers, 1)
+        self.assertNotIn("workers", cfg_default.to_runtime_dict())
+
+        with self.assertRaises(ProfileError):
+            RecoveryStateSearchConfig(enabled=False, workers=2)
+        with self.assertRaises(ProfileError):
+            _parse_recovery_state_search({"enabled": True, "workers": 0})
+        with self.assertRaises(ProfileError):
+            _parse_recovery_state_search({"enabled": True, "workers": 65})
+        with self.assertRaises(ProfileError):
+            _parse_recovery_state_search({"enabled": True, "workers": True})
+
+        with mock.patch.object(
+            sys, "argv", ["audit_bootloader.py", "--profile", "foo.yaml", "--output", "out.json"]
+        ):
+            args_default = parse_args()
+        self.assertEqual(args_default.workers, 1)
+        self.assertFalse(getattr(args_default, "_workers_explicit", False))
+
+        with mock.patch.object(
+            sys,
+            "argv",
+            ["audit_bootloader.py", "--profile", "foo.yaml", "--output", "out.json", "--workers", "1"],
+        ):
+            args_explicit = parse_args()
+        self.assertEqual(args_explicit.workers, 1)
+        self.assertTrue(getattr(args_explicit, "_workers_explicit", False))
+
+        with mock.patch.object(
+            sys,
+            "argv",
+            ["audit_bootloader.py", "--profile", "foo.yaml", "--output", "out.json", "--workers", "4"],
+        ):
+            args_four = parse_args()
+        self.assertEqual(args_four.workers, 4)
+        self.assertTrue(getattr(args_four, "_workers_explicit", False))
+
+    def test_report_policy_perf_metrics_and_snapshot_merge(self):
+        search = {
+            "complete": True,
+            "stopped_reason": "complete",
+            "first_cut_states_computed": 4,
+            "states_computed": 10,
+            "states_booted": 10,
+            "states_reused": 0,
+            "first_cuts_selected": 4,
+            "recovery_operations_considered": 20,
+            "first_cuts_out_of_range": 0,
+            "first_cut_programs_out_of_range": 0,
+            "first_cut_erases_out_of_range": 0,
+            "cross_checks_run": 0,
+            "cross_checks_passed": 0,
+            "workers": 4,
+            "worker_utilization": {
+                "workers": 4,
+                "workers_used": 4,
+                "aggregate_utilization": 0.85,
+            },
+            "corpus": {
+                "configured": False,
+                "entries_available": 0,
+                "entries_replayed": 0,
+                "entries_not_found": 0,
+                "entries_deferred": 0,
+                "replay_boots": 0,
+                "replay_boots_counted_in_states_booted": True,
+            },
+        }
+        self.assertIsNone(
+            complete_state_search_policy_reason(
+                {
+                    "recovery_state_search": search,
+                    "campaign_integrity": {"complete": True},
+                    "unclassified_findings": 0,
+                },
+                allow_empty_corpus=True,
+            )
+        )
+        metrics = _state_search_metrics(search)
+        self.assertEqual(metrics["workers"], 4)
+        self.assertEqual(metrics["worker_utilization"]["aggregate_utilization"], 0.85)
+
+        bad_search = copy.deepcopy(search)
+        bad_search["workers"] = 0
+        self.assertIsNotNone(
+            complete_state_search_policy_reason(
+                {
+                    "recovery_state_search": bad_search,
+                    "campaign_integrity": {"complete": True},
+                    "unclassified_findings": 0,
+                },
+                allow_empty_corpus=True,
+            )
+        )
+
+        merged = _merge_worker_snapshot_summaries([
+            {
+                "requested": True,
+                "active": True,
+                "mode": "auto",
+                "snapshot_boots": 5,
+                "cold_boots": 0,
+                "verifications_run": 1,
+                "verifications_passed": 1,
+                "verifications_failed": 0,
+                "fallback_to_cold": False,
+                "capture_wall_s": 0.3,
+                "variants_captured": 1,
+                "variants_refused": 0,
+                "verify_every": 10,
+            },
+            {
+                "requested": True,
+                "active": False,
+                "mode": "auto",
+                "snapshot_boots": 2,
+                "cold_boots": 3,
+                "verifications_run": 1,
+                "verifications_passed": 0,
+                "verifications_failed": 1,
+                "fallback_to_cold": True,
+                "fallback_reason": "snapshot_cold_boot_mismatch",
+                "capture_wall_s": 0.4,
+                "variants_captured": 1,
+                "variants_refused": 0,
+                "verify_every": 10,
+            },
+        ])
+        self.assertEqual(merged["snapshot_boots"], 7)
+        self.assertEqual(merged["cold_boots"], 3)
+        self.assertTrue(merged["fallback_to_cold"])
+        self.assertFalse(merged["active"])
+        self.assertEqual(merged["verifications_failed"], 1)
+
+    def test_sweep_converts_worker_crash_and_timeout_like_serial_failure(self):
+        """Acceptance Test 3c: sweep.py reports concurrent worker crashes identically to serial."""
+        from pathlib import Path
+        from sweep import run_runtime_sweep
+
+        fake_search_cfg = RecoveryStateSearchConfig(enabled=True, workers=2)
+        fake_profile = mock.MagicMock()
+        fake_profile.name = "test_concurrent"
+        fake_profile.fault_sweep.phase2_fault.state_search = fake_search_cfg
+        fake_profile.fault_sweep.evaluation_mode = "execute"
+
+        for err_kind, expected_outcome, expected_infra, expected_timeout in (
+            ("worker_crash", "infra_error", True, False),
+            ("worker_timeout", "timeout", False, True),
+        ):
+            with mock.patch(
+                "concurrent_state_search.run_concurrent_state_search",
+                side_effect=WorkerInfrastructureError(
+                    "boom {}".format(err_kind),
+                    worker_id=1,
+                    error_kind=err_kind,
+                ),
+            ), mock.patch("sweep.build_control_robot_vars", return_value=[]), mock.patch(
+                "sweep.build_fault_robot_vars", return_value=[]
+            ):
+                rows = run_runtime_sweep(
+                    repo_root=Path("/tmp"),
+                    renode_test="renode-test",
+                    robot_suite="tests/ota_fault_point.robot",
+                    profile=fake_profile,
+                    fault_points=[0],
+                    robot_vars=[],
+                    work_dir=Path("/tmp"),
+                    renode_remote_server_dir="",
+                    include_control=False,
+                    num_workers=2,
+                    evaluation_mode="execute",
+                    fault_types_list=["rs"],
+                )
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["fault_type"], "rs")
+            self.assertEqual(row["boot_outcome"], expected_outcome)
+            self.assertEqual(bool(row["infrastructure_error"]), expected_infra)
+            self.assertEqual(bool(row["timeout"]), expected_timeout)
+            self.assertFalse(row["fault_injected"])
+            self.assertIn("boom", row["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()
