@@ -23,6 +23,7 @@ from chain_corpus import (  # noqa: E402
     corpus_policy_failure,
     corpus_summary,
     corpus_text,
+    delta_payload_sha256,
     discovery_candidates,
     empty_corpus,
     load_corpus,
@@ -51,6 +52,19 @@ from chain_corpus_command import (  # noqa: E402
 from profile_loader import (  # noqa: E402
     ChainCorpusConfig, ProfileError, RecoveryStateSearchConfig, load_profile,
 )
+
+
+_make_delta = make_delta
+
+
+def make_delta(*args, **kwargs):
+    """Build synthetic completed deltas with content-bound audit evidence."""
+    delta = _make_delta(*args, **kwargs)
+    provenance = delta.get("provenance")
+    audit = provenance.get("audit") if isinstance(provenance, dict) else None
+    if isinstance(audit, dict) and audit.get("status") == "passed":
+        audit.setdefault("delta_sha256", delta_payload_sha256(delta))
+    return delta
 
 
 def test_corpus_uses_tool_helper_with_external_asset_root(tmp_path):
@@ -1332,6 +1346,29 @@ def test_finish_preserves_failing_replay_prefix_for_known_findings(
         "config": search.corpus,
         "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
     }
+    if shard_count > 1:
+        producer_run_id = "1" * 32
+        provenance = {
+            "firmware_sha256": "0" * 64,
+            "campaign_sha256": "0" * 64,
+            "shard_index": search.shard_index,
+            "shard_count": shard_count,
+            "producer_run_id": producer_run_id,
+            "audit": {"status": "pending"},
+        }
+        delta_path = path.with_name(path.name + ".shard-0.delta.yaml")
+        pending = make_delta(base, [], [], provenance=provenance)
+        write_delta_atomic(delta_path, pending)
+        corpus_context.update({
+            "delta": pending,
+            "delta_path": delta_path,
+            "provenance": provenance,
+            "producer_run_id": producer_run_id,
+            "delta_phase": "pending_claimed",
+            "delta_file_sha256": hashlib.sha256(
+                delta_path.read_bytes()
+            ).hexdigest(),
+        })
 
     report, error = _finish_chain_corpus(
         corpus_context,
@@ -3035,8 +3072,17 @@ def test_corpus_merge_command_retires_rediscovered_chains_once(tmp_path, capsys)
     base, rows = size_limit_fixture(candidates=3)
     base, first_summary = update_corpus(base, rows, [], max_entries=3)
     deltas = [tmp_path / "one.delta.yaml", tmp_path / "two.delta.yaml"]
-    for path, shard_rows in zip(deltas, (rows[::2], rows[1::2])):
-        write_delta_atomic(path, make_delta(base, shard_rows, []))
+    for shard_index, (path, shard_rows) in enumerate(
+        zip(deltas, (rows[::2], rows[1::2]))
+    ):
+        write_delta_atomic(path, make_delta(
+            base,
+            shard_rows,
+            [],
+            provenance=_shard_delta_provenance(
+                shard_index, shard_count=2
+            ),
+        ))
     output = tmp_path / "chains.yaml"
     summary_path = tmp_path / "summary.json"
 
@@ -3066,7 +3112,10 @@ def test_corpus_publish_command_prints_retirement_details(tmp_path, capsys):
     summary_path = tmp_path / "publish.json"
     write_corpus_atomic(working, base)
     write_delta_atomic(delta, make_delta(
-        base, [], [{"entry_id": entry["id"], "status": "not_found"}]
+        base,
+        [],
+        [{"entry_id": entry["id"], "status": "not_found"}],
+        provenance=_shard_delta_provenance(0, shard_count=2),
     ))
 
     assert cli.main([
@@ -3094,7 +3143,7 @@ def test_corpus_publish_command_accepts_repeatable_seed_chains(tmp_path):
     write_delta_atomic(delta, make_delta(seeded, [], [
         {"entry_id": entry["id"], "status": "not_found"}
         for entry in seeded["entries"]
-    ]))
+    ], provenance=_shard_delta_provenance(0, shard_count=2)))
 
     assert cli.main([
         "corpus", "merge", str(delta), "--working", str(working),
@@ -3105,6 +3154,70 @@ def test_corpus_publish_command_accepts_repeatable_seed_chains(tmp_path):
     assert {entry["id"] for entry in load_corpus(output)["entries"]} == {
         entry["id"] for entry in seeded["entries"]
     }
+
+
+def test_corpus_merge_command_refuses_legacy_delta_atomically(tmp_path):
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    delta = tmp_path / "legacy.delta.yaml"
+    summary = tmp_path / "refusal.json"
+    base = dict(empty_corpus(), entries=[corpus_entry(
+        key_chain(function="preserved"), purposes=["boundary"]
+    )])
+    write_corpus_atomic(working, base)
+    write_delta_atomic(delta, make_delta(base, [], []))
+    original = working.read_bytes()
+
+    assert cli.main([
+        "corpus", "merge", str(delta),
+        "--working", str(working), "--output", str(working),
+        "--summary", str(summary),
+    ]) == 1
+
+    refusal = json.loads(summary.read_text())
+    assert refusal["status"] == "refused"
+    assert {item["rule"] for item in refusal["refused"]} == {
+        "delta_provenance_missing"
+    }
+    assert working.read_bytes() == original
+
+
+def test_corpus_merge_command_refuses_delta_modified_after_audit(tmp_path):
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    delta_path = tmp_path / "modified.delta.yaml"
+    summary = tmp_path / "refusal.json"
+    base = empty_corpus()
+    write_corpus_atomic(working, base)
+    delta = make_delta(
+        base,
+        [],
+        [],
+        provenance=_shard_delta_provenance(0, shard_count=2),
+    )
+    delta["rows"].append(row(key_chain(function="post_audit_mutation")))
+    write_delta_atomic(delta_path, delta)
+    original = working.read_bytes()
+
+    assert cli.main([
+        "corpus", "merge", str(delta_path),
+        "--working", str(working), "--output", str(working),
+        "--summary", str(summary),
+    ]) == 1
+
+    refusal = json.loads(summary.read_text())
+    assert refusal["status"] == "refused"
+    assert any(
+        item["rule"] in {
+            "delta_digest_mismatch",
+            "delta_integrity",
+            "delta_payload_mismatch",
+        }
+        for item in refusal["refused"]
+    )
+    assert working.read_bytes() == original
 
 
 def _corpus_merge_profile(
@@ -3137,6 +3250,314 @@ def _corpus_merge_profile(
     return path
 
 
+def _shard_delta_provenance(
+    shard_index,
+    *,
+    firmware_sha256="a" * 64,
+    campaign_sha256="9" * 64,
+    audit_status="passed",
+    shard_count=3,
+):
+    audit = {"status": audit_status}
+    if audit_status == "passed":
+        audit["report_sha256"] = chr(ord("c") + shard_index) * 64
+    return {
+        "firmware_sha256": firmware_sha256,
+        "campaign_sha256": campaign_sha256,
+        "producer_run_id": "{:032x}".format(shard_index + 1),
+        "shard_index": shard_index,
+        "shard_count": shard_count,
+        "audit": audit,
+    }
+
+
+@pytest.mark.parametrize(
+    ("provenance", "rule"),
+    [
+        (None, "delta_provenance_missing"),
+        (
+            _shard_delta_provenance(1, audit_status="incomplete"),
+            "audit_incomplete",
+        ),
+        (_shard_delta_provenance(1, audit_status="failed"), "audit_failed"),
+    ],
+)
+def test_corpus_merge_profile_refuses_delta_without_passing_audit(
+    tmp_path, provenance, rule
+):
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    delta_path = tmp_path / "chains.yaml.shard-1.delta.yaml"
+    summary_path = tmp_path / "refusal.json"
+    base = empty_corpus()
+    write_corpus_atomic(working, base)
+    write_delta_atomic(
+        delta_path,
+        make_delta(base, [], [], provenance=provenance),
+    )
+    profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
+    original = working.read_bytes()
+
+    assert cli.main([
+        "corpus", "merge", str(delta_path),
+        "--profile", str(profile), "--summary", str(summary_path),
+    ]) == 1
+
+    refusal = json.loads(summary_path.read_text())
+    assert refusal["status"] == "refused"
+    assert {item["rule"] for item in refusal["refused"]} == {rule}
+    assert working.read_bytes() == original
+
+
+def test_corpus_merge_profile_accepts_completed_same_firmware_shards(tmp_path):
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    base = empty_corpus()
+    write_corpus_atomic(working, base)
+    discovery_keys = key_chain(function="new_failure", indices=(7,))
+    deltas = [
+        tmp_path / "chains.yaml.shard-0.delta.yaml",
+        tmp_path / "chains.yaml.shard-1.delta.yaml",
+    ]
+    write_delta_atomic(
+        deltas[0],
+        make_delta(
+            base,
+            [row(discovery_keys, outcome="wrong_image")],
+            [],
+            provenance=_shard_delta_provenance(0),
+        ),
+    )
+    write_delta_atomic(
+        deltas[1],
+        make_delta(
+            base,
+            [],
+            [],
+            provenance=_shard_delta_provenance(1),
+        ),
+    )
+    profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
+
+    assert cli.main([
+        "corpus", "merge", *(str(path) for path in deltas),
+        "--profile", str(profile),
+    ]) == 0
+
+    assert entry_id(discovery_keys) in {
+        entry["id"] for entry in load_corpus(working)["entries"]
+    }
+
+
+def test_corpus_merge_profile_refuses_different_firmware_atomically(tmp_path):
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    base = empty_corpus()
+    write_corpus_atomic(working, base)
+    discovery_keys = key_chain(function="different_build", indices=(8,))
+    deltas = [
+        tmp_path / "chains.yaml.shard-0.delta.yaml",
+        tmp_path / "chains.yaml.shard-1.delta.yaml",
+    ]
+    write_delta_atomic(
+        deltas[0],
+        make_delta(
+            base,
+            [row(discovery_keys, outcome="wrong_image")],
+            [],
+            provenance=_shard_delta_provenance(
+                0, firmware_sha256="a" * 64
+            ),
+        ),
+    )
+    write_delta_atomic(
+        deltas[1],
+        make_delta(
+            base,
+            [],
+            [],
+            provenance=_shard_delta_provenance(
+                1, firmware_sha256="b" * 64
+            ),
+        ),
+    )
+    profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
+    summary_path = tmp_path / "refusal.json"
+    original = working.read_bytes()
+
+    assert cli.main([
+        "corpus", "merge", *(str(path) for path in deltas),
+        "--profile", str(profile), "--summary", str(summary_path),
+    ]) == 1
+
+    refusal = json.loads(summary_path.read_text())
+    assert refusal["status"] == "refused"
+    assert {item["rule"] for item in refusal["refused"]} == {
+        "incompatible_firmware"
+    }
+    assert working.read_bytes() == original
+    assert entry_id(discovery_keys) not in {
+        entry["id"] for entry in load_corpus(working)["entries"]
+    }
+
+
+def test_corpus_merge_profile_refuses_failed_replay_with_valid_exploration(
+    tmp_path,
+):
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    base = empty_corpus()
+    write_corpus_atomic(working, base)
+    discovery_keys = key_chain(function="blocked_discovery", indices=(11,))
+    exploration = tmp_path / "chains.yaml.shard-0.delta.yaml"
+    replay = tmp_path / "chains.yaml.shard-1.delta.yaml"
+    write_delta_atomic(
+        exploration,
+        make_delta(
+            base,
+            [row(discovery_keys, outcome="wrong_image")],
+            [],
+            provenance=_shard_delta_provenance(0),
+        ),
+    )
+    write_delta_atomic(
+        replay,
+        make_delta(
+            base,
+            [],
+            [],
+            provenance=_shard_delta_provenance(1, audit_status="failed"),
+        ),
+    )
+    profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
+    summary_path = tmp_path / "refusal.json"
+    original = working.read_bytes()
+
+    assert cli.main([
+        "corpus", "merge", str(exploration), str(replay),
+        "--profile", str(profile), "--summary", str(summary_path),
+    ]) == 1
+
+    refusal = json.loads(summary_path.read_text())
+    assert {item["rule"] for item in refusal["refused"]} == {"audit_failed"}
+    assert working.read_bytes() == original
+
+
+def test_corpus_merge_profile_refuses_different_campaigns(tmp_path):
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    base = empty_corpus()
+    write_corpus_atomic(working, base)
+    paths = [
+        tmp_path / "chains.yaml.shard-0.delta.yaml",
+        tmp_path / "chains.yaml.shard-1.delta.yaml",
+    ]
+    for shard_index, (path, campaign) in enumerate(
+        zip(paths, ("8" * 64, "9" * 64))
+    ):
+        write_delta_atomic(path, make_delta(
+            base,
+            [],
+            [],
+            provenance=_shard_delta_provenance(
+                shard_index, campaign_sha256=campaign
+            ),
+        ))
+    profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
+    summary_path = tmp_path / "refusal.json"
+    original = working.read_bytes()
+
+    assert cli.main([
+        "corpus", "merge", *(str(path) for path in paths),
+        "--profile", str(profile), "--summary", str(summary_path),
+    ]) == 1
+
+    refusal = json.loads(summary_path.read_text())
+    assert {item["rule"] for item in refusal["refused"]} == {
+        "incompatible_campaign"
+    }
+    assert working.read_bytes() == original
+
+
+def test_corpus_merge_profile_refuses_duplicate_embedded_shard(tmp_path):
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    base = empty_corpus()
+    write_corpus_atomic(working, base)
+    claimed_shards = (0, 0, 1)
+    paths = [
+        tmp_path / "chains.yaml.shard-0.delta.yaml",
+        tmp_path / "chains.yaml.shard-2.delta.yaml",
+        tmp_path / "chains.yaml.shard-1.delta.yaml",
+    ]
+    for path, shard_index in zip(paths, claimed_shards):
+        write_delta_atomic(path, make_delta(
+            base,
+            [],
+            [],
+            provenance=_shard_delta_provenance(shard_index),
+        ))
+    profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
+    summary_path = tmp_path / "refusal.json"
+    original = working.read_bytes()
+
+    assert cli.main([
+        "corpus", "merge", *(str(path) for path in paths),
+        "--profile", str(profile), "--summary", str(summary_path),
+    ]) == 1
+
+    refusal = json.loads(summary_path.read_text())
+    duplicate = next(
+        item for item in refusal["refused"]
+        if item["rule"] == "duplicate_shard_identity"
+    )
+    assert duplicate["shard"] == 0
+    assert working.read_bytes() == original
+
+
+def test_corpus_merge_profile_replay_all_requires_every_embedded_shard(tmp_path):
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    base = empty_corpus()
+    write_corpus_atomic(working, base)
+    paths = [
+        tmp_path / "chains.yaml.shard-0.delta.yaml",
+        tmp_path / "chains.yaml.shard-2.delta.yaml",
+    ]
+    for path, shard_index in zip(paths, (0, 2)):
+        write_delta_atomic(path, make_delta(
+            base,
+            [],
+            [],
+            provenance=_shard_delta_provenance(shard_index),
+        ))
+    profile = _corpus_merge_profile(
+        tmp_path / "campaign.yaml", working, replay_shard="all"
+    )
+    summary_path = tmp_path / "refusal.json"
+    original = working.read_bytes()
+
+    assert cli.main([
+        "corpus", "merge", *(str(path) for path in paths),
+        "--profile", str(profile), "--summary", str(summary_path),
+    ]) == 1
+
+    refusal = json.loads(summary_path.read_text())
+    missing = next(
+        item for item in refusal["refused"]
+        if item["rule"] == "missing_replay_shard"
+    )
+    assert missing.get("missing_shards", [missing.get("shard")]) == [1]
+    assert working.read_bytes() == original
+
+
 def test_corpus_merge_profile_matches_explicit_publication_options(tmp_path):
     from tardigrade import cli
 
@@ -3147,8 +3568,12 @@ def test_corpus_merge_profile_matches_explicit_publication_options(tmp_path):
         tmp_path / "chains.yaml.shard-0.delta.yaml",
         tmp_path / "chains.yaml.shard-1.delta.yaml",
     ]
-    write_delta_atomic(deltas[0], make_delta(seeded, [], []))
-    write_delta_atomic(deltas[1], make_delta(seeded, [], [record]))
+    write_delta_atomic(deltas[0], make_delta(
+        seeded, [], [], provenance=_shard_delta_provenance(0)
+    ))
+    write_delta_atomic(deltas[1], make_delta(
+        seeded, [], [record], provenance=_shard_delta_provenance(1)
+    ))
 
     profile_working = tmp_path / "profile-working.yaml"
     explicit_working = tmp_path / "explicit-working.yaml"
@@ -3241,13 +3666,24 @@ def test_corpus_merge_profile_refuses_history_loss_before_joint_publication(
     }
     replay_delta = tmp_path / "chains.yaml.shard-1.delta.yaml"
     write_delta_atomic(
-        replay_delta, make_delta(base, [replay_row], [replay_record])
+        replay_delta,
+        make_delta(
+            base,
+            [replay_row],
+            [replay_record],
+            provenance=_shard_delta_provenance(1),
+        ),
     )
     new_keys = key_chain(function="new_finding", indices=(9,))
     exploration_delta = tmp_path / "chains.yaml.shard-0.delta.yaml"
     write_delta_atomic(
         exploration_delta,
-        make_delta(base, [row(new_keys, outcome="wrong_image")], []),
+        make_delta(
+            base,
+            [row(new_keys, outcome="wrong_image")],
+            [],
+            provenance=_shard_delta_provenance(0),
+        ),
     )
     profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
     summary = tmp_path / "publication.json"
@@ -3286,12 +3722,17 @@ def test_corpus_merge_profile_can_stage_output_without_touching_working(tmp_path
         "status": "exact", "observed_key": base["entries"][0]["keys"][0],
     }]
     replay["corpus_replay"]["resolutions"] = resolutions
-    write_delta_atomic(delta, make_delta(base, [replay], [{
-        "entry_id": base["entries"][0]["id"],
-        "status": "replayed",
-        "resolved_keys": base["entries"][0]["keys"],
-        "resolutions": resolutions,
-    }]))
+    write_delta_atomic(delta, make_delta(
+        base,
+        [replay],
+        [{
+            "entry_id": base["entries"][0]["id"],
+            "status": "replayed",
+            "resolved_keys": base["entries"][0]["keys"],
+            "resolutions": resolutions,
+        }],
+        provenance=_shard_delta_provenance(1),
+    ))
     profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
     original = working.read_bytes()
 
@@ -3324,14 +3765,18 @@ def test_corpus_merge_writes_summary_before_replacing_corpus(
     summary = tmp_path / "summary.json"
     delta = tmp_path / "chains.yaml.shard-1.delta.yaml"
     write_corpus_atomic(working, empty_corpus())
-    write_delta_atomic(delta, make_delta(empty_corpus(), [], []))
+    write_delta_atomic(delta, make_delta(
+        empty_corpus(), [], [], provenance=_shard_delta_provenance(1)
+    ))
     profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
     original = working.read_bytes()
 
-    def fail_write(_path, _corpus):
+    def fail_write(_path, _corpus, _snapshot):
         raise OSError("injected corpus replace failure")
 
-    monkeypatch.setattr(chain_corpus, "write_corpus_atomic", fail_write)
+    monkeypatch.setattr(
+        chain_corpus, "write_corpus_atomic_if_unchanged", fail_write
+    )
     with pytest.raises(SystemExit, match="2"):
         cli.main([
             "corpus", "merge", str(delta), "--profile", str(profile),
@@ -3350,7 +3795,9 @@ def test_corpus_merge_summary_failure_leaves_corpus_unchanged(tmp_path):
     summary_dir = tmp_path / "summary-directory"
     summary_dir.mkdir()
     write_corpus_atomic(working, empty_corpus())
-    write_delta_atomic(delta, make_delta(empty_corpus(), [], []))
+    write_delta_atomic(delta, make_delta(
+        empty_corpus(), [], [], provenance=_shard_delta_provenance(1)
+    ))
     profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
     original = working.read_bytes()
 
@@ -3375,7 +3822,9 @@ def test_corpus_merge_profile_places_new_relative_corpus_in_campaign_checkout(
         Path("results/new-chains.yaml"),
     )
     delta = tmp_path / "new-chains.yaml.shard-1.delta.yaml"
-    write_delta_atomic(delta, make_delta(empty_corpus(), [], []))
+    write_delta_atomic(delta, make_delta(
+        empty_corpus(), [], [], provenance=_shard_delta_provenance(1)
+    ))
     monkeypatch.chdir(tmp_path)
 
     assert not (checkout / "results/new-chains.yaml").exists()
@@ -3414,8 +3863,11 @@ def test_corpus_merge_profile_refuses_missing_replay_shard(tmp_path, capsys):
         tmp_path / "chains.yaml.shard-0.delta.yaml",
         tmp_path / "chains.yaml.shard-2.delta.yaml",
     ]
-    for delta in deltas:
-        write_delta_atomic(delta, make_delta(empty_corpus(), [], []))
+    for shard_index, delta in zip((0, 2), deltas):
+        write_delta_atomic(delta, make_delta(
+            empty_corpus(), [], [],
+            provenance=_shard_delta_provenance(shard_index),
+        ))
     profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
     original = working.read_bytes()
 
@@ -3425,9 +3877,10 @@ def test_corpus_merge_profile_refuses_missing_replay_shard(tmp_path, capsys):
     ]) == 1
 
     error = capsys.readouterr().err
-    assert "missing_replay_shard [shard-1]" in error
-    assert "missing corpus delta for replay shard 1" in error
-    assert json.loads(summary.read_text())["refused"][0]["shard"] == 1
+    assert "missing_replay_shard" in error
+    refusal = json.loads(summary.read_text())["refused"][0]
+    assert refusal["rule"] == "missing_replay_shard"
+    assert refusal.get("missing_shards", [refusal.get("shard")]) == [1]
     assert working.read_bytes() == original
 
 
@@ -3444,7 +3897,12 @@ def test_corpus_publish_refusal_prints_rule_entry_and_reason(tmp_path, capsys):
     delta = tmp_path / "one.delta.yaml"
     output = tmp_path / "output.yaml"
     write_corpus_atomic(working, base)
-    write_delta_atomic(delta, make_delta(base, [], [record]))
+    write_delta_atomic(delta, make_delta(
+        base,
+        [],
+        [record],
+        provenance=_shard_delta_provenance(0, shard_count=2),
+    ))
 
     assert cli.main([
         "corpus", "merge", str(delta), "--working", str(working),
@@ -3462,7 +3920,12 @@ def test_corpus_merge_command_reports_retired_entries_and_refusal(tmp_path, caps
 
     base, rows = size_limit_fixture()
     delta = tmp_path / "one.delta.yaml"
-    write_delta_atomic(delta, make_delta(base, rows, []))
+    write_delta_atomic(delta, make_delta(
+        base,
+        rows,
+        [],
+        provenance=_shard_delta_provenance(0, shard_count=2),
+    ))
     output = tmp_path / "chains.yaml"
     summary_path = tmp_path / "summary.json"
     command = ["corpus", "merge", str(delta), "--output", str(output)]

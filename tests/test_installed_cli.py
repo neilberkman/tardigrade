@@ -98,13 +98,34 @@ def test_dispatch_audit_uses_existing_audit_runtime_and_forwards_flags(cli, tmp_
 
 def test_dispatch_corpus_merge_writes_unsharded_format(cli, tmp_path):
     sys.path.insert(0, str(ROOT / "scripts"))
-    from chain_corpus import empty_corpus, make_delta, write_delta_atomic
+    from chain_corpus import (
+        delta_payload_sha256,
+        empty_corpus,
+        make_delta,
+        write_delta_atomic,
+    )
 
     base = empty_corpus()
     first = tmp_path / "one.delta.yaml"
     second = tmp_path / "two.delta.yaml"
-    write_delta_atomic(first, make_delta(base, [], []))
-    write_delta_atomic(second, make_delta(base, [], []))
+    deltas = []
+    for shard_index in range(2):
+        delta = make_delta(base, [], [], provenance={
+            "firmware_sha256": "a" * 64,
+            "campaign_sha256": "b" * 64,
+            "producer_run_id": str(shard_index) * 32,
+            "shard_index": shard_index,
+            "shard_count": 2,
+            "audit": {"status": "pending"},
+        })
+        delta["provenance"]["audit"] = {
+            "status": "passed",
+            "report_sha256": chr(ord("c") + shard_index) * 64,
+            "delta_sha256": delta_payload_sha256(delta),
+        }
+        deltas.append(delta)
+    write_delta_atomic(first, deltas[0])
+    write_delta_atomic(second, deltas[1])
     output = tmp_path / "chains.yaml"
 
     assert cli.main([

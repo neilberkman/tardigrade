@@ -259,7 +259,7 @@ latest firmware's positions.
 
 ## Shards and merge
 
-Every shard reads the same base corpus and writes `<corpus>.shard-N.delta.yaml`. `corpus.replay_shard` chooses the shard that performs live corpus replay, reports its classifications, and enforces the corpus failure policies. It defaults to `0`; an integer must be within `0..shard_count-1`. Shards that do not replay identify the selected index in `summary.chain_corpus.replay_shard`. Each shard explores its assigned states with an independent search budget and frontier, and a replaying shard puts both its replay evidence and exploration discoveries in its single delta.
+Every shard reads the same base corpus and writes `<corpus>.shard-N.delta.yaml`. At audit start the file is atomically replaced with a pending marker, so a failed or interrupted rerun cannot leave an older publishable delta behind. Later transitions compare and replace the exact prior marker owned by that run, so an older overlapping audit cannot revive evidence after a newer run claims the shard. The audit binds the completed delta to the effective campaign and firmware identities, then marks it passed only after the JSON report is durable and every enabled audit assertion passes. `corpus.replay_shard` chooses the shard that performs live corpus replay, reports its classifications, and enforces the corpus failure policies. It defaults to `0`; an integer must be within `0..shard_count-1`. Shards that do not replay identify the selected index in `summary.chain_corpus.replay_shard`. Each shard explores its assigned states with an independent search budget and frontier, and a replaying shard puts both its replay evidence and exploration discoveries in its single delta.
 
 Set `replay_shard: all` when every independently scheduled shard must check the corpus. Each shard then enforces the failure policy on its own result. When those reports are merged, `merge-state-search` includes one copy of each entry's classification and refuses the merge if the replaying shards disagree about any entry.
 
@@ -283,6 +283,20 @@ the corpus output is replaced, so a summary failure cannot modify the corpus. Th
 command also requires the selected replay shard's delta; `replay_shard: all`
 requires a delta from every configured shard. A missing delta is refused and
 names the missing shard.
+
+`corpus merge` requires completed audit provenance in every mode. Pending,
+failed, malformed, tampered, and legacy deltas are refused before any output
+corpus is replaced.
+All supplied deltas must identify the same firmware and effective campaign,
+use unique in-range shard indexes, agree on the shard count, and match the
+configured count and replay-shard assignment. A structured `--summary` is
+still written for these refusals.
+
+The passing-audit record covers a canonical digest of the complete delta, so
+editing its base, replay evidence, discoveries, or identities after audit
+completion invalidates it. In-place publication also compares the working
+corpus with the exact bytes loaded for validation under a publication lock. A
+concurrent change is refused instead of being overwritten.
 
 `--working` enables guarded publication: every delta must match the complete
 working corpus and list its replay entries. Pass each configured unresolved

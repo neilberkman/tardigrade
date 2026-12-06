@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import sys
@@ -77,12 +78,14 @@ from chain_corpus import (
     corpus_policy_failure,
     corpus_summary,
     corpus_text,
+    delta_payload_sha256,
     load_corpus,
     make_delta,
     replay_order,
     update_corpus,
     write_corpus_atomic,
     write_delta_atomic,
+    write_delta_atomic_if_unchanged,
 )
 from chain_corpus_command import build_chain_corpus_symbol_command
 from result_checks import annotate_result_checks
@@ -2488,10 +2491,142 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
         "CHAIN_CORPUS_FILE:" + str(envelope_path),
         "CHAIN_CORPUS_SYMBOL_COMMAND_B64:" + encoded_command,
     ])
-    return {
+    context = {
         "path": path, "base": corpus, "config": configured,
         "file_sha256": file_sha256, "input_sha256": input_sha256,
     }
+    if search.shard_count > 1 and not search.plan_only:
+        producer_run_id = secrets.token_hex(16)
+        provenance = {
+            # Effective identities are bound after calibration, immediately
+            # before the sweep. Zeros keep this early crash marker valid but
+            # unpublishable while avoiding artifact reads during setup.
+            "firmware_sha256": "0" * 64,
+            "campaign_sha256": "0" * 64,
+            "shard_index": search.shard_index,
+            "shard_count": search.shard_count,
+            "producer_run_id": producer_run_id,
+            "audit": {"status": "pending"},
+        }
+        delta_path = path.with_name(
+            path.name + ".shard-{}.delta.yaml".format(search.shard_index)
+        )
+        # Invalidate any successful delta left by an earlier run before this
+        # audit starts. A timeout or crash can then leave only an explicitly
+        # unpublishable pending delta behind.
+        pending = make_delta(
+            corpus,
+            [],
+            [],
+            getattr(profile.expect, "control_outcome", "success") or "success",
+            provenance=provenance,
+        )
+        context.update({
+            "delta": pending,
+            "delta_path": delta_path,
+            "provenance": provenance,
+            "producer_run_id": producer_run_id,
+            "delta_phase": "pending_claimed",
+        })
+        _write_owned_chain_corpus_delta(context, pending, claim=True)
+    return context
+
+
+def _write_owned_chain_corpus_delta(
+    context,
+    delta,
+    *,
+    claim=False,
+    expected_phases=(),
+    next_phase=None,
+):
+    """Atomically claim or advance one producer's shard delta."""
+    path = Path(context["delta_path"])
+    if expected_phases and context.get("delta_phase") not in expected_phases:
+        raise ValueError(
+            "invalid chain corpus delta transition from {!r}".format(
+                context.get("delta_phase")
+            )
+        )
+    if claim:
+        write_delta_atomic(path, delta)
+    else:
+        write_delta_atomic_if_unchanged(path, delta, context["delta"])
+    context["delta"] = delta
+    if next_phase is not None:
+        context["delta_phase"] = next_phase
+
+
+def _record_chain_corpus_delta_audit(context, report_path, status):
+    """Record a durable audit result on a shard delta."""
+    if context is None or context.get("delta_path") is None:
+        return
+    if status not in ("failed", "passed"):
+        raise ValueError("invalid chain corpus shard audit status {!r}".format(status))
+    delta = copy.deepcopy(context.get("delta"))
+    if not isinstance(delta, dict):
+        raise ValueError("chain corpus shard delta was not completed")
+    report_bytes = Path(report_path).read_bytes()
+    if status == "passed":
+        try:
+            report = json.loads(report_bytes)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("chain corpus shard audit report is not valid JSON") from exc
+        if not isinstance(report, dict) or not is_pass_verdict(report.get("verdict")):
+            raise ValueError(
+                "chain corpus shard audit report does not contain a passing verdict"
+            )
+    report_sha256 = hashlib.sha256(report_bytes).hexdigest()
+    provenance = copy.deepcopy(delta.get("provenance") or {})
+    provenance["audit"] = {
+        "status": status,
+        "report_sha256": report_sha256,
+    }
+    delta["provenance"] = provenance
+    if status == "passed":
+        provenance["audit"]["delta_sha256"] = delta_payload_sha256(delta)
+    expected_phases = (
+        ("completed_pending",)
+        if status == "failed"
+        else ("failed",)
+    )
+    _write_owned_chain_corpus_delta(
+        context,
+        delta,
+        expected_phases=expected_phases,
+        next_phase=status,
+    )
+
+
+def _bind_chain_corpus_delta_campaign(context, profile, shard_inputs):
+    """Bind a pending delta to the effective inputs shared by all shards."""
+    if context is None or context.get("delta_path") is None:
+        return
+    provenance = copy.deepcopy(context["provenance"])
+    provenance["firmware_sha256"] = shard_inputs["firmware_sha256"]
+    # Firmware is an independently reported identity. Keeping it out of the
+    # campaign digest lets a mixed-image refusal name the direct cause while
+    # the remaining effective audit inputs still have to agree.
+    campaign_inputs = {
+        key: value
+        for key, value in shard_inputs.items()
+        if key != "firmware_sha256"
+    }
+    provenance["campaign_sha256"] = json_digest(campaign_inputs)
+    pending = make_delta(
+        context["base"],
+        [],
+        [],
+        getattr(profile.expect, "control_outcome", "success") or "success",
+        provenance=provenance,
+    )
+    context["provenance"] = provenance
+    _write_owned_chain_corpus_delta(
+        context,
+        pending,
+        expected_phases=("pending_claimed",),
+        next_phase="campaign_bound",
+    )
 
 
 def _write_chain_corpus(context, corpus, saved_checkpoint):
@@ -2581,11 +2716,28 @@ def _finish_chain_corpus(context, profile, rows):
             "summary": summary,
         }, None
     if search.shard_count > 1:
-        delta = make_delta(base, rows, records, expected)
-        path = context["path"].with_name(
+        delta = make_delta(
+            base,
+            rows,
+            records,
+            expected,
+            provenance=context.get("provenance"),
+        )
+        path = context.get("delta_path") or context["path"].with_name(
             context["path"].name + ".shard-{}.delta.yaml".format(search.shard_index)
         )
-        write_delta_atomic(path, delta)
+        if context.get("delta_path") is None:
+            write_delta_atomic(path, delta)
+            context["delta"] = delta
+        else:
+            _write_owned_chain_corpus_delta(
+                context,
+                delta,
+                expected_phases=(
+                    "pending_claimed", "campaign_bound", "completed_pending"
+                ),
+                next_phase="completed_pending",
+            )
         replay_rows = [
             row for row in rows
             if isinstance(row.get("corpus_replay"), dict)
@@ -3597,6 +3749,9 @@ def _main_single() -> int:
             shard_inputs = _state_search_shard_inputs(
                 profile, repo_root, extra_robot_vars, effective_no_hash_bypass, previous,
             )
+            _bind_chain_corpus_delta_campaign(
+                chain_corpus_context, profile, shard_inputs
+            )
         if search_config.enabled:
             robot_vars = _state_search_checkpoint_vars(
                 profile, repo_root, args, robot_vars, previous,
@@ -4459,6 +4614,12 @@ def _main_single() -> int:
 
         attach_security_aggregate(payload)
         write_audit_report(args, payload, profile, repo_root)
+        # A durable report alone is not publishable evidence. Mark it failed
+        # until every assertion below has passed, then flip the same delta to
+        # passed immediately before the successful return.
+        _record_chain_corpus_delta_audit(
+            chain_corpus_context, args.output, "failed"
+        )
 
         # Print summary.
         print(
@@ -4504,8 +4665,16 @@ def _main_single() -> int:
 
         if _assert_expected_points_failed(args, [sweep_summary]):
             return EXIT_ASSERTION_FAILURE
-        if not is_pass_verdict(verdict) and not args.no_assert_verdict:
-            return EXIT_ASSERTION_FAILURE
+        if not is_pass_verdict(verdict):
+            if not args.no_assert_verdict:
+                return EXIT_ASSERTION_FAILURE
+            # Exit suppression does not turn failed audit evidence into a
+            # publishable shard delta.
+            return 0
+
+        _record_chain_corpus_delta_audit(
+            chain_corpus_context, args.output, "passed"
+        )
 
         return 0
 

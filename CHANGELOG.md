@@ -8,6 +8,12 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- Shard corpus deltas now carry passing-audit, campaign, firmware, and shard
+  identities. Corpus publication refuses interrupted, failed, legacy,
+  tampered, or cross-build delta sets atomically, and a rerun invalidates
+  stale completed evidence before starting. Overlapping shard runs cannot
+  revive an older producer's evidence, and in-place publication refuses a
+  concurrent working-corpus change instead of overwriting it.
 - Performance measurements can wrap a campaign or analyze an existing report,
   record host-visible wall time, CPU, peak process-tree RSS, boot work, and
   logical coverage, then enforce explicit fail-closed JSON budgets. Docker

@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import copy
 import errno
+import fcntl
+import hashlib
 import os
 import re
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Sequence
 
@@ -432,17 +435,35 @@ def _import_seeds(corpus: Mapping[str, Any], seeds: Sequence[Any]) -> Dict[str, 
     return normalize_corpus(corpus)
 
 
-def load_corpus(path: Path | str, seeds: Sequence[Any] = ()) -> Dict[str, Any]:
+def load_corpus_snapshot(
+    path: Path | str, seeds: Sequence[Any] = ()
+) -> tuple[Dict[str, Any], bytes | None]:
+    """Load a corpus and return the exact bytes used for guarded publication."""
     source = Path(path)
-    if source.exists():
-        try:
-            raw = yaml.safe_load(source.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError) as exc:
-            raise ChainCorpusError("cannot read chain corpus {}: {}".format(source, exc)) from exc
-        corpus = normalize_corpus(raw)
-    else:
+    try:
+        snapshot = source.read_bytes()
+    except FileNotFoundError:
+        snapshot = None
+    except OSError as exc:
+        raise ChainCorpusError(
+            "cannot read chain corpus {}: {}".format(source, exc)
+        ) from exc
+    if snapshot is None:
         corpus = empty_corpus()
-    return _import_seeds(corpus, seeds)
+    else:
+        try:
+            raw = yaml.safe_load(snapshot.decode("utf-8"))
+        except (UnicodeDecodeError, yaml.YAMLError) as exc:
+            raise ChainCorpusError(
+                "cannot read chain corpus {}: {}".format(source, exc)
+            ) from exc
+        corpus = normalize_corpus(raw)
+    return _import_seeds(corpus, seeds), snapshot
+
+
+def load_corpus(path: Path | str, seeds: Sequence[Any] = ()) -> Dict[str, Any]:
+    corpus, _ = load_corpus_snapshot(path, seeds)
+    return corpus
 
 
 def _plain(value: Any) -> Any:
@@ -461,10 +482,37 @@ def corpus_text(corpus: Mapping[str, Any]) -> str:
     )
 
 
-def write_corpus_atomic(path: Path | str, corpus: Mapping[str, Any]) -> None:
-    target = Path(path)
+def delta_text(delta: Mapping[str, Any]) -> str:
+    return yaml.safe_dump(
+        _plain(copy.deepcopy(dict(delta))), sort_keys=False,
+        default_flow_style=False, allow_unicode=False, width=1000,
+    )
+
+
+def delta_payload_sha256(delta: Mapping[str, Any]) -> str:
+    """Digest all delta semantics except the completion record itself."""
+    payload = copy.deepcopy(dict(delta))
+    provenance = payload.get("provenance")
+    if isinstance(provenance, Mapping):
+        provenance = dict(provenance)
+        provenance.pop("audit", None)
+        payload["provenance"] = provenance
+    return hashlib.sha256(canonical(_plain(payload)).encode("ascii")).hexdigest()
+
+
+@contextmanager
+def _target_lock(target: Path):
     target.parent.mkdir(parents=True, exist_ok=True)
-    text = corpus_text(corpus)
+    lock_path = target.with_name("." + target.name + ".lock")
+    with lock_path.open("a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _write_text_atomic_unlocked(target: Path, text: str) -> None:
     descriptor, temporary_name = tempfile.mkstemp(
         prefix="." + target.name + ".", suffix=".tmp", dir=str(target.parent)
     )
@@ -479,29 +527,67 @@ def write_corpus_atomic(path: Path | str, corpus: Mapping[str, Any]) -> None:
             os.unlink(temporary_name)
         except FileNotFoundError:
             pass
+
+
+def write_corpus_atomic(path: Path | str, corpus: Mapping[str, Any]) -> None:
+    target = Path(path)
+    with _target_lock(target):
+        _write_text_atomic_unlocked(target, corpus_text(corpus))
+
+
+def write_corpus_atomic_if_unchanged(
+    path: Path | str,
+    corpus: Mapping[str, Any],
+    expected_snapshot: bytes | None,
+) -> None:
+    """Replace a working corpus only while its loaded byte snapshot is current."""
+    target = Path(path)
+    with _target_lock(target):
+        try:
+            current = target.read_bytes()
+        except FileNotFoundError:
+            current = None
+        if current != expected_snapshot:
+            raise CorpusPublishRefused({
+                "status": "refused",
+                "added": [],
+                "retired": [],
+                "kept": [],
+                "refused": [{
+                    "rule": "working_corpus_changed",
+                    "reason": (
+                        "working corpus changed after it was loaded; "
+                        "rerun the publication against the current corpus"
+                    ),
+                }],
+            })
+        _write_text_atomic_unlocked(target, corpus_text(corpus))
 
 
 def write_delta_atomic(path: Path | str, delta: Mapping[str, Any]) -> None:
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    text = yaml.safe_dump(
-        _plain(copy.deepcopy(dict(delta))), sort_keys=False,
-        default_flow_style=False, allow_unicode=False, width=1000,
-    )
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix="." + target.name + ".", suffix=".tmp", dir=str(target.parent)
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary_name, target)
-    finally:
+    with _target_lock(target):
+        _write_text_atomic_unlocked(target, delta_text(delta))
+
+
+def write_delta_atomic_if_unchanged(
+    path: Path | str,
+    delta: Mapping[str, Any],
+    expected_delta: Mapping[str, Any],
+) -> None:
+    """Advance a shard delta only if this run still owns the on-disk file."""
+    target = Path(path)
+    expected = delta_text(expected_delta).encode("utf-8")
+    with _target_lock(target):
         try:
-            os.unlink(temporary_name)
+            current = target.read_bytes()
         except FileNotFoundError:
-            pass
+            current = None
+        if current != expected:
+            raise ChainCorpusError(
+                "chain corpus shard delta was superseded by another run"
+            )
+        _write_text_atomic_unlocked(target, delta_text(delta))
 
 
 def replay_order(entries: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
@@ -1250,8 +1336,13 @@ def corpus_policy_failure(
     return ", ".join(item["reason"] for item in refusals) or None
 
 
-def make_delta(base: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
-               replay_records: Sequence[Mapping[str, Any]], expected_outcome: str = "success") -> Dict[str, Any]:
+def make_delta(
+    base: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    replay_records: Sequence[Mapping[str, Any]],
+    expected_outcome: str = "success",
+    provenance: Mapping[str, Any] | None = None,
+) -> Dict[str, Any]:
     delta = {
         "delta_schema_version": DELTA_SCHEMA_VERSION,
         "base": normalize_corpus(dict(base)),
@@ -1259,6 +1350,8 @@ def make_delta(base: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         "replay_records": copy.deepcopy(list(replay_records)),
         "rows": copy.deepcopy([row for row in rows if row.get("recovery_state_search")]),
     }
+    if provenance is not None:
+        delta["provenance"] = copy.deepcopy(dict(provenance))
     _validate_delta_schema([delta])
     return delta
 
@@ -1281,6 +1374,10 @@ def _validate_delta_schema(deltas: Sequence[Mapping[str, Any]]) -> None:
         if not isinstance(rows, (list, tuple)):
             raise ChainCorpusError(
                 "chain corpus delta {} rows must be a list".format(index)
+            )
+        if "provenance" in delta and not isinstance(delta.get("provenance"), Mapping):
+            raise ChainCorpusError(
+                "chain corpus delta {} provenance must be a mapping".format(index)
             )
         for row in rows:
             if not isinstance(row, Mapping):
@@ -1308,6 +1405,197 @@ def _validate_delta_schema(deltas: Sequence[Mapping[str, Any]]) -> None:
                     "chain corpus delta {} has non-list "
                     "corpus_replay.resolutions".format(index)
                 )
+
+
+def _delta_provenance_refusals(
+    deltas: Sequence[Mapping[str, Any]],
+    *,
+    required: bool = False,
+    expected_shard_count: int | None = None,
+    expected_replay_shard: int | str | None = None,
+) -> List[Dict[str, Any]]:
+    """Return fail-closed audit and firmware provenance refusals."""
+    refusals: List[Dict[str, Any]] = []
+    images: Dict[str, List[int]] = {}
+    campaigns: Dict[str, List[int]] = {}
+    shards: Dict[int, List[int]] = {}
+    shard_counts: Dict[int, List[int]] = {}
+    hex_digest = re.compile(r"^[0-9a-f]{64}$")
+    for index, delta in enumerate(deltas):
+        provenance = delta.get("provenance")
+        if not isinstance(provenance, Mapping):
+            if required:
+                refusals.append({
+                    "rule": "delta_provenance_missing",
+                    "delta": index,
+                    "reason": "shard delta has no audit or firmware provenance",
+                })
+            continue
+
+        firmware_sha256 = provenance.get("firmware_sha256")
+        if not isinstance(firmware_sha256, str) or not hex_digest.fullmatch(
+            firmware_sha256
+        ):
+            refusals.append({
+                "rule": "firmware_identity_missing",
+                "delta": index,
+                "reason": "shard delta has no valid firmware image identity",
+            })
+        else:
+            images.setdefault(firmware_sha256, []).append(index)
+
+        campaign_sha256 = provenance.get("campaign_sha256")
+        if not isinstance(campaign_sha256, str) or not hex_digest.fullmatch(
+            campaign_sha256
+        ):
+            refusals.append({
+                "rule": "campaign_identity_missing",
+                "delta": index,
+                "reason": "shard delta has no valid audit campaign identity",
+            })
+        else:
+            campaigns.setdefault(campaign_sha256, []).append(index)
+
+        audit = provenance.get("audit")
+        status = audit.get("status") if isinstance(audit, Mapping) else None
+        if status != "passed":
+            rule = "audit_failed" if status == "failed" else "audit_incomplete"
+            refusals.append({
+                "rule": rule,
+                "delta": index,
+                "audit_status": status,
+                "reason": (
+                    "shard audit failed"
+                    if status == "failed"
+                    else "shard audit did not complete and pass"
+                ),
+            })
+        else:
+            report_sha256 = audit.get("report_sha256")
+            if not isinstance(report_sha256, str) or not hex_digest.fullmatch(
+                report_sha256
+            ):
+                refusals.append({
+                    "rule": "audit_report_identity_missing",
+                    "delta": index,
+                    "reason": "passing shard audit has no valid report identity",
+                })
+            delta_sha256 = audit.get("delta_sha256")
+            if not isinstance(delta_sha256, str) or not hex_digest.fullmatch(
+                delta_sha256
+            ):
+                refusals.append({
+                    "rule": "audit_delta_identity_missing",
+                    "delta": index,
+                    "reason": "passing shard audit has no valid delta identity",
+                })
+            elif delta_sha256 != delta_payload_sha256(delta):
+                refusals.append({
+                    "rule": "delta_payload_mismatch",
+                    "delta": index,
+                    "reason": (
+                        "shard delta contents do not match the completed audit"
+                    ),
+                })
+
+        shard_index = provenance.get("shard_index")
+        shard_count = provenance.get("shard_count")
+        if (
+            not isinstance(shard_index, int)
+            or isinstance(shard_index, bool)
+            or not isinstance(shard_count, int)
+            or isinstance(shard_count, bool)
+            or shard_count < 2
+            or shard_index < 0
+            or shard_index >= shard_count
+        ):
+            refusals.append({
+                "rule": "shard_identity_invalid",
+                "delta": index,
+                "reason": "shard delta has an invalid shard index or count",
+            })
+        else:
+            shards.setdefault(shard_index, []).append(index)
+            shard_counts.setdefault(shard_count, []).append(index)
+            if expected_shard_count is not None and shard_count != int(
+                expected_shard_count
+            ):
+                refusals.append({
+                    "rule": "shard_count_mismatch",
+                    "delta": index,
+                    "shard": shard_index,
+                    "expected_shard_count": int(expected_shard_count),
+                    "observed_shard_count": shard_count,
+                    "reason": "shard delta count disagrees with the profile",
+                })
+
+    if len(images) > 1:
+        refusals.append({
+            "rule": "incompatible_firmware",
+            "firmware_sha256": sorted(images),
+            "deltas": sorted(index for members in images.values() for index in members),
+            "reason": "shard deltas were produced by different firmware images",
+        })
+    if len(campaigns) > 1:
+        refusals.append({
+            "rule": "incompatible_campaign",
+            "campaign_sha256": sorted(campaigns),
+            "deltas": sorted(
+                index for members in campaigns.values() for index in members
+            ),
+            "reason": "shard deltas were produced by different audit campaigns",
+        })
+    if len(shard_counts) > 1:
+        refusals.append({
+            "rule": "incompatible_shard_count",
+            "shard_counts": sorted(shard_counts),
+            "reason": "shard deltas disagree on the campaign shard count",
+        })
+    for shard_index, indexes in sorted(shards.items()):
+        if len(indexes) > 1:
+            refusals.append({
+                "rule": "duplicate_shard_identity",
+                "shard": shard_index,
+                "deltas": indexes,
+                "reason": "more than one delta claims the same shard index",
+            })
+    shard_identity_usable = not any(
+        item["rule"] in ("delta_provenance_missing", "shard_identity_invalid")
+        for item in refusals
+    )
+    if expected_replay_shard is not None and shard_identity_usable:
+        required_shards = (
+            set(range(int(expected_shard_count or 0)))
+            if expected_replay_shard == "all"
+            else {int(expected_replay_shard)}
+        )
+        missing = sorted(required_shards - set(shards))
+        for missing_shard in missing:
+            refusals.append({
+                "rule": "missing_replay_shard",
+                "shard": missing_shard,
+                "reason": "missing corpus delta for replay shard {}".format(
+                    missing_shard
+                ),
+            })
+    return refusals
+
+
+def delta_provenance_refusals(
+    deltas: Sequence[Mapping[str, Any]],
+    *,
+    required: bool = False,
+    expected_shard_count: int | None = None,
+    expected_replay_shard: int | str | None = None,
+) -> List[Dict[str, Any]]:
+    """Validate publishable shard identity without mutating corpus state."""
+    _validate_delta_schema(deltas)
+    return _delta_provenance_refusals(
+        deltas,
+        required=required,
+        expected_shard_count=expected_shard_count,
+        expected_replay_shard=expected_replay_shard,
+    )
 
 
 def _selected_replay_records(
@@ -1410,9 +1698,35 @@ def _merge_deltas_with_records(
     )
 
 
-def merge_deltas(deltas: Sequence[Mapping[str, Any]], *, retain_not_found_runs: int = 3,
-                 max_entries: int = 1000) -> tuple[Dict[str, Any], Dict[str, Any]]:
+def merge_deltas(
+    deltas: Sequence[Mapping[str, Any]],
+    *,
+    retain_not_found_runs: int = 3,
+    max_entries: int = 1000,
+    require_provenance: bool = False,
+    expected_shard_count: int | None = None,
+    expected_replay_shard: int | str | None = None,
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
     _validate_delta_schema(deltas)
+    refusals = _delta_provenance_refusals(
+        deltas,
+        required=require_provenance,
+        expected_shard_count=expected_shard_count,
+        expected_replay_shard=expected_replay_shard,
+    )
+    if refusals:
+        base = (
+            normalize_corpus(dict(deltas[0].get("base") or {}))
+            if deltas
+            else empty_corpus()
+        )
+        raise CorpusPublishRefused({
+            "status": "refused",
+            "added": [],
+            "retired": [],
+            "kept": [entry["id"] for entry in base["entries"]],
+            "refused": refusals,
+        })
     return _merge_deltas_with_records(
         deltas,
         _selected_replay_records(deltas),
@@ -1699,11 +2013,19 @@ def publish_deltas(
     retain_not_found_runs: int = 3,
     max_entries: int = 1000,
     policy: Mapping[str, Any] | None = None,
+    require_provenance: bool = False,
+    expected_shard_count: int | None = None,
+    expected_replay_shard: int | str | None = None,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """Merge shard deltas after enforcing working-corpus history invariants."""
     _validate_delta_schema(deltas)
     base = _import_seeds(working, seeds)
-    refusals: List[Dict[str, Any]] = []
+    refusals = _delta_provenance_refusals(
+        deltas,
+        required=require_provenance,
+        expected_shard_count=expected_shard_count,
+        expected_replay_shard=expected_replay_shard,
+    )
     for index, delta in enumerate(deltas):
         delta_base = normalize_corpus(dict(delta.get("base") or {}))
         if canonical(delta_base) != canonical(base):
