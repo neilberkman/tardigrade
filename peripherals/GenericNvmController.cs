@@ -8,6 +8,7 @@ using System.Linq;
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Peripherals;
 using Antmicro.Renode.Peripherals.Bus;
+using Antmicro.Renode.Peripherals.CPU;
 using Antmicro.Renode.Peripherals.Miscellaneous;
 
 namespace Antmicro.Renode.Peripherals.Memory
@@ -510,6 +511,25 @@ namespace Antmicro.Renode.Peripherals.Memory
         {
             get { return Nvm != null ? Nvm.ReadFaultTotalReads : 0UL; }
             set { if(Nvm != null) { Nvm.ReadFaultTotalReads = value; } }
+        }
+
+        public PersistentReadObserver ReadObserver => Nvm != null ? Nvm.ReadObserver : null;
+
+        public void BeginFirstReadObservation(ICPU cpu = null)
+        {
+            if(Nvm != null)
+            {
+                if(Nvm.ProgramAddressBase == 0UL && NvmBaseAddress > 0)
+                {
+                    Nvm.ProgramAddressBase = (ulong)NvmBaseAddress;
+                }
+                Nvm.BeginFirstReadObservation(cpu);
+            }
+        }
+
+        public void StopFirstReadObservation()
+        {
+            Nvm?.StopFirstReadObservation();
         }
 
         private void ExecuteIfWriteCommand()

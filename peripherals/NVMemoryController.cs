@@ -96,6 +96,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 LogOutOfRangeRead(offset, 1);
                 return 0xFF;
             }
+            ObserveCpuRead(offset, 1);
             CheckUncorrectableCpuRead(offset, 1);
             var value = storage[offset];
             return (byte)ApplyReadFault(offset, 1, value);
@@ -112,6 +113,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 LogOutOfRangeRead(offset, 2);
                 return 0xFFFF;
             }
+            ObserveCpuRead(offset, 2);
             CheckUncorrectableCpuRead(offset, 2);
             var value = (ushort)(storage[offset]
                 | (storage[offset + 1] << 8));
@@ -129,6 +131,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 LogOutOfRangeRead(offset, 4);
                 return 0xFFFFFFFF;
             }
+            ObserveCpuRead(offset, 4);
             CheckUncorrectableCpuRead(offset, 4);
             var value = (uint)(storage[offset]
                 | (storage[offset + 1] << 8)
@@ -148,6 +151,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 LogOutOfRangeRead(offset, 8);
                 return 0xFFFFFFFFFFFFFFFFUL;
             }
+            ObserveCpuRead(offset, 8);
             CheckUncorrectableCpuRead(offset, 8);
             var lo = (uint)(storage[offset]
                 | (storage[offset + 1] << 8)
@@ -213,6 +217,10 @@ namespace Antmicro.Renode.Peripherals.Memory
             {
                 LogOutOfRangeRead(offset, count);
                 return CreateErasedBytes(Math.Max(0, count));
+            }
+            if(count > 0 && readObserver.Enabled && !readObserver.Observed)
+            {
+                ObserveCpuRead(offset, count, "read", context);
             }
             var result = new byte[count];
             Array.Copy(storage, offset, result, 0, count);
@@ -2040,6 +2048,106 @@ namespace Antmicro.Renode.Peripherals.Memory
         public RecoveryTraceTimes TraceTimes => AliasTarget != null ? AliasTarget.TraceTimes : traceTimes;
         private readonly RecoveryTraceTimes traceTimes = new RecoveryTraceTimes();
 
+        public PersistentReadObserver ReadObserver => AliasTarget != null ? AliasTarget.ReadObserver : readObserver;
+        private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+        private ulong cachedObservedBaseAddress;
+        private bool cachedObservedBaseResolved;
+
+        public void BeginFirstReadObservation(ICPU cpu = null)
+        {
+            if(AliasTarget != null)
+            {
+                AliasTarget.BeginFirstReadObservation(cpu);
+                return;
+            }
+            ResolveObservedBaseAddress();
+            readObserver.Begin(machine);
+            readObserver.CaptureStartInstructions(cpu);
+            if(cpu != null && cachedObservedBaseResolved)
+            {
+                PersistentReadObserver.TryRecordXipAtPc(readObserver, cpu, (long)cachedObservedBaseAddress, size);
+            }
+        }
+
+        public void StopFirstReadObservation()
+        {
+            if(AliasTarget != null)
+            {
+                AliasTarget.StopFirstReadObservation();
+                return;
+            }
+            readObserver.Stop();
+        }
+
+        private void ResolveObservedBaseAddress()
+        {
+            if(programAddressBase != 0)
+            {
+                cachedObservedBaseAddress = programAddressBase;
+                cachedObservedBaseResolved = true;
+                return;
+            }
+            cachedObservedBaseAddress = 0;
+            cachedObservedBaseResolved = false;
+            if(machine == null)
+            {
+                return;
+            }
+            try
+            {
+                var bus = machine.GetSystemBus(this);
+                if(bus == null)
+                {
+                    return;
+                }
+                foreach(var reg in bus.GetRegistrationPoints(this))
+                {
+                    cachedObservedBaseAddress = reg.Range.StartAddress;
+                    cachedObservedBaseResolved = true;
+                    break;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void ObserveCpuRead(long offset, int accessSize, string operation = "read", IPeripheral context = null)
+        {
+            if(!readObserver.Enabled || readObserver.Observed || machine == null || accessSize <= 0)
+            {
+                return;
+            }
+            ICPU cpu = context as ICPU;
+            if(cpu == null)
+            {
+                IBusController bus = null;
+                try
+                {
+                    bus = machine.GetSystemBus(this);
+                }
+                catch
+                {
+                    return;
+                }
+                if(bus == null || !bus.TryGetCurrentCPU(out cpu) || cpu == null)
+                {
+                    return;
+                }
+            }
+            ulong pc = 0;
+            try
+            {
+                pc = cpu.PC.RawValue;
+            }
+            catch
+            {
+            }
+            var baseAddr = programAddressBase != 0 ? programAddressBase : cachedObservedBaseAddress;
+            var busAddr = baseAddr + (ulong)offset;
+            readObserver.Record(offset, busAddr, accessSize, pc, operation, cpu);
+        }
+
         private void RecordProgramTrace(ulong index, long offset, byte[] intended,
                                         byte[] preProgram, byte[] postProgram, bool faulted, ulong pc = 0)
         {
@@ -3053,6 +3161,25 @@ namespace Antmicro.Renode.Peripherals
         {
             get { return Nvm != null ? Nvm.ReadFaultTotalReads : 0UL; }
             set { if(Nvm != null) { Nvm.ReadFaultTotalReads = value; } }
+        }
+
+        public PersistentReadObserver ReadObserver => Nvm != null ? Nvm.ReadObserver : null;
+
+        public void BeginFirstReadObservation(ICPU cpu = null)
+        {
+            if(Nvm != null)
+            {
+                if(Nvm.ProgramAddressBase == 0UL && NvmBaseAddress > 0)
+                {
+                    Nvm.ProgramAddressBase = (ulong)NvmBaseAddress;
+                }
+                Nvm.BeginFirstReadObservation(cpu);
+            }
+        }
+
+        public void StopFirstReadObservation()
+        {
+            Nvm?.StopFirstReadObservation();
         }
 
         private void DefineRegisters()

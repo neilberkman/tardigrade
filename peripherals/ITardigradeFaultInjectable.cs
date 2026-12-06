@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Text;
 using Antmicro.Renode.Peripherals;
 using Antmicro.Renode.Core;
+using Antmicro.Renode.Logging.Profiling;
 using Antmicro.Renode.Peripherals.Bus;
 using Antmicro.Renode.Peripherals.CPU;
 
@@ -202,6 +203,237 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private double startUs;
         private readonly Dictionary<ulong, double> writes = new Dictionary<ulong, double>();
         private readonly Dictionary<ulong, double> erases = new Dictionary<ulong, double>();
+    }
+
+    // Observes the first CPU read of persistent memory during a boot.
+    // Wall-clock time accumulates only while inside emulation RunFor slices
+    // (via EnterRunFor / ExitRunFor) so inter-slice harness polling overhead
+    // is never double-counted in pre-first-read time.
+    public sealed class PersistentReadObserver
+    {
+        public bool Enabled { get; private set; }
+        public bool Observed { get; private set; }
+        public double WallMicroseconds { get; private set; }
+        public double VirtualMicroseconds { get; private set; }
+        public ulong Address { get; private set; }
+        public long Offset { get; private set; } = -1;
+        public int Width { get; private set; }
+        public ulong PC { get; private set; }
+        public string Operation { get; private set; } = string.Empty;
+        public ulong Instructions { get; private set; }
+
+        public void Begin(Core.IMachine owner)
+        {
+            machine = owner;
+            Enabled = true;
+            Observed = false;
+            WallMicroseconds = 0.0;
+            VirtualMicroseconds = 0.0;
+            Address = 0;
+            Offset = -1;
+            Width = 0;
+            PC = 0;
+            Operation = string.Empty;
+            Instructions = 0;
+            startVirtualUs = owner != null
+                ? owner.LocalTimeSource.ElapsedVirtualTime.TotalMicroseconds
+                : 0.0;
+            accumulatedTicks = 0;
+            inRunFor = false;
+            runForStartTicks = 0;
+            startInstructionsValid = false;
+            startInstructions = 0;
+        }
+
+        public void Stop()
+        {
+            ExitRunFor();
+            Enabled = false;
+            machine = null;
+        }
+
+        public void EnterRunFor()
+        {
+            if(!Enabled || Observed || inRunFor)
+            {
+                return;
+            }
+            inRunFor = true;
+            runForStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+
+        public void ExitRunFor()
+        {
+            if(!inRunFor)
+            {
+                return;
+            }
+            if(Enabled && !Observed)
+            {
+                var elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - runForStartTicks;
+                if(elapsed > 0)
+                {
+                    accumulatedTicks += elapsed;
+                }
+            }
+            inRunFor = false;
+            runForStartTicks = 0;
+        }
+
+        public void CaptureStartInstructions(ICPU cpu)
+        {
+            ulong executed;
+            if(TryReadExecutedInstructions(cpu, out executed))
+            {
+                startInstructions = executed;
+                startInstructionsValid = true;
+            }
+            else
+            {
+                startInstructions = 0;
+                startInstructionsValid = false;
+            }
+        }
+
+        public bool Record(long offset, ulong busAddress, int width, ulong pc, string operation, ICPU cpu = null)
+        {
+            if(!Enabled || Observed)
+            {
+                return false;
+            }
+            long totalTicks = accumulatedTicks;
+            if(inRunFor)
+            {
+                var currentTicks = System.Diagnostics.Stopwatch.GetTimestamp() - runForStartTicks;
+                if(currentTicks > 0)
+                {
+                    totalTicks += currentTicks;
+                }
+            }
+            Observed = true;
+            WallMicroseconds = (totalTicks * 1000000.0) / System.Diagnostics.Stopwatch.Frequency;
+            if(machine != null)
+            {
+                var deltaUs = machine.LocalTimeSource.ElapsedVirtualTime.TotalMicroseconds - startVirtualUs;
+                VirtualMicroseconds = deltaUs > 0.0 ? deltaUs : 0.0;
+            }
+            Offset = offset;
+            Address = busAddress;
+            Width = width;
+            PC = pc;
+            Operation = string.IsNullOrEmpty(operation) ? "read" : operation;
+            ulong executed;
+            if(TryReadExecutedInstructions(cpu, out executed))
+            {
+                Instructions = (startInstructionsValid && executed >= startInstructions)
+                    ? (executed - startInstructions)
+                    : executed;
+            }
+            else
+            {
+                Instructions = 0;
+            }
+            return true;
+        }
+
+        public static bool TryRecordXipAtPc(PersistentReadObserver observer, ICPU cpu, long baseAddress, long size)
+        {
+            if(observer == null || !observer.Enabled || observer.Observed || cpu == null || size <= 0)
+            {
+                return false;
+            }
+            ulong pc;
+            try
+            {
+                pc = cpu.PC.RawValue;
+            }
+            catch
+            {
+                return false;
+            }
+            if(baseAddress < 0)
+            {
+                return false;
+            }
+            var start = (ulong)baseAddress;
+            var end = start + (ulong)size;
+            if(pc >= start && pc < end)
+            {
+                return observer.Record((long)(pc - start), pc, 2, pc, "insn_fetch", cpu);
+            }
+            return false;
+        }
+
+        public static bool TryRecordMemoryAccessRead(
+            PersistentReadObserver observer, Core.IMachine machine, IBusPeripheral owner,
+            MemoryOperation operation, ulong pc, long offset, ulong busAddress, uint width)
+        {
+            if(observer == null || !observer.Enabled || observer.Observed)
+            {
+                return false;
+            }
+            if(operation != MemoryOperation.MemoryRead
+               && operation != MemoryOperation.MemoryIORead
+               && operation != MemoryOperation.InsnFetch)
+            {
+                return false;
+            }
+            var accessWidth = Math.Max(1, (int)Math.Min(width == 0 ? 1u : width, (uint)sizeof(ulong)));
+            var opName = operation == MemoryOperation.InsnFetch ? "insn_fetch" : "read";
+            ICPU cpu = null;
+            if(machine != null && owner != null)
+            {
+                try
+                {
+                    var bus = machine.GetSystemBus(owner);
+                    if(bus != null)
+                    {
+                        bus.TryGetCurrentCPU(out cpu);
+                    }
+                }
+                catch
+                {
+                    cpu = null;
+                }
+            }
+            return observer.Record(offset, busAddress, accessWidth, pc, opName, cpu);
+        }
+
+        private static bool TryReadExecutedInstructions(ICPU cpu, out ulong executed)
+        {
+            executed = 0;
+            if(cpu == null)
+            {
+                return false;
+            }
+            try
+            {
+                var prop = cpu.GetType().GetProperty("ExecutedInstructions");
+                if(prop == null)
+                {
+                    return false;
+                }
+                var val = prop.GetValue(cpu, null);
+                if(val == null)
+                {
+                    return false;
+                }
+                executed = Convert.ToUInt64(val);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private Core.IMachine machine;
+        private double startVirtualUs;
+        private long accumulatedTicks;
+        private bool inRunFor;
+        private long runForStartTicks;
+        private bool startInstructionsValid;
+        private ulong startInstructions;
     }
 
     public interface ITardigradeFaultInjectable

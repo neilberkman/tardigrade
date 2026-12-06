@@ -53,6 +53,7 @@ using Antmicro.Renode.Exceptions;
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Peripherals;
 using Antmicro.Renode.Peripherals.Bus;
+using Antmicro.Renode.Peripherals.CPU;
 using Antmicro.Renode.Peripherals.Memory;
 using Antmicro.Renode.Peripherals.Miscellaneous;
 using Antmicro.Renode.Time;
@@ -450,11 +451,49 @@ namespace Antmicro.Renode.Peripherals.I2C
             byte[] result = new byte[count];
             for(int i = 0; i < count; i++)
             {
+                ObserveI2cRead(currentAddress);
                 result[i] = ReadStorageByteWithFault(currentAddress);
                 currentAddress = NormalizeAddress(currentAddress + 1);
                 SequentialReadByteCount++;
             }
             return result;
+        }
+
+        public PersistentReadObserver ReadObserver => readObserver;
+        private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+
+        public void BeginFirstReadObservation(ICPU cpu = null)
+        {
+            readObserver.Begin(machine);
+            readObserver.CaptureStartInstructions(cpu);
+        }
+
+        public void StopFirstReadObservation()
+        {
+            readObserver.Stop();
+        }
+
+        private void ObserveI2cRead(long devOff)
+        {
+            if(!readObserver.Enabled || readObserver.Observed || machine == null)
+            {
+                return;
+            }
+            ICPU cpu = null;
+            ulong pc = 0;
+            try
+            {
+                var bus = machine.SystemBus;
+                if(bus != null && bus.TryGetCurrentCPU(out cpu) && cpu != null)
+                {
+                    pc = cpu.PC.RawValue;
+                }
+            }
+            catch
+            {
+            }
+            var busAddr = (ulong)(FlashBaseAddress + devOff);
+            readObserver.Record(devOff, busAddr, 1, pc, "i2c_read", cpu);
         }
 
         public void FinishTransmission()

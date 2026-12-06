@@ -850,10 +850,47 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             UpdateMemoryHooks();
         }
 
+        public PersistentReadObserver ReadObserver => readObserver;
+        private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+
+        public void BeginFirstReadObservation(ICPU cpu = null)
+        {
+            readObserver.Begin(machine);
+            readObserver.CaptureStartInstructions(cpu);
+            if(cpu != null && PersistentReadObserver.TryRecordXipAtPc(readObserver, cpu, FlashBaseAddress, FlashSize))
+            {
+                return;
+            }
+            UpdateMemoryHooks();
+        }
+
+        public void StopFirstReadObservation()
+        {
+            readObserver.Stop();
+            UpdateMemoryHooks();
+        }
+
         private void OnCpuMemoryAccess(ulong pc, MemoryOperation operation,
                                        ulong virtualAddress, ulong physicalAddress,
                                        uint width, ulong value)
         {
+            if(readObserver.Enabled && !readObserver.Observed
+               && (operation == MemoryOperation.MemoryRead
+                   || operation == MemoryOperation.MemoryIORead
+                   || operation == MemoryOperation.InsnFetch))
+            {
+                long rOff;
+                if(TryResolveFlashOffset(virtualAddress, out rOff)
+                   && PersistentReadObserver.TryRecordMemoryAccessRead(
+                       readObserver, machine, this, operation, pc, rOff, (ulong)(FlashBaseAddress + rOff), width))
+                {
+                    if(!NeedsMemoryAccessHook)
+                    {
+                        UpdateMemoryHooks();
+                    }
+                }
+                return;
+            }
             if((operation != MemoryOperation.MemoryWrite && operation != MemoryOperation.MemoryIOWrite)
                || width == 0 || flash == null)
             {
@@ -1163,6 +1200,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private bool NeedsMemoryAccessHook =>
             (cr & CrLockBit) == 0
+            || (readObserver.Enabled && !readObserver.Observed)
             || (!passthroughMode && (writePowerLossLatched || tracker.EraseFaultFired));
 
         private void OnTrackingStart(ICpuSupportingGdb cpu, ulong address)

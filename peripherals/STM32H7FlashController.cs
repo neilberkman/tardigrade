@@ -371,8 +371,48 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             return 0UL;
         }
 
-        private void OnMemoryProgramWrite(ulong pc, MemoryOperation operation, ulong __, ulong physicalAddress, uint width, ulong value)
+        public PersistentReadObserver ReadObserver => readObserver;
+        private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
+
+        public void BeginFirstReadObservation(ICPU cpu = null)
         {
+            readObserver.Begin(machine);
+            readObserver.CaptureStartInstructions(cpu);
+            if(cpu != null && PersistentReadObserver.TryRecordXipAtPc(readObserver, cpu, FlashBaseAddress, FlashSize))
+            {
+                return;
+            }
+            UpdateMemoryProgramHooks(banks.Any(bank => bank.WriteEnabled));
+        }
+
+        public void StopFirstReadObservation()
+        {
+            readObserver.Stop();
+            UpdateMemoryProgramHooks(banks.Any(bank => bank.WriteEnabled));
+        }
+
+        private void OnMemoryProgramWrite(ulong pc, MemoryOperation operation, ulong virtualAddress, ulong physicalAddress, uint width, ulong value)
+        {
+            if(readObserver.Enabled && !readObserver.Observed && FlashSize > 0
+               && (operation == MemoryOperation.MemoryRead
+                   || operation == MemoryOperation.MemoryIORead
+                   || operation == MemoryOperation.InsnFetch))
+            {
+                var rAddr = (long)virtualAddress;
+                if(rAddr >= FlashBaseAddress && rAddr < FlashBaseAddress + FlashSize)
+                {
+                    var rOff = rAddr - FlashBaseAddress;
+                    if(PersistentReadObserver.TryRecordMemoryAccessRead(
+                           readObserver, machine, this, operation, pc, rOff, (ulong)rAddr, width))
+                    {
+                        if(!banks.Any(bank => bank.WriteEnabled) && timing == FlashTiming.Off)
+                        {
+                            UpdateMemoryProgramHooks(false);
+                        }
+                    }
+                }
+                return;
+            }
             if(operation != MemoryOperation.MemoryWrite)
             {
                 return;
@@ -399,7 +439,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void UpdateMemoryProgramHooks(bool enabled)
         {
-            enabled |= timing != FlashTiming.Off;
+            enabled |= timing != FlashTiming.Off || (readObserver.Enabled && !readObserver.Observed);
             if(memoryProgramHooksInstalled == enabled)
             {
                 return;

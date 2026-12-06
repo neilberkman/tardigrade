@@ -377,3 +377,72 @@ OTP OOB Write Is Dropped
     Execute Command    otp WriteDoubleWord 0x100 0x12345678
     ${word}=           Execute Command    otp ReadDoubleWord 0x100
     Should Be Equal As Numbers    ${word}    0xFFFFFFFF
+
+NVMemory First Persistent Read Observer Ignores Tooling And Captures CPU Read
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/NVMemoryController.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${CURDIR}/../platforms/cortex_m0_mram.repl
+    Execute Command    mram ProgramAddressBase 0x10100000
+    Execute Command    sysbus WriteDoubleWord 0x10100004 0xCAFEBABE
+    # Begin observation while CPU is still in boot ROM (0x10000040), outside MRAM (0x10100000).
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x10000000, 0x20002000); b.WriteDoubleWord(0x10000004, 0x10000041); b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x10000041)"
+    # ROM program: countdown loop in r2 (movs r2,#255; lsls r2,r2,#9 -> 130560 iters; subs r2,#1; bne -4), then ldr r0,[pc,#4] (0x10100004), ldr r1,[r0], b .
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x22FF),(0x42,0x0252),(0x44,0x3A01),(0x46,0xD1FD),(0x48,0x4801),(0x4A,0x6801),(0x4C,0xE7FE),(0x4E,0xBF00),(0x50,0x0004),(0x52,0x1010)]; [b.WriteWord(0x10000000+o, v) for o,v in code]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    cpu SP 0x20002000
+    Execute Command    cpu PC 0x10000041
+    Execute Command    python "m=monitor.Machine['sysbus.mram']; c=monitor.Machine['sysbus.cpu']; m.BeginFirstReadObservation(c)"
+    # Tooling/monitor read must NOT trigger first CPU read.
+    ${tool_val}=       Execute Command    sysbus ReadDoubleWord 0x10100004
+    Should Be Equal As Numbers    ${tool_val}    0xCAFEBABE
+    ${obs_before}=     Execute Command    python "print(str(monitor.Machine['sysbus.mram'].ReadObserver.Observed).lower())"
+    ${obs_before}=     Strip String    ${obs_before}
+    Should Be Equal As Strings    ${obs_before}    false
+    # Run CPU inside EnterRunFor/ExitRunFor window.
+    Execute Command    python "monitor.Machine['sysbus.mram'].ReadObserver.EnterRunFor()"
+    Execute Command    emulation RunFor "0.05"
+    Execute Command    python "monitor.Machine['sysbus.mram'].ReadObserver.ExitRunFor()"
+    ${summary}=        Execute Command    python "o=monitor.Machine['sysbus.mram'].ReadObserver; print('%s,%x,%d,%d,%s,%d,%.1f,%.1f' % (str(o.Observed).lower(), int(o.Address), int(o.Offset), int(o.Width), str(o.Operation), int(o.Instructions), float(o.WallMicroseconds), float(o.VirtualMicroseconds)))"
+    ${summary}=        Strip String    ${summary}
+    Should Start With    ${summary}    true,10100004,4,4,read,
+    ${insns}=          Execute Command    python "print(int(monitor.Machine['sysbus.mram'].ReadObserver.Instructions))"
+    ${insns}=          Strip String    ${insns}
+    Should Be True     int(${insns}) > 100000
+    ${virt_us}=        Execute Command    python "print(float(monitor.Machine['sysbus.mram'].ReadObserver.VirtualMicroseconds))"
+    ${virt_us}=        Strip String    ${virt_us}
+    Should Be True     float(${virt_us}) > 0.0
+    ${wall_us}=        Execute Command    python "print(float(monitor.Machine['sysbus.mram'].ReadObserver.WallMicroseconds))"
+    ${wall_us}=        Strip String    ${wall_us}
+    Should Be True     float(${wall_us}) > 0.0
+    Execute Command    python "monitor.Machine['sysbus.mram'].StopFirstReadObservation()"
+
+MappedMRAMTracker First Persistent Read Observer Captures Read And Detaches Hook
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/MappedMRAMTracker.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${CURDIR}/../platforms/cortex_m0_self_update.repl
+    Execute Command    mramTracker ProgramAddressBase 0x10100000
+    Execute Command    mramTracker TrackingStartAddress 0x10009999
+    Execute Command    sysbus WriteDoubleWord 0x10100008 0x12345678
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x00000041)"
+    # ROM program at 0x40: countdown loop (movs r2,#24; subs r2,#1; bne -4), then ldr r0,[pc,#4] (0x10100008), ldr r1,[r0], b .
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x2218),(0x42,0x3A01),(0x44,0xD1FD),(0x46,0x4801),(0x48,0x6801),(0x4A,0xE7FE),(0x4C,0x0008),(0x4E,0x1010)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    cpu SP 0x20002000
+    Execute Command    cpu PC 0x00000041
+    Execute Command    python "t=monitor.Machine['sysbus.mramTracker']; c=monitor.Machine['sysbus.cpu']; t.BeginFirstReadObservation(c)"
+    ${hook_armed}=     Read Normalized Bool    mramTracker MemoryAccessHookInstalled
+    Should Be Equal As Strings    ${hook_armed}    true
+    Execute Command    python "monitor.Machine['sysbus.mramTracker'].ReadObserver.EnterRunFor()"
+    Execute Command    emulation RunFor "0.005"
+    Execute Command    python "monitor.Machine['sysbus.mramTracker'].ReadObserver.ExitRunFor()"
+    ${summary}=        Execute Command    python "o=monitor.Machine['sysbus.mramTracker'].ReadObserver; print('%s,%x,%d,%d,%s' % (str(o.Observed).lower(), int(o.Address), int(o.Offset), int(o.Width), str(o.Operation)))"
+    ${summary}=        Strip String    ${summary}
+    Should Be Equal As Strings    ${summary}    true,10100008,8,4,read
+    # Since write tracking is still deferred and no uncorrectable words exist, hook detaches automatically after first read.
+    ${hook_after}=     Read Normalized Bool    mramTracker MemoryAccessHookInstalled
+    Should Be Equal As Strings    ${hook_after}    false
+    Execute Command    python "monitor.Machine['sysbus.mramTracker'].StopFirstReadObservation()"
