@@ -517,22 +517,6 @@ def _validate_mode_profile_semantics(
                         context, role, profile_rel
                     )
                 )
-        # Make the coverage mode's mandatory recording-parity sample explicit
-        # and uniform; the other state-search modes run without a preflight.
-        expected_preflight = 1 if mode == "coverage_guided" else 0
-        if getattr(ss, "determinism_preflight", 0) != expected_preflight:
-            raise BenchmarkError(
-                "{} ({}): {} profile {!r} must set "
-                "phase2_fault.state_search.determinism_preflight to {} "
-                "(got {})".format(
-                    context,
-                    role,
-                    mode,
-                    profile_rel,
-                    expected_preflight,
-                    getattr(ss, "determinism_preflight", 0),
-                )
-            )
         if mode == "best_first":
             rcov = getattr(fs, "recovery_coverage", None)
             if rcov is not None and bool(getattr(rcov, "enabled", False)):
@@ -554,6 +538,31 @@ def _validate_mode_profile_semantics(
                         context, role, profile_rel, ", ".join(hints)
                     )
                 )
+        # Make the coverage mode's mandatory recording-parity sample explicit
+        # and uniform; the other state-search modes run without a preflight.
+        expected_preflight = 1 if mode == "coverage_guided" else 0
+        observed_preflight = getattr(ss, "determinism_preflight", 0)
+        if (
+            mode == "coverage_guided"
+            and not getattr(ss, "determinism_preflight_explicit", True)
+        ) or observed_preflight != expected_preflight:
+            raise BenchmarkError(
+                "{} ({}): {} profile {!r} must set "
+                "phase2_fault.state_search.determinism_preflight to {} "
+                "(got {})".format(
+                    context,
+                    role,
+                    mode,
+                    profile_rel,
+                    expected_preflight,
+                    "omitted"
+                    if (
+                        mode == "coverage_guided"
+                        and not getattr(ss, "determinism_preflight_explicit", True)
+                    )
+                    else observed_preflight,
+                )
+            )
         if ss.first_cut_mode != "all" or ss.first_cut_ranges:
             raise BenchmarkError(
                 "{} ({}): {} profile {!r} must set "

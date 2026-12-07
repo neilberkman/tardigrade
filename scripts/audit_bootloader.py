@@ -1687,6 +1687,8 @@ def _resolve_effective_workers(
         return max(1, int(args.workers))
     search_cfg = profile.fault_sweep.phase2_fault.state_search
     if search_cfg.enabled:
+        if search_cfg.replay_only or search_cfg.plan_only:
+            return 1
         return max(1, int(getattr(search_cfg, "workers", 1) or 1))
     fs_workers = getattr(profile.fault_sweep, "workers", None)
     if fs_workers is not None:
@@ -1809,6 +1811,8 @@ def _apply_cli_profile_overrides(
             )
         search.plan_only = False
         search.replay_only = True
+        if not getattr(search, "determinism_preflight_explicit", False):
+            search.determinism_preflight = 0
         if not getattr(search.corpus, "_error_on_deferred_explicit", False):
             search.corpus.error_on_deferred = True
     if plan_only:
@@ -1818,6 +1822,8 @@ def _apply_cli_profile_overrides(
             )
         search.replay_only = False
         search.plan_only = True
+        if not getattr(search, "determinism_preflight_explicit", False):
+            search.determinism_preflight = 0
 
 
 def _resolved_image_files(profile: ProfileConfig, repo_root: Path) -> Dict[str, str]:
