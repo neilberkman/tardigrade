@@ -45,6 +45,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         }
 
         public bool IsAttached => targetPeripheral != null && hooksBound;
+        public bool ReadHookActive => readHookBound;
+        public bool UncorrectableReadHookActive => uncorrectableHookBound;
+        public ulong ReadCpuLookupCount => readCpuLookupCount;
+
+        public void ClearReadCpuLookupCount()
+        {
+            readCpuLookupCount = 0;
+        }
 
         public IMemory Flash => this;
 
@@ -228,13 +236,23 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 return;
             }
-            uncorrectableWords.Remove(AlignDown(offset, ProgramUnitSize));
+            if(uncorrectableWords.Remove(AlignDown(offset, ProgramUnitSize)))
+            {
+                SyncUncorrectableHookBinding();
+                SyncReadHookBinding();
+            }
         }
 
         public void ClearUncorrectableWords()
         {
+            var hadAny = uncorrectableWords.Count > 0;
             uncorrectableWords.Clear();
             ClearUncorrectableReadLog();
+            if(hadAny)
+            {
+                SyncUncorrectableHookBinding();
+                SyncReadHookBinding();
+            }
         }
 
         public string UncorrectableWordsToString()
@@ -555,25 +573,33 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public void SetObservedPersistentRanges(string rangesSpec)
         {
+            observedRangesSpec = rangesSpec;
             readObserver.SetObservedRanges(rangesSpec);
             readSetTracker.SetObservedRanges(rangesSpec);
+            EnsureBackingDelegates();
+            observedRangesMirror?.Invoke(rangesSpec);
         }
 
         public void ClearObservedPersistentRanges()
         {
+            observedRangesSpec = null;
             readObserver.ClearObservedRanges();
             readSetTracker.ClearObservedRanges();
+            EnsureBackingDelegates();
+            observedRangesMirror?.Invoke(null);
         }
 
         public void BeginReadSetTracking(ICPU cpu = null)
         {
             EnsureBackingDelegates();
             readSetTracker.Begin(Size);
+            SyncReadHookBinding();
         }
 
         public void StopReadSetTracking(ICPU cpu = null)
         {
             readSetTracker.Stop();
+            SyncReadHookBinding();
         }
 
         public void BeginFirstReadObservation(ICPU cpu = null)
@@ -604,11 +630,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         cpu);
                 }
             }
+            SyncReadHookBinding();
         }
 
         public void StopFirstReadObservation()
         {
             readObserver.Stop();
+            SyncReadHookBinding();
         }
 
         public void InvalidateShadow()
@@ -634,6 +662,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             BindBackingDelegates(target);
             BindTargetHooks(target);
             hooksBound = true;
+            SyncReadHookBinding(force: true);
+            SyncUncorrectableHookBinding(force: true);
+            if(observedRangesSpec != null)
+            {
+                observedRangesMirror?.Invoke(observedRangesSpec);
+            }
         }
 
         public void Detach()
@@ -644,6 +678,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             targetPeripheral = null;
             hooksBound = false;
+            readHookBound = false;
+            uncorrectableHookBound = false;
             ClearBackingDelegates();
         }
 
@@ -784,7 +820,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             RemoveStopHook();
             cutGeneration++;
             deferredHaltPending = false;
+            cachedSystemBus = null;
             EnsureBackingDelegates();
+            SyncReadHookBinding();
+            SyncUncorrectableHookBinding();
 
             if(trackingStopHit || FaultEverFired || EraseFaultFired)
             {
@@ -848,18 +887,39 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 return;
             }
+            var needReadSet = readSetTracker.Enabled
+                && readSetTracker.Complete
+                && (!readSetTracker.HasObservedRanges
+                    || readSetTracker.OverlapsObservedRange(offset, width));
+            var needReadObserver = readObserver.Enabled
+                && !readObserver.Observed
+                && (!readObserver.HasObservedRanges
+                    || readObserver.OverlapsObservedRange(offset, width));
+            var needUncorrectable = !targetHandlesUncorrectableExplicitly
+                && uncorrectableWords.Count > 0
+                && (PassthroughMode || !FaultRequiresImmediateStop)
+                && HasUncorrectableWordInSpan(offset, width);
+            if(!needReadSet && !needReadObserver && !needUncorrectable)
+            {
+                if(!HasActiveReadConsumer())
+                {
+                    SyncReadHookBinding();
+                }
+                return;
+            }
             ICPU cpu;
             ulong pc;
-            if(!TryGetActiveCpu(out cpu, out pc))
+            readCpuLookupCount++;
+            if(!TryGetActiveCpu(out cpu, out pc, readPc: needReadObserver || needUncorrectable))
             {
                 // Ignore tooling/monitor/probe reads outside CPU execution.
                 return;
             }
-            if(readSetTracker.Enabled && readSetTracker.Complete)
+            if(needReadSet)
             {
                 readSetTracker.RecordRead(offset, width, !unmasked);
             }
-            if(readObserver.Enabled && !readObserver.Observed)
+            if(needReadObserver)
             {
                 readObserver.Record(
                     offset,
@@ -868,10 +928,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     pc,
                     "read",
                     cpu);
+                if(readObserver.Observed && !HasActiveReadConsumer())
+                {
+                    SyncReadHookBinding();
+                }
             }
-            if(!targetHandlesUncorrectableExplicitly
-               && uncorrectableWords.Count > 0
-               && (PassthroughMode || !FaultRequiresImmediateStop))
+            if(needUncorrectable)
             {
                 CheckAndRaiseUncorrectableRead(offset, width, cpu, pc);
             }
@@ -887,7 +949,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(inHostBackingAccess
                || uncorrectableWords.Count == 0
                || (!PassthroughMode && FaultRequiresImmediateStop)
-               || width <= 0 || offset < 0 || offset >= Size)
+               || width <= 0 || offset < 0 || offset >= Size
+               || !HasUncorrectableWordInSpan(offset, width))
             {
                 return false;
             }
@@ -898,6 +961,68 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 return false;
             }
             return CheckAndRaiseUncorrectableRead(offset, width, cpu, pc);
+        }
+
+        private bool HasUncorrectableWordInSpan(long offset, int width)
+        {
+            if(uncorrectableWords.Count == 0 || width <= 0)
+            {
+                return false;
+            }
+            var clampedEnd = Math.Min(Size, offset + width);
+            if(clampedEnd <= offset)
+            {
+                return false;
+            }
+            var firstUnit = AlignDown(offset, ProgramUnitSize);
+            var lastUnit = AlignDown(clampedEnd - 1, ProgramUnitSize);
+            for(var unit = firstUnit; unit <= lastUnit; unit += ProgramUnitSize)
+            {
+                if(uncorrectableWords.Contains(unit))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool HasActiveReadConsumer()
+        {
+            return (readSetTracker.Enabled && readSetTracker.Complete)
+                || (readObserver.Enabled && !readObserver.Observed)
+                || (!targetHandlesUncorrectableExplicitly && uncorrectableWords.Count > 0);
+        }
+
+        private void SyncReadHookBinding(bool force = false)
+        {
+            if(targetPeripheral == null || !hooksBound)
+            {
+                return;
+            }
+            EnsureBackingDelegates();
+            var shouldBind = HasActiveReadConsumer();
+            if(!force && shouldBind == readHookBound)
+            {
+                return;
+            }
+            readHookToggler?.Invoke(shouldBind);
+            readHookBound = shouldBind && readHookToggler != null;
+        }
+
+        private void SyncUncorrectableHookBinding(bool force = false)
+        {
+            if(targetPeripheral == null || !hooksBound)
+            {
+                return;
+            }
+            EnsureBackingDelegates();
+            var shouldBind = targetHandlesUncorrectableExplicitly && uncorrectableWords.Count > 0;
+            if(!force && shouldBind == uncorrectableHookBound)
+            {
+                return;
+            }
+            uncorrectableHookToggler?.Invoke(shouldBind);
+            uncorrectableHookBound = shouldBind && uncorrectableHookToggler != null;
         }
 
         private bool CheckAndRaiseUncorrectableRead(long offset, int width, ICPU cpu, ulong pc)
@@ -1076,7 +1201,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     }
                     else if(WriteFaultMode != 6 && WriteFaultMode != 3 && markedBefore)
                     {
-                        uncorrectableWords.Remove(unitOffset);
+                        if(uncorrectableWords.Remove(unitOffset) && uncorrectableWords.Count == 0)
+                        {
+                            SyncUncorrectableHookBinding();
+                            SyncReadHookBinding();
+                        }
                     }
 
                     LastFaultInjected = true;
@@ -1101,7 +1230,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 else
                 {
                     postUnit = intendedUnit;
-                    uncorrectableWords.Remove(unitOffset);
+                    if(uncorrectableWords.Remove(unitOffset) && uncorrectableWords.Count == 0)
+                    {
+                        SyncUncorrectableHookBinding();
+                        SyncReadHookBinding();
+                    }
                 }
 
                 TraceTimes.Record(false, writeIndex);
@@ -1437,7 +1570,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void EnsureBackingDelegates()
         {
-            if(targetPeripheral != null && (rawReadDelegate == null || rawWriteDelegate == null))
+            if(targetPeripheral != null && !backingDelegatesBound)
             {
                 BindBackingDelegates(targetPeripheral);
             }
@@ -1445,9 +1578,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void ClearBackingDelegates()
         {
+            backingDelegatesBound = false;
             rawReadDelegate = null;
             rawWriteDelegate = null;
             targetSizeGetter = null;
+            readHookToggler = null;
+            uncorrectableHookToggler = null;
+            observedRangesMirror = null;
+            cachedSystemBus = null;
             targetHandlesUncorrectableExplicitly = false;
         }
 
@@ -1492,6 +1630,121 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     }
                 };
             }
+
+            // Build zero-reflection dynamic togglers for ReadHook/MemoryRead and
+            // UncorrectableReadHook so the target peripheral stays on its fast path
+            // whenever no read consumer or uncorrectable word is active.
+            readHookToggler = BuildReadHookToggler(target, t);
+            uncorrectableHookToggler = BuildUncorrectableHookToggler(target, t, out targetHandlesUncorrectableExplicitly);
+            var rangeMirrorMethod = t.GetMethod("SetObservedReadRanges", flags, null, new[] { typeof(string) }, null);
+            observedRangesMirror = rangeMirrorMethod != null
+                ? (Action<string>)Delegate.CreateDelegate(typeof(Action<string>), target, rangeMirrorMethod)
+                : null;
+            backingDelegatesBound = true;
+        }
+
+        private Action<bool> BuildReadHookToggler(IPeripheral target, Type t)
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public;
+            Action<bool> toggler = null;
+
+            var readProp = t.GetProperty("ReadHook", flags);
+            if(readProp != null && readProp.CanWrite)
+            {
+                var setMethod = readProp.GetSetMethod(false);
+                if(setMethod != null && readProp.PropertyType == typeof(Action<long, int, bool>))
+                {
+                    var setter = (Action<Action<long, int, bool>>)Delegate.CreateDelegate(
+                        typeof(Action<Action<long, int, bool>>), target, setMethod);
+                    Action<long, int, bool> handler = OnTargetRead;
+                    toggler += enable => setter(enable ? handler : null);
+                }
+                else if(setMethod != null && readProp.PropertyType == typeof(Action<long, int>))
+                {
+                    var setter = (Action<Action<long, int>>)Delegate.CreateDelegate(
+                        typeof(Action<Action<long, int>>), target, setMethod);
+                    Action<long, int> handler = OnTargetRead2;
+                    toggler += enable => setter(enable ? handler : null);
+                }
+            }
+
+            var readEvt = t.GetEvent("MemoryRead", flags);
+            if(readEvt != null)
+            {
+                var addMethod = readEvt.GetAddMethod(false);
+                var removeMethod = readEvt.GetRemoveMethod(false);
+                if(addMethod != null && removeMethod != null)
+                {
+                    if(readEvt.EventHandlerType == typeof(Action<long, int, bool>))
+                    {
+                        var adder = (Action<Action<long, int, bool>>)Delegate.CreateDelegate(
+                            typeof(Action<Action<long, int, bool>>), target, addMethod);
+                        var remover = (Action<Action<long, int, bool>>)Delegate.CreateDelegate(
+                            typeof(Action<Action<long, int, bool>>), target, removeMethod);
+                        Action<long, int, bool> handler = OnTargetRead;
+                        toggler += enable =>
+                        {
+                            remover(handler);
+                            if(enable)
+                            {
+                                adder(handler);
+                            }
+                        };
+                    }
+                    else if(readEvt.EventHandlerType == typeof(Action<long, int>))
+                    {
+                        var adder = (Action<Action<long, int>>)Delegate.CreateDelegate(
+                            typeof(Action<Action<long, int>>), target, addMethod);
+                        var remover = (Action<Action<long, int>>)Delegate.CreateDelegate(
+                            typeof(Action<Action<long, int>>), target, removeMethod);
+                        Action<long, int> handler = OnTargetRead2;
+                        toggler += enable =>
+                        {
+                            remover(handler);
+                            if(enable)
+                            {
+                                adder(handler);
+                            }
+                        };
+                    }
+                }
+            }
+
+            return toggler;
+        }
+
+        private Action<bool> BuildUncorrectableHookToggler(IPeripheral target, Type t, out bool supported)
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public;
+            supported = false;
+            var uncProp = t.GetProperty("UncorrectableReadHook", flags)
+                ?? t.GetProperty("IsWordUncorrectableHook", flags);
+            if(uncProp == null || !uncProp.CanWrite)
+            {
+                return null;
+            }
+            var setMethod = uncProp.GetSetMethod(false);
+            if(setMethod == null)
+            {
+                return null;
+            }
+            if(uncProp.PropertyType == typeof(Func<long, int, bool>))
+            {
+                var setter = (Action<Func<long, int, bool>>)Delegate.CreateDelegate(
+                    typeof(Action<Func<long, int, bool>>), target, setMethod);
+                Func<long, int, bool> handler = OnTargetUncorrectableRead;
+                supported = true;
+                return enable => setter(enable ? handler : null);
+            }
+            if(uncProp.PropertyType == typeof(Func<long, bool>))
+            {
+                var setter = (Action<Func<long, bool>>)Delegate.CreateDelegate(
+                    typeof(Action<Func<long, bool>>), target, setMethod);
+                Func<long, bool> handler = OnTargetUncorrectableRead1;
+                supported = true;
+                return enable => setter(enable ? handler : null);
+            }
+            return null;
         }
 
         private static Func<long, int, byte[]> TryBindReadMethod(object target, Type type, string name)
@@ -1554,49 +1807,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             var t = target.GetType();
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public;
 
-            // Read hook property or CLR event.
-            var readProp = t.GetProperty("ReadHook", flags);
-            if(readProp != null && readProp.CanWrite)
-            {
-                if(readProp.PropertyType == typeof(Action<long, int, bool>))
-                {
-                    readProp.SetValue(target, (Action<long, int, bool>)OnTargetRead, null);
-                }
-                else if(readProp.PropertyType == typeof(Action<long, int>))
-                {
-                    readProp.SetValue(target, (Action<long, int>)OnTargetRead2, null);
-                }
-            }
-            var readEvt = t.GetEvent("MemoryRead", flags);
-            if(readEvt != null)
-            {
-                if(readEvt.EventHandlerType == typeof(Action<long, int, bool>))
-                {
-                    readEvt.AddEventHandler(target, (Action<long, int, bool>)OnTargetRead);
-                }
-                else if(readEvt.EventHandlerType == typeof(Action<long, int>))
-                {
-                    readEvt.AddEventHandler(target, (Action<long, int>)OnTargetRead2);
-                }
-            }
-
-            // Optional explicit uncorrectable-read hook.
-            targetHandlesUncorrectableExplicitly = false;
-            var uncProp = t.GetProperty("UncorrectableReadHook", flags)
-                ?? t.GetProperty("IsWordUncorrectableHook", flags);
-            if(uncProp != null && uncProp.CanWrite)
-            {
-                if(uncProp.PropertyType == typeof(Func<long, int, bool>))
-                {
-                    uncProp.SetValue(target, (Func<long, int, bool>)OnTargetUncorrectableRead, null);
-                    targetHandlesUncorrectableExplicitly = true;
-                }
-                else if(uncProp.PropertyType == typeof(Func<long, bool>))
-                {
-                    uncProp.SetValue(target, (Func<long, bool>)OnTargetUncorrectableRead1, null);
-                    targetHandlesUncorrectableExplicitly = true;
-                }
-            }
+            // ReadHook/MemoryRead and UncorrectableReadHook are bound dynamically
+            // via SyncReadHookBinding() and SyncUncorrectableHookBinding() only
+            // while an active consumer or uncorrectable word exists.
 
             // Program hook property or CLR event.
             var progProp = t.GetProperty("ProgramHook", flags);
@@ -1821,18 +2034,30 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             stopHookInstalled = false;
         }
 
-        private bool TryGetActiveCpu(out ICPU cpu, out ulong pc)
+        private bool TryGetActiveCpu(out ICPU cpu, out ulong pc, bool readPc = true)
         {
             cpu = null;
             pc = 0UL;
-            if(machine == null || !machine.IsRegistered(this))
+            if(machine == null)
             {
                 return false;
             }
-            var bus = machine.GetSystemBus(this);
+            var bus = cachedSystemBus;
+            if(bus == null)
+            {
+                if(!machine.IsRegistered(this))
+                {
+                    return false;
+                }
+                bus = machine.GetSystemBus(this);
+                cachedSystemBus = bus;
+            }
             if(bus != null && bus.TryGetCurrentCPU(out cpu) && cpu != null)
             {
-                pc = cpu.PC.RawValue;
+                if(readPc)
+                {
+                    pc = cpu.PC.RawValue;
+                }
                 return true;
             }
             return false;
@@ -1916,6 +2141,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             LastFaultAddress = 0;
             LastFaultPC = 0;
             LastFaultCallContext = null;
+            readCpuLookupCount = 0;
             writeTrace.Clear();
             writeCallContexts.Clear();
             eraseTrace.Clear();
@@ -1941,7 +2167,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void MarkWordUncorrectableInternal(long unitOffset)
         {
-            uncorrectableWords.Add(AlignDown(unitOffset, ProgramUnitSize));
+            if(uncorrectableWords.Add(AlignDown(unitOffset, ProgramUnitSize)))
+            {
+                SyncUncorrectableHookBinding();
+                SyncReadHookBinding();
+            }
         }
 
         private void ClearUncorrectableRange(long offset, int count)
@@ -1952,9 +2182,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             var firstUnit = AlignDown(offset, ProgramUnitSize);
             var lastUnit = AlignDown(offset + count - 1, ProgramUnitSize);
+            var removedAny = false;
             for(var unit = firstUnit; unit <= lastUnit; unit += ProgramUnitSize)
             {
-                uncorrectableWords.Remove(unit);
+                if(uncorrectableWords.Remove(unit))
+                {
+                    removedAny = true;
+                }
+            }
+            if(removedAny && uncorrectableWords.Count == 0)
+            {
+                SyncUncorrectableHookBinding();
+                SyncReadHookBinding();
             }
         }
 
@@ -2139,7 +2378,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private readonly IMachine machine;
         private IPeripheral targetPeripheral;
         private bool hooksBound;
+        private bool readHookBound;
+        private bool uncorrectableHookBound;
         private bool targetHandlesUncorrectableExplicitly;
+        private string observedRangesSpec;
+        [Transient]
+        private bool backingDelegatesBound;
         [Transient]
         private Func<long, int, byte[]> rawReadDelegate;
         [Transient]
@@ -2147,7 +2391,16 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         [Transient]
         private Func<long> targetSizeGetter;
         [Transient]
+        private Action<bool> readHookToggler;
+        [Transient]
+        private Action<bool> uncorrectableHookToggler;
+        [Transient]
+        private Action<string> observedRangesMirror;
+        [Transient]
+        private IBusController cachedSystemBus;
+        [Transient]
         private bool inHostBackingAccess;
+        private ulong readCpuLookupCount;
 
         private long flashSize = 0x1000;
         private bool flashSizeExplicit;
