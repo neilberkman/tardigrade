@@ -786,15 +786,30 @@ def main(argv=None):
                         expected_replay_shard=expected_replay_shard,
                         delta_paths=args.deltas,
                     )
+                    try:
+                        output_path.parent.mkdir(parents=True, exist_ok=True)
+                        if output_path.resolve() == working_path.resolve():
+                            write_corpus_atomic_if_unchanged(
+                                output_path, merged, working_snapshot
+                            )
+                        else:
+                            write_corpus_atomic(output_path, merged)
+                    except OSError as exc:
+                        report = {
+                            "status": "refused",
+                            "added": [],
+                            "discoveries": [],
+                            "rekeyed": [],
+                            "retired": [],
+                            "kept": [],
+                            "refused": [{"rule": "write_failed", "reason": str(exc)}],
+                        }
+                        if args.summary:
+                            _write_json_atomic(args.summary, report)
+                        _print_corpus_refusal(report)
+                        return 1
                     if args.summary:
                         _write_json_atomic(args.summary, summary)
-                    output_path.parent.mkdir(parents=True, exist_ok=True)
-                    if output_path.resolve() == working_path.resolve():
-                        write_corpus_atomic_if_unchanged(
-                            output_path, merged, working_snapshot
-                        )
-                    else:
-                        write_corpus_atomic(output_path, merged)
                     return 0
                 except (CorpusPublishRefused, CorpusSizeLimitError) as exc:
                     if args.summary:

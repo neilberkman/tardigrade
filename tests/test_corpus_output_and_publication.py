@@ -23,6 +23,7 @@ import audit_bootloader
 from chain_corpus import (
     CorpusPublishRefused,
     delta_payload_sha256,
+    empty_corpus,
     entry_id,
     load_corpus,
     make_delta,
@@ -565,3 +566,164 @@ def test_clear_stale_output_report_removes_prior_report(tmp_path: Path) -> None:
     assert not report_path.exists()
     # Calling again when missing is a no-op.
     audit_bootloader._clear_stale_output_report(report_path)
+
+
+def test_publish_shard_failed_output_write_leaves_refused_summary(tmp_path: Path) -> None:
+    """Item 168 AT1: failed output replacement exits non-zero and never writes status=published."""
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    write_corpus_atomic(working, empty_corpus())
+    delta0 = _signed_provenance(
+        make_delta(empty_corpus(), [], [], "success"),
+        shard_index=0,
+        shard_count=2,
+    )
+    delta1 = _signed_provenance(
+        make_delta(empty_corpus(), [], [], "success"),
+        shard_index=1,
+        shard_count=2,
+    )
+    d0_path = tmp_path / "working.yaml.shard-0.delta.yaml"
+    d1_path = tmp_path / "working.yaml.shard-1.delta.yaml"
+    write_delta_atomic(d0_path, delta0)
+    write_delta_atomic(d1_path, delta1)
+
+    profile_path = _write_profile(
+        tmp_path,
+        f"""
+        schema_version: 1
+        name: publish_fail_dir
+        description: test
+        platform: platforms/cortex_m4_flash_fast.repl
+        bootloader:
+          elf: examples/vulnerable_ota/firmware.elf
+          entry: 0x10000000
+        memory:
+          sram: {{ start: 0x20000000, end: 0x20020000 }}
+          write_granularity: 4
+          slots:
+            exec: {{ base: 0x10000000, size: 0x1000 }}
+            staging: {{ base: 0x10001000, size: 0x1000 }}
+        images:
+          staging: examples/vulnerable_ota/firmware.bin
+        success_criteria:
+          vtor_in_slot: exec
+        fault_sweep:
+          evaluation_mode: execute
+          phase2_fault:
+            enabled: true
+            state_search:
+              enabled: true
+              shard_count: 2
+              shard_index: 0
+              corpus:
+                path: {working}
+                replay_shard: 0
+        expect:
+          should_find_issues: false
+        """,
+    )
+    existing_dir = tmp_path / "output_is_a_directory"
+    existing_dir.mkdir()
+    summary_path = tmp_path / "summary.json"
+
+    rc = cli.main([
+        "corpus", "publish-shard", str(d0_path), str(d1_path),
+        "--profile", str(profile_path),
+        "--repo-root", str(REPO_ROOT),
+        "--output", str(existing_dir),
+        "--summary", str(summary_path),
+    ])
+    assert rc != 0
+    assert summary_path.exists()
+    summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary_data["status"] == "refused"
+    assert summary_data["status"] != "published"
+    assert summary_data["refused"][0]["rule"] == "write_failed"
+
+
+def test_publish_shard_concurrent_working_change_writes_refused_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 168 AT2: concurrent working-corpus modification writes status=refused, never published."""
+    import chain_corpus
+    from tardigrade import cli
+
+    working = tmp_path / "working.yaml"
+    write_corpus_atomic(working, empty_corpus())
+    delta0 = _signed_provenance(
+        make_delta(empty_corpus(), [], [], "success"),
+        shard_index=0,
+        shard_count=2,
+    )
+    delta1 = _signed_provenance(
+        make_delta(empty_corpus(), [], [], "success"),
+        shard_index=1,
+        shard_count=2,
+    )
+    d0_path = tmp_path / "working.yaml.shard-0.delta.yaml"
+    d1_path = tmp_path / "working.yaml.shard-1.delta.yaml"
+    write_delta_atomic(d0_path, delta0)
+    write_delta_atomic(d1_path, delta1)
+
+    profile_path = _write_profile(
+        tmp_path,
+        f"""
+        schema_version: 1
+        name: publish_concurrent
+        description: test
+        platform: platforms/cortex_m4_flash_fast.repl
+        bootloader:
+          elf: examples/vulnerable_ota/firmware.elf
+          entry: 0x10000000
+        memory:
+          sram: {{ start: 0x20000000, end: 0x20020000 }}
+          write_granularity: 4
+          slots:
+            exec: {{ base: 0x10000000, size: 0x1000 }}
+            staging: {{ base: 0x10001000, size: 0x1000 }}
+        images:
+          staging: examples/vulnerable_ota/firmware.bin
+        success_criteria:
+          vtor_in_slot: exec
+        fault_sweep:
+          evaluation_mode: execute
+          phase2_fault:
+            enabled: true
+            state_search:
+              enabled: true
+              shard_count: 2
+              shard_index: 0
+              corpus:
+                path: {working}
+                replay_shard: 0
+        expect:
+          should_find_issues: false
+        """,
+    )
+    summary_path = tmp_path / "concurrent_summary.json"
+    real_write = chain_corpus.write_corpus_atomic_if_unchanged
+
+    def interleaved_write(path, corpus, expected_snapshot):
+        # Simulate another process mutating working_path after load_corpus_snapshot.
+        Path(path).write_text(
+            Path(path).read_text(encoding="utf-8") + "# concurrent edit\n",
+            encoding="utf-8",
+        )
+        return real_write(path, corpus, expected_snapshot)
+
+    monkeypatch.setattr(
+        chain_corpus, "write_corpus_atomic_if_unchanged", interleaved_write
+    )
+    rc = cli.main([
+        "corpus", "publish-shard", str(d0_path), str(d1_path),
+        "--profile", str(profile_path),
+        "--repo-root", str(REPO_ROOT),
+        "--summary", str(summary_path),
+    ])
+    assert rc != 0
+    assert summary_path.exists()
+    summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary_data["status"] == "refused"
+    assert summary_data["refused"][0]["rule"] == "working_corpus_changed"
