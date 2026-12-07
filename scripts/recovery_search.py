@@ -15,7 +15,12 @@ from collections import defaultdict, deque
 
 from recovery_trace_comparison import RecoveryTraceMismatch
 from recovery_checkpoint import SnapshotWriter, restore_snapshots, validate_checkpoint
-from chain_keys import TraceKeys, canonical, entry_id as chain_entry_id
+from chain_keys import (
+    TraceKeys,
+    canonical,
+    entry_id as chain_entry_id,
+    normalize_key_driver_functions,
+)
 from recovery_state import (
     normalize_trace,
     apply_completed_operation,
@@ -305,6 +310,7 @@ def select_first_cut_operations(operations, first_cuts):
         requested = config.get("keys") or ()
         if not isinstance(requested, (list, tuple)) or not requested:
             raise RecoverySearchError("key first-cut selection requires at least one key")
+        driver_functions = tuple(config.get("driver_functions") or ())
         trace_keys = TraceKeys(
             [operation.get("corpus_key") for operation in operations]
         )
@@ -314,7 +320,12 @@ def select_first_cut_operations(operations, first_cuts):
                 raise RecoverySearchError(
                     "first-cut key {} is not a mapping".format(position)
                 )
-            resolution = trace_keys.resolve(key)
+            lookup_key = (
+                normalize_key_driver_functions(key, driver_functions)
+                if driver_functions
+                else key
+            )
+            resolution = trace_keys.resolve(lookup_key)
             status = str(resolution.get("status") or "not_found")
             if status != "exact":
                 detail = resolution.get("reason")
@@ -1381,7 +1392,9 @@ class RecoveryStateExplorer(object):
         stimulus_setup_key=None,
         verify_read_set_reuse=None,
         prefetch_frontier=None,
+        driver_functions=(),
     ):
+        self.driver_functions = tuple(driver_functions or ())
         self.initial_state = initial_state
         self.calibration_operations = self._normalize_trace(calibration_operations)
         self.first_cuts = tuple(
@@ -1679,8 +1692,14 @@ class RecoveryStateExplorer(object):
         keys = entry.get("keys") or ()
         if keys:
             key = keys[cut_index]
+            driver_functions = tuple(getattr(self, "driver_functions", ()) or ())
+            lookup_key = (
+                normalize_key_driver_functions(key, driver_functions)
+                if driver_functions
+                else key
+            )
             trace_keys = TraceKeys([operation.get("corpus_key") for operation in operations])
-            resolution = trace_keys.resolve(key)
+            resolution = trace_keys.resolve(lookup_key)
             if resolution.get("observed") is not None:
                 position = self._corpus_operation_position(operations, resolution["observed"])
                 if position is None:

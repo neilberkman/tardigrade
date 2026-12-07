@@ -3,8 +3,65 @@
 
 """Build-independent cut identities and trace matching, also used in Renode."""
 
+import fnmatch
 import hashlib
 import json
+
+
+def _is_declared_driver_function(name, patterns):
+    if not name or not patterns:
+        return False
+    text = str(name).strip()
+    if not text:
+        return False
+    base = text.split(".", 1)[0]
+    for raw in patterns:
+        pat = str(raw or "").strip()
+        if not pat:
+            continue
+        if (
+            text == pat
+            or base == pat
+            or fnmatch.fnmatchcase(text, pat)
+            or fnmatch.fnmatchcase(base, pat)
+        ):
+            return True
+    return False
+
+
+def strip_driver_frames(names, driver_functions=()):
+    """Drop frames matching explicitly declared driver_functions patterns.
+
+    Falls back to the original frame list if every frame matches so a cut
+    operation never loses its call-context identity.
+    """
+    if not names:
+        return []
+    if not driver_functions:
+        return list(names)
+    filtered = [
+        name for name in names
+        if not _is_declared_driver_function(name, driver_functions)
+    ]
+    return filtered if filtered else list(names)
+
+
+def normalize_key_driver_functions(key, driver_functions=()):
+    """Return a copy of a cut key with declared driver_functions stripped."""
+    if not isinstance(key, dict) or not driver_functions:
+        return key
+    fn = key.get("function")
+    if not fn:
+        return key
+    raw_chain = key.get("call_chain")
+    frames = [fn] + (list(raw_chain) if isinstance(raw_chain, (list, tuple)) else [])
+    stripped = strip_driver_frames(frames, driver_functions)
+    if stripped == frames:
+        return key
+    normalized = dict(key)
+    normalized["function"] = stripped[0]
+    normalized["call_chain"] = stripped[1:]
+    return normalized
 
 
 def canonical(value):
@@ -24,14 +81,15 @@ def entry_id(keys):
     return "chain-" + digest([cut_identity(key) for key in keys])[:24]
 
 
-def cut_keys(operations, frames, flash_base, ranges):
+def cut_keys(operations, frames, flash_base, ranges, driver_functions=()):
     """Count occurrences in the entire boot trace, before search filters."""
     occurrences = {}
     chain_occurrences = {}
     group_sizes = {}
     groups = []
     keys = []
-    for operation, names in zip(operations, frames):
+    for operation, raw_names in zip(operations, frames):
+        names = strip_driver_frames(raw_names, driver_functions)
         if not names:
             keys.append(None)
             groups.append(None)

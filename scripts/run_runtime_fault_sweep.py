@@ -28723,7 +28723,14 @@ def _chain_corpus_enrich_operations(operations, flash_base):
     )
     for item in named_ranges:
         ranges.append((str(item['name']), int(item['start']), int(item['end'])))
-    keys = cut_keys(operations, frames, int(flash_base), ranges)
+    driver_fns = (
+        (chain_corpus or {}).get('driver_functions')
+        or (phase2_state_search or {}).get('driver_functions')
+        or ()
+    )
+    keys = cut_keys(
+        operations, frames, int(flash_base), ranges, driver_functions=driver_fns
+    )
     enriched = []
     for operation, key in zip(operations, keys):
         item = dict(operation)
@@ -32177,6 +32184,11 @@ def run_recovery_state_search():
         untracked_regions=rs_untracked,
         stimulus_setup_key=_state_search_stimulus_setup_key_fn() if read_set_requested else None,
         verify_read_set_reuse=verify_read_set_reuse if read_set_requested else None,
+        driver_functions=(
+            (chain_corpus or {}).get('driver_functions')
+            or phase2_state_search.get('driver_functions')
+            or ()
+        ),
         **shard_options
     )
     # Recovery traces of later boots go to files and are reloaded on demand,
