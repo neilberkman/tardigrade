@@ -29,18 +29,18 @@ from profile_loader import (  # noqa: E402
 from stimulus import StimulusAPI  # noqa: E402
 
 
-def _load_run_until_done(extra_globals: dict) -> dict:
+def _load_run_until_done(extra_globals: dict, *, include_structured_eval: bool = False) -> dict:
     tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
+    wanted = {"run_until_done", "merge_stop_status_signals"}
+    if include_structured_eval:
+        wanted.add("evaluate_structured_success_checks")
     selected = [
         node
         for node in tree.body
         if isinstance(node, ast.FunctionDef)
-        and node.name in ("run_until_done", "merge_stop_status_signals")
+        and node.name in wanted
     ]
-    assert {node.name for node in selected} == {
-        "run_until_done",
-        "merge_stop_status_signals",
-    }
+    assert {node.name for node in selected} == wanted
     ns = dict(extra_globals)
     exec(
         compile(ast.Module(body=selected, type_ignores=[]), str(RUNTIME), "exec"),
@@ -855,9 +855,9 @@ def test_immediate_mode_does_not_halt_fire_and_forget_or_unmet_memory_checks():
         "memory_checks": [
             {
                 "name": "init_done",
-                "address": "0x20000100",
+                "address": 0x20000100,
                 "width": 4,
-                "expected_value": "0xCAFEBABE",
+                "expected_value": 0xCAFEBABE,
             }
         ]
     }
@@ -922,9 +922,9 @@ def test_immediate_mode_does_not_halt_fire_and_forget_or_unmet_memory_checks():
         "memory_checks": [
             {
                 "name": "flag",
-                "address": "0x20000100",
+                "address": 0x20000100,
                 "width": 4,
-                "expected_value": "0x1",
+                "expected_value": 1,
             }
         ]
     }
@@ -939,6 +939,183 @@ def test_immediate_mode_does_not_halt_fire_and_forget_or_unmet_memory_checks():
     # memory_check was 0 != 1, so immediate mode must NOT halt mid-slice.
     assert halted_obs == [False]
     assert status2["stimulus_early_stop"]["halted_mid_slice"] is False
+
+
+@pytest.mark.parametrize("use_runtime_eval_fn", [True, False])
+def test_immediate_mode_structured_checks_positive_and_negative_mid_slice_halt(
+    use_runtime_eval_fn,
+):
+    """Item 121: paired positive + negative mid-slice halt with memory_checks,
+    config_checks, and bootloader_integrity via both evaluate_structured_success_checks
+    and the evaluate_success_checks fallback."""
+
+    class _FakeTimeElapsed:
+        def __init__(self, us=0):
+            self.TotalMicroseconds = us
+
+    class _FakeElapsedVirtualTime:
+        def __init__(self):
+            self.TimeElapsed = _FakeTimeElapsed(0)
+
+    class _FakeMachine:
+        def __init__(self):
+            self.ElapsedVirtualTime = _FakeElapsedVirtualTime()
+
+    def _run_scenario(
+        *,
+        checks_config: dict,
+        mem_initial: dict[int, int],
+        update_at_0_3s: dict[int, int] | None,
+        update_at_1_2s: dict[int, int] | None,
+        time_slice: str = "5.0",
+    ):
+        delivered = []
+        installed = {}
+        api = StimulusAPI(
+            peripheral_resolver=lambda _name: delivered.append,
+            hook_installer=lambda sym, cb: (installed.__setitem__(sym, cb) or (sym, cb)),
+            hook_remover=lambda _tok: None,
+            boot_index_provider=lambda: 0,
+            reset_kind_provider=lambda: "power_on",
+        )
+        api.queue_frame(
+            "uart",
+            b"status_req",
+            boot_index=0,
+            idle_symbol="idle",
+            quiet_gap=1,
+            response_predicate=lambda r: r == b"status_ok",
+        )
+        mem = dict(mem_initial)
+        machine = _FakeMachine()
+        halted_at_0_4s = []
+
+        class _MemBus(_FakeBus):
+            def ReadDoubleWord(self, addr):
+                if addr in mem:
+                    return mem[addr]
+                return super().ReadDoubleWord(addr)
+
+        # Simulate a 5.0s slice stepped in 0.1s increments (1000 insns per 0.1s while unhalted).
+        def fake_runfor(cpu_ref, duration, _wd, label=""):
+            steps = int(round(float(duration) / 0.1))
+            for idx in range(1, steps + 1):
+                if cpu_ref.IsHalted:
+                    break
+                t_us = int(round(idx * 100_000))
+                machine.ElapsedVirtualTime.TimeElapsed.TotalMicroseconds = t_us
+                cpu_ref.ExecutedInstructions += 1000
+                if idx == 3 and update_at_0_3s:
+                    mem.update(update_at_0_3s)
+                if idx == 4:
+                    installed["idle"]()
+                    api.observe_response(b"status_ok")
+                    halted_at_0_4s.append(cpu_ref.IsHalted)
+                if idx == 12 and update_at_1_2s:
+                    mem.update(update_at_1_2s)
+            return None
+
+        _ns_unused, base_env = _make_runtime_env(
+            stimulus_api=api,
+            stimulus_early_stop_config={"mode": "immediate", "settle_s": 0.0},
+            runfor_handler=fake_runfor,
+            poll_success_checks=False,
+        )
+        base_env["monitor"].Machine = machine
+        base_env["bus"] = _MemBus()
+        base_env["sram_start"] = 0x20000000
+        base_env["sram_end"] = 0x20004000
+        base_env["success_checks_parse_error"] = None
+        base_env["success_checks_config"] = checks_config
+        ns = _load_run_until_done(
+            base_env, include_structured_eval=use_runtime_eval_fn
+        )
+        if use_runtime_eval_fn:
+            assert callable(ns.get("evaluate_structured_success_checks"))
+        else:
+            assert "evaluate_structured_success_checks" not in ns
+
+        cpu = _FakeCPU(pc=0x10000100)
+        status = ns["run_until_done"](
+            cpu,
+            time_slice=time_slice,
+            max_iters=4,
+            expect_writes=False,
+            zero_writes_is_brick=False,
+            stop_on_fault=False,
+        )
+        return status, halted_at_0_4s, mem
+
+    # 1. Positive: memory_checks (0x20001000 >= 1) becomes true at 0.3s, stimulus
+    #    completes at 0.4s inside a 5.0s slice -> halts mid-slice immediately!
+    mem_cfg = {
+        "memory_checks": [
+            {
+                "name": "liveness",
+                "address": 0x20001000,
+                "width": 4,
+                "op": "ge",
+                "expected_value": 1,
+            }
+        ]
+    }
+    pos_status, pos_halted, _ = _run_scenario(
+        checks_config=mem_cfg,
+        mem_initial={0x20001000: 0},
+        update_at_0_3s={0x20001000: 1},
+        update_at_1_2s=None,
+    )
+    assert pos_halted == [True]
+    assert pos_status["reason"] == "pc_captured"
+    ses_pos = pos_status["stimulus_early_stop"]
+    assert ses_pos["triggered"] is True
+    assert ses_pos["halted_mid_slice"] is True
+    assert ses_pos["completed_at_virtual_s"] == pytest.approx(0.4)
+    assert ses_pos["stopped_at_emulated_s"] < 1.0
+    assert ses_pos["stopped_at_emulated_s"] == pytest.approx(0.4)
+    # 4 * 1000 = 4000 instructions vs 50 * 1000 = 50000 for full 5.0s slice.
+    assert pos_status["executed_instructions"] == 4000
+
+    # 2. Negative: memory_checks unmet at 0.4s (still 0), met at 1.2s -> must NOT
+    #    halt at 0.4s and must allow firmware to reach 1.2s and write 1 cleanly.
+    neg_status, neg_halted, neg_mem = _run_scenario(
+        checks_config=mem_cfg,
+        mem_initial={0x20001000: 0},
+        update_at_0_3s=None,
+        update_at_1_2s={0x20001000: 1},
+    )
+    assert neg_halted == [False]
+    assert neg_mem[0x20001000] == 1
+    assert neg_status["stimulus_early_stop"]["halted_mid_slice"] is False
+    assert neg_status["executed_instructions"] == 50000
+
+    # 3. Positive + negative for config_checks and bootloader_integrity together.
+    combined_cfg = {
+        "config_checks": [
+            {"address": 0x20001004, "expected": 0xA5A50001},
+        ],
+        "bootloader_integrity": True,
+        "bootloader_region": {"base": 0x00000000, "size": 0x10000},
+    }
+    comb_pos_status, comb_pos_halted, _ = _run_scenario(
+        checks_config=combined_cfg,
+        mem_initial={0x20001004: 0, 0x00000000: 0x20003F00, 0x00000004: 0x00000101},
+        update_at_0_3s={0x20001004: 0xA5A50001},
+        update_at_1_2s=None,
+    )
+    assert comb_pos_halted == [True]
+    assert comb_pos_status["stimulus_early_stop"]["halted_mid_slice"] is True
+    assert comb_pos_status["stimulus_early_stop"]["stopped_at_emulated_s"] < 1.0
+
+    # Invalid bootloader reset vector (non-Thumb, outside region) blocks mid-slice halt.
+    comb_neg_status, comb_neg_halted, _ = _run_scenario(
+        checks_config=combined_cfg,
+        mem_initial={0x20001004: 0xA5A50001, 0x00000000: 0x20003F00, 0x00000004: 0x00000000},
+        update_at_0_3s=None,
+        update_at_1_2s=None,
+    )
+    assert comb_neg_halted == [False]
+    assert comb_neg_status["stimulus_early_stop"]["halted_mid_slice"] is False
 
 
 def test_slice_mode_remains_active_for_calibration_clean_followups():

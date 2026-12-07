@@ -16233,8 +16233,18 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             if bool(_stimulus_api_for_stop.is_complete_for_boot()):
                 stimulus_early_stop_state['triggered'] = True
                 stimulus_early_stop_state['stopped_at_iter'] = int(cur_iter) + 1
+                _stop_emulated_s = float(cur_emulated_s)
+                _mid_v = stimulus_early_stop_state.get('completed_at_virtual_s')
+                if (
+                    stimulus_early_stop_state.get('halted_mid_slice')
+                    and _mid_v is not None
+                ):
+                    try:
+                        _stop_emulated_s = min(_stop_emulated_s, float(_mid_v))
+                    except Exception:
+                        pass
                 stimulus_early_stop_state['stopped_at_emulated_s'] = round(
-                    float(cur_emulated_s), 6
+                    _stop_emulated_s, 6
                 )
         except Exception:
             pass
@@ -16250,26 +16260,38 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             )
         )
         if _has_structured:
+            _mid_matched_img = (
+                approved_dwell_state.get('matched_image')
+                if isinstance(approved_dwell_state, dict)
+                else None
+            )
             _eval_checks_fn = globals().get('evaluate_structured_success_checks')
             try:
+                from success_checks import has_image_scoped_checks as _has_img_checks
+                if _mid_matched_img is None and _has_img_checks(_cfg_checks):
+                    return False
                 if callable(_eval_checks_fn):
-                    _chk_ok, _chk_obs = _eval_checks_fn()
+                    _chk_obs = (
+                        _eval_checks_fn(_mid_matched_img)
+                        if _mid_matched_img is not None
+                        else _eval_checks_fn()
+                    )
                 else:
                     from success_checks import evaluate_success_checks as _eval_sc
-                    _chk_ok, _chk_obs = _eval_sc(
+                    _chk_obs = _eval_sc(
                         _cfg_checks,
                         bus,
                         as_int,
                         fmt_u32,
-                        None,
+                        _mid_matched_img,
                         int(globals().get('sram_start', 0) or 0),
                         int(globals().get('sram_end', 0) or 0),
                         globals().get('success_checks_parse_error'),
                         globals().get('_mram_address_is_uncorrectable'),
                     )
-                if not _chk_ok:
+                if not isinstance(_chk_obs, dict) or not bool(_chk_obs.get('all_ok')):
                     return False
-                if isinstance(_chk_obs, dict) and (
+                if (
                     _chk_obs.get('memory_checks_ok') is False
                     or _chk_obs.get('config_checks_ok') is False
                     or _chk_obs.get('bootloader_integrity_ok') is False
@@ -16392,6 +16414,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         stimulus_early_stop_state['halted_mid_slice'] = False
         stimulus_early_stop_state['completed_boot_index'] = None
         stimulus_early_stop_state['completed_at_emulated_s'] = None
+        stimulus_early_stop_state['completed_at_virtual_s'] = None
         try:
             if not fault_early_stop_state.get('detected') and not lockup_state.get('detected'):
                 cpu_ref.IsHalted = False
@@ -17456,6 +17479,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             if stimulus_early_stop_state.get('halted_mid_slice') and _stim_pending_now:
                 stimulus_early_stop_state['halted_mid_slice'] = False
                 stimulus_early_stop_state['completed_boot_index'] = None
+                stimulus_early_stop_state['completed_at_virtual_s'] = None
                 try:
                     cpu_ref.IsHalted = False
                 except Exception:
@@ -18068,6 +18092,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             if stimulus_early_stop_state.get('halted_mid_slice'):
                 stimulus_early_stop_state['halted_mid_slice'] = False
                 stimulus_early_stop_state['completed_boot_index'] = None
+                stimulus_early_stop_state['completed_at_virtual_s'] = None
                 try:
                     cpu_ref.IsHalted = False
                 except Exception:
