@@ -432,7 +432,7 @@ def bundle_observation(source: Dict[str, Any], inputs: Dict[str, Any]) -> Dict[s
             and inputs["uncorrectable_words_at_fault"]
         ):
             signals["uncorrectable_words_at_fault"] = list(inputs["uncorrectable_words_at_fault"])
-    for stage in ("semantic_state", "fault_semantic_state"):
+    for stage in ("semantic_state", "fault_semantic_state", "stimulus_status"):
         if isinstance(source.get(stage), dict):
             observation[stage] = source[stage]
     return observation

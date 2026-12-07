@@ -4084,6 +4084,18 @@ if metadata_delta_fields_raw:
         })
 metadata_delta_enabled = len(metadata_delta_fields) > 0
 
+setup_phases_raw = get_optional_var('setup_phases', '').strip()
+setup_phases = tuple(
+    p.strip() for p in setup_phases_raw.split(',') if p.strip()
+)
+setup_on_recovery = get_optional_var(
+    'setup_on_recovery', 'true'
+).strip().lower() not in ('0', 'false', 'no')
+profile_repo_root = get_optional_var('profile_repo_root', '').strip()
+stimulus_require_completion = get_optional_var(
+    'stimulus_require_completion', 'false'
+).strip().lower() in ('1', 'true', 'yes')
+
 _base_phase_context = {
     'boot_cycles': int(boot_cycles),
     'boot_cycle_hook': boot_cycle_hook,
@@ -4092,6 +4104,8 @@ _base_phase_context = {
     ),
     'expected_rollback_at_cycle': expected_rollback_at_cycle,
     'setup_args': dict(setup_args),
+    'setup_phases': list(setup_phases),
+    'setup_on_recovery': bool(setup_on_recovery),
     'stimulus_frames': list(declarative_stimulus_frames),
     'success_criteria': {
         'vtor_in_slot': success_vtor_slot,
@@ -4132,10 +4146,23 @@ def _apply_phase_context(phase=None):
     global success_allow_fault_after_success
     global success_checks_config, success_checks_parse_error
     global setup_args, declarative_stimulus_frames
+    global setup_phases, setup_on_recovery
 
     context = _base_phase_context if phase is None else phase
     setup_args = dict(
         context.get('setup_args', _base_phase_context['setup_args']) or {}
+    )
+    setup_phases = tuple(
+        str(p).strip()
+        for p in (
+            context.get('setup_phases', _base_phase_context['setup_phases']) or ()
+        )
+        if str(p).strip()
+    )
+    setup_on_recovery = bool(
+        context.get(
+            'setup_on_recovery', _base_phase_context['setup_on_recovery']
+        )
     )
     declarative_stimulus_frames = list(
         context.get(
@@ -4143,6 +4170,8 @@ def _apply_phase_context(phase=None):
         ) or []
     )
     globals()['setup_args'] = setup_args
+    globals()['setup_phases'] = setup_phases
+    globals()['setup_on_recovery'] = setup_on_recovery
     queue_frames = globals().get('_queue_declarative_stimulus_frames')
     if callable(queue_frames):
         queue_frames(
@@ -4413,19 +4442,114 @@ def _publish_setup_hook_context():
 
 
 def _include_phase_setup(path, phase_key):
+    import os as _os
+    import sys as _sys
+
     script_path = str(path or '').strip()
     if not script_path:
         return False
+
+    # Honor optional setup_on_recovery / setup_phases filters before running.
+    _active_role = (
+        globals().get('_current_boot_role')
+        or globals().get('boot_role')
+    )
+    _role_phase = (
+        str(_active_role.get('phase') or '').strip().lower()
+        if isinstance(_active_role, dict)
+        else ''
+    )
+    if (
+        not bool(globals().get('setup_on_recovery', True))
+        and _role_phase == 'recovery'
+    ):
+        return False
+    _allowed_phases = tuple(
+        str(p).strip().lower()
+        for p in (globals().get('setup_phases') or ())
+        if str(p).strip()
+    )
+    if _allowed_phases:
+        _candidates = set()
+        if _role_phase:
+            _candidates.add(_role_phase)
+        _pk_str = str(phase_key or '').strip().lower()
+        if _pk_str:
+            _candidates.add(_pk_str)
+            if _pk_str.startswith('update:'):
+                _candidates.add(_pk_str.split(':', 1)[1])
+        if not (_candidates & set(_allowed_phases)):
+            return False
+
     key = '{}:{}'.format(str(phase_key or 'profile'), script_path)
     if setup_once_per_machine and key in _phase_setup_runs:
         return False
     _publish_setup_hook_context()
+
+    # Ensure setup_script directory, REPRO_BUNDLE_DIR, and repo_root are on sys.path.
+    _path_candidates = []
+    try:
+        _script_dir = _os.path.dirname(_os.path.abspath(script_path))
+        if _script_dir:
+            _path_candidates.append(_script_dir)
+    except Exception:
+        pass
+    _bundle_dir = str(_os.environ.get('REPRO_BUNDLE_DIR') or '').strip()
+    if _bundle_dir:
+        _bundle_hooks = _os.path.join(_bundle_dir, 'hooks')
+        if _os.path.isdir(_bundle_hooks):
+            _path_candidates.append(_bundle_hooks)
+        if _os.path.isdir(_bundle_dir):
+            _path_candidates.append(_bundle_dir)
+    for _root_key in ('profile_repo_root', 'repo_root'):
+        _root_val = str(globals().get(_root_key) or '').strip()
+        if _root_val and _os.path.isdir(_root_val):
+            _path_candidates.append(_root_val)
+    for _entry in reversed(_path_candidates):
+        if _entry and _entry not in _sys.path:
+            _sys.path.insert(0, _entry)
+
     _time_mod = globals().get('_time')
     _setup_t0 = _time_mod.time() if _time_mod is not None else 0.0
     _stim_fn = globals().get('_stimulus_wall_time_s')
     _stim_before = _stim_fn() if callable(_stim_fn) else 0.0
     try:
-        monitor.Parse('include @' + script_path)
+        if script_path.lower().endswith('.py'):
+            _exec_globals = dict(globals())
+            _exec_globals.update({
+                '__name__': '__tardigrade_setup_script__',
+                '__file__': script_path,
+                'monitor': monitor,
+                'machine': getattr(monitor, 'Machine', None),
+                'bus': globals().get('bus'),
+                'stimulus': globals().get('stimulus'),
+                'stimulus_api': globals().get('stimulus'),
+                'setup_args': dict(globals().get('setup_args') or {}),
+                'repo_root': (
+                    str(globals().get('profile_repo_root') or '').strip()
+                    or str(globals().get('repo_root') or '').strip()
+                ),
+            })
+            if isinstance(_active_role, dict):
+                _exec_globals.update({
+                    'boot_role': _active_role,
+                    'boot_phase': _active_role.get('phase'),
+                    'boot_generation': _active_role.get('generation'),
+                    'boot_source': _active_role.get('source'),
+                    'boot_preceding_cut': _active_role.get('preceding_cut'),
+                    'boot_preceding_cuts': _active_role.get('preceding_cuts'),
+                    'boot_reset_kind': _active_role.get('reset_kind'),
+                    'boot_cycle': _active_role.get('cycle'),
+                })
+            with open(script_path, 'r') as _setup_py_file:
+                _setup_py_src = _setup_py_file.read()
+            exec(
+                compile(_setup_py_src, script_path, 'exec'),
+                _exec_globals,
+                _exec_globals,
+            )
+        else:
+            monitor.Parse('include @' + script_path)
         _install_reset_hook = globals().get('_install_firmware_reset_hook')
         if callable(_install_reset_hook):
             # A setup script may be responsible for loading the ELF that owns the
@@ -4789,7 +4913,7 @@ def annotate_update_sequence_result(result):
             }
             for field in (
                 'boot_outcome', 'final_boot_outcome', 'final_outcome',
-                'fault_address', 'fault_pc',
+                'fault_address', 'fault_pc', 'stimulus_status',
             ):
                 if result.get(field) is not None:
                     fault_record[field] = result[field]
@@ -7947,6 +8071,16 @@ def collect_semantic_state(context):
     probe_context = dict(context) if isinstance(context, dict) else {}
     probe_context.setdefault('config', dict(state_probe_config))
     probe_context.setdefault('slot_geometry', _runtime_slot_geometry())
+    _probe_stim = globals().get('stimulus')
+    if (
+        'stimulus_status' not in probe_context
+        and _probe_stim is not None
+        and hasattr(_probe_stim, 'status')
+    ):
+        try:
+            probe_context['stimulus_status'] = _probe_stim.status()
+        except Exception:
+            pass
     probe_context.update(
         (key, value)
         for key, value in _probe_memory_context().items()
@@ -7998,6 +8132,7 @@ def build_cycle_record(cycle_index, boot_outcome, boot_slot, signals, stop_statu
     }
     record['signals'].setdefault('reset_kind', _cycle_reset_kind)
     _stimulus_api = globals().get('stimulus')
+    _cycle_stimulus_status = None
     if _stimulus_api is not None:
         if hasattr(_stimulus_api, 'drain_report'):
             _stimulus_events, _stimulus_start, _stimulus_end = (
@@ -8013,6 +8148,18 @@ def build_cycle_record(cycle_index, boot_outcome, boot_slot, signals, stop_statu
             )
         if _stimulus_events:
             record['stimulus'] = _stimulus_events
+        if hasattr(_stimulus_api, 'status'):
+            try:
+                _cycle_stimulus_status = _stimulus_api.status(
+                    boot_index=int(_stimulus_api.boot_index)
+                )
+            except Exception:
+                _cycle_stimulus_status = None
+            if isinstance(_cycle_stimulus_status, dict) and (
+                _cycle_stimulus_status.get('has_stimulus')
+                or _cycle_stimulus_status.get('sessions')
+            ):
+                record['stimulus_status'] = _cycle_stimulus_status
     _get_role_fn = globals().get('get_boot_role')
     if callable(_get_role_fn):
         _cycle_role = _get_role_fn()
@@ -8035,7 +8182,7 @@ def build_cycle_record(cycle_index, boot_outcome, boot_slot, signals, stop_statu
             for field in ('error_pc', 'error_peripheral'):
                 if stop_status.get(field) is not None:
                     record[field] = stop_status[field]
-    semantic_state = collect_semantic_state({
+    _semantic_ctx = {
         'cycle': int(cycle_index),
         'boot_outcome': boot_outcome,
         'boot_slot': boot_slot,
@@ -8043,7 +8190,10 @@ def build_cycle_record(cycle_index, boot_outcome, boot_slot, signals, stop_statu
         'fault_injected': bool(fault_injected),
         'stage': 'boot_cycle',
         'reset_kind': _cycle_reset_kind,
-    })
+    }
+    if isinstance(_cycle_stimulus_status, dict):
+        _semantic_ctx['stimulus_status'] = _cycle_stimulus_status
+    semantic_state = collect_semantic_state(_semantic_ctx)
     if semantic_state is not None:
         record['semantic_state'] = semantic_state
     if (
@@ -12952,6 +13102,31 @@ def _run_clean_update_phase(phase, phase_index):
     if phase_fault_address is None:
         phase_fault_address = '0x{:08X}'.format(int(pc_value) & 0xFFFFFFFF)
 
+    _phase_stimulus_status = None
+    _phase_stim_api = globals().get('stimulus')
+    if _phase_stim_api is not None and hasattr(_phase_stim_api, 'status'):
+        try:
+            _phase_stimulus_status = _phase_stim_api.status('all')
+        except Exception:
+            _phase_stimulus_status = None
+    if (
+        bool(globals().get('stimulus_require_completion', False))
+        and isinstance(_phase_stimulus_status, dict)
+        and _phase_stimulus_status.get('failed')
+        and final_outcome == 'success'
+    ):
+        log(
+            'update_phase {}: stimulus completion FAILED (completed {}/{}, pending={}, rejected={}, cancelled={})'.format(
+                phase_name,
+                _phase_stimulus_status.get('completed', 0),
+                _phase_stimulus_status.get('expected', 0),
+                _phase_stimulus_status.get('pending', 0),
+                _phase_stimulus_status.get('rejected', 0),
+                _phase_stimulus_status.get('cancelled', 0),
+            )
+        )
+        final_outcome = 'stimulus_incomplete'
+
     result = {
         'phase_name': phase_name,
         'boot_outcome': boot_outcome,
@@ -12965,6 +13140,11 @@ def _run_clean_update_phase(phase, phase_index):
         # (when captured at exception entry) or stop PC as its fault site.
         'fault_address': phase_fault_address,
     }
+    if isinstance(_phase_stimulus_status, dict) and (
+        _phase_stimulus_status.get('has_stimulus')
+        or _phase_stimulus_status.get('sessions')
+    ):
+        result['stimulus_status'] = _phase_stimulus_status
     if final_image_evidence is not None:
         result['previous_image_evidence'] = final_image_evidence
     if final_outcome == 'previous_image':
@@ -15684,6 +15864,17 @@ def run_state_fault(fault_at):
         result['approved_image_running'] = dict(signals['approved_image_running'])
     if isinstance(signals.get('function_return_probes'), dict):
         result['function_return_probes'] = signals['function_return_probes']
+    _res_stim_api = globals().get('stimulus')
+    if _res_stim_api is not None and hasattr(_res_stim_api, 'status'):
+        try:
+            _res_stim_status = _res_stim_api.status('all')
+        except Exception:
+            _res_stim_status = None
+        if isinstance(_res_stim_status, dict) and (
+            _res_stim_status.get('has_stimulus')
+            or _res_stim_status.get('sessions')
+        ):
+            result['stimulus_status'] = _res_stim_status
     if eff_criteria is not None:
         result['effective_success_criteria'] = eff_criteria
     if semantic_state is not None:
@@ -21557,6 +21748,17 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
         result['approved_image_running'] = dict(signals['approved_image_running'])
     if isinstance(signals.get('function_return_probes'), dict):
         result['function_return_probes'] = signals['function_return_probes']
+    _res_stim_api = globals().get('stimulus')
+    if _res_stim_api is not None and hasattr(_res_stim_api, 'status'):
+        try:
+            _res_stim_status = _res_stim_api.status('all')
+        except Exception:
+            _res_stim_status = None
+        if isinstance(_res_stim_status, dict) and (
+            _res_stim_status.get('has_stimulus')
+            or _res_stim_status.get('sessions')
+        ):
+            result['stimulus_status'] = _res_stim_status
     if fault_snapshot_bytes is not None:
         snapshot_analysis = analyze_fault_snapshot(
             fault_snapshot_bytes,
@@ -29926,6 +30128,8 @@ def _restore_pre_first_read_snapshot_state(
         _snap_load_started = _time.time()
         load_machine_snapshot(snapshot_record['path'])
         _snap_load_s = max(0.0, _time.time() - _snap_load_started)
+        if _stimulus_api is not None and hasattr(_stimulus_api, 'on_snapshot_restore'):
+            _stimulus_api.on_snapshot_restore()
         _snap_rk = (
             str(reset_kind or 'warm')
             if is_followup
