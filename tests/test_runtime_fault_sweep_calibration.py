@@ -283,6 +283,247 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
         self.assertTrue(count_only.EraseTraceEnabled)
         self.assertEqual(count_only.clears, ["write", "erase"])
 
+    def _run_dispatch_calibration_update_sequence(
+        self,
+        *,
+        on_run_phase,
+        calibration_time_slice_explicit: bool = False,
+    ):
+        import json
+        import struct
+        import time as _time
+
+        tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))
+        wanted = {
+            "_calibration_phase2_trace_allowed",
+            "_enable_fine_trace",
+            "_calibration_trace_target",
+            "_reset_machine_for_calibration_phase",
+            "_execute_main_dispatch",
+        }
+        selected = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in wanted
+        ]
+        self.assertEqual({n.name for n in selected}, wanted)
+
+        class _FakeTracker:
+            WriteTraceWidthExplicit = True
+            PerWriteAccurate = True
+            OperationTraceFastMode = False
+            DiffLookahead = 32
+            SkipShadowScan = True
+            WriteTraceEnabled = False
+            EraseTraceEnabled = False
+            TrackingStartAddress = 0
+            TrackingStarted = True
+            StartHookInstalled = False
+            MemoryAccessHookInstalled = False
+
+            def __init__(self):
+                self.writes = 0
+                self.erases = 0
+                self.write_entries = []
+                self.erase_entries = []
+
+            def WriteTraceClear(self):
+                self.write_entries = []
+
+            def EraseTraceClear(self):
+                self.erase_entries = []
+
+            @property
+            def WriteTraceCount(self):
+                return len(self.write_entries)
+
+            @property
+            def EraseTraceCount(self):
+                return len(self.erase_entries)
+
+            def WriteTraceToString(self):
+                return "\n".join(self.write_entries)
+
+            def EraseTraceToString(self):
+                return "\n".join(self.erase_entries)
+
+        tracker = _FakeTracker()
+        state = {
+            "baseline_restored": False,
+            "restore_calls": 0,
+            "raw_reset_calls": 0,
+            "run_labels": [],
+        }
+
+        def restore_phase1_baseline():
+            state["restore_calls"] += 1
+            state["baseline_restored"] = True
+
+        def raw_machine_reset():
+            state["raw_reset_calls"] += 1
+            state["baseline_restored"] = False
+
+        def run_until_done(_cpu, label="", **_kw):
+            state["run_labels"].append(label)
+            writes, erases = on_run_phase(state["baseline_restored"], label)
+            tracker.writes += writes
+            tracker.erases += erases
+            if tracker.WriteTraceEnabled:
+                for idx in range(1, writes + 1):
+                    tracker.write_entries.append(
+                        "{}:{}:{}:4:0x10000100".format(idx, (idx - 1) * 4, idx)
+                    )
+            if tracker.EraseTraceEnabled:
+                for idx in range(1, erases + 1):
+                    tracker.erase_entries.append(
+                        "{}:{}:{}:4096:0x10000200".format(idx, (idx - 1) * 4096, idx)
+                    )
+            return {
+                "reason": "pc_captured",
+                "emulated_time_s": 0.05,
+                "emulated_s": 0.05,
+                "elapsed_s": 0.01,
+                "pc": "0x10000400",
+                "executed_instructions": 1000,
+                "wall_time_breakdown": {},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            result_path = Path(td) / "cal_result.json"
+            fake_cpu = SimpleNamespace(
+                IsHalted=False,
+                GetRegisterUnsafe=lambda reg: 0x10000400 if reg == 15 else 0,
+            )
+            fake_bus = SimpleNamespace(ReadDoubleWord=lambda _addr: 0x10000000)
+            namespace = {
+                "json": json,
+                "struct": struct,
+                "_time": _time,
+                "calibration_mode": True,
+                "evaluation_mode": "execute",
+                "update_sequence_enabled": True,
+                "calibration_stop_address": 0,
+                "calibration_stop_on_success": False,
+                "calibration_time_slice": "0.02",
+                "calibration_time_slice_explicit": calibration_time_slice_explicit,
+                "run_duration": "1.0",
+                "progress_stall_timeout_s": 10.0,
+                "fault_types_mode": "both",
+                "include_erase_fault_points": False,
+                "heuristic_trace_required": False,
+                "calibration_trace_required": True,
+                "tracking_start_address_config": 0,
+                "pre_boot_write_count": 0,
+                "durability_model": "direct",
+                "result_file": str(result_path),
+                "_hash_bypass_active": False,
+                "_hash_bypass_symbols_raw": "",
+                "_hash_bypass_patches": [],
+                "_calibration_stop_state": {},
+                "_CALIBRATION_TRACE_COMPLETION_REASONS": frozenset(
+                    ("vtor_captured", "pc_captured")
+                ),
+                "backend": {"kind": "mram", "data": tracker, "bus_base": 0x10100000},
+                "bus": fake_bus,
+                "monitor": SimpleNamespace(Machine={"sysbus.cpu": fake_cpu}),
+                "as_int": int,
+                "fmt_u32": lambda v: "0x{:08X}".format(int(v) & 0xFFFFFFFF),
+                "log": lambda _m: None,
+                "get_optional_var": lambda _name, default="": default,
+                "_begin_fault_point": lambda: None,
+                "_start_boot_timing_context": lambda started_t=None: {"started_t": started_t or 0.0},
+                "_record_boot_machine_load_end": lambda _ctx: None,
+                "_record_boot_run_end": lambda _ctx: None,
+                "_finalize_boot_timing_context": lambda _ctx: {},
+                "disarm_fault": lambda: None,
+                "restore_phase1_baseline": restore_phase1_baseline,
+                "_reset_trial_boot_history": lambda _k="power_on": None,
+                "_machine_reset": raw_machine_reset,
+                "reload_images": lambda: None,
+                "apply_pre_boot_state": lambda: None,
+                "apply_hash_bypass": lambda: None,
+                "reset_nvmc_for_sweep": lambda: (
+                    setattr(tracker, "writes", 0),
+                    setattr(tracker, "erases", 0),
+                ),
+                "_prepare_calibration_stop": lambda: None,
+                "get_total_writes": lambda: tracker.writes,
+                "get_total_erases": lambda: tracker.erases,
+                "get_total_i2c_transactions": lambda: 0,
+                "get_total_otp_blows": lambda: 0,
+                "_copy_on_boot_vtor_settle_iters": lambda: 0,
+                "run_until_done": run_until_done,
+                "writeback_active": lambda: False,
+                "_calibration_counter_at_stop": lambda _k, cur, base: cur - base,
+                "evaluate_boot_outcome": lambda *_a, **_kw: ("success", "exec", {}),
+                "parse_write_trace_record": lambda line: tuple(
+                    int(p, 0) for p in line.split(":")
+                ),
+                "_calibration_event_within_stop": lambda **_kw: True,
+                "_writeback_legacy_trace_width": lambda: 4,
+                "write_trace_csv_header": lambda has_width=False, has_pc=False: "write_index,flash_offset,value,width,pc",
+                "_write_calibration_erase_trace_artifacts": lambda path, rows, _has_pc: (
+                    Path(path).write_text("erase_index,offset,writes_at,erase_size\n", encoding="utf-8"),
+                    len(rows),
+                )[1] and (None, len(rows)),
+                "effective_page_size": lambda: 4096,
+                "success_image_hash": False,
+                "approved_image_running_config": None,
+                "_snapshot_timing_counters": lambda: {},
+                "_assemble_boot_time_breakdown": lambda *_a, **_kw: {},
+                "add_emulator_start_to_breakdown": lambda bd, _s: bd,
+                "_session_emulator_start_and_load_s": 0.0,
+                "annotate_boot_span_result": lambda r: r,
+                "image_load_provenance": lambda: [],
+                "_json_dump_text": lambda payload: json.dumps(payload),
+            }
+            exec(
+                compile(ast.Module(body=selected, type_ignores=[]), str(PY_PATH), "exec"),
+                namespace,
+            )
+            namespace["_execute_main_dispatch"]()
+            return json.loads(result_path.read_text(encoding="utf-8")), state
+
+    def test_command_triggered_update_sequence_calibration_phase2_restores_baseline(
+        self,
+    ) -> None:
+        """Item 157 acceptance test 1: command-triggered update_sequence restores baseline in Phase 2."""
+        # Without restore_phase1_baseline(), the final phase's setup stimulus is absent
+        # so the boot performs 0 writes and 0 erases; with it, it performs 12 writes and 2 erases.
+        result, state = self._run_dispatch_calibration_update_sequence(
+            on_run_phase=lambda baseline_ok, _label: (12, 2) if baseline_ok else (0, 0),
+        )
+        self.assertEqual(state["run_labels"], ["calibration_p1", "calibration_p2"])
+        self.assertEqual(state["restore_calls"], 2)
+        self.assertEqual(state["raw_reset_calls"], 0)
+        self.assertEqual(result["total_writes"], 12)
+        self.assertEqual(result["total_erases"], 2)
+
+    def test_boot_triggered_update_sequence_calibration_phase2_restores_baseline(
+        self,
+    ) -> None:
+        """Item 157 acceptance test 2: boot-triggered update_sequence calibrates prepared boot, not blank boot."""
+        # Prepared baseline writes 14 words / 1 erase; blank boot would write 500 words / 8 erases.
+        result, state = self._run_dispatch_calibration_update_sequence(
+            on_run_phase=lambda baseline_ok, _label: (14, 1) if baseline_ok else (500, 8),
+        )
+        self.assertEqual(state["run_labels"], ["calibration_p1", "calibration_p2"])
+        self.assertEqual(state["restore_calls"], 2)
+        self.assertEqual(state["raw_reset_calls"], 0)
+        self.assertEqual(result["total_writes"], 14)
+        self.assertEqual(result["total_erases"], 1)
+
+        # When calibration_time_slice_explicit is set and Phase 1 already captured fine trace,
+        # Phase 2 is skipped and Phase 1's prepared-boot count is retained directly.
+        result_fast, state_fast = self._run_dispatch_calibration_update_sequence(
+            on_run_phase=lambda baseline_ok, _label: (14, 1) if baseline_ok else (500, 8),
+            calibration_time_slice_explicit=True,
+        )
+        self.assertEqual(state_fast["run_labels"], ["calibration_p1"])
+        self.assertEqual(state_fast["restore_calls"], 1)
+        self.assertEqual(result_fast["total_writes"], 14)
+        self.assertEqual(result_fast["total_erases"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
