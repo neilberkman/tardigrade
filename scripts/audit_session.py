@@ -24,6 +24,7 @@ from renode_runner import (
     CalibrationResult,
     RenodeTimeoutError,
     build_calibration_result,
+    configured_renode_point_budget,
     externalize_large_runtime_payloads,
     merge_robot_vars,
     parse_renode_point_timeout,
@@ -49,6 +50,7 @@ _SESSION_BATCH_OVERRIDE_KEYS = frozenset((
     "HEURISTIC_TRACE_REQUIRED",
     "CALIBRATION_TRACE_REQUIRED",
     "EXPECTED_EXEC_SHA256",
+    "POINT_BUDGET_S",
 ))
 
 
@@ -416,6 +418,9 @@ class PersistentAuditSession:
             "fault_at": -1,
             "result_file": str(ctrl_result_file),
         }
+        explicit_point_budget = configured_renode_point_budget(self._env)
+        if explicit_point_budget is not None:
+            req["var_overrides"] = {"point_budget_s": str(explicit_point_budget)}
         if expected_exec_sha256:
             req["expected_exec_sha256"] = str(expected_exec_sha256).strip()
         self._send_and_wait(req, timeout_s=timeout_s)
@@ -448,6 +453,16 @@ class PersistentAuditSession:
 
         prepared_vars = externalize_large_runtime_payloads(list(robot_vars), self.session_dir)
         is_state_search = list(fault_types) == ["rs"]
+        explicit_point_budget = configured_renode_point_budget(self._env)
+        if (
+            not is_state_search
+            and explicit_point_budget is not None
+            and not any(str(v).startswith("POINT_BUDGET_S:") for v in prepared_vars)
+        ):
+            prepared_vars = merge_robot_vars(
+                prepared_vars,
+                ["POINT_BUDGET_S:{}".format(explicit_point_budget)],
+            )
         progress_file: Optional[Path] = None
         if timeout_s is None:
             per_point = parse_renode_point_timeout(self._env)

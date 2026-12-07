@@ -350,6 +350,13 @@ def parse_renode_point_timeout(env: Dict[str, str]) -> Optional[float]:
     return value
 
 
+def configured_renode_point_budget(env: Dict[str, str]) -> Optional[float]:
+    """Return explicit per-point wall-clock budget when set via CLI or env."""
+    if "OTA_RENODE_POINT_TIMEOUT_S" not in env:
+        return None
+    return parse_renode_point_timeout(env)
+
+
 def parse_renode_robot_timeout_minutes(env: Dict[str, str]) -> Optional[int]:
     """Read optional Robot per-suite timeout override from environment."""
     raw = str(env.get("OTA_RENODE_ROBOT_TIMEOUT_MINUTES", "") or "").strip()
@@ -1100,6 +1107,15 @@ def run_single_point(
     if robot_timeout_override_m is not None:
         single_point_timeout_m = max(single_point_timeout_m, robot_timeout_override_m)
 
+    explicit_point_budget = configured_renode_point_budget(env)
+    if (
+        not calibration
+        and explicit_point_budget is not None
+        and not any(str(v).startswith("POINT_BUDGET_S:") for v in robot_vars)
+    ):
+        robot_vars = merge_robot_vars(
+            robot_vars, ["POINT_BUDGET_S:{}".format(explicit_point_budget)]
+        )
     robot_vars = externalize_large_runtime_payloads(robot_vars, point_dir)
 
     cmd = [
@@ -1613,6 +1629,15 @@ def run_batch(
         if variables.get("STATE_SEARCH_PARTIAL_REPORT"):
             partial = Path(variables["STATE_SEARCH_PARTIAL_REPORT"])
         had_checkpoint = checkpoint is not None and checkpoint.exists()
+    explicit_point_budget = configured_renode_point_budget(env)
+    if (
+        not state_search_batch
+        and explicit_point_budget is not None
+        and not any(str(v).startswith("POINT_BUDGET_S:") for v in robot_vars)
+    ):
+        robot_vars = merge_robot_vars(
+            robot_vars, ["POINT_BUDGET_S:{}".format(explicit_point_budget)]
+        )
     robot_vars = externalize_large_runtime_payloads(robot_vars, batch_dir)
     cmd = [
         renode_test,
