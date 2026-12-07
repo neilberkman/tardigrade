@@ -460,3 +460,137 @@ def test_response_timeout_validation_positive_and_negative() -> None:
     for bad in (0, -1.0, True, "bad", float("inf")):
         with pytest.raises(StimulusError, match="response_timeout_s"):
             api.queue_frame("uart", b"x", response_timeout_s=bad)
+
+
+def test_multistep_handoff_exchange_completes_when_total_exceeds_response_timeout() -> None:
+    """Item 153 acceptance test 1: 10-step handoff='response' completes in 0.5s with response_timeout_s=0.2."""
+    clock = [0.0]
+    delivered: list[bytes] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda _s, _cb: object(),
+        hook_remover=lambda _t: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+        time_provider=lambda: clock[0],
+    )
+    for idx in range(10):
+        expected_resp = f"ok_{idx}"
+        api.queue_frame(
+            "uart",
+            f"req_{idx}".encode("ascii"),
+            label=f"step_{idx}",
+            idle_symbol="idle_loop",
+            quiet_gap=0,
+            handoff="response" if idx > 0 else None,
+            response_predicate=lambda r, exp=expected_resp: str(r) == exp,
+            response_timeout_s=0.2,
+        )
+
+    criteria_held_since = 0.0
+    # Deliver step 0 at t=0.0.
+    assert api.pump("idle_loop") == 1
+    assert len(delivered) == 1
+
+    # Complete each step in 0.05s (total 0.50s > 0.20s response_timeout_s), polling
+    # expire_overdue_responses at every 0.025s tick along the way.
+    for idx in range(10):
+        clock[0] = round(idx * 0.05 + 0.025, 6)
+        expired_mid = api.expire_overdue_responses(
+            now_s=clock[0],
+            default_timeout_s=0.2,
+            criteria_held_since_s=criteria_held_since,
+        )
+        assert expired_mid == [], f"premature expiry during step {idx} at t={clock[0]}"
+
+        clock[0] = round((idx + 1) * 0.05, 6)
+        matched = api.observe_response(f"ok_{idx}")
+        assert matched == [idx + 1]
+
+        expired_post = api.expire_overdue_responses(
+            now_s=clock[0],
+            default_timeout_s=0.2,
+            criteria_held_since_s=criteria_held_since,
+        )
+        assert expired_post == [], f"premature expiry after step {idx} at t={clock[0]}"
+
+    assert len(delivered) == 10
+    status = api.status(0)
+    assert status["completed"] == 10
+    assert status["timed_out"] == 0
+    assert status["cancelled"] == 0
+    assert status["all_completed"] is True
+    assert not any(ev["status"] == "response_timeout" for ev in api.report())
+
+
+def test_multistep_handoff_stalled_step_expires_after_per_step_timeout() -> None:
+    """Item 153 acceptance test 2: dropped reply on step 5 expires ~0.2s after step 5 delivery."""
+    clock = [0.0]
+    delivered: list[bytes] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda _s, _cb: object(),
+        hook_remover=lambda _t: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+        time_provider=lambda: clock[0],
+    )
+    for idx in range(10):
+        expected_resp = f"ok_{idx}"
+        api.queue_frame(
+            "uart",
+            f"req_{idx}".encode("ascii"),
+            label=f"step_{idx}",
+            idle_symbol="idle_loop",
+            quiet_gap=0,
+            handoff="response" if idx > 0 else None,
+            response_predicate=lambda r, exp=expected_resp: str(r) == exp,
+            response_timeout_s=0.2,
+        )
+
+    criteria_held_since = 0.0
+    assert api.pump("idle_loop") == 1
+
+    # Steps 0..4 succeed at 0.05s each -> step 5 is delivered at t=0.25s.
+    for idx in range(5):
+        clock[0] = round((idx + 1) * 0.05, 6)
+        assert api.observe_response(f"ok_{idx}") == [idx + 1]
+    assert len(delivered) == 6  # steps 0..5 delivered
+
+    # Drop step 5's reply: at t=0.40 (0.15s after step 5 delivery, 0.40s after criteria_held),
+    # step 5 must NOT have expired yet and steps 6..9 must NOT expire prematurely.
+    clock[0] = 0.40
+    assert (
+        api.expire_overdue_responses(
+            now_s=clock[0],
+            default_timeout_s=0.2,
+            criteria_held_since_s=criteria_held_since,
+        )
+        == []
+    )
+
+    # At t=0.45 (0.20s after step 5 delivery at t=0.25), step 5 expires and cancels steps 6..9.
+    clock[0] = 0.45
+    expired = api.expire_overdue_responses(
+        now_s=clock[0],
+        default_timeout_s=0.2,
+        criteria_held_since_s=criteria_held_since,
+    )
+    assert expired == [6]  # 1-based id of step_5
+
+    events = api.report()
+    timeout_events = [ev for ev in events if ev["status"] == "response_timeout"]
+    assert len(timeout_events) == 1
+    assert timeout_events[0]["label"] == "step_5"
+    assert abs(timeout_events[0]["delivered_at_s"] - 0.25) < 1e-6
+    assert abs(timeout_events[0]["timed_out_at_s"] - 0.45) < 1e-6
+    assert abs(timeout_events[0]["elapsed_s"] - 0.20) < 1e-6
+
+    cancelled_labels = [ev["label"] for ev in events if ev["status"] == "cancelled"]
+    assert cancelled_labels == ["step_6", "step_7", "step_8", "step_9"]
+    assert api.has_pending(0) is False
+    status = api.status(0)
+    assert status["completed"] == 5
+    assert status["timed_out"] == 1
+    assert status["cancelled"] == 4
+    assert status["all_completed"] is False
