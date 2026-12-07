@@ -1872,6 +1872,7 @@ def _check_reference_atomicity_control(
         unknown = sorted(
             set(fault_site) - {
                 "phase", "outcomes", "ranges", "address_path", "address_pattern",
+                "symbol", "file", "line",
             }
         )
         if unknown:
@@ -1893,24 +1894,33 @@ def _check_reference_atomicity_control(
         else:
             observed = result_dict
         outcomes = fault_site.get("outcomes")
-        if not isinstance(outcomes, list) or not outcomes or not all(
-            isinstance(value, str) and value.strip() for value in outcomes
-        ):
+        has_symbolic_meta = bool(
+            fault_site.get("symbol") is not None or fault_site.get("file") is not None
+        )
+        if outcomes is not None:
+            if not isinstance(outcomes, list) or not outcomes or not all(
+                isinstance(value, str) and value.strip() for value in outcomes
+            ):
+                raise ValueError(
+                    "reference_state_atomicity control fault_site outcomes must be "
+                    "a non-empty list"
+                )
+            outcome = observed.get("boot_outcome")
+            if outcome is None:
+                outcome = observed.get("final_boot_outcome")
+            if outcome is None:
+                outcome = observed.get("final_outcome")
+            if outcome is None and phase is None:
+                outcome = result.boot_outcome
+            if str(outcome or "") not in {value.strip() for value in outcomes}:
+                raise ValueError(
+                    "reference_state_atomicity control fault_site outcome {!r} is "
+                    "not allowed".format(outcome)
+                )
+        elif not has_symbolic_meta:
             raise ValueError(
                 "reference_state_atomicity control fault_site outcomes must be "
                 "a non-empty list"
-            )
-        outcome = observed.get("boot_outcome")
-        if outcome is None:
-            outcome = observed.get("final_boot_outcome")
-        if outcome is None:
-            outcome = observed.get("final_outcome")
-        if outcome is None and phase is None:
-            outcome = result.boot_outcome
-        if str(outcome or "") not in {value.strip() for value in outcomes}:
-            raise ValueError(
-                "reference_state_atomicity control fault_site outcome {!r} is "
-                "not allowed".format(outcome)
             )
         ranges = fault_site.get("ranges")
         if not isinstance(ranges, list) or not ranges:
