@@ -410,6 +410,35 @@ def prepare_run_environment(
     return env
 
 
+def cleanup_transient_runtime_dirs(root: Path) -> int:
+    """Recursively remove transient Renode/.NET temp dirs under ``root``.
+
+    Deletes ``.tmp``, ``.dotnet_bundle``, and ``audit_session/tmp`` directories
+    at any nesting depth while keeping logs, reports, and retained Robot or
+    session artifacts intact.
+    """
+    root_path = Path(root)
+    if not root_path.exists():
+        return 0
+    removed = 0
+    for dirpath, dirnames, _filenames in os.walk(str(root_path), topdown=True):
+        parent_name = Path(dirpath).name
+        prune: List[str] = []
+        for dname in list(dirnames):
+            if dname in (".tmp", ".dotnet_bundle") or (
+                dname == "tmp" and parent_name == "audit_session"
+            ):
+                target = Path(dirpath) / dname
+                if target.is_symlink():
+                    continue
+                shutil.rmtree(target, ignore_errors=True)
+                prune.append(dname)
+                removed += 1
+        for dname in prune:
+            dirnames.remove(dname)
+    return removed
+
+
 def _renode_process_timeout(timeout_s: Optional[float]) -> Optional[float]:
     if timeout_s is None:
         return None
@@ -1175,7 +1204,7 @@ def run_single_point(
     finally:
         if not keep_run_artifacts and rf_results.exists():
             shutil.rmtree(rf_results, ignore_errors=True)
-        if not keep_run_artifacts and temp_root.exists():
+        if temp_root.exists():
             shutil.rmtree(temp_root, ignore_errors=True)
 
 
@@ -1711,7 +1740,7 @@ def run_batch(
     finally:
         if not keep_run_artifacts and rf_results.exists():
             shutil.rmtree(rf_results, ignore_errors=True)
-        if not keep_run_artifacts and temp_root.exists():
+        if temp_root.exists():
             shutil.rmtree(temp_root, ignore_errors=True)
 
 

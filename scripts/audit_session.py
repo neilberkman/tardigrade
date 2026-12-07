@@ -595,5 +595,5 @@ class PersistentAuditSession:
                         pass
             self._stdout_fp = None
             self._stderr_fp = None
-            if not self.keep_run_artifacts:
-                shutil.rmtree(self.bundle_dir, ignore_errors=True)
+            shutil.rmtree(self.bundle_dir, ignore_errors=True)
+            shutil.rmtree(self.temp_root, ignore_errors=True)
