@@ -433,6 +433,7 @@ def _platform_supports_uncorrectable_read_log(
     from peripheral_sources import (
         PeripheralSourceError,
         PeripheralSources,
+        peripheral_search_dirs,
         platform_description_files,
         referenced_identifiers,
         resolve_platform_peripherals,
@@ -451,7 +452,7 @@ def _platform_supports_uncorrectable_read_log(
     if getattr(profile, "nvm_controller", None):
         script_types.append("GenericNvmController")
 
-    peripherals_dir = (repo_root / "peripherals").resolve()
+    search_dirs = peripheral_search_dirs(repo_root)
     extra_paths: List[Path] = []
     for extra in getattr(profile, "extra_peripherals", None) or ():
         try:
@@ -462,14 +463,17 @@ def _platform_supports_uncorrectable_read_log(
             extra_paths.append(extra_path)
 
     cs_paths: List[Path] = []
-    if peripherals_dir.is_dir():
+    if any(d.is_dir() for d in search_dirs):
         try:
-            sources = PeripheralSources.scan(peripherals_dir)
+            sources = PeripheralSources.scan_directories(search_dirs)
             needed = resolve_platform_peripherals(sources, combined_repl_text, script_types)
             tracked = set(needed.include)
             untracked_extras: List[Path] = []
             for extra_path in extra_paths:
-                if extra_path.parent == peripherals_dir and extra_path.name in sources.declares:
+                if (
+                    extra_path.name in sources.declares
+                    and sources.path_for(extra_path.name).resolve() == extra_path
+                ):
                     tracked.add(extra_path.name)
                 else:
                     untracked_extras.append(extra_path)
@@ -483,7 +487,7 @@ def _platform_supports_uncorrectable_read_log(
                 if name not in needed.platform_included
             ]
             cs_paths.extend(
-                peripherals_dir / cs_name
+                sources.path_for(cs_name)
                 for cs_name in (*include_names, *needed.platform_included)
             )
             cs_paths.extend(untracked_extras)

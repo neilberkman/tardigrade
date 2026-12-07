@@ -141,7 +141,7 @@ _SCAN_CACHE: dict[tuple, "PeripheralSources"] = {}
 
 @dataclass(frozen=True)
 class PeripheralSources:
-    """The declaration and dependency graph of one peripherals directory."""
+    """The declaration and dependency graph of one or more peripherals directories."""
 
     directory: Path
     # file name -> type names it declares at namespace level
@@ -150,16 +150,43 @@ class PeripheralSources:
     requires: Mapping[str, tuple[str, ...]]
     # file name -> other files that declare one of the same type names
     alternatives: Mapping[str, tuple[str, ...]]
+    # file name -> resolved source path on disk
+    files: Mapping[str, Path] = ()  # type: ignore[assignment]
+
+    def path_for(self, name: str) -> Path:
+        if isinstance(self.files, Mapping) and name in self.files:
+            return self.files[name]
+        return self.directory / name
 
     @classmethod
     def scan(cls, directory: Path) -> "PeripheralSources":
-        directory = Path(directory)
-        paths = sorted(directory.glob("*.cs"))
+        return cls.scan_directories((directory,))
+
+    @classmethod
+    def scan_directories(cls, directories: Iterable[Path]) -> "PeripheralSources":
+        resolved_dirs: list[Path] = []
+        for raw_dir in directories:
+            resolved = Path(raw_dir).resolve()
+            if resolved not in resolved_dirs:
+                resolved_dirs.append(resolved)
+        if not resolved_dirs:
+            raise PeripheralSourceError("no peripherals directories provided")
+
+        # Earlier directories take precedence when a filename exists in more
+        # than one directory (e.g. repo-local override over built-in sources).
+        file_map: dict[str, Path] = {}
+        for directory in resolved_dirs:
+            if not directory.is_dir():
+                continue
+            for path in sorted(directory.glob("*.cs")):
+                file_map.setdefault(path.name, path.resolve())
+
+        paths = [file_map[name] for name in sorted(file_map)]
         # Unchanged files give the same graph; a changed, added or removed
         # file changes the signature.
         signature = (
-            str(directory.resolve()),
-            tuple((p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in paths),
+            tuple(str(d) for d in resolved_dirs),
+            tuple((str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in paths),
         )
         cached = _SCAN_CACHE.get(signature)
         if cached is not None:
@@ -196,11 +223,13 @@ class PeripheralSources:
                     )
                 needed.add(files[0])
             requires[name] = tuple(sorted(needed))
+        primary_dir = next((d for d in resolved_dirs if d.is_dir()), resolved_dirs[0])
         scanned = cls(
-            directory=directory,
+            directory=primary_dir,
             declares=declares,
             requires=requires,
             alternatives={name: tuple(sorted(others)) for name, others in alternatives.items()},
+            files=dict(file_map),
         )
         _SCAN_CACHE.clear()
         _SCAN_CACHE[signature] = scanned
@@ -383,3 +412,22 @@ def resolve_platform_peripherals(
     ordered = sources.closure(wanted | platform_set)
     include = tuple(name for name in ordered if name not in platform_set)
     return PlatformPeripherals(include=include, platform_included=tuple(platform_included))
+
+
+def builtin_peripherals_dir() -> Path:
+    """Return Tardigrade's own built-in peripherals directory."""
+    return (Path(__file__).resolve().parent.parent / "peripherals").resolve()
+
+
+def peripheral_search_dirs(repo_root: Path) -> list[Path]:
+    """Return deduplicated peripheral directories: caller repo first, then Tardigrade built-ins."""
+    dirs: list[Path] = []
+    for candidate in (
+        (Path(repo_root) / "peripherals").resolve(),
+        builtin_peripherals_dir(),
+    ):
+        if candidate.is_dir() and candidate not in dirs:
+            dirs.append(candidate)
+    if not dirs:
+        dirs.append((Path(repo_root) / "peripherals").resolve())
+    return dirs

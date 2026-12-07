@@ -2236,3 +2236,155 @@ namespace["run_standalone_reproducer"]()
     assert result["recurred_failures"][0]["relation"] == "expected_clean_state"
 
 
+def test_export_repro_external_repo_root_includes_builtin_peripherals(tmp_path):
+    """Item 152 acceptance tests 1 & 2: external --repo-root resolves Tardigrade built-in peripherals."""
+    from profile_loader import load_profile
+    from repro_bundle_export import _platform_supports_uncorrectable_read_log
+
+    ext_root = tmp_path / "external_consumer"
+    (ext_root / "platforms").mkdir(parents=True)
+    (ext_root / "models").mkdir(parents=True)
+    (ext_root / "firmware").mkdir(parents=True)
+    # Deliberately NO peripherals/ directory inside ext_root.
+    assert not (ext_root / "peripherals").exists()
+
+    shutil.copy2(
+        ROOT / "tests/fixtures/custom_memory_tracker/MinimalCustomMemory.cs",
+        ext_root / "models/MinimalCustomMemory.cs",
+    )
+    shutil.copy2(
+        ROOT / "examples/phase2_mram_parity/firmware.elf",
+        ext_root / "firmware/boot.elf",
+    )
+    slot_bytes = bytes([0xFF] * 0x2000)
+    (ext_root / "firmware/slot.bin").write_bytes(slot_bytes)
+
+    (ext_root / "platforms/board.repl").write_text(
+        """
+cpu: CPU.CortexM @ sysbus
+    cpuType: "cortex-m0+"
+    nvic: nvic
+
+nvic: IRQControllers.NVIC @ sysbus 0xE000E000
+    -> cpu@0
+
+ram: Memory.MappedMemory @ sysbus 0x20000000
+    size: 0x2000
+
+customMem: Memory.MinimalCustomMemory @ sysbus 0x10100000
+    size: 0x2000
+    eraseFill: 0xFF
+
+tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000
+    TargetPeripheral: customMem
+    FlashBaseAddress: 0x10100000
+    FlashSize: 0x2000
+    ProgramUnitSize: 16
+    EraseFill: 0xFF
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    profile_path = ext_root / "profile.yaml"
+    profile_path.write_text(
+        """
+schema_version: 1
+name: external_custom_tracker
+platform: platforms/board.repl
+flash_backend: tracker
+extra_peripherals:
+  - models/MinimalCustomMemory.cs
+bootloader:
+  elf: firmware/boot.elf
+  entry: 0x10000000
+memory:
+  sram: { start: 0x20000000, end: 0x20002000 }
+  write_granularity: 16
+  page_size: 0x1000
+  slots:
+    exec: { base: 0x10100000, size: 0x1000 }
+    staging: { base: 0x10101000, size: 0x1000 }
+images:
+  exec: firmware/slot.bin
+success_criteria:
+  vtor_in_slot: exec
+fault_sweep:
+  mode: runtime
+  evaluation_mode: execute
+  fault_types: [power_loss]
+  mram_torn_word: uncorrectable
+  max_writes: 1
+expect:
+  should_find_issues: false
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # repro_bundle_export also finds CustomMemoryFaultTracker from Tardigrade built-ins.
+    loaded_profile = load_profile(profile_path, repo_root=ext_root)
+    assert _platform_supports_uncorrectable_read_log(loaded_profile, ext_root) is True
+
+    snap_file = ext_root / "fault_0.bin"
+    snap_file.write_bytes(slot_bytes)
+    snap_sha = hashlib.sha256(slot_bytes).hexdigest()
+    report_path = ext_root / "report.json"
+    report_path.write_text(
+        json.dumps({
+            "profile": "external_custom_tracker",
+            "profile_path": str(profile_path),
+            "verdict": "FAIL",
+            "renode_version": "Renode v1.17.1",
+            "runtime_sweep_results": [
+                {
+                    "fault_at": 0,
+                    "fault_type": "w",
+                    "fault_injected": True,
+                    "fault_address": "0x10100000",
+                    "boot_outcome": "no_boot",
+                    "boot_slot": None,
+                    "fault_class": "unrecoverable",
+                    "fault_snapshot_file": str(snap_file),
+                    "fault_snapshot": {
+                        "sha256": snap_sha,
+                        "size": len(slot_bytes),
+                        "uncorrectable_words": ["0x10100000"],
+                    },
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    bundle_dir = tmp_path / "bundle_out"
+    rc = export_repro.main([
+        str(report_path),
+        "w[0]",
+        str(bundle_dir),
+        "--repo-root",
+        str(ext_root),
+    ])
+    assert rc == 0
+
+    bundled_peripherals = {
+        p.name for p in (bundle_dir / "peripherals").glob("*.cs")
+    }
+    for required in (
+        "ITardigradeFaultInjectable.cs",
+        "FaultTracker.cs",
+        "CustomMemoryFaultTracker.cs",
+        "MinimalCustomMemory.cs",
+    ):
+        assert required in bundled_peripherals, f"missing {required} in {bundled_peripherals}"
+
+    resc_text = (bundle_dir / "reproduce.resc").read_text(encoding="utf-8")
+    load_pos = resc_text.index("machine LoadPlatformDescription")
+    inc_iface = resc_text.index("include @peripherals/ITardigradeFaultInjectable.cs")
+    inc_ft = resc_text.index("include @peripherals/FaultTracker.cs")
+    inc_cmft = resc_text.index("include @peripherals/CustomMemoryFaultTracker.cs")
+    inc_min = resc_text.index("include @peripherals/MinimalCustomMemory.cs")
+    assert inc_iface < inc_ft < inc_cmft < load_pos
+    assert inc_min < load_pos
+
+
