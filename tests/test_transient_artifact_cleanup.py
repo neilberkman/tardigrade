@@ -294,6 +294,182 @@ def test_multi_worker_sweep_keep_run_artifacts_leaves_zero_transient_dirs(tmp_pa
     assert (work_dir / "worker_1" / "chunk_0000" / "robot" / "output.xml").is_file()
 
 
+def test_multi_worker_sweep_keep_run_artifacts_preserves_chunks_for_invariant_only_and_clean_runs(
+    tmp_path: Path,
+) -> None:
+    """Item 162 acceptance tests 1 & 2: keep_run_artifacts preserves worker chunks on invariant-only and clean runs."""
+    profile = profile_loader.load_profile(_write_minimal_profile(tmp_path))
+
+    class InlineFuture:
+        def __init__(self, value):
+            self._value = value
+
+        def result(self):
+            return self._value
+
+    class InlineExecutor:
+        def __init__(self, max_workers):
+            self.max_workers = max_workers
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def submit(self, fn, *args, **kwargs):
+            return InlineFuture(fn(*args, **kwargs))
+
+    def run_case(tag: str, keep: bool, invariant_violations: list[dict[str, str]]) -> Path:
+        work_dir = tmp_path / tag / "audit_runs" / "run_0"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        (work_dir / "finding_validation").mkdir(parents=True, exist_ok=True)
+        (work_dir / "finding_validation" / "trace.txt").write_text("ok", encoding="utf-8")
+
+        def fake_worker(**kwargs):
+            base = Path(kwargs["work_dir_str"])
+            wdir = base / f"worker_{kwargs['worker_id']}"
+            cdir = wdir / "chunk_0000"
+            (wdir / ".dotnet_bundle").mkdir(parents=True, exist_ok=True)
+            (wdir / ".tmp").mkdir(parents=True, exist_ok=True)
+            (cdir / "robot" / "snapshots").mkdir(parents=True, exist_ok=True)
+            (cdir / "robot" / "snapshots" / "fault_1_w.bin").write_bytes(b"\xaa\xbb")
+            return [
+                {
+                    "fault_at": fp,
+                    "fault_requested": fp,
+                    "fault_type": "w",
+                    "fault_injected": True,
+                    "boot_outcome": "success",
+                    "fault_class": "benign",
+                    "invariant_violations": list(invariant_violations),
+                }
+                for fp in kwargs["fault_points"]
+            ]
+
+        with (
+            mock.patch("sweep._run_batch_worker", side_effect=fake_worker),
+            mock.patch("sweep.ProcessPoolExecutor", InlineExecutor),
+            mock.patch("sweep.as_completed", side_effect=lambda futs: list(futs)),
+        ):
+            sweep.run_runtime_sweep(
+                repo_root=ROOT,
+                renode_test="renode-test",
+                robot_suite="tests/ota_fault_point.robot",
+                profile=profile,
+                fault_points=[1, 2, 3, 4],
+                robot_vars=[],
+                work_dir=work_dir,
+                renode_remote_server_dir="",
+                include_control=False,
+                num_workers=2,
+                keep_run_artifacts=keep,
+            )
+        return work_dir
+
+    # Acceptance Test 1: invariant-only findings with boot_outcome="success", fault_class="benign".
+    inv_dir = run_case("invariant_only", True, [{"invariant": "custom_check", "message": "mismatch"}])
+    assert _find_transient_paths(inv_dir) == []
+    assert (inv_dir / "worker_0" / "chunk_0000" / "robot" / "snapshots" / "fault_1_w.bin").is_file()
+    assert (inv_dir / "worker_1" / "chunk_0000" / "robot" / "snapshots" / "fault_1_w.bin").is_file()
+    assert (inv_dir / "finding_validation" / "trace.txt").is_file()
+
+    # Acceptance Test 2a: clean run with keep_run_artifacts=True preserves chunks.
+    clean_keep = run_case("clean_keep", True, [])
+    assert _find_transient_paths(clean_keep) == []
+    assert (clean_keep / "worker_0" / "chunk_0000" / "robot" / "snapshots" / "fault_1_w.bin").is_file()
+    assert (clean_keep / "worker_1" / "chunk_0000" / "robot" / "snapshots" / "fault_1_w.bin").is_file()
+
+    # Acceptance Test 2b: clean run with keep_run_artifacts=False removes chunks.
+    clean_drop = run_case("clean_drop", False, [])
+    assert not (clean_drop / "worker_0" / "chunk_0000").exists()
+    assert not (clean_drop / "worker_1" / "chunk_0000").exists()
+    assert not (clean_drop / "finding_validation").exists()
+
+
+def test_trace_replay_persists_mram_fault_snapshot_identically_to_live_execute(tmp_path: Path) -> None:
+    """Item 162 acceptance test 3: trace-replay cuts pass persist_snapshot and write robot/snapshots/fault_*_w.bin."""
+    import ast
+    import hashlib
+    from types import SimpleNamespace
+
+    src = (ROOT / "scripts" / "run_runtime_fault_sweep.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    wanted = {
+        "_snapshot_artifact_path",
+        "persist_fault_snapshot",
+        "run_trace_replay_fault",
+        "run_trace_replay_fault_native",
+    }
+    # Verify both trace-replay callers pass persist_snapshot=... to _build_fault_result.
+    for fn_name in ("run_trace_replay_fault", "run_trace_replay_fault_native"):
+        fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_name)
+        build_calls = [
+            call
+            for call in ast.walk(fn_node)
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "_build_fault_result"
+        ]
+        assert len(build_calls) == 1
+        kw_names = {kw.arg for kw in build_calls[0].keywords}
+        assert "persist_snapshot" in kw_names, f"{fn_name} missing persist_snapshot"
+
+    # End-to-end check on _build_fault_result + persist_fault_snapshot writing fault_3_w.bin.
+    ns: dict[str, object] = {
+        "os": __import__("os"),
+        "result_file": str(tmp_path / "robot" / "results.json"),
+        "log": lambda _m: None,
+        "_time": SimpleNamespace(time=lambda: 0.0),
+        "classify_fault_result": lambda o, _s, _sig, effective_criteria=None: "benign" if o == "success" else o,
+        "merge_verification_probe_signals": lambda _s: None,
+        "skip_followup_on_terminal_fault": False,
+        "boot_cycles": 1,
+        "run_followup_boot_cycles": lambda o, *_a, **_kw: ([{"cycle": 0, "boot_outcome": o}], {}, 0),
+        "set_multiboot_cycles_run": lambda s, recs: s.__setitem__("multiboot_cycles_run", len(recs)),
+        "collect_semantic_state": lambda _ctx: None,
+        "postmortem_dump_no_boot": False,
+        "resume_trace_no_boot": False,
+        "fmt_u32": lambda v: "0x{:08X}".format(int(v)),
+        "as_int": int,
+        "backend": {"kind": "mram"},
+        "_writeback_snapshot_reconstruction_status": None,
+        "_apply_rc_injection_result_contract": lambda *_a, **_kw: None,
+        "writeback_active": lambda: False,
+        "durability_model": "direct",
+        "analyze_fault_snapshot": lambda raw, boot_slot=None, uncorrectable_words=None: {"sha256": hashlib.sha256(bytes(raw)).hexdigest()},
+        "re": __import__("re"),
+    }
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in {
+            "_snapshot_artifact_path",
+            "persist_fault_snapshot",
+            "_build_fault_result",
+        }:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "<rt>", "exec"), ns)
+
+    snap_bytes = bytearray(b"\x11\x22\x33\x44" * 16)
+    res = ns["_build_fault_result"](
+        3,
+        "w",
+        True,
+        0x1010000C,
+        3,
+        {},
+        boot_outcome="success",
+        boot_slot="exec",
+        fault_snapshot_bytes=snap_bytes,
+        extra_fields={"mram_fault_evidence": {"exact": True, "operation_kind": "program"}},
+        persist_snapshot=True,
+        recovery_writes=0,
+    )
+    snap_file = Path(res["fault_snapshot_file"])
+    assert snap_file.is_file()
+    assert snap_file.name == "fault_00000003_w.bin"
+    assert snap_file.parent.name == "snapshots"
+    assert hashlib.sha256(snap_file.read_bytes()).hexdigest() == hashlib.sha256(snap_bytes).hexdigest()
+
+
 def test_audit_bootloader_main_keep_run_artifacts_cleans_nested_transient_dirs(tmp_path: Path) -> None:
     profile_path = _write_minimal_profile(tmp_path, name="audit_cleanup")
     results_dir = tmp_path / "results"

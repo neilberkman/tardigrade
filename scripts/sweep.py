@@ -2065,20 +2065,12 @@ def run_runtime_sweep(
     # output and .dotnet_bundle copies waste 2-5GB per sweep.
     #
     # When keep_run_artifacts is False, always clean.  When True, still
-    # clean the .dotnet_bundle dirs (pure waste) but keep robot logs.
-    has_findings = any(
-        r.get("fault_class") not in (None, "benign", "skipped")
-        and r.get("boot_outcome") not in ("success", "skipped")
-        for r in results
-        if r.get("fault_at", -1) >= 0
-    )
+    # clean the .dotnet_bundle and .tmp dirs (pure waste) but preserve worker
+    # chunks (robot logs, fault snapshots) and finding_validation regardless
+    # of finding kind.
     import shutil
-    # Always clean transient .dotnet_bundle and .tmp dirs — large extracted
-    # .NET binaries and temp scratch files are never useful in retained artifacts.
     cleanup_transient_runtime_dirs(work_dir)
-    # Clean robot logs and finding_validation unless keeping artifacts
-    # and there are actual findings worth investigating.
-    if not keep_run_artifacts or not has_findings:
+    if not keep_run_artifacts:
         for pattern in ("worker_*/chunk_*", "finding_validation"):
             for target in work_dir.glob(pattern):
                 shutil.rmtree(target, ignore_errors=True)
