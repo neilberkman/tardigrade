@@ -244,3 +244,56 @@ def test_mcuboot_full_fault_coverage_nohashbypass_profile_chunking(
     assert len(chunks) == 712
 
 
+def test_fast_high_write_calibration_sizes_multi_point_execute_batches() -> None:
+    """Item 160 acceptance test 1: 20,000 writes in 3.0s batches >= 8 points per batch."""
+    pts = [int(round(i * 19999 / 31.0)) for i in range(32)]
+    chosen = _auto_execute_batch_points(
+        profile=_profile(),
+        evaluation_mode="execute",
+        fault_points=pts,
+        fault_types_list=["w"] * len(pts),
+        max_batch_points=0,
+        trace_file=None,
+        trace_file_bin=None,
+        calibration_elapsed_s=3.0,
+        calibration_total_writes=20000,
+        calibration_total_erases=0,
+    )
+    assert chosen >= 8
+
+
+def test_slow_high_write_calibration_stays_conservatively_batched() -> None:
+    """Item 160 acceptance test 2: 13,000 writes in 160.0s keeps batches small within 180s budget."""
+    pts = [int(round(i * 12999 / 31.0)) for i in range(32)]
+    chosen = _auto_execute_batch_points(
+        profile=_profile(),
+        evaluation_mode="execute",
+        fault_points=pts,
+        fault_types_list=["w"] * len(pts),
+        max_batch_points=0,
+        trace_file=None,
+        trace_file_bin=None,
+        calibration_elapsed_s=160.0,
+        calibration_total_writes=13000,
+        calibration_total_erases=0,
+    )
+    assert chosen == 1
+
+
+def test_program_trace_file_enters_trace_replay_batch_sizing() -> None:
+    """Item 160 acceptance test 3: program_trace_file selects trace-replay batch sizing."""
+    chosen = _auto_execute_batch_points(
+        profile=_profile(),
+        evaluation_mode="execute",
+        fault_points=list(range(16)),
+        fault_types_list=["w"] * 16,
+        max_batch_points=0,
+        trace_file=None,
+        trace_file_bin=None,
+        program_trace_file="/tmp/program_trace.csv",
+    )
+    assert chosen > 1
+    assert chosen == 16
+
+
+
