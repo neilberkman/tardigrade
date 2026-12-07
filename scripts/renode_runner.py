@@ -400,7 +400,9 @@ def profile_robot_timeout_minutes(
         phase2 = getattr(fault_sweep, "phase2_fault", None)
         state_search = getattr(phase2, "state_search", None)
         if getattr(state_search, "enabled", False):
-            robot_timeout_s = max(robot_timeout_s, state_search.max_wall_time_s + 120.0)
+            max_wall = getattr(state_search, "max_wall_time_s", None)
+            if max_wall is not None:
+                robot_timeout_s = max(robot_timeout_s, float(max_wall) + 120.0)
     return int(math.ceil(robot_timeout_s / 60.0))
 
 

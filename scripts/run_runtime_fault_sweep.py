@@ -5841,16 +5841,40 @@ if not _hash_bypass_pre_resolved and _hash_bypass_symbols_raw and backend['kind'
                 'bypass — calibration would produce invalid results.'.format(sym_name)
             )
 
+_hash_bypass_original_words = []
+
+
+def _capture_hash_bypass_original_words():
+    global _hash_bypass_original_words
+    if _hash_bypass_original_words or not _hash_bypass_patches:
+        return
+    captured = []
+    for addr, sym_name in _hash_bypass_patches:
+        captured.append((addr, as_int(bus.ReadDoubleWord(addr))))
+    _hash_bypass_original_words = captured
+
+
+def restore_hash_bypass_original():
+    for addr, orig_word in _hash_bypass_original_words:
+        bus.WriteDoubleWord(addr, orig_word)
+
+
 def apply_hash_bypass():
     # ARM Thumb: movs r0, #0 + bx lr = return 0.  Little-endian 32-bit: 0x47702000.
     # Write via sysbus so it works regardless of which memory region the symbol is in
     # (boot_rom vs nvm flash).
+    _capture_hash_bypass_original_words()
     for addr, sym_name in _hash_bypass_patches:
         bus.WriteDoubleWord(addr, 0x47702000)
 
-_hash_bypass_active = len(_hash_bypass_patches) > 0
-if _hash_bypass_active:
-    log('hash_bypass: {} symbols resolved'.format(len(_hash_bypass_patches)))
+
+_audit_session_mode_early = bool(get_optional_var('audit_session_dir', '').strip())
+_hash_bypass_active = (len(_hash_bypass_patches) > 0) and (not _audit_session_mode_early)
+if _hash_bypass_patches:
+    log('hash_bypass: {} symbols resolved{}'.format(
+        len(_hash_bypass_patches),
+        ' (deferred for persistent audit session)' if _audit_session_mode_early else '',
+    ))
 
 # ---------------------------------------------------------------------------
 # RC injection: force flash_area_write()-style wrappers to return -EIO after
@@ -20839,13 +20863,24 @@ def patch_instruction_halfwords(skip_addr, skip_count, patch_model):
     return patch_meta
 
 
+def restore_instruction_halfwords(patch_meta):
+    if not isinstance(patch_meta, dict) or not patch_meta.get('supported'):
+        return
+    for addr, original in zip(
+        patch_meta.get('patched_addresses', []),
+        patch_meta.get('original_halfwords', []),
+    ):
+        bus.WriteWord(int(addr), int(original) & 0xFFFF)
+
+
 def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
     # Run a single instruction-skip fault: NOP the instruction(s) at
     # *skip_addr*, then boot the firmware and check recovery.
     #
     # The address is patched AFTER images and pre-boot state are loaded,
     # so the patch applies to the code the bootloader will execute.
-    # After the test, images are reloaded to restore original code.
+    # Original halfwords are restored in a finally block so subsequent fault
+    # points in the same Renode session see unmodified code even in boot_rom.
     global progress_stall_timeout_s
     if skip_count is None:
         skip_count = _instruction_skip_count
@@ -20893,164 +20928,171 @@ def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
                 'original_halfwords': ['0x{:04X}'.format(h) for h in original_halfwords],
             },
         }
-    if '_terminal_error_state' in globals():
-        mark_terminal_error_patch_applied(skip_addr)
-    log('fp=0x{:X} type=i model={} patched {} halfword(s) across {} instruction(s) at 0x{:08X}'.format(
-        skip_addr,
-        patch_meta.get('model'),
-        len(patched_halfwords),
-        skip_count,
-        skip_addr & 0xFFFFFFFF))
-
-    # Suppress sysbus WARNING logs during instruction_skip boot.  NOP'd
-    # crypto/math instructions cause wild-pointer dereferences that hit
-    # unmapped addresses → Renode emits a WARNING per access → gigabytes
-    # of useless log.  These are expected DoS outcomes, not diagnostic data.
     try:
-        monitor.Parse('logLevel 3 sysbus')
-    except Exception:
-        pass
+        if '_terminal_error_state' in globals():
+            mark_terminal_error_patch_applied(skip_addr)
+        log('fp=0x{:X} type=i model={} patched {} halfword(s) across {} instruction(s) at 0x{:08X}'.format(
+            skip_addr,
+            patch_meta.get('model'),
+            len(patched_halfwords),
+            skip_count,
+            skip_addr & 0xFFFFFFFF))
 
-    arm_vtor_watchpoint()
-    p1_max_iters = phase1_max_iters(default_s=4.0)
-    # Instruction-skip phase 1: cap wall time to 2 real seconds.  Normal
-    # boots complete in < 0.5s (VTOR captured early); stuck boots (HardFault,
-    # long loop from NOP'd instruction) would otherwise burn 120-150s via
-    # the default phase1_wall_timeout floor.  With 36 fault points per batch,
-    # ~2s overhead per point (cold reset + ELF reload), and a 3-minute Robot
-    # timeout, the boot phase must stay under ~3s (targets ~4s/fault, 144s/batch).
-    _skip_p1_wall_s = (
-        phase1_wall_timeout_s
-        if phase1_wall_timeout_s is not None
-        else 2.0
-    )
-    # Tighten stall detection to 1 emulated second: no write + no VTOR for
-    # 1s emulated is a reliable bricked-boot indicator; exits at ~2.5s real.
-    saved_stall_s = progress_stall_timeout_s
-    if progress_stall_timeout_s <= 0 or progress_stall_timeout_s > 1.0:
-        progress_stall_timeout_s = 1.0
-    phase1_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
-        cpu_ref,
-        label='fp0x{:X}_p1'.format(skip_addr),
-        stop_on_fault=False,
-        max_iters=p1_max_iters,
-        wall_timeout=_skip_p1_wall_s,
-        vtor_settle_iters=_copy_on_boot_vtor_settle_iters(),
-    )
-    progress_stall_timeout_s = saved_stall_s
-    disarm_vtor_watchpoint()
+        # Suppress sysbus WARNING logs during instruction_skip boot.  NOP'd
+        # crypto/math instructions cause wild-pointer dereferences that hit
+        # unmapped addresses → Renode emits a WARNING per access → gigabytes
+        # of useless log.  These are expected DoS outcomes, not diagnostic data.
+        try:
+            monitor.Parse('logLevel 3 sysbus')
+        except Exception:
+            pass
 
-    # Restore default sysbus log level.
-    try:
-        monitor.Parse('logLevel -1 sysbus')
-    except Exception:
-        pass
-
-    phase1_ms = int((_time.time() - fp_t0) * 1000)
-
-    vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
-    pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
-    boot_outcome, boot_slot, signals = evaluate_boot_outcome(
-        vtor_value, pc_value, fault_injected=True, effective_criteria=eff_criteria,
-        p2_status=phase1_status,
-    )
-
-    # Bus fault detection for instruction-skip: distinguish safe
-    # denial-of-service (HardFault/BusFault on real silicon) from real
-    # security bypasses.
-    #
-    # On Cortex-M3/M4/M7/M33 (ARMv7-M / ARMv8-M), CFSR bits [15:8] (BFSR) and
-    # [31:16] (UFSR) indicate BusFault/UsageFault specifically. On ARMv6-M
-    # (Cortex-M0, M0+, M1) CFSR does not exist on silicon (reserved, reads 0),
-    # though Renode models it anyway — ignore CFSR on ARMv6-M and rely on IPSR,
-    # lockup, and HardFault vector-entry PC instead.
-    _skip_fsr_fn = globals().get('_cpu_supports_fault_status_registers')
-    if callable(_skip_fsr_fn):
-        _skip_has_fsr = bool(_skip_fsr_fn(cpu_ref))
-    else:
-        _raw_skip_model = getattr(cpu_ref, 'Model', None)
-        _skip_has_fsr = str(_raw_skip_model or '').strip().lower().replace('_', '-') not in (
-            'cortex-m0', 'cortex-m0+', 'cortex-m0plus', 'cortex-m1', 'armv6-m', 'armv6m'
+        arm_vtor_watchpoint()
+        p1_max_iters = phase1_max_iters(default_s=4.0)
+        # Instruction-skip phase 1: cap wall time to 2 real seconds.  Normal
+        # boots complete in < 0.5s (VTOR captured early); stuck boots (HardFault,
+        # long loop from NOP'd instruction) would otherwise burn 120-150s via
+        # the default phase1_wall_timeout floor.  With 36 fault points per batch,
+        # ~2s overhead per point (cold reset + ELF reload), and a 3-minute Robot
+        # timeout, the boot phase must stay under ~3s (targets ~4s/fault, 144s/batch).
+        _skip_p1_wall_s = (
+            phase1_wall_timeout_s
+            if phase1_wall_timeout_s is not None
+            else 2.0
         )
-    signals['fault_status_registers_supported'] = _skip_has_fsr
-    if _skip_has_fsr:
-        cfsr = as_int(bus.ReadDoubleWord(0xE000ED28))
-        bfsr = (cfsr >> 8) & 0xFF  # BusFault Status Register is bits [15:8]
-        ufsr = (cfsr >> 16) & 0xFFFF  # UsageFault Status Register
-    else:
-        cfsr = 0
-        bfsr = 0
-        ufsr = 0
-    signals['cfsr'] = fmt_u32(cfsr)
-    signals['bfsr'] = '0x{:02X}'.format(bfsr)
+        # Tighten stall detection to 1 emulated second: no write + no VTOR for
+        # 1s emulated is a reliable bricked-boot indicator; exits at ~2.5s real.
+        saved_stall_s = progress_stall_timeout_s
+        if progress_stall_timeout_s <= 0 or progress_stall_timeout_s > 1.0:
+            progress_stall_timeout_s = 1.0
+        phase1_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
+            cpu_ref,
+            label='fp0x{:X}_p1'.format(skip_addr),
+            stop_on_fault=False,
+            max_iters=p1_max_iters,
+            wall_timeout=_skip_p1_wall_s,
+            vtor_settle_iters=_copy_on_boot_vtor_settle_iters(),
+        )
+        progress_stall_timeout_s = saved_stall_s
+        disarm_vtor_watchpoint()
 
-    bus_fault_detected = False
-    if _skip_has_fsr and bfsr != 0:
-        # Definitive BusFault on M3+ — safe DoS on real silicon.
-        bus_fault_detected = True
-    elif _skip_has_fsr and ufsr != 0:
-        # UsageFault (e.g. undefined instruction) — also safe DoS.
-        bus_fault_detected = True
+        # Restore default sysbus log level.
+        try:
+            monitor.Parse('logLevel -1 sysbus')
+        except Exception:
+            pass
 
-    # Check if PC landed in the HardFault handler, an active fault exception is
-    # executing (IPSR), or the core locked up.  Use the initial vector table
-    # (address 0x0) since the bootloader may have changed VTOR during execution.
-    hardfault_entered = False
-    try:
-        initial_hardfault_handler = as_int(bus.ReadDoubleWord(0x0C))
-        if initial_hardfault_handler != 0 and (pc_value & ~1) == (initial_hardfault_handler & ~1):
+        phase1_ms = int((_time.time() - fp_t0) * 1000)
+
+        vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
+        pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
+        boot_outcome, boot_slot, signals = evaluate_boot_outcome(
+            vtor_value, pc_value, fault_injected=True, effective_criteria=eff_criteria,
+            p2_status=phase1_status,
+        )
+
+        # Bus fault detection for instruction-skip: distinguish safe
+        # denial-of-service (HardFault/BusFault on real silicon) from real
+        # security bypasses.
+        #
+        # On Cortex-M3/M4/M7/M33 (ARMv7-M / ARMv8-M), CFSR bits [15:8] (BFSR) and
+        # [31:16] (UFSR) indicate BusFault/UsageFault specifically. On ARMv6-M
+        # (Cortex-M0, M0+, M1) CFSR does not exist on silicon (reserved, reads 0),
+        # though Renode models it anyway — ignore CFSR on ARMv6-M and rely on IPSR,
+        # lockup, and HardFault vector-entry PC instead.
+        _skip_fsr_fn = globals().get('_cpu_supports_fault_status_registers')
+        if callable(_skip_fsr_fn):
+            _skip_has_fsr = bool(_skip_fsr_fn(cpu_ref))
+        else:
+            _raw_skip_model = getattr(cpu_ref, 'Model', None)
+            _skip_has_fsr = str(_raw_skip_model or '').strip().lower().replace('_', '-') not in (
+                'cortex-m0', 'cortex-m0+', 'cortex-m0plus', 'cortex-m1', 'armv6-m', 'armv6m'
+            )
+        signals['fault_status_registers_supported'] = _skip_has_fsr
+        if _skip_has_fsr:
+            cfsr = as_int(bus.ReadDoubleWord(0xE000ED28))
+            bfsr = (cfsr >> 8) & 0xFF  # BusFault Status Register is bits [15:8]
+            ufsr = (cfsr >> 16) & 0xFFFF  # UsageFault Status Register
+        else:
+            cfsr = 0
+            bfsr = 0
+            ufsr = 0
+        signals['cfsr'] = fmt_u32(cfsr)
+        signals['bfsr'] = '0x{:02X}'.format(bfsr)
+
+        bus_fault_detected = False
+        if _skip_has_fsr and bfsr != 0:
+            # Definitive BusFault on M3+ — safe DoS on real silicon.
+            bus_fault_detected = True
+        elif _skip_has_fsr and ufsr != 0:
+            # UsageFault (e.g. undefined instruction) — also safe DoS.
+            bus_fault_detected = True
+
+        # Check if PC landed in the HardFault handler, an active fault exception is
+        # executing (IPSR), or the core locked up.  Use the initial vector table
+        # (address 0x0) since the bootloader may have changed VTOR during execution.
+        hardfault_entered = False
+        try:
+            initial_hardfault_handler = as_int(bus.ReadDoubleWord(0x0C))
+            if initial_hardfault_handler != 0 and (pc_value & ~1) == (initial_hardfault_handler & ~1):
+                hardfault_entered = True
+        except Exception:
+            pass
+        try:
+            _skip_ipsr = as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF
+            if _skip_ipsr in (3, 4, 5, 6):
+                hardfault_entered = True
+        except Exception:
+            pass
+        try:
+            if bool(getattr(cpu_ref, 'IsLockedUp', False)) or (pc_value & ~1) == 0xEFFFFFFE:
+                hardfault_entered = True
+        except Exception:
+            pass
+        # Also check phase1 stop reason.
+        if phase1_status is not None and (
+            phase1_status.get('reason') == 'vtor_captured_hardfault'
+            or 'lockup' in str(phase1_status.get('reason', '') or '').lower()
+        ):
             hardfault_entered = True
-    except Exception:
-        pass
-    try:
-        _skip_ipsr = as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF
-        if _skip_ipsr in (3, 4, 5, 6):
-            hardfault_entered = True
-    except Exception:
-        pass
-    try:
-        if bool(getattr(cpu_ref, 'IsLockedUp', False)) or (pc_value & ~1) == 0xEFFFFFFE:
-            hardfault_entered = True
-    except Exception:
-        pass
-    # Also check phase1 stop reason.
-    if phase1_status is not None and (
-        phase1_status.get('reason') == 'vtor_captured_hardfault'
-        or 'lockup' in str(phase1_status.get('reason', '') or '').lower()
-    ):
-        hardfault_entered = True
 
-    signals['hardfault_entered'] = hardfault_entered
-    signals['bus_fault_detected'] = bus_fault_detected
+        signals['hardfault_entered'] = hardfault_entered
+        signals['bus_fault_detected'] = bus_fault_detected
 
-    # Only classify as bus_fault when we have specific evidence of a
-    # memory/bus fault — not generic HardFault which could indicate
-    # a real security-relevant crash worth investigating.
-    if (bus_fault_detected or hardfault_entered) and boot_outcome != 'success':
-        boot_outcome = 'bus_fault'
+        # Only classify as bus_fault when we have specific evidence of a
+        # memory/bus fault — not generic HardFault which could indicate
+        # a real security-relevant crash worth investigating.
+        if (bus_fault_detected or hardfault_entered) and boot_outcome != 'success':
+            boot_outcome = 'bus_fault'
 
-    signals['phase1_ms'] = phase1_ms
-    signals['phase2_ms'] = 0
-    signals['trace_replay_mode'] = 'execute'
-    signals['skip_address'] = '0x{:08X}'.format(skip_addr & 0xFFFFFFFF)
-    signals['skip_count'] = skip_count
-    signals['instruction_patch_model'] = patch_meta.get('model') or str(patch_model or 'nop')
-    signals['instruction_patch_supported'] = True
-    signals['original_halfwords'] = ['0x{:04X}'.format(h) for h in original_halfwords]
-    signals['patched_halfwords'] = ['0x{:04X}'.format(h) for h in patched_halfwords]
-    merge_verification_probe_signals(signals, include_verification=False)
-    if phase1_status is not None:
-        merge_stop_status_signals(signals, 'phase1', phase1_status)
+        signals['phase1_ms'] = phase1_ms
+        signals['phase2_ms'] = 0
+        signals['trace_replay_mode'] = 'execute'
+        signals['skip_address'] = '0x{:08X}'.format(skip_addr & 0xFFFFFFFF)
+        signals['skip_count'] = skip_count
+        signals['instruction_patch_model'] = patch_meta.get('model') or str(patch_model or 'nop')
+        signals['instruction_patch_supported'] = True
+        signals['original_halfwords'] = ['0x{:04X}'.format(h) for h in original_halfwords]
+        signals['patched_halfwords'] = ['0x{:04X}'.format(h) for h in patched_halfwords]
+        merge_verification_probe_signals(signals, include_verification=False)
+        if phase1_status is not None:
+            merge_stop_status_signals(signals, 'phase1', phase1_status)
 
-    return _build_fault_result(
-        skip_addr, 'i', True,
-        '0x{:08X}'.format(skip_addr & 0xFFFFFFFF),
-        0, signals, boot_outcome=boot_outcome, boot_slot=boot_slot,
-        eff_criteria=eff_criteria, p2_status=phase1_status,
-        followup_label='fp0x{:X}_followup'.format(skip_addr),
-        cycle_wall_timeout=3,
-        skip_followup_if_failed=True,
-    )
+        return _build_fault_result(
+            skip_addr, 'i', True,
+            '0x{:08X}'.format(skip_addr & 0xFFFFFFFF),
+            0, signals, boot_outcome=boot_outcome, boot_slot=boot_slot,
+            eff_criteria=eff_criteria, p2_status=phase1_status,
+            followup_label='fp0x{:X}_followup'.format(skip_addr),
+            cycle_wall_timeout=3,
+            skip_followup_if_failed=True,
+        )
+    finally:
+        try:
+            monitor.Parse('logLevel -1 sysbus')
+        except Exception:
+            pass
+        restore_instruction_halfwords(patch_meta)
 
 
 def run_timed_reset_fault(fault_at):
@@ -33675,6 +33717,7 @@ if not update_sequence_enabled and _writeback_preflight_before_machine_writes is
 
 # Cache initial flash state for fast restore during sweep.
 if not update_sequence_enabled and _writeback_preflight_before_machine_writes is None:
+    _capture_hash_bypass_original_words()
     cache_initial_flash_with_runtime_patches()
     cache_initial_otp()
 
@@ -36845,6 +36888,7 @@ def _execute_main_dispatch():
 
 _SESSION_SAVED_HASH_BYPASS_PATCHES = list(_hash_bypass_patches)
 _SESSION_SAVED_HASH_BYPASS_ACTIVE = bool(_hash_bypass_active)
+_SESSION_INITIAL_EXPECTED_EXEC_SHA256 = str(expected_exec_sha256 or '').strip()
 
 
 def _set_session_hash_bypass(enabled):
@@ -36852,9 +36896,13 @@ def _set_session_hash_bypass(enabled):
     global _cached_phase1_snapshot_path
     global _cached_recovery_snapshot_path
     global _cached_initial_flash
+    global _cached_update_sequence_fault_flash
     desired = bool(enabled) and bool(_SESSION_SAVED_HASH_BYPASS_PATCHES)
     if desired != bool(_hash_bypass_active):
         _hash_bypass_active = desired
+        if not desired:
+            restore_hash_bypass_original()
+            _cached_update_sequence_fault_flash = None
         _cached_phase1_snapshot_path = None
         _cached_recovery_snapshot_path = None
         _cached_initial_flash = None
@@ -36896,6 +36944,9 @@ def _apply_audit_session_request(cmd, req):
     result_file = str(req['result_file'])
     if req.get('expected_exec_sha256'):
         expected_exec_sha256 = str(req['expected_exec_sha256']).strip()
+    elif cmd == 'calibrate':
+        expected_exec_sha256 = _SESSION_INITIAL_EXPECTED_EXEC_SHA256
+    _base_phase_context['success_criteria']['expected_exec_sha256'] = expected_exec_sha256
 
     trace_file_path = str(req.get('trace_file') or '').strip()
     program_trace_file_path = str(req.get('program_trace_file') or '').strip()
@@ -37058,6 +37109,11 @@ def _cleanup_after_audit_session_command(cmd):
                 _t_obj.EraseTraceEnabled = False
             except Exception:
                 pass
+    try:
+        _rc_injection_state['enabled'] = False
+        _rc_injection_state['active_frames'] = []
+    except Exception:
+        pass
     try:
         monitor.Machine['sysbus.cpu'].IsHalted = True
     except Exception:
