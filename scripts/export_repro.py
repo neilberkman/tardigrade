@@ -2552,6 +2552,9 @@ def _build_recovery_config_dict(
         recovery_cfg["setup_args"] = setup_args
     if stimulus_frames:
         recovery_cfg["stimulus_frames"] = stimulus_frames
+    machine_properties = dict(getattr(prof, "machine_properties", None) or {})
+    if machine_properties:
+        recovery_cfg["machine_properties"] = machine_properties
     return recovery_cfg, bytes(final_bytes), scrubbed_regions
 
 
@@ -3340,6 +3343,62 @@ def run_standalone_reproducer():
     cpu_ref = m_ref['sysbus.cpu']
     monitor.Parse('machine Pause')
 
+    def _apply_repro_machine_properties():
+        props_map = rcfg.get('machine_properties')
+        if not isinstance(props_map, dict) or not props_map:
+            return
+        for periph_name in sorted(props_map.keys()):
+            prop_dict = props_map.get(periph_name)
+            if not isinstance(prop_dict, dict):
+                continue
+            dev = _resolve_peripheral(m_ref, periph_name)
+            if dev is None:
+                raise RuntimeError(
+                    'machine_properties: peripheral {!r} not found on machine'.format(
+                        periph_name
+                    )
+                )
+            for prop_path in sorted(prop_dict.keys()):
+                val = prop_dict[prop_path]
+                parts = [p for p in str(prop_path).split('.') if p]
+                if not parts:
+                    continue
+                target = dev
+                for seg in parts[:-1]:
+                    target = getattr(target, seg)
+                attr = parts[-1]
+                if not hasattr(target, attr):
+                    raise RuntimeError(
+                        'machine_properties: peripheral {!r} has no property {!r}'.format(
+                            periph_name, prop_path
+                        )
+                    )
+                try:
+                    setattr(target, attr, val)
+                except Exception as first_exc:
+                    coerced = val
+                    try:
+                        import System as _clr_sys
+                        prop_info = target.GetType().GetProperty(attr)
+                        if prop_info is not None:
+                            prop_type = prop_info.PropertyType
+                            if prop_type.IsEnum and not isinstance(val, bool):
+                                coerced = _clr_sys.Enum.Parse(prop_type, str(val), True)
+                            elif not isinstance(val, bool) or prop_type == _clr_sys.Boolean:
+                                coerced = _clr_sys.Convert.ChangeType(val, prop_type)
+                    except Exception:
+                        pass
+                    try:
+                        setattr(target, attr, coerced)
+                    except Exception as second_exc:
+                        raise RuntimeError(
+                            'machine_properties: failed to set {}.{}={!r}: {} ({})'.format(
+                                periph_name, prop_path, val, second_exc, first_exc
+                            )
+                        )
+
+    _apply_repro_machine_properties()
+
     sram_start = int(str(rcfg.get('sram_start', '0x20000000')), 0)
     sram_end = int(str(rcfg.get('sram_end', '0x20040000')), 0)
     marker_addr = int(str(sc.get('marker_address', '0')), 0)
@@ -3550,6 +3609,7 @@ def run_standalone_reproducer():
         'setup_args': dict(rcfg.get('setup_args') or {}),
     })
 
+    _apply_repro_machine_properties()
     setup_rel = str(rcfg.get('setup_script') or '').strip()
     setup_path = os.path.join(cwd, setup_rel) if setup_rel else ''
     stimulus.hold_delivery()
@@ -3605,6 +3665,7 @@ def run_standalone_reproducer():
         if not stimulus.reset_pending:
             boot_role['cycle'] = stimulus.observe_reset('warm')
             boot_role['reset_kind'] = 'warm'
+        _apply_repro_machine_properties()
         stimulus.after_machine_reset()
         reset_completion['observed'] = True
         _clear_sticky_after_reset()
@@ -4566,6 +4627,7 @@ def run_standalone_reproducer():
         try:
             monitor.Parse('machine Reset')
             monitor.Parse('machine Pause')
+            _apply_repro_machine_properties()
             for vreg in volatile_regions:
                 v_base = int(str(vreg['base']), 0)
                 v_size = int(vreg['size'])

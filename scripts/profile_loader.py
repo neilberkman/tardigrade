@@ -2500,6 +2500,7 @@ class ComponentConfig:
             setup_args=parent.setup_args,
             stimulus_frames=parent.stimulus_frames,
             bundle_support_files=parent.bundle_support_files,
+            machine_properties=dict(getattr(parent, "machine_properties", None) or {}),
         )
         resolved.auto_update_trigger = bool(
             getattr(parent, "auto_update_trigger", False)
@@ -3056,6 +3057,8 @@ class FaultSweepConfig:
         "progress_stall_timeout_s",
         "boot_cycles",
         "boot_cycle_hook",
+        "boot_cycle_hook_mutates_state",
+        "boot_cycle_hook_skip_on_terminal_fault",
         "firmware_reset_symbol",
         "stimulus_tick_counter_symbol",
         "stimulus_scheduler_state_symbol",
@@ -3136,6 +3139,8 @@ class FaultSweepConfig:
         progress_stall_timeout_s: Optional[float] = None,
         boot_cycles: int = 1,
         boot_cycle_hook: Optional[str] = None,
+        boot_cycle_hook_mutates_state: bool = True,
+        boot_cycle_hook_skip_on_terminal_fault: bool = False,
         firmware_reset_symbol: Optional[str] = None,
         stimulus_tick_counter_symbol: Optional[str] = None,
         stimulus_scheduler_state_symbol: Optional[str] = None,
@@ -3342,6 +3347,10 @@ class FaultSweepConfig:
                 )
             )
         self.boot_cycle_hook = str(boot_cycle_hook).strip() if boot_cycle_hook else None
+        self.boot_cycle_hook_mutates_state = bool(boot_cycle_hook_mutates_state)
+        self.boot_cycle_hook_skip_on_terminal_fault = bool(
+            boot_cycle_hook_skip_on_terminal_fault
+        )
         self.firmware_reset_symbol = (
             str(firmware_reset_symbol).strip() if firmware_reset_symbol else None
         )
@@ -3778,6 +3787,8 @@ class UpdatePhase:
         "success_criteria",
         "boot_cycles",
         "boot_cycle_hook",
+        "boot_cycle_hook_mutates_state",
+        "boot_cycle_hook_skip_on_terminal_fault",
         "_raw_boot_cycle_hook",
         "_resolved_boot_cycle_hook",
         "expected_rollback_at_cycle",
@@ -3798,6 +3809,8 @@ class UpdatePhase:
         success_criteria: Optional["SuccessCriteria"] = None,
         boot_cycles: int = 1,
         boot_cycle_hook: Optional[str] = None,
+        boot_cycle_hook_mutates_state: bool = True,
+        boot_cycle_hook_skip_on_terminal_fault: bool = False,
         expected_rollback_at_cycle: Optional[int] = None,
         fault_injection: bool = False,
         fault_types: Optional[List[str]] = None,
@@ -3819,6 +3832,10 @@ class UpdatePhase:
                 )
             )
         self.boot_cycle_hook = str(boot_cycle_hook).strip() if boot_cycle_hook else None
+        self.boot_cycle_hook_mutates_state = bool(boot_cycle_hook_mutates_state)
+        self.boot_cycle_hook_skip_on_terminal_fault = bool(
+            boot_cycle_hook_skip_on_terminal_fault
+        )
         self._raw_boot_cycle_hook = self.boot_cycle_hook
         self._resolved_boot_cycle_hook = self.boot_cycle_hook
         self.expected_rollback_at_cycle = (
@@ -4613,6 +4630,7 @@ class ProfileConfig:
         setup_args: Optional[Dict[str, Any]] = None,
         stimulus_frames: Optional[List[Dict[str, Any]]] = None,
         bundle_support_files: Optional[List[str]] = None,
+        machine_properties: Optional[Dict[str, Dict[str, Any]]] = None,
 
     ) -> None:
         self.schema_version = schema_version
@@ -4640,6 +4658,10 @@ class ProfileConfig:
             dict(item) for item in (stimulus_frames or [])
         ]
         self.bundle_support_files: List[str] = list(bundle_support_files or [])
+        self.machine_properties: Dict[str, Dict[str, Any]] = {
+            str(periph): dict(props)
+            for periph, props in (machine_properties or {}).items()
+        }
         self.extra_peripherals = extra_peripherals or []
         self.success_criteria = success_criteria
         self.fault_sweep = fault_sweep
@@ -4908,6 +4930,7 @@ class ProfileConfig:
             setup_args=self.setup_args,
             stimulus_frames=self.stimulus_frames,
             bundle_support_files=self.bundle_support_files,
+            machine_properties=self.machine_properties,
 
         )
         if state.update_trigger is not None and state.pre_boot_state is None:
@@ -5500,6 +5523,9 @@ class ProfileConfig:
                         if phase.boot_cycle_hook
                         else ""
                     ),
+                    "boot_cycle_hook_skip_on_terminal_fault": bool(
+                        getattr(phase, "boot_cycle_hook_skip_on_terminal_fault", False)
+                    ),
                     "expected_rollback_at_cycle": phase.expected_rollback_at_cycle,
                     "fault_injection": bool(phase.fault_injection),
                     "fault_types": list(phase.fault_types),
@@ -5810,6 +5836,8 @@ class ProfileConfig:
             vars_list.append("FAULT_HANDLER_EARLY_STOP_B64:{}".format(encoded_fhes))
         if fs.skip_followup_on_terminal_fault:
             vars_list.append("SKIP_FOLLOWUP_ON_TERMINAL_FAULT:true")
+        if getattr(fs, "boot_cycle_hook_skip_on_terminal_fault", False):
+            vars_list.append("BOOT_CYCLE_HOOK_SKIP_ON_TERMINAL_FAULT:true")
         ses = fs.stimulus_early_stop if isinstance(fs.stimulus_early_stop, dict) else {}
         if ses.get("mode", "off") != "off":
             encoded_ses = base64.b64encode(
@@ -6185,6 +6213,18 @@ class ProfileConfig:
                     base64.b64encode(
                         json.dumps(
                             self.stimulus_frames,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                    ).decode("ascii")
+                )
+            )
+        if self.machine_properties:
+            vars_list.append(
+                "MACHINE_PROPERTIES_B64:{}".format(
+                    base64.b64encode(
+                        json.dumps(
+                            self.machine_properties,
                             sort_keys=True,
                             separators=(",", ":"),
                         ).encode("utf-8")
@@ -7930,11 +7970,14 @@ def _parse_fault_sweep(
     boot_cycles = int(raw.get("boot_cycles", 1))
     if boot_cycles < 1:
         raise ProfileError("fault_sweep.boot_cycles: expected integer >= 1")
-    boot_cycle_hook = raw.get("boot_cycle_hook")
-    if boot_cycle_hook is not None:
-        boot_cycle_hook = str(boot_cycle_hook).strip()
-        if not boot_cycle_hook:
-            raise ProfileError("fault_sweep.boot_cycle_hook: expected non-empty path")
+    boot_cycle_hook, boot_cycle_hook_mutates_state, boot_cycle_hook_skip_on_terminal_fault = (
+        _parse_boot_cycle_hook_spec(
+            raw.get("boot_cycle_hook"),
+            raw_mutates=raw.get("boot_cycle_hook_mutates_state"),
+            raw_skip=raw.get("boot_cycle_hook_skip_on_terminal_fault"),
+            context="fault_sweep.boot_cycle_hook",
+        )
+    )
     firmware_reset_symbol = raw.get("firmware_reset_symbol")
     if firmware_reset_symbol is not None:
         firmware_reset_symbol = str(firmware_reset_symbol).strip()
@@ -8155,6 +8198,8 @@ def _parse_fault_sweep(
         progress_stall_timeout_s=stall_timeout,
         boot_cycles=boot_cycles,
         boot_cycle_hook=resolved_boot_cycle_hook,
+        boot_cycle_hook_mutates_state=boot_cycle_hook_mutates_state,
+        boot_cycle_hook_skip_on_terminal_fault=boot_cycle_hook_skip_on_terminal_fault,
         firmware_reset_symbol=firmware_reset_symbol,
         stimulus_tick_counter_symbol=stimulus_tick_counter_symbol,
         stimulus_scheduler_state_symbol=stimulus_scheduler_state_symbol,
@@ -10574,6 +10619,139 @@ def _parse_runtime_mapping(raw: Any, context: str) -> Dict[str, Any]:
         raise ProfileError("{}: values must be JSON-compatible: {}".format(context, exc))
 
 
+_MACHINE_PROPERTY_NAME_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$"
+)
+_BOOT_CYCLE_HOOK_MAPPING_KEYS = frozenset(
+    {"path", "script", "mutates_state", "skip_on_terminal_fault"}
+)
+
+
+def _parse_machine_properties(raw: Any, context: str) -> Dict[str, Dict[str, Any]]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ProfileError("{}: expected mapping of peripheral -> {{property: value}}".format(context))
+    parsed: Dict[str, Dict[str, Any]] = {}
+    for periph_raw, props_raw in raw.items():
+        if not isinstance(periph_raw, str) or not periph_raw.strip():
+            raise ProfileError("{}: peripheral names must be non-empty strings".format(context))
+        periph = periph_raw.strip()
+        if not isinstance(props_raw, dict) or not props_raw:
+            raise ProfileError(
+                "{}.{}: expected non-empty mapping of property -> scalar value".format(
+                    context, periph
+                )
+            )
+        periph_props: Dict[str, Any] = {}
+        for prop_raw, val in props_raw.items():
+            if not isinstance(prop_raw, str) or not _MACHINE_PROPERTY_NAME_RE.fullmatch(
+                prop_raw.strip()
+            ):
+                raise ProfileError(
+                    "{}.{}: invalid property name {!r}".format(context, periph, prop_raw)
+                )
+            prop = prop_raw.strip()
+            if isinstance(val, bool):
+                periph_props[prop] = val
+            elif isinstance(val, int):
+                periph_props[prop] = val
+            elif isinstance(val, float):
+                if not math.isfinite(val):
+                    raise ProfileError(
+                        "{}.{}.{}: float value must be finite".format(context, periph, prop)
+                    )
+                periph_props[prop] = val
+            elif isinstance(val, str):
+                periph_props[prop] = val
+            else:
+                raise ProfileError(
+                    "{}.{}.{}: expected scalar (bool, int, float, or str), got {}".format(
+                        context, periph, prop, type(val).__name__
+                    )
+                )
+        parsed[periph] = periph_props
+    return parsed
+
+
+def _parse_boot_cycle_hook_spec(
+    raw_hook: Any,
+    *,
+    raw_mutates: Any = None,
+    raw_skip: Any = None,
+    context: str,
+    allow_empty_clear: bool = False,
+) -> Tuple[Optional[str], bool, bool]:
+    if raw_hook is None:
+        if raw_mutates is not None:
+            raise ProfileError(
+                "{}_mutates_state requires {} to be configured".format(context, context)
+            )
+        if raw_skip is not None:
+            raise ProfileError(
+                "{}_skip_on_terminal_fault requires {} to be configured".format(context, context)
+            )
+        return None, True, False
+    if isinstance(raw_hook, dict):
+        unknown = sorted(set(raw_hook) - _BOOT_CYCLE_HOOK_MAPPING_KEYS)
+        if unknown:
+            raise ProfileError(
+                "{}: unknown key(s): {}".format(context, ", ".join(unknown))
+            )
+        if "path" in raw_hook and "script" in raw_hook:
+            raise ProfileError(
+                "{}: specify either 'path' or 'script', not both".format(context)
+            )
+        path_raw = raw_hook.get("path") if "path" in raw_hook else raw_hook.get("script")
+        if not isinstance(path_raw, str) or not path_raw.strip():
+            raise ProfileError("{}: expected non-empty 'path' or 'script'".format(context))
+        hook_path = path_raw.strip()
+        dict_mutates = raw_hook.get("mutates_state")
+        dict_skip = raw_hook.get("skip_on_terminal_fault")
+        if dict_mutates is not None and raw_mutates is not None:
+            raise ProfileError(
+                "{}: cannot set both mutates_state and boot_cycle_hook_mutates_state".format(
+                    context
+                )
+            )
+        if dict_skip is not None and raw_skip is not None:
+            raise ProfileError(
+                "{}: cannot set both skip_on_terminal_fault and "
+                "boot_cycle_hook_skip_on_terminal_fault".format(context)
+            )
+        eff_mutates_raw = dict_mutates if dict_mutates is not None else raw_mutates
+        eff_skip_raw = dict_skip if dict_skip is not None else raw_skip
+        eff_mutates = (
+            _parse_bool(eff_mutates_raw, "{}.mutates_state".format(context))
+            if eff_mutates_raw is not None
+            else True
+        )
+        eff_skip = (
+            _parse_bool(eff_skip_raw, "{}.skip_on_terminal_fault".format(context))
+            if eff_skip_raw is not None
+            else (not eff_mutates)
+        )
+        return hook_path, eff_mutates, eff_skip
+    if not isinstance(raw_hook, str):
+        raise ProfileError("{}: expected path string or mapping".format(context))
+    hook_path = raw_hook.strip()
+    if not hook_path:
+        if allow_empty_clear:
+            return None, True, False
+        raise ProfileError("{}: expected non-empty path".format(context))
+    eff_mutates = (
+        _parse_bool(raw_mutates, "{}_mutates_state".format(context))
+        if raw_mutates is not None
+        else True
+    )
+    eff_skip = (
+        _parse_bool(raw_skip, "{}_skip_on_terminal_fault".format(context))
+        if raw_skip is not None
+        else (not eff_mutates)
+    )
+    return hook_path, eff_mutates, eff_skip
+
+
 def _parse_stimulus_frames(raw: Any, context: str) -> List[Dict[str, Any]]:
     if raw is None:
         return []
@@ -11973,16 +12151,24 @@ def _parse_update_sequence(
         if phase_boot_cycles < 1:
             raise ProfileError("{}.boot_cycles: expected integer >= 1".format(ctx))
         if "boot_cycle_hook" in entry:
-            phase_hook_raw = entry.get("boot_cycle_hook")
-            if phase_hook_raw is None:
-                phase_hook = None
-            else:
-                phase_hook = str(phase_hook_raw).strip()
-                if not phase_hook:
-                    phase_hook = None
+            phase_hook, phase_hook_mutates, phase_hook_skip = (
+                _parse_boot_cycle_hook_spec(
+                    entry.get("boot_cycle_hook"),
+                    raw_mutates=entry.get("boot_cycle_hook_mutates_state"),
+                    raw_skip=entry.get("boot_cycle_hook_skip_on_terminal_fault"),
+                    context="{}.boot_cycle_hook".format(ctx),
+                    allow_empty_clear=True,
+                )
+            )
             raw_phase_hook = phase_hook
         else:
             phase_hook = fault_sweep.boot_cycle_hook
+            phase_hook_mutates = bool(
+                getattr(fault_sweep, "boot_cycle_hook_mutates_state", True)
+            )
+            phase_hook_skip = bool(
+                getattr(fault_sweep, "boot_cycle_hook_skip_on_terminal_fault", False)
+            )
             raw_phase_hook = (
                 getattr(fault_sweep, "_raw_boot_cycle_hook", None) or phase_hook
             )
@@ -12020,6 +12206,8 @@ def _parse_update_sequence(
             success_criteria=phase_success,
             boot_cycles=phase_boot_cycles,
             boot_cycle_hook=phase_hook,
+            boot_cycle_hook_mutates_state=phase_hook_mutates,
+            boot_cycle_hook_skip_on_terminal_fault=phase_hook_skip,
             expected_rollback_at_cycle=expected_rollback_at_cycle,
             fault_injection=_parse_bool(
                 entry.get("fault_injection", False),
@@ -13528,6 +13716,7 @@ _STRICT_TOP_LEVEL_KEYS = frozenset(
         "schema_version", "name", "description", "platform", "bootloader",
         "memory", "images", "pre_boot_state", "update_trigger", "setup_script",
         "setup_args", "stimulus_frames", "bundle_support_files",
+        "machine_properties", "peripheral_properties",
         "flash_backend", "nvm_controller", "otp_peripheral", "extra_peripherals",
         "state_probe", "success_criteria", "success_criteria_overrides",
         "fault_sweep", "update_sequence", "state_fuzzer", "security_policy",
@@ -13571,6 +13760,7 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "fault_types",
         "evaluation_mode", "sweep_strategy", "sweep_hash_bypass_symbols",
         "progress_stall_timeout_s", "boot_cycles", "boot_cycle_hook",
+        "boot_cycle_hook_mutates_state", "boot_cycle_hook_skip_on_terminal_fault",
         "firmware_reset_symbol", "stimulus_tick_counter_symbol",
         "stimulus_scheduler_state_symbol", "setup_once_per_machine",
         "vtor_settle_iters",
@@ -13620,6 +13810,7 @@ _STRICT_UPDATE_PHASE_KEYS = frozenset(
         "name", "description", "images", "setup_script", "setup_args",
         "stimulus_frames", "pre_boot_state",
         "success_criteria", "boot_cycles", "boot_cycle_hook",
+        "boot_cycle_hook_mutates_state", "boot_cycle_hook_skip_on_terminal_fault",
         "expected_rollback_at_cycle", "fault_injection", "fault_types",
     }
 )
@@ -14319,11 +14510,23 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
         )
 
     fault_sweep = data.get("fault_sweep") or {}
-    if fault_sweep.get("boot_cycle_hook"):
-        _validate_strict_relative_path(
-            fault_sweep.get("boot_cycle_hook"),
-            "fault_sweep.boot_cycle_hook",
-        )
+    if fault_sweep.get("boot_cycle_hook") is not None:
+        raw_bch = fault_sweep.get("boot_cycle_hook")
+        if isinstance(raw_bch, dict):
+            _reject_unknown_keys(
+                raw_bch, _BOOT_CYCLE_HOOK_MAPPING_KEYS, "fault_sweep.boot_cycle_hook"
+            )
+            bch_path = raw_bch.get("path") if "path" in raw_bch else raw_bch.get("script")
+            if bch_path:
+                _validate_strict_relative_path(
+                    bch_path,
+                    "fault_sweep.boot_cycle_hook",
+                )
+        elif raw_bch:
+            _validate_strict_relative_path(
+                raw_bch,
+                "fault_sweep.boot_cycle_hook",
+            )
     partial_staging = fault_sweep.get("partial_staging")
     partial_staging_enabled = True
     if isinstance(partial_staging, dict):
@@ -14399,12 +14602,31 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                 phase.get("success_criteria"),
                 "{}.success_criteria".format(context),
             )
-        for field_name in ("setup_script", "boot_cycle_hook"):
-            if phase.get(field_name):
+        if phase.get("setup_script"):
+            _validate_strict_relative_path(
+                phase.get("setup_script"),
+                "{}.setup_script".format(context),
+            )
+        phase_bch = phase.get("boot_cycle_hook")
+        if isinstance(phase_bch, dict):
+            _reject_unknown_keys(
+                phase_bch,
+                _BOOT_CYCLE_HOOK_MAPPING_KEYS,
+                "{}.boot_cycle_hook".format(context),
+            )
+            phase_bch_path = (
+                phase_bch.get("path") if "path" in phase_bch else phase_bch.get("script")
+            )
+            if phase_bch_path:
                 _validate_strict_relative_path(
-                    phase.get(field_name),
-                    "{}.{}".format(context, field_name),
+                    phase_bch_path,
+                    "{}.boot_cycle_hook".format(context),
                 )
+        elif phase_bch:
+            _validate_strict_relative_path(
+                phase_bch,
+                "{}.boot_cycle_hook".format(context),
+            )
 
     boundary_campaigns = data.get("boundary_campaigns") or []
     if not isinstance(boundary_campaigns, list):
@@ -14764,6 +14986,21 @@ def _load_profile(
     bundle_support_files = _parse_string_list_field(
         data.get("bundle_support_files"), "bundle_support_files"
     )
+    if (
+        data.get("machine_properties") is not None
+        and data.get("peripheral_properties") is not None
+    ):
+        raise ProfileError(
+            "profile: specify either 'machine_properties' or 'peripheral_properties', not both"
+        )
+    if data.get("machine_properties") is not None:
+        machine_properties = _parse_machine_properties(
+            data.get("machine_properties"), "machine_properties"
+        )
+    else:
+        machine_properties = _parse_machine_properties(
+            data.get("peripheral_properties"), "peripheral_properties"
+        )
     flash_backend_raw = data.get("flash_backend")
     flash_backend: Optional[str] = str(flash_backend_raw) if flash_backend_raw is not None else None
 
@@ -15275,6 +15512,7 @@ def _load_profile(
         setup_args=setup_args,
         stimulus_frames=stimulus_frames,
         bundle_support_files=bundle_support_files,
+        machine_properties=machine_properties,
 
     )
     profile.auto_update_trigger = auto_update_trigger
@@ -15297,6 +15535,12 @@ def _load_profile(
         profile.success_criteria = faulted_phase.success_criteria
         profile.fault_sweep.boot_cycles = int(faulted_phase.boot_cycles)
         profile.fault_sweep.boot_cycle_hook = faulted_phase.boot_cycle_hook
+        profile.fault_sweep.boot_cycle_hook_mutates_state = bool(
+            getattr(faulted_phase, "boot_cycle_hook_mutates_state", True)
+        )
+        profile.fault_sweep.boot_cycle_hook_skip_on_terminal_fault = bool(
+            getattr(faulted_phase, "boot_cycle_hook_skip_on_terminal_fault", False)
+        )
         profile.fault_sweep._raw_boot_cycle_hook = getattr(
             faulted_phase, "_raw_boot_cycle_hook", faulted_phase.boot_cycle_hook
         )
@@ -15430,6 +15674,11 @@ def main() -> int:
             profile.fault_sweep.runfor_watchdog_timeout_s
         ),
         "boot_cycle_hook": profile.fault_sweep.boot_cycle_hook,
+        "boot_cycle_hook_mutates_state": profile.fault_sweep.boot_cycle_hook_mutates_state,
+        "boot_cycle_hook_skip_on_terminal_fault": (
+            profile.fault_sweep.boot_cycle_hook_skip_on_terminal_fault
+        ),
+        "machine_properties": profile.machine_properties,
         "expected_rollback_at_cycle": profile.fault_sweep.expected_rollback_at_cycle,
         "phase2_fault_enabled": profile.fault_sweep.phase2_fault.enabled,
         "phase2_fault_max_points": profile.fault_sweep.phase2_fault.max_points,

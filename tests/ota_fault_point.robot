@@ -88,6 +88,8 @@ ${RUNFOR_WATCHDOG_TIMEOUT_S}   300
 ${TEST_RUNFOR_ERROR_LABEL}     ${EMPTY}
 ${FAULT_HANDLER_EARLY_STOP_B64}    ${EMPTY}
 ${SKIP_FOLLOWUP_ON_TERMINAL_FAULT}    false
+${BOOT_CYCLE_HOOK_SKIP_ON_TERMINAL_FAULT}    false
+${MACHINE_PROPERTIES_B64}        ${EMPTY}
 ${STIMULUS_EARLY_STOP_B64}       ${EMPTY}
 ${VOLATILE_REGIONS_B64}        ${EMPTY}
 ${VOLATILE_REGIONS_AUTO}       false
@@ -374,6 +376,8 @@ Run Runtime Fault Point
     Execute Command    $test_runfor_error_label="${TEST_RUNFOR_ERROR_LABEL}"
     Execute Command    $fault_handler_early_stop_b64="${FAULT_HANDLER_EARLY_STOP_B64}"
     Execute Command    $skip_followup_on_terminal_fault="${SKIP_FOLLOWUP_ON_TERMINAL_FAULT}"
+    Execute Command    $boot_cycle_hook_skip_on_terminal_fault="${BOOT_CYCLE_HOOK_SKIP_ON_TERMINAL_FAULT}"
+    Execute Command    $machine_properties_b64="${MACHINE_PROPERTIES_B64}"
     Execute Command    $stimulus_early_stop_b64="${STIMULUS_EARLY_STOP_B64}"
     Execute Command    $zero_point_execute_control="${ZERO_POINT_EXECUTE_CONTROL}"
     Run Keyword If    '${BOOT_CYCLE_HOOK}' != ''    Execute Command    $boot_cycle_hook="${BOOT_CYCLE_HOOK}"
