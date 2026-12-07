@@ -340,7 +340,11 @@ def _normalize_row_closest_image(result: Dict[str, Any]) -> None:
             result["differing_bytes"] = signals.get("fault_snapshot_differing_bytes")
 
 
-def _finalize_result_status(result: Dict[str, Any]) -> None:
+def _finalize_result_status(
+    result: Dict[str, Any],
+    *,
+    allow_followup_timeout: bool = False,
+) -> None:
     requested_type = result.get("fault_type") or result.get("fault_requested_type")
     operation_kind = operation_kind_for_fault_type(requested_type)
     if operation_kind is None:
@@ -418,20 +422,35 @@ def _finalize_result_status(result: Dict[str, Any]) -> None:
     if followup_only_timeout:
         result["followup_timeout"] = True
         result["followup_timeout_cycles"] = followup_timeout_cycles
-        result["status"] = "cut_and_judged"
         initial_effective_outcome = (
             initial_cycle_outcome
             or str(result.get("initial_boot_outcome") or "").strip().lower()
             or str(result.get("boot_outcome") or "").strip().lower()
             or "unknown"
         )
-        result["effective_outcome"] = (
-            "checks_failed"
-            if initial_effective_outcome == "success" and failed_checks
-            else initial_effective_outcome
-        )
-        if result.get("error_kind") == "followup_timeout":
-            result.pop("error_kind", None)
+        if allow_followup_timeout:
+            result["followup_timeout_tolerated"] = True
+            result["status"] = "cut_and_judged"
+            result["effective_outcome"] = (
+                "checks_failed"
+                if initial_effective_outcome == "success" and failed_checks
+                else initial_effective_outcome
+            )
+            if result.get("error_kind") == "followup_timeout":
+                result.pop("error_kind", None)
+        else:
+            result.pop("followup_timeout_tolerated", None)
+            result["verified"] = False
+            result["status"] = "infrastructure_failure"
+            result["error_kind"] = "followup_timeout"
+            if initial_effective_outcome == "success" and not failed_checks:
+                result["effective_outcome"] = "timeout"
+            else:
+                result["effective_outcome"] = (
+                    "checks_failed"
+                    if initial_effective_outcome == "success" and failed_checks
+                    else initial_effective_outcome
+                )
     elif infrastructure_failure:
         timed_out = bool(
             result.get("timeout")
@@ -1326,7 +1345,12 @@ def annotate_result_checks(
             for field in ("error_pc", "error_peripheral"):
                 if details.get(field) is not None:
                     result.setdefault(field, details[field])
-            _finalize_result_status(result)
+            _finalize_result_status(
+                result,
+                allow_followup_timeout=bool(
+                    getattr(profile, "allow_followup_timeout", False)
+                ),
+            )
             continue
         contract_observation_failures = _evaluate_state_probe_contract(result, profile)
         semantic_failures, observation_failures = _evaluate_semantic_assertions(
@@ -1368,4 +1392,9 @@ def annotate_result_checks(
             md_failures = _evaluate_metadata_delta(result, profile)
             if md_failures:
                 result["metadata_delta_violations"] = md_failures
-        _finalize_result_status(result)
+        _finalize_result_status(
+            result,
+            allow_followup_timeout=bool(
+                getattr(profile, "allow_followup_timeout", False)
+            ),
+        )

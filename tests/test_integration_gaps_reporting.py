@@ -44,8 +44,8 @@ def test_unclassified_policy_never_weakens_a_verdict() -> None:
     )
 
 
-def test_followup_timeout_keeps_cut_and_judged_status() -> None:
-    result = {
+def test_followup_timeout_fails_by_default_and_tolerates_with_opt_in() -> None:
+    base = {
         "fault_type": "w",
         "fault_injected": True,
         "boot_outcome": "success",
@@ -57,19 +57,43 @@ def test_followup_timeout_keeps_cut_and_judged_status() -> None:
         ],
     }
 
-    _finalize_result_status(result)
+    # Default: fail closed (counts as timeout, unverified, campaign incomplete).
+    default_result = copy.deepcopy(base)
+    _finalize_result_status(default_result)
 
-    assert result["status"] == "cut_and_judged"
-    assert result["followup_timeout"] is True
-    assert result["followup_timeout_cycles"] == [1]
-    assert "error_kind" not in result
-    assert result["effective_outcome"] == "success"
-    assert result_is_timeout(result) is False
+    assert default_result["status"] == "infrastructure_failure"
+    assert default_result["verified"] is False
+    assert default_result["followup_timeout"] is True
+    assert default_result["followup_timeout_cycles"] == [1]
+    assert default_result["error_kind"] == "followup_timeout"
+    assert default_result["effective_outcome"] == "timeout"
+    assert result_is_timeout(default_result) is True
 
-    summary = summarize_runtime_sweep([result], expected_fault_points=1)
-    assert summary["timeout_points"] == 0
-    assert summary["issue_points"] == 0
-    assert summary["campaign_integrity"]["timeouts"] == 0
+    default_summary = summarize_runtime_sweep([default_result], expected_fault_points=1)
+    assert default_summary["timeout_points"] == 1
+    assert default_summary["campaign_complete"] is False
+    assert default_summary["campaign_integrity"]["timeouts"] == 1
+
+    # Explicit opt-in: tolerated follow-up timeout keeps cut_and_judged and is named in summary.
+    tolerated = copy.deepcopy(base)
+    _finalize_result_status(tolerated, allow_followup_timeout=True)
+
+    assert tolerated["status"] == "cut_and_judged"
+    assert tolerated["followup_timeout"] is True
+    assert tolerated["followup_timeout_tolerated"] is True
+    assert tolerated["followup_timeout_cycles"] == [1]
+    assert "error_kind" not in tolerated
+    assert tolerated["effective_outcome"] == "success"
+    assert result_is_timeout(tolerated) is False
+
+    tolerated_summary = summarize_runtime_sweep([tolerated], expected_fault_points=1)
+    assert tolerated_summary["timeout_points"] == 0
+    assert tolerated_summary["issue_points"] == 0
+    assert tolerated_summary["campaign_integrity"]["timeouts"] == 0
+    assert tolerated_summary["tolerated_followup_timeouts"]["count"] == 1
+    assert tolerated_summary["tolerated_followup_timeouts"]["points"][0][
+        "followup_timeout_cycles"
+    ] == [1]
 
 
 def test_followup_budget_timeout_is_recorded_but_terminal_failure_is_not() -> None:
@@ -90,8 +114,18 @@ def test_followup_budget_timeout_is_recorded_but_terminal_failure_is_not() -> No
 
     _finalize_result_status(result)
 
-    assert result["status"] == "cut_and_judged"
+    assert result["status"] == "infrastructure_failure"
+    assert result["verified"] is False
+    assert result["error_kind"] == "followup_timeout"
     assert result["followup_timeout_cycles"] == [1]
+
+    tolerated = copy.deepcopy(result)
+    tolerated.pop("status", None)
+    tolerated.pop("error_kind", None)
+    _finalize_result_status(tolerated, allow_followup_timeout=True)
+    assert tolerated["status"] == "cut_and_judged"
+    assert tolerated["followup_timeout_tolerated"] is True
+    assert tolerated["followup_timeout_cycles"] == [1]
 
 
 def test_initial_budget_timeout_and_infrastructure_error_are_not_masked() -> None:
@@ -228,11 +262,12 @@ def test_followup_timeout_exemption_accepts_a_terminal_initial_observation() -> 
         ],
     }
 
-    _finalize_result_status(result)
+    _finalize_result_status(result, allow_followup_timeout=True)
 
     assert result["status"] == "cut_and_judged"
     assert result["effective_outcome"] == "success"
     assert result["followup_timeout"] is True
+    assert result["followup_timeout_tolerated"] is True
     assert "error_kind" not in result
 
 

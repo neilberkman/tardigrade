@@ -3133,6 +3133,7 @@ class FaultSweepConfig:
         "require_planned_points_per_kind",
         "require_evaluated_points_per_kind",
         "require_judged_points_per_mode",
+        "allow_followup_timeout",
         "points",
         "trace_replay_cross_check_every",
         "_driver_functions",
@@ -3215,6 +3216,7 @@ class FaultSweepConfig:
         require_planned_points_per_kind: bool = False,
         require_evaluated_points_per_kind: bool = False,
         require_judged_points_per_mode: bool = False,
+        allow_followup_timeout: bool = False,
         points: Optional[List[Tuple[int, str]]] = None,
         trace_replay_cross_check_every: int = 100,
         recovery_tracking_start_address: Optional[int] = None,
@@ -3599,6 +3601,7 @@ class FaultSweepConfig:
         self.require_planned_points_per_kind = bool(require_planned_points_per_kind)
         self.require_evaluated_points_per_kind = bool(require_evaluated_points_per_kind)
         self.require_judged_points_per_mode = bool(require_judged_points_per_mode)
+        self.allow_followup_timeout = bool(allow_followup_timeout)
         self.points = list(points) if points is not None else None
         if self.points and any(ft in ("interrupted_erase", "multi_sector_atomicity", "e", "a") for _, ft in self.points):
             self.include_erase_fault_points = True
@@ -3721,6 +3724,7 @@ class ExpectConfig:
         "control_outcome",
         "allow_semantic_only_issues",
         "allow_control_only_issues",
+        "allow_followup_timeout",
         "required_issue_reasons",
         "ignored_issue_fault_types",
         "findings_per_mode",
@@ -3733,6 +3737,7 @@ class ExpectConfig:
         control_outcome: str = "success",
         allow_semantic_only_issues: bool = False,
         allow_control_only_issues: bool = False,
+        allow_followup_timeout: bool = False,
         required_issue_reasons: Optional[List[str]] = None,
         ignored_issue_fault_types: Optional[List[str]] = None,
         findings_per_mode: Any = False,
@@ -3750,6 +3755,7 @@ class ExpectConfig:
             ("should_find_issues", should_find_issues),
             ("allow_semantic_only_issues", allow_semantic_only_issues),
             ("allow_control_only_issues", allow_control_only_issues),
+            ("allow_followup_timeout", allow_followup_timeout),
         ):
             if type(value) is not bool:
                 raise ProfileError(
@@ -3761,6 +3767,7 @@ class ExpectConfig:
         self.control_outcome = control_outcome
         self.allow_semantic_only_issues = allow_semantic_only_issues
         self.allow_control_only_issues = allow_control_only_issues
+        self.allow_followup_timeout = allow_followup_timeout
         self.required_issue_reasons = required_issue_reasons or []
         self.ignored_issue_fault_types = ignored_issue_fault_types or []
         if type(findings_per_mode) is bool:
@@ -4884,6 +4891,14 @@ class ProfileConfig:
         return bool(self.update_sequence)
 
     @property
+    def allow_followup_timeout(self) -> bool:
+        """Return True when follow-up cycle timeouts are explicitly tolerated."""
+        return bool(
+            getattr(self.expect, "allow_followup_timeout", False)
+            or getattr(self.fault_sweep, "allow_followup_timeout", False)
+        )
+
+    @property
     def faulted_update_phase(self) -> Optional["UpdatePhase"]:
         """Return the phase that injects runtime faults, if configured."""
         for phase in self.update_sequence:
@@ -4920,6 +4935,7 @@ class ProfileConfig:
                 control_outcome=eo.get("control_outcome", self.expect.control_outcome),
                 allow_semantic_only_issues=eo.get("allow_semantic_only_issues", self.expect.allow_semantic_only_issues),
                 allow_control_only_issues=eo.get("allow_control_only_issues", self.expect.allow_control_only_issues),
+                allow_followup_timeout=eo.get("allow_followup_timeout", self.expect.allow_followup_timeout),
                 required_issue_reasons=eo.get("required_issue_reasons", self.expect.required_issue_reasons),
                 ignored_issue_fault_types=eo.get(
                     "ignored_issue_fault_types",
@@ -8388,6 +8404,10 @@ def _parse_fault_sweep(
         require_judged_points_per_mode=_parse_bool(
             raw.get("require_judged_points_per_mode", False),
             "fault_sweep.require_judged_points_per_mode",
+        ),
+        allow_followup_timeout=_parse_bool(
+            raw.get("allow_followup_timeout", False),
+            "fault_sweep.allow_followup_timeout",
         ),
         points=_parse_fault_sweep_points(
             raw.get("points"),
@@ -12093,6 +12113,7 @@ _EXPECT_BOOLEAN_FIELDS = frozenset(
         "should_find_issues",
         "allow_semantic_only_issues",
         "allow_control_only_issues",
+        "allow_followup_timeout",
     }
 )
 _EXPECT_STRING_FIELDS = frozenset({"mode"})
@@ -14632,6 +14653,7 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "require_planned_points_per_kind",
         "require_evaluated_points_per_kind",
         "require_judged_points_per_mode",
+        "allow_followup_timeout",
         "points",
         "trace_replay_cross_check_every",
         "driver_functions",
