@@ -780,3 +780,102 @@ def test_strict_runtime_containment_rejects_partial_staging_symlink(
     profile = load_profile(profile_path, strict=True)
     with pytest.raises(RuntimeError, match="escapes repository root"):
         _validate_profile_asset_containment(profile, root)
+
+
+def test_calibration_key_ignores_torn_word_mode_and_workers() -> None:
+    """Item 163 acceptance test 1: torn-word mode and workers do not split cache keys."""
+    untouched = load_profile(ROOT / "examples/phase2_mram_parity/profile_state_search.yaml")
+    untouched.fault_sweep.mram_torn_word = "untouched"
+    untouched.fault_sweep.torn_word = "untouched"
+    untouched.fault_sweep.torn_word_explicit = True
+    untouched.fault_sweep.workers = 1
+
+    programmed = load_profile(ROOT / "examples/phase2_mram_parity/profile_state_search.yaml")
+    programmed.fault_sweep.mram_torn_word = "programmed"
+    programmed.fault_sweep.torn_word = "programmed"
+    programmed.fault_sweep.torn_word_explicit = True
+    programmed.fault_sweep.torn_word_overrides = {("program", 0): "half"}
+    programmed.fault_sweep.workers = 2
+
+    assert _compute_calibration_cache_key(untouched, ROOT) == _compute_calibration_cache_key(
+        programmed, ROOT
+    )
+    assert _compute_calibration_cache_key(
+        untouched, ROOT, robot_vars=untouched.robot_vars(ROOT)
+    ) == _compute_calibration_cache_key(
+        programmed, ROOT, robot_vars=programmed.robot_vars(ROOT)
+    )
+
+
+def test_calibration_key_shared_between_single_cut_and_state_search() -> None:
+    """Item 163 acceptance test 2: single-cut and state-search share keys when calibration matches."""
+    single_cut = load_profile(ROOT / "examples/phase2_mram_parity/profile_state_search.yaml")
+    single_cut.fault_sweep.phase2_fault.enabled = False
+    single_cut.fault_sweep.phase2_fault.state_search.enabled = False
+    single_cut.fault_sweep.sweep_strategy = "heuristic"
+    single_cut.fault_sweep.sweep_strategy_explicit = True
+    single_cut.fault_sweep.tracking_start_symbol = "apply_update"
+    single_cut.fault_sweep.tracking_start_address = 0x10000100
+    single_cut.fault_sweep.calibration_stop.address = 0x10000200
+    single_cut.fault_sweep.calibration_time_slice = "0.01"
+    single_cut.fault_sweep.fault_handler_early_stop = {"mode": "off"}
+    single_cut.fault_sweep.skip_followup_on_terminal_fault = False
+    single_cut.invariants = []
+    single_cut.expect.should_find_issues = False
+
+    state_search = load_profile(ROOT / "examples/phase2_mram_parity/profile_state_search.yaml")
+    state_search.fault_sweep.phase2_fault.enabled = True
+    state_search.fault_sweep.phase2_fault.state_search.enabled = True
+    state_search.fault_sweep.phase2_fault.state_search.max_new_states = 512
+    state_search.fault_sweep.phase2_fault.state_search.workers = 2
+    state_search.fault_sweep.sweep_strategy = "exhaustive"
+    state_search.fault_sweep.sweep_strategy_explicit = False
+    state_search.fault_sweep.tracking_start_symbol = "apply_update"
+    state_search.fault_sweep.tracking_start_address = 0x10000100
+    state_search.fault_sweep.calibration_stop.address = 0x10000200
+    state_search.fault_sweep.calibration_time_slice = "0.01"
+    state_search.fault_sweep.fault_handler_early_stop = {"mode": "lockup"}
+    state_search.fault_sweep.skip_followup_on_terminal_fault = True
+    state_search.invariants = ["no_unauthenticated_boot"]
+    state_search.invariant_config = {"strict": True}
+    state_search.semantic_assertions = {"boot": {"require": "valid"}}
+    state_search.expect.should_find_issues = True
+    state_search.expect.control_outcome = "rollback"
+
+    single_key = _compute_calibration_cache_key(single_cut, ROOT)
+    search_key = _compute_calibration_cache_key(state_search, ROOT)
+    assert single_key == search_key
+    assert _compute_calibration_cache_key(
+        single_cut, ROOT, robot_vars=single_cut.robot_vars(ROOT) + ["FAULT_TYPES:both"]
+    ) == _compute_calibration_cache_key(
+        state_search, ROOT, robot_vars=state_search.robot_vars(ROOT)
+    )
+
+    # Changing calibration-affecting boundaries still produces a distinct key.
+    changed_tracking = load_profile(ROOT / "examples/phase2_mram_parity/profile_state_search.yaml")
+    changed_tracking.fault_sweep.phase2_fault.enabled = False
+    changed_tracking.fault_sweep.phase2_fault.state_search.enabled = False
+    changed_tracking.fault_sweep.tracking_start_symbol = "other_entry"
+    changed_tracking.fault_sweep.tracking_start_address = 0x10000100
+    changed_tracking.fault_sweep.calibration_stop.address = 0x10000200
+    changed_tracking.fault_sweep.calibration_time_slice = "0.01"
+    assert _compute_calibration_cache_key(changed_tracking, ROOT) != single_key
+
+    changed_stop = load_profile(ROOT / "examples/phase2_mram_parity/profile_state_search.yaml")
+    changed_stop.fault_sweep.phase2_fault.enabled = False
+    changed_stop.fault_sweep.phase2_fault.state_search.enabled = False
+    changed_stop.fault_sweep.tracking_start_symbol = "apply_update"
+    changed_stop.fault_sweep.tracking_start_address = 0x10000100
+    changed_stop.fault_sweep.calibration_stop.address = 0x10000300
+    changed_stop.fault_sweep.calibration_time_slice = "0.01"
+    assert _compute_calibration_cache_key(changed_stop, ROOT) != single_key
+
+    changed_props = load_profile(ROOT / "examples/phase2_mram_parity/profile_state_search.yaml")
+    changed_props.fault_sweep.phase2_fault.enabled = False
+    changed_props.fault_sweep.phase2_fault.state_search.enabled = False
+    changed_props.fault_sweep.tracking_start_symbol = "apply_update"
+    changed_props.fault_sweep.tracking_start_address = 0x10000100
+    changed_props.fault_sweep.calibration_stop.address = 0x10000200
+    changed_props.fault_sweep.calibration_time_slice = "0.01"
+    changed_props.machine_properties = {"sysbus.cpu": {"PerformanceInMips": 64}}
+    assert _compute_calibration_cache_key(changed_props, ROOT) != single_key

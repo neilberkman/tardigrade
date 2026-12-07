@@ -36185,6 +36185,9 @@ def _execute_main_dispatch():
             if update_sequence_enabled:
                 restore_phase1_baseline()
             else:
+                _begin_tree_fn = globals().get('_begin_boot_tree')
+                if callable(_begin_tree_fn):
+                    _begin_tree_fn()
                 _reset_trial_boot_history('power_on')
                 _machine_reset()
                 reload_images()
@@ -36305,6 +36308,9 @@ def _execute_main_dispatch():
                 )
                 _cal_boot_ctx = _start_boot_timing_context(started_t=_cal_phase1_end_t)
                 _cal_boot_ctx['calibration_phase1_wall_s'] = _cal_phase1_wall_s
+                _begin_tree_fn = globals().get('_begin_boot_tree')
+                if callable(_begin_tree_fn):
+                    _begin_tree_fn()
                 _reset_trial_boot_history('power_on')
                 _machine_reset()
                 reload_images()
@@ -37308,6 +37314,12 @@ def _apply_audit_session_request(cmd, req):
 def _cleanup_after_audit_session_command(cmd):
     global calibration_mode
     calibration_mode = False
+    _begin_tree_fn = globals().get('_begin_boot_tree')
+    if callable(_begin_tree_fn):
+        try:
+            _begin_tree_fn()
+        except Exception:
+            pass
     try:
         _prepare_calibration_stop()
     except Exception:

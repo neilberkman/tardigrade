@@ -1923,8 +1923,12 @@ def run_runtime_sweep(
     elif (
         audit_session is not None
         and execute_fault_points
-        and num_workers == 1
         and execute_fault_types_list == ["rs"]
+        and (
+            num_workers == 1
+            or bool(getattr(_ss_cfg, "plan_only", False))
+            or bool(getattr(_ss_cfg, "replay_only", False))
+        )
     ):
         try:
             batch_results = audit_session.run_batch(
