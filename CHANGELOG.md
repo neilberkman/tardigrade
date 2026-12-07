@@ -6,6 +6,14 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- `scripts/self_test.py` now supports `--jobs N` to evaluate multiple profiles
+  concurrently (longest-estimated-cost-first while preserving deterministic
+  output ordering), and GitHub Actions CI runs `ci/self-test` with `--jobs 2`
+  and caches verified Renode archives, the pinned Arm GNU toolchain, and pip
+  wheels across workflow jobs.
+
 ### Fixed
 
 - `run_concurrent_state_search()` now tracks each worker as it starts and

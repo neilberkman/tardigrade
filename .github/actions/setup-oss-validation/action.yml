@@ -61,6 +61,13 @@ runs:
           python3-venv \
           xz-utils
 
+    - name: Cache pinned Arm GNU toolchain
+      if: inputs.install-toolchain == 'true'
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: ~/.cache/tardigrade-ci/arm-toolchain-${{ inputs.toolchain-sha256 }}
+        key: arm-toolchain-${{ runner.os }}-${{ inputs.toolchain-sha256 }}
+
     - name: Install pinned Arm GNU toolchain
       if: inputs.install-toolchain == 'true'
       shell: bash
@@ -70,13 +77,19 @@ runs:
         TOOLCHAIN_SHA256: ${{ inputs.toolchain-sha256 }}
       run: |
         set -euxo pipefail
-        tarball="${RUNNER_TEMP}/arm-toolchain.tar.gz"
-        curl --fail --location --proto '=https' --tlsv1.2 \
-          "${TOOLCHAIN_URL}" -o "${tarball}"
-        echo "${TOOLCHAIN_SHA256}  ${tarball}" | sha256sum -c -
-        tar -xzf "${tarball}" -C "${RUNNER_TEMP}"
+        cache_dir="$HOME/.cache/tardigrade-ci/arm-toolchain-${TOOLCHAIN_SHA256}"
+        gcc_bin="${cache_dir}/xpack-arm-none-eabi-gcc-${TOOLCHAIN_VERSION}/bin/arm-none-eabi-gcc"
+        if [ ! -x "${gcc_bin}" ]; then
+          tarball="${RUNNER_TEMP}/arm-toolchain.tar.gz"
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            "${TOOLCHAIN_URL}" -o "${tarball}"
+          echo "${TOOLCHAIN_SHA256}  ${tarball}" | sha256sum -c -
+          rm -rf "${cache_dir}"
+          mkdir -p "${cache_dir}"
+          tar -xzf "${tarball}" -C "${cache_dir}"
+        fi
         mkdir -p "$HOME/tools"
-        ln -s "${RUNNER_TEMP}/xpack-arm-none-eabi-gcc-${TOOLCHAIN_VERSION}" \
+        ln -sfn "${cache_dir}/xpack-arm-none-eabi-gcc-${TOOLCHAIN_VERSION}" \
           "$HOME/tools/gcc-arm-none-eabi-8-2018-q4-major"
         echo "$HOME/tools/gcc-arm-none-eabi-8-2018-q4-major/bin" >> "${GITHUB_PATH}"
         "$HOME/tools/gcc-arm-none-eabi-8-2018-q4-major/bin/arm-none-eabi-gcc" --version
@@ -87,6 +100,22 @@ runs:
       with:
         dotnet-version: '10.0.x'
 
+    - name: Cache pinned Renode
+      if: inputs.install-renode == 'true'
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: ~/.cache/tardigrade-ci/renode-${{ inputs.renode-sha256 }}
+        key: renode-${{ runner.os }}-${{ inputs.renode-sha256 }}
+
+    - name: Cache pip packages
+      if: inputs.install-renode == 'true' || inputs.python-requirements != ''
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: ~/.cache/pip
+        key: pip-setup-${{ runner.os }}-${{ hashFiles('requirements*.txt') }}
+        restore-keys: |
+          pip-setup-${{ runner.os }}-
+
     - name: Install Renode
       if: inputs.install-renode == 'true'
       shell: bash
@@ -95,11 +124,16 @@ runs:
         RENODE_SHA256: ${{ inputs.renode-sha256 }}
       run: |
         set -euxo pipefail
-        tarball="${RUNNER_TEMP}/renode.tar.gz"
-        python3 scripts/action_helpers.py download-renode \
-          --url "${RENODE_URL}" --sha256 "${RENODE_SHA256}" --output "${tarball}"
-        mkdir -p "${RUNNER_TEMP}/renode"
-        tar -xzf "${tarball}" -C "${RUNNER_TEMP}/renode" --strip-components=1
+        cache_dir="$HOME/.cache/tardigrade-ci/renode-${RENODE_SHA256}"
+        if [ ! -x "${cache_dir}/renode-test" ]; then
+          tarball="${RUNNER_TEMP}/renode.tar.gz"
+          python3 scripts/action_helpers.py download-renode \
+            --url "${RENODE_URL}" --sha256 "${RENODE_SHA256}" --output "${tarball}"
+          rm -rf "${cache_dir}"
+          mkdir -p "${cache_dir}"
+          tar -xzf "${tarball}" -C "${cache_dir}" --strip-components=1
+        fi
+        ln -sfn "${cache_dir}" "${RUNNER_TEMP}/renode"
         python3 -m pip install --user \
           -c requirements-renode-constraints.txt \
           -r "${RUNNER_TEMP}/renode/tests/requirements.txt"
