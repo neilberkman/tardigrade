@@ -305,6 +305,78 @@ class SourceLocations:
                 result.update(file=str(path), line=line, resolution="dwarf")
         return result
 
+    @staticmethod
+    def _merge_inclusive_ranges(spans):
+        if not spans:
+            return []
+        ordered = sorted((int(s), int(e)) for s, e in spans)
+        merged = [ordered[0]]
+        for start, end in ordered[1:]:
+            prev_start, prev_end = merged[-1]
+            if start <= prev_end + 1:
+                merged[-1] = (prev_start, max(prev_end, end))
+            else:
+                merged.append((start, end))
+        return merged
+
+    def resolve_symbol_ranges(self, symbol_name):
+        """Return merged inclusive instruction address ranges for a function symbol."""
+        name = str(symbol_name or "").strip()
+        if not name:
+            return []
+        _, _, symbols, _, functions = self.index
+        exact = [
+            (start, max(start, end - 1))
+            for start, end, fn_name in functions
+            if fn_name == name
+        ]
+        if exact:
+            return self._merge_inclusive_ranges(exact)
+        clone = [
+            (start, max(start, end - 1))
+            for start, end, fn_name in functions
+            if _strip_clone_suffix(fn_name) == name
+        ]
+        if clone:
+            return self._merge_inclusive_ranges(clone)
+        if name in symbols:
+            addr = int(symbols[name]) & ~1
+            return [(addr, addr)]
+        return []
+
+    def resolve_file_line_ranges(self, file_spec, line):
+        """Return merged inclusive instruction address ranges for DWARF file:line."""
+        target = str(file_spec or "").strip().replace("\\", "/")
+        if not target or isinstance(line, bool) or not isinstance(line, int) or line < 1:
+            return []
+        _, ranges, _, _, _ = self.index
+        has_sep = "/" in target
+        target_norm = target.lstrip("./")
+        exact_matches = []
+        suffix_matches = []
+        basename_matches = []
+        for low, high_excl, raw_path, ln, is_code in ranges:
+            if not is_code or int(ln) != line:
+                continue
+            p_str = str(raw_path).replace("\\", "/")
+            rel_str = None
+            try:
+                if raw_path.is_relative_to(self.root):
+                    rel_str = str(raw_path.relative_to(self.root)).replace("\\", "/")
+            except Exception:
+                rel_str = None
+            inclusive = (int(low), max(int(low), int(high_excl) - 1))
+            if rel_str is not None and rel_str == target_norm:
+                exact_matches.append(inclusive)
+            elif p_str == target or p_str == target_norm:
+                exact_matches.append(inclusive)
+            elif has_sep and (p_str.endswith("/" + target_norm) or (rel_str is not None and rel_str.endswith("/" + target_norm))):
+                suffix_matches.append(inclusive)
+            elif not has_sep and raw_path.name == target_norm:
+                basename_matches.append(inclusive)
+        chosen = exact_matches or suffix_matches or basename_matches
+        return self._merge_inclusive_ranges(chosen)
+
     @cached_property
     def unwind_index(self):
         cfi_entries = []

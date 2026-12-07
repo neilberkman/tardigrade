@@ -726,7 +726,10 @@ def _validate_distinct_states_strategy(
             if (
                 "interrupted_erase" in configured_types
                 and is_mram
-                and not include_erase_points
+                and not (
+                    include_erase_points
+                    and getattr(fs, "include_erase_fault_points_explicit", True)
+                )
             ):
                 raise ProfileError(
                     "fault_sweep.sweep_strategy 'distinct_states' with "
@@ -3123,6 +3126,7 @@ class FaultSweepConfig:
         "torn_word_choices",
         "torn_word_overrides",
         "include_erase_fault_points",
+        "include_erase_fault_points_explicit",
         "require_planned_points_per_kind",
         "require_evaluated_points_per_kind",
         "require_judged_points_per_mode",
@@ -3204,6 +3208,7 @@ class FaultSweepConfig:
         torn_word_seed: int = 0,
         torn_word_overrides: Any = None,
         include_erase_fault_points: bool = False,
+        include_erase_fault_points_explicit: bool = True,
         require_planned_points_per_kind: bool = False,
         require_evaluated_points_per_kind: bool = False,
         require_judged_points_per_mode: bool = False,
@@ -3585,6 +3590,9 @@ class FaultSweepConfig:
                 "fault_sweep.torn_word"
             )
         self.include_erase_fault_points = bool(include_erase_fault_points)
+        self.include_erase_fault_points_explicit = bool(
+            include_erase_fault_points_explicit
+        )
         self.require_planned_points_per_kind = bool(require_planned_points_per_kind)
         self.require_evaluated_points_per_kind = bool(require_evaluated_points_per_kind)
         self.require_judged_points_per_mode = bool(require_judged_points_per_mode)
@@ -7626,7 +7634,10 @@ def _warn_fault_backend_compat(
     # interrupted_erase / multi_sector_atomicity: warn on MRAM platforms unless
     # include_erase_fault_points explicitly opts into cutting NVM erase operations.
     erase_types = {"interrupted_erase", "multi_sector_atomicity"}
-    if (all_types & erase_types) and not getattr(fs, "include_erase_fault_points", False):
+    if (all_types & erase_types) and not (
+        getattr(fs, "include_erase_fault_points", False)
+        and getattr(fs, "include_erase_fault_points_explicit", True)
+    ):
         is_mram = "mram" in platform_lower or "mram" in backend_lower
         if is_mram:
             warnings.warn(
@@ -7958,6 +7969,7 @@ def _parse_fault_sweep(
     bootloader_elf: Optional[str] = None,
     symbols_elf: Optional[str] = None,
     profile_path: Optional[Path] = None,
+    persistent_ranges: Optional[Sequence[PersistentRangeConfig]] = None,
 ) -> FaultSweepConfig:
     if raw is None:
         return FaultSweepConfig()
@@ -8257,7 +8269,11 @@ def _parse_fault_sweep(
             profile_path=profile_path,
         ),
         expected_rollback_at_cycle=expected_rollback_at_cycle,
-        phase2_fault=_parse_phase2_fault(raw.get("phase2_fault")),
+        phase2_fault=_parse_phase2_fault(
+            raw.get("phase2_fault"),
+            default_fault_types=fault_types,
+            persistent_ranges=persistent_ranges,
+        ),
         hook_fault=hook_fault,
         confirm_cycle=confirm_cycle,
         multi_fault=multi_fault_config,
@@ -8313,9 +8329,18 @@ def _parse_fault_sweep(
         torn_word_explicit="torn_word" in raw,
         torn_word_seed=raw.get("torn_word_seed", 0),
         torn_word_overrides=raw.get("torn_word_overrides"),
-        include_erase_fault_points=_parse_bool(
-            raw.get("include_erase_fault_points", False),
-            "fault_sweep.include_erase_fault_points",
+        include_erase_fault_points=(
+            _parse_bool(
+                raw["include_erase_fault_points"],
+                "fault_sweep.include_erase_fault_points",
+            )
+            if "include_erase_fault_points" in raw
+            and raw["include_erase_fault_points"] is not None
+            else bool(set(fault_types) & {"interrupted_erase", "multi_sector_atomicity"})
+        ),
+        include_erase_fault_points_explicit=(
+            "include_erase_fault_points" in raw
+            and raw["include_erase_fault_points"] is not None
         ),
         require_planned_points_per_kind=_parse_bool(
             raw.get("require_planned_points_per_kind", False),
@@ -8629,14 +8654,46 @@ def _parse_fault_sweep_points(
     return parsed
 
 
-def _parse_phase2_fault(raw: Optional[Dict[str, Any]]) -> Phase2FaultConfig:
+def _parse_phase2_fault(
+    raw: Optional[Dict[str, Any]],
+    *,
+    default_fault_types: Optional[Sequence[str]] = None,
+    persistent_ranges: Optional[Sequence[PersistentRangeConfig]] = None,
+) -> Phase2FaultConfig:
     if raw is None:
         return Phase2FaultConfig()
     if not isinstance(raw, dict):
         raise ProfileError("fault_sweep.phase2_fault: expected mapping")
     enabled = _parse_bool(raw.get("enabled", False), "fault_sweep.phase2_fault.enabled")
+    state_search_raw = raw.get("state_search")
+    state_search_enabled = bool(
+        isinstance(state_search_raw, dict)
+        and _parse_bool(
+            state_search_raw.get("enabled", False),
+            "fault_sweep.phase2_fault.state_search.enabled",
+        )
+    )
+    derived_first: List[str] = ["power_loss"]
+    derived_p2: List[str] = ["power_loss"]
+    if enabled and default_fault_types:
+        cand_first = [
+            ft for ft in default_fault_types
+            if ft in {"power_loss", "interrupted_erase"}
+        ]
+        if cand_first:
+            derived_first = cand_first
+        allowed_p2 = (
+            {"power_loss", "interrupted_erase"}
+            if state_search_enabled
+            else PHASE2_FAULT_TYPES
+        )
+        cand_p2 = [ft for ft in default_fault_types if ft in allowed_p2]
+        if cand_p2:
+            derived_p2 = cand_p2
     first_fault_types = _normalize_fault_types(
-        raw.get("first_fault_types", ["power_loss"]),
+        raw["first_fault_types"]
+        if "first_fault_types" in raw and raw["first_fault_types"] is not None
+        else derived_first,
         "fault_sweep.phase2_fault.first_fault_types",
     )
     unsupported_first = sorted(
@@ -8651,7 +8708,9 @@ def _parse_phase2_fault(raw: Optional[Dict[str, Any]]) -> Phase2FaultConfig:
             )
         )
     fault_types = _normalize_fault_types(
-        raw.get("fault_types", ["power_loss"]),
+        raw["fault_types"]
+        if "fault_types" in raw and raw["fault_types"] is not None
+        else derived_p2,
         "fault_sweep.phase2_fault.fault_types",
     )
     unsupported = sorted(set(fault_types) - PHASE2_FAULT_TYPES)
@@ -8756,7 +8815,10 @@ def _parse_phase2_fault(raw: Optional[Dict[str, Any]]) -> Phase2FaultConfig:
             "fault_sweep.phase2_fault.first_fault_types: requires "
             "phase2_fault.enabled"
         )
-    state_search = _parse_recovery_state_search(raw.get("state_search"))
+    state_search = _parse_recovery_state_search(
+        raw.get("state_search"),
+        persistent_ranges=persistent_ranges,
+    )
     if state_search.enabled and not enabled:
         raise ProfileError(
             "fault_sweep.phase2_fault.state_search: requires phase2_fault.enabled"
@@ -8796,9 +8858,31 @@ def _parse_recovery_state_ranges(
     raw: Any,
     context: str,
     maximum: int,
+    *,
+    persistent_ranges: Optional[Sequence[PersistentRangeConfig]] = None,
+    allow_address_forms: bool = False,
 ) -> List[Tuple[int, int]]:
+    pr_list = list(persistent_ranges or ())
+    pr_by_name = {
+        str(pr.name).strip(): pr
+        for pr in pr_list
+        if getattr(pr, "name", None) and str(pr.name).strip()
+    }
     if raw is None:
         return []
+    if allow_address_forms and isinstance(raw, str):
+        token = raw.strip().lower()
+        if token == "persistent_ranges":
+            if not pr_list:
+                raise ProfileError(
+                    "{}: 'persistent_ranges' shorthand requires memory.persistent_ranges".format(
+                        context
+                    )
+                )
+            return [(int(pr.base), int(pr.base + pr.size - 1)) for pr in pr_list]
+        raise ProfileError(
+            "{}: expected list or 'persistent_ranges'".format(context)
+        )
     if not isinstance(raw, list):
         raise ProfileError("{}: expected list".format(context))
     ranges: List[Tuple[int, int]] = []
@@ -8806,11 +8890,65 @@ def _parse_recovery_state_ranges(
         item_context = "{}[{}]".format(context, index)
         if not isinstance(item, dict):
             raise ProfileError("{}: expected mapping".format(item_context))
-        _reject_unknown_keys(item, frozenset({"start", "end"}), item_context)
-        if "start" not in item or "end" not in item:
-            raise ProfileError("{}: start and end are required".format(item_context))
-        start = _parse_int(item["start"], "{}.start".format(item_context))
-        end = _parse_int(item["end"], "{}.end".format(item_context))
+        if allow_address_forms:
+            _reject_unknown_keys(
+                item,
+                frozenset({"start", "end", "base", "size", "range", "persistent_range"}),
+                item_context,
+            )
+            ref_name = item.get("range") if "range" in item else item.get("persistent_range")
+            has_ref = "range" in item or "persistent_range" in item
+            has_start_end = "start" in item or "end" in item
+            has_base_size = "base" in item or "size" in item
+            forms = int(has_ref) + int(has_start_end) + int(has_base_size)
+            if forms != 1:
+                raise ProfileError(
+                    "{}: specify exactly one of (start, end), (base, size), or range".format(
+                        item_context
+                    )
+                )
+            if has_ref:
+                if not isinstance(ref_name, str) or not ref_name.strip():
+                    raise ProfileError(
+                        "{}.range: expected non-empty persistent range name".format(
+                            item_context
+                        )
+                    )
+                pr_match = pr_by_name.get(ref_name.strip())
+                if pr_match is None:
+                    raise ProfileError(
+                        "{}.range: unknown persistent range {!r}".format(
+                            item_context, ref_name.strip()
+                        )
+                    )
+                start = int(pr_match.base)
+                end = int(pr_match.base + pr_match.size - 1)
+            elif has_base_size:
+                if "base" not in item or "size" not in item:
+                    raise ProfileError(
+                        "{}: base and size are required".format(item_context)
+                    )
+                base_val = _parse_int(item["base"], "{}.base".format(item_context))
+                size_val = _parse_int(item["size"], "{}.size".format(item_context))
+                if size_val <= 0:
+                    raise ProfileError(
+                        "{}.size: expected positive integer".format(item_context)
+                    )
+                start = base_val
+                end = base_val + size_val - 1
+            else:
+                if "start" not in item or "end" not in item:
+                    raise ProfileError(
+                        "{}: start and end are required".format(item_context)
+                    )
+                start = _parse_int(item["start"], "{}.start".format(item_context))
+                end = _parse_int(item["end"], "{}.end".format(item_context))
+        else:
+            _reject_unknown_keys(item, frozenset({"start", "end"}), item_context)
+            if "start" not in item or "end" not in item:
+                raise ProfileError("{}: start and end are required".format(item_context))
+            start = _parse_int(item["start"], "{}.start".format(item_context))
+            end = _parse_int(item["end"], "{}.end".format(item_context))
         if start < 0 or end < start or end > maximum:
             raise ProfileError(
                 "{}: expected 0 <= start <= end <= {}".format(
@@ -8821,7 +8959,11 @@ def _parse_recovery_state_ranges(
     return ranges
 
 
-def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryStateSearchConfig:
+def _parse_recovery_state_search(
+    raw: Optional[Dict[str, Any]],
+    *,
+    persistent_ranges: Optional[Sequence[PersistentRangeConfig]] = None,
+) -> RecoveryStateSearchConfig:
     if raw is None:
         return RecoveryStateSearchConfig()
     if not isinstance(raw, dict):
@@ -8840,11 +8982,21 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
         first_cuts.get("keys", []),
         "fault_sweep.phase2_fault.state_search.first_cuts.keys",
     )
-    address_ranges = _parse_recovery_state_ranges(
-        raw.get("address_ranges", []),
-        "fault_sweep.phase2_fault.state_search.address_ranges",
-        0xFFFFFFFF,
-    )
+    if "address_ranges" in raw and raw["address_ranges"] is not None:
+        address_ranges = _parse_recovery_state_ranges(
+            raw["address_ranges"],
+            "fault_sweep.phase2_fault.state_search.address_ranges",
+            0xFFFFFFFF,
+            persistent_ranges=persistent_ranges,
+            allow_address_forms=True,
+        )
+    elif persistent_ranges:
+        address_ranges = [
+            (int(pr.base), int(pr.base + pr.size - 1))
+            for pr in persistent_ranges
+        ]
+    else:
+        address_ranges = []
     try:
         max_wall_time_s = float(raw.get("max_wall_time_s", 900.0))
     except (TypeError, ValueError) as exc:
@@ -13409,7 +13561,14 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                 raise ProfileError("{}: expected mapping".format(fault_context))
             unknown = sorted(
                 set(fault_site) - {
-                    "phase", "outcomes", "ranges", "address_path", "address_pattern",
+                    "phase",
+                    "outcomes",
+                    "ranges",
+                    "address_path",
+                    "address_pattern",
+                    "symbol",
+                    "file",
+                    "line",
                 }
             )
             if unknown:
@@ -13462,48 +13621,82 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                             fault_context
                         )
                     )
+            has_symbol = "symbol" in fault_site and fault_site["symbol"] is not None
+            has_file = "file" in fault_site and fault_site["file"] is not None
+            has_line = "line" in fault_site and fault_site["line"] is not None
+            if has_symbol:
+                if not isinstance(fault_site["symbol"], str) or not fault_site["symbol"].strip():
+                    raise ProfileError(
+                        "{}.symbol: expected non-empty string".format(fault_context)
+                    )
+            if has_file != has_line:
+                raise ProfileError(
+                    "{}: file and line must be specified together".format(fault_context)
+                )
+            if has_file:
+                if not isinstance(fault_site["file"], str) or not fault_site["file"].strip():
+                    raise ProfileError(
+                        "{}.file: expected non-empty string".format(fault_context)
+                    )
+                line_val = fault_site["line"]
+                if isinstance(line_val, bool) or not isinstance(line_val, int) or line_val < 1:
+                    raise ProfileError(
+                        "{}.line: expected positive integer".format(fault_context)
+                    )
+            has_symbolic_target = has_symbol or has_file
             outcomes = fault_site.get("outcomes")
-            if not isinstance(outcomes, list) or not outcomes or not all(
-                isinstance(value, str) and value.strip() for value in outcomes
-            ):
+            if outcomes is not None:
+                if not isinstance(outcomes, list) or not outcomes or not all(
+                    isinstance(value, str) and value.strip() for value in outcomes
+                ):
+                    raise ProfileError(
+                        "{}.outcomes: expected non-empty string list".format(fault_context)
+                    )
+            elif not has_symbolic_target:
                 raise ProfileError(
                     "{}.outcomes: expected non-empty string list".format(fault_context)
                 )
             ranges = fault_site.get("ranges")
-            if not isinstance(ranges, list) or not ranges:
-                raise ProfileError(
-                    "{}.ranges: expected non-empty list".format(fault_context)
-                )
-            for index, bounds in enumerate(ranges):
-                range_context = "{}.ranges[{}]".format(fault_context, index)
-                if not isinstance(bounds, dict) or set(bounds) != {"start", "end"}:
+            if ranges is None:
+                if not has_symbolic_target:
                     raise ProfileError(
-                        "{}: expected exactly start and end".format(range_context)
+                        "{}.ranges: expected non-empty list".format(fault_context)
                     )
-                if isinstance(bounds["start"], bool) or isinstance(
-                    bounds["end"], bool
-                ):
+            else:
+                if not isinstance(ranges, list) or not ranges:
                     raise ProfileError(
-                        "{}: range endpoints must be integers".format(range_context)
+                        "{}.ranges: expected non-empty list".format(fault_context)
                     )
-                start = _parse_int(bounds["start"], range_context + ".start")
-                end = _parse_int(bounds["end"], range_context + ".end")
-                if not (0 <= start <= 0xFFFFFFFF):
-                    raise ProfileError(
-                        "{}.start: expected unsigned 32-bit address".format(
-                            range_context
+                for index, bounds in enumerate(ranges):
+                    range_context = "{}.ranges[{}]".format(fault_context, index)
+                    if not isinstance(bounds, dict) or set(bounds) != {"start", "end"}:
+                        raise ProfileError(
+                            "{}: expected exactly start and end".format(range_context)
                         )
-                    )
-                if not (0 <= end <= 0xFFFFFFFF):
-                    raise ProfileError(
-                        "{}.end: expected unsigned 32-bit address".format(
-                            range_context
+                    if isinstance(bounds["start"], bool) or isinstance(
+                        bounds["end"], bool
+                    ):
+                        raise ProfileError(
+                            "{}: range endpoints must be integers".format(range_context)
                         )
-                    )
-                if end < start:
-                    raise ProfileError(
-                        "{}.end: must be at least start".format(range_context)
-                    )
+                    start = _parse_int(bounds["start"], range_context + ".start")
+                    end = _parse_int(bounds["end"], range_context + ".end")
+                    if not (0 <= start <= 0xFFFFFFFF):
+                        raise ProfileError(
+                            "{}.start: expected unsigned 32-bit address".format(
+                                range_context
+                            )
+                        )
+                    if not (0 <= end <= 0xFFFFFFFF):
+                        raise ProfileError(
+                            "{}.end: expected unsigned 32-bit address".format(
+                                range_context
+                            )
+                        )
+                    if end < start:
+                        raise ProfileError(
+                            "{}.end: must be at least start".format(range_context)
+                        )
     tolerated = raw.get("tolerated", {})
     if not isinstance(tolerated, dict):
         raise ProfileError("{}.tolerated: expected mapping".format(context))
@@ -13978,13 +14171,82 @@ def _validate_success_effect_selectors(
             )
 
 
-def _parse_metadata_fault_regions(raw, slots=None):
-    # type: (Optional[List[Any]], Optional[Dict[str, SlotConfig]]) -> List[MetadataFaultRegion]
+def _resolve_atomicity_control_fault_site(
+    invariant_config: Dict[str, Any],
+    *,
+    symbol_elf: Optional[str],
+    profile_path: Optional[Path],
+) -> None:
+    """Resolve symbolic {symbol} / {file, line} control.fault_site into inclusive ranges."""
+    atomicity = invariant_config.get("reference_state_atomicity")
+    if not isinstance(atomicity, dict):
+        return
+    control = atomicity.get("control")
+    if not isinstance(control, dict):
+        return
+    fault_site = control.get("fault_site")
+    if not isinstance(fault_site, dict):
+        return
+    symbol_name = fault_site.get("symbol")
+    file_spec = fault_site.get("file")
+    line_val = fault_site.get("line")
+    if symbol_name is None and file_spec is None:
+        return
+    ctx = "invariant_config.reference_state_atomicity.control.fault_site"
+    if not symbol_elf:
+        raise ProfileError(
+            "{}: symbolic resolution requires symbols_elf or bootloader.elf".format(ctx)
+        )
+    elf_path = _resolve_existing_profile_path(
+        symbol_elf, profile_path=profile_path, ctx=ctx
+    )
+    from source_locations import SourceLocations
+
+    root = (
+        _LOAD_REPO_ROOT
+        if _LOAD_REPO_ROOT is not None
+        else (profile_path.parent if profile_path is not None else Path.cwd())
+    )
+    locator = SourceLocations(elf_path, root)
+    resolved_spans: List[Tuple[int, int]] = []
+    if symbol_name is not None:
+        sym_spans = locator.resolve_symbol_ranges(str(symbol_name).strip())
+        if not sym_spans:
+            raise ProfileError(
+                "{}.symbol: symbol {!r} not found in {}".format(
+                    ctx, str(symbol_name).strip(), elf_path
+                )
+            )
+        resolved_spans.extend(sym_spans)
+    if file_spec is not None and line_val is not None:
+        fl_spans = locator.resolve_file_line_ranges(str(file_spec).strip(), int(line_val))
+        if not fl_spans:
+            raise ProfileError(
+                "{}: no DWARF code range found for {}:{} in {}".format(
+                    ctx, str(file_spec).strip(), int(line_val), elf_path
+                )
+            )
+        resolved_spans.extend(fl_spans)
+    existing_ranges = list(fault_site.get("ranges") or ())
+    merged_spans = SourceLocations._merge_inclusive_ranges(resolved_spans)
+    fault_site["ranges"] = existing_ranges + [
+        {"start": int(start), "end": int(end)}
+        for start, end in merged_spans
+    ]
+
+
+def _parse_metadata_fault_regions(raw, slots=None, persistent_ranges=None):
+    # type: (Optional[List[Any]], Optional[Dict[str, SlotConfig]], Optional[Sequence[PersistentRangeConfig]]) -> List[MetadataFaultRegion]
     """Parse metadata_fault_regions from profile YAML."""
     if raw is None:
         return []
     if not isinstance(raw, list):
         raise ProfileError("metadata_fault_regions: expected list of region definitions")
+    pr_by_name = {
+        str(pr.name).strip(): pr
+        for pr in (persistent_ranges or ())
+        if getattr(pr, "name", None) and str(pr.name).strip()
+    }
     regions = []  # type: List[MetadataFaultRegion]
     seen_names = set()  # type: set
     for idx, entry in enumerate(raw):
@@ -13992,7 +14254,11 @@ def _parse_metadata_fault_regions(raw, slots=None):
             raise ProfileError(
                 "metadata_fault_regions[{}]: expected mapping".format(idx)
             )
-        name = str(entry.get("name", "")).strip()
+        has_range_ref = "range" in entry and entry["range"] is not None
+        raw_name = str(entry.get("name", "")).strip()
+        if not raw_name and has_range_ref and isinstance(entry.get("range"), str):
+            raw_name = entry["range"].strip()
+        name = raw_name
         if not name:
             raise ProfileError(
                 "metadata_fault_regions[{}].name: expected non-empty string".format(idx)
@@ -14004,15 +14270,65 @@ def _parse_metadata_fault_regions(raw, slots=None):
         seen_names.add(name)
 
         has_absolute = "start" in entry or "end" in entry
-        has_relative = "slot" in entry or "offset" in entry or "size" in entry or "end_offset" in entry
-        if has_absolute and has_relative:
+        has_base_size = "base" in entry
+        has_relative = (
+            "slot" in entry
+            or "offset" in entry
+            or "end_offset" in entry
+            or ("size" in entry and not has_base_size)
+        )
+        active_forms = int(has_absolute) + int(has_relative) + int(has_base_size) + int(has_range_ref)
+        if active_forms > 1:
             raise ProfileError(
-                "metadata_fault_regions[{}]: choose either absolute (start/end) or relative (slot/offset/size) form".format(
+                "metadata_fault_regions[{}]: choose only one form: absolute (start/end), base/size, range reference, or relative (slot/offset/size)".format(
                     idx
                 )
             )
 
-        if has_relative:
+        if has_range_ref:
+            ref_name = str(entry.get("range", "")).strip()
+            if not ref_name or ref_name not in pr_by_name:
+                raise ProfileError(
+                    "metadata_fault_regions[{}].range: unknown persistent range {!r}".format(
+                        idx, ref_name
+                    )
+                )
+            pr_match = pr_by_name[ref_name]
+            parent = entry.get("parent")
+            if parent is not None:
+                parent = str(parent).strip()
+                if not parent:
+                    raise ProfileError(
+                        "metadata_fault_regions[{}].parent: expected non-empty ownership id".format(
+                            idx
+                        )
+                    )
+            start = int(pr_match.base)
+            end = int(pr_match.base + pr_match.size)
+        elif has_base_size:
+            parent = entry.get("parent")
+            if parent is not None:
+                parent = str(parent).strip()
+                if not parent:
+                    raise ProfileError(
+                        "metadata_fault_regions[{}].parent: expected non-empty ownership id".format(
+                            idx
+                        )
+                    )
+            start = _parse_int(
+                _require(entry, "base", "metadata_fault_regions[{}]".format(idx)),
+                "metadata_fault_regions[{}].base".format(idx),
+            )
+            size = _parse_int(
+                _require(entry, "size", "metadata_fault_regions[{}]".format(idx)),
+                "metadata_fault_regions[{}].size".format(idx),
+            )
+            if size <= 0:
+                raise ProfileError(
+                    "metadata_fault_regions[{}].size: expected positive integer".format(idx)
+                )
+            end = start + size
+        elif has_relative:
             slot_name = str(_require(entry, "slot", "metadata_fault_regions[{}]".format(idx))).strip()
             if not slot_name:
                 raise ProfileError(
@@ -14813,7 +15129,10 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
     for index, region in enumerate(metadata_regions):
         _reject_unknown_keys(
             region,
-            frozenset({"name", "start", "end", "slot", "offset", "size", "end_offset", "parent"}),
+            frozenset({
+                "name", "start", "end", "base", "range", "slot", "offset",
+                "size", "end_offset", "parent",
+            }),
             "metadata_fault_regions[{}]".format(index),
         )
 
@@ -15313,8 +15632,8 @@ def _load_profile(
             _reject_unknown_keys(
                 region,
                 frozenset({
-                    "name", "start", "end", "slot", "offset", "size",
-                    "end_offset", "parent",
+                    "name", "start", "end", "base", "range", "slot", "offset",
+                    "size", "end_offset", "parent",
                 }),
                 "metadata_fault_regions[{}]".format(index),
             )
@@ -15451,6 +15770,7 @@ def _load_profile(
         bootloader_elf=bootloader_elf,
         symbols_elf=symbols_elf,
         profile_path=path,
+        persistent_ranges=memory.persistent_ranges,
     )
     if (
         fault_sweep.calibration_stop.enabled
@@ -15612,6 +15932,11 @@ def _load_profile(
     invariants = _parse_invariants(data.get("invariants"))
     invariant_providers = _parse_invariant_providers(data.get("invariant_providers"))
     invariant_config = _parse_invariant_config(data.get("invariant_config"))
+    _resolve_atomicity_control_fault_site(
+        invariant_config,
+        symbol_elf=symbol_source,
+        profile_path=path,
+    )
     atomicity_config = invariant_config.get("reference_state_atomicity", {})
     atomicity_control = (
         atomicity_config.get("control", {})
@@ -15753,7 +16078,9 @@ def _load_profile(
         boundary_campaigns, initial_states
     )
     metadata_fault_regions = _parse_metadata_fault_regions(
-        data.get("metadata_fault_regions"), slots=memory.slots
+        data.get("metadata_fault_regions"),
+        slots=memory.slots,
+        persistent_ranges=memory.persistent_ranges,
     )
     multi_component = _parse_components(
         data.get("multi_component"),
