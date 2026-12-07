@@ -4273,6 +4273,21 @@ def _main_single() -> int:
                 profile_strict=args.strict_profile,
                 profile_strict_root=strict_root,
                 audit_session=_active_audit_session,
+                calibration_elapsed_s=(
+                    float(cal.elapsed_s)
+                    if (cal is not None and cal.elapsed_s is not None and float(cal.elapsed_s) > 0.0)
+                    else (
+                        float((cal.boot_time_breakdown or {}).get("cut_boot_s") or 0.0) or None
+                        if cal is not None and isinstance(cal.boot_time_breakdown, dict)
+                        else None
+                    )
+                ),
+                calibration_total_writes=(
+                    int(cal.total_writes) if cal is not None else None
+                ),
+                calibration_total_erases=(
+                    int(cal.total_erases) if cal is not None else None
+                ),
             )
         finally:
             if audit_session is not None:

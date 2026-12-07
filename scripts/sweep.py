@@ -697,11 +697,12 @@ def _is_trace_replay_execute_batch(
     trace_file: Optional[str],
     trace_file_bin: Optional[str],
     fault_types_list: Optional[List[str]],
+    program_trace_file: Optional[str] = None,
 ) -> bool:
     # Writeback power-loss points use Python trace reconstruction followed by
     # recovery/follow-up boots.  They remain trace-replay batches, but their
     # expensive runtime is handled explicitly by the planner below.
-    if not (trace_file or trace_file_bin):
+    if not (trace_file or trace_file_bin or program_trace_file):
         return False
     if not fault_types_list:
         return True
@@ -717,6 +718,10 @@ def _auto_execute_batch_points(
     max_batch_points: int,
     trace_file: Optional[str],
     trace_file_bin: Optional[str],
+    program_trace_file: Optional[str] = None,
+    calibration_elapsed_s: Optional[float] = None,
+    calibration_total_writes: Optional[int] = None,
+    calibration_total_erases: Optional[int] = None,
 ) -> int:
     if max_batch_points > 0 or not fault_points:
         return max_batch_points
@@ -760,6 +765,7 @@ def _auto_execute_batch_points(
     if eval_mode == "execute" and _is_trace_replay_execute_batch(
         trace_file=trace_file,
         trace_file_bin=trace_file_bin,
+        program_trace_file=program_trace_file,
         fault_types_list=fault_types_list,
     ) and not has_full_execute_only_points:
         platform = str(getattr(profile, "platform", "") or "").lower()
@@ -796,11 +802,27 @@ def _auto_execute_batch_points(
     # Full sweeps without trace replay are memory-heavy in long single Renode
     # sessions. Late fault points (high fp value) are much more expensive than
     # early ones because Phase 1 must emulate up to fp writes. Use a
-    # time-budget approach so each Renode session completes within ~180s.
-    if has_full_execute_only_points or (not trace_file and not trace_file_bin):
+    # time-budget approach calibrated from measured calibration speed when
+    # available so each Renode session completes within ~180s.
+    if has_full_execute_only_points or (
+        not trace_file and not trace_file_bin and not program_trace_file
+    ):
         batch_time_budget_s = 180.0
         base_cost_s = 2.0
-        per_write_cost_s = 0.012
+        default_per_write_cost_s = 0.012
+        cal_ops = max(0, int(calibration_total_writes or 0)) + max(
+            0, int(calibration_total_erases or 0)
+        )
+        if (
+            calibration_elapsed_s is not None
+            and float(calibration_elapsed_s) > 0.0
+            and cal_ops > 0
+        ):
+            measured_per_op_s = float(calibration_elapsed_s) / float(cal_ops)
+            # Apply a 1.5x safety factor and 0.1ms/op floor over raw measured speed.
+            per_write_cost_s = max(0.0001, measured_per_op_s * 1.5)
+        else:
+            per_write_cost_s = default_per_write_cost_s
         max_per_batch = 64
         point_budget_s = max(30.0, batch_time_budget_s - update_sequence_overhead_s)
         sequential_faults = {"w", "b", "e", "a", "s", "g", "x", "d", "l", "r", "k"}
@@ -815,24 +837,27 @@ def _auto_execute_batch_points(
                 return base_cost_s + abs(fp) * per_write_cost_s
             return 5.0
 
-        chunk_boundaries: List[int] = [0]
-        budget_used = 0.0
-        for idx, fault_point in enumerate(fault_points):
-            cost = point_cost(idx, fault_point)
-            budget_used += cost
-            points_in_chunk = idx - chunk_boundaries[-1] + 1
-            if budget_used > point_budget_s or points_in_chunk >= max_per_batch:
-                chunk_boundaries.append(idx)
-                budget_used = cost
-
-        max_point_cost_s = max(
+        point_costs = [
             point_cost(idx, fp) for idx, fp in enumerate(fault_points)
-        )
-        chosen = max(1, int(point_budget_s // max(1.0, max_point_cost_s)))
-        chosen = max(1, min(max_per_batch, chosen, len(fault_points)))
+        ]
+        # Size batches from actual per-cut costs: find the largest batch size k
+        # such that even the k most expensive points in the plan fit within
+        # point_budget_s, guaranteeing every chunk stays inside the budget while
+        # avoiding unnecessary 1 pt/batch collapse when only a few cuts are late.
+        sorted_desc = sorted(point_costs, reverse=True)
+        chosen = 0
+        running_cost = 0.0
+        max_k = min(max_per_batch, len(sorted_desc))
+        for cost in sorted_desc[:max_k]:
+            if running_cost + cost > point_budget_s:
+                break
+            running_cost += cost
+            chosen += 1
+        chosen = max(1, chosen)
+        est_batches = (len(fault_points) + chosen - 1) // chosen
         total_est_s = (
-            sum(point_cost(idx, fp) for idx, fp in enumerate(fault_points))
-            + len(chunk_boundaries) * update_sequence_overhead_s
+            sum(point_costs)
+            + est_batches * update_sequence_overhead_s
         )
         mode_label = (
             "Execute mode without trace replay"
@@ -844,7 +869,7 @@ def _auto_execute_batch_points(
             "({}s budget, {:.0f}s total est, {} requested runtime plan entries, "
             "max fp={}).".format(
                 mode_label,
-                len(chunk_boundaries),
+                est_batches,
                 chosen,
                 int(batch_time_budget_s),
                 total_est_s,
@@ -867,6 +892,10 @@ def _auto_execute_batch_points_by_type(
     max_batch_points: int,
     trace_file: Optional[str],
     trace_file_bin: Optional[str],
+    program_trace_file: Optional[str] = None,
+    calibration_elapsed_s: Optional[float] = None,
+    calibration_total_writes: Optional[int] = None,
+    calibration_total_erases: Optional[int] = None,
 ) -> Optional[Dict[str, int]]:
     if max_batch_points > 0 or not fault_points or not fault_types_list:
         return None
@@ -883,6 +912,10 @@ def _auto_execute_batch_points_by_type(
             max_batch_points=0,
             trace_file=trace_file,
             trace_file_bin=trace_file_bin,
+            program_trace_file=program_trace_file,
+            calibration_elapsed_s=calibration_elapsed_s,
+            calibration_total_writes=calibration_total_writes,
+            calibration_total_erases=calibration_total_erases,
         )
         if base_ft in by_type:
             by_type[base_ft] = min(by_type[base_ft], chosen)
@@ -1698,6 +1731,9 @@ def run_runtime_sweep(
     profile_strict: bool = False,
     profile_strict_root: Optional[Path] = None,
     audit_session: Optional[Any] = None,
+    calibration_elapsed_s: Optional[float] = None,
+    calibration_total_writes: Optional[int] = None,
+    calibration_total_erases: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Run the full runtime fault sweep.
 
@@ -1799,6 +1835,10 @@ def run_runtime_sweep(
         max_batch_points=max_batch_points,
         trace_file=trace_file,
         trace_file_bin=trace_file_bin,
+        program_trace_file=program_trace_file,
+        calibration_elapsed_s=calibration_elapsed_s,
+        calibration_total_writes=calibration_total_writes,
+        calibration_total_erases=calibration_total_erases,
     )
     if max_batch_points_by_type is None:
         max_batch_points = _auto_execute_batch_points(
@@ -1809,6 +1849,10 @@ def run_runtime_sweep(
             max_batch_points=max_batch_points,
             trace_file=trace_file,
             trace_file_bin=trace_file_bin,
+            program_trace_file=program_trace_file,
+            calibration_elapsed_s=calibration_elapsed_s,
+            calibration_total_writes=calibration_total_writes,
+            calibration_total_erases=calibration_total_erases,
         )
     elif max_batch_points <= 0:
         max_batch_points = max(max_batch_points_by_type.values())
