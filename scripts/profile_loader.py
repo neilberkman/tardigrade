@@ -1551,6 +1551,7 @@ class RecoveryStateSearchConfig:
         "address_ranges",
         "cross_check_every",
         "determinism_preflight",
+        "determinism_preflight_explicit",
         "shard_count",
         "shard_index",
         "shard_partition",
@@ -1590,6 +1591,7 @@ class RecoveryStateSearchConfig:
         order: str = "breadth_first",
         max_boots_without_new_coverage: Optional[int] = None,
         determinism_preflight: int = 0,
+        determinism_preflight_explicit: bool = False,
         corpus: Optional[ChainCorpusConfig] = None,
         read_set_reuse_enabled: bool = False,
         read_set_verify_every: int = 10,
@@ -1622,6 +1624,7 @@ class RecoveryStateSearchConfig:
         if determinism_preflight and not self.enabled:
             raise ProfileError("state_search.determinism_preflight requires state_search.enabled")
         self.determinism_preflight = determinism_preflight
+        self.determinism_preflight_explicit = bool(determinism_preflight_explicit)
         self.first_cut_mode = str(first_cut_mode).strip().lower()
         self.first_cut_mode_explicit = bool(first_cut_mode_explicit)
         self.use_distinct_first_cuts = bool(
@@ -1880,6 +1883,7 @@ class RecoveryStateSearchConfig:
             ],
             "cross_check_every": self.cross_check_every,
             **({"determinism_preflight": self.determinism_preflight} if self.determinism_preflight else {}),
+            **({"determinism_preflight_explicit": True} if self.determinism_preflight_explicit else {}),
             **({"shard_count": self.shard_count, "shard_index": self.shard_index}
                if self.shard_count > 1 else {}),
             **({"shard_partition": self.shard_partition}
@@ -1910,7 +1914,7 @@ class RecoveryStateSearchConfig:
                 if self.snapshot_start_enabled
                 else {}
             ),
-            **({"workers": self.workers} if self.workers > 1 else {}),
+            **({"workers": self.workers} if self.workers > 1 and not self.replay_only and not self.plan_only else {}),
         }
         return payload
 
@@ -8396,6 +8400,7 @@ def _parse_fault_sweep(
     if fs_cfg.recovery_tracking_start_address is not None and fs_cfg.evaluation_mode == "state":
         raise ProfileError("fault_sweep.recovery_tracking_start_address requires execute evaluation mode")
     if fs_cfg.phase2_fault.state_search.enabled:
+        ss_cfg = fs_cfg.phase2_fault.state_search
         if str(fs_cfg.mode).strip().lower() != "runtime":
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search requires fault_sweep.mode runtime"
@@ -8410,6 +8415,28 @@ def _parse_fault_sweep(
                 "fault_sweep.phase2_fault.state_search does not support the "
                 "writeback durability model"
             )
+        if not ss_cfg.replay_only and not ss_cfg.plan_only:
+            preflight_requirers: List[str] = []
+            if ss_cfg.read_set_reuse_enabled:
+                preflight_requirers.append("read_set_reuse")
+            if fs_cfg.recovery_coverage.enabled:
+                preflight_requirers.append("recovery_coverage")
+            if preflight_requirers:
+                if (
+                    ss_cfg.determinism_preflight_explicit
+                    and ss_cfg.determinism_preflight == 0
+                ):
+                    raise ProfileError(
+                        "fault_sweep.phase2_fault.state_search.determinism_preflight: "
+                        "explicit 0 is incompatible with {} (requires "
+                        "determinism_preflight >= 1; omit determinism_preflight "
+                        "to auto-enable 1)".format(", ".join(preflight_requirers))
+                    )
+                if (
+                    not ss_cfg.determinism_preflight_explicit
+                    and ss_cfg.determinism_preflight == 0
+                ):
+                    ss_cfg.determinism_preflight = 1
     if fs_cfg.marginal_operations.enabled:
         if str(fs_cfg.evaluation_mode or "").strip().lower() != "execute":
             raise ProfileError(
@@ -9009,7 +9036,12 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
         max_wall_time_s=max_wall_time_s,
         address_ranges=address_ranges,
         cross_check_every=int(raw.get("cross_check_every", 100)),
-        determinism_preflight=raw.get("determinism_preflight", 0),
+        determinism_preflight=(
+            0 if raw.get("determinism_preflight") is None else raw.get("determinism_preflight")
+        ),
+        determinism_preflight_explicit=(
+            "determinism_preflight" in raw and raw["determinism_preflight"] is not None
+        ),
         shard_count=raw.get("shard_count", 1),
         shard_index=raw.get("shard_index", 0),
         shard_partition=raw.get("shard_partition", "state_identity"),

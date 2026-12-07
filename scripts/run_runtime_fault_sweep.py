@@ -2948,6 +2948,9 @@ if resume_trace_max_ops < 1:
     resume_trace_max_ops = 1
 resume_trace_time_slice = get_optional_var('resume_trace_time_slice', '0.02')
 calibration_time_slice = get_optional_var('calibration_time_slice', '0.02')
+calibration_time_slice_explicit = bool(
+    get_optional_var('calibration_time_slice', '').strip()
+)
 zero_point_execute_control = get_optional_var(
     'zero_point_execute_control', 'false'
 ).strip().lower() in ('1', 'true', 'yes')
@@ -32277,6 +32280,9 @@ def run_recovery_state_search():
     # final checkpoint, in column form for the rest of the search.
     calibration_operations = compact_trace(calibration_operations)
     samples = int(phase2_state_search.get('determinism_preflight', 0))
+    preflight_explicit = bool(
+        phase2_state_search.get('determinism_preflight_explicit', False)
+    )
     coverage_cfg = globals().get('recovery_coverage_config') or {}
     coverage_parity_required = bool(
         isinstance(coverage_cfg, dict) and coverage_cfg.get('enabled')
@@ -32284,9 +32290,14 @@ def run_recovery_state_search():
     if explorer.replay_only:
         samples = 0
         coverage_parity_required = False
-    elif coverage_parity_required or (read_set_requested and rs_complete):
-        samples = max(1, samples)
-    if explorer.plan_only:
+    elif explorer.plan_only:
+        coverage_parity_required = False
+        if not preflight_explicit:
+            samples = 0
+    elif (
+        not preflight_explicit
+        and (coverage_parity_required or (read_set_requested and rs_complete))
+    ):
         samples = max(1, samples)
     preflight_started = clock()
     preflight_budget_scale = (
@@ -35615,7 +35626,12 @@ def _execute_main_dispatch():
             # precision. For bootloaders that boot in <1 emulated second, this
             # takes ~5 iterations instead of 1,500.
             coarse_slice_s = (
-                float(calibration_time_slice) if bounded_calibration else 1.0
+                float(calibration_time_slice)
+                if (
+                    bounded_calibration
+                    or globals().get('calibration_time_slice_explicit', False)
+                )
+                else 1.0
             )
             coarse_budget_s = float(run_duration)
             coarse_max_iters = max(

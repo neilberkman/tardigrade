@@ -1835,8 +1835,14 @@ def run_concurrent_state_search(
         calibration_operations = compact_trace(calibration_operations)
 
         samples = int(phase2_state_search.get("determinism_preflight", 0))
+        preflight_explicit = bool(
+            phase2_state_search.get("determinism_preflight_explicit", False)
+        )
         coverage_parity_required = bool(r0.get("recovery_coverage_enabled", False))
-        if coverage_parity_required or (read_set_requested and rs_complete):
+        if (
+            not preflight_explicit
+            and (coverage_parity_required or (read_set_requested and rs_complete))
+        ):
             samples = max(1, samples)
 
         preflight: List[Any] = []
