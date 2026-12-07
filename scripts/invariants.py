@@ -1496,11 +1496,11 @@ def _reference_atomicity_repeat_rule(
     return max(matches, key=lambda item: len(item[0]))[1]
 
 
-def _reference_atomicity_repeat_delta_len(
+def _reference_atomicity_repeat_extra(
     path: str,
     repeat_rules: Dict[str, str],
-    repeat_delta_lens: Dict[str, int],
-) -> Optional[int]:
+    repeat_map: Dict[str, Any],
+) -> Any:
     matches = [
         (prefix, rule)
         for prefix, rule in repeat_rules.items()
@@ -1511,7 +1511,33 @@ def _reference_atomicity_repeat_delta_len(
     best_prefix, best_rule = max(matches, key=lambda item: len(item[0]))
     if best_rule != "append_once":
         return None
-    return repeat_delta_lens.get(best_prefix)
+    return repeat_map.get(best_prefix)
+
+
+def _reference_atomicity_repeat_delta_len(
+    path: str,
+    repeat_rules: Dict[str, str],
+    repeat_delta_lens: Dict[str, int],
+) -> Optional[int]:
+    return _reference_atomicity_repeat_extra(
+        path, repeat_rules, repeat_delta_lens
+    )
+
+
+def _reference_atomicity_list_equal(actual: Any, expected: Any) -> bool:
+    if not isinstance(actual, list) or not isinstance(expected, list):
+        return False
+    if len(actual) != len(expected):
+        return False
+    for a_item, e_item in zip(actual, expected):
+        if type(a_item) is not type(e_item):
+            return False
+        if isinstance(a_item, list):
+            if not _reference_atomicity_list_equal(a_item, e_item):
+                return False
+        elif a_item != e_item:
+            return False
+    return True
 
 
 def _reference_atomicity_record_state(record: Any, label: str) -> Dict[str, Any]:
@@ -2027,6 +2053,27 @@ def _reference_atomicity_valid_value(actual: Any, valid_values: Sequence[Any]) -
     )
 
 
+def _reference_atomicity_matches_verify_spec(
+    actual: Any, spec: Dict[str, Any]
+) -> bool:
+    """Evaluate all configured predicates on a verify_only spec."""
+    valid_values = spec.get("valid_values")
+    if valid_values is not None and not _reference_atomicity_valid_value(
+        actual, valid_values
+    ):
+        return False
+    invalid_values = spec.get("invalid_values")
+    if invalid_values is not None and _reference_atomicity_valid_value(
+        actual, invalid_values
+    ):
+        return False
+    valid_pattern_re = spec.get("valid_pattern_re")
+    if valid_pattern_re is not None:
+        if not isinstance(actual, str) or valid_pattern_re.search(actual) is None:
+            return False
+    return True
+
+
 def _check_reference_atomicity_forbidden_paths(
     flattened: Dict[str, Any], label: str, patterns: Sequence[str]
 ) -> None:
@@ -2202,18 +2249,55 @@ def check_reference_state_atomicity(
     raw_ignored = raw_config.get("ignore", [])
     raw_must_change = raw_config.get("must_change", [])
     raw_verify_only = raw_config.get("verify_only", {}) or {}
-    if not isinstance(raw_verify_only, dict):
-        raise ValueError("reference_state_atomicity verify_only must be a mapping")
+    verify_only_entries: List[Tuple[str, Any]] = []
+    if isinstance(raw_verify_only, dict):
+        for raw_path, raw_spec in raw_verify_only.items():
+            path = raw_path.strip() if isinstance(raw_path, str) else ""
+            verify_only_entries.append((path, raw_spec))
+    elif isinstance(raw_verify_only, list):
+        seen_verify_paths: set[str] = set()
+        for idx, raw_entry in enumerate(raw_verify_only):
+            if not isinstance(raw_entry, dict):
+                raise ValueError(
+                    "reference_state_atomicity verify_only[{}] must be a mapping".format(
+                        idx
+                    )
+                )
+            raw_path = raw_entry.get("path")
+            path = raw_path.strip() if isinstance(raw_path, str) else ""
+            if not path:
+                raise ValueError(
+                    "reference_state_atomicity verify_only[{}] requires a non-empty path".format(
+                        idx
+                    )
+                )
+            if path in seen_verify_paths:
+                raise ValueError(
+                    "reference_state_atomicity verify_only has duplicate path {!r}".format(
+                        path
+                    )
+                )
+            seen_verify_paths.add(path)
+            spec_body = {k: v for k, v in raw_entry.items() if k != "path"}
+            verify_only_entries.append((path, spec_body))
+    else:
+        raise ValueError(
+            "reference_state_atomicity verify_only must be a mapping or list of mappings"
+        )
     verify_only: Dict[str, Dict[str, Any]] = {}
-    for raw_path, raw_spec in raw_verify_only.items():
-        path = raw_path.strip() if isinstance(raw_path, str) else ""
+    for path, raw_spec in verify_only_entries:
+        valid_values: Optional[List[Any]] = None
+        invalid_values: Optional[List[Any]] = None
+        valid_pattern: Optional[str] = None
+        valid_pattern_re: Optional[re.Pattern[str]] = None
         if isinstance(raw_spec, str):
             raw_check = raw_spec
             category = None
             valid_values = [True]
         elif isinstance(raw_spec, dict):
             unknown = sorted(
-                set(raw_spec) - {"check", "category", "valid_values"}
+                set(raw_spec)
+                - {"check", "category", "valid_values", "valid_pattern", "invalid_values"}
             )
             if unknown:
                 raise ValueError(
@@ -2231,16 +2315,60 @@ def check_reference_state_atomicity(
                     "reference_state_atomicity verify_only path {!r} has "
                     "unknown category {!r}".format(path, raw_category)
                 )
-            valid_values = raw_spec.get("valid_values", [True])
-            if not isinstance(valid_values, list) or not valid_values:
-                raise ValueError(
-                    "reference_state_atomicity verify_only path {!r} "
-                    "valid_values must be a non-empty list".format(path)
-                )
+            has_valid_values = (
+                "valid_values" in raw_spec and raw_spec["valid_values"] is not None
+            )
+            has_invalid_values = (
+                "invalid_values" in raw_spec and raw_spec["invalid_values"] is not None
+            )
+            has_valid_pattern = (
+                "valid_pattern" in raw_spec and raw_spec["valid_pattern"] is not None
+            )
+            if has_valid_values:
+                raw_vv = raw_spec["valid_values"]
+                if not isinstance(raw_vv, list) or not raw_vv:
+                    raise ValueError(
+                        "reference_state_atomicity verify_only path {!r} "
+                        "valid_values must be a non-empty list".format(path)
+                    )
+                valid_values = list(raw_vv)
+            if has_invalid_values:
+                raw_iv = raw_spec["invalid_values"]
+                if not isinstance(raw_iv, list) or not raw_iv:
+                    raise ValueError(
+                        "reference_state_atomicity verify_only path {!r} "
+                        "invalid_values must be a non-empty list".format(path)
+                    )
+                invalid_values = list(raw_iv)
+            if has_valid_pattern:
+                raw_vp = raw_spec["valid_pattern"]
+                if not isinstance(raw_vp, str) or not raw_vp:
+                    raise ValueError(
+                        "reference_state_atomicity verify_only path {!r} "
+                        "valid_pattern must be a non-empty regex string".format(path)
+                    )
+                try:
+                    valid_pattern_re = re.compile(raw_vp)
+                except re.error as exc:
+                    raise ValueError(
+                        "reference_state_atomicity verify_only path {!r} "
+                        "valid_pattern {!r} is invalid: {}".format(path, raw_vp, exc)
+                    )
+                valid_pattern = raw_vp
+            if raw_check is None and (
+                has_valid_values or has_invalid_values or has_valid_pattern
+            ):
+                raw_check = path
+            elif (
+                raw_check is not None
+                and not has_valid_values
+                and not has_invalid_values
+                and not has_valid_pattern
+            ):
+                valid_values = [True]
         else:
             raw_check = None
             category = None
-            valid_values = []
         check = raw_check.strip() if isinstance(raw_check, str) else ""
         if not path or not check:
             raise ValueError(
@@ -2250,7 +2378,11 @@ def check_reference_state_atomicity(
         verify_only[path] = {
             "check": check,
             "category": category,
-            "valid_values": list(valid_values),
+            "valid_values": valid_values,
+            "invalid_values": invalid_values,
+            "valid_pattern": valid_pattern,
+            "valid_pattern_re": valid_pattern_re,
+            "direct": check == path,
         }
     raw_check_names = raw_config.get("check_names", {}) or {}
     if not isinstance(raw_check_names, dict):
@@ -2343,16 +2475,27 @@ def check_reference_state_atomicity(
         raise ValueError("reference_state_atomicity repeat must be a mapping")
     repeat_rules: Dict[str, str] = {}
     repeat_delta_lens: Dict[str, int] = {}
+    repeat_expected_deltas: Dict[str, List[Any]] = {}
+    repeat_expected_cycle_deltas: Dict[str, Dict[int, List[Any]]] = {}
     for raw_path, raw_rule in raw_repeat.items():
         path = str(raw_path).strip()
         if not path:
             raise ValueError("reference_state_atomicity repeat paths must be non-empty")
         delta_len_val: Optional[int] = None
+        expected_delta_val: Optional[List[Any]] = None
+        expected_cycle_deltas_val: Optional[Dict[int, List[Any]]] = None
         if isinstance(raw_rule, str):
             rule = raw_rule.strip().lower()
         elif isinstance(raw_rule, dict):
             unknown_repeat = sorted(
-                set(raw_rule) - {"mode", "delta_len", "expected_delta_len"}
+                set(raw_rule)
+                - {
+                    "mode",
+                    "delta_len",
+                    "expected_delta_len",
+                    "expected_delta",
+                    "expected_cycle_deltas",
+                }
             )
             if unknown_repeat:
                 raise ValueError(
@@ -2386,6 +2529,89 @@ def check_reference_state_atomicity(
                         "only valid for append_once".format(path)
                     )
                 delta_len_val = parsed_lens[0]
+            has_exp_delta = (
+                "expected_delta" in raw_rule and raw_rule["expected_delta"] is not None
+            )
+            has_exp_cycle_deltas = (
+                "expected_cycle_deltas" in raw_rule
+                and raw_rule["expected_cycle_deltas"] is not None
+            )
+            if (has_exp_delta or has_exp_cycle_deltas) and rule != "append_once":
+                raise ValueError(
+                    "reference_state_atomicity repeat path {!r} expected_delta/"
+                    "expected_cycle_deltas are only valid for append_once".format(path)
+                )
+            if has_exp_delta and has_exp_cycle_deltas:
+                raise ValueError(
+                    "reference_state_atomicity repeat path {!r} expected_delta and "
+                    "expected_cycle_deltas are mutually exclusive".format(path)
+                )
+            if has_exp_delta:
+                raw_ed = raw_rule["expected_delta"]
+                if not isinstance(raw_ed, list) or not raw_ed:
+                    raise ValueError(
+                        "reference_state_atomicity repeat path {!r} expected_delta "
+                        "must be a non-empty list".format(path)
+                    )
+                if delta_len_val is not None and len(raw_ed) != delta_len_val:
+                    raise ValueError(
+                        "reference_state_atomicity repeat path {!r} expected_delta "
+                        "length ({}) disagrees with delta_len ({})".format(
+                            path, len(raw_ed), delta_len_val
+                        )
+                    )
+                expected_delta_val = list(raw_ed)
+            if has_exp_cycle_deltas:
+                raw_ecd = raw_rule["expected_cycle_deltas"]
+                if not isinstance(raw_ecd, dict) or not raw_ecd:
+                    raise ValueError(
+                        "reference_state_atomicity repeat path {!r} "
+                        "expected_cycle_deltas must be a non-empty mapping".format(path)
+                    )
+                parsed_ecd: Dict[int, List[Any]] = {}
+                for raw_ck, raw_cd in raw_ecd.items():
+                    if isinstance(raw_ck, bool):
+                        raise ValueError(
+                            "reference_state_atomicity repeat path {!r} "
+                            "expected_cycle_deltas key {!r} must be a non-negative integer".format(
+                                path, raw_ck
+                            )
+                        )
+                    try:
+                        cycle_idx = int(raw_ck)
+                    except (TypeError, ValueError):
+                        raise ValueError(
+                            "reference_state_atomicity repeat path {!r} "
+                            "expected_cycle_deltas key {!r} must be a non-negative integer".format(
+                                path, raw_ck
+                            )
+                        )
+                    if cycle_idx < 0 or (
+                        isinstance(raw_ck, str) and str(cycle_idx) != raw_ck.strip()
+                    ):
+                        raise ValueError(
+                            "reference_state_atomicity repeat path {!r} "
+                            "expected_cycle_deltas key {!r} must be a non-negative integer".format(
+                                path, raw_ck
+                            )
+                        )
+                    if not isinstance(raw_cd, list) or not raw_cd:
+                        raise ValueError(
+                            "reference_state_atomicity repeat path {!r} "
+                            "expected_cycle_deltas[{}] must be a non-empty list".format(
+                                path, cycle_idx
+                            )
+                        )
+                    if delta_len_val is not None and len(raw_cd) != delta_len_val:
+                        raise ValueError(
+                            "reference_state_atomicity repeat path {!r} "
+                            "expected_cycle_deltas[{}] length ({}) disagrees with "
+                            "delta_len ({})".format(
+                                path, cycle_idx, len(raw_cd), delta_len_val
+                            )
+                        )
+                    parsed_ecd[cycle_idx] = list(raw_cd)
+                expected_cycle_deltas_val = parsed_ecd
         else:
             rule = ""
         if rule not in {"exact", "append_only", "append_once", "any"}:
@@ -2397,6 +2623,10 @@ def check_reference_state_atomicity(
         repeat_rules[path] = rule
         if delta_len_val is not None:
             repeat_delta_lens[path] = delta_len_val
+        if expected_delta_val is not None:
+            repeat_expected_deltas[path] = expected_delta_val
+        if expected_cycle_deltas_val is not None:
+            repeat_expected_cycle_deltas[path] = expected_cycle_deltas_val
     raw_first_boot_fault = raw_config.get("first_boot_fault")
     skip_fault_cycle_untouched = False
     fault_record_paths: List[str] = []
@@ -2518,14 +2748,22 @@ def check_reference_state_atomicity(
                 "reference_state_atomicity verify_only check {!r} is missing "
                 "from a reference".format(check)
             )
-        valid_values = spec["valid_values"]
         if not (
-            _reference_atomicity_valid_value(before_flat[check], valid_values)
-            and _reference_atomicity_valid_value(after_flat[check], valid_values)
+            _reference_atomicity_matches_verify_spec(before_flat[check], spec)
+            and _reference_atomicity_matches_verify_spec(after_flat[check], spec)
         ):
+            if (
+                spec.get("valid_values") is not None
+                and spec.get("valid_pattern") is None
+                and spec.get("invalid_values") is None
+            ):
+                raise ValueError(
+                    "reference_state_atomicity verify_only check {!r} must match "
+                    "valid_values in both references".format(check)
+                )
             raise ValueError(
-                "reference_state_atomicity verify_only check {!r} must match "
-                "valid_values in both references".format(check)
+                "reference_state_atomicity verify_only check {!r} must satisfy "
+                "its verification predicate in both references".format(check)
             )
         if _reference_atomicity_ignored(check, ignored):
             raise ValueError(
@@ -2620,18 +2858,79 @@ def check_reference_state_atomicity(
                 "reference_state_atomicity append_once path {!r} must be a list "
                 "in both references".format(path)
             )
-        if after_value[:len(before_value)] != before_value:
+        if not _reference_atomicity_list_equal(
+            after_value[:len(before_value)], before_value
+        ):
             raise ValueError(
                 "reference_state_atomicity append_once path {!r} control value "
                 "does not extend the before value".format(path)
             )
         appended = after_value[len(before_value):]
-        cycle_divisor = (
-            len(outcome_cycles)
-            if (is_control and isinstance(outcome_cycles, list) and len(outcome_cycles) >= 2)
-            else 2
+        expected_delta = _reference_atomicity_repeat_extra(
+            path, repeat_rules, repeat_expected_deltas
         )
+        expected_cycle_deltas = _reference_atomicity_repeat_extra(
+            path, repeat_rules, repeat_expected_cycle_deltas
+        )
+        expected_delta_len = _reference_atomicity_repeat_delta_len(
+            path, repeat_rules, repeat_delta_lens
+        )
+        if expected_cycle_deltas is not None:
+            cycle_count = (
+                len(outcome_cycles)
+                if (is_control and isinstance(outcome_cycles, list) and outcome_cycles)
+                else (max(expected_cycle_deltas) + 1)
+            )
+            missing_cycles = [
+                idx for idx in range(cycle_count) if idx not in expected_cycle_deltas
+            ]
+            if missing_cycles:
+                raise ValueError(
+                    "reference_state_atomicity append_once path {!r} "
+                    "expected_cycle_deltas is missing cycle index(es): {}".format(
+                        path, ", ".join(str(idx) for idx in missing_cycles)
+                    )
+                )
+            expected_total: List[Any] = []
+            for idx in range(cycle_count):
+                expected_total.extend(expected_cycle_deltas[idx])
+            if not _reference_atomicity_list_equal(appended, expected_total):
+                raise ValueError(
+                    "reference_state_atomicity append_once path {!r} expected "
+                    "cumulative cycle delta {!r}, observed {!r}".format(
+                        path, expected_total, appended
+                    )
+                )
+            first_delta = list(expected_cycle_deltas[0])
+            append_once_specs[path] = {
+                "before": before_value,
+                "delta": first_delta,
+                "cycle_deltas": dict(expected_cycle_deltas),
+                "once": before_value + first_delta,
+                "twice": before_value + expected_total,
+            }
+            continue
+        if expected_delta is not None:
+            if is_control and isinstance(outcome_cycles, list) and len(outcome_cycles) >= 1:
+                cycle_divisor = len(outcome_cycles)
+            elif len(appended) == len(expected_delta):
+                cycle_divisor = 1
+            else:
+                cycle_divisor = 2
+        else:
+            cycle_divisor = (
+                len(outcome_cycles)
+                if (is_control and isinstance(outcome_cycles, list) and len(outcome_cycles) >= 2)
+                else 2
+            )
         if not appended or len(appended) % cycle_divisor:
+            if expected_delta is not None:
+                raise ValueError(
+                    "reference_state_atomicity append_once path {!r} expected "
+                    "per-cycle delta {!r} across {} control cycle(s), observed {!r}".format(
+                        path, expected_delta, cycle_divisor, appended
+                    )
+                )
             raise ValueError(
                 "reference_state_atomicity append_once path {!r} must append "
                 "the same non-empty delta across {} control cycles".format(
@@ -2641,19 +2940,27 @@ def check_reference_state_atomicity(
         step = len(appended) // cycle_divisor
         delta = appended[:step]
         for chunk_idx in range(1, cycle_divisor):
-            if appended[chunk_idx * step:(chunk_idx + 1) * step] != delta:
+            if not _reference_atomicity_list_equal(
+                appended[chunk_idx * step:(chunk_idx + 1) * step], delta
+            ):
                 raise ValueError(
                     "reference_state_atomicity append_once path {!r} must append "
                     "the same delta in every control cycle".format(path)
                 )
-        expected_delta_len = _reference_atomicity_repeat_delta_len(
-            path, repeat_rules, repeat_delta_lens
-        )
         if expected_delta_len is not None and len(delta) != expected_delta_len:
             raise ValueError(
                 "reference_state_atomicity append_once path {!r} expected "
                 "per-cycle delta length {}, observed {} ({!r})".format(
                     path, expected_delta_len, len(delta), delta
+                )
+            )
+        if expected_delta is not None and not _reference_atomicity_list_equal(
+            delta, expected_delta
+        ):
+            raise ValueError(
+                "reference_state_atomicity append_once path {!r} expected "
+                "per-cycle delta {!r}, observed {!r}".format(
+                    path, expected_delta, delta
                 )
             )
         append_once_specs[path] = {
@@ -2731,8 +3038,8 @@ def check_reference_state_atomicity(
                     )
                     if path in verification_specs_by_check:
                         verification = verification_specs_by_check[path]
-                        if not _reference_atomicity_valid_value(
-                            actual, verification["valid_values"]
+                        if not _reference_atomicity_matches_verify_spec(
+                            actual, verification
                         ):
                             raise ValueError(
                                 "reference_state_atomicity {} verify_only check "
@@ -2742,8 +3049,14 @@ def check_reference_state_atomicity(
                             )
                     elif path in append_once_specs:
                         spec = append_once_specs[path]
-                        expected = spec["before"] + spec["delta"] * (cycle_index + 1)
-                        if type(actual) is not type(expected) or actual != expected:
+                        cycle_deltas = spec.get("cycle_deltas")
+                        if cycle_deltas is not None:
+                            expected = list(spec["before"])
+                            for c_idx in range(cycle_index + 1):
+                                expected.extend(cycle_deltas[c_idx])
+                        else:
+                            expected = spec["before"] + spec["delta"] * (cycle_index + 1)
+                        if not _reference_atomicity_list_equal(actual, expected):
                             raise ValueError(
                                 "reference_state_atomicity {} append_once path "
                                 "{!r} expected {!r}, observed {!r}".format(
@@ -2932,8 +3245,8 @@ def check_reference_state_atomicity(
                     phase = "unexpected"
             elif path in verification_specs_by_check:
                 verification = verification_specs_by_check[path]
-                if _reference_atomicity_valid_value(
-                    actual, verification["valid_values"]
+                if _reference_atomicity_matches_verify_spec(
+                    actual, verification
                 ):
                     if actual == before_flat[path]:
                         phase = "before"
@@ -3027,6 +3340,10 @@ def check_reference_state_atomicity(
         )
         for path in changed_paths
         if cut_by_path[path]["phase"] != "tolerated"
+        and not (
+            path in verification_specs_by_check
+            and cut_by_path[path]["phase"] in {"before", "after", "verified"}
+        )
     }
     atomic_cut_ok = (
         tolerated_state_index is not None
@@ -3056,22 +3373,46 @@ def check_reference_state_atomicity(
                 )
             elif repeat_rule == "append_once":
                 spec = append_once_specs[path]
+                cycle_deltas = spec.get("cycle_deltas")
                 cut_phase = cut_by_path[path]["phase"]
                 cut_count = (
                     0 if cut_phase == "before"
                     else 1 if cut_phase == "append_once"
                     else inferred_append_once_cut_counts.get(path)
                 )
+                def _append_once_expected_for(candidate_cut: int) -> List[Any]:
+                    if cycle_deltas is None:
+                        return spec["before"] + spec["delta"] * (
+                            candidate_cut + cycle_index
+                        )
+                    start_idx = 0 if candidate_cut == 1 else 1
+                    missing_idx = [
+                        idx for idx in range(start_idx, cycle_index + 1)
+                        if idx not in cycle_deltas
+                    ]
+                    if missing_idx:
+                        raise ValueError(
+                            "reference_state_atomicity append_once path {!r} "
+                            "expected_cycle_deltas is missing repeat cycle "
+                            "index(es): {}".format(
+                                path, ", ".join(str(idx) for idx in missing_idx)
+                            )
+                        )
+                    out_list = list(spec["before"])
+                    for idx in range(start_idx, cycle_index + 1):
+                        out_list.extend(cycle_deltas[idx])
+                    return out_list
+
                 if cut_count is None:
                     valid_expected = [
-                        spec["before"] + spec["delta"] * (candidate + cycle_index)
+                        _append_once_expected_for(candidate)
                         for candidate in (0, 1)
                     ]
-                    if actual == valid_expected[0]:
+                    if _reference_atomicity_list_equal(actual, valid_expected[0]):
                         inferred_append_once_cut_counts[path] = 0
                         expected = valid_expected[0]
                         phase = "append_once"
-                    elif actual == valid_expected[1]:
+                    elif _reference_atomicity_list_equal(actual, valid_expected[1]):
                         inferred_append_once_cut_counts[path] = 1
                         expected = valid_expected[1]
                         phase = "append_once"
@@ -3079,11 +3420,12 @@ def check_reference_state_atomicity(
                         expected = valid_expected
                         phase = "unexpected"
                 else:
-                    expected = (
-                        spec["before"]
-                        + spec["delta"] * (cut_count + cycle_index)
+                    expected = _append_once_expected_for(cut_count)
+                    phase = (
+                        "append_once"
+                        if _reference_atomicity_list_equal(actual, expected)
+                        else "unexpected"
                     )
-                    phase = "append_once" if actual == expected else "unexpected"
             elif repeat_rule == "any":
                 phase = "any"
             elif repeat_rule == "append_only":
@@ -3097,8 +3439,8 @@ def check_reference_state_atomicity(
                 phase = "append_only" if append_ok else "unexpected"
             else:
                 verification = verification_specs_by_check.get(path)
-                if verification is not None and _reference_atomicity_valid_value(
-                    actual, verification["valid_values"]
+                if verification is not None and _reference_atomicity_matches_verify_spec(
+                    actual, verification
                 ):
                     phase = "verified"
                 elif verification is not None:
