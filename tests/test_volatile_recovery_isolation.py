@@ -665,3 +665,188 @@ def test_recovery_clear_wiring_and_fixture_contract():
     marker_only = load_profile(FIXTURE / "profile_marker_only.yaml", strict=True)
     assert marker_only.fault_sweep.progress_stall_timeout_s == 0
     assert marker_only.fault_sweep.phase2_wall_timeout_s == 1
+
+
+def test_prepare_clean_phase1_state_zeroes_declared_and_auto_volatile_regions(
+    monkeypatch,
+):
+    """Item 165 acceptance test 1: prepare_clean_phase1_state() zeroes volatile regions."""
+    import time as _time
+
+    ram_base, ram_size = 0x20000000, 16 * 1024
+    reg_base, reg_size = 0x40010000, 4 * 1024
+    ret_base, ret_size = 0x20008000, 256
+    ram_buf = bytearray([0x5A] * ram_size)
+    reg_buf = bytearray([0x5A] * reg_size)
+    ret_buf = bytearray([0x5A] * ret_size)
+
+    class _Array:
+        @staticmethod
+        def CreateInstance(_byte_type, size):
+            return bytearray(size)
+
+    monkeypatch.setitem(
+        sys.modules, "System", SimpleNamespace(Array=_Array, Byte=object())
+    )
+
+    regions_backing = (
+        (ram_base, ram_buf),
+        (reg_base, reg_buf),
+        (ret_base, ret_buf),
+    )
+
+    def write_bytes(data, address):
+        payload = bytes(data)
+        for base, buf in regions_backing:
+            if base <= address and address + len(payload) <= base + len(buf):
+                off = address - base
+                buf[off : off + len(payload)] = payload
+                return
+        raise AssertionError(f"unexpected write at 0x{address:08X}")
+
+    def read_bytes(address, size):
+        for base, buf in regions_backing:
+            if base <= address and address + size <= base + len(buf):
+                off = address - base
+                return bytes(buf[off : off + size])
+        raise AssertionError(f"unexpected read at 0x{address:08X}")
+
+    events: list[str] = []
+
+    def check_zeroed(stage: str) -> None:
+        assert all(b == 0 for b in ram_buf), f"RAM not zeroed before {stage}"
+        assert all(b == 0 for b in reg_buf), f"reg window not zeroed before {stage}"
+        assert all(b == 0 for b in ret_buf), f"retained window not zeroed before {stage}"
+        events.append(stage)
+
+    namespace = {
+        "_time": _time,
+        "_last_phase1_setup_detail": None,
+        "_current_boot_reset_kind": "warm",
+        "_hash_bypass_active": False,
+        "enable_machine_snapshots": False,
+        "backend": {"kind": "fast", "data": SimpleNamespace()},
+        "bus": SimpleNamespace(WriteBytes=write_bytes, ReadBytes=read_bytes),
+        "monitor": SimpleNamespace(Parse=lambda cmd: events.append(cmd)),
+        "fmt_u32": lambda value: "0x{:08X}".format(value),
+        "log": lambda _msg: None,
+        "to_py_bytes": bytes,
+        "volatile_regions": [
+            {"name": "sram", "base": ram_base, "size": ram_size, "source": "explicit"},
+            {"name": "reg_window", "base": reg_base, "size": reg_size, "source": "auto"},
+        ],
+        "retained_regions": [
+            {"name": "retention_ram", "base": ret_base, "size": ret_size, "fill": 0xA5},
+        ],
+        "_machine_reset": lambda: events.append("machine_reset"),
+        "restore_hw_init": lambda: check_zeroed("restore_hw_init"),
+        "restore_initial_flash_cache": lambda: True,
+        "_clear_mram_uncorrectable_words": lambda: None,
+        "apply_pre_boot_state": lambda: check_zeroed("apply_pre_boot_state"),
+        "restore_initial_otp_cache": lambda: None,
+        "prime_bootloader_entry": lambda: check_zeroed("prime_bootloader_entry"),
+    }
+    functions = _load_runtime_functions(
+        ("_clear_volatile_memory", "prepare_clean_phase1_state"), namespace
+    )
+
+    functions["prepare_clean_phase1_state"]()
+
+    assert events == [
+        "machine_reset",
+        "machine Pause",
+        "restore_hw_init",
+        "apply_pre_boot_state",
+        "prime_bootloader_entry",
+    ]
+    assert all(b == 0 for b in ram_buf)
+    assert all(b == 0 for b in reg_buf)
+    assert all(b == 0 for b in ret_buf)
+    assert namespace["_last_phase1_setup_detail"]["volatile_clear_s"] >= 0.0
+
+
+def test_batched_phase1_cut_matches_single_cut_after_ram_populating_recovery(
+    monkeypatch,
+):
+    """Item 165 acceptance test 2: batched cut 1 matches isolated cut 1 after RAM-dirtying recovery."""
+    import hashlib
+    import struct
+    import time as _time
+
+    ram_base, ram_size = 0x20000000, 0x1000
+    ram_scratch_addr = 0x20000200
+    initial_nvm = bytearray(b"\xFF" * 64)
+
+    class _Array:
+        @staticmethod
+        def CreateInstance(_byte_type, size):
+            return bytearray(size)
+
+    monkeypatch.setitem(
+        sys.modules, "System", SimpleNamespace(Array=_Array, Byte=object())
+    )
+
+    def run_cuts(cuts: list[int]) -> dict[int, tuple[bytes, str]]:
+        ram = bytearray(ram_size)
+        nvm = bytearray(initial_nvm)
+
+        def write_bytes(data, address):
+            payload = bytes(data)
+            off = address - ram_base
+            assert 0 <= off and off + len(payload) <= ram_size
+            ram[off : off + len(payload)] = payload
+
+        def read_bytes(address, size):
+            off = address - ram_base
+            assert 0 <= off and off + size <= ram_size
+            return bytes(ram[off : off + size])
+
+        namespace = {
+            "_time": _time,
+            "_last_phase1_setup_detail": None,
+            "_current_boot_reset_kind": "power_loss",
+            "_hash_bypass_active": False,
+            "enable_machine_snapshots": False,  # forced when setup_script is set
+            "update_sequence_enabled": False,
+            "backend": {"kind": "mram", "data": SimpleNamespace(FaultEverFired=False, EraseFaultFired=False, LastFaultInjected=False)},
+            "bus": SimpleNamespace(WriteBytes=write_bytes, ReadBytes=read_bytes),
+            "monitor": SimpleNamespace(Parse=lambda _cmd: None),
+            "fmt_u32": lambda value: "0x{:08X}".format(value),
+            "log": lambda _msg: None,
+            "to_py_bytes": bytes,
+            "volatile_regions": [
+                {"name": "auto_ram", "base": ram_base, "size": ram_size, "source": "auto"},
+            ],
+            "retained_regions": [],
+            "_machine_reset": lambda: None,  # MappedMemory retains backing bytes across machine Reset!
+            "restore_hw_init": lambda: None,
+            "restore_initial_flash_cache": lambda: (nvm.__setitem__(slice(None), initial_nvm) or True),
+            "_clear_mram_uncorrectable_words": lambda: None,
+            "apply_pre_boot_state": lambda: None,
+            "restore_initial_otp_cache": lambda: None,
+            "prime_bootloader_entry": lambda: None,
+        }
+        functions = _load_runtime_functions(
+            ("_clear_volatile_memory", "prepare_clean_phase1_state", "restore_phase1_baseline"),
+            namespace,
+        )
+
+        snapshots: dict[int, tuple[bytes, str]] = {}
+        for cut_idx in cuts:
+            functions["restore_phase1_baseline"]()
+            # Phase 1: firmware reads RAM scratch word and copies it into NVM before cut fires.
+            scratch_word = struct.unpack_from("<I", ram, ram_scratch_addr - ram_base)[0]
+            struct.pack_into("<I", nvm, 0, scratch_word)
+            if cut_idx == 1:
+                struct.pack_into("<I", nvm, 4, 0x11223344)
+            snap = bytes(nvm)
+            snapshots[cut_idx] = (snap, hashlib.sha256(snap).hexdigest())
+            # Phase 2 recovery boot of cut 0 leaves 0x0000CAFE in MappedMemory RAM!
+            if cut_idx == 0:
+                struct.pack_into("<I", ram, ram_scratch_addr - ram_base, 0x0000CAFE)
+        return snapshots
+
+    batched = run_cuts([0, 1])
+    isolated = run_cuts([1])
+    assert batched[1] == isolated[1]
+    assert batched[1][0][:4] == b"\x00\x00\x00\x00"
