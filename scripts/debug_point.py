@@ -156,6 +156,7 @@ class DebugTarget:
     pre_recovery_state: dict[str, Any] | None = None
     checkpoint_snapshot: dict[str, Any] | None = None
     expected_explanation: dict[str, Any] | None = None
+    symbols_elf_path: Path | None = None
     _report_data: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
 
@@ -1123,6 +1124,32 @@ def _load_profile_and_elf(
     return profile, elf_path
 
 
+def _resolve_debug_symbols_elf(
+    profile: ProfileConfig,
+    elf_path: Path,
+    *,
+    explicit_elf: Path | None,
+    repo_root: Path,
+    profile_path: Path,
+) -> Path:
+    if explicit_elf is not None:
+        return elf_path
+    for attr in ("symbols_elf", "firmware_elf"):
+        raw = getattr(profile, attr, None)
+        if not raw:
+            continue
+        resolved = Path(
+            _resolve_profile_input_path(
+                raw,
+                repo_root=repo_root,
+                profile_path=profile_path,
+            )
+        ).resolve()
+        if resolved.is_file():
+            return resolved
+    return elf_path
+
+
 def _validate_stop_at_compatibility(target: DebugTarget, stop_at: str) -> None:
     if target.is_control and stop_at == "cut":
         raise DebugError("cannot use --stop-at cut on a clean control point")
@@ -1750,6 +1777,13 @@ def _resolve_target_from_checkpoint(
         profile=loaded_profile,
         profile_path=prof_path,
         elf_path=elf_path,
+        symbols_elf_path=_resolve_debug_symbols_elf(
+            loaded_profile,
+            elf_path,
+            explicit_elf=elf,
+            repo_root=repo_root,
+            profile_path=prof_path,
+        ),
         component=selected_pt.component,
         point_name=selected_pt.name,
         point_kind=selected_pt.kind,
@@ -1994,6 +2028,13 @@ def _resolve_debug_target(
                 profile=loaded_profile,
                 profile_path=prof_path,
                 elf_path=elf_path,
+                symbols_elf_path=_resolve_debug_symbols_elf(
+                    loaded_profile,
+                    elf_path,
+                    explicit_elf=elf,
+                    repo_root=repo_root,
+                    profile_path=prof_path,
+                ),
                 component=selected_pt.component,
                 point_name=spec["point_name"],
                 point_kind=spec["point_kind"],
@@ -2053,6 +2094,13 @@ def _resolve_debug_target(
             profile=loaded_profile,
             profile_path=prof_path,
             elf_path=elf_path,
+            symbols_elf_path=_resolve_debug_symbols_elf(
+                loaded_profile,
+                elf_path,
+                explicit_elf=elf,
+                repo_root=repo_root,
+                profile_path=prof_path,
+            ),
             component=wrapper_comp,
             point_name=spec["point_name"],
             point_kind=spec["point_kind"],
@@ -2139,6 +2187,13 @@ def _resolve_debug_target(
                 profile=loaded_profile,
                 profile_path=prof_path,
                 elf_path=elf_path,
+                symbols_elf_path=_resolve_debug_symbols_elf(
+                    loaded_profile,
+                    elf_path,
+                    explicit_elf=elf,
+                    repo_root=repo_root,
+                    profile_path=prof_path,
+                ),
                 component=selected_pt.component,
                 point_name=spec["point_name"],
                 point_kind=spec["point_kind"],
@@ -2229,6 +2284,13 @@ def _resolve_debug_target(
         profile=loaded_profile,
         profile_path=prof_path,
         elf_path=elf_path,
+        symbols_elf_path=_resolve_debug_symbols_elf(
+            loaded_profile,
+            elf_path,
+            explicit_elf=elf,
+            repo_root=repo_root,
+            profile_path=prof_path,
+        ),
         component=selected_pt.component,
         point_name=exec_spec["point_name"],
         point_kind=exec_spec["point_kind"],
@@ -2487,7 +2549,14 @@ def run_debug(
                     f"Renode reported unexpected GDB port {resolved_port!r} "
                     f"for requested port {requested_port}"
                 )
-            gdb_cmd_str = format_gdb_command(gdb_binary, target.elf_path, resolved_port)
+            gdb_elf = target.symbols_elf_path or _resolve_debug_symbols_elf(
+                target.profile,
+                target.elf_path,
+                explicit_elf=None,
+                repo_root=repo_root,
+                profile_path=target.profile_path,
+            )
+            gdb_cmd_str = format_gdb_command(gdb_binary, gdb_elf, resolved_port)
             print(gdb_cmd_str, flush=True)
             sys.stderr.write(
                 f"[debug] stop_at={ready_payload.get('stop_at', canonical_stop)} "
@@ -2508,7 +2577,7 @@ def run_debug(
                     "-nx",
                     "-nh",
                     "-batch",
-                    str(target.elf_path),
+                    str(gdb_elf),
                     "-ex",
                     f"target remote :{resolved_port}",
                 ]

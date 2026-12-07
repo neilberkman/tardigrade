@@ -848,12 +848,40 @@ def detect_renode_version(
     return REPRO_RENODE_VERSION
 
 
-def _require_repro_renode_version(version: str) -> None:
-    if version != REPRO_RENODE_VERSION:
-        raise ExportReproError(
-            f"Cannot export a reproducible bundle for Renode {version}. "
-            f"Run the audit with Renode {REPRO_RENODE_VERSION} and export that result."
-        )
+def _version_matches_allow_spec(version: str, allow_spec: str | bool | None) -> bool:
+    if not allow_spec:
+        return False
+    if allow_spec is True:
+        return True
+    for raw_token in str(allow_spec).split(","):
+        token = raw_token.strip().lower()
+        if not token:
+            continue
+        if token in ("any", "*", "true", "1"):
+            return True
+        if token.endswith(".x") or token.endswith(".*"):
+            prefix = token[:-1]
+            if version.lower().startswith(prefix):
+                return True
+        elif _normalize_renode_version_str(token) == version:
+            return True
+    return False
+
+
+def _require_repro_renode_version(
+    version: str,
+    *,
+    allow_renode_version: str | bool | None = None,
+) -> None:
+    if version == REPRO_RENODE_VERSION:
+        return
+    if _version_matches_allow_spec(version, allow_renode_version):
+        return
+    raise ExportReproError(
+        f"Cannot export a reproducible bundle for Renode {version}. "
+        f"Run the audit with Renode {REPRO_RENODE_VERSION} and export that result, "
+        f"or pass --allow-renode-version {version} to permit exporting across versions."
+    )
 
 
 def _normalize_renode_version_str(raw: str) -> str:
@@ -5429,6 +5457,7 @@ def export_reproducer(
     archive: bool = False,
     renode_test: str = DEFAULT_RENODE_TEST,
     renode_version: str | None = None,
+    allow_renode_version: str | bool | None = None,
     timeout: int = 300,
     repo_root: Path = REPO_ROOT,
 ) -> Path:
@@ -5466,6 +5495,7 @@ def export_reproducer(
             archive=archive,
             renode_test=renode_test,
             renode_version=renode_version,
+            allow_renode_version=allow_renode_version,
             timeout=timeout,
             repo_root=repo_root,
         )
@@ -5481,16 +5511,20 @@ def _export_resolved_reproducer(
     archive: bool,
     renode_test: str,
     renode_version: str | None,
-    timeout: int,
-    repo_root: Path,
+    allow_renode_version: str | bool | None = None,
+    timeout: int = 300,
+    repo_root: Path = REPO_ROOT,
 ) -> Path:
     report_data = target._report_data
-    _require_repro_renode_version(detect_renode_version(
-        explicit_version=renode_version,
-        report_data=report_data,
-        reconstructed_version=None,
-        renode_test=None,
-    ))
+    _require_repro_renode_version(
+        detect_renode_version(
+            explicit_version=renode_version,
+            report_data=report_data,
+            reconstructed_version=None,
+            renode_test=None,
+        ),
+        allow_renode_version=allow_renode_version,
+    )
 
     raw_profile: dict[str, Any] = {}
     if target.profile_path.is_file():
@@ -5518,7 +5552,10 @@ def _export_resolved_reproducer(
         reconstructed_version=reconstructed.renode_version,
         renode_test=renode_test,
     )
-    _require_repro_renode_version(recorded_renode_version)
+    _require_repro_renode_version(
+        recorded_renode_version,
+        allow_renode_version=allow_renode_version,
+    )
 
     expected_control_outcome = str(
         ((report_data or {}).get("expect") or {}).get("control_outcome")
@@ -5695,6 +5732,15 @@ def _export_resolved_reproducer(
             "report_boot_slot": (target.row or {}).get("boot_slot"),
             "report_boot_cycles": (target.row or {}).get("boot_cycles") or [],
             "renode_version": recorded_renode_version,
+            **(
+                {
+                    "source_renode_version": recorded_renode_version,
+                    "bundle_renode_version": REPRO_RENODE_VERSION,
+                    "renode_version_override": str(allow_renode_version),
+                }
+                if recorded_renode_version != REPRO_RENODE_VERSION
+                else {}
+            ),
             "upstream_commit": provenance.get("commit", "unknown"),
             "target_source": provenance,
             "license": {
@@ -5866,6 +5912,17 @@ def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Explicit Renode version to record in the bundle (auto-detected by default).",
     )
     parser.add_argument(
+        "--allow-renode-version",
+        nargs="?",
+        const="any",
+        default=None,
+        metavar="VERSION",
+        help=(
+            "Permit exporting reports recorded under a different Renode version "
+            "(for example --allow-renode-version 1.17.0, 1.17.x, or any)."
+        ),
+    )
+    parser.add_argument(
         "--timeout",
         type=int,
         default=300,
@@ -5913,6 +5970,7 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
             archive=args.archive,
             renode_test=args.renode_test,
             renode_version=args.renode_version,
+            allow_renode_version=args.allow_renode_version,
             timeout=args.timeout,
             repo_root=args.repo_root,
         )
