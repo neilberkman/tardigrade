@@ -589,6 +589,68 @@ class TestSnapshotBootStart(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "untracked_persistent_values")
 
+        # Custom ArrayMemory XIP peripheral overlapping bootloader_entry is refused,
+        # whereas non-XIP ArrayMemory MMIO stubs (e.g. ficr/clock) are allowed.
+        class _FakeRange(object):
+            def __init__(self, start, end):
+                self.StartAddress = start
+                self.EndAddress = end
+
+        class _FakeReg(object):
+            def __init__(self, start, end):
+                self.Range = _FakeRange(start, end)
+
+        class _FakeTypeChain(object):
+            def __init__(self, name, full_name, base_type=None):
+                self.Name = name
+                self.FullName = full_name
+                self.BaseType = base_type
+
+        class _FakeArrayPeriph(object):
+            def __init__(self, name, full_name, base_type=None):
+                self._type = _FakeTypeChain(name, full_name, base_type)
+                self.AliasTarget = None
+
+            def GetType(self):
+                return self._type
+
+        class _FakeRegBus(_FakeBus):
+            def __init__(self, cpus, regs_by_periph):
+                super().__init__(cpus)
+                self._regs = regs_by_periph
+
+            def GetRegistrationPoints(self, periph):
+                return self._regs.get(id(periph), [])
+
+        am_base = _FakeTypeChain("ArrayMemory", "Antmicro.Renode.Peripherals.Memory.ArrayMemory")
+        boot_rom_xip = _FakeArrayPeriph("BootRomStub", "Antmicro.Renode.Peripherals.Memory.BootRomStub", am_base)
+        mmio_stub = _FakeArrayPeriph("ArrayMemory", "Antmicro.Renode.Peripherals.Memory.ArrayMemory", None)
+
+        ns_xip = {
+            "_first_persistent_read_target": lambda: (primary, obs, True, None),
+            "bus": _FakeRegBus(["cpu0"], {id(boot_rom_xip): [_FakeReg(0x10000000, 0x10000FFF)]}),
+            "_enumerate_machine_peripherals": lambda: [("sysbus.mram", primary), ("sysbus.boot", boot_rom_xip)],
+            "_same_peripheral": lambda a, b: a is b,
+            "backend": {"kind": "mram", "data": primary, "otp": None},
+            "bootloader_entry": 0x10000000,
+            "slot_ranges": {"exec": (0x10100000, 0x10102000)},
+            "flash_timing_active": False,
+            "flash_timing_peripheral": None,
+        }
+        exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns_xip, ns_xip)
+        ok, reason = ns_xip["_evaluate_snapshot_start_safety"](_make_state(0x11))
+        self.assertFalse(ok)
+        self.assertEqual(reason, "array_memory_xip_snapshot_unsafe:sysbus.boot:BootRomStub")
+
+        # Non-XIP ArrayMemory stub at 0x40000000 (clock/ficr) stays allowed!
+        ns_mmio = dict(ns_xip)
+        ns_mmio["bus"] = _FakeRegBus(["cpu0"], {id(mmio_stub): [_FakeReg(0x40000000, 0x40000FFF)]})
+        ns_mmio["_enumerate_machine_peripherals"] = lambda: [("sysbus.mram", primary), ("sysbus.clock", mmio_stub)]
+        exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns_mmio, ns_mmio)
+        ok, reason = ns_mmio["_evaluate_snapshot_start_safety"](_make_state(0x11))
+        self.assertTrue(ok)
+        self.assertIsNone(reason)
+
         # Defense-in-depth: overlay restores pending OTP snapshot if present.
         otp_restored = []
 
@@ -807,6 +869,375 @@ class TestSnapshotBootStart(unittest.TestCase):
         mgr_c0 = SnapshotBootManager(enabled=True, followup_cycles=False)
         self.assertEqual(mgr_c0.summary()["scope"], "cycle_0_only")
         self.assertFalse(mgr_c0.summary()["followup_cycles_enabled"])
+
+    def test_recreate_clean_cold_machine_rebuilds_from_repl_and_resets_hooks(self):
+        import ast
+
+        runtime_path = os.path.join(SCRIPTS_DIR, "run_runtime_fault_sweep.py")
+        with open(runtime_path, "r", encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=runtime_path)
+        wanted = {"_recreate_clean_cold_machine"}
+        selected = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in wanted
+        ]
+        self.assertEqual({node.name for node in selected}, wanted)
+
+        parsed_cmds = []
+        calls = []
+
+        class _FakeCPU(object):
+            def __init__(self):
+                self.hooks = []
+
+            def AddHook(self, addr, cb):
+                self.hooks.append((addr, cb))
+
+        fresh_cpu = _FakeCPU()
+
+        class _FakeMon(object):
+            def __init__(self):
+                self.Machine = {"sysbus.cpu": fresh_cpu}
+
+            def Parse(self, cmd):
+                parsed_cmds.append(cmd)
+
+        ns = {
+            "monitor": _FakeMon(),
+            "platform_repl_path": "/repo/platforms/custom_xip.repl",
+            "repo_root": "/repo",
+            "bootloader_elf": "/repo/build/app.elf",
+            "symbols_elf": "/repo/build/app.elf",
+            "watchdog_frequency_config": "32768",
+            "_cached_phase1_snapshot_path": "/tmp/p1.save",
+            "_cached_recovery_snapshot_path": "/tmp/rec.save",
+            "_machine_selector": "0",
+            "_machine_loaded_from_snapshot": True,
+            "enable_machine_snapshots": True,
+            "_interrupt_begin_hook_cpus": ["stale_cpu"],
+            "_python_tracking_gate": {"cpu": "stale_cpu", "installed": True, "address": 0},
+            "_phase_setup_runs": {"profile:setup.resc"},
+            "_terminal_error_state": {
+                "paths": ["p"],
+                "by_callsite": {0x1000: {}},
+                "by_sink": {0x2000: []},
+                "hook_addrs": {0x1000},
+            },
+            "_terminal_error_hook": lambda *_a: None,
+            "_verification_probe_state": {
+                "entry_templates": {0x3000: [{}]},
+                "entry_hook_addrs": {0x3000},
+                "installed_return_hooks": {0x3004},
+            },
+            "_verification_probe_entry_hook": lambda *_a: None,
+            "_rc_injection_state": {"checked": True, "installed_return_hooks": {0x4000}},
+            "backend": {"kind": "mram", "data": object()},
+            "volatile_regions_auto_enabled": True,
+            "_explicit_volatile_regions": [{"name": "sram", "base": 0x20000000, "size": 0x1000}],
+            "volatile_regions": [],
+            "retained_regions": [],
+            "_remove_tardigrade_boot_hooks": lambda: calls.append("remove_hooks"),
+            "_ensure_power_reset_domain": lambda: calls.append("power_domain"),
+            "refresh_runtime_handles": lambda: calls.append("refresh_handles"),
+            "_discover_backend_bus_base": lambda _d: (0x10000000, 0x200000),
+            "_resolve_auto_volatile_regions": lambda base, *_a: list(base) + [{"name": "auto:ram", "base": 0x20001000, "size": 0x1000}],
+            "reload_images": lambda: calls.append("reload_images"),
+            "_bus_load_elf": lambda p: calls.append(("load_elf", p)),
+            "restore_hw_init": lambda: calls.append("hw_init"),
+            "_configure_tracking_start_address": lambda: calls.append("track_addr"),
+            "_set_preserve_counters_across_reset": lambda v: calls.append(("preserve", v)),
+            "_configure_python_tracking_gate": lambda force=False: calls.append(("py_gate", force)),
+            "_restore_tardigrade_boot_hooks": lambda: calls.append("restore_hooks"),
+            "_enable_released_cpu_time_handles": lambda: calls.append("enable_th"),
+            "log": lambda _m: None,
+        }
+        exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns, ns)
+
+        ok = ns["_recreate_clean_cold_machine"](
+            reason="snapshot_cold_boot_mismatch",
+            disable_machine_snapshots=True,
+        )
+        self.assertTrue(ok)
+        self.assertFalse(ns["_machine_loaded_from_snapshot"])
+        self.assertFalse(ns["enable_machine_snapshots"])
+        self.assertIsNone(ns["_cached_phase1_snapshot_path"])
+        self.assertIsNone(ns["_cached_recovery_snapshot_path"])
+        self.assertEqual(ns["_interrupt_begin_hook_cpus"], [])
+        self.assertEqual(ns["_phase_setup_runs"], set())
+        self.assertEqual(ns["_rc_injection_state"]["checked"], False)
+        self.assertIn("Clear", parsed_cmds)
+        self.assertIn("mach create", parsed_cmds)
+        self.assertIn("mach set 0", parsed_cmds)
+        self.assertIn("machine LoadPlatformDescription @/repo/platforms/custom_xip.repl", parsed_cmds)
+        self.assertIn("watchdogNs ClockFrequency 32768", parsed_cmds)
+        self.assertIn("refresh_handles", calls)
+        self.assertIn("reload_images", calls)
+        self.assertIn(("load_elf", "/repo/build/app.elf"), calls)
+        self.assertIn("restore_hooks", calls)
+        self.assertEqual(len(ns["volatile_regions"]), 2)
+        self.assertEqual({addr for addr, _ in fresh_cpu.hooks}, {0x1000, 0x2000, 0x3000})
+
+    def test_verified_snapshot_boot_recreates_clean_machine_on_xip_busfault_fallback(self):
+        import ast
+        import time
+
+        runtime_path = os.path.join(SCRIPTS_DIR, "run_runtime_fault_sweep.py")
+        with open(runtime_path, "r", encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=runtime_path)
+        wanted = {"_run_verified_snapshot_boot"}
+        selected = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in wanted
+        ]
+        self.assertEqual({node.name for node in selected}, wanted)
+
+        # Simulate a custom ArrayMemory XIP target: once load_machine_snapshot
+        # runs (_machine_loaded_from_snapshot=True), every boot on that broken
+        # deserialized Machine BusFaults until _recreate_clean_cold_machine resets it!
+        recreate_calls = []
+        boot_order = []
+        clean_state = _make_state(0x42)
+        fault_state = _make_state(0xEE)
+
+        ns = {
+            "_time": time,
+            "_machine_loaded_from_snapshot": False,
+            "enable_machine_snapshots": True,
+            "_state_search_should_capture_trace": lambda *_a, **_k: False,
+            "log": lambda _m: None,
+        }
+
+        def fake_recreate(reason="snapshot_fallback", disable_machine_snapshots=False):
+            recreate_calls.append((reason, disable_machine_snapshots))
+            ns["_machine_loaded_from_snapshot"] = False
+            if disable_machine_snapshots:
+                ns["enable_machine_snapshots"] = False
+            return True
+
+        def fake_boot(state, chain, generation, **kwargs):
+            snap_rec = kwargs.get("snapshot_record")
+            if snap_rec is not None:
+                ns["_machine_loaded_from_snapshot"] = True
+            boot_order.append(("snap" if snap_rec is not None else "cold", ns["_machine_loaded_from_snapshot"]))
+            if ns["_machine_loaded_from_snapshot"]:
+                return (
+                    {
+                        "boot_outcome": "bus_fault",
+                        "final_boot_outcome": "bus_fault",
+                        "boot_slot": None,
+                        "recovery_writes": 0,
+                        "_read_set_observation": {"final_state": fault_state},
+                    },
+                    (),
+                    state,
+                )
+            return (
+                {
+                    "boot_outcome": "success",
+                    "final_boot_outcome": "success",
+                    "boot_slot": "exec",
+                    "recovery_writes": 2,
+                    "_read_set_observation": {"final_state": clean_state},
+                },
+                (),
+                state,
+            )
+
+        ns["_recreate_clean_cold_machine"] = fake_recreate
+        ns["_state_search_boot_state"] = fake_boot
+        exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns, ns)
+
+        mgr = SnapshotBootManager(enabled=True, verify_every=10)
+        mgr.capture_or_get(
+            ("v1",),
+            lambda _vk: {
+                "ok": True,
+                "mode": "auto",
+                "path": "/tmp/xip.save",
+                "pc": "0x10000100",
+                "virtual_us": 1.0,
+                "instructions": 10,
+                "capture_wall_s": 0.1,
+            },
+        )
+        snap_rec = mgr.get_snapshot(("v1",))
+
+        # Ordinal 1 verification: runs cold FIRST on pristine Machine, then snap
+        # SECOND (BusFaults!), detects mismatch, recreates clean Machine, returns
+        # the clean cold result, and leaves Machine clean for subsequent cold boots.
+        res, _ops, _base = ns["_run_verified_snapshot_boot"](
+            mgr,
+            snap_rec,
+            None,
+            clean_state,
+            ({"operation_index": 1},),
+            1,
+        )
+        self.assertEqual(res["boot_outcome"], "success")
+        self.assertTrue(mgr.fallback_to_cold)
+        self.assertEqual(mgr.verifications_failed, 1)
+        self.assertEqual(boot_order, [("cold", False), ("snap", True)])
+        self.assertEqual(recreate_calls, [("snapshot_cold_boot_mismatch", True)])
+        self.assertFalse(ns["_machine_loaded_from_snapshot"])
+        self.assertFalse(ns["enable_machine_snapshots"])
+
+        # Subsequent cold boot runs on the recreated pristine Machine -> passes!
+        res2, _, _ = fake_boot(clean_state, ({"operation_index": 2},), 1, snapshot_record=None)
+        self.assertEqual(res2["boot_outcome"], "success")
+
+        # Also test ordinal 11 verification (when Machine was already loaded from
+        # snapshot): recreates clean Machine BEFORE running cold reference boot!
+        recreate_calls.clear()
+        boot_order.clear()
+        ns["_machine_loaded_from_snapshot"] = True
+        mgr2 = SnapshotBootManager(enabled=True, verify_every=1)
+        mgr2.capture_or_get(
+            ("v2",),
+            lambda _vk: {
+                "ok": True,
+                "mode": "auto",
+                "path": "/tmp/xip2.save",
+                "pc": "0x10000100",
+                "virtual_us": 1.0,
+                "instructions": 10,
+                "capture_wall_s": 0.1,
+            },
+        )
+        res3, _, _ = ns["_run_verified_snapshot_boot"](
+            mgr2,
+            mgr2.get_snapshot(("v2",)),
+            None,
+            clean_state,
+            ({"operation_index": 3},),
+            1,
+        )
+        self.assertEqual(res3["boot_outcome"], "success")
+        self.assertEqual(boot_order, [("snap", True), ("cold", False)])
+        self.assertEqual(recreate_calls, [("snapshot_verify_cold_reference", False)])
+        self.assertTrue(mgr2.fallback_to_cold)
+        self.assertFalse(ns["_machine_loaded_from_snapshot"])
+
+    def test_followup_snapshot_reattaches_read_set_tracker_across_fresh_machines(self):
+        import ast
+
+        from read_set_reuse import merge_byte_spans, parse_byte_spans
+
+        runtime_path = os.path.join(SCRIPTS_DIR, "run_runtime_fault_sweep.py")
+        with open(runtime_path, "r", encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=runtime_path)
+        wanted = {
+            "_start_boot_read_set_session",
+            "_drain_active_read_set_tracker",
+            "_commit_read_set_segment",
+            "_reattach_active_read_set_tracker",
+            "_merge_read_set_segments",
+        }
+        selected = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in wanted
+        ]
+        self.assertEqual({node.name for node in selected}, wanted)
+
+        class _FakeTracker(object):
+            def __init__(self, read_str, write_str="", complete=True, reason=""):
+                self._read_str = read_str
+                self._write_str = write_str
+                self.Complete = complete
+                self.IncompleteReason = reason
+                self.TrackPartialUnitSiblingReads = False
+
+            def ReadSpansToString(self):
+                return self._read_str
+
+            def WriteSpansToString(self):
+                return self._write_str
+
+        class _FakeTarget(object):
+            def __init__(self, name, read_str, write_str="", complete=True, reason=""):
+                self.name = name
+                self.ReadSetTracker = _FakeTracker(read_str, write_str, complete, reason)
+                self.began_cpus = []
+                self.stopped_cpus = []
+
+            def BeginReadSetTracking(self, cpu):
+                self.began_cpus.append(cpu)
+
+            def StopReadSetTracking(self, cpu):
+                self.stopped_cpus.append(cpu)
+
+        target_c0 = _FakeTarget("m0", "0:16", "0:4")
+        target_c1 = _FakeTarget("m1", "256:272", "256:260")
+        cpu_c0 = object()
+        cpu_c1 = object()
+        applied_ranges = []
+        active_machine = {"target": target_c0, "cpu": cpu_c0}
+
+        class _FakeMon(object):
+            @property
+            def Machine(self):
+                return {"sysbus.cpu": active_machine["cpu"]}
+
+        ns = {
+            "_ACTIVE_READ_SET_TRACKER": None,
+            "_ACTIVE_BOOT_READ_SET_SESSION": None,
+            "monitor": _FakeMon(),
+            "_state_search_trace_target": lambda: active_machine["target"],
+            "_apply_observed_persistent_ranges": lambda t, spans: applied_ranges.append((t.name, tuple(spans))),
+            "parse_byte_spans": parse_byte_spans,
+            "merge_byte_spans": merge_byte_spans,
+        }
+        exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns, ns)
+
+        # Cycle 0 starts on Machine 0.
+        session = ns["_start_boot_read_set_session"](
+            target_c0,
+            cpu_c0,
+            0x10100000,
+            0x40000,
+            track_sibling_reads=True,
+            observed_ranges=((0, 0x40000),),
+        )
+        self.assertEqual(target_c0.began_cpus, [cpu_c0])
+        self.assertTrue(target_c0.ReadSetTracker.TrackPartialUnitSiblingReads)
+
+        # Before follow-up snapshot load: drain cycle 0 from Machine 0.
+        seg0 = ns["_drain_active_read_set_tracker"](cycle_label=0, commit=True)
+        self.assertTrue(seg0["complete"])
+        self.assertEqual(seg0["read_spans"], ((0, 16),))
+        self.assertEqual(target_c0.stopped_cpus, [cpu_c0])
+        self.assertIsNone(ns["_ACTIVE_READ_SET_TRACKER"])
+
+        # Follow-up snapshot replaces monitor.Machine with fresh Machine 1!
+        active_machine["target"] = target_c1
+        active_machine["cpu"] = cpu_c1
+        reattached = ns["_reattach_active_read_set_tracker"]()
+        self.assertTrue(reattached)
+        self.assertEqual(target_c1.began_cpus, [cpu_c1])
+        self.assertEqual(applied_ranges, [("m0", ((0, 0x40000),)), ("m1", ((0, 0x40000),))])
+        self.assertIs(ns["_ACTIVE_READ_SET_TRACKER"][0], target_c1.ReadSetTracker)
+
+        # End of cycle 1: drain Machine 1 and merge both cycles.
+        seg1 = ns["_drain_active_read_set_tracker"](cycle_label=1, commit=True)
+        self.assertTrue(seg1["complete"])
+        self.assertEqual(seg1["read_spans"], ((256, 272),))
+        complete, reads, writes, reason = ns["_merge_read_set_segments"](session["segments"])
+        self.assertTrue(complete)
+        self.assertIsNone(reason)
+        self.assertEqual(reads, ((0, 16), (256, 272)))
+        self.assertEqual(writes, ((0, 4), (256, 260)))
+
+        # Fail-closed check: if a follow-up cycle's target has incomplete tracking,
+        # merged result marks complete=False instead of dropping follow-up reads.
+        bad_target = _FakeTarget("m2", "", "", complete=False, reason="unobserved_dma")
+        active_machine["target"] = bad_target
+        ns["_reattach_active_read_set_tracker"]()
+        ns["_drain_active_read_set_tracker"](cycle_label=2, commit=True)
+        complete2, _r2, _w2, reason2 = ns["_merge_read_set_segments"](session["segments"])
+        self.assertFalse(complete2)
+        self.assertEqual(reason2, "unobserved_dma")
 
 
 if __name__ == "__main__":

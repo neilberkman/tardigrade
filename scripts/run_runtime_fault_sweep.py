@@ -109,6 +109,163 @@ from snapshot_boot_start import (
 )
 
 _ACTIVE_READ_SET_TRACKER = None
+_ACTIVE_BOOT_READ_SET_SESSION = None
+
+
+def _start_boot_read_set_session(target, cpu_ref, base_addr, mem_size, track_sibling_reads=False, observed_ranges=()):
+    """Start multi-cycle read-set tracking across cycle 0 and follow-up boots."""
+    session = {
+        'active': True,
+        'target': None,
+        'cpu': None,
+        'base': int(base_addr),
+        'size': int(mem_size),
+        'track_sibling_reads': bool(track_sibling_reads),
+        'observed_ranges': tuple(observed_ranges or ()),
+        'segments': [],
+        'paused': True,
+    }
+    globals()['_ACTIVE_BOOT_READ_SET_SESSION'] = session
+    _reattach_active_read_set_tracker(target_override=target, cpu_override=cpu_ref)
+    return session
+
+
+def _drain_active_read_set_tracker(cycle_label=None, commit=True):
+    """Stop and harvest the current machine's ReadSetTracker before reset or snapshot load."""
+    session = globals().get('_ACTIVE_BOOT_READ_SET_SESSION')
+    if not isinstance(session, dict) or not session.get('active'):
+        return None
+    if session.get('paused'):
+        return None
+    target = session.get('target')
+    cpu_ref = session.get('cpu')
+    session['target'] = None
+    session['cpu'] = None
+    session['paused'] = True
+    globals()['_ACTIVE_READ_SET_TRACKER'] = None
+    if target is None:
+        return None
+    try:
+        if cpu_ref is not None and hasattr(target, 'StopReadSetTracking'):
+            target.StopReadSetTracking(cpu_ref)
+    except Exception:
+        pass
+    tracker = getattr(target, 'ReadSetTracker', None)
+    if tracker is None:
+        segment = {
+            'cycle': cycle_label,
+            'complete': False,
+            'read_spans': (),
+            'written_spans': (),
+            'incomplete_reason': 'read_set_tracker_missing',
+        }
+    elif bool(getattr(tracker, 'Complete', False)):
+        segment = {
+            'cycle': cycle_label,
+            'complete': True,
+            'read_spans': parse_byte_spans(tracker.ReadSpansToString()),
+            'written_spans': parse_byte_spans(tracker.WriteSpansToString()),
+            'incomplete_reason': None,
+        }
+    else:
+        segment = {
+            'cycle': cycle_label,
+            'complete': False,
+            'read_spans': (),
+            'written_spans': (),
+            'incomplete_reason': str(
+                getattr(tracker, 'IncompleteReason', None) or 'incomplete_read_tracking'
+            ),
+        }
+    if commit:
+        session.setdefault('segments', []).append(segment)
+    return segment
+
+
+def _commit_read_set_segment(segment):
+    """Append an externally harvested segment to the active boot read-set session."""
+    if not isinstance(segment, dict):
+        return
+    session = globals().get('_ACTIVE_BOOT_READ_SET_SESSION')
+    if isinstance(session, dict) and session.get('active'):
+        session.setdefault('segments', []).append(segment)
+
+
+def _reattach_active_read_set_tracker(target_override=None, cpu_override=None):
+    """Re-resolve NVM target and start BeginReadSetTracking on the current Machine."""
+    session = globals().get('_ACTIVE_BOOT_READ_SET_SESSION')
+    if not isinstance(session, dict) or not session.get('active'):
+        return False
+    if not session.get('paused') and session.get('target') is not None:
+        _drain_active_read_set_tracker(cycle_label='pre_reattach', commit=True)
+    target = target_override
+    if target is None:
+        target_fn = globals().get('_state_search_trace_target')
+        target = target_fn() if callable(target_fn) else None
+    cpu_ref = cpu_override
+    if cpu_ref is None:
+        mon = globals().get('monitor')
+        mach = getattr(mon, 'Machine', None) if mon is not None else None
+        if mach is not None:
+            try:
+                cpu_ref = mach['sysbus.cpu']
+            except Exception:
+                cpu_ref = None
+    if (
+        target is None
+        or cpu_ref is None
+        or not hasattr(target, 'BeginReadSetTracking')
+        or getattr(target, 'ReadSetTracker', None) is None
+    ):
+        session['target'] = None
+        session['cpu'] = None
+        session['paused'] = True
+        globals()['_ACTIVE_READ_SET_TRACKER'] = None
+        session.setdefault('segments', []).append({
+            'cycle': 'reattach_failed',
+            'complete': False,
+            'read_spans': (),
+            'written_spans': (),
+            'incomplete_reason': 'followup_read_set_tracker_unavailable',
+        })
+        return False
+    apply_ranges_fn = globals().get('_apply_observed_persistent_ranges')
+    if callable(apply_ranges_fn):
+        apply_ranges_fn(target, session.get('observed_ranges') or ())
+    target.BeginReadSetTracking(cpu_ref)
+    if hasattr(target.ReadSetTracker, 'TrackPartialUnitSiblingReads'):
+        target.ReadSetTracker.TrackPartialUnitSiblingReads = bool(
+            session.get('track_sibling_reads', False)
+        )
+    session['target'] = target
+    session['cpu'] = cpu_ref
+    session['paused'] = False
+    globals()['_ACTIVE_READ_SET_TRACKER'] = (
+        target.ReadSetTracker,
+        int(session['base']),
+        int(session['size']),
+    )
+    return True
+
+
+def _merge_read_set_segments(segments):
+    """Merge multi-cycle read-set segments, failing closed if any cycle is incomplete."""
+    seg_list = [seg for seg in (segments or ()) if isinstance(seg, dict)]
+    if not seg_list:
+        return False, (), (), 'incomplete_read_tracking'
+    all_reads = []
+    all_writes = []
+    for seg in seg_list:
+        if not bool(seg.get('complete', False)):
+            return (
+                False,
+                (),
+                (),
+                str(seg.get('incomplete_reason') or 'incomplete_read_tracking'),
+            )
+        all_reads.extend(seg.get('read_spans') or ())
+        all_writes.extend(seg.get('written_spans') or ())
+    return True, merge_byte_spans(all_reads), merge_byte_spans(all_writes), None
 
 
 def _record_active_read_set_access(address, size, is_write=False):
@@ -2820,6 +2977,8 @@ bootloader_entry = int(str(monitor.GetVariable('bootloader_entry')), 0)
 bootloader_elf = str(monitor.GetVariable('bootloader_elf')).strip()
 platform_repl_path = get_optional_var('platform_repl', '').strip()
 platform_repl = get_optional_var('platform_repl', '').strip().lower()
+watchdog_frequency_config = get_optional_var('watchdog_frequency', '').strip()
+_machine_loaded_from_snapshot = False
 write_granularity = int(str(monitor.GetVariable('write_granularity')).strip())
 _resolved_repl_cpu_models = {}
 
@@ -2973,6 +3132,7 @@ backend['bus_base'] = backend_bus_base
 backend['bus_size'] = backend_bus_size
 if backend['kind'] == 'mram' and hasattr(backend['data'], 'ProgramAddressBase'):
     backend['data'].ProgramAddressBase = int(backend_bus_base or 0)
+_explicit_volatile_regions = [dict(r) for r in volatile_regions]
 if volatile_regions_auto_enabled:
     volatile_regions = _resolve_auto_volatile_regions(
         volatile_regions,
@@ -8281,6 +8441,9 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
             if _hash_bypass_active:
                 apply_hash_bypass()
             _init_hits = 0
+        _reattach_rs_fn = globals().get('_reattach_active_read_set_tracker')
+        if callable(_reattach_rs_fn):
+            _reattach_rs_fn()
         _cyc_load_t1 = _time.time()
         _cyc_load_delta = (
             _diff_fn(_c_counters0, _snap_fn())
@@ -8386,6 +8549,9 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                     cycle=int(cycle_index),
                 )
             run_boot_cycle_hook(cycle_index, cycle_records)
+            _drain_rs_fn = globals().get('_drain_active_read_set_tracker')
+            if callable(_drain_rs_fn):
+                _drain_rs_fn(cycle_label=int(cycle_index) - 1, commit=True)
             followup_uncorr = (
                 _snapshot_mram_uncorrectable_offsets()
                 if (b['kind'] in ('mram', 'slow') or _mram_uncorrectable_target() is not None)
@@ -8474,25 +8640,52 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                     _pre_bt = _save_boot_tree_runtime_state()
                     _snap_fu_c0 = _snap_fn() if callable(_snap_fn) else None
                     _snap_fu_t0 = _time.time()
-                    _snap_cycle_rec = _run_one_followup_cycle_body(
-                        cycle_index,
-                        current_flash,
-                        _current_flash_py,
-                        followup_uncorr,
-                        _fu_snap_rec,
-                        _cyc_t0,
-                        _cyc_counters0,
-                    )
+                    _snap_fu_exc = None
+                    _snap_cycle_rec = None
+                    _snap_rs_seg = None
+                    _snap_post_bytes = None
+                    _snap_post_marks = []
+                    _post_snap_bt = None
+                    try:
+                        _snap_cycle_rec = _run_one_followup_cycle_body(
+                            cycle_index,
+                            current_flash,
+                            _current_flash_py,
+                            followup_uncorr,
+                            _fu_snap_rec,
+                            _cyc_t0,
+                            _cyc_counters0,
+                        )
+                        _snap_rs_seg = (
+                            _drain_rs_fn(cycle_label=int(cycle_index), commit=False)
+                            if callable(_drain_rs_fn)
+                            else None
+                        )
+                        _snap_post_bytes = bytes(bytearray(to_py_bytes(_read_current_nvm_raw())))
+                        _snap_post_marks = (
+                            _snapshot_mram_uncorrectable_offsets()
+                            if (b['kind'] in ('mram', 'slow') or _mram_uncorrectable_target() is not None)
+                            else []
+                        )
+                        _post_snap_bt = _save_boot_tree_runtime_state()
+                    except Exception as _fu_exc:
+                        _snap_fu_exc = _fu_exc
+                        if callable(_drain_rs_fn):
+                            _drain_rs_fn(cycle_label=int(cycle_index), commit=False)
                     _snap_fu_wall_s = max(0.0, _time.time() - _snap_fu_t0)
                     _snap_fu_c1 = _snap_fn() if callable(_snap_fn) else None
-                    _snap_post_bytes = bytes(bytearray(to_py_bytes(_read_current_nvm_raw())))
-                    _snap_post_marks = (
-                        _snapshot_mram_uncorrectable_offsets()
-                        if (b['kind'] in ('mram', 'slow') or _mram_uncorrectable_target() is not None)
-                        else []
-                    )
-                    _post_snap_bt = _save_boot_tree_runtime_state()
 
+                    if globals().get('_machine_loaded_from_snapshot', False):
+                        _recreate_fn = globals().get('_recreate_clean_cold_machine')
+                        if callable(_recreate_fn):
+                            _recreate_fn(
+                                reason=(
+                                    'followup_snapshot_load_exception'
+                                    if _snap_fu_exc is not None
+                                    else 'followup_snapshot_verify_cold_reference'
+                                ),
+                                disable_machine_snapshots=(_snap_fu_exc is not None),
+                            )
                     _restore_boot_tree_runtime_state(_pre_bt)
                     _cold_fu_c0 = _snap_fn() if callable(_snap_fn) else None
                     _cold_fu_t0 = _time.time()
@@ -8505,6 +8698,11 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                         _cold_fu_t0,
                         _cold_fu_c0,
                     )
+                    _cold_rs_seg = (
+                        _drain_rs_fn(cycle_label=int(cycle_index), commit=False)
+                        if callable(_drain_rs_fn)
+                        else None
+                    )
                     _cold_fu_wall_s = max(0.0, _time.time() - _cold_fu_t0)
                     _cold_fu_c1 = _snap_fn() if callable(_snap_fn) else None
                     _cold_post_bytes = bytes(bytearray(to_py_bytes(_read_current_nvm_raw())))
@@ -8514,25 +8712,41 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                         else []
                     )
                     _cmp_fu_t0 = _time.time()
-                    _fu_verdict = _fu_mgr.verify_followup_against_cold_boot(
-                        snapshot_cycle=_snap_cycle_rec,
-                        snapshot_final_bytes=_snap_post_bytes,
-                        snapshot_final_marks=_snap_post_marks,
-                        cold_cycle=_cold_cycle_rec,
-                        cold_final_bytes=_cold_post_bytes,
-                        cold_final_marks=_cold_post_marks,
-                        cycle_index=cycle_index,
-                        chain=_fu_snap_ctx.get('chain'),
-                    )
+                    if _snap_fu_exc is not None:
+                        _fu_mgr.note_followup_load_failure(
+                            reason='followup_snapshot_load_exception',
+                            detail=str(_snap_fu_exc),
+                            cycle_index=cycle_index,
+                            chain=_fu_snap_ctx.get('chain'),
+                        )
+                        _fu_verdict = {
+                            'matched': False,
+                            'differences': [{'field': 'snapshot_load', 'observed': str(_snap_fu_exc)}],
+                        }
+                    else:
+                        _fu_verdict = _fu_mgr.verify_followup_against_cold_boot(
+                            snapshot_cycle=_snap_cycle_rec,
+                            snapshot_final_bytes=_snap_post_bytes,
+                            snapshot_final_marks=_snap_post_marks,
+                            cold_cycle=_cold_cycle_rec,
+                            cold_final_bytes=_cold_post_bytes,
+                            cold_final_marks=_cold_post_marks,
+                            cycle_index=cycle_index,
+                            chain=_fu_snap_ctx.get('chain'),
+                        )
                     _cmp_fu_s = max(0.0, _time.time() - _cmp_fu_t0)
+                    _commit_rs_fn = globals().get('_commit_read_set_segment')
                     if _fu_verdict.get('matched'):
                         _fu_mgr.note_verification_wall(_cold_fu_wall_s + _cmp_fu_s)
                         _excluded_followup_wall_s += _record_excluded_followup_overhead(
                             _cold_fu_wall_s + _cmp_fu_s, _cold_fu_c0, _cold_fu_c1
                         )
                         _restore_boot_tree_runtime_state(_post_snap_bt)
+                        if callable(_commit_rs_fn) and _snap_rs_seg is not None:
+                            _commit_rs_fn(_snap_rs_seg)
                         cycle_record = _snap_cycle_rec
                     else:
+                        globals()['enable_machine_snapshots'] = False
                         _fu_mgr.note_verification_wall(_snap_fu_wall_s + _cmp_fu_s)
                         _excluded_followup_wall_s += _record_excluded_followup_overhead(
                             _snap_fu_wall_s + _cmp_fu_s, _snap_fu_c0, _snap_fu_c1
@@ -8543,17 +8757,46 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                                 cycle_index, _fu_ord, _fu_verdict.get('differences')
                             )
                         )
+                        if callable(_commit_rs_fn) and _cold_rs_seg is not None:
+                            _commit_rs_fn(_cold_rs_seg)
                         cycle_record = _cold_cycle_rec
                 else:
-                    cycle_record = _run_one_followup_cycle_body(
-                        cycle_index,
-                        current_flash,
-                        _current_flash_py,
-                        followup_uncorr,
-                        _fu_snap_rec,
-                        _cyc_t0,
-                        _cyc_counters0,
-                    )
+                    _pre_bt_fast = _save_boot_tree_runtime_state()
+                    try:
+                        cycle_record = _run_one_followup_cycle_body(
+                            cycle_index,
+                            current_flash,
+                            _current_flash_py,
+                            followup_uncorr,
+                            _fu_snap_rec,
+                            _cyc_t0,
+                            _cyc_counters0,
+                        )
+                    except Exception as _fu_fast_exc:
+                        if callable(_drain_rs_fn):
+                            _drain_rs_fn(cycle_label=int(cycle_index), commit=False)
+                        _fu_mgr.note_followup_load_failure(
+                            reason='followup_snapshot_load_exception',
+                            detail=str(_fu_fast_exc),
+                            cycle_index=cycle_index,
+                            chain=_fu_snap_ctx.get('chain'),
+                        )
+                        _recreate_fn = globals().get('_recreate_clean_cold_machine')
+                        if callable(_recreate_fn):
+                            _recreate_fn(
+                                reason='followup_snapshot_load_exception',
+                                disable_machine_snapshots=True,
+                            )
+                        _restore_boot_tree_runtime_state(_pre_bt_fast)
+                        cycle_record = _run_one_followup_cycle_body(
+                            cycle_index,
+                            current_flash,
+                            _current_flash_py,
+                            followup_uncorr,
+                            None,
+                            _time.time(),
+                            _snap_fn() if callable(_snap_fn) else None,
+                        )
             else:
                 if _fu_mgr is not None and getattr(_fu_mgr, 'followup_cycles_enabled', False):
                     _fu_mgr.note_followup_cold_boot()
@@ -8566,6 +8809,9 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                     _restore_mram_uncorrectable_offsets(followup_uncorr)
                 if _hash_bypass_active:
                     apply_hash_bypass()
+                _reattach_rs_fn = globals().get('_reattach_active_read_set_tracker')
+                if callable(_reattach_rs_fn):
+                    _reattach_rs_fn()
                 _cyc_load_t1 = _time.time()
                 _cyc_load_delta = (
                     _diff_fn(_cyc_counters0, _snap_fn())
@@ -11442,6 +11688,7 @@ def load_machine_snapshot(path):
         _remove_hooks_fn()
     try:
         monitor.Parse('Load @{}'.format(path))
+        globals()['_machine_loaded_from_snapshot'] = True
         monitor.Parse('mach set {}'.format(_machine_selector))
         refresh_runtime_handles()
         _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
@@ -11451,6 +11698,170 @@ def load_machine_snapshot(path):
         _restore_hooks_fn = globals().get('_restore_tardigrade_boot_hooks')
         if callable(_restore_hooks_fn):
             _restore_hooks_fn()
+
+
+def _recreate_clean_cold_machine(reason='snapshot_fallback', disable_machine_snapshots=False):
+    """Tear down a deserialized Machine and recreate a pristine cold Machine from .repl."""
+    global _cached_phase1_snapshot_path, _cached_recovery_snapshot_path
+    global _machine_selector, _machine_loaded_from_snapshot
+    global enable_machine_snapshots, volatile_regions
+
+    repl_path = str(globals().get('platform_repl_path') or '').strip()
+    if not repl_path:
+        log('snapshot_start: cannot recreate clean cold machine without platform_repl_path (reason={})'.format(reason))
+        return False
+
+    try:
+        monitor.Parse('machine Pause')
+    except Exception:
+        pass
+    _remove_hooks_fn = globals().get('_remove_tardigrade_boot_hooks')
+    if callable(_remove_hooks_fn):
+        try:
+            _remove_hooks_fn()
+        except Exception:
+            pass
+
+    _cached_phase1_snapshot_path = None
+    _cached_recovery_snapshot_path = None
+    if disable_machine_snapshots:
+        enable_machine_snapshots = False
+
+    _irq_cpus = globals().get('_interrupt_begin_hook_cpus')
+    if isinstance(_irq_cpus, list):
+        del _irq_cpus[:]
+    _py_gate = globals().get('_python_tracking_gate')
+    if isinstance(_py_gate, dict):
+        _py_gate['cpu'] = None
+        _py_gate['installed'] = False
+    _psr = globals().get('_phase_setup_runs')
+    if isinstance(_psr, set):
+        _psr.clear()
+    _term_state = globals().get('_terminal_error_state')
+    if isinstance(_term_state, dict) and isinstance(_term_state.get('hook_addrs'), set):
+        _term_state['hook_addrs'].clear()
+    _vp_state = globals().get('_verification_probe_state')
+    if isinstance(_vp_state, dict):
+        if isinstance(_vp_state.get('entry_hook_addrs'), set):
+            _vp_state['entry_hook_addrs'].clear()
+        if isinstance(_vp_state.get('installed_return_hooks'), set):
+            _vp_state['installed_return_hooks'].clear()
+    _rci_state = globals().get('_rc_injection_state')
+    if isinstance(_rci_state, dict):
+        if isinstance(_rci_state.get('installed_return_hooks'), set):
+            _rci_state['installed_return_hooks'].clear()
+        if _rci_state.get('checked'):
+            _rci_state['checked'] = False
+
+    monitor.Parse('Clear')
+    monitor.Parse('mach create')
+    _machine_selector = '0'
+    monitor.Parse('mach set {}'.format(_machine_selector))
+    monitor.Parse('machine LoadPlatformDescription @{}'.format(repl_path))
+
+    # Restore core monitor variables cleared by Clear/Load so setup_scripts work identically.
+    for _mvar_name, _mvar_val in (
+        ('repo_root', globals().get('repo_root')),
+        ('platform_repl', repl_path),
+        ('bootloader_elf', globals().get('bootloader_elf')),
+        ('symbols_elf', globals().get('symbols_elf')),
+        ('watchdog_frequency', globals().get('watchdog_frequency_config')),
+    ):
+        if _mvar_val:
+            try:
+                _escaped = str(_mvar_val).replace('\\', '\\\\').replace('"', '\\"')
+                monitor.Parse('${}="{}"'.format(_mvar_name, _escaped))
+            except Exception:
+                pass
+
+    _wf = str(globals().get('watchdog_frequency_config') or '').strip()
+    if _wf:
+        try:
+            monitor.Parse('watchdogNs ClockFrequency {}'.format(_wf))
+        except Exception:
+            pass
+
+    _ensure_pd_fn = globals().get('_ensure_power_reset_domain')
+    if callable(_ensure_pd_fn):
+        _ensure_pd_fn()
+    refresh_runtime_handles()
+
+    _disc_fn = globals().get('_discover_backend_bus_base')
+    if callable(_disc_fn) and isinstance(backend, dict) and backend.get('data') is not None:
+        _b_base, _b_size = _disc_fn(backend['data'])
+        if _b_base is not None:
+            backend['bus_base'] = _b_base
+            backend['bus_size'] = _b_size
+            if backend.get('kind') == 'mram' and hasattr(backend['data'], 'ProgramAddressBase'):
+                backend['data'].ProgramAddressBase = int(_b_base)
+
+    if globals().get('volatile_regions_auto_enabled', False):
+        _resolve_vol_fn = globals().get('_resolve_auto_volatile_regions')
+        if callable(_resolve_vol_fn):
+            _base_vol = [dict(r) for r in (globals().get('_explicit_volatile_regions') or ())]
+            volatile_regions = _resolve_vol_fn(
+                _base_vol,
+                globals().get('retained_regions') or (),
+                globals().get('bootloader_elf'),
+                backend,
+            )
+
+    _reload_imgs_fn = globals().get('reload_images')
+    if callable(_reload_imgs_fn):
+        _reload_imgs_fn()
+    _bl_elf = str(globals().get('bootloader_elf') or '').strip()
+    _load_elf_fn = globals().get('_bus_load_elf')
+    if _bl_elf and callable(_load_elf_fn):
+        _load_elf_fn(_bl_elf)
+    _hw_init_fn = globals().get('restore_hw_init')
+    if callable(_hw_init_fn):
+        _hw_init_fn()
+
+    _cfg_track_fn = globals().get('_configure_tracking_start_address')
+    if callable(_cfg_track_fn):
+        _cfg_track_fn()
+    _preserve_fn = globals().get('_set_preserve_counters_across_reset')
+    if callable(_preserve_fn):
+        _preserve_fn(True)
+    _cfg_py_gate_fn = globals().get('_configure_python_tracking_gate')
+    if callable(_cfg_py_gate_fn):
+        _cfg_py_gate_fn(force=True)
+
+    _fresh_cpu = None
+    try:
+        _fresh_cpu = monitor.Machine['sysbus.cpu']
+    except Exception:
+        _fresh_cpu = None
+    if _fresh_cpu is not None:
+        if isinstance(_term_state, dict) and _term_state.get('paths'):
+            _term_hook = globals().get('_terminal_error_hook')
+            if callable(_term_hook):
+                for _taddr in list(_term_state.get('by_callsite') or ()) + list(_term_state.get('by_sink') or ()):
+                    if _taddr not in _term_state['hook_addrs']:
+                        _fresh_cpu.AddHook(_taddr, _term_hook)
+                        _term_state['hook_addrs'].add(_taddr)
+        if isinstance(_vp_state, dict) and _vp_state.get('entry_templates'):
+            _vp_hook = globals().get('_verification_probe_entry_hook')
+            if callable(_vp_hook):
+                for _vaddr in list(_vp_state['entry_templates']):
+                    if _vaddr not in _vp_state['entry_hook_addrs']:
+                        _fresh_cpu.AddHook(_vaddr, _vp_hook)
+                        _vp_state['entry_hook_addrs'].add(_vaddr)
+
+    _restore_hooks_fn = globals().get('_restore_tardigrade_boot_hooks')
+    if callable(_restore_hooks_fn):
+        _restore_hooks_fn()
+    _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
+    if callable(_enable_th_fn):
+        _enable_th_fn()
+
+    _machine_loaded_from_snapshot = False
+    log(
+        'snapshot_start: recreated clean cold-boot machine from {} (reason={})'.format(
+            repl_path, reason
+        )
+    )
+    return True
 
 
 def restore_initial_flash_cache():
@@ -28474,6 +28885,84 @@ def _evaluate_snapshot_start_safety(sample_state):
             continue
         if pt_name in ('OTPMemory', 'NVMemory', 'SPINORFlash', 'I2CEEPROM', 'CFIFlash'):
             return False, 'untracked_persistent_peripheral:{}:{}'.format(pname, pt_name)
+
+    def _is_array_memory_type(periph_obj):
+        try:
+            cur_t = periph_obj.GetType() if hasattr(periph_obj, 'GetType') else None
+            while cur_t is not None:
+                if (
+                    str(getattr(cur_t, 'FullName', '') or '')
+                    == 'Antmicro.Renode.Peripherals.Memory.ArrayMemory'
+                ):
+                    return True
+                cur_t = getattr(cur_t, 'BaseType', None)
+        except Exception:
+            return False
+        return False
+
+    _exec_intervals = []
+    _be_val = globals().get('bootloader_entry')
+    if _be_val is None:
+        _be_val = globals().get('boot_entry')
+    if _be_val is not None:
+        try:
+            _be_int = int(_be_val) & ~1
+            _exec_intervals.append((_be_int, _be_int + 4))
+        except Exception:
+            pass
+    _br_fn = globals().get('_parse_bootloader_region_bounds')
+    if callable(_br_fn):
+        try:
+            _br_b = _br_fn()
+            if _br_b is not None and int(_br_b[1]) > int(_br_b[0]):
+                _exec_intervals.append((int(_br_b[0]), int(_br_b[1])))
+        except Exception:
+            pass
+    _elf_fn = globals().get('_bootloader_elf_load_regions')
+    _bl_elf = globals().get('bootloader_elf')
+    if callable(_elf_fn) and _bl_elf:
+        try:
+            for _eb, _es in _elf_fn(_bl_elf) or ():
+                if int(_es) > 0:
+                    _exec_intervals.append((int(_eb), int(_eb) + int(_es)))
+        except Exception:
+            pass
+    _sr_map = globals().get('slot_ranges')
+    if isinstance(_sr_map, dict):
+        for _slo, _shi in _sr_map.values():
+            if int(_shi) > int(_slo):
+                _exec_intervals.append((int(_slo), int(_shi)))
+    if _exec_intervals and hasattr(bus, 'GetRegistrationPoints'):
+        for pname, periph in machine_peripherals:
+            if not _is_array_memory_type(periph):
+                continue
+            try:
+                pt_name = (
+                    str(periph.GetType().Name)
+                    if hasattr(periph, 'GetType')
+                    else 'ArrayMemory'
+                )
+            except Exception:
+                pt_name = 'ArrayMemory'
+            try:
+                _regs = bus.GetRegistrationPoints(periph)
+            except Exception:
+                _regs = None
+            if _regs is None:
+                continue
+            for _reg in _regs:
+                _rng = getattr(_reg, 'Range', None)
+                if _rng is None:
+                    continue
+                _rs = int(getattr(_rng, 'StartAddress', 0))
+                _re = int(getattr(_rng, 'EndAddress', 0)) + 1
+                if _re <= _rs:
+                    continue
+                if any(_lo < _re and _hi > _rs for _lo, _hi in _exec_intervals):
+                    return (
+                        False,
+                        'array_memory_xip_snapshot_unsafe:{}:{}'.format(pname, pt_name),
+                    )
     return True, None
 
 
@@ -29304,8 +29793,7 @@ def _state_search_boot_state(
             _outer_stim_api.release_delivery()
             if hasattr(_outer_stim_api, 'after_machine_reset'):
                 _outer_stim_api.after_machine_reset()
-    _rs_target = None
-    _rs_cpu = None
+    _rs_session = None
     _rs_tracking_started = False
     if record_read_set:
         _rs_target_fn = globals().get('_state_search_trace_target')
@@ -29317,22 +29805,18 @@ def _state_search_boot_state(
             and getattr(_rs_target, 'ReadSetTracker', None) is not None
         ):
             _rs_base, _rs_size, _, _ = _replay_storage_geometry()
-            _apply_observed_persistent_ranges(
-                _rs_target,
-                globals().get('_state_search_observed_persistent_ranges') or (),
-            )
-            _rs_target.BeginReadSetTracking(_rs_cpu)
             _rs_capture_trace = _state_search_should_capture_trace(
                 generation,
                 corpus_replay=corpus_replay,
                 corpus_replay_needs_trace=corpus_replay_needs_trace,
             )
-            if hasattr(_rs_target.ReadSetTracker, 'TrackPartialUnitSiblingReads'):
-                _rs_target.ReadSetTracker.TrackPartialUnitSiblingReads = bool(_rs_capture_trace)
-            globals()['_ACTIVE_READ_SET_TRACKER'] = (
-                _rs_target.ReadSetTracker,
+            _rs_session = _start_boot_read_set_session(
+                _rs_target,
+                _rs_cpu,
                 _rs_base,
                 _rs_size,
+                track_sibling_reads=bool(_rs_capture_trace),
+                observed_ranges=globals().get('_state_search_observed_persistent_ranges') or (),
             )
             _rs_tracking_started = True
     try:
@@ -29562,8 +30046,12 @@ def _state_search_boot_state(
     finally:
         if _rs_tracking_started:
             try:
-                _rs_target.StopReadSetTracking(_rs_cpu)
+                _drain_active_read_set_tracker(
+                    cycle_label=(max(0, int(boot_cycles) - 1) if globals().get('boot_cycles', 1) else 0),
+                    commit=True,
+                )
             finally:
+                globals()['_ACTIVE_BOOT_READ_SET_SESSION'] = None
                 globals()['_ACTIVE_READ_SET_TRACKER'] = None
     result = annotate_boot_span_result(
         annotate_update_sequence_result(
@@ -29582,10 +30070,9 @@ def _state_search_boot_state(
             or 4
         )
         if _rs_tracking_started:
-            _tracker = _rs_target.ReadSetTracker
-            if bool(_tracker.Complete):
-                _read_spans = parse_byte_spans(_tracker.ReadSpansToString())
-                _written_spans = parse_byte_spans(_tracker.WriteSpansToString())
+            _rs_segs = list(_rs_session.get('segments') or ()) if isinstance(_rs_session, dict) else []
+            _rs_all_ok, _read_spans, _written_spans, _rs_reason = _merge_read_set_segments(_rs_segs)
+            if _rs_all_ok:
                 _final_delta = compute_state_delta_from_bytes(
                     state,
                     {'nvm': _post_raw},
@@ -29600,9 +30087,12 @@ def _state_search_boot_state(
                     'written_spans_by_region': {'nvm': _written_spans},
                     'has_recovery_trace': bool(capture_recovery_trace),
                     'final_state_delta': _final_delta,
+                    'per_cycle_read_spans': {
+                        str(seg.get('cycle')): list(seg.get('read_spans') or ())
+                        for seg in _rs_segs
+                    },
                 }
             else:
-                _rs_reason = str(_tracker.IncompleteReason or 'incomplete_read_tracking')
                 _rs_obs = {
                     'complete': False,
                     'incomplete_reason': 'incomplete_read_tracking:region=nvm:{}'.format(_rs_reason),
@@ -29626,6 +30116,197 @@ def _state_search_boot_state(
                 ),
             }
     return result, recovery_operations, recovery_trace_base
+
+
+def _run_verified_snapshot_boot(
+    snapshot_mgr,
+    snap_rec,
+    base_fu_ctx,
+    state,
+    chain,
+    generation,
+    observe_trace=False,
+    corpus_replay=False,
+    corpus_replay_needs_trace=None,
+    record_rs=False,
+    capture_final=False,
+    begin_work_cb=None,
+):
+    """Run a snapshot-started boot with pristine cold-boot verification and clean fallback."""
+    ordinal = snapshot_mgr.note_snapshot_boot()
+    boot_fn = globals().get('_state_search_boot_state')
+    recreate_fn = globals().get('_recreate_clean_cold_machine')
+
+    def _strip_extra_final_state(res_dict):
+        if not capture_final and isinstance(res_dict, dict) and isinstance(res_dict.get('_read_set_observation'), dict):
+            if not record_rs:
+                res_dict.pop('_read_set_observation', None)
+            else:
+                res_dict['_read_set_observation'].pop('final_state', None)
+
+    def _run_cold_ref():
+        t0 = _time.time()
+        c_res, c_ops, c_base = boot_fn(
+            state,
+            chain,
+            generation,
+            observe_trace=observe_trace,
+            corpus_replay=corpus_replay,
+            corpus_replay_needs_trace=corpus_replay_needs_trace,
+            record_read_set=record_rs,
+            capture_final_state=True,
+            snapshot_record=None,
+            followup_snapshot_ctx=None,
+        )
+        return c_res, c_ops, c_base, max(0.0, _time.time() - t0)
+
+    def _run_snap_boot(outer_verified):
+        t0 = _time.time()
+        s_res, s_ops, s_base = boot_fn(
+            state,
+            chain,
+            generation,
+            observe_trace=observe_trace,
+            corpus_replay=corpus_replay,
+            corpus_replay_needs_trace=corpus_replay_needs_trace,
+            record_read_set=record_rs,
+            capture_final_state=bool(outer_verified or capture_final),
+            snapshot_record=snap_rec,
+            followup_snapshot_ctx=(
+                dict(base_fu_ctx, outer_cold_verified=bool(outer_verified))
+                if base_fu_ctx is not None
+                else None
+            ),
+        )
+        return s_res, s_ops, s_base, max(0.0, _time.time() - t0)
+
+    if snapshot_mgr.should_verify_boot(ordinal):
+        cold_first = not bool(globals().get('_machine_loaded_from_snapshot', False))
+        snap_exc = None
+        snap_res = snap_ops = snap_base = None
+        _snap_boot_wall_s = 0.0
+        if cold_first:
+            cold_res, cold_ops, cold_base, _cold_boot_wall_s = _run_cold_ref()
+            if callable(begin_work_cb):
+                begin_work_cb()
+            try:
+                snap_res, snap_ops, snap_base, _snap_boot_wall_s = _run_snap_boot(True)
+            except Exception as exc:
+                snap_exc = exc
+        else:
+            try:
+                snap_res, snap_ops, snap_base, _snap_boot_wall_s = _run_snap_boot(True)
+            except Exception as exc:
+                snap_exc = exc
+            if globals().get('_machine_loaded_from_snapshot', False) and callable(recreate_fn):
+                recreate_fn(
+                    reason=(
+                        'snapshot_load_exception'
+                        if snap_exc is not None
+                        else 'snapshot_verify_cold_reference'
+                    ),
+                    disable_machine_snapshots=(snap_exc is not None),
+                )
+            if callable(begin_work_cb):
+                begin_work_cb()
+            cold_res, cold_ops, cold_base, _cold_boot_wall_s = _run_cold_ref()
+
+        if snap_exc is not None:
+            snapshot_mgr.note_load_failure(
+                reason='snapshot_load_exception',
+                detail=str(snap_exc),
+                chain=chain,
+            )
+            snapshot_mgr.note_verification_wall(_snap_boot_wall_s)
+            globals()['enable_machine_snapshots'] = False
+            if globals().get('_machine_loaded_from_snapshot', False) and callable(recreate_fn):
+                recreate_fn(
+                    reason='snapshot_load_exception',
+                    disable_machine_snapshots=True,
+                )
+            log(
+                'snapshot_start: snapshot load/execution failed at ordinal={}; '
+                'recreated clean cold-boot machine and fell back to cold boots ({})'.format(
+                    ordinal, snap_exc
+                )
+            )
+            _strip_extra_final_state(cold_res)
+            return cold_res, cold_ops, cold_base
+
+        snap_obs = snap_res.get('_read_set_observation') or {}
+        snap_final = snap_obs.get('final_state')
+        cold_obs = cold_res.get('_read_set_observation') or {}
+        cold_final = cold_obs.get('final_state')
+        capture_trace_now = _state_search_should_capture_trace(
+            generation,
+            corpus_replay=corpus_replay,
+            corpus_replay_needs_trace=corpus_replay_needs_trace,
+        )
+        _cmp_t0 = _time.time()
+        verdict = snapshot_mgr.verify_against_cold_boot(
+            snapshot_result=snap_res,
+            snapshot_operations=snap_ops,
+            snapshot_final_state=snap_final,
+            cold_result=cold_res,
+            cold_operations=cold_ops,
+            cold_final_state=cold_final,
+            check_operations=capture_trace_now,
+            chain=chain,
+        )
+        _cmp_wall_s = max(0.0, _time.time() - _cmp_t0)
+        if not verdict.get('matched'):
+            snapshot_mgr.note_verification_wall(_snap_boot_wall_s + _cmp_wall_s)
+            globals()['enable_machine_snapshots'] = False
+            if globals().get('_machine_loaded_from_snapshot', False) and callable(recreate_fn):
+                recreate_fn(
+                    reason='snapshot_cold_boot_mismatch',
+                    disable_machine_snapshots=True,
+                )
+            log(
+                'snapshot_start: cold-boot verification mismatch at '
+                'ordinal={}; falling back to cold boots ({})'.format(
+                    ordinal, verdict.get('differences')
+                )
+            )
+            _strip_extra_final_state(cold_res)
+            return cold_res, cold_ops, cold_base
+        snapshot_mgr.note_verification_wall(_cold_boot_wall_s + _cmp_wall_s)
+        _strip_extra_final_state(snap_res)
+        return snap_res, snap_ops, snap_base
+
+    try:
+        snap_res, snap_ops, snap_base, _ = _run_snap_boot(False)
+        return snap_res, snap_ops, snap_base
+    except Exception as snap_exc:
+        snapshot_mgr.note_load_failure(
+            reason='snapshot_load_exception',
+            detail=str(snap_exc),
+            chain=chain,
+        )
+        globals()['enable_machine_snapshots'] = False
+        if callable(recreate_fn):
+            recreate_fn(
+                reason='snapshot_load_exception',
+                disable_machine_snapshots=True,
+            )
+        log(
+            'snapshot_start: snapshot load failed at ordinal={}; '
+            'recreated clean cold-boot machine and fell back to cold boots ({})'.format(
+                ordinal, snap_exc
+            )
+        )
+        return boot_fn(
+            state,
+            chain,
+            generation,
+            observe_trace=observe_trace,
+            corpus_replay=corpus_replay,
+            corpus_replay_needs_trace=corpus_replay_needs_trace,
+            record_read_set=record_rs,
+            capture_final_state=capture_final,
+            snapshot_record=None,
+            followup_snapshot_ctx=None,
+        )
 
 
 def _state_search_live_cross_check(state, chain, generation, operation, source_for=None):
@@ -30216,7 +30897,6 @@ def run_recovery_state_search():
                 if snap_rec is not None and _ss_obs_spans:
                     snap_rec = dict(snap_rec, overlay_spans=_ss_obs_spans)
         if snap_rec is not None:
-            ordinal = snapshot_mgr.note_snapshot_boot()
             _base_fu_ctx = (
                 {
                     'snapshot_mgr': snapshot_mgr,
@@ -30232,91 +30912,19 @@ def run_recovery_state_search():
                 if snapshot_mgr.followup_cycles_enabled
                 else None
             )
-            if snapshot_mgr.should_verify_boot(ordinal):
-                _snap_boot_t0 = _time.time()
-                snap_res, snap_ops, snap_base = _state_search_boot_state(
-                    state,
-                    chain,
-                    generation,
-                    corpus_replay=corpus_replay_active,
-                    corpus_replay_needs_trace=corpus_needs_trace,
-                    record_read_set=record_rs,
-                    capture_final_state=True,
-                    snapshot_record=snap_rec,
-                    followup_snapshot_ctx=(
-                        dict(_base_fu_ctx, outer_cold_verified=True)
-                        if _base_fu_ctx is not None
-                        else None
-                    ),
-                )
-                _snap_boot_wall_s = max(0.0, _time.time() - _snap_boot_t0)
-                snap_obs = snap_res.get('_read_set_observation') or {}
-                snap_final = snap_obs.get('final_state')
-                begin_work('boot')
-                _cold_boot_t0 = _time.time()
-                cold_res, cold_ops, cold_base = _state_search_boot_state(
-                    state,
-                    chain,
-                    generation,
-                    corpus_replay=corpus_replay_active,
-                    corpus_replay_needs_trace=corpus_needs_trace,
-                    record_read_set=record_rs,
-                    capture_final_state=True,
-                    snapshot_record=None,
-                    followup_snapshot_ctx=None,
-                )
-                _cold_boot_wall_s = max(0.0, _time.time() - _cold_boot_t0)
-                cold_obs = cold_res.get('_read_set_observation') or {}
-                cold_final = cold_obs.get('final_state')
-                capture_trace_now = _state_search_should_capture_trace(
-                    generation,
-                    corpus_replay=corpus_replay_active,
-                    corpus_replay_needs_trace=corpus_needs_trace,
-                )
-                _cmp_t0 = _time.time()
-                verdict = snapshot_mgr.verify_against_cold_boot(
-                    snapshot_result=snap_res,
-                    snapshot_operations=snap_ops,
-                    snapshot_final_state=snap_final,
-                    cold_result=cold_res,
-                    cold_operations=cold_ops,
-                    cold_final_state=cold_final,
-                    check_operations=capture_trace_now,
-                    chain=chain,
-                )
-                _cmp_wall_s = max(0.0, _time.time() - _cmp_t0)
-                if not verdict.get('matched'):
-                    snapshot_mgr.note_verification_wall(_snap_boot_wall_s + _cmp_wall_s)
-                    log(
-                        'snapshot_start: cold-boot verification mismatch at '
-                        'ordinal={}; falling back to cold boots ({})'.format(
-                            ordinal, verdict.get('differences')
-                        )
-                    )
-                    if not record_rs:
-                        cold_res.pop('_read_set_observation', None)
-                    elif isinstance(cold_res.get('_read_set_observation'), dict):
-                        cold_res['_read_set_observation'].pop('final_state', None)
-                    return cold_res, cold_ops, cold_base
-                snapshot_mgr.note_verification_wall(_cold_boot_wall_s + _cmp_wall_s)
-                if not record_rs:
-                    snap_res.pop('_read_set_observation', None)
-                elif isinstance(snap_res.get('_read_set_observation'), dict):
-                    snap_res['_read_set_observation'].pop('final_state', None)
-                return snap_res, snap_ops, snap_base
-            return _state_search_boot_state(
+            return _run_verified_snapshot_boot(
+                snapshot_mgr,
+                snap_rec,
+                _base_fu_ctx,
                 state,
                 chain,
                 generation,
+                observe_trace=False,
                 corpus_replay=corpus_replay_active,
                 corpus_replay_needs_trace=corpus_needs_trace,
-                record_read_set=record_rs,
-                snapshot_record=snap_rec,
-                followup_snapshot_ctx=(
-                    dict(_base_fu_ctx, outer_cold_verified=False)
-                    if _base_fu_ctx is not None
-                    else None
-                ),
+                record_rs=record_rs,
+                capture_final=False,
+                begin_work_cb=lambda: begin_work('boot'),
             )
         if snapshot_mgr.requested:
             snapshot_mgr.note_cold_boot()
@@ -31065,7 +31673,6 @@ def run_recovery_state_search_worker():
                 if snap_rec is not None and _ss_obs_spans:
                     snap_rec = dict(snap_rec, overlay_spans=_ss_obs_spans)
             if snap_rec is not None:
-                ordinal = snapshot_mgr.note_snapshot_boot()
                 _base_fu_ctx = (
                     {
                         'snapshot_mgr': snapshot_mgr,
@@ -31081,90 +31688,19 @@ def run_recovery_state_search_worker():
                     if snapshot_mgr.followup_cycles_enabled
                     else None
                 )
-                if snapshot_mgr.should_verify_boot(ordinal):
-                    _snap_boot_t0 = _time.time()
-                    snap_res, snap_ops, snap_base = _state_search_boot_state(
-                        state,
-                        chain,
-                        generation,
-                        observe_trace=observe_trace,
-                        corpus_replay=corpus_replay,
-                        corpus_replay_needs_trace=corpus_replay_needs_trace,
-                        record_read_set=record_rs,
-                        capture_final_state=True,
-                        snapshot_record=snap_rec,
-                        followup_snapshot_ctx=(
-                            dict(_base_fu_ctx, outer_cold_verified=True)
-                            if _base_fu_ctx is not None
-                            else None
-                        ),
-                    )
-                    _snap_boot_wall_s = max(0.0, _time.time() - _snap_boot_t0)
-                    snap_obs = snap_res.get('_read_set_observation') or {}
-                    snap_final = snap_obs.get('final_state')
-                    _cold_boot_t0 = _time.time()
-                    cold_res, cold_ops, cold_base = _state_search_boot_state(
-                        state,
-                        chain,
-                        generation,
-                        observe_trace=observe_trace,
-                        corpus_replay=corpus_replay,
-                        corpus_replay_needs_trace=corpus_replay_needs_trace,
-                        record_read_set=record_rs,
-                        capture_final_state=True,
-                        snapshot_record=None,
-                        followup_snapshot_ctx=None,
-                    )
-                    _cold_boot_wall_s = max(0.0, _time.time() - _cold_boot_t0)
-                    cold_obs = cold_res.get('_read_set_observation') or {}
-                    cold_final = cold_obs.get('final_state')
-                    capture_trace_now = _state_search_should_capture_trace(
-                        generation,
-                        corpus_replay=corpus_replay,
-                        corpus_replay_needs_trace=corpus_replay_needs_trace,
-                    )
-                    _cmp_t0 = _time.time()
-                    verdict = snapshot_mgr.verify_against_cold_boot(
-                        snapshot_result=snap_res,
-                        snapshot_operations=snap_ops,
-                        snapshot_final_state=snap_final,
-                        cold_result=cold_res,
-                        cold_operations=cold_ops,
-                        cold_final_state=cold_final,
-                        check_operations=capture_trace_now,
-                        chain=chain,
-                    )
-                    _cmp_wall_s = max(0.0, _time.time() - _cmp_t0)
-                    if not verdict.get('matched'):
-                        snapshot_mgr.note_verification_wall(_snap_boot_wall_s + _cmp_wall_s)
-                        if not capture_final and isinstance(cold_res.get('_read_set_observation'), dict):
-                            if not record_rs:
-                                cold_res.pop('_read_set_observation', None)
-                            else:
-                                cold_res['_read_set_observation'].pop('final_state', None)
-                        return cold_res, cold_ops, cold_base
-                    snapshot_mgr.note_verification_wall(_cold_boot_wall_s + _cmp_wall_s)
-                    if not capture_final and isinstance(snap_res.get('_read_set_observation'), dict):
-                        if not record_rs:
-                            snap_res.pop('_read_set_observation', None)
-                        else:
-                            snap_res['_read_set_observation'].pop('final_state', None)
-                    return snap_res, snap_ops, snap_base
-                return _state_search_boot_state(
+                return _run_verified_snapshot_boot(
+                    snapshot_mgr,
+                    snap_rec,
+                    _base_fu_ctx,
                     state,
                     chain,
                     generation,
                     observe_trace=observe_trace,
                     corpus_replay=corpus_replay,
                     corpus_replay_needs_trace=corpus_replay_needs_trace,
-                    record_read_set=record_rs,
-                    capture_final_state=capture_final,
-                    snapshot_record=snap_rec,
-                    followup_snapshot_ctx=(
-                        dict(_base_fu_ctx, outer_cold_verified=False)
-                        if _base_fu_ctx is not None
-                        else None
-                    ),
+                    record_rs=record_rs,
+                    capture_final=capture_final,
+                    begin_work_cb=None,
                 )
             snapshot_mgr.note_cold_boot()
         return _state_search_boot_state(
