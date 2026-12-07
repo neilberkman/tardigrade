@@ -1365,6 +1365,23 @@ def corpus_policy_refusals(
     return refusals
 
 
+def count_approximate_records(records) -> int:
+    """Count replayed corpus records whose resolutions include an approximate match."""
+    count = 0
+    for record in records or ():
+        if not isinstance(record, Mapping):
+            continue
+        if record.get("status") != "replayed" or record.get("replayed_here") is False:
+            continue
+        resolutions = record.get("resolutions") or ()
+        if any(
+            isinstance(res, Mapping) and res.get("status") == "approximate"
+            for res in resolutions
+        ):
+            count += 1
+    return count
+
+
 def corpus_policy_failure(
     summary, policy, records=(), entries=(), entry_cut_counts=None
 ):

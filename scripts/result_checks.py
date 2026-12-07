@@ -270,6 +270,75 @@ def _failed_check_list(result: Dict[str, Any]) -> List[Dict[str, str]]:
     return failed
 
 
+def _failed_checks_detail(result: Dict[str, Any]) -> List[Dict[str, Optional[str]]]:
+    """Return deduplicated failed check details with finding codes and kinds."""
+    details_out: List[Dict[str, Optional[str]]] = []
+    seen = set()
+    for field, kind in (
+        ("invariant_violations", "invariant"),
+        ("semantic_assertion_failures", "semantic_assertion"),
+        ("semantic_observation_failures", "semantic_observation"),
+        ("metadata_delta_violations", "metadata_delta"),
+    ):
+        for index, item in enumerate(result.get(field) or ()):
+            codes: List[Optional[str]] = []
+            if isinstance(item, dict):
+                check_name = str(
+                    item.get("name")
+                    or item.get("path")
+                    or item.get("field")
+                    or item.get("rule")
+                    or "{}[{}]".format(field, index)
+                )
+                nested = item.get("details")
+                if isinstance(nested, dict):
+                    for raw_code in nested.get("finding_codes") or ():
+                        c_str = str(raw_code)
+                        if c_str not in codes:
+                            codes.append(c_str)
+                    single = nested.get("finding_code")
+                    if single is not None and str(single) not in codes:
+                        codes.append(str(single))
+                top_code = item.get("finding_code") or item.get("finding")
+                if top_code is not None and str(top_code) not in codes:
+                    codes.append(str(top_code))
+            else:
+                check_name = str(item or "{}[{}]".format(field, index))
+            if not codes:
+                codes = [None]
+            for code in codes:
+                dedup_key = (check_name, code, kind)
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                details_out.append({
+                    "check": check_name,
+                    "finding_code": code,
+                    "kind": kind,
+                })
+    return details_out
+
+
+def _normalize_row_closest_image(result: Dict[str, Any]) -> None:
+    """Expose canonical top-level ``closest_declared_image`` and ``differing_bytes``."""
+    snapshot = result.get("fault_snapshot")
+    if isinstance(snapshot, dict):
+        closest = snapshot.get("closest_declared_image")
+        if isinstance(closest, dict):
+            name = closest.get("name")
+            if name is not None and result.get("closest_declared_image") is None:
+                result["closest_declared_image"] = name
+            diff_bytes = closest.get("differing_bytes")
+            if diff_bytes is not None and result.get("differing_bytes") is None:
+                result["differing_bytes"] = diff_bytes
+    signals = result.get("signals")
+    if isinstance(signals, dict):
+        if result.get("closest_declared_image") is None and signals.get("fault_snapshot_closest_image") is not None:
+            result["closest_declared_image"] = signals.get("fault_snapshot_closest_image")
+        if result.get("differing_bytes") is None and signals.get("fault_snapshot_differing_bytes") is not None:
+            result["differing_bytes"] = signals.get("fault_snapshot_differing_bytes")
+
+
 def _finalize_result_status(result: Dict[str, Any]) -> None:
     requested_type = result.get("fault_type") or result.get("fault_requested_type")
     operation_kind = operation_kind_for_fault_type(requested_type)
@@ -281,6 +350,10 @@ def _finalize_result_status(result: Dict[str, Any]) -> None:
     failed_checks = _failed_check_list(result)
     if failed_checks:
         result["effective_failed_checks"] = failed_checks
+    failed_checks_detail = _failed_checks_detail(result)
+    if failed_checks_detail:
+        result["failed_checks_detail"] = failed_checks_detail
+    _normalize_row_closest_image(result)
     finding_codes = list(result.get("finding_codes") or ())
     for code in _invariant_finding_codes(result):
         if code not in finding_codes:
@@ -381,6 +454,33 @@ def _finalize_result_status(result: Dict[str, Any]) -> None:
         result["status"] = "cut_and_judged"
     else:
         result["status"] = "not_cut"
+
+    # Normalized single-field failure_category for report consumers.
+    failure_category: Optional[str] = None
+    if non_timeout_infrastructure_failure:
+        failure_category = "infra_error"
+    elif initial_cycle_timeout or (
+        infrastructure_failure
+        and result.get("effective_outcome") == "timeout"
+        and not followup_timeout_cycles
+    ):
+        failure_category = "initial_timeout"
+    elif followup_only_timeout or (
+        infrastructure_failure
+        and result.get("effective_outcome") == "timeout"
+        and bool(followup_timeout_cycles)
+    ):
+        failure_category = "followup_timeout"
+    elif not skipped:
+        eff_lower = str(result.get("effective_outcome") or "").strip().lower()
+        if eff_lower == "checks_failed":
+            failure_category = "invariant_violation"
+        elif eff_lower and eff_lower not in {"success", "skipped", "unreached"}:
+            failure_category = "fault_finding"
+    if failure_category is not None:
+        result["failure_category"] = failure_category
+    else:
+        result.pop("failure_category", None)
     _annotate_uncorrectable_cut_word(result)
 
 

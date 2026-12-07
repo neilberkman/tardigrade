@@ -1604,6 +1604,7 @@ class RecoveryStateExplorer(object):
                 ),
                 "entries_available": len(self.corpus_entries),
                 "entries_replayed": 0,
+                "entries_approximate": 0,
                 "entries_not_found": 0,
                 "entries_deferred": 0,
                 "replay_boots": 0,
@@ -1990,6 +1991,11 @@ class RecoveryStateExplorer(object):
                         copy.deepcopy(list(entry["point_ids"]))
                     )
                 self.summary["corpus"]["entries_replayed"] += 1
+                if any(
+                    isinstance(res, dict) and res.get("status") == "approximate"
+                    for res in (record.get("resolutions") or ())
+                ):
+                    self.summary["corpus"]["entries_approximate"] += 1
             records.append(record)
             if record["status"] == "budget_exhausted":
                 defer_entries(

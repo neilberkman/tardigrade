@@ -283,6 +283,23 @@ def complete_state_search_policy_reason(
             "recovery_state_search.corpus replay accounting must balance "
             "entries_available ({} + {} + {} != {})"
         ).format(replayed, not_found, deferred, available)
+    if replayed_here is not False and not_found > 0:
+        return (
+            "recovery_state_search.corpus.entries_not_found must be zero, got {}"
+        ).format(not_found)
+    if "entries_approximate" in corpus:
+        approximate, error = _count(
+            corpus, "entries_approximate", "recovery_state_search.corpus"
+        )
+        if error:
+            return error
+    else:
+        from chain_corpus import count_approximate_records
+        approximate = count_approximate_records(corpus.get("records") or ())
+    if replayed_here is not False and approximate > 0:
+        return (
+            "recovery_state_search.corpus.entries_approximate must be zero, got {}"
+        ).format(approximate)
 
     replay_boots, error = _count(
         corpus, "replay_boots", "recovery_state_search.corpus"
@@ -702,6 +719,10 @@ def categorize_failure(
         "error_kind",
         "effective_outcome",
         "effective_failed_checks",
+        "failed_checks_detail",
+        "failure_category",
+        "closest_declared_image",
+        "differing_bytes",
         "finding_class",
         "finding_address",
         "finding_codes",
@@ -2963,6 +2984,8 @@ def summarize_runtime_sweep(
         summary["known_findings"] = known_summary
         summary["known_finding_counts"] = known_summary["counts"]
         summary["unclassified_findings"] = known_summary["unclassified"]
+    else:
+        summary["unclassified_findings"] = len(failures)
     if recovery_state_search_batch:
         summary["recovery_state_search"] = dict(recovery_state_search_summary)
         summary["campaign_integrity"]["batch_requests"] = (
@@ -3386,6 +3409,36 @@ def summarize_runtime_sweep(
             summary["campaign_integrity"]["complete"] = False
             summary["campaign_integrity"]["zero_point_fault_kinds"] = zero_point_kinds
 
+    if profile is not None and bool(
+        getattr(
+            getattr(profile, "fault_sweep", None),
+            "require_evaluated_points_per_kind",
+            False,
+        )
+    ):
+        requested_eval_kinds = requested_point_kinds_for_profile(profile)["kinds"]
+        zero_evaluated_kinds = [
+            kind
+            for kind in requested_eval_kinds
+            if int(
+                (summary["point_counts"]["kinds"].get(kind) or {}).get("evaluated", 0)
+                or 0
+            )
+            == 0
+        ]
+        if zero_evaluated_kinds:
+            summary["zero_evaluated_fault_kinds"] = zero_evaluated_kinds
+            summary["zero_evaluated_fault_kind_error"] = (
+                "requested fault kind(s) had zero evaluated points: {}".format(
+                    ", ".join(zero_evaluated_kinds)
+                )
+            )
+            summary["campaign_complete"] = False
+            summary["campaign_integrity"]["complete"] = False
+            summary["campaign_integrity"]["zero_evaluated_fault_kinds"] = (
+                zero_evaluated_kinds
+            )
+
     configured_modes = list(summary["point_counts"].get("configured_modes") or [])
     if configured_modes and profile is not None:
         requested_kinds = requested_point_kinds_for_profile(profile)["kinds"]
@@ -3597,6 +3650,9 @@ def _campaign_integrity_gate_reason(
     zero_kind_error = sweep_summary.get("zero_point_fault_kind_error")
     if isinstance(zero_kind_error, str) and zero_kind_error.strip():
         return zero_kind_error.strip()
+    zero_eval_error = sweep_summary.get("zero_evaluated_fault_kind_error")
+    if isinstance(zero_eval_error, str) and zero_eval_error.strip():
+        return zero_eval_error.strip()
     per_mode_error = sweep_summary.get("per_mode_coverage_error")
     if isinstance(per_mode_error, str) and per_mode_error.strip():
         return per_mode_error.strip()

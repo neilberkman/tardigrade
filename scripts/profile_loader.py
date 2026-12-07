@@ -3109,6 +3109,7 @@ class FaultSweepConfig:
         "torn_word_overrides",
         "include_erase_fault_points",
         "require_planned_points_per_kind",
+        "require_evaluated_points_per_kind",
         "require_judged_points_per_mode",
         "points",
         "trace_replay_cross_check_every",
@@ -3189,6 +3190,7 @@ class FaultSweepConfig:
         torn_word_overrides: Any = None,
         include_erase_fault_points: bool = False,
         require_planned_points_per_kind: bool = False,
+        require_evaluated_points_per_kind: bool = False,
         require_judged_points_per_mode: bool = False,
         points: Optional[List[Tuple[int, str]]] = None,
         trace_replay_cross_check_every: int = 100,
@@ -3569,6 +3571,7 @@ class FaultSweepConfig:
             )
         self.include_erase_fault_points = bool(include_erase_fault_points)
         self.require_planned_points_per_kind = bool(require_planned_points_per_kind)
+        self.require_evaluated_points_per_kind = bool(require_evaluated_points_per_kind)
         self.require_judged_points_per_mode = bool(require_judged_points_per_mode)
         self.points = list(points) if points is not None else None
         if self.points and any(ft in ("interrupted_erase", "multi_sector_atomicity", "e", "a") for _, ft in self.points):
@@ -8289,6 +8292,10 @@ def _parse_fault_sweep(
         require_planned_points_per_kind=_parse_bool(
             raw.get("require_planned_points_per_kind", False),
             "fault_sweep.require_planned_points_per_kind",
+        ),
+        require_evaluated_points_per_kind=_parse_bool(
+            raw.get("require_evaluated_points_per_kind", False),
+            "fault_sweep.require_evaluated_points_per_kind",
         ),
         require_judged_points_per_mode=_parse_bool(
             raw.get("require_judged_points_per_mode", False),
@@ -13794,6 +13801,7 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "torn_word_overrides",
         "include_erase_fault_points",
         "require_planned_points_per_kind",
+        "require_evaluated_points_per_kind",
         "require_judged_points_per_mode",
         "points",
         "trace_replay_cross_check_every",

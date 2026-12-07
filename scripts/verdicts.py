@@ -41,3 +41,47 @@ def is_pass_verdict(value: Any) -> bool:
     if not isinstance(value, str):
         return False
     return _PASS_VERDICT.fullmatch(value.strip(" ")) is not None
+
+
+def verdict_summary_fields(
+    verdict: Any,
+    *,
+    sweep_summary: Any = None,
+    warnings_present: Any = None,
+) -> dict:
+    """Return structured ``verdict_status`` and ``has_warnings`` fields."""
+    text = str(verdict or "").strip()
+    upper = text.upper()
+    has_warnings = bool(warnings_present) or ("WARNING" in upper)
+    has_infra_error = False
+    if isinstance(sweep_summary, dict):
+        if int(sweep_summary.get("timeout_points", 0) or 0) > 0:
+            has_warnings = True
+        rf = sweep_summary.get("read_fault")
+        if isinstance(rf, dict) and rf.get("warning"):
+            has_warnings = True
+        for key in (
+            "infrastructure_error_points",
+            "control_infrastructure_error_points",
+            "runner_error_points",
+            "protocol_error_points",
+        ):
+            if int(sweep_summary.get(key, 0) or 0) > 0:
+                has_infra_error = True
+
+    if is_pass_verdict(text):
+        status = "pass"
+    elif (
+        upper.startswith(("ERROR", "INCONCLUSIVE", "INFRASTRUCTURE"))
+        or "INFRASTRUCTURE ERROR" in upper
+        or "RUNNER ERROR" in upper
+        or "RUNNER PROTOCOL" in upper
+        or (has_infra_error and not upper.startswith("PASS"))
+    ):
+        status = "error"
+    else:
+        status = "fail"
+    return {
+        "verdict_status": status,
+        "has_warnings": bool(has_warnings),
+    }

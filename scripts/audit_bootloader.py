@@ -82,6 +82,7 @@ from chain_corpus import (
     corpus_policy_failure,
     corpus_summary,
     corpus_text,
+    count_approximate_records,
     delta_payload_sha256,
     load_corpus,
     make_delta,
@@ -2945,9 +2946,9 @@ def _search_corpus_records(rows):
         if isinstance(summary, dict) and isinstance(summary.get("corpus"), dict):
             return summary["corpus"], summary.get("checkpoint")
     return {
-        "entries_available": 0, "entries_replayed": 0, "entries_not_found": 0,
-        "entries_deferred": 0, "replay_boots": 0, "exploration_boots": 0,
-        "replay_elapsed_s": 0.0,
+        "entries_available": 0, "entries_replayed": 0, "entries_approximate": 0,
+        "entries_not_found": 0, "entries_deferred": 0, "replay_boots": 0,
+        "exploration_boots": 0, "replay_elapsed_s": 0.0,
     }, None
 
 
@@ -2966,6 +2967,10 @@ def _finish_chain_corpus(context, profile, rows):
     # that intentionally did not replay it.
     budget["configured"] = True
     budget["entries_available"] = len(base.get("entries") or ())
+    entries_approximate = count_approximate_records(records)
+    budget["entries_approximate"] = entries_approximate
+    entries_not_found = int(budget.get("entries_not_found", 0) or 0)
+    budget["entries_not_found"] = entries_not_found
     budget["replayed_here"] = bool(
         search.shard_count <= 1
         or config.replay_shard == "all"
@@ -2984,9 +2989,13 @@ def _finish_chain_corpus(context, profile, rows):
     rejected_update = None
     if search.plan_only:
         summary = corpus_summary(base["entries"])
-        summary["not_found"] = budget["entries_not_found"]
+        summary["not_found"] = entries_not_found
+        summary["entries_not_found"] = entries_not_found
+        summary["entries_approximate"] = entries_approximate
         return {
             **budget,
+            "entries_approximate": entries_approximate,
+            "entries_not_found": entries_not_found,
             "file": context["path"].name,
             "plan_only": True,
             "policy": policy,
@@ -3094,11 +3103,20 @@ def _finish_chain_corpus(context, profile, rows):
                 if entry.get("id")
             },
         }
+        report["entries_approximate"] = entries_approximate
+        report["entries_not_found"] = entries_not_found
+        summary["entries_approximate"] = entries_approximate
+        summary["entries_not_found"] = entries_not_found
         if refusal:
             report["refused"] = structured_refusals or refusal
         if policy_error:
             report["policy_failure"] = policy_error
             report["rejected_update"] = rejected_update
+    report["entries_approximate"] = entries_approximate
+    report["entries_not_found"] = entries_not_found
+    if isinstance(report.get("summary"), dict):
+        report["summary"]["entries_approximate"] = entries_approximate
+        report["summary"]["entries_not_found"] = entries_not_found
     details_by_id = {item["entry_id"]: item for item in summary["entries"]}
     for row in rows:
         replay = row.get("corpus_replay")
@@ -4801,6 +4819,9 @@ def _main_single() -> int:
                         ],
                         "require_judged_points_per_mode": bool(
                             profile.fault_sweep.require_judged_points_per_mode
+                        ),
+                        "require_evaluated_points_per_kind": bool(
+                            profile.fault_sweep.require_evaluated_points_per_kind
                         ),
                         "not_requested_expected_points": list(
                             not_requested_expected_points
