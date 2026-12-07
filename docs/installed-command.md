@@ -76,14 +76,34 @@ tardigrade demo --output-dir results/demo
 `audit` runs the profile-driven audit runtime (`scripts/audit_bootloader.py`,
 `scripts/run_runtime_fault_sweep.py`, `tests/ota_fault_point.robot` and the
 packaged platforms, peripherals and target probes/invariants). It accepts the
-same flags as `scripts/audit_bootloader.py` (such as `--quick`, `--workers`,
-`--fault-start` and `--fault-end`), plus an optional `--timeout` wall-clock
-budget in seconds. `init --control` runs the same clean-control path on the
-generated starter profile and writes `<output>.control.json`.
+same flags as `scripts/audit_bootloader.py` — including `--quick`,
+`--workers N` (or `--workers=profile` / `--workers=auto` to defer to the
+profile's configured workers), `--point-budget-s` (per-point wall-clock limit
+enforced inside batch runners), `--progress-stall-timeout-s` (no-progress
+timeout in seconds, `<= 0` to disable), `--fault-start` / `--fault-end`,
+`--torn-word-mode`, `--shard-count` / `--shard-index`, `--replay-only`,
+`--plan-only`, `--explain-multi-fault-plan`, `--no-control`,
+`--no-assert-control-boots`, `--corpus`, `--corpus-output`, `--robot-suite`,
+`--renode-remote-server-dir`, and `--repo-root` — plus an
+optional `--timeout` wall-clock budget in seconds. Flag parsers set
+`allow_abbrev=False` so misspelled or abbreviated flags fail cleanly instead of
+matching unrelated options. `init --control` runs the same clean-control path on
+the generated starter profile and writes `<output>.control.json`.
+
+`tardigrade report` renders HTML, JUnit XML, SARIF, or a compact
+`--markdown-summary` digest (using the report's structured `summary.verdict_status`,
+`summary.has_warnings`, and `summary.unclassified_findings` fields, with optional
+`--fail-on-error` to exit non-zero when any report failed), and
+automatically resolves a profile's `symbols_elf` (or `firmware_elf`) for symbol
+annotation. See [Performance and speed tuning](performance-tuning.md) for tuning
+wall-clock runtime across sweeps and recovery state searches.
 
 Recovery state searches can replay and update a persistent chain corpus with
-`--corpus`. See [Recovery chain corpus](chain-corpus.md) for profile policy,
-shard merge, entry classifications, and nightly operation.
+`--corpus` (and `--corpus-output` to write updated corpora or shard deltas
+without mutating a read-only base file). See [Recovery chain corpus](chain-corpus.md)
+for profile policy, shard publication (`tardigrade corpus publish-shard`,
+supporting `--exploration-only` and `--ignore-replay-policy`), entry
+classifications, and nightly operation.
 
 `demo` runs the broken-versus-recovering power-loss demo directly from the
 installed package without requiring a checkout. The existing `./demo --docker`
@@ -99,8 +119,10 @@ Renode (flash or MRAM bytes, uncorrectable or torn-word marks, and peripheral
 state), verifies that the restored state matches any recorded state identity,
 pre-recovery snapshot, checkpoint chunks, and failure-explanation byte ranges or
 ECC marks, starts Renode's GDB server on `--port` (default `3333`), prints the
-exact `gdb` command with the profile's ELF and port, and keeps Renode running
-until the debugger detaches or `--timeout` expires.
+exact `gdb` command with the profile's ELF (automatically loading `symbols_elf`
+or `firmware_elf` when declared separately from `bootloader.elf`, and using
+`--gdb` if you want to override the GDB executable) and port, and
+keeps Renode running until the debugger detaches or `--timeout` expires.
 
 ### GDB port
 
@@ -180,7 +202,8 @@ Without the selected trigger the bootloader finds no pending update, performs
 no write, and the replay ends with `cut 1 (w[N]) was not injected during
 replay`.
 
-Choose where execution pauses before GDB attaches with `--stop-at`:
+Choose where execution pauses before GDB attaches with `--stop-at` (aliases
+`--at`, `--stop`):
 
 - `recovery-reset` (default): replay every cut in the point or chain, restore
   the resulting persistent state, and stop at the recovery reset vector before
@@ -329,9 +352,11 @@ cd repro-mram
 ./run.sh
 ```
 
-The exporter accepts Renode 1.17.1 records. Run a fresh audit before
-exporting a finding recorded with an earlier release. Use `--archive` or
-an archive output name to export an archive.
+The exporter accepts Renode 1.17.1 records by default and records source Renode
+version metadata in the bundle. Pass `--allow-renode-version <version>` when
+explicitly exporting a finding captured on another validated Renode release;
+otherwise run a fresh audit before exporting a finding recorded with an earlier
+release. Use `--archive` or an archive output name to export an archive.
 
 Each bundle contains:
 

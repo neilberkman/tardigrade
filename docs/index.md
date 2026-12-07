@@ -10,6 +10,7 @@
 - [Failure explanations](failure-explanations.md)
 - [Verdict bisect](verdict-bisect.md)
 - [Power-loss bug benchmark](powerloss-benchmark.md)
+- [Performance and speed tuning](performance-tuning.md)
 - [Performance measurement and budgets](performance-budgets.md)
 - [Audit reports for CI](report-formats.md)
 - [GitHub Action](github-action.md)

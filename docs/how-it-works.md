@@ -222,14 +222,16 @@ In `execute` mode, Phase 2 performs a full CPU recovery boot from faulted NVM:
 
 ## Performance
 
+- **Persistent emulator sessions** -- execute-mode audits automatically reuse one warm Renode process across calibration, clean control, and chunked fault batches (or as Worker 0 alongside peers in concurrent `state_search`)
 - **Trace replay** -- recorded prefixes replace repeated Phase 1 emulation where supported
 - **Cached flash restore** -- single `WriteBytes` per fault point instead of per-page erase+load
 - **Hash bypass** -- patches out crypto validation on faulted sweep runs via `sweep_hash_bypass_symbols`
-- **Parallel workers** -- `--workers N` distributes fault points across N Renode instances
+- **Parallel workers** -- `--workers N` (or `state_search.workers` / `fault_sweep.workers`) distributes ordinary fault points across N Renode instances with round-robin interleaving, or runs concurrent recovery state search with deterministic serial commit order
+- **Read-set reuse and snapshot starts** -- `state_search.read_set_reuse` caches recovery outcomes across states that agree on every read persistent byte; `state_search.snapshot_start` restores a verified snapshot captured right before the first persistent read
+- **Early-stop hooks and follow-up pruning** -- `fault_handler_early_stop`, `stimulus_early_stop` (with response deadlines), and `skip_followup_on_terminal_fault` cut wasted idle slices
 - **Heuristic pruning** -- address-aware tiers reduce routine point sets by a target-dependent amount
-- **Interleaved distribution** -- round-robin assignment balances load across workers
 
-Campaign time varies substantially with target, fault types, recovery cycles, and worker count; the bundled power-loss profiles are reference points, not a general runtime guarantee.
+See [Performance and speed tuning](performance-tuning.md) for a diagnostic bottleneck guide and [Performance measurement and budgets](performance-budgets.md) for `tardigrade perf` instrumentation and CI budgets. Campaign time varies substantially with target, fault types, recovery cycles, and worker count; the bundled power-loss profiles are reference points, not a general runtime guarantee.
 
 ## Profile-driven architecture
 

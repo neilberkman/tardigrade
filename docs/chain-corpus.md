@@ -36,11 +36,15 @@ fault_sweep:
 ```
 
 `path` follows the [profile input path rules](writing-profiles.md#profile-inheritance).
-The command-line override resolves relative to the current working directory:
+Set `corpus.output_path` (or pass `--corpus-output` on the CLI) when `path`
+should remain read-only: updated corpora, shard deltas, and rejected updates
+write to the output location while leaving the input corpus untouched.
+The command-line overrides resolve relative to the current working directory:
 
 ```sh
 tardigrade audit --profile profiles/nightly.yaml \
   --corpus results/recovery-chains.yaml \
+  --corpus-output results/recovery-chains.updated.yaml \
   --output results/nightly.json
 ```
 
@@ -114,7 +118,12 @@ fault_sweep:
 chain, including later cuts, but does not explore the first-cut frontier or add
 discovery entries. It is unsharded and cannot be combined with `plan_only`.
 The entry-count replay cap is ignored so every active entry is selected; a
-configured replay wall-time limit can still defer unfinished entries. The
+configured replay wall-time limit can still defer unfinished entries, and
+`corpus.error_on_deferred` defaults to `true` under `replay_only` (refusing
+`plan_requires_recovery_trace` and incomplete statuses unless explicitly set
+`false`). Under `plan_only` or `replay_only`, exploration-only determinism
+preflight boots are never run even when the base profile sets
+`read_set_reuse`, `workers`, or `recovery_coverage`. The
 report uses `stopped_reason: replay_complete`, records ordinary replay outcomes
 and classifications, and reports zero `exploration_boots`. It does not satisfy
 the opt-in complete-search gate.
@@ -134,7 +143,14 @@ refresh; `--force` remains available with an auditable reason.
 
 ## Outcomes and policy
 
-The corpus keeps an outcome signature rather than raw memory bytes. A signature includes the outcome, fault class, finding codes, and failed check or invariant names that the run supplied. Replay classification is:
+The corpus keeps an outcome signature rather than raw memory bytes. A signature
+includes the outcome, fault class, finding codes, failed check or invariant
+names, and the sorted, value-free `affected_paths` set extracted from invariant
+violations, semantic assertion failures, and fault evidence (so an expanding
+failure scope classifies as `fails_differently` and triggers
+`error_on_different_failure`). `summary.chain_corpus` also exposes canonical
+`entries_approximate` and `entries_not_found` counts (enforced under
+`--require-complete-state-search`). Replay classification is:
 
 | Classification | Meaning |
 | --- | --- |
@@ -283,6 +299,12 @@ the corpus output is replaced, so a summary failure cannot modify the corpus. Th
 command also requires the selected replay shard's delta; `replay_shard: all`
 requires a delta from every configured shard. A missing delta is refused and
 names the missing shard.
+
+`tardigrade corpus publish-shard` publishes a single shard's delta (supporting
+both replay shards and exploration-only shards), verifying that the
+`.shard-N.delta.yaml` filename matches `provenance.shard_index`, distinguishing
+`summary.discoveries` from `summary.rekeyed` and `added`, and removing any stale
+`.rejected.yaml` file on a clean write.
 
 `corpus merge` requires completed audit provenance in every mode. Pending,
 failed, malformed, tampered, and legacy deltas are refused before any output

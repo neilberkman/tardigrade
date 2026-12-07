@@ -1,0 +1,401 @@
+# Performance and speed tuning
+
+Tardigrade's default settings prioritize soundness and fail-closed evidence over
+raw wall-clock speed. Several major optimizations run automatically, and every
+opt-in acceleration knob either preserves byte-identical outcomes or verifies
+itself against unaccelerated cold runs and fails closed on any disagreement.
+
+Use this guide to see what runs automatically, diagnose where your campaign
+spends time, and choose the right speedup knobs without weakening coverage.
+
+---
+
+## What runs automatically
+
+Every execute-mode audit already enables these optimizations with no profile
+changes:
+
+- **Persistent emulator sessions (`PersistentAuditSession`)** — Calibration,
+  clean control (with hash bypass disabled), and chunked fault batches share a
+  single warm Renode process instead of paying cold startup and C# peripheral
+  compilation on every phase or chunk. For multi-worker `state_search`
+  campaigns, the warm session becomes Worker 0 alongside `N - 1` peer workers;
+  for parallel ordinary sweeps, it reuses one process across calibration and
+  clean control and closes before parallel workers spawn. Set
+  `TARDIGRADE_DISABLE_SESSION_REUSE=1` to force separate processes when
+  troubleshooting.
+- **Native trace replay (`TraceReplayEngine`)** — For supported flash/MRAM
+  backends, single-cut sweeps reconstruct pre-cut flash state directly from the
+  calibration trace instead of re-emulating Phase 1 up to every write index.
+  Pass `--no-trace-replay` to force full live Phase 1 emulation.
+- **Cached flash restore** — Baseline flash is snapshotted once and restored
+  with a single bulk `WriteBytes` call instead of per-page erases and image
+  reloads.
+- **Round-robin worker interleaving** — On parallel ordinary sweeps
+  (`--workers N`), fault points are interleaved across workers so slow
+  high-index points are balanced evenly.
+- **Range-scoped stack-context capture** — During `state_search` recovery boots
+  with `address_ranges` configured, flash controllers skip 256-byte SRAM stack
+  snapshots (`call_context`) for writes and erases outside `address_ranges`
+  while preserving `pc`, offset, width, value, and timestamps. In-range
+  candidate cuts and faulted operations retain full stack contexts, slashing
+  trace capture overhead, checkpoint size, and worker IPC traffic.
+- **Lazy, pipelined live cross-checks** — Passing `state_search` live
+  cross-checks defer trace serialization and comparison until a mismatch is
+  actually detected, keep persistent flash shadows across WEN windows on
+  `NRF52NVMC`, and on multi-worker runs (`--workers N`) pipeline live
+  cross-checks asynchronously across all `N` workers alongside frontier boots
+  (draining and verifying every cross-check before checkpoints or final results
+  are emitted, failing closed on any disagreement).
+- **Automatic transient artifact cleanup** — Extracted `.dotnet_bundle` and
+  `.tmp` directories are removed automatically after each sweep.
+
+---
+
+## Step 1: Measure where time actually goes
+
+Before turning knobs, inspect an existing report with `tardigrade perf analyze`
+(see [Performance measurement and budgets](performance-budgets.md)):
+
+```sh
+tardigrade perf analyze \
+  --audit-report results/my-campaign/report.json \
+  --output results/my-campaign/perf.json
+```
+
+Look at two blocks in `perf.json`:
+
+1. **`audit.campaign_wall_time_breakdown.phases_s`** — Splits total wall time
+   into `calibration_s`, `control_s`, `determinism_preflight_s`,
+   `corpus_replay_s`, `exploration_s`, `live_cross_checks_s`,
+   `checkpoint_writes_s`, `snapshot_capture_s`, `snapshot_verification_s`, and
+   `report_and_other_s`.
+2. **`audit.boot_time_breakdown.steady_state.shares`** — Splits steady-state
+   per-boot time into six mutually exclusive components:
+   - `emulator_start_and_load_s`
+   - `pre_first_persistent_read_s`
+   - `cut_boot_s`
+   - `followup_boots_s`
+   - `state_probe_s`
+   - `harness_and_stimulus_waits_s`
+
+### Bottleneck-to-knob decision table
+
+| Where time is spent | What to enable / tune | Notes & guardrails |
+|---|---|---|
+| High `calibration_s` across repeated runs | `--reuse-calibration <path>` + `fault_sweep.calibration_stop` / `fault_sweep.calibration_time_slice` | Cache key hashes ELF, images, platform, peripherals, and runtime code. Pin `--reuse-calibration-sha256` in shared CI. |
+| High `pre_first_persistent_read_s` (>15% of boot time) | `state_search.snapshot_start: true` | Captures a snapshot right before the first persistent read; self-verifies against cold boots every `verify_every` boots. Skip when early boot is only a few milliseconds (verification overhead can exceed savings). |
+| High `cut_boot_s` across many `state_search` states | `state_search.workers` / `--workers N` and `state_search.read_set_reuse: true` | Concurrent workers scale linearly on multi-core hosts with byte-identical commit order. `read_set_reuse` skips boots whose read set is unchanged. |
+| High `cut_boot_s` spent inside SHA-256 / signature checks | `fault_sweep.sweep_hash_bypass_symbols` | Applies only to faulted runs (never calibration or control). Automatically disabled when `instruction_skip` is active. |
+| High `followup_boots_s` (`boot_cycles > 1`) | `fault_sweep.skip_followup_on_terminal_fault: true` and `snapshot_start.followup_cycles: true` | Only enable `skip_followup_on_terminal_fault` when cycle 1 cannot recover from a cycle-0 terminal fault. |
+| High `harness_and_stimulus_waits_s` | `fault_sweep.stimulus_early_stop`, `fault_sweep.fault_handler_early_stop: true`, `fault_sweep.setup_once_per_machine: true` | Stops recovery boots as soon as stimulus exchanges finish or the CPU enters a fault handler instead of waiting for `run_duration`. |
+| Slow tail / hung fault points | `--point-budget-s`, `fault_sweep.phase2_wall_timeout_s`, `fault_sweep.progress_stall_timeout_s`, `fault_sweep.max_step_limit` | Bounds worst-case point runtime cleanly without killing the entire batch or losing earlier point results. |
+| Large state space exceeding single-runner budget | `state_search.address_ranges`, `state_search.first_cuts`, `state_search.order`, `--shard-count` / `--shard-index`, `state_search.corpus` | Narrow to mutable persistent regions, prioritize high-value cuts, or fan out shards across CI runners and merge with `tardigrade merge-state-search`. |
+| Many profiles in a self-test suite | `python3 scripts/self_test.py --jobs N` | Runs independent profiles concurrently while respecting manifest runtime estimates. |
+
+---
+
+## Parallelism (`--workers`, `state_search.workers`, `--jobs`)
+
+### Single-host parallel workers
+
+Both ordinary sweeps and recovery state searches scale across CPU cores via
+`--workers N` (1–64) or profile defaults:
+
+```yaml
+fault_sweep:
+  workers: 4 # optional default for ordinary sweeps
+  phase2_fault:
+    enabled: true
+    state_search:
+      enabled: true
+      workers: 4 # default worker count for recovery state search
+```
+
+CLI precedence:
+
+- Omitting `--workers` (or passing `--workers profile` or `--workers auto`)
+  defers to `state_search.workers` (for state searches) or `fault_sweep.workers`
+  (for ordinary sweeps), defaulting to `1`.
+- Passing an explicit integer `--workers N` overrides the profile (including
+  `--workers 1` to force serial execution).
+- For `state_search`, one authoritative host coordinator dispatches frontier
+  states across `N` persistent Renode workers (reusing the calibration/control
+  session as Worker 0) and commits outcomes strictly in canonical serial order.
+  Report rows, read-set reuse decisions, shard partitions, and corpus deltas
+  match `workers: 1` byte-for-byte.
+- **Avoid oversubscription on small searches:** Each extra Renode worker pays
+  one startup cost (~10–15 s in Docker). For tiny searches that boot fewer than
+  ~10 states, `workers: 1` is usually faster than spawning multiple containers;
+  for medium and large searches (30+ states), `workers: 2`–`4` delivers large
+  wall-clock wins. Keep `workers <= host_cores` to avoid CPU contention.
+
+### Parallel profile execution (`self_test.py --jobs`)
+
+When running multiple profiles through `scripts/self_test.py`, pass `--jobs N`:
+
+```sh
+python3 scripts/self_test.py --quick --jobs 2
+```
+
+Each profile runs in its own isolated temporary work directory and reports its
+results deterministically.
+
+---
+
+## Read-set outcome reuse (`state_search.read_set_reuse`)
+
+When a power cut corrupts or alters persistent bytes that the recovery boot
+never reads, the recovery outcome and final persistent-state delta are identical
+to a previously booted state that agreed on every read byte. Enabling
+`read_set_reuse` records each booted state's persistent-memory read set and
+reuses outcomes across read-equivalent states:
+
+```yaml
+fault_sweep:
+  phase2_fault:
+    enabled: true
+    state_search:
+      enabled: true
+      read_set_reuse:
+        enabled: true
+        verify_every: 10 # cold-verify 1st hit and every 10th hit thereafter
+        max_entries: 4096
+```
+
+Shorthand `read_set_reuse: true` uses the defaults (`verify_every: 10`,
+`max_entries: 4096`).
+
+Key safety guarantees and prerequisites:
+
+- **Determinism preflight:** Omitting `determinism_preflight` automatically
+  runs 1 preflight sample when `read_set_reuse` is enabled. Explicitly setting
+  `determinism_preflight: 0` alongside `read_set_reuse: true` is rejected at
+  profile load.
+- **Complete read observability:** Only activates when every persistent read
+  path is observed by the emulator (`NVMemory`, non-XIP `MappedMRAMTracker`,
+  standalone `SPINORFlash`, `I2CEEPROM`, `CFIFlash`, or custom
+  `extra_peripherals` implementing `PersistentReadSetTracker`). If the platform
+  has unobserved mapped flash reads, DMA bus masters, or secondary untracked
+  persistent peripherals (such as an unused `I2CEEPROM` or `OTPMemory` on the
+  same platform), Tardigrade refuses reuse and records the exact cause under
+  `recovery_state_search.read_set_reuse.refused_reason` rather than risking a
+  false hit.
+- **XIP-from-NVM targets:** Declare mutable regions under
+  `memory.persistent_ranges` (disjoint from executable code) so code fetches
+  outside persistent data do not trip `mapped_memory_xip_unobserved`; the
+  immutable complement is verified by SHA-256 digest per state.
+- **Deeper cuts stay exact:** Reused states still expand depth `< max_cuts`
+  children from their own actual persistent bytes so unread differences are
+  preserved if a deeper cut later reads them.
+- **Self-checking:** Every `verify_every` hits (starting with the first) is
+  re-booted live and compared across outcome, slot, fault class, follow-up
+  cycles, probe output, recovery operations, and exact final persistent state;
+  any mismatch fails closed with `recovery_state_read_set_mismatch`.
+
+See [Read-set outcome reuse](writing-profiles.md#read-set-outcome-reuse-read_set_reuse)
+for full field details.
+
+---
+
+## Snapshot-before-first-persistent-read starts (`state_search.snapshot_start`)
+
+If `boot_time_breakdown` shows significant `pre_first_persistent_read_s` (for
+example, slow ROM boot, clock PLL stabilization, or peripheral initialization
+before the first NVM read), enable `snapshot_start`:
+
+```yaml
+fault_sweep:
+  phase2_fault:
+    enabled: true
+    state_search:
+      enabled: true
+      snapshot_start:
+        enabled: true
+        verify_every: 10
+        followup_cycles: true # also accelerate warm-reset follow-up boots
+        # address: "0x10000308" # optional explicit PC or ELF symbol
+```
+
+Shorthand `snapshot_start: true` enables cycle-0 and follow-up snapshot starts
+with automatic first-read discovery and `verify_every: 10`.
+
+When to enable vs skip:
+
+- **Enable** when `pre_first_persistent_read_s` is a meaningful fraction of
+  boot time and the platform exposes `ReadObserver` with no secondary untracked
+  persistent peripherals or DMA bus masters.
+- **Skip** when `pre_first_persistent_read_s` is tiny (< ~50 ms per boot): in
+  that case, snapshot save/load serialization plus periodic cold verification
+  boots (`snapshot_capture_s` + `snapshot_verification_s` in
+  `tardigrade perf analyze`) can outweigh the saved ROM prefix.
+- **Fail-closed fallback:** The first snapshot-started boot and every
+  `verify_every` boots thereafter are cross-checked against a cold boot. Any
+  disagreement immediately uses the cold result and switches the rest of the
+  session to cold boots (`fallback_to_cold: true`).
+
+See [Snapshot-before-first-persistent-read boot starts](writing-profiles.md#snapshot-before-first-persistent-read-boot-starts-snapshot_start)
+for safety-gate details.
+
+---
+
+## Hash bypass on faulted runs (`sweep_hash_bypass_symbols`)
+
+Cryptographic hash and signature verification (SHA-256, ECDSA, RSA) often
+dominates emulated CPU cycles during recovery boots. When auditing power-loss
+durability rather than signature-check integrity, list the validation function
+symbols under `fault_sweep.sweep_hash_bypass_symbols`:
+
+```yaml
+fault_sweep:
+  sweep_hash_bypass_symbols:
+    - bootutil_img_validate
+```
+
+- Tardigrade patches those symbols (`movs r0, #0; bx lr` on ARM Thumb) **only**
+  on faulted sweep runs; calibration and clean control always execute with full
+  unmodified cryptographic validation.
+- Pass `--no-hash-bypass` to keep full crypto checks on every fault point.
+- Automatically disabled when `instruction_skip` is in `fault_types` (since
+  instruction-skip campaigns specifically test whether verification can be
+  bypassed).
+
+---
+
+## Early-stop hooks and follow-up pruning
+
+When recovery boots sit in an idle loop or fault handler waiting for
+`run_duration` to expire, early-stop hooks cut each boot from seconds to
+milliseconds:
+
+### `fault_handler_early_stop`
+
+```yaml
+fault_sweep:
+  fault_handler_early_stop: true
+```
+
+Immediately ends a boot slice when the CPU enters HardFault / MemManage /
+BusFault / UsageFault or locks up, instead of spinning until `run_duration` or
+`progress_stall_timeout_s`.
+
+### `stimulus_early_stop`
+
+For firmware driven by host UART/bus stimulus exchanges, stop the boot as soon
+as all queued stimulus frames finish and configured success checks hold:
+
+```yaml
+fault_sweep:
+  stimulus_early_stop:
+    enabled: true
+    response_timeout_s: 0.5 # optional emulated-time deadline for unanswered replies
+```
+
+- When a frame awaits a `response_predicate` and firmware stalls or never
+  replies, `response_timeout_s` (bounded below the boot's slice budget by
+  default when omitted) expires the overdue exchange cleanly, records a
+  structured `status: "response_timeout"` event, cancels dependent
+  `handoff: "response"` frames, and releases the boot for normal classification
+  and invariant checks (including `stimulus_completion`).
+- Dynamic callable frames that return `None` (or empty bytes with
+  `skip_empty=True`) skip delivery cleanly without leaving a dangling response
+  wait.
+- Standalone reproducer bundles exported via `tardigrade export-repro` mirror
+  the exact same `stimulus_early_stop` and `response_timeout_s` semantics.
+
+### `skip_followup_on_terminal_fault`
+
+For multi-cycle campaigns (`boot_cycles > 1`), skip remaining follow-up cycles
+whenever a cycle already hit a terminal fault (`hard_fault`, `bus_fault`,
+`lockup`, `timeout`, `no_boot`):
+
+```yaml
+fault_sweep:
+  boot_cycles: 3
+  skip_followup_on_terminal_fault: true
+```
+
+**Important:** Only enable this when a subsequent power cycle cannot recover
+from a cycle-0 terminal fault. Do **not** enable it on campaigns that
+intentionally inject a cycle-0 error (such as `rc_injection`) to verify that
+cycle 1 recovers cleanly.
+
+Note also that unresolved follow-up cycle timeouts fail closed by default
+(`error_kind: "followup_timeout"`), unless explicitly opted in via
+`expect.allow_followup_timeout: true` or `fault_sweep.allow_followup_timeout: true`.
+
+---
+
+## Calibration caching and bounded calibration
+
+### Reuse calibration across runs (`--reuse-calibration`)
+
+When iterating on invariants, probes, or fault subsets without changing
+firmware or platform assets:
+
+```sh
+# First run creates the cache
+tardigrade audit --profile profiles/my_target.yaml \
+  --reuse-calibration /tmp/my_target.cal.json \
+  --output results/run1.json
+
+# Subsequent local runs reuse the cached write/erase traces
+tardigrade audit --profile profiles/my_target.yaml \
+  --reuse-calibration /tmp/my_target.cal.json \
+  --trust-unsigned-calibration-cache \
+  --output results/run2.json
+```
+
+In shared CI, replace `--trust-unsigned-calibration-cache` with
+`--reuse-calibration-sha256 "$TRUSTED_CACHE_SHA256"`. See
+[Calibration caching](writing-profiles.md#calibration-caching) for cache key
+coverage and trust rules.
+
+### Bound calibration (`calibration_stop` and `calibration_time_slice`)
+
+If firmware runs forever in an idle loop after completing an update, declare
+`fault_sweep.calibration_stop` (`symbol`, `address`, and/or
+`success_criteria: true`) so calibration ends immediately once the persistence
+operation finishes instead of running the full `run_duration`. Set
+`fault_sweep.calibration_time_slice` explicitly when you need finer or coarser
+phase-1 polling than the 1.0 s default.
+
+---
+
+## Per-point budgets, setup reuse, and search scoping
+
+- **Per-point wall budget (`--point-budget-s` / `OTA_RENODE_POINT_TIMEOUT_S`)**:
+  Caps wall-clock time per fault point inside batch runners so one pathologically
+  slow or hung point records `wall_timeout` cleanly without blowing the entire
+  batch budget or forcing recursive bisection across healthy neighbors.
+- **Once-per-boot-tree setup (`fault_sweep.setup_once_per_machine: true`)**:
+  Runs expensive `setup_script` initialization once per emulated machine boot
+  tree instead of repeating on every warm reset.
+- **Scoped state search (`state_search.address_ranges`, `first_cuts`, `order`)**:
+  - When `state_search.address_ranges` is omitted and `memory.persistent_ranges`
+    is set, Tardigrade automatically derives `address_ranges` from
+    `memory.persistent_ranges`.
+  - Use `first_cuts.mode: quick` (or `distinct_states` / `keys`) and
+    `order: best_first`, `write_site`, or `coverage_guided` (with
+    `max_boots_without_new_coverage`) to focus exploration budgets on unique
+    recovery paths.
+  - Use `state_search.corpus` with `--replay-only` (and `--corpus-output` to
+    keep committed corpora read-only) for fast PR regression gates, reserving
+    full exploration and sharding (`--shard-count N --shard-index K`) for
+    nightly runs.
+- **Quick smoke sweeps (`--quick`, `quick_use_heuristic`, `max_heuristic_points`)**:
+  `--quick` tests first/middle/last points per fault family; set
+  `fault_sweep.quick_use_heuristic: true` with `max_heuristic_points` to test a
+  bounded heuristic sample instead.
+
+---
+
+## Guarding against accidental coverage regressions
+
+Never accept a speedup without confirming the same logical work ran. Pair your
+tuned profile with a JSON performance budget checked by `tardigrade perf check`
+that locks exact point counts, boot counts, `state_search.complete`, and
+`boot_time_breakdown.accounting.all_states_within_tolerance: true` alongside
+your wall-time and steady-state latency limits. See
+[Performance measurement and budgets](performance-budgets.md) for the complete
+budget schema and CI examples.
