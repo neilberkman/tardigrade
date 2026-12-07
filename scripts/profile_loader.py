@@ -13540,6 +13540,8 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                     "expected_delta_len",
                     "expected_delta",
                     "expected_cycle_deltas",
+                    "compare_fields",
+                    "ignore_fields",
                 }
             )
             if unknown_repeat_keys:
@@ -13569,6 +13571,12 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                 "expected_cycle_deltas" in rule
                 and rule["expected_cycle_deltas"] is not None
             )
+            has_compare_fields = (
+                "compare_fields" in rule and rule["compare_fields"] is not None
+            )
+            has_ignore_fields = (
+                "ignore_fields" in rule and rule["ignore_fields"] is not None
+            )
             if (has_delta_len or has_expected_len) and mode != "append_once":
                 raise ProfileError(
                     "{}.repeat.{}: delta_len is only valid for append_once".format(
@@ -13587,6 +13595,43 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                         context, path
                     )
                 )
+            if (has_compare_fields or has_ignore_fields) and mode != "append_once":
+                raise ProfileError(
+                    "{}.repeat.{}: compare_fields/ignore_fields are only valid for append_once".format(
+                        context, path
+                    )
+                )
+            if has_compare_fields and has_ignore_fields:
+                raise ProfileError(
+                    "{}.repeat.{}: compare_fields and ignore_fields are mutually exclusive".format(
+                        context, path
+                    )
+                )
+            for field_opt_name in ("compare_fields", "ignore_fields"):
+                if field_opt_name in rule and rule[field_opt_name] is not None:
+                    raw_flist = rule[field_opt_name]
+                    if not isinstance(raw_flist, list) or not raw_flist:
+                        raise ProfileError(
+                            "{}.repeat.{}.{}: expected non-empty list of field names".format(
+                                context, path, field_opt_name
+                            )
+                        )
+                    seen_fields: List[str] = []
+                    for f_idx, f_item in enumerate(raw_flist):
+                        if not isinstance(f_item, str) or not f_item.strip():
+                            raise ProfileError(
+                                "{}.repeat.{}.{}[{}]: expected non-empty string".format(
+                                    context, path, field_opt_name, f_idx
+                                )
+                            )
+                        norm_f = f_item.strip()
+                        if norm_f in seen_fields:
+                            raise ProfileError(
+                                "{}.repeat.{}.{}[{}]: duplicate field {!r}".format(
+                                    context, path, field_opt_name, f_idx, norm_f
+                                )
+                            )
+                        seen_fields.append(norm_f)
             parsed_lens = []
             for key_name in ("delta_len", "expected_delta_len"):
                 if key_name in rule and rule[key_name] is not None:

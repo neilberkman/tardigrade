@@ -469,3 +469,476 @@ def test_item127_predicate_and_ignore_fields_validation() -> None:
         },
         result_dict=ctrl,
     )
+
+
+# ---------------------------------------------------------------------------
+# Item 148: repeat: append_once compare_fields / ignore_fields
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field_selector",
+    [
+        {"ignore_fields": ["raw"]},
+        {"compare_fields": ["id", "flag_a", "payload"]},
+    ],
+)
+def test_item148_at1_independent_appends_with_distinct_raw_pass(
+    field_selector: dict,
+) -> None:
+    """AT1: distinct raw bytes on newly appended items pass across control, cut, and repeat."""
+    before_item = {
+        "id": 10,
+        "flag_a": 0,
+        "payload": "4:aaaaaaaa",
+        "raw": "12:11111111",
+    }
+    ctrl_c0_item = {
+        "id": 20,
+        "flag_a": 0,
+        "payload": "4:bbbbbbbb",
+        "raw": "12:22222222",
+    }
+    ctrl_c1_item = {
+        "id": 20,
+        "flag_a": 0,
+        "payload": "4:bbbbbbbb",
+        "raw": "12:33333333",
+    }
+    repeat_new_item = {
+        "id": 20,
+        "flag_a": 0,
+        "payload": "4:bbbbbbbb",
+        "raw": "12:44444444",
+    }
+    cut_new_item = {
+        "id": 20,
+        "flag_a": 0,
+        "payload": "4:bbbbbbbb",
+        "raw": "12:55555555",
+    }
+
+    cfg = {
+        "must_change": ["queue_items"],
+        "repeat": {
+            "queue_items": {
+                "mode": "append_once",
+                "delta_len": 1,
+                **field_selector,
+            }
+        },
+    }
+    _parse_invariant_config({"reference_state_atomicity": cfg})
+
+    # Control run: cycle 0 appends raw=22222222, cycle 1 preserves 22222222 and appends 33333333
+    control_dict = _control_dict_with_queue(
+        baseline_items=[before_item],
+        cycle0_items=[before_item, ctrl_c0_item],
+        cycle1_items=[before_item, ctrl_c0_item, ctrl_c1_item],
+    )
+    check_reference_state_atomicity(
+        _control_result(control_dict["semantic_state"]),
+        invariant_config={"reference_state_atomicity": cfg},
+        result_dict=control_dict,
+    )
+
+    before_state = {"queue_items": [before_item], "untouched": 7}
+    after_state = {"queue_items": [before_item, ctrl_c0_item, ctrl_c1_item], "untouched": 7}
+
+    # Faulted run A: cut drops append; repeat appends with distinct raw=44444444
+    cut_dropped = {"queue_items": [before_item], "untouched": 7}
+    repeat_after_drop = {"queue_items": [before_item, repeat_new_item], "untouched": 7}
+    fault_drop = {
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "final_boot_outcome": "success",
+        "semantic_state": repeat_after_drop,
+        "boot_cycles": [
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": cut_dropped},
+            {"cycle": 1, "boot_outcome": "success", "semantic_state": repeat_after_drop},
+        ],
+        "update_sequence": {
+            "phase_records": [
+                {
+                    "phase_name": "setup",
+                    "fault_injection": False,
+                    "semantic_state": before_state,
+                },
+            ],
+        },
+    }
+    check_reference_state_atomicity(
+        _fault_result(repeat_after_drop),
+        invariant_config={"reference_state_atomicity": cfg},
+        result_dict=fault_drop,
+        control_state=after_state,
+    )
+
+    # Faulted run B: cut commits append with distinct raw=55555555; repeat preserves
+    # both before_item (raw=11111111) and cut_new_item (raw=55555555), appending raw=44444444
+    cut_committed = {"queue_items": [before_item, cut_new_item], "untouched": 7}
+    repeat_after_commit = {
+        "queue_items": [before_item, cut_new_item, repeat_new_item],
+        "untouched": 7,
+    }
+    fault_commit = {
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "final_boot_outcome": "success",
+        "semantic_state": repeat_after_commit,
+        "boot_cycles": [
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": cut_committed},
+            {"cycle": 1, "boot_outcome": "success", "semantic_state": repeat_after_commit},
+        ],
+        "update_sequence": {
+            "phase_records": [
+                {
+                    "phase_name": "setup",
+                    "fault_injection": False,
+                    "semantic_state": before_state,
+                },
+            ],
+        },
+    }
+    check_reference_state_atomicity(
+        _fault_result(repeat_after_commit),
+        invariant_config={"reference_state_atomicity": cfg},
+        result_dict=fault_commit,
+        control_state=after_state,
+    )
+
+
+def test_item148_at2_persisted_item_raw_mutation_across_cut_or_repeat_fails() -> None:
+    """AT2: mutating raw of any already-persisted item across cut or repeat raises rewritten violation."""
+    before_item = {
+        "id": 10,
+        "flag_a": 0,
+        "payload": "4:aaaaaaaa",
+        "raw": "12:11111111",
+    }
+    corrupted_before = dict(before_item, raw="12:99999999")
+    ctrl_c0 = {"id": 20, "flag_a": 0, "payload": "4:bbbbbbbb", "raw": "12:22222222"}
+    ctrl_c1 = {"id": 20, "flag_a": 0, "payload": "4:bbbbbbbb", "raw": "12:33333333"}
+    cut_new = {"id": 20, "flag_a": 0, "payload": "4:bbbbbbbb", "raw": "12:55555555"}
+    corrupted_cut_new = dict(cut_new, raw="12:99999999")
+    rep_new = {"id": 20, "flag_a": 0, "payload": "4:bbbbbbbb", "raw": "12:44444444"}
+
+    cfg = {
+        "must_change": ["queue_items"],
+        "repeat": {
+            "queue_items": {
+                "mode": "append_once",
+                "delta_len": 1,
+                "ignore_fields": ["raw"],
+            }
+        },
+    }
+    before_state = {"queue_items": [before_item], "untouched": 7}
+    after_state = {"queue_items": [before_item, ctrl_c0, ctrl_c1], "untouched": 7}
+
+    # 2a: cut_state changes item 0's raw from 12:11111111 to 12:99999999 (drop case)
+    cut_bad_drop = {"queue_items": [corrupted_before], "untouched": 7}
+    rep_after_bad_drop = {"queue_items": [corrupted_before, rep_new], "untouched": 7}
+    with pytest.raises(InvariantViolation) as exc_drop:
+        check_reference_state_atomicity(
+            _fault_result(rep_after_bad_drop),
+            invariant_config={"reference_state_atomicity": cfg},
+            result_dict={
+                "fault_injected": True,
+                "boot_outcome": "success",
+                "final_boot_outcome": "success",
+                "semantic_state": rep_after_bad_drop,
+                "boot_cycles": [
+                    {"cycle": 0, "boot_outcome": "success", "semantic_state": cut_bad_drop},
+                    {"cycle": 1, "boot_outcome": "success", "semantic_state": rep_after_bad_drop},
+                ],
+                "update_sequence": {
+                    "phase_records": [
+                        {"phase_name": "setup", "fault_injection": False, "semantic_state": before_state},
+                    ]
+                },
+            },
+            control_state=after_state,
+        )
+    assert "queue_items" in exc_drop.value.details.get("rewritten_paths", [])
+
+    # 2b: cut_state commits cleanly, then repeat_state mutates raw of already-persisted cut item
+    cut_ok = {"queue_items": [before_item, cut_new], "untouched": 7}
+    rep_mutated_persisted = {
+        "queue_items": [before_item, corrupted_cut_new, rep_new],
+        "untouched": 7,
+    }
+    with pytest.raises(InvariantViolation) as exc_rep:
+        check_reference_state_atomicity(
+            _fault_result(rep_mutated_persisted),
+            invariant_config={"reference_state_atomicity": cfg},
+            result_dict={
+                "fault_injected": True,
+                "boot_outcome": "success",
+                "final_boot_outcome": "success",
+                "semantic_state": rep_mutated_persisted,
+                "boot_cycles": [
+                    {"cycle": 0, "boot_outcome": "success", "semantic_state": cut_ok},
+                    {"cycle": 1, "boot_outcome": "success", "semantic_state": rep_mutated_persisted},
+                ],
+                "update_sequence": {
+                    "phase_records": [
+                        {"phase_name": "setup", "fault_injection": False, "semantic_state": before_state},
+                    ]
+                },
+            },
+            control_state=after_state,
+        )
+    assert "queue_items" in exc_rep.value.details.get("rewritten_paths", [])
+    assert any(
+        item.get("stage") == "repeat" and item.get("path") == "queue_items"
+        for item in exc_rep.value.details.get("violations", [])
+    )
+
+    # 2c: control cycle 1 mutating cycle 0's persisted raw also fails closed
+    ctrl_bad_persist = _control_dict_with_queue(
+        baseline_items=[before_item],
+        cycle0_items=[before_item, ctrl_c0],
+        cycle1_items=[before_item, dict(ctrl_c0, raw="12:99999999"), ctrl_c1],
+    )
+    with pytest.raises(ValueError, match="control boot cycle 0 append_once path 'queue_items'"):
+        check_reference_state_atomicity(
+            _control_result(ctrl_bad_persist["semantic_state"]),
+            invariant_config={"reference_state_atomicity": cfg},
+            result_dict=ctrl_bad_persist,
+        )
+
+
+def test_item148_at3_mismatch_on_selected_field_fails_control_and_repeat() -> None:
+    """AT3: mismatch on a selected field (id=21 vs 20) fails closed in control and repeat."""
+    before_item = {"id": 10, "flag_a": 0, "payload": "4:aaaaaaaa", "raw": "12:11111111"}
+    ctrl_c0 = {"id": 20, "flag_a": 0, "payload": "4:bbbbbbbb", "raw": "12:22222222"}
+    ctrl_c1 = {"id": 20, "flag_a": 0, "payload": "4:bbbbbbbb", "raw": "12:33333333"}
+    bad_id = {"id": 21, "flag_a": 0, "payload": "4:bbbbbbbb", "raw": "12:22222222"}
+
+    cfg = {
+        "must_change": ["queue_items"],
+        "repeat": {
+            "queue_items": {
+                "mode": "append_once",
+                "delta_len": 1,
+                "ignore_fields": ["raw"],
+            }
+        },
+    }
+
+    # Control cycle 1 appends wrong selected field id=21 -> fails closed
+    ctrl_bad = _control_dict_with_queue(
+        baseline_items=[before_item],
+        cycle0_items=[before_item, ctrl_c0],
+        cycle1_items=[before_item, ctrl_c0, bad_id],
+    )
+    with pytest.raises(ValueError, match="must append the same delta"):
+        check_reference_state_atomicity(
+            _control_result(ctrl_bad["semantic_state"]),
+            invariant_config={"reference_state_atomicity": cfg},
+            result_dict=ctrl_bad,
+        )
+
+    # Repeat cycle appends wrong selected field id=21 -> fails closed with rewritten violation
+    before_state = {"queue_items": [before_item], "untouched": 7}
+    after_state = {"queue_items": [before_item, ctrl_c0, ctrl_c1], "untouched": 7}
+    cut_state = {"queue_items": [before_item], "untouched": 7}
+    repeat_bad = {"queue_items": [before_item, bad_id], "untouched": 7}
+    with pytest.raises(InvariantViolation) as exc_info:
+        check_reference_state_atomicity(
+            _fault_result(repeat_bad),
+            invariant_config={"reference_state_atomicity": cfg},
+            result_dict={
+                "fault_injected": True,
+                "boot_outcome": "success",
+                "final_boot_outcome": "success",
+                "semantic_state": repeat_bad,
+                "boot_cycles": [
+                    {"cycle": 0, "boot_outcome": "success", "semantic_state": cut_state},
+                    {"cycle": 1, "boot_outcome": "success", "semantic_state": repeat_bad},
+                ],
+                "update_sequence": {
+                    "phase_records": [
+                        {"phase_name": "setup", "fault_injection": False, "semantic_state": before_state},
+                    ]
+                },
+            },
+            control_state=after_state,
+        )
+    assert "queue_items" in exc_info.value.details.get("rewritten_paths", [])
+
+
+def test_item148_expected_cycle_deltas_and_validation() -> None:
+    """compare_fields/ignore_fields compose with expected_cycle_deltas and reject invalid configs."""
+    bad_configs = [
+        {"repeat": {"q": {"mode": "exact", "ignore_fields": ["raw"]}}},
+        {"repeat": {"q": {"mode": "append_only", "compare_fields": ["id"]}}},
+        {"repeat": {"q": {"mode": "append_once", "compare_fields": ["id"], "ignore_fields": ["raw"]}}},
+        {"repeat": {"q": {"mode": "append_once", "ignore_fields": []}}},
+        {"repeat": {"q": {"mode": "append_once", "compare_fields": [""]}}},
+        {"repeat": {"q": {"mode": "append_once", "ignore_fields": ["raw", "raw"]}}},
+    ]
+    for bad in bad_configs:
+        with pytest.raises(ProfileError):
+            _parse_invariant_config({"reference_state_atomicity": bad})
+
+    # Composes cleanly with expected_cycle_deltas
+    b0 = {"id": 1, "payload": "a", "raw": "11"}
+    c0 = {"id": 2, "payload": "b", "raw": "22"}
+    c1 = {"id": 3, "payload": "c", "raw": "33"}
+    cfg = {
+        "must_change": ["queue_items"],
+        "repeat": {
+            "queue_items": {
+                "mode": "append_once",
+                "compare_fields": ["id", "payload"],
+                "expected_cycle_deltas": {
+                    0: [{"id": 2, "payload": "b"}],
+                    1: [{"id": 3, "payload": "c"}],
+                },
+            }
+        },
+    }
+    _parse_invariant_config({"reference_state_atomicity": cfg})
+    ctrl = _control_dict_with_queue(
+        baseline_items=[b0],
+        cycle0_items=[b0, c0],
+        cycle1_items=[b0, c0, c1],
+    )
+    check_reference_state_atomicity(
+        _control_result(ctrl["semantic_state"]),
+        invariant_config={"reference_state_atomicity": cfg},
+        result_dict=ctrl,
+    )
+    # Faulted cut commits c0 with distinct raw="88", repeat appends c1 with distinct raw="99"
+    c0_cut = {"id": 2, "payload": "b", "raw": "88"}
+    c1_rep = {"id": 3, "payload": "c", "raw": "99"}
+    before_state = {"queue_items": [b0], "untouched": 7}
+    after_state = {"queue_items": [b0, c0, c1], "untouched": 7}
+    cut_state = {"queue_items": [b0, c0_cut], "untouched": 7}
+    rep_state = {"queue_items": [b0, c0_cut, c1_rep], "untouched": 7}
+    check_reference_state_atomicity(
+        _fault_result(rep_state),
+        invariant_config={"reference_state_atomicity": cfg},
+        result_dict={
+            "fault_injected": True,
+            "boot_outcome": "success",
+            "final_boot_outcome": "success",
+            "semantic_state": rep_state,
+            "boot_cycles": [
+                {"cycle": 0, "boot_outcome": "success", "semantic_state": cut_state},
+                {"cycle": 1, "boot_outcome": "success", "semantic_state": rep_state},
+            ],
+            "update_sequence": {
+                "phase_records": [
+                    {"phase_name": "setup", "fault_injection": False, "semantic_state": before_state},
+                ]
+            },
+        },
+        control_state=after_state,
+    )
+
+
+def test_item127_and_148_combined_with_multi_repeat_prefix_preservation() -> None:
+    """Combined 127+148 workflow: masked control + append_once ignore_fields + 2-cycle repeat."""
+    b0 = {"id": 10, "flag_a": 0, "payload": "4:aaaa", "raw": "12:1111"}
+    c0 = {"id": 20, "flag_a": 0, "payload": "4:bbbb", "raw": "12:2222"}
+    c1 = {"id": 20, "flag_a": 0, "payload": "4:bbbb", "raw": "12:3333"}
+    cfg = {
+        "must_change": ["queue_items"],
+        "repeat": {
+            "queue_items": {
+                "mode": "append_once",
+                "delta_len": 1,
+                "ignore_fields": ["raw"],
+            }
+        },
+        "control": {
+            "baseline": {
+                "phase": "setup",
+                "state": {"queue_items": [{"id": 10, "flag_a": 0, "payload": "4:aaaa"}]},
+            },
+            "cycle_states": [
+                {
+                    "cycle": 0,
+                    "state": {
+                        "queue_items": [
+                            {"id": 10, "flag_a": 0, "payload": "4:aaaa"},
+                            {"id": 20, "flag_a": 0, "payload": "4:bbbb"},
+                        ]
+                    },
+                }
+            ],
+        },
+    }
+    _parse_invariant_config({"reference_state_atomicity": cfg})
+    ctrl = _control_dict_with_queue(
+        baseline_items=[b0],
+        cycle0_items=[b0, c0],
+        cycle1_items=[b0, c0, c1],
+    )
+    check_reference_state_atomicity(
+        _control_result(ctrl["semantic_state"]),
+        invariant_config={"reference_state_atomicity": cfg},
+        result_dict=ctrl,
+    )
+
+    before_state = {"queue_items": [b0], "untouched": 7}
+    after_state = {"queue_items": [b0, c0, c1], "untouched": 7}
+    r1 = {"id": 20, "flag_a": 0, "payload": "4:bbbb", "raw": "12:4444"}
+    r2 = {"id": 20, "flag_a": 0, "payload": "4:bbbb", "raw": "12:5555"}
+
+    # Clean 2-cycle repeat passes
+    rep1_ok = {"queue_items": [b0, r1], "untouched": 7}
+    rep2_ok = {"queue_items": [b0, r1, r2], "untouched": 7}
+    check_reference_state_atomicity(
+        _fault_result(rep2_ok),
+        invariant_config={"reference_state_atomicity": cfg},
+        result_dict={
+            "fault_injected": True,
+            "boot_outcome": "success",
+            "final_boot_outcome": "success",
+            "semantic_state": rep2_ok,
+            "boot_cycles": [
+                {"cycle": 0, "boot_outcome": "success", "semantic_state": before_state},
+                {"cycle": 1, "boot_outcome": "success", "semantic_state": rep1_ok},
+                {"cycle": 2, "boot_outcome": "success", "semantic_state": rep2_ok},
+            ],
+            "update_sequence": {
+                "phase_records": [
+                    {"phase_name": "setup", "fault_injection": False, "semantic_state": before_state},
+                ]
+            },
+        },
+        control_state=after_state,
+    )
+
+    # Repeat cycle 2 mutating repeat cycle 1's already-persisted raw fails with rewritten violation
+    rep2_mutated_r1 = {
+        "queue_items": [b0, dict(r1, raw="12:9999"), r2],
+        "untouched": 7,
+    }
+    with pytest.raises(InvariantViolation) as exc_info:
+        check_reference_state_atomicity(
+            _fault_result(rep2_mutated_r1),
+            invariant_config={"reference_state_atomicity": cfg},
+            result_dict={
+                "fault_injected": True,
+                "boot_outcome": "success",
+                "final_boot_outcome": "success",
+                "semantic_state": rep2_mutated_r1,
+                "boot_cycles": [
+                    {"cycle": 0, "boot_outcome": "success", "semantic_state": before_state},
+                    {"cycle": 1, "boot_outcome": "success", "semantic_state": rep1_ok},
+                    {"cycle": 2, "boot_outcome": "success", "semantic_state": rep2_mutated_r1},
+                ],
+                "update_sequence": {
+                    "phase_records": [
+                        {"phase_name": "setup", "fault_injection": False, "semantic_state": before_state},
+                    ]
+                },
+            },
+            control_state=after_state,
+        )
+    assert "queue_items" in exc_info.value.details.get("rewritten_paths", [])

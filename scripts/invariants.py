@@ -1527,17 +1527,108 @@ def _reference_atomicity_repeat_delta_len(
 def _reference_atomicity_list_equal(actual: Any, expected: Any) -> bool:
     if not isinstance(actual, list) or not isinstance(expected, list):
         return False
-    if len(actual) != len(expected):
+    return _reference_atomicity_strict_equal(actual, expected)
+
+
+def _reference_atomicity_project_append_item(
+    item: Any,
+    *,
+    compare_fields: Optional[Sequence[str]] = None,
+    ignore_fields: Optional[Sequence[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(item, dict):
+        return None
+    if compare_fields is not None:
+        projected: Dict[str, Any] = {}
+        for field in compare_fields:
+            if field not in item:
+                return None
+            projected[field] = item[field]
+        return projected
+    if ignore_fields is not None:
+        ignored_set = set(ignore_fields)
+        return {k: v for k, v in item.items() if str(k) not in ignored_set}
+    return item
+
+
+def _reference_atomicity_append_once_chunk_equal(
+    actual_chunk: Any,
+    expected_chunk: Any,
+    *,
+    compare_fields: Optional[Sequence[str]] = None,
+    ignore_fields: Optional[Sequence[str]] = None,
+) -> bool:
+    if compare_fields is None and ignore_fields is None:
+        return _reference_atomicity_list_equal(actual_chunk, expected_chunk)
+    if not isinstance(actual_chunk, list) or not isinstance(expected_chunk, list):
         return False
-    for a_item, e_item in zip(actual, expected):
-        if type(a_item) is not type(e_item):
+    if len(actual_chunk) != len(expected_chunk):
+        return False
+    for a_item, e_item in zip(actual_chunk, expected_chunk):
+        proj_a = _reference_atomicity_project_append_item(
+            a_item, compare_fields=compare_fields, ignore_fields=ignore_fields
+        )
+        proj_e = _reference_atomicity_project_append_item(
+            e_item, compare_fields=compare_fields, ignore_fields=ignore_fields
+        )
+        if proj_a is None or proj_e is None:
             return False
-        if isinstance(a_item, list):
-            if not _reference_atomicity_list_equal(a_item, e_item):
-                return False
-        elif a_item != e_item:
+        if not _reference_atomicity_strict_equal(proj_a, proj_e):
             return False
     return True
+
+
+def _reference_atomicity_append_once_extends(
+    actual: Any,
+    persisted_prefix: List[Any],
+    expected_new_chunk: List[Any],
+    *,
+    compare_fields: Optional[Sequence[str]] = None,
+    ignore_fields: Optional[Sequence[str]] = None,
+) -> bool:
+    """Verify exact whole-element preservation of persisted_prefix plus new chunk match."""
+    if not isinstance(actual, list):
+        return False
+    prefix_len = len(persisted_prefix)
+    if len(actual) != prefix_len + len(expected_new_chunk):
+        return False
+    if not _reference_atomicity_list_equal(actual[:prefix_len], persisted_prefix):
+        return False
+    return _reference_atomicity_append_once_chunk_equal(
+        actual[prefix_len:],
+        expected_new_chunk,
+        compare_fields=compare_fields,
+        ignore_fields=ignore_fields,
+    )
+
+
+def _reference_atomicity_validate_append_once_items(
+    items: Sequence[Any],
+    *,
+    path: str,
+    label: str,
+    compare_fields: Optional[Sequence[str]],
+    ignore_fields: Optional[Sequence[str]],
+) -> None:
+    if compare_fields is None and ignore_fields is None:
+        return
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(
+                "reference_state_atomicity append_once path {!r} {}[{}] must be "
+                "a mapping when compare_fields/ignore_fields is configured".format(
+                    path, label, idx
+                )
+            )
+        if compare_fields is not None:
+            missing = [f for f in compare_fields if f not in item]
+            if missing:
+                raise ValueError(
+                    "reference_state_atomicity append_once path {!r} {}[{}] is "
+                    "missing compare_fields key(s): {}".format(
+                        path, label, idx, ", ".join(missing)
+                    )
+                )
 
 
 def _reference_atomicity_record_state(record: Any, label: str) -> Dict[str, Any]:
@@ -2890,6 +2981,8 @@ def check_reference_state_atomicity(
     repeat_delta_lens: Dict[str, int] = {}
     repeat_expected_deltas: Dict[str, List[Any]] = {}
     repeat_expected_cycle_deltas: Dict[str, Dict[int, List[Any]]] = {}
+    repeat_compare_fields: Dict[str, Tuple[str, ...]] = {}
+    repeat_ignore_fields: Dict[str, Tuple[str, ...]] = {}
     for raw_path, raw_rule in raw_repeat.items():
         path = str(raw_path).strip()
         if not path:
@@ -2897,6 +2990,8 @@ def check_reference_state_atomicity(
         delta_len_val: Optional[int] = None
         expected_delta_val: Optional[List[Any]] = None
         expected_cycle_deltas_val: Optional[Dict[int, List[Any]]] = None
+        compare_fields_val: Optional[Tuple[str, ...]] = None
+        ignore_fields_val: Optional[Tuple[str, ...]] = None
         if isinstance(raw_rule, str):
             rule = raw_rule.strip().lower()
         elif isinstance(raw_rule, dict):
@@ -2908,6 +3003,8 @@ def check_reference_state_atomicity(
                     "expected_delta_len",
                     "expected_delta",
                     "expected_cycle_deltas",
+                    "compare_fields",
+                    "ignore_fields",
                 }
             )
             if unknown_repeat:
@@ -3025,6 +3122,48 @@ def check_reference_state_atomicity(
                         )
                     parsed_ecd[cycle_idx] = list(raw_cd)
                 expected_cycle_deltas_val = parsed_ecd
+            has_compare_fields = (
+                "compare_fields" in raw_rule and raw_rule["compare_fields"] is not None
+            )
+            has_ignore_fields = (
+                "ignore_fields" in raw_rule and raw_rule["ignore_fields"] is not None
+            )
+            if (has_compare_fields or has_ignore_fields) and rule != "append_once":
+                raise ValueError(
+                    "reference_state_atomicity repeat path {!r} compare_fields/"
+                    "ignore_fields are only valid for append_once".format(path)
+                )
+            if has_compare_fields and has_ignore_fields:
+                raise ValueError(
+                    "reference_state_atomicity repeat path {!r} compare_fields and "
+                    "ignore_fields are mutually exclusive".format(path)
+                )
+            for field_opt_name in ("compare_fields", "ignore_fields"):
+                if field_opt_name in raw_rule and raw_rule[field_opt_name] is not None:
+                    raw_flist = raw_rule[field_opt_name]
+                    if not isinstance(raw_flist, list) or not raw_flist:
+                        raise ValueError(
+                            "reference_state_atomicity repeat path {!r} {} must be "
+                            "a non-empty list of field names".format(path, field_opt_name)
+                        )
+                    parsed_flist: List[str] = []
+                    for f_item in raw_flist:
+                        if not isinstance(f_item, str) or not f_item.strip():
+                            raise ValueError(
+                                "reference_state_atomicity repeat path {!r} {} entries "
+                                "must be non-empty strings".format(path, field_opt_name)
+                            )
+                        norm_f = f_item.strip()
+                        if norm_f in parsed_flist:
+                            raise ValueError(
+                                "reference_state_atomicity repeat path {!r} {} repeats "
+                                "field {!r}".format(path, field_opt_name, norm_f)
+                            )
+                        parsed_flist.append(norm_f)
+                    if field_opt_name == "compare_fields":
+                        compare_fields_val = tuple(parsed_flist)
+                    else:
+                        ignore_fields_val = tuple(parsed_flist)
         else:
             rule = ""
         if rule not in {"exact", "append_only", "append_once", "any"}:
@@ -3040,6 +3179,10 @@ def check_reference_state_atomicity(
             repeat_expected_deltas[path] = expected_delta_val
         if expected_cycle_deltas_val is not None:
             repeat_expected_cycle_deltas[path] = expected_cycle_deltas_val
+        if compare_fields_val is not None:
+            repeat_compare_fields[path] = compare_fields_val
+        if ignore_fields_val is not None:
+            repeat_ignore_fields[path] = ignore_fields_val
     raw_first_boot_fault = raw_config.get("first_boot_fault")
     skip_fault_cycle_untouched = False
     fault_record_paths: List[str] = []
@@ -3288,6 +3431,12 @@ def check_reference_state_atomicity(
         expected_delta_len = _reference_atomicity_repeat_delta_len(
             path, repeat_rules, repeat_delta_lens
         )
+        cmp_fields = _reference_atomicity_repeat_extra(
+            path, repeat_rules, repeat_compare_fields
+        )
+        ign_fields = _reference_atomicity_repeat_extra(
+            path, repeat_rules, repeat_ignore_fields
+        )
         if expected_cycle_deltas is not None:
             cycle_count = (
                 len(outcome_cycles)
@@ -3306,8 +3455,27 @@ def check_reference_state_atomicity(
                 )
             expected_total: List[Any] = []
             for idx in range(cycle_count):
+                _reference_atomicity_validate_append_once_items(
+                    expected_cycle_deltas[idx],
+                    path=path,
+                    label="expected_cycle_deltas[{}]".format(idx),
+                    compare_fields=cmp_fields,
+                    ignore_fields=ign_fields,
+                )
                 expected_total.extend(expected_cycle_deltas[idx])
-            if not _reference_atomicity_list_equal(appended, expected_total):
+            _reference_atomicity_validate_append_once_items(
+                appended,
+                path=path,
+                label="control appended",
+                compare_fields=cmp_fields,
+                ignore_fields=ign_fields,
+            )
+            if not _reference_atomicity_append_once_chunk_equal(
+                appended,
+                expected_total,
+                compare_fields=cmp_fields,
+                ignore_fields=ign_fields,
+            ):
                 raise ValueError(
                     "reference_state_atomicity append_once path {!r} expected "
                     "cumulative cycle delta {!r}, observed {!r}".format(
@@ -3321,6 +3489,8 @@ def check_reference_state_atomicity(
                 "cycle_deltas": dict(expected_cycle_deltas),
                 "once": before_value + first_delta,
                 "twice": before_value + expected_total,
+                "compare_fields": cmp_fields,
+                "ignore_fields": ign_fields,
             }
             continue
         if expected_delta is not None:
@@ -3352,9 +3522,19 @@ def check_reference_state_atomicity(
             )
         step = len(appended) // cycle_divisor
         delta = appended[:step]
+        _reference_atomicity_validate_append_once_items(
+            appended,
+            path=path,
+            label="control appended",
+            compare_fields=cmp_fields,
+            ignore_fields=ign_fields,
+        )
         for chunk_idx in range(1, cycle_divisor):
-            if not _reference_atomicity_list_equal(
-                appended[chunk_idx * step:(chunk_idx + 1) * step], delta
+            if not _reference_atomicity_append_once_chunk_equal(
+                appended[chunk_idx * step:(chunk_idx + 1) * step],
+                delta,
+                compare_fields=cmp_fields,
+                ignore_fields=ign_fields,
             ):
                 raise ValueError(
                     "reference_state_atomicity append_once path {!r} must append "
@@ -3367,20 +3547,33 @@ def check_reference_state_atomicity(
                     path, expected_delta_len, len(delta), delta
                 )
             )
-        if expected_delta is not None and not _reference_atomicity_list_equal(
-            delta, expected_delta
-        ):
-            raise ValueError(
-                "reference_state_atomicity append_once path {!r} expected "
-                "per-cycle delta {!r}, observed {!r}".format(
-                    path, expected_delta, delta
-                )
+        if expected_delta is not None:
+            _reference_atomicity_validate_append_once_items(
+                expected_delta,
+                path=path,
+                label="expected_delta",
+                compare_fields=cmp_fields,
+                ignore_fields=ign_fields,
             )
+            if not _reference_atomicity_append_once_chunk_equal(
+                delta,
+                expected_delta,
+                compare_fields=cmp_fields,
+                ignore_fields=ign_fields,
+            ):
+                raise ValueError(
+                    "reference_state_atomicity append_once path {!r} expected "
+                    "per-cycle delta {!r}, observed {!r}".format(
+                        path, expected_delta, delta
+                    )
+                )
         append_once_specs[path] = {
             "before": before_value,
             "delta": delta,
             "once": before_value + delta,
             "twice": before_value + delta + delta,
+            "compare_fields": cmp_fields,
+            "ignore_fields": ign_fields,
         }
     for path in fault_record_paths:
         if path not in tracked_paths:
@@ -3418,6 +3611,9 @@ def check_reference_state_atomicity(
                 "reference_state_atomicity control boot_cycles must be a list"
             )
         if isinstance(outcome_cycles, list) and len(outcome_cycles) >= 2:
+            prev_control_append_once: Dict[str, List[Any]] = {
+                path: list(spec["before"]) for path, spec in append_once_specs.items()
+            }
             for cycle_index, cycle_record in enumerate(outcome_cycles[:-1]):
                 cycle_label = "control boot cycle {}".format(cycle_index)
                 cycle_state = _reference_atomicity_record_state(
@@ -3463,19 +3659,37 @@ def check_reference_state_atomicity(
                     elif path in append_once_specs:
                         spec = append_once_specs[path]
                         cycle_deltas = spec.get("cycle_deltas")
+                        expected_chunk = (
+                            cycle_deltas[cycle_index]
+                            if cycle_deltas is not None
+                            else spec["delta"]
+                        )
+                        prev_list = prev_control_append_once[path]
                         if cycle_deltas is not None:
                             expected = list(spec["before"])
                             for c_idx in range(cycle_index + 1):
                                 expected.extend(cycle_deltas[c_idx])
                         else:
                             expected = spec["before"] + spec["delta"] * (cycle_index + 1)
-                        if not _reference_atomicity_list_equal(actual, expected):
+                        if (
+                            not _reference_atomicity_append_once_extends(
+                                actual,
+                                prev_list,
+                                expected_chunk,
+                                compare_fields=spec.get("compare_fields"),
+                                ignore_fields=spec.get("ignore_fields"),
+                            )
+                            or not _reference_atomicity_list_equal(
+                                after_flat[path][:len(actual)], actual
+                            )
+                        ):
                             raise ValueError(
                                 "reference_state_atomicity {} append_once path "
                                 "{!r} expected {!r}, observed {!r}".format(
                                     cycle_label, path, expected, actual
                                 )
                             )
+                        prev_control_append_once[path] = list(actual)
                     elif path in unchanged_paths:
                         expected = before_flat[path]
                         if type(actual) is not type(expected) or actual != expected:
@@ -3650,9 +3864,15 @@ def check_reference_state_atomicity(
                         phase = "unexpected"
             elif path in append_once_specs:
                 spec = append_once_specs[path]
-                if actual == spec["before"]:
+                if _reference_atomicity_list_equal(actual, spec["before"]):
                     phase = "before"
-                elif actual == spec["once"]:
+                elif _reference_atomicity_append_once_extends(
+                    actual,
+                    spec["before"],
+                    spec["delta"],
+                    compare_fields=spec.get("compare_fields"),
+                    ignore_fields=spec.get("ignore_fields"),
+                ):
                     phase = "append_once"
                 else:
                     phase = "unexpected"
@@ -3769,6 +3989,12 @@ def check_reference_state_atomicity(
 
     repeat_observations: List[Dict[str, Any]] = []
     inferred_append_once_cut_counts: Dict[str, int] = {}
+    prev_repeat_append_once: Dict[str, Tuple[int, List[Any]]] = {}
+    for path in append_once_specs:
+        if cut_by_path[path]["phase"] in {"before", "append_once"} and isinstance(
+            cut_by_path[path]["actual"], list
+        ):
+            prev_repeat_append_once[path] = (0, list(cut_by_path[path]["actual"]))
     for cycle_index, state in repeat_states:
         repeat_flat = _reference_atomicity_flatten(state)
         for path in tracked_paths:
@@ -3786,6 +4012,8 @@ def check_reference_state_atomicity(
                 )
             elif repeat_rule == "append_once":
                 spec = append_once_specs[path]
+                cmp_fields = spec.get("compare_fields")
+                ign_fields = spec.get("ignore_fields")
                 cycle_deltas = spec.get("cycle_deltas")
                 cut_phase = cut_by_path[path]["phase"]
                 cut_count = (
@@ -3793,12 +4021,18 @@ def check_reference_state_atomicity(
                     else 1 if cut_phase == "append_once"
                     else inferred_append_once_cut_counts.get(path)
                 )
-                def _append_once_expected_for(candidate_cut: int) -> List[Any]:
+                def _append_once_chunks_for(
+                    candidate_cut: int, from_cycle: int = 0
+                ) -> List[List[Any]]:
                     if cycle_deltas is None:
-                        return spec["before"] + spec["delta"] * (
-                            candidate_cut + cycle_index
-                        )
-                    start_idx = 0 if candidate_cut == 1 else 1
+                        if from_cycle == 0:
+                            return [spec["delta"]] * (candidate_cut + cycle_index)
+                        return [spec["delta"]] * max(0, cycle_index - from_cycle)
+                    start_idx = (
+                        (0 if candidate_cut == 1 else 1)
+                        if from_cycle == 0
+                        else (from_cycle + 1)
+                    )
                     missing_idx = [
                         idx for idx in range(start_idx, cycle_index + 1)
                         if idx not in cycle_deltas
@@ -3811,22 +4045,59 @@ def check_reference_state_atomicity(
                                 path, ", ".join(str(idx) for idx in missing_idx)
                             )
                         )
+                    return [cycle_deltas[idx] for idx in range(start_idx, cycle_index + 1)]
+
+                def _append_once_expected_for(candidate_cut: int) -> List[Any]:
                     out_list = list(spec["before"])
-                    for idx in range(start_idx, cycle_index + 1):
-                        out_list.extend(cycle_deltas[idx])
+                    for chunk in _append_once_chunks_for(candidate_cut, from_cycle=0):
+                        out_list.extend(chunk)
                     return out_list
+
+                def _append_once_matches_sequence(
+                    candidate_actual: Any,
+                    persisted_prefix: List[Any],
+                    expected_chunks: List[List[Any]],
+                ) -> bool:
+                    if not isinstance(candidate_actual, list):
+                        return False
+                    prefix_len = len(persisted_prefix)
+                    total_new = sum(len(chunk) for chunk in expected_chunks)
+                    if len(candidate_actual) != prefix_len + total_new:
+                        return False
+                    if not _reference_atomicity_list_equal(
+                        candidate_actual[:prefix_len], persisted_prefix
+                    ):
+                        return False
+                    cursor = prefix_len
+                    for chunk in expected_chunks:
+                        end_cursor = cursor + len(chunk)
+                        if not _reference_atomicity_append_once_chunk_equal(
+                            candidate_actual[cursor:end_cursor],
+                            chunk,
+                            compare_fields=cmp_fields,
+                            ignore_fields=ign_fields,
+                        ):
+                            return False
+                        cursor = end_cursor
+                    return True
 
                 if cut_count is None:
                     valid_expected = [
                         _append_once_expected_for(candidate)
                         for candidate in (0, 1)
                     ]
-                    if _reference_atomicity_list_equal(actual, valid_expected[0]):
+                    if _append_once_matches_sequence(
+                        actual, spec["before"], _append_once_chunks_for(0, from_cycle=0)
+                    ):
                         inferred_append_once_cut_counts[path] = 0
+                        prev_repeat_append_once[path] = (cycle_index, list(actual))
                         expected = valid_expected[0]
                         phase = "append_once"
-                    elif _reference_atomicity_list_equal(actual, valid_expected[1]):
+                    elif _append_once_matches_sequence(
+                        actual, spec["before"], _append_once_chunks_for(1, from_cycle=0)
+                    ):
                         inferred_append_once_cut_counts[path] = 1
+                        prev_repeat_append_once[path] = (cycle_index, list(actual))
                         expected = valid_expected[1]
                         phase = "append_once"
                     else:
@@ -3834,11 +4105,48 @@ def check_reference_state_atomicity(
                         phase = "unexpected"
                 else:
                     expected = _append_once_expected_for(cut_count)
-                    phase = (
-                        "append_once"
-                        if _reference_atomicity_list_equal(actual, expected)
-                        else "unexpected"
-                    )
+                    prev_entry = prev_repeat_append_once.get(path)
+                    if prev_entry is not None:
+                        prev_cyc, prev_list = prev_entry
+                        if prev_cyc == 0:
+                            # cut_state already accounts for cut_count (0 or 1);
+                            # repeat cycles append cycles 1..cycle_index on top of cut_state.
+                            if cycle_deltas is None:
+                                new_chunks = [spec["delta"]] * cycle_index
+                            else:
+                                missing_idx = [
+                                    idx for idx in range(1, cycle_index + 1)
+                                    if idx not in cycle_deltas
+                                ]
+                                if missing_idx:
+                                    raise ValueError(
+                                        "reference_state_atomicity append_once path {!r} "
+                                        "expected_cycle_deltas is missing repeat cycle "
+                                        "index(es): {}".format(
+                                            path, ", ".join(str(idx) for idx in missing_idx)
+                                        )
+                                    )
+                                new_chunks = [
+                                    cycle_deltas[idx] for idx in range(1, cycle_index + 1)
+                                ]
+                        else:
+                            new_chunks = _append_once_chunks_for(
+                                cut_count, from_cycle=prev_cyc
+                            )
+                        matched_repeat = _append_once_matches_sequence(
+                            actual, prev_list, new_chunks
+                        )
+                    else:
+                        matched_repeat = _append_once_matches_sequence(
+                            actual,
+                            spec["before"],
+                            _append_once_chunks_for(cut_count, from_cycle=0),
+                        )
+                    if matched_repeat:
+                        prev_repeat_append_once[path] = (cycle_index, list(actual))
+                        phase = "append_once"
+                    else:
+                        phase = "unexpected"
             elif repeat_rule == "any":
                 phase = "any"
             elif repeat_rule == "append_only":
