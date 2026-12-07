@@ -41,6 +41,7 @@ fault_sweep:
     fault_types: [power_loss, interrupted_erase]
     state_search:
       enabled: true
+      workers: 2
       first_cuts:
         mode: ranges
         ranges:

@@ -43,6 +43,7 @@ fault_sweep:
     fault_types: [power_loss, interrupted_erase]
     state_search:
       enabled: true
+      workers: 2
       max_cuts: 3
       max_new_states: 48
       max_wall_time_s: 180
