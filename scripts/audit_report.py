@@ -817,9 +817,17 @@ def categorize_failure(
         trace = mram_evidence.get("write_trace")
         if isinstance(trace, list):
             payload["mram_fault_evidence"]["write_trace_events"] = len(trace)
+        elif mram_evidence.get("write_trace_count") is not None:
+            payload["mram_fault_evidence"]["write_trace_events"] = int(
+                mram_evidence["write_trace_count"]
+            )
         erase_trace = mram_evidence.get("erase_trace")
         if isinstance(erase_trace, list):
             payload["mram_fault_evidence"]["erase_trace_events"] = len(erase_trace)
+        elif mram_evidence.get("erase_trace_count") is not None:
+            payload["mram_fault_evidence"]["erase_trace_events"] = int(
+                mram_evidence["erase_trace_count"]
+            )
     marginal_evidence = result.get("marginal_operations")
     if isinstance(marginal_evidence, dict):
         payload["marginal_operations"] = marginal_evidence
