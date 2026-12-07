@@ -200,6 +200,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public int UncorrectableWordCount => uncorrectableWords.Count;
         public bool ThrowBusAccessException { get; set; } = true;
+        public bool RaiseBusErrorOnUncorrectableRead { get; set; } = true;
         public bool LastFaultMarkedUncorrectable => lastFaultMarkedUncorrectable;
         public ulong UncorrectableReadCount => uncorrectableReadCount;
         public ulong LastUncorrectableReadWordAddress => lastUncorrectableReadWordAddress;
@@ -872,6 +873,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             return OnTargetUncorrectableRead(offset, width);
         }
 
+        public bool CheckAndRecordUncorrectableRead(long offset, int width)
+        {
+            return OnTargetQueryUncorrectableRead(offset, width);
+        }
+
         public byte[] InterceptProgram(long offset, byte[] preBytes, byte[] intendedBytes)
         {
             return OnTargetProgram(offset, preBytes, intendedBytes);
@@ -972,6 +978,23 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private bool OnTargetUncorrectableRead(long offset, int width)
         {
+            return CheckUncorrectableReadInternal(
+                offset, width, raiseBusError: RaiseBusErrorOnUncorrectableRead);
+        }
+
+        private bool OnTargetQueryUncorrectableRead1(long offset)
+        {
+            return OnTargetQueryUncorrectableRead(offset, ProgramUnitSize);
+        }
+
+        private bool OnTargetQueryUncorrectableRead(long offset, int width)
+        {
+            return CheckUncorrectableReadInternal(
+                offset, width, raiseBusError: false);
+        }
+
+        private bool CheckUncorrectableReadInternal(long offset, int width, bool raiseBusError)
+        {
             if(inHostBackingAccess
                || uncorrectableWords.Count == 0
                || (!PassthroughMode && FaultRequiresImmediateStop)
@@ -986,7 +1009,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 return false;
             }
-            return CheckAndRaiseUncorrectableRead(offset, width, cpu, pc);
+            return CheckAndRaiseUncorrectableRead(offset, width, cpu, pc, raiseBusError);
         }
 
         private bool HasUncorrectableWordInSpan(long offset, int width)
@@ -1051,7 +1074,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             uncorrectableHookBound = shouldBind && uncorrectableHookToggler != null;
         }
 
-        private bool CheckAndRaiseUncorrectableRead(long offset, int width, ICPU cpu, ulong pc)
+        private bool CheckAndRaiseUncorrectableRead(long offset, int width, ICPU cpu, ulong pc,
+                                                   bool raiseBusError = true)
         {
             var clampedEnd = Math.Min(Size, offset + width);
             if(clampedEnd <= offset)
@@ -1065,7 +1089,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 if(uncorrectableWords.Contains(unit))
                 {
                     RecordUncorrectableRead(unit, offset, width, pc);
-                    RaiseBusError(cpu);
+                    if(raiseBusError && RaiseBusErrorOnUncorrectableRead)
+                    {
+                        RaiseBusError(cpu);
+                    }
                     return true;
                 }
             }
@@ -1888,34 +1915,60 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         {
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public;
             supported = false;
+            Action<bool> toggler = null;
+
             var uncProp = t.GetProperty("UncorrectableReadHook", flags)
                 ?? t.GetProperty("IsWordUncorrectableHook", flags);
-            if(uncProp == null || !uncProp.CanWrite)
+            if(uncProp != null && uncProp.CanWrite)
             {
-                return null;
+                var setMethod = uncProp.GetSetMethod(false);
+                if(setMethod != null)
+                {
+                    if(uncProp.PropertyType == typeof(Func<long, int, bool>))
+                    {
+                        var setter = (Action<Func<long, int, bool>>)Delegate.CreateDelegate(
+                            typeof(Action<Func<long, int, bool>>), target, setMethod);
+                        Func<long, int, bool> handler = OnTargetUncorrectableRead;
+                        supported = true;
+                        toggler += enable => setter(enable ? handler : null);
+                    }
+                    else if(uncProp.PropertyType == typeof(Func<long, bool>))
+                    {
+                        var setter = (Action<Func<long, bool>>)Delegate.CreateDelegate(
+                            typeof(Action<Func<long, bool>>), target, setMethod);
+                        Func<long, bool> handler = OnTargetUncorrectableRead1;
+                        supported = true;
+                        toggler += enable => setter(enable ? handler : null);
+                    }
+                }
             }
-            var setMethod = uncProp.GetSetMethod(false);
-            if(setMethod == null)
+
+            var queryProp = t.GetProperty("QueryUncorrectableReadHook", flags);
+            if(queryProp != null && queryProp.CanWrite)
             {
-                return null;
+                var setMethod = queryProp.GetSetMethod(false);
+                if(setMethod != null)
+                {
+                    if(queryProp.PropertyType == typeof(Func<long, int, bool>))
+                    {
+                        var setter = (Action<Func<long, int, bool>>)Delegate.CreateDelegate(
+                            typeof(Action<Func<long, int, bool>>), target, setMethod);
+                        Func<long, int, bool> handler = OnTargetQueryUncorrectableRead;
+                        supported = true;
+                        toggler += enable => setter(enable ? handler : null);
+                    }
+                    else if(queryProp.PropertyType == typeof(Func<long, bool>))
+                    {
+                        var setter = (Action<Func<long, bool>>)Delegate.CreateDelegate(
+                            typeof(Action<Func<long, bool>>), target, setMethod);
+                        Func<long, bool> handler = OnTargetQueryUncorrectableRead1;
+                        supported = true;
+                        toggler += enable => setter(enable ? handler : null);
+                    }
+                }
             }
-            if(uncProp.PropertyType == typeof(Func<long, int, bool>))
-            {
-                var setter = (Action<Func<long, int, bool>>)Delegate.CreateDelegate(
-                    typeof(Action<Func<long, int, bool>>), target, setMethod);
-                Func<long, int, bool> handler = OnTargetUncorrectableRead;
-                supported = true;
-                return enable => setter(enable ? handler : null);
-            }
-            if(uncProp.PropertyType == typeof(Func<long, bool>))
-            {
-                var setter = (Action<Func<long, bool>>)Delegate.CreateDelegate(
-                    typeof(Action<Func<long, bool>>), target, setMethod);
-                Func<long, bool> handler = OnTargetUncorrectableRead1;
-                supported = true;
-                return enable => setter(enable ? handler : null);
-            }
-            return null;
+
+            return toggler;
         }
 
         private static Func<long, int, byte[]> TryBindReadMethod(object target, Type type, string name)
@@ -2125,6 +2178,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(uncProp != null && uncProp.CanWrite)
             {
                 uncProp.SetValue(target, null, null);
+            }
+            var queryUncProp = t.GetProperty("QueryUncorrectableReadHook", flags);
+            if(queryUncProp != null && queryUncProp.CanWrite)
+            {
+                queryUncProp.SetValue(target, null, null);
             }
 
             var interruptedProp = t.GetProperty("OperationInterruptedHook", flags);

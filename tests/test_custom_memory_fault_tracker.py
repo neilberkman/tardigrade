@@ -254,3 +254,15 @@ def test_custom_memory_fault_tracker_interruption_hooks_and_tb_restart() -> None
     assert "OnPossessedThread" in halt_body
     assert "RequestTranslationBlockRestart(" in halt_body
     assert "AddHook(" in halt_body
+
+
+def test_custom_memory_fault_tracker_record_only_uncorrectable_query_api() -> None:
+    """Item 167: exposes QueryUncorrectableReadHook, CheckAndRecordUncorrectableRead, and RaiseBusErrorOnUncorrectableRead."""
+    src = (ROOT / "peripherals" / "CustomMemoryFaultTracker.cs").read_text(encoding="utf-8")
+    for token in (
+        "public bool RaiseBusErrorOnUncorrectableRead { get; set; } = true;",
+        "public bool CheckAndRecordUncorrectableRead(long offset, int width)",
+        "QueryUncorrectableReadHook",
+        "raiseBusError: false",
+    ):
+        assert token in src
