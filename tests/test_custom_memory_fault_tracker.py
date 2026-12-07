@@ -208,3 +208,18 @@ def test_profile_loader_and_trace_utils_recognize_custom_memory_fault_tracker(
         extra_peripherals=[],
     )
     assert _mram_trace_base(profile, repo_root=tmp_path) == 0x10200000
+
+
+def test_custom_memory_fault_tracker_short_circuits_reads_before_cpu_lookup() -> None:
+    """Item 156: OnTargetRead checks active consumers/ranges before calling TryGetActiveCpu."""
+    src = (ROOT / "peripherals" / "CustomMemoryFaultTracker.cs").read_text(encoding="utf-8")
+    start = src.index("private void OnTargetRead(")
+    end = src.index("private bool OnTargetUncorrectableRead1(", start)
+    body = src[start:end]
+    # All three active-consumer / range guards must appear before TryGetActiveCpu.
+    cpu_lookup_pos = body.index("TryGetActiveCpu(")
+    assert body.index("readSetTracker.OverlapsObservedRange(") < cpu_lookup_pos
+    assert body.index("readObserver.OverlapsObservedRange(") < cpu_lookup_pos
+    assert body.index("HasUncorrectableWordInSpan(") < cpu_lookup_pos
+    assert "if(!needReadSet && !needReadObserver && !needUncorrectable)" in body[:cpu_lookup_pos]
+    assert "SyncReadHookBinding(" in body

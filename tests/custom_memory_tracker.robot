@@ -90,3 +90,62 @@ CustomMemoryFaultTracker Supports Torn Modes Traces Read Set And Deferred Halt
     ${post_snap}=      Execute Command    python "print('%08X|%s' % (int(monitor.Machine['sysbus.tracker'].ReadDoubleWord(0x100)), str(monitor.Machine['sysbus.tracker'].IsAttached).lower()))"
     ${post_snap}=      Strip String    ${post_snap}
     Should Be Equal As Strings    ${post_snap}    DEADBEEF|true
+
+CustomMemoryFaultTracker Short Circuits Out Of Range Reads And Unbinds ReadHook When Idle
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/CustomMemoryFaultTracker.cs"
+    Execute Command    include "${FIXTURE_MODEL}"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescriptionFromString "cpu: CPU.CortexM @ sysbus { cpuType: \\"cortex-m4\\"; nvic: nvic }; nvic: IRQControllers.NVIC @ sysbus 0xE000E000 { -> cpu@0 }; boot: Memory.MappedMemory @ sysbus 0x00000000 { size: 0x1000 }; customMem: Memory.MinimalCustomMemory @ sysbus 0x10100000 { size: 0x100000; eraseFill: 0xFF }; tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000 { TargetPeripheral: customMem; FlashBaseAddress: 0x10100000; FlashSize: 0x100000; ProgramUnitSize: 4; EraseFill: 0xFF }; ram: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }"
+    # Initially idle: no active read consumer, so ReadHook and UncorrectableReadHook stay unbound.
+    ${idle_hooks}=     Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; print('%s|%s|%s|%s' % (str(t.ReadHookActive).lower(), str(m.ReadHook is None).lower(), str(t.UncorrectableReadHookActive).lower(), str(m.UncorrectableReadHook is None).lower()))"
+    ${idle_hooks}=     Strip String    ${idle_hooks}
+    Should Be Equal As Strings    ${idle_hooks}    false|true|false|true
+    # Configure persistent range [0x0F0000, 0x100000).
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.SetObservedPersistentRanges('0x0F0000:0x10000'); t.WriteDoubleWord(0x001000, 0x12345678); t.WriteDoubleWord(0x0F0010, 0xCAFEBABE)"
+    # Program A at 0x40: read ONLY out-of-range offset 0x001000 (0x10101000) twice, then b .
+    #   0x40: ldr r0, [pc, #8]   (0x4802 -> addr at 0x4C)
+    #   0x42: ldr r1, [r0, #0]   (0x6801)
+    #   0x44: ldr r2, [r0, #0]   (0x6802)
+    #   0x46: b .                (0xE7FE)
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x00000041); b.WriteDoubleWord(0xC, 0x00000081); b.WriteWord(0x80, 0xE7FE)"
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4802),(0x42,0x6801),(0x44,0x6802),(0x46,0xE7FE),(0x4C,0x1000),(0x4E,0x1010)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    cpu Reset
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; t.ClearReadCpuLookupCount(); t.BeginFirstReadObservation(c); t.BeginReadSetTracking(c)"
+    Execute Command    emulation RunFor "0.005"
+    ${oor_summary}=    Execute Command    python "t=monitor.Machine['sysbus.tracker']; print('%d|%s|%d|%s' % (int(t.ReadCpuLookupCount), str(t.ReadObserver.Observed).lower(), int(t.ReadSetTracker.TotalReads), str(t.ReadHookActive).lower()))"
+    ${oor_summary}=    Strip String    ${oor_summary}
+    Should Be Equal As Strings    ${oor_summary}    0|false|0|true
+    # Program B at 0x40: read out-of-range 0x10101000, then in-range 0x101F0010 at PC=0x46, then out-of-range 0x10101000 again.
+    #   0x40: ldr r0, [pc, #12]  (0x4803 -> 0x50: 0x10101000)
+    #   0x42: ldr r1, [pc, #16]  (0x4904 -> 0x54: 0x101F0010)
+    #   0x44: ldr r2, [r0, #0]   (0x6802 -> out-of-range)
+    #   0x46: ldr r3, [r1, #0]   (0x680B -> in-range 0x0F0010)
+    #   0x48: ldr r4, [r0, #0]   (0x6804 -> out-of-range after readObserver fired)
+    #   0x4A: b .                (0xE7FE)
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4803),(0x42,0x4904),(0x44,0x6802),(0x46,0x680B),(0x48,0x6804),(0x4A,0xE7FE),(0x50,0x1000),(0x52,0x1010),(0x54,0x0010),(0x56,0x101F)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    cpu Reset
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; t.ClearReadCpuLookupCount(); t.BeginFirstReadObservation(c); t.BeginReadSetTracking(c)"
+    Execute Command    emulation RunFor "0.005"
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; t.StopFirstReadObservation(); t.StopReadSetTracking(c)"
+    ${in_range}=       Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; o=t.ReadObserver; print('%d|%s|0x%X|0x%X|%s|%s|%s' % (int(t.ReadCpuLookupCount), str(o.Observed).lower(), int(o.Offset), int(o.PC), '|'.join(t.ReadSetTracker.ReadSpansToString().strip().splitlines()), str(t.ReadHookActive).lower(), str(m.ReadHook is None).lower()))"
+    ${in_range}=       Strip String    ${in_range}
+    # Exactly 1 CPU lookup (for 0x0F0010 only, 0 for both 0x001000 reads), first read at 0x0F0010 PC=0x46, ReadHook unbound after stop.
+    Should Be Equal As Strings    ${in_range}    1|true|0xF0010|0x46|983056:4|false|true
+    # Direct NotifyRead when idle still does zero CPU lookups.
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.NotifyRead(0x0F0010, 4, False)"
+    ${after_idle}=     Execute Command    python "print(int(monitor.Machine['sysbus.tracker'].ReadCpuLookupCount))"
+    ${after_idle}=     Strip String    ${after_idle}
+    Should Be Equal As Strings    ${after_idle}    1
+    # ReadObserver alone dynamically unbinds ReadHook immediately after the first in-range read!
+    Execute Command    cpu Reset
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; t.ClearReadCpuLookupCount(); t.BeginFirstReadObservation(c)"
+    ${obs_before}=     Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; print('%s|%s' % (str(t.ReadHookActive).lower(), str(m.ReadHook is not None).lower()))"
+    ${obs_before}=     Strip String    ${obs_before}
+    Should Be Equal As Strings    ${obs_before}    true|true
+    Execute Command    emulation RunFor "0.005"
+    ${obs_after}=      Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; print('%d|%s|%s|%s' % (int(t.ReadCpuLookupCount), str(t.ReadObserver.Observed).lower(), str(t.ReadHookActive).lower(), str(m.ReadHook is None).lower()))"
+    ${obs_after}=      Strip String    ${obs_after}
+    Should Be Equal As Strings    ${obs_after}    1|true|false|true
