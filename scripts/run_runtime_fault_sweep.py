@@ -24930,6 +24930,7 @@ def run_phase2_fault_chain(cuts, cross_check_expected=None, diagnostic=None):
     cpu_ref = monitor.Machine['sysbus.cpu']
     records = []
     previous_snapshot = None
+    pending_live_trace = None
     select_flash_torn_word = globals().get('_select_point_torn_word')
 
     for cut_index, (cut_at, cut_type) in enumerate(cuts):
@@ -25027,8 +25028,24 @@ def run_phase2_fault_chain(cuts, cross_check_expected=None, diagnostic=None):
         injected = was_fault_injected()
         if observation is not None:
             cut = (cut_at, 'erase' if cut_type == 'e' else 'write')
-            diagnostic['live'] = _state_search_finish_live_trace(diagnostic, observation, cut if injected else None)
-            diagnostic['ordinal'] = ordinal
+            _end_live_fn = globals().get('_state_search_end_live_trace')
+            _mat_live_fn = globals().get('_state_search_materialize_live_trace')
+            if callable(_end_live_fn) and callable(_mat_live_fn):
+                _end_live_fn(diagnostic)
+                if not injected or cross_check_expected is None:
+                    diagnostic['live'] = _mat_live_fn(
+                        observation, cut if injected else None
+                    )
+                    diagnostic['ordinal'] = ordinal
+                    pending_live_trace = None
+                else:
+                    pending_live_trace = (observation, cut, ordinal)
+            else:
+                diagnostic['live'] = _state_search_finish_live_trace(
+                    diagnostic, observation, cut if injected else None
+                )
+                diagnostic['ordinal'] = ordinal
+                pending_live_trace = None
         total_ops = get_total_erases() if cut_type == 'e' else get_total_writes()
         fault_address = get_last_write_address()
         _fault_pc_fn = globals().get('get_last_fault_pc')
@@ -25151,6 +25168,10 @@ def run_phase2_fault_chain(cuts, cross_check_expected=None, diagnostic=None):
     )
 
     if diagnostic is not None and cross_check_status.get('first_difference'):
+        if pending_live_trace is not None and 'live' not in diagnostic:
+            _obs, _lcut, _lord = pending_live_trace
+            diagnostic['live'] = _state_search_materialize_live_trace(_obs, _lcut)
+            diagnostic['ordinal'] = _lord
         return {'phase2_fault_chain': {'cross_check_persistent_state': cross_check_status}}
     if diagnostic is not None and cross_check_status.get('matched'):
         # A state-search live check exists to prove that replay reconstructed
@@ -25548,6 +25569,7 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
         backend['data'].EraseTraceEnabled = True
 
     observation = None
+    live_cut = None
     if diagnostic is not None:
         observation = _state_search_begin_live_trace(diagnostic)
         if diagnostic.get('preflight'):
@@ -25657,9 +25679,19 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
         p2_fault_call_context = _fault_ctx_fn() if callable(_fault_ctx_fn) else None
 
     if observation is not None:
-        cut = (p2_fault_at, 'erase' if is_p2_erase else 'write')
-        diagnostic['live'] = _state_search_finish_live_trace(diagnostic, observation, cut if p2_injected else None)
-        diagnostic['ordinal'] = 2
+        live_cut = (p2_fault_at, 'erase' if is_p2_erase else 'write') if p2_injected else None
+        _end_live_fn = globals().get('_state_search_end_live_trace')
+        _mat_live_fn = globals().get('_state_search_materialize_live_trace')
+        if callable(_end_live_fn) and callable(_mat_live_fn):
+            _end_live_fn(diagnostic)
+            if not p2_injected or cross_check_expected is None:
+                diagnostic['live'] = _mat_live_fn(observation, live_cut)
+                diagnostic['ordinal'] = 2
+        else:
+            diagnostic['live'] = _state_search_finish_live_trace(
+                diagnostic, observation, live_cut
+            )
+            diagnostic['ordinal'] = 2
     if p2_trace_enabled:
         backend['data'].WriteTraceEnabled = False
         backend['data'].EraseTraceEnabled = False
@@ -25722,6 +25754,11 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
             snapshot = {'flash': saved_flash_p2, 'uncorrectable_offsets': _snapshot_mram_uncorrectable_offsets()}
             cross_check_persistent_state = _phase2_chain_cross_check(snapshot, cross_check_expected, diagnostic)
             if cross_check_persistent_state.get('first_difference'):
+                if observation is not None and 'live' not in diagnostic:
+                    diagnostic['live'] = _state_search_materialize_live_trace(
+                        observation, live_cut
+                    )
+                    diagnostic['ordinal'] = 2
                 return {'phase2_fault': {'cross_check_persistent_state': cross_check_persistent_state}}
             if diagnostic is not None and cross_check_persistent_state.get('matched'):
                 # The state-search explorer uses the authoritative result for
@@ -29795,9 +29832,8 @@ def _state_search_end_live_trace(diagnostic):
     target.EraseTraceEnabled = False
 
 
-def _state_search_finish_live_trace(diagnostic, observation, injected_cut=None):
+def _state_search_materialize_live_trace(observation, injected_cut=None):
     initial, clock = observation
-    _state_search_end_live_trace(diagnostic)
     operations = _state_search_capture_trace(allow_faulted=True)
     timestamped_operations = _state_search_timestamp(operations, clock)
     if timestamped_operations is not None:
@@ -29818,6 +29854,80 @@ def _state_search_finish_live_trace(diagnostic, observation, injected_cut=None):
         if boundary is not None:
             tracking_base = boundary.identity_hex()
     return initial, operations, tracking_base
+
+
+def _state_search_finish_live_trace(diagnostic, observation, injected_cut=None):
+    _state_search_end_live_trace(diagnostic)
+    return _state_search_materialize_live_trace(observation, injected_cut=injected_cut)
+
+
+def _state_search_call_context_range_spec(address_ranges, flash_base):
+    """Build half-open NVM byte-offset spans for range-scoped call_context capture.
+
+    ``address_ranges`` uses inclusive ``end`` addresses (matching
+    ``operation_in_address_ranges``).  Returns ``(spec_str, spans_tuple)``.
+    """
+    if not address_ranges:
+        return None, ()
+    base = int(flash_base)
+    spans = []
+    parts = []
+    for item in address_ranges:
+        if not isinstance(item, dict):
+            continue
+        start_addr = item.get('start')
+        end_addr = item.get('end')
+        if start_addr is None or end_addr is None:
+            continue
+        start_off = max(0, int(start_addr) - base)
+        end_excl = int(end_addr) - base + 1
+        if end_excl > start_off:
+            spans.append((start_off, end_excl))
+            parts.append('{}:{}'.format(start_off, end_excl))
+    if not spans:
+        return None, ()
+    return ','.join(parts), tuple(spans)
+
+
+def _state_search_strip_out_of_range_call_context(operations, offset_spans):
+    """Drop call_context from operations outside ``offset_spans`` (non-FaultTracker fallback)."""
+    if not offset_spans or not operations:
+        return operations
+
+    def _overlaps(op):
+        off = int(op.get('offset', 0))
+        length = (
+            int(op.get('width', 1))
+            if op.get('kind') == 'write'
+            else int(op.get('erase_size', 1))
+        )
+        end = off + max(1, length)
+        for span_start, span_end in offset_spans:
+            if off < span_end and end > span_start:
+                return True
+        return False
+
+    compact_type = globals().get('CompactTrace')
+    if compact_type is not None and isinstance(operations, compact_type):
+        def _filtered():
+            for op in operations:
+                if op.get('call_context') and not _overlaps(op):
+                    cleaned = dict(op)
+                    cleaned.pop('call_context', None)
+                    yield cleaned
+                else:
+                    yield op
+        return normalize_compact_trace(_filtered())
+
+    result = []
+    for op in operations:
+        if op.get('call_context') and not _overlaps(op):
+            cleaned = dict(op)
+            cleaned.pop('call_context', None)
+            result.append(cleaned)
+        else:
+            result.append(op)
+    return result
 
 
 def _state_search_enable_operation_trace(target):
@@ -31401,12 +31511,28 @@ def _state_search_boot_state(
         start_identity = None
         trace_clock = None
         operation_trace_mode = 'disabled_terminal_generation'
+        call_ctx_spec = None
+        call_ctx_spans = ()
+        call_ctx_ranges_applied = False
         _prior_virtual_us = (
             float(snapshot_record.get('virtual_us', 0.0) or 0.0)
             if snapshot_record is not None
             else 0.0
         )
         if capture_recovery_trace:
+            if (
+                not observe_trace
+                and not corpus_replay
+                and isinstance(phase2_state_search, dict)
+                and phase2_state_search.get('address_ranges')
+            ):
+                call_ctx_spec, call_ctx_spans = _state_search_call_context_range_spec(
+                    phase2_state_search.get('address_ranges'),
+                    state.region('nvm').base_address,
+                )
+            if call_ctx_spec and hasattr(target, 'SetCallContextRanges'):
+                target.SetCallContextRanges(call_ctx_spec)
+                call_ctx_ranges_applied = True
             operation_trace_mode = _state_search_enable_operation_trace(target)
             if (observe_trace or phase2_state_search.get('cross_check_every', 100)
                     or phase2_state_search.get('determinism_preflight')
@@ -31459,6 +31585,8 @@ def _state_search_boot_state(
                 target.EraseTraceEnabled = False
                 if hasattr(target, 'OperationTraceFastMode'):
                     target.OperationTraceFastMode = False
+                if call_ctx_ranges_applied and hasattr(target, 'ClearCallContextRanges'):
+                    target.ClearCallContextRanges()
         if (
             snapshot_record is not None
             and isinstance(snapshot_record.get('pre_snapshot_coverage'), dict)
@@ -31499,6 +31627,10 @@ def _state_search_boot_state(
             )
             if timestamped_operations is not None:
                 recovery_operations = timestamped_operations
+        if call_ctx_spans and not call_ctx_ranges_applied and recovery_operations:
+            recovery_operations = _state_search_strip_out_of_range_call_context(
+                recovery_operations, call_ctx_spans
+            )
         _corpus_enrich = globals().get('_chain_corpus_enrich_operations')
         if callable(_corpus_enrich):
             recovery_operations = _corpus_enrich(
@@ -31866,7 +31998,25 @@ def _run_verified_snapshot_boot(
         )
 
 
-def _state_search_live_cross_check(state, chain, generation, operation, source_for=None):
+class _DeferredCrossCheckMismatch(Exception):
+    """Carry live cross-check mismatch evidence back to CPython for comparison."""
+
+    def __init__(self, status, ordinal, live_start, live_ops, live_base, base, fill):
+        Exception.__init__(
+            self, str(status.get('error') or 'recovery state cross-check mismatch')
+        )
+        self.status = status
+        self.ordinal = int(ordinal)
+        self.live_start = live_start
+        self.live_ops = live_ops
+        self.live_base = live_base
+        self.base = int(base)
+        self.fill = int(fill)
+
+
+def _state_search_live_cross_check(
+    state, chain, generation, operation, source_for=None, defer_comparison=False
+):
     if int(generation) < 2 or len(chain) < 2:
         return False
     live_cuts = [
@@ -31877,7 +32027,11 @@ def _state_search_live_cross_check(state, chain, generation, operation, source_f
         for cut in chain
     ]
     diagnostic = {}
-    options = {'diagnostic': diagnostic} if source_for is not None else {}
+    options = (
+        {'diagnostic': diagnostic}
+        if (source_for is not None or defer_comparison)
+        else {}
+    )
     try:
         if len(live_cuts) == 2:
             live_result = run_phase2_fault(
@@ -31902,9 +32056,13 @@ def _state_search_live_cross_check(state, chain, generation, operation, source_f
             _state_search_end_live_trace(diagnostic)
     if isinstance(status, dict) and not status.get('matched') and diagnostic.get('live') is not None:
         ordinal = diagnostic['ordinal']
-        expected, full_length, computed_start, computed_base = source_for(chain[:ordinal])
         live_start, live, live_base = diagnostic['live']
         base, _, _, fill = _replay_storage_geometry()
+        if defer_comparison and source_for is None:
+            raise _DeferredCrossCheckMismatch(
+                status, ordinal, live_start, [dict(op) for op in live], live_base, base, fill
+            )
+        expected, full_length, computed_start, computed_base = source_for(chain[:ordinal])
         difference = status.get('first_difference')
         comparison = compare_recovery_traces(
             expected, live, computed_start, live_start, base, fill, difference,
@@ -33470,6 +33628,7 @@ def run_recovery_state_search_worker():
                 generation = int(req.get('generation', 2))
                 operation = req.get('operation')
                 sources = req.get('sources') or {}
+                include_diagnostic = bool(req.get('include_diagnostic', False))
 
                 def _source_for(prefix_chain):
                     key = str(len(prefix_chain))
@@ -33487,11 +33646,27 @@ def run_recovery_state_search_worker():
                     status = _state_search_live_cross_check(
                         st, chain, generation, operation,
                         source_for=_source_for if sources else None,
+                        defer_comparison=(include_diagnostic and not sources),
                     )
                     _write_state_search_json(resp_path, {
                         'ok': True,
                         'seq': next_seq,
                         'status': status,
+                        'worker_boot_s': round(max(0.0, _time.time() - cc_t0), 6),
+                    })
+                except _DeferredCrossCheckMismatch as deferred:
+                    _write_state_search_json(resp_path, {
+                        'ok': False,
+                        'seq': next_seq,
+                        'deferred_mismatch': {
+                            'status': deferred.status,
+                            'ordinal': deferred.ordinal,
+                            'live_start': deferred.live_start,
+                            'live_operations': deferred.live_ops,
+                            'live_base': deferred.live_base,
+                            'base': deferred.base,
+                            'fill': deferred.fill,
+                        },
                         'worker_boot_s': round(max(0.0, _time.time() - cc_t0), 6),
                     })
                 except RecoveryTraceMismatch as mismatch:

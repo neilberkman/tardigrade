@@ -326,6 +326,8 @@ namespace Antmicro.Renode.Peripherals.SPI
         public RecoveryTraceTimes TraceTimes => tracker.TraceTimes;
         public string WriteCallContextToString() => tracker.WriteCallContextToString();
         public string EraseCallContextToString() => tracker.EraseCallContextToString();
+        public void SetCallContextRanges(string spec) => tracker.SetCallContextRanges(spec);
+        public void ClearCallContextRanges() => tracker.ClearCallContextRanges();
         public byte[] FaultFlashSnapshot { get => tracker.FaultFlashSnapshot; set => tracker.FaultFlashSnapshot = value; }
         public bool DriverErrorFired { get => tracker.DriverErrorFired; set => tracker.DriverErrorFired = value; }
         public bool DriverErrorRequiresReturnHook => true;
@@ -351,6 +353,8 @@ namespace Antmicro.Renode.Peripherals.SPI
         public bool WriteTraceEnabled { get => tracker.WriteTraceEnabled; set => tracker.WriteTraceEnabled = value; }
         public int WriteTraceCount => tracker.WriteTraceCount;
         public string WriteTraceToString() => tracker.WriteTraceToString();
+        public IEnumerable<Tuple<ulong, int, ulong, int, ulong, string>> DrainWriteTraceContexts()
+            => tracker.DrainWriteTraceContexts();
         public void WriteTraceClear() => tracker.WriteTraceClear();
         public bool WriteTraceWidthExplicit => true;
         public bool PerWriteAccurate => true;
@@ -1552,7 +1556,12 @@ namespace Antmicro.Renode.Peripherals.SPI
             }
             if(backingMemory != null)
             {
-                backingMemory.WriteBytes(StorageBaseOffset + devOffset, new[] { value }, 0, 1);
+                var single = new[] { value };
+                backingMemory.WriteBytes(StorageBaseOffset + devOffset, single, 0, 1);
+                if(companionNvmc != null)
+                {
+                    companionNvmc.SyncShadowRange(StorageBaseOffset + devOffset, single, 0, 1);
+                }
                 return;
             }
             internalStorage[devOffset] = value;
@@ -1593,12 +1602,20 @@ namespace Antmicro.Renode.Peripherals.SPI
                 if(index == 0 && avail == data.Length)
                 {
                     backingMemory.WriteBytes(StorageBaseOffset + devOffset, data, 0, avail);
+                    if(companionNvmc != null)
+                    {
+                        companionNvmc.SyncShadowRange(StorageBaseOffset + devOffset, data, 0, avail);
+                    }
                 }
                 else
                 {
                     byte[] slice = new byte[avail];
                     Array.Copy(data, index, slice, 0, avail);
                     backingMemory.WriteBytes(StorageBaseOffset + devOffset, slice, 0, avail);
+                    if(companionNvmc != null)
+                    {
+                        companionNvmc.SyncShadowRange(StorageBaseOffset + devOffset, slice, 0, avail);
+                    }
                 }
                 return;
             }
@@ -1637,6 +1654,10 @@ namespace Antmicro.Renode.Peripherals.SPI
                 byte[] buf = new byte[avail];
                 FillArray(buf, 0, avail, fill);
                 backingMemory.WriteBytes(StorageBaseOffset + devOffset, buf, 0, avail);
+                if(companionNvmc != null)
+                {
+                    companionNvmc.SyncShadowRange(StorageBaseOffset + devOffset, buf, 0, avail);
+                }
                 return;
             }
             FillArray(internalStorage, (int)devOffset, avail, fill);

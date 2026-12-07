@@ -239,10 +239,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 if(!Wear.FailureEnabled || !Wear.RejectProgram(rel, width, pc))
                 {
                     programBuffer.Program(Flash, off, data);
-                }
-                if(operationTraceShadow != null && off >= 0 && off <= operationTraceShadow.Length - 4)
-                {
-                    Array.Copy(data, 0, operationTraceShadow, off, 4);
+                    if(operationTraceShadow != null && off >= 0 && off <= operationTraceShadow.Length - 4)
+                    {
+                        Array.Copy(data, 0, operationTraceShadow, off, 4);
+                    }
+                    if(wenSnapshot != null && off >= 0 && off <= wenSnapshot.Length - 4)
+                    {
+                        Array.Copy(data, 0, wenSnapshot, off, 4);
+                    }
                 }
                 RunNextBufferedProgram();
             });
@@ -322,11 +326,26 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public byte EraseFill { get; set; } = 0xFF;
 
-        public bool WriteTraceEnabled { get => tracker.WriteTraceEnabled; set => tracker.WriteTraceEnabled = value; }
+        public bool WriteTraceEnabled
+        {
+            get => tracker.WriteTraceEnabled;
+            set
+            {
+                tracker.WriteTraceEnabled = value;
+                if(!value)
+                {
+                    wenSnapshot = null;
+                }
+            }
+        }
         public int WriteTraceCount => tracker.WriteTraceCount;
         public string WriteTraceToString() => tracker.WriteTraceToString();
+        public IEnumerable<Tuple<ulong, int, ulong, int, ulong, string>> DrainWriteTraceContexts()
+            => tracker.DrainWriteTraceContexts();
         public RecoveryTraceTimes TraceTimes => tracker.TraceTimes;
         public string WriteCallContextToString() => tracker.WriteCallContextToString();
+        public void SetCallContextRanges(string spec) => tracker.SetCallContextRanges(spec);
+        public void ClearCallContextRanges() => tracker.ClearCallContextRanges();
         public void WriteTraceClear() => tracker.WriteTraceClear();
         // WEN diffing reconstructs aligned four-byte word writes, so every
         // trace row has an explicit, replay-safe width.
@@ -369,6 +388,22 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         {
             wenSnapshot = null;
             programBuffer.RefreshIfPrepared(Flash);
+        }
+
+        public void SyncShadowRange(long offset, byte[] data, int index, int count)
+        {
+            if(data == null || count <= 0 || offset < 0)
+            {
+                return;
+            }
+            if(wenSnapshot != null && offset + count <= wenSnapshot.Length)
+            {
+                Array.Copy(data, index, wenSnapshot, offset, count);
+            }
+            if(operationTraceShadow != null && offset + count <= operationTraceShadow.Length)
+            {
+                Array.Copy(data, index, operationTraceShadow, offset, count);
+            }
         }
 
         // Read-fault injection stubs.  NRF52NVMC uses MappedMemory for CPU
@@ -556,10 +591,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 }
                 int off = (int)rel;
                 wenWritePcs[off] = pc;
-                var fastCtx = tracker.CaptureCallContext(pc);
-                if(!string.IsNullOrEmpty(fastCtx))
+                if(tracker.ShouldCaptureCallContext(off, 4))
                 {
-                    wenWriteContexts[off] = fastCtx;
+                    var fastCtx = tracker.CaptureCallContext(pc);
+                    if(!string.IsNullOrEmpty(fastCtx))
+                    {
+                        wenWriteContexts[off] = fastCtx;
+                    }
                 }
                 if(wenWriteOffsets.Count == 0 || wenWriteOffsets[wenWriteOffsets.Count - 1] != off)
                 {
@@ -569,7 +607,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             int startAligned = (int)(rel & ~3L);
             int endAligned = (int)((rel + Math.Max(1U, width) - 1) & ~3L);
-            var hookCtx = tracker.CaptureCallContext(pc);
+            var spanLen = Math.Max(4, endAligned - startAligned + 4);
+            var hookCtx = tracker.ShouldCaptureCallContext(startAligned, spanLen)
+                ? tracker.CaptureCallContext(pc)
+                : null;
             for(int off = startAligned; off <= endAligned; off += 4)
             {
                 if(off >= 0 && off <= FlashSize - 4)
@@ -860,6 +901,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                             break; // Stop counting further words.
                         }
                     }
+                    if(!FaultFired)
+                    {
+                        wenSnapshot = current;
+                    }
                 }
             }
             else if(directOperationTrace)
@@ -921,7 +966,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 wenWriteOffsets.Clear();
                 wenWritePcs.Clear();
                 wenWriteContexts.Clear();
-                wenSnapshot = null;
+                if(!WriteTraceEnabled || AnyFaultFired || WriteFaultMode != 0)
+                {
+                    wenSnapshot = null;
+                }
                 wenFlushedAnyInWindow = false;
             }
             HaltCpuOnImmediateStopFault();
@@ -1297,13 +1345,20 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     }
                 }
             }
-            if(operationTraceShadow != null && Flash != null)
+            if((operationTraceShadow != null || wenSnapshot != null) && Flash != null)
             {
                 var offset = pageAddr - FlashBaseAddress;
                 if(offset >= 0 && offset + PageSize <= FlashSize)
                 {
                     var currentPage = Flash.ReadBytes(offset, PageSize);
-                    Array.Copy(currentPage, 0, operationTraceShadow, offset, PageSize);
+                    if(operationTraceShadow != null)
+                    {
+                        Array.Copy(currentPage, 0, operationTraceShadow, offset, PageSize);
+                    }
+                    if(wenSnapshot != null)
+                    {
+                        Array.Copy(currentPage, 0, wenSnapshot, offset, PageSize);
+                    }
                 }
             }
             HaltCpuOnImmediateStopFault();
@@ -1343,9 +1398,17 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     var data = worn ? Wear.ErasedBytes(offset, remaining, EraseFill) : fillData;
                     Flash.WriteBytes(offset, data, 0, data.Length);
                 }
-                if(operationTraceShadow != null)
+                if(operationTraceShadow != null || wenSnapshot != null)
                 {
-                    operationTraceShadow = Flash.ReadBytes(0, checked((int)FlashSize));
+                    var fresh = Flash.ReadBytes(0, checked((int)FlashSize));
+                    if(operationTraceShadow != null)
+                    {
+                        operationTraceShadow = fresh;
+                    }
+                    if(wenSnapshot != null)
+                    {
+                        wenSnapshot = (byte[])fresh.Clone();
+                    }
                 }
                 if(Wear.FailureEnabled && timing == FlashTiming.Off) programBuffer.RefreshIfPrepared(Flash);
             }

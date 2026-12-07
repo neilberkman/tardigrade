@@ -204,6 +204,62 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public bool WriteTraceEnabled;
         public bool EraseTraceEnabled;
+        private List<Tuple<long, long>> callContextRanges;
+
+        public void SetCallContextRanges(string spec)
+        {
+            if(string.IsNullOrEmpty(spec))
+            {
+                callContextRanges = null;
+                return;
+            }
+            var parsed = new List<Tuple<long, long>>();
+            foreach(var rawPart in spec.Split(','))
+            {
+                var part = rawPart.Trim();
+                if(part.Length == 0)
+                {
+                    continue;
+                }
+                var sep = part.IndexOf(':');
+                if(sep <= 0 || sep >= part.Length - 1)
+                {
+                    continue;
+                }
+                long start;
+                long end;
+                if(long.TryParse(part.Substring(0, sep), out start)
+                   && long.TryParse(part.Substring(sep + 1), out end)
+                   && end > start)
+                {
+                    parsed.Add(Tuple.Create(start, end));
+                }
+            }
+            callContextRanges = parsed.Count > 0 ? parsed : null;
+        }
+
+        public void ClearCallContextRanges()
+        {
+            callContextRanges = null;
+        }
+
+        public bool ShouldCaptureCallContext(long byteOffset, int width)
+        {
+            if(callContextRanges == null)
+            {
+                return true;
+            }
+            var spanEnd = byteOffset + Math.Max(1, width);
+            for(var i = 0; i < callContextRanges.Count; i++)
+            {
+                var range = callContextRanges[i];
+                if(byteOffset < range.Item2 && spanEnd > range.Item1)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         public bool WriteFaultRequiresImmediateStop => FaultFired && WriteFaultMode == 0;
         public bool FaultRequiresImmediateStop => EraseFaultFired || WriteFaultRequiresImmediateStop;
@@ -240,7 +296,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 effectivePc = CurrentCpuPc();
             }
-            if((WriteTraceEnabled || faultHit) && string.IsNullOrEmpty(effectiveCtx))
+            var captureTraceCtx = WriteTraceEnabled && ShouldCaptureCallContext(byteOffset, width);
+            if((captureTraceCtx || faultHit) && string.IsNullOrEmpty(effectiveCtx))
             {
                 effectiveCtx = CaptureCallContext(effectivePc);
             }
@@ -252,7 +309,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 {
                     writeTracePcs[TotalWordWrites] = effectivePc;
                 }
-                if(!string.IsNullOrEmpty(effectiveCtx))
+                if(captureTraceCtx && !string.IsNullOrEmpty(effectiveCtx))
                 {
                     writeTraceCallContexts[TotalWordWrites] = effectiveCtx;
                 }
@@ -308,7 +365,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 effectivePc = CurrentCpuPc();
             }
-            if((EraseTraceEnabled || faultHit) && string.IsNullOrEmpty(effectiveCtx))
+            var captureTraceCtx = EraseTraceEnabled && ShouldCaptureCallContext(offset, eraseSize);
+            if((captureTraceCtx || faultHit) && string.IsNullOrEmpty(effectiveCtx))
             {
                 effectiveCtx = CaptureCallContext(effectivePc);
             }
@@ -316,7 +374,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 TraceTimes.Record(true, TotalPageErases);
                 eraseTrace.Add(Tuple.Create(TotalPageErases, offset, TotalWordWrites, eraseSize, effectivePc));
-                if(!string.IsNullOrEmpty(effectiveCtx))
+                if(captureTraceCtx && !string.IsNullOrEmpty(effectiveCtx))
                 {
                     eraseTraceCallContexts[TotalPageErases] = effectiveCtx;
                 }

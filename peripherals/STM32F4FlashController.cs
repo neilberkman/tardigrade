@@ -190,6 +190,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public RecoveryTraceTimes TraceTimes => tracker.TraceTimes;
         public string WriteCallContextToString() => tracker.WriteCallContextToString();
         public string EraseCallContextToString() => tracker.EraseCallContextToString();
+        public void SetCallContextRanges(string spec) => tracker.SetCallContextRanges(spec);
+        public void ClearCallContextRanges() => tracker.ClearCallContextRanges();
         public byte[] FaultFlashSnapshot { get => tracker.FaultFlashSnapshot; set => tracker.FaultFlashSnapshot = value; }
 
         // Kept for backward compatibility with .resc scripts (no-op).
@@ -711,7 +713,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(off >= 0)
             {
                 pgLastWritePc = pc;
-                pgLastWriteContext = tracker.CaptureCallContext(pc);
+                pgLastWriteContext = tracker.ShouldCaptureCallContext(off, (int)Math.Max(1U, width))
+                    ? tracker.CaptureCallContext(pc)
+                    : null;
                 if(off <= FlashSize - width)
                 {
                     if(OperationTiming != FlashTiming.Off)

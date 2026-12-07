@@ -1625,6 +1625,286 @@ class TestConcurrentStateSearch(unittest.TestCase):
                 self.assertIsNone(w._stdout_fp)
                 self.assertIsNone(w._stderr_fp)
 
+    def test_run_cross_check_defers_sources_on_pass_and_reconstructs_mismatch_in_cpython(self):
+        """Passing cross-checks omit sources JSON; deferred mismatches rebuild RecoveryTraceMismatch."""
+        import json
+        import tempfile
+        from pathlib import Path
+        from concurrent_state_search import RenodeStateSearchWorker
+        from recovery_trace_comparison import RecoveryTraceMismatch
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            w = object.__new__(RenodeStateSearchWorker)
+            w.worker_id = 0
+            w.ipc_dir = td_path
+            w.boot_timeout_s = 10.0
+            w.flash_base = 0x08000000
+            w._proc = None
+            w._seq = 0
+            w._pending_seq = None
+
+            state = PersistentState.from_bytes(bytearray(b"\xFF" * 16), name="nvm", base_address=0x08000000)
+            chain = [
+                {"operation": "write", "operation_index": 0, "trace_sequence": 0},
+                {"operation": "write", "operation_index": 1, "trace_sequence": 1},
+            ]
+            source_calls = []
+
+            def _source_for(prefix):
+                source_calls.append(len(prefix))
+                expected_ops = [
+                    {"kind": "write", "region": "nvm", "offset": 0, "width": 4, "value": 0x11223344},
+                    {"kind": "write", "region": "nvm", "offset": 4, "width": 4, "value": 0x55667788},
+                ]
+                return expected_ops, 5, "start_aa", "base_bb"
+
+            # Passing cross-check: no sources serialized, source_for never invoked.
+            (td_path / "resp_1.json").write_text(
+                json.dumps({"ok": True, "seq": 1, "status": {"matched": True}}),
+                encoding="utf-8",
+            )
+            status = w.run_cross_check(
+                state=state,
+                chain=chain,
+                generation=2,
+                operation=chain[-1],
+                source_for=_source_for,
+            )
+            self.assertEqual(status, {"matched": True})
+            self.assertEqual(source_calls, [])
+            req1 = json.loads((td_path / "req_1.json").read_text(encoding="utf-8"))
+            self.assertNotIn("sources", req1)
+            self.assertTrue(req1.get("include_diagnostic"))
+
+            # Deferred mismatch: CPython invokes source_for once and builds exact RecoveryTraceMismatch.
+            (td_path / "resp_2.json").write_text(
+                json.dumps({
+                    "ok": False,
+                    "seq": 2,
+                    "deferred_mismatch": {
+                        "status": {
+                            "matched": False,
+                            "error_kind": "recovery_state_cross_check_mismatch",
+                            "first_difference": {
+                                "kind": "bytes",
+                                "region": "nvm",
+                                "offset": 4,
+                                "address": "0x08000004",
+                                "expected": "0x88",
+                                "observed": "0x99",
+                            },
+                        },
+                        "ordinal": 2,
+                        "live_start": "start_aa",
+                        "live_operations": [
+                            {"kind": "write", "region": "nvm", "offset": 0, "width": 4, "value": 0x11223344},
+                            {"kind": "write", "region": "nvm", "offset": 4, "width": 4, "value": 0x55667799},
+                        ],
+                        "live_base": "base_bb",
+                        "base": 0x08000000,
+                        "fill": 0xFF,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(RecoveryTraceMismatch) as ctx:
+                w.run_cross_check(
+                    state=state,
+                    chain=chain,
+                    generation=2,
+                    operation=chain[-1],
+                    source_for=_source_for,
+                )
+            self.assertEqual(source_calls, [2])
+            mm = ctx.exception
+            self.assertEqual(mm.kind, "recovery_state_cross_check_mismatch")
+            self.assertEqual(mm.comparison["cut"], 2)
+            self.assertEqual(mm.comparison["computed_full_trace_length"], 5)
+            self.assertEqual(mm.comparison["classification"], "same operations, different data")
+            self.assertEqual(mm.comparison["cuts"], chain)
+            self.assertIn("0x08000004", mm.reason)
+
+    def test_run_on_idle_worker_keeps_peer_workers_running(self):
+        """run_on_idle_worker reserves one worker without stalling peer boot workers."""
+        from concurrent_state_search import ConcurrentBootCoordinator
+
+        def _fake_boot(state, chain, generation, **_kw):
+            return {"boot_outcome": "success"}, [], state
+
+        workers = [
+            _ThreadedFakeWorker(0, _fake_boot, extra_delay_s=0.06),
+            _ThreadedFakeWorker(1, _fake_boot, extra_delay_s=0.06),
+        ]
+        coord = ConcurrentBootCoordinator(workers, poll_interval_s=0.002)
+
+        st0 = PersistentState.from_bytes(bytearray(b"\x01" * 8), name="nvm", base_address=0)
+        # Put worker 0 in flight with a boot; worker 1 is idle.
+        coord._submit_to_worker(
+            workers[0],
+            ("k0",),
+            state=st0,
+            chain=({"operation": "write", "operation_index": 0},),
+            generation=1,
+        )
+        chosen = []
+        peer_busy_during_task = []
+
+        def _task(w):
+            chosen.append(w.worker_id)
+            # Worker 0 must still be in flight (we did NOT wait_all_idle).
+            peer_busy_during_task.append(0 in coord._in_flight)
+            # Reserve must exclude worker 1 from _idle_workers().
+            self.assertNotIn(w, coord._idle_workers())
+            time.sleep(0.02)
+            return "ok"
+
+        res = coord.run_on_idle_worker(_task)
+        self.assertEqual(res, "ok")
+        self.assertEqual(chosen, [1])
+        self.assertEqual(peer_busy_during_task, [True])
+        # After returning, worker 1 is released back to idle and active_s was recorded.
+        self.assertIn(workers[1], coord._idle_workers())
+        self.assertGreater(coord._per_worker[1]["active_s"], 0.0)
+        # Drain remaining boot on worker 0 cleanly.
+        coord.wait_all_idle()
+        self.assertIn(("k0",), coord._completed)
+
+    def test_state_search_call_context_range_scoping_helpers_and_cs_guards(self):
+        """Range-scoped call_context omits stack dumps outside address_ranges while keeping pc."""
+        import ast
+        from pathlib import Path
+        from compact_trace import normalize_compact_trace
+
+        root = Path(__file__).resolve().parents[1]
+        # Extract the two standalone IronPython-compatible helpers from run_runtime_fault_sweep.py.
+        src = (root / "scripts" / "run_runtime_fault_sweep.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        ns = {
+            "normalize_compact_trace": normalize_compact_trace,
+            "CompactTrace": type(normalize_compact_trace([])),
+        }
+        ns["globals"] = lambda: ns
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in (
+                "_state_search_call_context_range_spec",
+                "_state_search_strip_out_of_range_call_context",
+            ):
+                code = compile(ast.Module(body=[node], type_ignores=[]), "<helper>", "exec")
+                exec(code, ns)
+
+        range_spec = ns["_state_search_call_context_range_spec"]
+        strip_ctx = ns["_state_search_strip_out_of_range_call_context"]
+
+        # Inclusive end -> half-open byte-offset spans.
+        spec, spans = range_spec(
+            [{"start": 0x08020000, "end": 0x080203FF}, {"start": 0x0807E000, "end": 0x0807FFFF}],
+            0x08000000,
+        )
+        self.assertEqual(spec, "131072:132096,516096:524288")
+        self.assertEqual(spans, ((0x20000, 0x20400), (0x7E000, 0x80000)))
+        self.assertEqual(range_spec([], 0x08000000), (None, ()))
+
+        raw_ops = [
+            {"kind": "write", "write_index": 1, "region": "nvm", "offset": 0x20000, "width": 4, "value": 1, "pc": "0x08001000", "call_context": "ctx_in"},
+            {"kind": "write", "write_index": 2, "region": "nvm", "offset": 0x30000, "width": 4, "value": 2, "pc": "0x08001004", "call_context": "ctx_out"},
+            {"kind": "erase", "erase_index": 1, "region": "nvm", "offset": 0x70000, "erase_size": 0x10000, "pc": "0x08001008", "call_context": "ctx_erase_overlap"},
+            {"kind": "erase", "erase_index": 2, "region": "nvm", "offset": 0x40000, "erase_size": 0x4000, "pc": "0x0800100C", "call_context": "ctx_erase_out"},
+        ]
+        # Verify both list and CompactTrace inputs.
+        for container in (raw_ops, normalize_compact_trace(raw_ops)):
+            cleaned = list(strip_ctx(container, spans))
+            self.assertEqual(cleaned[0].get("call_context"), "ctx_in")
+            self.assertNotIn("call_context", cleaned[1])
+            self.assertEqual(cleaned[1].get("pc"), "0x08001004")
+            self.assertEqual(cleaned[2].get("call_context"), "ctx_erase_overlap")
+            self.assertNotIn("call_context", cleaned[3])
+            self.assertEqual(cleaned[3].get("pc"), "0x0800100C")
+
+        # Verify C# FaultTracker + controllers wire ShouldCaptureCallContext and keep faultHit unconditional.
+        ft_cs = (root / "peripherals" / "FaultTracker.cs").read_text(encoding="utf-8")
+        self.assertIn("public void SetCallContextRanges(string spec)", ft_cs)
+        self.assertIn("public void ClearCallContextRanges()", ft_cs)
+        self.assertIn("public bool ShouldCaptureCallContext(long byteOffset, int width)", ft_cs)
+        self.assertIn("if((captureTraceCtx || faultHit) && string.IsNullOrEmpty(effectiveCtx))", ft_cs)
+        for cs_name in ("NRF52NVMC.cs", "STM32F4FlashController.cs"):
+            cs_src = (root / "peripherals" / cs_name).read_text(encoding="utf-8")
+            self.assertIn("SetCallContextRanges", cs_src)
+            self.assertIn("ClearCallContextRanges", cs_src)
+            self.assertIn("ShouldCaptureCallContext", cs_src)
+
+    def test_async_pipelined_cross_checks_overlap_across_workers_and_fail_closed(self):
+        """submit_cross_check runs cross-checks concurrently across N workers and propagates mismatches."""
+        import threading
+        from concurrent_state_search import ConcurrentBootCoordinator
+        from recovery_trace_comparison import RecoveryTraceMismatch
+
+        class _AsyncCCWorker(_ThreadedFakeWorker):
+            def __init__(self, wid, *, cc_delay_s=0.05, fail_mismatch=False):
+                super().__init__(wid, lambda s, c, g, **_kw: ({"boot_outcome": "success"}, [], s))
+                self._cc_delay_s = cc_delay_s
+                self._fail_mismatch = fail_mismatch
+                self._cc_done = None
+                self._cc_err = None
+                self._cc_seq = None
+
+            def submit_cross_check(self, *, state, chain, generation, operation, source_for=None):
+                self._seq += 1
+                seq = self._seq
+                self._cc_seq = seq
+                self._cc_done = None
+                self._cc_err = None
+
+                def _run():
+                    time.sleep(self._cc_delay_s)
+                    if self._fail_mismatch:
+                        self._cc_err = RecoveryTraceMismatch(
+                            "synthetic mismatch", {"classification": "different operation sequence"},
+                        )
+                    else:
+                        self._cc_done = (seq, {"matched": True, "state_identity": state.identity_hex()}, self._cc_delay_s)
+
+                threading.Thread(target=_run, daemon=True).start()
+                return seq
+
+            def poll_cross_check(self):
+                if self._cc_err is not None:
+                    err = self._cc_err
+                    self._cc_err = None
+                    self._cc_seq = None
+                    raise err
+                if self._cc_done is not None:
+                    res = self._cc_done
+                    self._cc_done = None
+                    self._cc_seq = None
+                    return res
+                return None
+
+        # 1. Three concurrent cross-checks across 3 workers overlap (~0.08s, not ~0.24s).
+        workers = [_AsyncCCWorker(i, cc_delay_s=0.08) for i in range(3)]
+        coord = ConcurrentBootCoordinator(workers, poll_interval_s=0.002)
+        st = PersistentState.from_bytes(bytearray(b"\xAA" * 8), name="nvm", base_address=0)
+        chain = ({"operation": "write", "operation_index": 0}, {"operation": "write", "operation_index": 1})
+        t0 = time.monotonic()
+        for _ in range(3):
+            out = coord.submit_cross_check(state=st, chain=chain, generation=2, operation=chain[-1])
+            self.assertEqual(out, {"matched": True, "state_identity": st.identity_hex()})
+        # All 3 must be in flight simultaneously before wait_all_idle().
+        self.assertEqual(len(coord._in_flight_cc), 3)
+        coord.wait_all_idle()
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.20)
+        self.assertGreater(coord.completed_cc_wall_s, 0.15)
+
+        # 2. A mismatching pipelined cross-check fails closed on wait_all_idle() and aborts all workers.
+        bad_workers = [_AsyncCCWorker(0, cc_delay_s=0.02, fail_mismatch=True), _AsyncCCWorker(1, cc_delay_s=0.08)]
+        bad_coord = ConcurrentBootCoordinator(bad_workers, poll_interval_s=0.002)
+        bad_coord.submit_cross_check(state=st, chain=chain, generation=2, operation=chain[-1])
+        bad_coord.submit_cross_check(state=st, chain=chain, generation=2, operation=chain[-1])
+        with self.assertRaises(RecoveryTraceMismatch):
+            bad_coord.wait_all_idle()
+        self.assertTrue(all(w.terminated for w in bad_workers))
+
 
 if __name__ == "__main__":
     unittest.main()

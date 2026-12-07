@@ -104,6 +104,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public RecoveryTraceTimes TraceTimes => tracker.TraceTimes;
         public string WriteCallContextToString() => tracker.WriteCallContextToString();
         public string EraseCallContextToString() => tracker.EraseCallContextToString();
+        public void SetCallContextRanges(string spec) => tracker.SetCallContextRanges(spec);
+        public void ClearCallContextRanges() => tracker.ClearCallContextRanges();
         public byte[] FaultFlashSnapshot { get => tracker.FaultFlashSnapshot; set => tracker.FaultFlashSnapshot = value; }
         public bool DriverErrorFired { get => tracker.DriverErrorFired; set => tracker.DriverErrorFired = value; }
 
@@ -146,6 +148,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public bool WriteTraceEnabled { get => tracker.WriteTraceEnabled; set => tracker.WriteTraceEnabled = value; }
         public int WriteTraceCount => tracker.WriteTraceCount;
         public string WriteTraceToString() => tracker.WriteTraceToString();
+        public IEnumerable<Tuple<ulong, int, ulong, int, ulong, string>> DrainWriteTraceContexts()
+            => tracker.DrainWriteTraceContexts();
         public void WriteTraceClear() => tracker.WriteTraceClear();
         // The fast tracker diffs aligned dwords, so every trace row is an
         // explicit aligned uint write.
