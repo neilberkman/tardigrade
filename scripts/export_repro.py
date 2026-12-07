@@ -2596,6 +2596,12 @@ def _build_recovery_config_dict(
         recovery_cfg["setup_on_recovery"] = False
     if stimulus_frames:
         recovery_cfg["stimulus_frames"] = stimulus_frames
+    ses_cfg = getattr(fs, "stimulus_early_stop", None)
+    if (
+        isinstance(ses_cfg, dict)
+        and str(ses_cfg.get("mode", "off") or "off").strip().lower() != "off"
+    ):
+        recovery_cfg["stimulus_early_stop"] = dict(ses_cfg)
     machine_properties = dict(getattr(prof, "machine_properties", None) or {})
     if machine_properties:
         recovery_cfg["machine_properties"] = machine_properties
@@ -3524,6 +3530,7 @@ def run_standalone_reproducer():
         symbol_value_reader=_stimulus_symbol_value,
         default_tick_counter=(rcfg.get('stimulus_tick_counter_symbol') or None),
         default_scheduler_gate=(rcfg.get('stimulus_scheduler_state_symbol') or None),
+        time_provider=lambda: _read_machine_virtual_s(m_ref),
     )
 
     # Reload ELF and any base images for slow/scrubbed backends before applying persistent state
@@ -4225,6 +4232,286 @@ def run_standalone_reproducer():
             'build_snapshot': build_snapshot,
         }
 
+    def _make_repro_stimulus_early_stop(
+        vtor_state,
+        pc_state,
+        reset_gate_fn,
+        check_vtor_fn,
+        check_pc_fn,
+        boot_start_virt,
+        settle_remaining_fn=None,
+    ):
+        raw_ses = rcfg.get('stimulus_early_stop')
+        ses_cfg = raw_ses if isinstance(raw_ses, dict) else {}
+        ses_mode = str(ses_cfg.get('mode', 'off') or 'off').strip().lower()
+        try:
+            ses_settle_s = max(0.0, float(ses_cfg.get('settle_s', 0.0) or 0.0))
+        except Exception:
+            ses_settle_s = 0.0
+        ses_active = bool(
+            ses_mode in ('slice', 'immediate')
+            and hasattr(stimulus, 'has_pending')
+        )
+        configured_rt = None
+        if ses_cfg.get('response_timeout_s') is not None:
+            try:
+                parsed_rt = float(ses_cfg.get('response_timeout_s'))
+                if parsed_rt > 0.0:
+                    configured_rt = parsed_rt
+            except Exception:
+                configured_rt = None
+        total_budget_s = float(max_iters) * float(time_slice_s)
+        if configured_rt is not None:
+            resp_timeout_s = configured_rt
+        elif ses_active:
+            if total_budget_s > float(time_slice_s):
+                resp_timeout_s = min(
+                    total_budget_s - float(time_slice_s),
+                    max(float(time_slice_s), 0.5 * total_budget_s),
+                )
+            else:
+                resp_timeout_s = max(float(time_slice_s), 0.05)
+        else:
+            resp_timeout_s = None
+
+        ses_state = {
+            'mode': ses_mode if ses_active else 'off',
+            'settle_s': round(ses_settle_s, 6) if ses_active else 0.0,
+            'response_timeout_s': (
+                round(resp_timeout_s, 6)
+                if (ses_active and resp_timeout_s is not None)
+                else None
+            ),
+            'triggered': False,
+            'halted_mid_slice': False,
+            'deferred_slices': 0,
+            'completed_boot_index': None,
+            'completed_at_emulated_s': None,
+            'completed_at_virtual_s': None,
+            'criteria_held_since_s': None,
+            'deferred_stop_reason': None,
+            'timed_out_frames': [],
+            'stopped_at_iter': None,
+            'stopped_at_emulated_s': None,
+            'completed_event': None,
+        }
+        prev_obs = {'completion': None, 'queue': None, 'installed': False}
+
+        def cpu_in_fault_or_lockup():
+            try:
+                if bool(getattr(cpu_ref, 'IsLockedUp', False)):
+                    return True
+            except Exception:
+                pass
+            try:
+                pc_v = _as_int(cpu_ref.GetRegisterUnsafe(15))
+                if (pc_v & ~1) == 0xEFFFFFFE:
+                    return True
+            except Exception:
+                pass
+            try:
+                ipsr_v = _as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF
+                if ipsr_v in (3, 4, 5, 6):
+                    return True
+            except Exception:
+                pass
+            return False
+
+        def blocks_early_stop(cur_virt):
+            if not ses_active:
+                return False
+            if cpu_in_fault_or_lockup():
+                return False
+            try:
+                if hasattr(stimulus, 'expire_overdue_responses'):
+                    expired = stimulus.expire_overdue_responses(
+                        now_s=float(cur_virt),
+                        default_timeout_s=resp_timeout_s,
+                        criteria_held_since_s=ses_state.get('criteria_held_since_s'),
+                    )
+                    if expired:
+                        ses_state['timed_out_frames'].extend(expired)
+                if bool(stimulus.has_pending()):
+                    ses_state['completed_at_emulated_s'] = None
+                    return True
+                if ses_settle_s > 0.0 and bool(stimulus.has_items_for_boot()):
+                    if ses_state['completed_at_emulated_s'] is None:
+                        ses_state['completed_at_emulated_s'] = float(cur_virt)
+                    elapsed_settle = float(cur_virt) - float(
+                        ses_state['completed_at_emulated_s']
+                    )
+                    return (elapsed_settle + 1e-9) < ses_settle_s
+            except Exception:
+                return False
+            return False
+
+        def note_deferred(cur_virt, reason_label):
+            ses_state['deferred_slices'] += 1
+            if ses_state.get('criteria_held_since_s') is None:
+                ses_state['criteria_held_since_s'] = float(cur_virt)
+            if ses_state.get('deferred_stop_reason') is None:
+                ses_state['deferred_stop_reason'] = str(reason_label)
+
+        def note_triggered(cur_iter, cur_virt):
+            if not ses_active:
+                return
+            try:
+                if bool(stimulus.is_complete_for_boot()):
+                    ses_state['triggered'] = True
+                    ses_state['stopped_at_iter'] = int(cur_iter)
+                    rel_emulated = max(0.0, float(cur_virt) - float(boot_start_virt))
+                    mid_v = ses_state.get('completed_at_virtual_s')
+                    if ses_state.get('halted_mid_slice') and mid_v is not None:
+                        rel_emulated = min(rel_emulated, float(mid_v))
+                    ses_state['stopped_at_emulated_s'] = round(rel_emulated, 6)
+            except Exception:
+                pass
+
+        def criteria_ready_mid_slice():
+            if not reset_gate_fn():
+                return False
+            if cpu_in_fault_or_lockup():
+                return False
+            try:
+                check_pc_fn(_as_int(cpu_ref.GetRegisterUnsafe(15)))
+            except Exception:
+                pass
+            try:
+                check_vtor_fn(_as_int(bus.ReadDoubleWord(0xE000ED08)))
+            except Exception:
+                pass
+            def _cur_settle_remaining():
+                if settle_remaining_fn is not None:
+                    try:
+                        return int(settle_remaining_fn())
+                    except Exception:
+                        pass
+                return int(settle_iters)
+
+            sample_slot = vtor_state['slot'] or pc_state['slot']
+            if poll_address_checks:
+                if not sample_slot:
+                    return False
+                if vtor_state['captured'] and _cur_settle_remaining() > 0:
+                    return False
+                try:
+                    h_ok, _m, chk, _d, _e, _r = evaluate_boot_checks(sample_slot)
+                    return bool(
+                        h_ok
+                        and chk.get('config_checks_ok')
+                        and chk.get('bootloader_integrity_ok')
+                        and chk.get('memory_checks_ok')
+                    )
+                except Exception:
+                    return False
+            if vtor_state['captured']:
+                return _cur_settle_remaining() == 0
+            if eff_pc_slot:
+                return bool(pc_state['captured'] and pc_state.get('slot') == eff_pc_slot)
+            return not bool(eff_vtor_slot)
+
+        def on_complete(boot_idx, trigger_event):
+            if (
+                not ses_active
+                or ses_mode != 'immediate'
+                or ses_settle_s > 0.0
+                or ses_state.get('halted_mid_slice')
+                or cpu_in_fault_or_lockup()
+            ):
+                return
+            if (
+                isinstance(trigger_event, dict)
+                and str(trigger_event.get('status') or '').strip().lower() == 'delivered'
+            ):
+                return
+            if not criteria_ready_mid_slice():
+                return
+            ses_state['halted_mid_slice'] = True
+            ses_state['completed_boot_index'] = int(boot_idx)
+            ses_state['completed_at_virtual_s'] = round(
+                max(0.0, _read_machine_virtual_s(m_ref) - float(boot_start_virt)), 6
+            )
+            ses_state['completed_event'] = (
+                dict(trigger_event) if isinstance(trigger_event, dict) else None
+            )
+            try:
+                cpu_ref.IsHalted = True
+            except Exception:
+                pass
+
+        def on_queued(boot_idx, _frame_id):
+            if not ses_state.get('halted_mid_slice'):
+                return
+            completed_boot = ses_state.get('completed_boot_index')
+            if completed_boot is not None and int(boot_idx) != int(completed_boot):
+                return
+            ses_state['halted_mid_slice'] = False
+            ses_state['completed_boot_index'] = None
+            ses_state['completed_at_emulated_s'] = None
+            ses_state['completed_at_virtual_s'] = None
+            try:
+                if not cpu_in_fault_or_lockup():
+                    cpu_ref.IsHalted = False
+            except Exception:
+                pass
+
+        def install():
+            if ses_active and ses_mode == 'immediate' and ses_settle_s == 0.0:
+                if hasattr(stimulus, 'set_completion_observer'):
+                    prev_obs['completion'] = stimulus.set_completion_observer(on_complete)
+                if hasattr(stimulus, 'set_queue_observer'):
+                    prev_obs['queue'] = stimulus.set_queue_observer(on_queued)
+                prev_obs['installed'] = True
+
+        def uninstall():
+            if prev_obs['installed']:
+                if hasattr(stimulus, 'set_completion_observer'):
+                    stimulus.set_completion_observer(prev_obs['completion'])
+                if hasattr(stimulus, 'set_queue_observer'):
+                    stimulus.set_queue_observer(prev_obs['queue'])
+                prev_obs['installed'] = False
+
+        def resume_if_mid_slice_halted():
+            if ses_state.get('halted_mid_slice'):
+                ses_state['halted_mid_slice'] = False
+                ses_state['completed_boot_index'] = None
+                ses_state['completed_at_virtual_s'] = None
+                try:
+                    if not cpu_in_fault_or_lockup():
+                        cpu_ref.IsHalted = False
+                except Exception:
+                    pass
+
+        def try_expire_on_stall(cur_virt):
+            if (
+                ses_active
+                and ses_state.get('criteria_held_since_s') is not None
+                and hasattr(stimulus, 'expire_overdue_responses')
+            ):
+                expired = stimulus.expire_overdue_responses(
+                    now_s=float(cur_virt),
+                    default_timeout_s=0.0,
+                    criteria_held_since_s=ses_state.get('criteria_held_since_s'),
+                    force=True,
+                )
+                if expired:
+                    ses_state['timed_out_frames'].extend(expired)
+                if not blocks_early_stop(cur_virt):
+                    return str(ses_state.get('deferred_stop_reason') or 'success_checks_held')
+            return None
+
+        return {
+            'active': ses_active,
+            'state': ses_state,
+            'blocks': blocks_early_stop,
+            'note_deferred': note_deferred,
+            'note_triggered': note_triggered,
+            'install': install,
+            'uninstall': uninstall,
+            'resume_if_mid_slice_halted': resume_if_mid_slice_halted,
+            'try_expire_on_stall': try_expire_on_stall,
+        }
+
     started_wall = _time.time()
     start_virt = _read_machine_virtual_s(m_ref)
     last_progress_virt = start_virt
@@ -4240,10 +4527,20 @@ def run_standalone_reproducer():
     cycle0_ft = _make_fault_timing_tracker(
         sticky_vtor, sticky_pc, _reset_gate_satisfied, _check_vtor, _check_pc, start_virt
     )
+    cycle0_ses = _make_repro_stimulus_early_stop(
+        sticky_vtor,
+        sticky_pc,
+        _reset_gate_satisfied,
+        _check_vtor,
+        _check_pc,
+        start_virt,
+        settle_remaining_fn=lambda: vtor_settle_remaining,
+    )
     _prev_irq_obs_c0 = _active_irq_begin_observer[0]
     if _ensure_irq_begin_hook(cpu_ref):
         _active_irq_begin_observer[0] = cycle0_ft['on_interrupt_begin']
         cycle0_ft['state']['interrupt_hook_installed'] = True
+    cycle0_ses['install']()
 
     try:
         for _it in range(1, max_iters + 1):
@@ -4272,6 +4569,9 @@ def run_standalone_reproducer():
                 pass
 
             cycle0_ft['record_slice'](_it, vtor_now, pc_now, ipsr)
+            c0_stim_pending = cycle0_ses['blocks'](now_virt)
+            if c0_stim_pending:
+                cycle0_ses['resume_if_mid_slice_halted']()
 
             pending_checks = False
             if poll_address_checks:
@@ -4284,20 +4584,29 @@ def run_standalone_reproducer():
                         pending_checks = True
                     elif sticky_vtor['captured'] and vtor_settle_remaining > 0:
                         vtor_settle_remaining -= 1
+                        pending_checks = True
                     else:
                         hash_ok, _matched_image, checks, _bd, _be, _ipr = evaluate_boot_checks(sample_slot)
                         if not hash_ok or not checks['config_checks_ok'] or not checks['bootloader_integrity_ok']:
                             stop_reason = 'content_mismatch'
                             break
                         if checks['memory_checks_ok']:
-                            stop_reason = 'success_checks_held'
-                            break
-                    pending_checks = True
+                            if c0_stim_pending:
+                                cycle0_ses['note_deferred'](now_virt, 'success_checks_held')
+                            else:
+                                cycle0_ses['note_triggered'](_it, now_virt)
+                                stop_reason = 'success_checks_held'
+                                break
+                        else:
+                            pending_checks = True
             else:
                 if sticky_vtor['captured'] and _reset_gate_satisfied():
-                    if vtor_settle_remaining > 0:
+                    if c0_stim_pending:
+                        cycle0_ses['note_deferred'](now_virt, 'vtor_captured')
+                    elif vtor_settle_remaining > 0:
                         vtor_settle_remaining -= 1
                     else:
+                        cycle0_ses['note_triggered'](_it, now_virt)
                         stop_reason = 'vtor_captured'
                         break
 
@@ -4307,15 +4616,24 @@ def run_standalone_reproducer():
                     and sticky_pc['slot'] == eff_pc_slot
                     and _reset_gate_satisfied()
                 ):
-                    stop_reason = 'pc_captured'
-                    break
+                    if c0_stim_pending:
+                        cycle0_ses['note_deferred'](now_virt, 'pc_captured')
+                    else:
+                        cycle0_ses['note_triggered'](_it, now_virt)
+                        stop_reason = 'pc_captured'
+                        break
 
                 if lockup_observed or exception_active in (3, 4, 5, 6):
                     stop_reason = 'fault_exception'
                     break
 
             pc_norm = pc_now & ~1
-            if not pending_checks and last_pc_norm == pc_norm and _is_terminal_halt_pc(bus, pc_now):
+            if (
+                not pending_checks
+                and not c0_stim_pending
+                and last_pc_norm == pc_norm
+                and _is_terminal_halt_pc(bus, pc_now)
+            ):
                 halt_hits += 1
                 if halt_hits >= 2:
                     stop_reason = 'no_boot_terminal_loop'
@@ -4331,18 +4649,33 @@ def run_standalone_reproducer():
             w_cnt = int(getattr(backend_dev, 'TotalWordWrites', 0) or 0) if backend_dev is not None else 0
             e_cnt = int(getattr(backend_dev, 'TotalPageErases', 0) or 0) if backend_dev is not None else 0
             cur_key = (w_cnt, e_cnt, sticky_vtor['captured'], sticky_pc['captured'], pc_norm)
+            if cycle0_ses['active']:
+                try:
+                    cur_key = cur_key + (
+                        int(stimulus.event_count()),
+                        int(stimulus.pending_count()),
+                    )
+                except Exception:
+                    pass
             if pending_checks or last_key is None or cur_key != last_key:
                 last_key = cur_key
                 last_progress_virt = now_virt
                 last_progress_wall = now_wall
             elif stall_timeout_s > 0 and (now_virt - last_progress_virt) >= max(0.05, stall_timeout_s):
+                _stall_release = cycle0_ses['try_expire_on_stall'](now_virt) if c0_stim_pending else None
+                if _stall_release is not None:
+                    cycle0_ses['note_triggered'](_it, now_virt)
+                    stop_reason = _stall_release
+                    break
                 stop_reason = 'no_boot_stall'
                 break
 
             if (now_wall - started_wall) >= wall_timeout_s:
                 stop_reason = 'wall_timeout'
                 break
+            cycle0_ses['resume_if_mid_slice_halted']()
     finally:
+        cycle0_ses['uninstall']()
         _active_irq_begin_observer[0] = _prev_irq_obs_c0
 
     # Evaluate outcome
@@ -4595,6 +4928,13 @@ def run_standalone_reproducer():
     if matched_image is not None:
         check_signals['matched_image'] = matched_image
         check_signals['matched_allowed_image'] = matched_image
+    if cycle0_ses['active'] and (
+        cycle0_ses['state'].get('triggered')
+        or cycle0_ses['state'].get('halted_mid_slice')
+        or int(cycle0_ses['state'].get('deferred_slices', 0)) > 0
+        or bool(cycle0_ses['state'].get('timed_out_frames'))
+    ):
+        check_signals['stimulus_early_stop'] = dict(cycle0_ses['state'])
     check_signals['recovery_execution'] = {
         'ipsr': int(exception_active),
         'fault_exception_active': bool(exception_active in (3, 4, 5, 6)),
@@ -4789,12 +5129,23 @@ def run_standalone_reproducer():
         cycle_ft = _make_fault_timing_tracker(
             local_vtor, local_pc, lambda: True, _check_local_vtor, _check_local_pc, local_start_virt
         )
+        cycle_ses = _make_repro_stimulus_early_stop(
+            local_vtor,
+            local_pc,
+            lambda: True,
+            _check_local_vtor,
+            _check_local_pc,
+            local_start_virt,
+            settle_remaining_fn=lambda: settle_remaining,
+        )
         _prev_irq_obs_cyc = _active_irq_begin_observer[0]
         if _ensure_irq_begin_hook(cpu_ref):
             _active_irq_begin_observer[0] = cycle_ft['on_interrupt_begin']
             cycle_ft['state']['interrupt_hook_installed'] = True
+        cycle_ses['install']()
 
         try:
+            local_last_stim_key = None
             for _cycle_it in range(1, max_iters + 1):
                 cycle_ft['state']['current_iter'] = _cycle_it
                 monitor.Parse('emulation RunFor "{}"'.format(slice_str))
@@ -4813,6 +5164,9 @@ def run_standalone_reproducer():
                 except Exception:
                     pass
                 cycle_ft['record_slice'](_cycle_it, vtor_value, pc_value, ipsr)
+                cyc_stim_pending = cycle_ses['blocks'](now_virt)
+                if cyc_stim_pending:
+                    cycle_ses['resume_if_mid_slice_halted']()
                 sample_slot = local_vtor['slot'] or local_pc['slot']
                 if sample_slot and poll_address_checks:
                     if local_lockup or local_exception in (3, 4, 5, 6):
@@ -4827,35 +5181,70 @@ def run_standalone_reproducer():
                             local_stop = 'content_mismatch'
                             break
                         if _checks['memory_checks_ok']:
-                            local_stop = 'success_checks_held'
-                            break
+                            if cyc_stim_pending:
+                                cycle_ses['note_deferred'](now_virt, 'success_checks_held')
+                            else:
+                                cycle_ses['note_triggered'](_cycle_it, now_virt)
+                                local_stop = 'success_checks_held'
+                                break
                 elif local_vtor['captured']:
-                    if settle_remaining > 0:
+                    if cyc_stim_pending:
+                        cycle_ses['note_deferred'](now_virt, 'vtor_captured')
+                    elif settle_remaining > 0:
                         settle_remaining -= 1
                     else:
+                        cycle_ses['note_triggered'](_cycle_it, now_virt)
                         local_stop = 'vtor_captured'
+                        break
+                elif (
+                    eff_pc_slot
+                    and not poll_address_checks
+                    and local_pc['captured']
+                    and local_pc['slot'] == eff_pc_slot
+                ):
+                    if cyc_stim_pending:
+                        cycle_ses['note_deferred'](now_virt, 'pc_captured')
+                    else:
+                        cycle_ses['note_triggered'](_cycle_it, now_virt)
+                        local_stop = 'pc_captured'
                         break
                 if local_lockup or local_exception:
                     local_stop = 'fault_exception'
                     break
                 pc_norm = pc_value & ~1
-                if local_last_pc == pc_norm and _is_terminal_halt_pc(bus, pc_value):
+                if not cyc_stim_pending and local_last_pc == pc_norm and _is_terminal_halt_pc(bus, pc_value):
                     local_halt_hits += 1
                     if local_halt_hits >= 2:
                         local_stop = 'no_boot_terminal_loop'
                         break
                 else:
                     local_halt_hits = 0
-                if local_last_pc != pc_norm:
+                cyc_stim_key = None
+                if cycle_ses['active']:
+                    try:
+                        cyc_stim_key = (int(stimulus.event_count()), int(stimulus.pending_count()))
+                    except Exception:
+                        cyc_stim_key = None
+                if local_last_pc != pc_norm or (
+                    cyc_stim_key is not None and cyc_stim_key != local_last_stim_key
+                ):
                     local_last_progress = now_virt
+                    local_last_stim_key = cyc_stim_key
                 elif stall_timeout_s > 0 and now_virt - local_last_progress >= max(0.05, stall_timeout_s):
+                    _cyc_stall_release = cycle_ses['try_expire_on_stall'](now_virt) if cyc_stim_pending else None
+                    if _cyc_stall_release is not None:
+                        cycle_ses['note_triggered'](_cycle_it, now_virt)
+                        local_stop = _cyc_stall_release
+                        break
                     local_stop = 'no_boot_stall'
                     break
                 local_last_pc = pc_norm
                 if _time.time() - local_start_wall >= wall_timeout_s:
                     local_stop = 'wall_timeout'
                     break
+                cycle_ses['resume_if_mid_slice_halted']()
         finally:
+            cycle_ses['uninstall']()
             _active_irq_begin_observer[0] = _prev_irq_obs_cyc
 
         final_cycle_vtor = _as_int(bus.ReadDoubleWord(0xE000ED08))
@@ -4935,6 +5324,13 @@ def run_standalone_reproducer():
         if cycle_image is not None:
             cycle_signals['matched_image'] = cycle_image
             cycle_signals['matched_allowed_image'] = cycle_image
+        if cycle_ses['active'] and (
+            cycle_ses['state'].get('triggered')
+            or cycle_ses['state'].get('halted_mid_slice')
+            or int(cycle_ses['state'].get('deferred_slices', 0)) > 0
+            or bool(cycle_ses['state'].get('timed_out_frames'))
+        ):
+            cycle_signals['stimulus_early_stop'] = dict(cycle_ses['state'])
         cycle_signals['recovery_execution'] = {
             'ipsr': int(local_exception),
             'fault_exception_active': bool(local_exception in (3, 4, 5, 6)),
