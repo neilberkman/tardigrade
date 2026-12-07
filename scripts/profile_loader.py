@@ -13281,9 +13281,122 @@ def _reference_atomicity_path_list(raw: Any, context: str) -> List[str]:
     return paths
 
 
+_CONTROL_PREDICATE_KEYS = frozenset({"$any", "$ignore", "$pattern", "$in", "$not_in"})
+
+
+def _reference_atomicity_is_predicate_dict(value: Any) -> bool:
+    return isinstance(value, dict) and any(
+        isinstance(key, str) and key.startswith("$") for key in value
+    )
+
+
+def _validate_reference_atomicity_expected_value(value: Any, context: str) -> None:
+    if isinstance(value, dict):
+        if _reference_atomicity_is_predicate_dict(value):
+            non_meta = sorted(
+                str(key)
+                for key in value
+                if not (isinstance(key, str) and key.startswith("$"))
+            )
+            if non_meta:
+                raise ProfileError(
+                    "{}: cannot mix predicate keys with field(s): {}".format(
+                        context, ", ".join(non_meta)
+                    )
+                )
+            unknown = sorted(set(value) - _CONTROL_PREDICATE_KEYS)
+            if unknown:
+                raise ProfileError(
+                    "{}: unknown predicate key(s): {}".format(
+                        context, ", ".join(unknown)
+                    )
+                )
+            if "$any" in value:
+                if value["$any"] is not True or len(value) != 1:
+                    raise ProfileError(
+                        "{}: predicate '$any' must be True and sole key".format(context)
+                    )
+                return
+            if "$ignore" in value:
+                if value["$ignore"] is not True or len(value) != 1:
+                    raise ProfileError(
+                        "{}: predicate '$ignore' must be True and sole key".format(
+                            context
+                        )
+                    )
+                return
+            if "$pattern" in value:
+                pattern = value["$pattern"]
+                if not isinstance(pattern, str) or not pattern:
+                    raise ProfileError(
+                        "{}.$pattern: expected non-empty regex".format(context)
+                    )
+                try:
+                    re.compile(pattern)
+                except re.error as exc:
+                    raise ProfileError(
+                        "{}.$pattern: invalid regex: {}".format(context, exc)
+                    )
+            for list_key in ("$in", "$not_in"):
+                if list_key in value:
+                    candidates = value[list_key]
+                    if not isinstance(candidates, list) or not candidates:
+                        raise ProfileError(
+                            "{}.{}: expected non-empty list".format(context, list_key)
+                        )
+            return
+        for key, child in value.items():
+            _validate_reference_atomicity_expected_value(
+                child, "{}.{}".format(context, key)
+            )
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _validate_reference_atomicity_expected_value(
+                item, "{}[{}]".format(context, index)
+            )
+
+
+def _validate_reference_atomicity_control_ignore_fields(
+    raw: Any, context: str
+) -> None:
+    if raw is None:
+        return
+    if not isinstance(raw, dict):
+        raise ProfileError("{}: expected mapping".format(context))
+    for path, fields in raw.items():
+        if not isinstance(path, str) or not path.strip():
+            raise ProfileError(
+                "{}: paths must be non-empty strings".format(context)
+            )
+        if not isinstance(fields, list) or not fields:
+            raise ProfileError(
+                "{}.{}: expected non-empty list of field names".format(
+                    context, path.strip()
+                )
+            )
+        seen: List[str] = []
+        for idx, field in enumerate(fields):
+            if not isinstance(field, str) or not field.strip():
+                raise ProfileError(
+                    "{}.{}[{}]: expected non-empty string".format(
+                        context, path.strip(), idx
+                    )
+                )
+            norm = field.strip()
+            if norm in seen:
+                raise ProfileError(
+                    "{}.{}[{}]: duplicate field {!r}".format(
+                        context, path.strip(), idx, norm
+                    )
+                )
+            seen.append(norm)
+
+
 def _reference_atomicity_mapping_has_leaf(value: Any) -> bool:
-    """Return whether a declared state mapping contains a scalar leaf."""
+    """Return whether a declared state mapping contains a leaf or predicate."""
     if not isinstance(value, dict):
+        return True
+    if _reference_atomicity_is_predicate_dict(value):
         return True
     return any(
         _reference_atomicity_mapping_has_leaf(child)
@@ -13636,6 +13749,7 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                 "fault_site",
                 "require_initial_cycle_change",
                 "cycle_states",
+                "ignore_fields",
             }
         )
         if unknown:
@@ -13644,6 +13758,9 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                     control_context, ", ".join(unknown)
                 )
             )
+        _validate_reference_atomicity_control_ignore_fields(
+            control.get("ignore_fields"), control_context + ".ignore_fields"
+        )
         req_initial = control.get("require_initial_cycle_change")
         if req_initial is not None and not isinstance(req_initial, bool):
             raise ProfileError(
@@ -13660,9 +13777,16 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
             seen_cycles = set()
             for index, item in enumerate(cycle_states):
                 cs_context = "{}.cycle_states[{}]".format(control_context, index)
-                if not isinstance(item, dict) or set(item) != {"cycle", "state"}:
+                if (
+                    not isinstance(item, dict)
+                    or "cycle" not in item
+                    or "state" not in item
+                    or not (set(item) <= {"cycle", "state", "ignore_fields"})
+                ):
                     raise ProfileError(
-                        "{}: expected exactly cycle and state".format(cs_context)
+                        "{}: expected cycle and state (optional ignore_fields)".format(
+                            cs_context
+                        )
                     )
                 cyc_val = item.get("cycle")
                 if isinstance(cyc_val, bool) or not isinstance(cyc_val, int) or cyc_val < 0:
@@ -13674,8 +13798,12 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                         "{}.cycle: duplicate cycle {}".format(cs_context, cyc_val)
                     )
                 seen_cycles.add(cyc_val)
+                _validate_reference_atomicity_control_ignore_fields(
+                    item.get("ignore_fields"), cs_context + ".ignore_fields"
+                )
                 if (
                     not isinstance(item.get("state"), dict)
+                    or _reference_atomicity_is_predicate_dict(item["state"])
                     or not _reference_atomicity_mapping_has_leaf(item["state"])
                 ):
                     raise ProfileError(
@@ -13683,6 +13811,9 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                             cs_context
                         )
                     )
+                _validate_reference_atomicity_expected_value(
+                    item["state"], cs_context + ".state"
+                )
         baseline = control.get("baseline")
         if baseline is not None:
             baselines = baseline if isinstance(baseline, list) else [baseline]
@@ -13699,9 +13830,16 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                     if len(baselines) == 1
                     else "{}.baseline[{}]".format(control_context, index)
                 )
-                if not isinstance(item, dict) or set(item) != {"phase", "state"}:
+                if (
+                    not isinstance(item, dict)
+                    or "phase" not in item
+                    or "state" not in item
+                    or not (set(item) <= {"phase", "state", "ignore_fields"})
+                ):
                     raise ProfileError(
-                        "{}: expected exactly phase and state".format(baseline_context)
+                        "{}: expected phase and state (optional ignore_fields)".format(
+                            baseline_context
+                        )
                     )
                 if not isinstance(item.get("phase"), str) or not item["phase"].strip():
                     raise ProfileError(
@@ -13715,8 +13853,12 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                         )
                     )
                 phases.add(phase)
+                _validate_reference_atomicity_control_ignore_fields(
+                    item.get("ignore_fields"), baseline_context + ".ignore_fields"
+                )
                 if (
                     not isinstance(item.get("state"), dict)
+                    or _reference_atomicity_is_predicate_dict(item["state"])
                     or not _reference_atomicity_mapping_has_leaf(item["state"])
                 ):
                     raise ProfileError(
@@ -13724,15 +13866,23 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                             baseline_context
                         )
                     )
-        clean_state = control.get("clean_state")
-        if clean_state is not None and (
-            not isinstance(clean_state, dict)
-            or not _reference_atomicity_mapping_has_leaf(clean_state)
-        ):
-            raise ProfileError(
-                "{}.clean_state: expected mapping with at least one leaf".format(
-                    control_context
+                _validate_reference_atomicity_expected_value(
+                    item["state"], baseline_context + ".state"
                 )
+        clean_state = control.get("clean_state")
+        if clean_state is not None:
+            if (
+                not isinstance(clean_state, dict)
+                or _reference_atomicity_is_predicate_dict(clean_state)
+                or not _reference_atomicity_mapping_has_leaf(clean_state)
+            ):
+                raise ProfileError(
+                    "{}.clean_state: expected mapping with at least one leaf".format(
+                        control_context
+                    )
+                )
+            _validate_reference_atomicity_expected_value(
+                clean_state, control_context + ".clean_state"
             )
         fault_site = control.get("fault_site")
         if fault_site is not None:

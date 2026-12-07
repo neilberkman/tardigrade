@@ -1578,24 +1578,386 @@ def _reference_atomicity_control_record(
     return matches[0]
 
 
-def _reference_atomicity_compare_declared_state(
-    actual: Dict[str, Any], expected: Dict[str, Any], label: str
+_CONTROL_PREDICATE_KEYS = frozenset({"$any", "$ignore", "$pattern", "$in", "$not_in"})
+
+
+def _reference_atomicity_is_predicate_dict(value: Any) -> bool:
+    return isinstance(value, dict) and any(
+        isinstance(key, str) and key.startswith("$") for key in value
+    )
+
+
+def _reference_atomicity_validate_predicate(value: Dict[str, Any], label: str) -> None:
+    if not value:
+        raise ValueError(
+            "reference_state_atomicity {} predicate must not be empty".format(label)
+        )
+    non_meta = sorted(
+        str(key) for key in value if not (isinstance(key, str) and key.startswith("$"))
+    )
+    if non_meta:
+        raise ValueError(
+            "reference_state_atomicity {} cannot mix predicate keys with field(s): {}".format(
+                label, ", ".join(non_meta)
+            )
+        )
+    unknown = sorted(set(value) - _CONTROL_PREDICATE_KEYS)
+    if unknown:
+        raise ValueError(
+            "reference_state_atomicity {} has unknown predicate key(s): {}".format(
+                label, ", ".join(unknown)
+            )
+        )
+    if "$any" in value:
+        if value["$any"] is not True or len(value) != 1:
+            raise ValueError(
+                "reference_state_atomicity {} predicate '$any' must be True and sole key".format(
+                    label
+                )
+            )
+        return
+    if "$ignore" in value:
+        if value["$ignore"] is not True or len(value) != 1:
+            raise ValueError(
+                "reference_state_atomicity {} predicate '$ignore' must be True and sole key".format(
+                    label
+                )
+            )
+        return
+    if "$pattern" in value:
+        pattern = value["$pattern"]
+        if not isinstance(pattern, str) or not pattern:
+            raise ValueError(
+                "reference_state_atomicity {} predicate '$pattern' must be a non-empty string".format(
+                    label
+                )
+            )
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(
+                "reference_state_atomicity {} predicate '$pattern' is invalid: {}".format(
+                    label, exc
+                )
+            )
+    for list_key in ("$in", "$not_in"):
+        if list_key in value:
+            candidates = value[list_key]
+            if not isinstance(candidates, list) or not candidates:
+                raise ValueError(
+                    "reference_state_atomicity {} predicate {!r} must be a non-empty list".format(
+                        label, list_key
+                    )
+                )
+
+
+def _reference_atomicity_validate_expected_value(value: Any, label: str) -> None:
+    if isinstance(value, dict):
+        if _reference_atomicity_is_predicate_dict(value):
+            _reference_atomicity_validate_predicate(value, label)
+            return
+        for key in sorted(value, key=str):
+            _reference_atomicity_validate_expected_value(
+                value[key], "{}.{}".format(label, key)
+            )
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _reference_atomicity_validate_expected_value(
+                item, "{}[{}]".format(label, index)
+            )
+
+
+def _reference_atomicity_flatten_expected(
+    value: Any, label: str, prefix: str = ""
+) -> Dict[str, Any]:
+    """Flatten declared control state mappings, keeping $-predicate dicts as leaves."""
+    if not isinstance(value, dict):
+        if not prefix:
+            raise ValueError(
+                "reference_state_atomicity control {} must be a mapping".format(label)
+            )
+        _reference_atomicity_validate_expected_value(
+            value, "control {} path {!r}".format(label, prefix)
+        )
+        return {prefix: value}
+    if prefix and _reference_atomicity_is_predicate_dict(value):
+        _reference_atomicity_validate_predicate(
+            value, "control {} path {!r}".format(label, prefix)
+        )
+        return {prefix: value}
+    if not prefix and _reference_atomicity_is_predicate_dict(value):
+        raise ValueError(
+            "reference_state_atomicity control {} cannot be a bare predicate".format(
+                label
+            )
+        )
+    flattened: Dict[str, Any] = {}
+    for key in sorted(value, key=str):
+        component = str(key)
+        if not component:
+            raise ValueError(
+                "reference_state_atomicity control {} contains an empty key".format(
+                    label
+                )
+            )
+        path = component if not prefix else prefix + "." + component
+        child = value[key]
+        if isinstance(child, dict):
+            if _reference_atomicity_is_predicate_dict(child):
+                _reference_atomicity_validate_predicate(
+                    child, "control {} path {!r}".format(label, path)
+                )
+                flattened[path] = child
+            else:
+                flattened.update(
+                    _reference_atomicity_flatten_expected(child, label, path)
+                )
+        else:
+            _reference_atomicity_validate_expected_value(
+                child, "control {} path {!r}".format(label, path)
+            )
+            flattened[path] = child
+    return flattened
+
+
+def _reference_atomicity_parse_control_ignore_fields(
+    raw: Any, label: str
+) -> Dict[str, Tuple[str, ...]]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(
+            "reference_state_atomicity {} ignore_fields must be a mapping".format(label)
+        )
+    parsed: Dict[str, Tuple[str, ...]] = {}
+    for raw_path, raw_fields in raw.items():
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError(
+                "reference_state_atomicity {} ignore_fields paths must be non-empty strings".format(
+                    label
+                )
+            )
+        path = raw_path.strip()
+        if not isinstance(raw_fields, list) or not raw_fields:
+            raise ValueError(
+                "reference_state_atomicity {} ignore_fields.{!r} must be a non-empty list".format(
+                    label, path
+                )
+            )
+        fields: List[str] = []
+        for field in raw_fields:
+            if not isinstance(field, str) or not field.strip():
+                raise ValueError(
+                    "reference_state_atomicity {} ignore_fields.{!r} entries must be non-empty strings".format(
+                        label, path
+                    )
+                )
+            norm = field.strip()
+            if norm in fields:
+                raise ValueError(
+                    "reference_state_atomicity {} ignore_fields.{!r} repeats field {!r}".format(
+                        label, path, norm
+                    )
+                )
+            fields.append(norm)
+        parsed[path] = tuple(fields)
+    return parsed
+
+
+def _reference_atomicity_merge_ignore_fields(
+    base: Dict[str, Tuple[str, ...]],
+    extra: Dict[str, Tuple[str, ...]],
+) -> Dict[str, Tuple[str, ...]]:
+    if not base:
+        return dict(extra)
+    if not extra:
+        return dict(base)
+    merged = dict(base)
+    for path, fields in extra.items():
+        if path in merged:
+            combined = list(merged[path])
+            for field in fields:
+                if field not in combined:
+                    combined.append(field)
+            merged[path] = tuple(combined)
+        else:
+            merged[path] = fields
+    return merged
+
+
+def _reference_atomicity_strict_equal(actual: Any, expected: Any) -> bool:
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(actual, list):
+        if len(actual) != len(expected):
+            return False
+        return all(
+            _reference_atomicity_strict_equal(a_item, e_item)
+            for a_item, e_item in zip(actual, expected)
+        )
+    if isinstance(actual, dict):
+        if set(actual) != set(expected):
+            return False
+        return all(
+            _reference_atomicity_strict_equal(actual[k], expected[k]) for k in actual
+        )
+    return actual == expected
+
+
+def _reference_atomicity_match_predicate(
+    observed: Any, predicate: Dict[str, Any], label: str, path: str
 ) -> None:
-    expected_flat = _reference_atomicity_flatten(expected)
+    if "$any" in predicate or "$ignore" in predicate:
+        return
+    if "$pattern" in predicate:
+        pattern = predicate["$pattern"]
+        if not isinstance(observed, str) or re.search(pattern, observed) is None:
+            raise ValueError(
+                "reference_state_atomicity control {} path {!r} expected pattern "
+                "{!r}, observed {!r}".format(label, path, pattern, observed)
+            )
+    if "$in" in predicate:
+        allowed = predicate["$in"]
+        if not any(_reference_atomicity_strict_equal(observed, cand) for cand in allowed):
+            raise ValueError(
+                "reference_state_atomicity control {} path {!r} expected one of "
+                "{!r}, observed {!r}".format(label, path, allowed, observed)
+            )
+    if "$not_in" in predicate:
+        disallowed = predicate["$not_in"]
+        if any(_reference_atomicity_strict_equal(observed, cand) for cand in disallowed):
+            raise ValueError(
+                "reference_state_atomicity control {} path {!r} observed forbidden "
+                "value {!r}".format(label, path, observed)
+            )
+
+
+def _reference_atomicity_match_declared_value(
+    observed: Any,
+    expected: Any,
+    label: str,
+    path: str,
+    ignored_fields: Optional[Sequence[str]] = None,
+) -> None:
+    if isinstance(expected, dict) and _reference_atomicity_is_predicate_dict(expected):
+        _reference_atomicity_match_predicate(observed, expected, label, path)
+        return
+    if isinstance(expected, list):
+        if not isinstance(observed, list):
+            raise ValueError(
+                "reference_state_atomicity control {} path {!r} expected {!r}, "
+                "observed {!r}".format(label, path, expected, observed)
+            )
+        if len(observed) != len(expected):
+            raise ValueError(
+                "reference_state_atomicity control {} path {!r} expected length {}, "
+                "observed length {} ({!r})".format(
+                    label, path, len(expected), len(observed), observed
+                )
+            )
+        for index, (obs_item, exp_item) in enumerate(zip(observed, expected)):
+            _reference_atomicity_match_declared_value(
+                obs_item,
+                exp_item,
+                label,
+                "{}[{}]".format(path, index),
+                ignored_fields=ignored_fields,
+            )
+        return
+    if isinstance(expected, dict):
+        if not isinstance(observed, dict):
+            raise ValueError(
+                "reference_state_atomicity control {} path {!r} expected mapping "
+                "{!r}, observed {!r}".format(label, path, expected, observed)
+            )
+        ignored_set = set(ignored_fields or ())
+        if not expected:
+            filtered_obs = (
+                {k: v for k, v in observed.items() if k not in ignored_set}
+                if ignored_set
+                else observed
+            )
+            if filtered_obs != {}:
+                raise ValueError(
+                    "reference_state_atomicity control {} path {!r} expected {{}}, "
+                    "observed {!r}".format(label, path, observed)
+                )
+            return
+        for key in sorted(expected, key=str):
+            if str(key) in ignored_set:
+                continue
+            exp_val = expected[key]
+            field_path = "{}.{}".format(path, key)
+            if (
+                isinstance(exp_val, dict)
+                and _reference_atomicity_is_predicate_dict(exp_val)
+                and exp_val.get("$ignore") is True
+            ):
+                continue
+            if key not in observed:
+                raise ValueError(
+                    "reference_state_atomicity control {} path {!r} is missing".format(
+                        label, field_path
+                    )
+                )
+            _reference_atomicity_match_declared_value(
+                observed[key],
+                exp_val,
+                label,
+                field_path,
+                ignored_fields=None,
+            )
+        return
+    if type(observed) is not type(expected) or observed != expected:
+        raise ValueError(
+            "reference_state_atomicity control {} path {!r} expected "
+            "{!r}, observed {!r}".format(label, path, expected, observed)
+        )
+
+
+def _reference_atomicity_path_ignored_leaf(
+    path: str, ignore_fields: Dict[str, Tuple[str, ...]]
+) -> bool:
+    for prefix, fields in ignore_fields.items():
+        for field in fields:
+            if path == "{}.{}".format(prefix, field):
+                return True
+    return False
+
+
+def _reference_atomicity_compare_declared_state(
+    actual: Dict[str, Any],
+    expected: Dict[str, Any],
+    label: str,
+    *,
+    ignore_fields: Optional[Dict[str, Tuple[str, ...]]] = None,
+) -> None:
+    expected_flat = _reference_atomicity_flatten_expected(expected, label)
     if not expected_flat:
         raise ValueError(
             "reference_state_atomicity control {} must declare at least one "
             "state leaf".format(label)
         )
+    ignore_map = ignore_fields or {}
     for path, value in expected_flat.items():
+        if _reference_atomicity_path_ignored_leaf(path, ignore_map):
+            continue
+        if (
+            isinstance(value, dict)
+            and _reference_atomicity_is_predicate_dict(value)
+            and value.get("$ignore") is True
+        ):
+            continue
         observed = _lookup_dotted_state_path(
             actual, path, "reference_state_atomicity control " + label
         )
-        if type(observed) is not type(value) or observed != value:
-            raise ValueError(
-                "reference_state_atomicity control {} path {!r} expected "
-                "{!r}, observed {!r}".format(label, path, value, observed)
-            )
+        _reference_atomicity_match_declared_value(
+            observed,
+            value,
+            label,
+            path,
+            ignored_fields=ignore_map.get(path),
+        )
 
 
 def _reference_atomicity_address(value: Any, label: str) -> int:
@@ -1672,6 +2034,7 @@ def _check_reference_atomicity_control(
             "fault_site",
             "require_initial_cycle_change",
             "cycle_states",
+            "ignore_fields",
         }
     )
     if unknown:
@@ -1680,6 +2043,9 @@ def _check_reference_atomicity_control(
                 ", ".join(unknown)
             )
         )
+    control_ignore_fields = _reference_atomicity_parse_control_ignore_fields(
+        raw_control.get("ignore_fields"), "control"
+    )
     req_initial = raw_control.get("require_initial_cycle_change")
     if req_initial is not None and not isinstance(req_initial, bool):
         raise ValueError(
@@ -1687,7 +2053,7 @@ def _check_reference_atomicity_control(
             "must be boolean"
         )
     raw_cycle_states = raw_control.get("cycle_states")
-    parsed_cycle_states: List[Tuple[int, Dict[str, Any]]] = []
+    parsed_cycle_states: List[Tuple[int, Dict[str, Any], Dict[str, Tuple[str, ...]]]] = []
     if raw_cycle_states is not None:
         if not isinstance(raw_cycle_states, list) or not raw_cycle_states:
             raise ValueError(
@@ -1696,7 +2062,12 @@ def _check_reference_atomicity_control(
             )
         seen_cycle_indices = set()
         for index, item in enumerate(raw_cycle_states):
-            if not isinstance(item, dict) or set(item) != {"cycle", "state"}:
+            if (
+                not isinstance(item, dict)
+                or "cycle" not in item
+                or "state" not in item
+                or not (set(item) <= {"cycle", "state", "ignore_fields"})
+            ):
                 raise ValueError(
                     "reference_state_atomicity control cycle_states[{}] "
                     "requires cycle and state".format(index)
@@ -1721,12 +2092,26 @@ def _check_reference_atomicity_control(
                     "cycle {}".format(cyc_idx)
                 )
             seen_cycle_indices.add(cyc_idx)
-            if not _reference_atomicity_flatten(expected):
+            item_ignore = _reference_atomicity_parse_control_ignore_fields(
+                item.get("ignore_fields"),
+                "control cycle_states[{}]".format(index),
+            )
+            if not _reference_atomicity_flatten_expected(
+                expected, "cycle_states[{}]".format(index)
+            ):
                 raise ValueError(
                     "reference_state_atomicity control cycle_states[{}] must "
                     "declare at least one state leaf".format(index)
                 )
-            parsed_cycle_states.append((cyc_idx, expected))
+            parsed_cycle_states.append(
+                (
+                    cyc_idx,
+                    expected,
+                    _reference_atomicity_merge_ignore_fields(
+                        control_ignore_fields, item_ignore
+                    ),
+                )
+            )
     if is_control and parsed_cycle_states:
         cycles = (
             boot_cycles if boot_cycles is not None else result_dict.get("boot_cycles")
@@ -1736,7 +2121,7 @@ def _check_reference_atomicity_control(
                 "reference_state_atomicity control cycle_states requires "
                 "control boot_cycles"
             )
-        for index, (cyc_idx, expected) in enumerate(parsed_cycle_states):
+        for index, (cyc_idx, expected, merged_ignore) in enumerate(parsed_cycle_states):
             if cyc_idx >= len(cycles):
                 raise ValueError(
                     "reference_state_atomicity control cycle_states[{}] "
@@ -1751,6 +2136,7 @@ def _check_reference_atomicity_control(
                 actual_cycle,
                 expected,
                 "cycle_states[{}] (cycle {})".format(index, cyc_idx),
+                ignore_fields=merged_ignore,
             )
     sequence = result_dict.get("update_sequence")
     records = sequence.get("phase_records") if isinstance(sequence, dict) else None
@@ -1764,7 +2150,12 @@ def _check_reference_atomicity_control(
             )
         seen_phases = set()
         for index, item in enumerate(baselines):
-            if not isinstance(item, dict) or set(item) != {"phase", "state"}:
+            if (
+                not isinstance(item, dict)
+                or "phase" not in item
+                or "state" not in item
+                or not (set(item) <= {"phase", "state", "ignore_fields"})
+            ):
                 raise ValueError(
                     "reference_state_atomicity control baseline requires phase and state"
                 )
@@ -1787,14 +2178,24 @@ def _check_reference_atomicity_control(
                     )
                 )
             seen_phases.add(phase)
+            label = "baseline" if len(baselines) == 1 else "baseline[{}]".format(index)
+            item_ignore = _reference_atomicity_parse_control_ignore_fields(
+                item.get("ignore_fields"), "control " + label
+            )
             record = _reference_atomicity_control_record(
                 records, phase, "baseline"
             )
             if not is_control and record.get("fault_injection") is True:
                 continue
             actual = _reference_atomicity_record_state(record, "control baseline")
-            label = "baseline" if len(baselines) == 1 else "baseline[{}]".format(index)
-            _reference_atomicity_compare_declared_state(actual, expected, label)
+            _reference_atomicity_compare_declared_state(
+                actual,
+                expected,
+                label,
+                ignore_fields=_reference_atomicity_merge_ignore_fields(
+                    control_ignore_fields, item_ignore
+                ),
+            )
 
     fault_site = raw_control.get("fault_site")
     fault_site_phase: Optional[str] = None
@@ -1809,7 +2210,7 @@ def _check_reference_atomicity_control(
             raise ValueError(
                 "reference_state_atomicity control clean_state must be a mapping"
             )
-        if not _reference_atomicity_flatten(clean_state):
+        if not _reference_atomicity_flatten_expected(clean_state, "clean_state"):
             raise ValueError(
                 "reference_state_atomicity control clean_state must declare at "
                 "least one state leaf"
@@ -1862,7 +2263,9 @@ def _check_reference_atomicity_control(
                 )
             observations.append(("clean_state final", actual))
         for label, state in observations:
-            _reference_atomicity_compare_declared_state(state, clean_state, label)
+            _reference_atomicity_compare_declared_state(
+                state, clean_state, label, ignore_fields=control_ignore_fields
+            )
 
     if is_control and fault_site is not None:
         if not isinstance(fault_site, dict):
