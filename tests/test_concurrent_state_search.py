@@ -932,6 +932,179 @@ class TestConcurrentStateSearch(unittest.TestCase):
         self.assertIs(captured["audit_session"], session)
         self.assertEqual(len(rows), 2)
 
+    def test_corpus_replay_strips_read_set_observation_for_concurrent_and_single_worker(self):
+        """Item 120: corpus-replay rows never leak _read_set_observation or raw bytes."""
+        import json
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from chain_corpus import entry_id
+        from chain_keys import cut_keys
+        from read_set_reuse import compute_state_delta_from_bytes
+        from recovery_search_shard import ShardedRecoveryStateExplorer
+        from report_formats import write_audit_report
+
+        initial = PersistentState.from_bytes(
+            bytearray([0xFF] * 256), name="nvm", base_address=0x10000000
+        )
+        cal_ops = _make_calibration_ops(count=12)
+        cal_keys = cut_keys(
+            cal_ops,
+            [("nvm_write_{}".format(i), "boot_go") for i in range(len(cal_ops))],
+            0x10000000,
+            (),
+        )
+        for op, key in zip(cal_ops, cal_keys):
+            op["corpus_key"] = key
+        first_key = cal_keys[0]
+        selected = tuple(("write", i) for i in range(len(cal_ops)))
+        base_boot_fn = _make_deterministic_boot_fn()
+
+        def boot_with_writing_obs(state, chain, generation):
+            res, ops, trace_base = base_boot_fn(state, chain, generation)
+            post = bytearray(state.materialize()["nvm"])
+            post[0:4] = b"\x11\x22\x33\x44"
+            delta = compute_state_delta_from_bytes(
+                state,
+                {"nvm": bytes(post)},
+                written_spans_by_region={"nvm": ((0, 4),)},
+                program_unit=4,
+            )
+            # Contains raw CPython bytes inside final_state_delta['writes_by_region']['nvm'].
+            self.assertIsInstance(delta["writes_by_region"]["nvm"][0][1], bytes)
+            res["_read_set_observation"] = {
+                "complete": True,
+                "spans_by_region": {"nvm": ((0, 256),)},
+                "written_spans_by_region": {"nvm": ((0, 4),)},
+                "has_recovery_trace": bool(ops),
+                "final_state_delta": delta,
+            }
+            return res, ops, trace_base
+
+        corpus_entry = {
+            "id": entry_id([first_key]),
+            "keys": [dict(first_key)],
+        }
+
+        def _assert_write_audit_report_succeeds(rows, summary):
+            with tempfile.TemporaryDirectory() as td:
+                out_path = Path(td) / "report.json"
+                args = SimpleNamespace(
+                    output=str(out_path),
+                    junit=None,
+                    sarif=None,
+                    html=None,
+                    clause_mapping=None,
+                    profile="fake.yaml",
+                )
+                profile = SimpleNamespace(name="fake", bootloader_elf=None)
+                data = {
+                    "verdict": "PASS",
+                    "runtime_sweep_results": rows,
+                    "recovery_state_search": summary,
+                }
+                write_audit_report(args, data, profile, Path(td))
+                parsed = json.loads(out_path.read_text(encoding="utf-8"))
+                self.assertEqual(len(parsed["runtime_sweep_results"]), len(rows))
+                for row in parsed["runtime_sweep_results"]:
+                    self.assertNotIn("_read_set_observation", row)
+
+        # 1. Single-worker (workers=1) corpus replay (both replay_only=False and True).
+        for replay_only in (False, True):
+            exp_single = ShardedRecoveryStateExplorer(
+                initial,
+                cal_ops,
+                first_cuts=selected,
+                max_cuts=2,
+                max_new_states=64,
+                max_wall_time_s=60.0,
+                clock=lambda: 0.0,
+                boot_state=boot_with_writing_obs,
+                flash_base=0x10000000,
+                shard_count=4,
+                shard_index=0,
+                shard_partition="state_identity",
+                corpus_entries=[corpus_entry],
+                corpus_configured=True,
+                corpus_replay_max_entries=1,
+                replay_only=replay_only,
+                read_set_reuse=True,
+                read_set_verify_every=1,
+                determinism_verified=True,
+                read_tracking_complete=True,
+            )
+            rows_single, summary_single = exp_single.run()
+            self.assertGreaterEqual(summary_single["corpus"]["entries_replayed"], 1)
+            self.assertTrue(any(r.get("corpus_replay_step") for r in rows_single))
+            for row in rows_single:
+                self.assertNotIn("_read_set_observation", row)
+            _assert_write_audit_report_succeeds(rows_single, summary_single)
+
+        # 2. Sharded concurrent (workers=2, shard_count=4) with read_set_reuse=True:
+        #    test both the normal skip (record_read_set=False during corpus replay)
+        #    and defense-in-depth when a worker still returns _read_set_observation
+        #    with raw CPython bytes on a corpus-replay row.
+        for force_worker_obs_on_replay in (False, True):
+            workers = [
+                _ThreadedFakeWorker(i, boot_with_writing_obs, extra_delay_s=0.01)
+                for i in range(2)
+            ]
+            coordinator = ConcurrentBootCoordinator(workers, poll_interval_s=0.001)
+            recorded_flags = []
+
+            def _conc_boot(st, ch, gen, _force=force_worker_obs_on_replay):
+                replay_active = bool(getattr(exp_conc, "_corpus_replay_active", False))
+                rec_rs = (
+                    bool(getattr(exp_conc, "_read_set_active", False))
+                    if _force
+                    else (bool(getattr(exp_conc, "_read_set_active", False)) and not replay_active)
+                )
+                recorded_flags.append((replay_active, rec_rs))
+                return coordinator.boot_state(
+                    st,
+                    ch,
+                    gen,
+                    corpus_replay=replay_active,
+                    record_read_set=rec_rs,
+                )
+
+            exp_conc = ShardedRecoveryStateExplorer(
+                initial,
+                cal_ops,
+                first_cuts=selected,
+                max_cuts=2,
+                max_new_states=64,
+                max_wall_time_s=60.0,
+                clock=lambda: 0.0,
+                boot_state=_conc_boot,
+                flash_base=0x10000000,
+                prefetch_frontier=coordinator.prefetch,
+                shard_count=4,
+                shard_index=0,
+                shard_partition="state_identity",
+                corpus_entries=[corpus_entry],
+                corpus_configured=True,
+                corpus_replay_max_entries=1,
+                read_set_reuse=True,
+                read_set_verify_every=1,
+                determinism_verified=True,
+                read_tracking_complete=True,
+            )
+            coordinator.start_window()
+            rows_conc, summary_conc = exp_conc.run()
+            util = coordinator.drain_and_summarize(wall_time_s=0.1)
+
+            self.assertEqual(util["workers_used"], 2)
+            self.assertGreaterEqual(summary_conc["corpus"]["entries_replayed"], 1)
+            self.assertTrue(any(r.get("corpus_replay_step") for r in rows_conc))
+            for row in rows_conc:
+                self.assertNotIn("_read_set_observation", row)
+            if force_worker_obs_on_replay:
+                self.assertTrue(any(is_replay and rec for is_replay, rec in recorded_flags))
+            else:
+                self.assertTrue(any(is_replay and not rec for is_replay, rec in recorded_flags))
+            _assert_write_audit_report_succeeds(rows_conc, summary_conc)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1567,7 +1567,10 @@ def run_concurrent_state_search(
                 generation,
                 corpus_replay=replay_active,
                 corpus_replay_needs_trace=replay_needs_trace,
-                record_read_set=bool(getattr(explorer, "_read_set_active", False)),
+                record_read_set=(
+                    bool(getattr(explorer, "_read_set_active", False))
+                    and not replay_active
+                ),
                 allow_snapshot_start=True,
             )
 
