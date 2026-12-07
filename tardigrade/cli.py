@@ -151,8 +151,14 @@ def _corpus_profile_settings(profile_path: Path, repo_root: Path | None = None):
     corpus_path = Path(
         profile.resolve_path(project_root, corpus.path)
     ).expanduser().resolve()
+    corpus_output_path = (
+        Path(profile.resolve_path(project_root, corpus.output_path)).expanduser().resolve()
+        if getattr(corpus, "output_path", None)
+        else None
+    )
     return {
         "path": corpus_path,
+        "output_path": corpus_output_path,
         "retain_not_found_runs": int(corpus.retain_not_found_runs),
         "max_entries": int(corpus.max_entries),
         "seed_chains": list(corpus.seed_chains),
@@ -288,6 +294,11 @@ def main(argv=None):
     audit.add_argument("--corpus", type=Path,
                        help="read and update a recovery-chain corpus")
     audit.add_argument(
+        "--corpus-output",
+        type=Path,
+        help="write updated corpus / sharded deltas here so corpus.path can stay read-only",
+    )
+    audit.add_argument(
         "--results-dir",
         type=Path,
         help="directory for retained run artifacts (default: <repo-root>/results)",
@@ -397,6 +408,49 @@ def main(argv=None):
     )
     corpus_merge.add_argument("--summary", "--report", dest="summary", type=Path,
                               help="write the merge summary, including retired entries, as JSON")
+    corpus_publish_shard = corpus_commands.add_parser(
+        "publish-shard",
+        help="validate and publish replay or exploration-only shard deltas",
+        allow_abbrev=False,
+    )
+    corpus_publish_shard.add_argument("deltas", nargs="+", type=Path, metavar="DELTA.yaml")
+    corpus_publish_shard.add_argument(
+        "--profile",
+        type=Path,
+        help="derive the corpus path, output path, retention limits, seeds, and replay shard",
+    )
+    corpus_publish_shard.add_argument(
+        "--repo-root",
+        type=Path,
+        help="target checkout used by profile paths",
+    )
+    corpus_publish_shard.add_argument(
+        "--working",
+        type=Path,
+        help="working corpus to validate and publish against",
+    )
+    corpus_publish_shard.add_argument(
+        "--output",
+        type=Path,
+        help="published corpus path (defaults to corpus.output_path or corpus.path)",
+    )
+    corpus_publish_shard.add_argument(
+        "--exploration-only",
+        action="store_true",
+        help="validate exploration-only shard delta(s) without requiring the replay shard",
+    )
+    corpus_publish_shard.add_argument(
+        "--ignore-replay-policy",
+        action="store_true",
+        help="publish despite profile replay completeness policy failures",
+    )
+    corpus_publish_shard.add_argument(
+        "--summary",
+        "--report",
+        dest="summary",
+        type=Path,
+        help="write the publication/validation summary as JSON",
+    )
     corpus_supersede = corpus_commands.add_parser(
         "supersede", help="retire a protected keyed chain in favor of new keys", allow_abbrev=False
     )
@@ -597,6 +651,7 @@ def main(argv=None):
                 merge_deltas,
                 publish_deltas,
                 supersede_corpus_entry,
+                validate_exploration_deltas,
                 write_corpus_atomic,
                 write_corpus_atomic_if_unchanged,
             )
@@ -637,6 +692,129 @@ def main(argv=None):
                     )
                 )
                 return 0
+            if args.corpus_command == "publish-shard":
+                profile_settings = (
+                    _corpus_profile_settings(args.profile, repo_root=args.repo_root)
+                    if args.profile is not None
+                    else None
+                )
+                working_path = args.working
+                output_path = args.output
+                seeds = []
+                retain_not_found = 3
+                max_entries = 1000
+                expected_shard_count = None
+                expected_replay_shard = None
+                policy = None
+                if profile_settings is not None:
+                    configured_path = profile_settings["path"]
+                    if (
+                        working_path is not None
+                        and working_path.expanduser().resolve() != configured_path
+                    ):
+                        raise ValueError(
+                            "--working {!s} disagrees with profile corpus path {!s}".format(
+                                working_path, configured_path
+                            )
+                        )
+                    working_path = configured_path
+                    if output_path is None:
+                        output_path = (
+                            profile_settings.get("output_path") or configured_path
+                        )
+                    else:
+                        output_path = output_path.expanduser().resolve()
+                    seeds = profile_settings["seed_chains"]
+                    retain_not_found = profile_settings["retain_not_found_runs"]
+                    max_entries = profile_settings["max_entries"]
+                    expected_shard_count = profile_settings["shard_count"]
+                    expected_replay_shard = profile_settings["replay_shard"]
+                    policy = (
+                        None
+                        if args.ignore_replay_policy
+                        else profile_settings["policy"]
+                    )
+                else:
+                    if working_path is None:
+                        raise ValueError("--working or --profile is required")
+                    working_path = working_path.expanduser().resolve()
+                    output_path = (
+                        output_path.expanduser().resolve()
+                        if output_path is not None
+                        else working_path
+                    )
+                if args.summary:
+                    summary_path = args.summary.expanduser().resolve()
+                    if summary_path in {working_path.resolve(), output_path.resolve()}:
+                        raise ValueError(
+                            "--summary must use a different path from --working and --output"
+                        )
+                try:
+                    deltas = [load_delta(path) for path in args.deltas]
+                    working_corpus, working_snapshot = load_corpus_snapshot(working_path)
+                    delta_shards = {
+                        (delta.get("provenance") or {}).get("shard_index")
+                        for delta in deltas
+                        if isinstance(delta.get("provenance"), dict)
+                    }
+                    is_exploration_only = bool(args.exploration_only) or (
+                        expected_replay_shard is not None
+                        and expected_replay_shard != "all"
+                        and expected_replay_shard not in delta_shards
+                        and all(not (delta.get("replay_records") or ()) for delta in deltas)
+                    )
+                    if is_exploration_only:
+                        summary = validate_exploration_deltas(
+                            working_corpus,
+                            deltas,
+                            seeds=seeds,
+                            expected_shard_count=expected_shard_count,
+                            delta_paths=args.deltas,
+                        )
+                        if args.summary:
+                            _write_json_atomic(args.summary, summary)
+                        return 0
+                    merged, summary = publish_deltas(
+                        working_corpus,
+                        deltas,
+                        seeds=seeds,
+                        retain_not_found_runs=retain_not_found,
+                        max_entries=max_entries,
+                        policy=policy,
+                        require_provenance=True,
+                        expected_shard_count=expected_shard_count,
+                        expected_replay_shard=expected_replay_shard,
+                        delta_paths=args.deltas,
+                    )
+                    if args.summary:
+                        _write_json_atomic(args.summary, summary)
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
+                    if output_path.resolve() == working_path.resolve():
+                        write_corpus_atomic_if_unchanged(
+                            output_path, merged, working_snapshot
+                        )
+                    else:
+                        write_corpus_atomic(output_path, merged)
+                    return 0
+                except (CorpusPublishRefused, CorpusSizeLimitError) as exc:
+                    if args.summary:
+                        _write_json_atomic(args.summary, exc.report)
+                    _print_corpus_refusal(exc.report)
+                    return 1
+                except ChainCorpusError as exc:
+                    report = {
+                        "status": "refused",
+                        "added": [],
+                        "discoveries": [],
+                        "rekeyed": [],
+                        "retired": [],
+                        "kept": [],
+                        "refused": [{"rule": "invalid_delta", "reason": str(exc)}],
+                    }
+                    if args.summary:
+                        _write_json_atomic(args.summary, report)
+                    _print_corpus_refusal(report)
+                    return 1
             if args.corpus_command == "merge":
                 profile_settings = (
                     _corpus_profile_settings(args.profile, repo_root=args.repo_root)
@@ -677,7 +855,7 @@ def main(argv=None):
                     args.output = (
                         args.output.expanduser().resolve()
                         if args.output is not None
-                        else configured_path
+                        else (profile_settings.get("output_path") or configured_path)
                     )
                     args.retain_not_found_runs = profile_settings[
                         "retain_not_found_runs"
@@ -719,6 +897,7 @@ def main(argv=None):
                             if profile_settings is not None
                             else None
                         ),
+                        "delta_paths": args.deltas,
                     }
                     working_snapshot = None
                     if args.working:
@@ -823,6 +1002,8 @@ def main(argv=None):
             unknown.extend(["--resume-state-search", str(args.resume_state_search.expanduser().resolve())])
         if args.corpus:
             unknown.extend(["--corpus", str(args.corpus.expanduser().resolve())])
+        if args.corpus_output:
+            unknown.extend(["--corpus-output", str(args.corpus_output.expanduser().resolve())])
         if args.results_dir:
             unknown.extend(["--results-dir", str(args.results_dir.expanduser().resolve())])
         if args.point_budget_s is not None:

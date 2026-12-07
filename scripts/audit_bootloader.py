@@ -1348,6 +1348,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--corpus", type=Path,
         help="Read and atomically update this recovery-chain corpus (overrides the profile path).",
     )
+    parser.add_argument(
+        "--corpus-output", type=Path, default=None,
+        help=(
+            "Write updated corpus, sharded deltas, and rejected updates here so "
+            "corpus.path / --corpus can remain read-only."
+        ),
+    )
     from clause_mapping import load_mapping
     parser.add_argument("--clause-map", type=Path, help="Replacement YAML mapping for report evidence.")
     add_report_options(parser)
@@ -1614,7 +1621,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help=argparse.SUPPRESS,
     )
     args = parser.parse_args(argv)
-    validate_report_paths(parser, args, [args.profile, args.resume_state_search, args.clause_map, args.corpus])
+    validate_report_paths(
+        parser,
+        args,
+        [args.profile, args.resume_state_search, args.clause_map, args.corpus, args.corpus_output],
+    )
     if args.clause_map:
         if args.clause_map.resolve() == Path(args.output).resolve():
             parser.error("--output must be distinct from --clause-map")
@@ -1626,6 +1637,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         parser.error("--output must be distinct from --resume-state-search")
     if args.corpus and args.corpus.resolve() == Path(args.output).resolve():
         parser.error("--output must be distinct from --corpus")
+    if args.corpus_output and args.corpus_output.resolve() == Path(args.output).resolve():
+        parser.error("--output must be distinct from --corpus-output")
     if args.workers < 1 or args.workers > 64:
         parser.error("--workers must be between 1 and 64, or 'profile'/'auto'")
     if args.shard_count is not None and args.shard_count < 1:
@@ -1796,6 +1809,8 @@ def _apply_cli_profile_overrides(
             )
         search.plan_only = False
         search.replay_only = True
+        if not getattr(search.corpus, "_error_on_deferred_explicit", False):
+            search.corpus.error_on_deferred = True
     if plan_only:
         if not search.enabled:
             raise ProfileError(
@@ -2713,6 +2728,15 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
         if args.corpus is not None
         else Path(profile.resolve_path(repo_root, str(raw_path))).resolve()
     )
+    raw_output_path = getattr(args, "corpus_output", None)
+    if raw_output_path is not None:
+        output_path = Path(raw_output_path).expanduser().resolve()
+    elif getattr(configured, "output_path", None):
+        output_path = Path(
+            profile.resolve_path(repo_root, str(configured.output_path))
+        ).resolve()
+    else:
+        output_path = path
     file_sha256 = _chain_corpus_file_sha256(path)
     input_sha256 = previous_inputs.get("chain_corpus_sha256", file_sha256)
     checkpoint_write = previous.get("chain_corpus_write") if previous is not None else None
@@ -2766,7 +2790,7 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
         "CHAIN_CORPUS_SYMBOL_COMMAND_B64:" + encoded_command,
     ])
     context = {
-        "path": path, "base": corpus, "config": configured,
+        "path": path, "output_path": output_path, "base": corpus, "config": configured,
         "file_sha256": file_sha256, "input_sha256": input_sha256,
     }
     if search.shard_count > 1 and not search.plan_only:
@@ -2782,9 +2806,10 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
             "producer_run_id": producer_run_id,
             "audit": {"status": "pending"},
         }
-        delta_path = path.with_name(
-            path.name + ".shard-{}.delta.yaml".format(search.shard_index)
+        delta_path = output_path.with_name(
+            output_path.name + ".shard-{}.delta.yaml".format(search.shard_index)
         )
+        delta_path.parent.mkdir(parents=True, exist_ok=True)
         # Invalidate any successful delta left by an earlier run before this
         # audit starts. A timeout or crash can then leave only an explicitly
         # unpublishable pending delta behind.
@@ -2909,13 +2934,14 @@ def _bind_chain_corpus_delta_campaign(context, profile, shard_inputs):
 
 def _write_chain_corpus(context, corpus, saved_checkpoint):
     path = context["path"]
+    target = Path(context.get("output_path") or path)
     before = context["file_sha256"]
     if _chain_corpus_file_sha256(path) != before:
         raise ValueError("chain corpus contents changed during the state search ({})".format(path))
     checkpoint_path = context.get("checkpoint_path")
     if checkpoint_path is not None and saved_checkpoint == checkpoint_path.name:
         after = hashlib.sha256(corpus_text(corpus).encode("utf-8")).hexdigest()
-        if after == before:
+        if after == before and target == path:
             return
         with checkpoint_path.open(encoding="utf-8") as stream:
             checkpoint = json.load(stream)
@@ -2937,7 +2963,10 @@ def _write_chain_corpus(context, corpus, saved_checkpoint):
                 temporary.unlink(missing_ok=True)
         if _chain_corpus_file_sha256(path) != before:
             raise ValueError("chain corpus contents changed during the state search ({})".format(path))
-    write_corpus_atomic(path, corpus)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    write_corpus_atomic(target, corpus)
+    rejected_path = target.with_name(target.stem + ".rejected.yaml")
+    rejected_path.unlink(missing_ok=True)
 
 
 def _search_corpus_records(rows):
@@ -3001,6 +3030,7 @@ def _finish_chain_corpus(context, profile, rows):
             "policy": policy,
             "summary": summary,
         }, None
+    target_corpus_path = Path(context.get("output_path") or context["path"])
     if search.shard_count > 1:
         delta = make_delta(
             base,
@@ -3009,8 +3039,8 @@ def _finish_chain_corpus(context, profile, rows):
             expected,
             provenance=context.get("provenance"),
         )
-        path = context.get("delta_path") or context["path"].with_name(
-            context["path"].name + ".shard-{}.delta.yaml".format(search.shard_index)
+        path = context.get("delta_path") or target_corpus_path.with_name(
+            target_corpus_path.name + ".shard-{}.delta.yaml".format(search.shard_index)
         )
         if context.get("delta_path") is None:
             write_delta_atomic(path, delta)
@@ -3084,9 +3114,10 @@ def _finish_chain_corpus(context, profile, rows):
                     entries=base.get("entries") or (),
                 )
                 if policy_error:
-                    rejected_path = context["path"].with_name(
-                        context["path"].stem + ".rejected.yaml"
+                    rejected_path = target_corpus_path.with_name(
+                        target_corpus_path.stem + ".rejected.yaml"
                     )
+                    rejected_path.parent.mkdir(parents=True, exist_ok=True)
                     write_corpus_atomic(rejected_path, updated)
                     rejected_update = rejected_path.name
                 else:
@@ -3107,6 +3138,8 @@ def _finish_chain_corpus(context, profile, rows):
         report["entries_not_found"] = entries_not_found
         summary["entries_approximate"] = entries_approximate
         summary["entries_not_found"] = entries_not_found
+        if target_corpus_path != context["path"]:
+            report["output_file"] = target_corpus_path.name
         if refusal:
             report["refused"] = structured_refusals or refusal
         if policy_error:
@@ -3132,6 +3165,16 @@ def _finish_chain_corpus(context, profile, rows):
             summary, policy, records, entries=base.get("entries") or ()
         )
     return report, refusal or policy_error
+
+
+def _clear_stale_output_report(output_path: Optional[Union[str, Path]]) -> None:
+    """Remove a prior report file before starting a new audit run."""
+    if not output_path:
+        return
+    try:
+        Path(output_path).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _retained_audit_runs_dir(
@@ -3263,6 +3306,7 @@ def _main_single() -> int:
             raise ValueError(
                 "state_search.replay_only requires corpus.path or --corpus"
             )
+        _clear_stale_output_report(args.output)
         # Follow-up children intentionally reuse the candidate initial-state
         # profile while overriding only the fixed transport value.  Echo the
         # effective value in the report, rather than the profile's original N,
