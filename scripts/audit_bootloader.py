@@ -2753,14 +2753,27 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
         # them once to that base even when the previous leg already wrote YAML.
         corpus = checkpoint_write["base"]
     named_ranges = []
+    seen_range_names = set()
     for region in getattr(profile, "metadata_fault_regions", ()) or ():
+        name = str(region.name)
+        seen_range_names.add(name)
         named_ranges.append({
-            "name": str(region.name), "start": int(region.start), "end": int(region.end),
+            "name": name, "start": int(region.start), "end": int(region.end),
         })
     for name, slot in sorted(profile.memory.slots.items()):
-        named_ranges.append({
-            "name": str(name), "start": int(slot.base), "end": int(slot.base + slot.size),
-        })
+        name_s = str(name)
+        if name_s not in seen_range_names:
+            seen_range_names.add(name_s)
+            named_ranges.append({
+                "name": name_s, "start": int(slot.base), "end": int(slot.base + slot.size),
+            })
+    for pr in getattr(profile.memory, "persistent_ranges", ()) or ():
+        pr_name = str(getattr(pr, "name", "") or "").strip()
+        if pr_name and pr_name not in seen_range_names:
+            seen_range_names.add(pr_name)
+            named_ranges.append({
+                "name": pr_name, "start": int(pr.base), "end": int(pr.base + pr.size),
+            })
     replays_here = (
         configured.replay_shard == "all"
         or search.shard_index == configured.replay_shard
@@ -2770,6 +2783,8 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
         "config": configured.to_runtime_dict(),
         "named_ranges": named_ranges,
     }
+    if profile.driver_functions and getattr(search, "strip_driver_functions", True):
+        envelope["driver_functions"] = list(profile.driver_functions)
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", suffix=".json",
         prefix="tardigrade_chain_corpus_", delete=False,

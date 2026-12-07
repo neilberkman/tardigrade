@@ -1565,6 +1565,7 @@ class RecoveryStateSearchConfig:
         "snapshot_start_verify_every",
         "snapshot_start_followup_cycles",
         "workers",
+        "strip_driver_functions",
     )
 
     def __init__(
@@ -1598,7 +1599,9 @@ class RecoveryStateSearchConfig:
         snapshot_start_verify_every: int = 10,
         snapshot_start_followup_cycles: bool = True,
         workers: int = 1,
+        strip_driver_functions: bool = True,
     ) -> None:
+        self.strip_driver_functions = bool(strip_driver_functions)
         self.enabled = bool(enabled)
         self.plan_only = bool(plan_only)
         self.replay_only = bool(replay_only)
@@ -5966,6 +5969,19 @@ class ProfileConfig:
                         ),
                         json.dumps(list(self.driver_functions or ())),
                     ]
+                if (
+                    self.driver_functions
+                    and getattr(
+                        fs.phase2_fault.state_search, "strip_driver_functions", True
+                    )
+                ):
+                    state_search_runtime["driver_functions"] = list(
+                        self.driver_functions
+                    )
+                    if isinstance(state_search_runtime.get("first_cuts"), dict):
+                        state_search_runtime["first_cuts"]["driver_functions"] = list(
+                            self.driver_functions
+                        )
                 if self.bootloader_region is not None:
                     state_search_runtime["bootloader_region"] = {
                         "base": int(self.bootloader_region.base),
@@ -8944,6 +8960,33 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
         raise ProfileError(
             "fault_sweep.phase2_fault.state_search.workers: expected integer from 1 through 64"
         )
+    strip_driver_functions = True
+    if "strip_driver_functions" in raw and raw["strip_driver_functions"] is not None:
+        strip_driver_functions = _parse_bool(
+            raw["strip_driver_functions"],
+            "fault_sweep.phase2_fault.state_search.strip_driver_functions",
+        )
+    chain_keys_raw = raw.get("chain_keys")
+    if chain_keys_raw is not None:
+        if not isinstance(chain_keys_raw, dict):
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.chain_keys: expected mapping"
+            )
+        unknown_ck = sorted(set(chain_keys_raw) - {"strip_driver_functions"})
+        if unknown_ck:
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.chain_keys: unknown key(s): {}".format(
+                    ", ".join(unknown_ck)
+                )
+            )
+        if (
+            "strip_driver_functions" in chain_keys_raw
+            and chain_keys_raw["strip_driver_functions"] is not None
+        ):
+            strip_driver_functions = _parse_bool(
+                chain_keys_raw["strip_driver_functions"],
+                "fault_sweep.phase2_fault.state_search.chain_keys.strip_driver_functions",
+            )
     return RecoveryStateSearchConfig(
         enabled=_parse_bool(
             raw.get("enabled", False),
@@ -8981,6 +9024,7 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
         snapshot_start_verify_every=snapshot_start_verify_every,
         snapshot_start_followup_cycles=snapshot_start_followup_cycles,
         workers=int(raw_workers),
+        strip_driver_functions=strip_driver_functions,
     )
 
 
@@ -11448,15 +11492,16 @@ def _known_finding_cut_chain(value: Any, context: str) -> Dict[str, Any]:
         )
     if "replay_positions" in value:
         replay_positions = value["replay_positions"]
-        if replay_positions != "recorded":
+        if replay_positions not in ("recorded", "observed", "observed_or_recorded"):
             raise ProfileError(
-                context + ".replay_positions: expected 'recorded'"
+                context
+                + ".replay_positions: expected 'recorded', 'observed', or 'observed_or_recorded'"
             )
         if not parsed.get("positions"):
             raise ProfileError(
-                context + ".replay_positions: recorded requires positions"
+                context + ".replay_positions: {} requires positions".format(replay_positions)
             )
-        parsed["replay_positions"] = "recorded"
+        parsed["replay_positions"] = replay_positions
     if not parsed:
         raise ProfileError(context + ": requires length, positions, or stable chain IDs")
     return parsed
@@ -14503,6 +14548,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                         "order", "max_boots_without_new_coverage",
                         "plateau_boots", "recovery_coverage", "corpus",
                         "read_set_reuse", "snapshot_start", "workers",
+                        "strip_driver_functions", "chain_keys",
                     }
                 ),
                 "fault_sweep.phase2_fault.state_search",

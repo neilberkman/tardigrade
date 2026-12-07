@@ -1754,6 +1754,11 @@ def run_concurrent_state_search(
             stimulus_setup_key=stimulus_setup_key if read_set_requested else None,
             verify_read_set_reuse=verify_read_set_reuse if read_set_requested else None,
             prefetch_frontier=coordinator.prefetch,
+            driver_functions=(
+                (chain_corpus or {}).get("driver_functions")
+                or phase2_state_search.get("driver_functions")
+                or ()
+            ),
             **shard_options,
         )
 

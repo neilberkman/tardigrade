@@ -915,8 +915,12 @@ def summarize_known_findings(
     failures: List[Dict[str, Any]],
     classes: List[Dict[str, Any]],
     named_ranges: Optional[Any] = None,
+    driver_functions: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Classify each distinct failing state against exactly one known class."""
+    from chain_keys import normalize_key_driver_functions
+
+    declared_drivers = tuple(driver_functions or ())
     counts = {str(item["name"]): 0 for item in classes}
     named_range_bases: Dict[str, int] = {}
     if isinstance(named_ranges, dict):
@@ -1904,27 +1908,41 @@ def summarize_known_findings(
         if direct_site and key is None:
             return False
         if key is not None:
+            effective_key = (
+                normalize_key_driver_functions(key, declared_drivers)
+                if declared_drivers
+                else key
+            )
             expected_function = expected.get("function")
-            if (
-                expected_function is not None
+            if expected_function is not None and (
+                effective_key.get("function") != expected_function
                 and key.get("function") != expected_function
             ):
                 return False
-            actual_chain = key.get("call_chain")
+            actual_chain = effective_key.get("call_chain")
+            raw_chain = key.get("call_chain")
             expected_chain = expected.get("call_chain")
-            if expected_chain is not None and actual_chain != expected_chain:
+            if expected_chain is not None and (
+                actual_chain != expected_chain and raw_chain != expected_chain
+            ):
                 return False
             expected_chains = expected.get("call_chains") or ()
-            if expected_chains and actual_chain not in expected_chains:
+            if expected_chains and (
+                actual_chain not in expected_chains
+                and raw_chain not in expected_chains
+            ):
                 return False
-            actual_members = set(actual_chain or ())
+            actual_members = set(actual_chain or ()) | set(raw_chain or ())
             if any(
                 member not in actual_members
                 for member in expected.get("call_chain_contains") or ()
             ):
                 return False
             expected_ids = {str(value) for value in expected.get("cut_ids") or ()}
-            if expected_ids and entry_id([key]) not in expected_ids:
+            if expected_ids and (
+                entry_id([effective_key]) not in expected_ids
+                and entry_id([key]) not in expected_ids
+            ):
                 return False
             expected_target = expected.get("target")
             if expected_target is not None:
@@ -1967,9 +1985,31 @@ def summarize_known_findings(
             return False
         return True
 
+    def verified_replay_observed_keys(
+        row: Dict[str, Any], cuts: List[Dict[str, Any]]
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Return verified exact observed keys from corpus_replay.resolutions."""
+        replay = row.get("corpus_replay")
+        if not isinstance(replay, dict):
+            return None
+        resolutions = replay.get("resolutions")
+        if not isinstance(resolutions, list) or len(resolutions) != len(cuts):
+            return None
+        observed_keys: List[Dict[str, Any]] = []
+        for cut, resolution in zip(cuts, resolutions):
+            if (
+                not isinstance(resolution, dict)
+                or str(resolution.get("status") or "").lower() != "exact"
+                or not valid_observed_key(resolution.get("observed_key"), cut)
+            ):
+                return None
+            observed_keys.append(resolution["observed_key"])
+        return observed_keys
+
     def positional_cut_chain_match(
         cuts: List[Dict[str, Any]], matcher: Dict[str, Any],
         recorded_keys: Optional[List[Dict[str, Any]]] = None,
+        verified_observed_keys: Optional[List[Dict[str, Any]]] = None,
     ) -> bool:
         positions = matcher.get("positions") or {}
         if not positions:
@@ -1993,6 +2033,8 @@ def summarize_known_findings(
             if position_has_site_constraint(expected):
                 if recorded_keys is None:
                     observed_key = cuts[position].get("corpus_key")
+                    if observed_key is None and verified_observed_keys is not None:
+                        observed_key = verified_observed_keys[position]
                     if not valid_observed_key(observed_key, cuts[position]):
                         return False
                     key = observed_key
@@ -2015,10 +2057,16 @@ def summarize_known_findings(
         )
         if invalid_identity:
             return False
+        obs_replay_keys = (
+            verified_replay_observed_keys(row, cuts)
+            if observed_id is not None
+            else None
+        )
+        replay_pos_mode = matcher.get("replay_positions")
+        replay_step = bool(row.get("corpus_replay_step")) or isinstance(
+            row.get("corpus_replay"), dict
+        )
         if accepted_ids:
-            replay_step = bool(row.get("corpus_replay_step")) or isinstance(
-                row.get("corpus_replay"), dict
-            )
             if observed_id is not None:
                 # Verified key identity is authoritative and intentionally
                 # survives operation-index drift.
@@ -2026,12 +2074,26 @@ def summarize_known_findings(
                     return True
                 # Explored rows can carry newly observed keys that are not yet
                 # members of the replay corpus. Their positional matcher is
-                # still authoritative; exact replay rows remain ID-bound.
+                # still authoritative; exact replay rows remain ID-bound unless
+                # replay_positions opts into positional matching.
                 if not replay_step:
                     return bool(matcher.get("positions")) and positional_cut_chain_match(
                         cuts, matcher
                     )
-                if matcher.get("replay_positions") == "recorded":
+                if replay_pos_mode == "recorded":
+                    recorded = recorded_replay_keys(row, cuts)
+                    return recorded is not None and positional_cut_chain_match(
+                        cuts, matcher, recorded
+                    )
+                if replay_pos_mode == "observed":
+                    return bool(matcher.get("positions")) and positional_cut_chain_match(
+                        cuts, matcher, verified_observed_keys=obs_replay_keys
+                    )
+                if replay_pos_mode == "observed_or_recorded":
+                    if bool(matcher.get("positions")) and positional_cut_chain_match(
+                        cuts, matcher, verified_observed_keys=obs_replay_keys
+                    ):
+                        return True
                     recorded = recorded_replay_keys(row, cuts)
                     return recorded is not None and positional_cut_chain_match(
                         cuts, matcher, recorded
@@ -2042,26 +2104,44 @@ def summarize_known_findings(
             return bool(matcher.get("positions")) and positional_cut_chain_match(
                 cuts, matcher
             )
-        if (
-            matcher.get("replay_positions") == "recorded"
-            and (bool(row.get("corpus_replay_step")) or isinstance(
-                row.get("corpus_replay"), dict
-            ))
-        ):
+        if replay_pos_mode == "recorded" and replay_step:
             if observed_id is None:
                 return False
             recorded = recorded_replay_keys(row, cuts)
             return recorded is not None and positional_cut_chain_match(
                 cuts, matcher, recorded
             )
+        if replay_pos_mode == "observed" and replay_step:
+            if observed_id is None:
+                return False
+            return positional_cut_chain_match(
+                cuts, matcher, verified_observed_keys=obs_replay_keys
+            )
+        if replay_pos_mode == "observed_or_recorded" and replay_step:
+            if observed_id is None:
+                return False
+            if positional_cut_chain_match(
+                cuts, matcher, verified_observed_keys=obs_replay_keys
+            ):
+                return True
+            recorded = recorded_replay_keys(row, cuts)
+            return recorded is not None and positional_cut_chain_match(
+                cuts, matcher, recorded
+            )
         if (
-            matcher.get("replay_positions") == "recorded"
+            replay_pos_mode in ("recorded", "observed_or_recorded")
             and authorized_recorded_keys is not None
         ):
+            if replay_pos_mode == "observed_or_recorded" and positional_cut_chain_match(
+                cuts, matcher, verified_observed_keys=obs_replay_keys
+            ):
+                return True
             return positional_cut_chain_match(
                 cuts, matcher, authorized_recorded_keys
             )
-        return positional_cut_chain_match(cuts, matcher)
+        return positional_cut_chain_match(
+            cuts, matcher, verified_observed_keys=obs_replay_keys
+        )
 
     def uncorrectable_cut_word_evidence_matches(row: Dict[str, Any]) -> bool:
         def address(value: Any) -> Optional[int]:
@@ -2969,17 +3049,30 @@ def summarize_runtime_sweep(
                 "end": int(region.end),
             })
         memory = getattr(profile, "memory", None)
+        known_range_names = {str(item["name"]) for item in known_ranges}
         for name, slot in sorted((getattr(memory, "slots", {}) or {}).items()):
-            known_ranges.append({
-                "name": str(name),
-                "start": int(slot.base),
-                "end": int(slot.base + slot.size),
-            })
+            if str(name) not in known_range_names:
+                known_range_names.add(str(name))
+                known_ranges.append({
+                    "name": str(name),
+                    "start": int(slot.base),
+                    "end": int(slot.base + slot.size),
+                })
+        for pr in getattr(memory, "persistent_ranges", ()) or ():
+            pr_name = str(getattr(pr, "name", "") or "").strip()
+            if pr_name and pr_name not in known_range_names:
+                known_range_names.add(pr_name)
+                known_ranges.append({
+                    "name": pr_name,
+                    "start": int(pr.base),
+                    "end": int(pr.base + pr.size),
+                })
         known_summary = summarize_known_findings(
             results,
             failures,
             known_finding_classes,
             named_ranges=known_ranges,
+            driver_functions=getattr(profile, "driver_functions", ()),
         )
         summary["known_findings"] = known_summary
         summary["known_finding_counts"] = known_summary["counts"]
