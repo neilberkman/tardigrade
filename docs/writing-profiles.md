@@ -2360,7 +2360,9 @@ invariant_config:
       - "config.*_error"
     repeat:
       log.entries: append_only
-      queue.pending: append_once
+      queue.pending:
+        mode: append_once
+        delta_len: 1
       faults.last: any
     first_boot_fault:
       skip_untouched: true
@@ -2368,6 +2370,11 @@ invariant_config:
       fault_record_patterns:
         crash_log: "^fault:"
     control:
+      require_initial_cycle_change: true
+      cycle_states:
+        - cycle: 0
+          state:
+            records.index: 1
       baseline:
         - phase: setup
           state:
@@ -2413,7 +2420,11 @@ configure this invariant retain their existing behavior.
 code used by known-finding classification. Under `repeat`, `exact` keeps the
 default comparison, `append_only` accepts a list with the reference list as
 its prefix, and `any` records but does not judge repeat values. `append_once`
-models a non-idempotent append performed once per boot. It requires the clean
+models a non-idempotent append performed once per boot. It accepts either the
+string `"append_once"` or a structured mapping
+`{"mode": "append_once", "delta_len": N}` (alias `expected_delta_len`) to
+constrain the per-cycle appended element count so doubled or truncated control
+deltas fail closed. It requires the clean
 two-cycle `after` list to equal `before + delta + delta`, derives `delta`, and
 accepts either `before` or `before + delta` on the cut boot. The first repeat
 must then contain respectively one or two copies of `delta`; later repeats
@@ -2467,7 +2478,11 @@ On multi-cycle control rows, every earlier boot cycle (`boot_cycles[:-1]`) is
 also validated for untouched path preservation, absence of unexpected or
 forbidden leaves, `verify_only` integrity, coherent non-append changed paths
 (all `before` or all `after`), and per-cycle `append_once` progression
-(`before + delta * (k + 1)`).
+(`before + delta * (k + 1)`). Set `control.require_initial_cycle_change: true`
+to require earlier control cycles on an idempotent rewrite to already equal
+`after` (rejecting a missed cycle-0 write left at `before`), and/or declare
+`control.cycle_states` (`[{cycle: 0, state: {...}}]`) to assert explicit
+per-cycle values on control boot cycles.
 `forbidden_reference_paths` is a list of dotted prefixes or shell-style
 patterns; a matching leaf in either clean reference is rejected even when its
 value is false or null.

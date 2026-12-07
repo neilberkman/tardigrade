@@ -72,6 +72,12 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Added
 
+- `invariant_config.reference_state_atomicity` now supports
+  `control.require_initial_cycle_change: true` and `control.cycle_states` to
+  reject missed writes on earlier control boot cycles, plus structured
+  `repeat.<path>: {mode: append_once, delta_len: N}` (alias
+  `expected_delta_len`) to fail closed on doubled or wrong-length per-cycle
+  control append deltas.
 - Optional `fault_sweep.stimulus_early_stop` (`off`, `slice`, `immediate` /
   `true`, or `{mode, settle_s}`): defers premature success termination
   (`pc_captured`, `vtor_captured`, `success_terminal`, `approved_image_running`)
