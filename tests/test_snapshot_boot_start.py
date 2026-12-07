@@ -1122,7 +1122,7 @@ class TestSnapshotBootStart(unittest.TestCase):
     def test_followup_snapshot_reattaches_read_set_tracker_across_fresh_machines(self):
         import ast
 
-        from read_set_reuse import merge_byte_spans, parse_byte_spans
+        from read_set_reuse import merge_byte_spans, parse_byte_spans, subtract_byte_spans
 
         runtime_path = os.path.join(SCRIPTS_DIR, "run_runtime_fault_sweep.py")
         with open(runtime_path, "r", encoding="utf-8") as fh:
@@ -1188,6 +1188,7 @@ class TestSnapshotBootStart(unittest.TestCase):
             "_apply_observed_persistent_ranges": lambda t, spans: applied_ranges.append((t.name, tuple(spans))),
             "parse_byte_spans": parse_byte_spans,
             "merge_byte_spans": merge_byte_spans,
+            "subtract_byte_spans": subtract_byte_spans,
         }
         exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns, ns)
 
@@ -1238,6 +1239,76 @@ class TestSnapshotBootStart(unittest.TestCase):
         complete2, _r2, _w2, reason2 = ns["_merge_read_set_segments"](session["segments"])
         self.assertFalse(complete2)
         self.assertEqual(reason2, "unobserved_dma")
+
+        # Item 122 Acceptance Test 1: bytes overwritten unread in cycle 0 and read
+        # back in cycle 1 are excluded from the merged initial-state read set.
+        ok_a, reads_a, writes_a, reason_a = ns["_merge_read_set_segments"]([
+            {
+                "cycle": 0,
+                "complete": True,
+                "read_spans": [(0xFE0, 32)],
+                "written_spans": [(0x0, 0xFE0)],
+            },
+            {
+                "cycle": 1,
+                "complete": True,
+                "read_spans": [(0x0, 0x1000)],
+                "written_spans": [],
+            },
+        ])
+        self.assertTrue(ok_a)
+        self.assertIsNone(reason_a)
+        self.assertEqual(reads_a, ((0xFE0, 32),))
+        self.assertEqual(writes_a, ((0x0, 0xFE0),))
+
+        # Item 122 Acceptance Test 2: bytes untouched in cycle 0 and first read in
+        # cycle 1 stay in the merged initial-state read set.
+        ok_b, reads_b, writes_b, reason_b = ns["_merge_read_set_segments"]([
+            {
+                "cycle": 0,
+                "complete": True,
+                "read_spans": [(0xFE0, 32)],
+                "written_spans": [(0x0, 0x400)],
+            },
+            {
+                "cycle": 1,
+                "complete": True,
+                "read_spans": [(0x0, 0x1000)],
+                "written_spans": [],
+            },
+        ])
+        self.assertTrue(ok_b)
+        self.assertIsNone(reason_b)
+        self.assertEqual(reads_b, ((0x400, 0xC00),))
+        self.assertEqual(writes_b, ((0x0, 0x400),))
+
+        # Read-before-write in cycle 0 stays in read_spans even though cycle 0 also
+        # wrote it, and 3-cycle cumulative subtraction removes cycle 0 + cycle 1 writes
+        # from cycle 2's reads.
+        ok_c, reads_c, writes_c, reason_c = ns["_merge_read_set_segments"]([
+            {
+                "cycle": 0,
+                "complete": True,
+                "read_spans": [(0x0, 16)],
+                "written_spans": [(0x0, 64)],
+            },
+            {
+                "cycle": 1,
+                "complete": True,
+                "read_spans": [(0x0, 64)],
+                "written_spans": [(0x40, 64)],
+            },
+            {
+                "cycle": 2,
+                "complete": True,
+                "read_spans": [(0x0, 0x100)],
+                "written_spans": [],
+            },
+        ])
+        self.assertTrue(ok_c)
+        self.assertIsNone(reason_c)
+        self.assertEqual(reads_c, ((0x0, 16), (0x80, 0x80)))
+        self.assertEqual(writes_c, ((0x0, 0x80),))
 
 
 if __name__ == "__main__":
