@@ -1411,6 +1411,220 @@ class TestConcurrentStateSearch(unittest.TestCase):
                 w.configure_coverage("execution_tracing", timeout_s=5.0)
             self.assertEqual(ctx_wire.exception.error_kind, "worker_coverage_config_error")
 
+    def test_partial_worker_launch_failure_cleans_up_started_workers_logs_and_reused_session(self):
+        """Item 124: partial launch failure terminates worker 0, closes logs, and aborts reused session."""
+        import base64
+        import json
+        import tempfile
+        from pathlib import Path
+        from concurrent_state_search import (
+            RenodeStateSearchWorker,
+            run_concurrent_state_search,
+        )
+
+        ss_cfg = {
+            "enabled": True,
+            "first_cuts": {"mode": "all"},
+            "max_cuts": 2,
+            "max_new_states": 16,
+            "max_wall_time_s": 60.0,
+            "cross_check_every": 0,
+            "workers": 2,
+        }
+        ss_b64 = base64.b64encode(json.dumps(ss_cfg).encode("utf-8")).decode("ascii")
+        fake_profile = mock.MagicMock()
+        fake_profile.name = "partial_launch_test"
+        fake_profile.fault_sweep.phase2_fault.state_search = RecoveryStateSearchConfig(
+            enabled=True, workers=2
+        )
+
+        # Acceptance Test 1: stub workers where worker 0 starts and worker 1 raises OSError.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            stubs = []
+
+            class _LaunchStubWorker:
+                def __init__(self, *, worker_id, **_kw):
+                    self.worker_id = int(worker_id)
+                    self.worker_dir = td_path / "stub_w{}".format(worker_id)
+                    self.worker_dir.mkdir(exist_ok=True)
+                    self.bundle_dir = None
+                    self._audit_session = None
+                    self.started = False
+                    self.terminated = False
+                    stubs.append(self)
+
+                def start(self):
+                    if self.worker_id == 1:
+                        raise OSError("spawn failed")
+                    self.started = True
+
+                def terminate(self):
+                    self.terminated = True
+
+            with mock.patch(
+                "concurrent_state_search.RenodeStateSearchWorker",
+                side_effect=lambda **kw: _LaunchStubWorker(**kw),
+            ):
+                with self.assertRaisesRegex(OSError, "spawn failed"):
+                    run_concurrent_state_search(
+                        repo_root=td_path,
+                        renode_test="renode-test",
+                        robot_suite="tests/ota_fault_point.robot",
+                        profile=fake_profile,
+                        robot_vars=["PHASE2_STATE_SEARCH_B64:" + ss_b64],
+                        work_dir=td_path,
+                        renode_remote_server_dir="",
+                        num_workers=2,
+                    )
+            self.assertEqual(len(stubs), 2)
+            self.assertTrue(stubs[0].started)
+            self.assertTrue(stubs[0].terminated)
+            self.assertFalse(stubs[1].started)
+
+        # Acceptance Test 2: real RenodeStateSearchWorker instances where subprocess.Popen
+        # succeeds for worker 0 and raises OSError for worker 1 -> worker 0's process is
+        # terminated and neither worker leaves _stdout_fp or _stderr_fp open.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            real_workers = []
+            opened_handles = []
+
+            class _FakePopen:
+                def __init__(self):
+                    self.pid = 999999
+                    self.terminated = False
+                    self.killed = False
+                    self.returncode = None
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminated = True
+                    self.returncode = -15
+
+                def kill(self):
+                    self.killed = True
+                    self.returncode = -9
+
+                def wait(self, timeout=None):
+                    if self.returncode is None:
+                        self.returncode = -15
+                    return self.returncode
+
+            fake_proc_0 = _FakePopen()
+            popen_calls = [0]
+
+            def _fake_popen(*_args, **kwargs):
+                popen_calls[0] += 1
+                if kwargs.get("stdout") is not None:
+                    opened_handles.append(kwargs["stdout"])
+                if kwargs.get("stderr") is not None:
+                    opened_handles.append(kwargs["stderr"])
+                if popen_calls[0] == 2:
+                    raise OSError("spawn failed")
+                return fake_proc_0
+
+            orig_init = RenodeStateSearchWorker.__init__
+
+            def _capturing_init(self, *args, **kwargs):
+                orig_init(self, *args, **kwargs)
+                real_workers.append(self)
+
+            with mock.patch.object(
+                RenodeStateSearchWorker, "__init__", _capturing_init
+            ), mock.patch(
+                "concurrent_state_search.subprocess.Popen", side_effect=_fake_popen
+            ), mock.patch(
+                "concurrent_state_search.os.killpg", side_effect=OSError("no pg")
+            ), mock.patch(
+                "concurrent_state_search.prepare_renode_command",
+                side_effect=lambda _rt, cmd, *_a, **_kw: list(cmd),
+            ):
+                with self.assertRaisesRegex(OSError, "spawn failed"):
+                    run_concurrent_state_search(
+                        repo_root=td_path,
+                        renode_test="renode-test",
+                        robot_suite="tests/ota_fault_point.robot",
+                        profile=fake_profile,
+                        robot_vars=["PHASE2_STATE_SEARCH_B64:" + ss_b64],
+                        work_dir=td_path,
+                        renode_remote_server_dir="",
+                        num_workers=2,
+                    )
+            self.assertEqual(len(real_workers), 2)
+            self.assertTrue(fake_proc_0.terminated or fake_proc_0.killed)
+            for w in real_workers:
+                self.assertIsNone(w._stdout_fp)
+                self.assertIsNone(w._stderr_fp)
+            # Every stdout/stderr handle opened for both workers must be closed.
+            self.assertEqual(len(opened_handles), 4)
+            self.assertTrue(all(fp.closed for fp in opened_handles))
+
+        # Acceptance Test 3: reused audit_session for worker 0 enters rs_worker while
+        # worker 1's start() raises OSError -> audit_session._terminate_proc() is called.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            session_events = []
+
+            class _FakeReusableSession:
+                def __init__(self):
+                    self.session_dir = td_path / "sess"
+                    self.session_dir.mkdir(exist_ok=True)
+                    self.rf_results = self.session_dir / "rf"
+                    self.temp_root = self.session_dir / "tmp"
+                    self.renode_config = self.session_dir / "renode.config"
+                    self.stdout_log = self.session_dir / "stdout.log"
+                    self.stderr_log = self.session_dir / "stderr.log"
+                    self._proc = mock.MagicMock()
+                    self._proc.poll.return_value = None
+
+                def enter_rs_worker(self, **_kw):
+                    session_events.append("enter_rs_worker")
+                    return 7
+
+                def finish_rs_worker(self, _seq, **_kw):
+                    session_events.append("finish_rs_worker")
+
+                def _terminate_proc(self):
+                    session_events.append("terminate_proc")
+
+            session = _FakeReusableSession()
+            real_workers_sess = []
+            orig_init = RenodeStateSearchWorker.__init__
+
+            def _capturing_init_sess(self, *args, **kwargs):
+                orig_init(self, *args, **kwargs)
+                real_workers_sess.append(self)
+
+            with mock.patch.object(
+                RenodeStateSearchWorker, "__init__", _capturing_init_sess
+            ), mock.patch(
+                "concurrent_state_search.subprocess.Popen",
+                side_effect=OSError("worker 1 spawn failed"),
+            ), mock.patch(
+                "concurrent_state_search.prepare_renode_command",
+                side_effect=lambda _rt, cmd, *_a, **_kw: list(cmd),
+            ):
+                with self.assertRaisesRegex(OSError, "worker 1 spawn failed"):
+                    run_concurrent_state_search(
+                        repo_root=td_path,
+                        renode_test="renode-test",
+                        robot_suite="tests/ota_fault_point.robot",
+                        profile=fake_profile,
+                        robot_vars=["PHASE2_STATE_SEARCH_B64:" + ss_b64],
+                        work_dir=td_path,
+                        renode_remote_server_dir="",
+                        num_workers=2,
+                        audit_session=session,
+                    )
+            self.assertEqual(session_events, ["enter_rs_worker", "terminate_proc"])
+            self.assertEqual(len(real_workers_sess), 2)
+            for w in real_workers_sess:
+                self.assertIsNone(w._stdout_fp)
+                self.assertIsNone(w._stderr_fp)
+
 
 if __name__ == "__main__":
     unittest.main()

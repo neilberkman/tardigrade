@@ -8,6 +8,11 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- `run_concurrent_state_search()` now tracks each worker as it starts and
+  `RenodeStateSearchWorker.start()` closes log handles on exception, so a
+  partial multi-worker launch failure terminates all already-started workers
+  (including aborting a reused `audit_session` placed into `rs_worker` mode)
+  and leaks no open stdout/stderr log handles.
 - Concurrent state search (`workers > 1`) with `recovery_coverage` now
   propagates the qualified `selected_mechanism` from worker 0's parity
   preflight to every worker via an acknowledged `configure_coverage` IPC
