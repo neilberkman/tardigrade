@@ -16,6 +16,11 @@ The format follows [common-changelog](https://common-changelog.org/).
   fault exceptions as `success` while still classifying pre-success,
   uncorrectable-read, lockup, or post-fault check-breaking exceptions as
   `hard_fault`/`bus_fault`.
+- `reference_state_atomicity` now validates worker clean setup
+  `update_sequence.phase_records` (`control.baseline`, `control.clean_state`,
+  and `forbidden_reference_paths`) before returning early on non-`"success"`
+  final boot outcomes, so corrupted worker baselines fail closed even on
+  terminal-fault rows while still skipping post-fault boot-cycle comparisons.
 - `state_search.snapshot_start` now holds `stimulus` delivery across
   `load_machine_snapshot()` and persistent-memory overlay, re-queues
   fault-phase declarative stimulus frames, re-runs the active recovery

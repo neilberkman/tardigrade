@@ -2920,3 +2920,95 @@ def test_append_once_delta_len_rejects_doubled_control_delta() -> None:
             }
         })
 
+
+def test_non_success_fault_row_still_validates_worker_clean_phase_baseline_and_forbidden_paths() -> None:
+    cfg = {
+        "must_change": ["device.serial"],
+        "forbidden_reference_paths": ["diag.*_error"],
+        "control": {
+            "baseline": {
+                "phase": "init_store",
+                "state": {"settings": {"threshold": 42}},
+            },
+            "clean_state": {"crash_log": ""},
+        },
+    }
+    cycles = [
+        {"cycle": 0, "boot_outcome": "hard_fault", "semantic_state": {"device": {"serial": "TORN"}}},
+        {"cycle": 1, "boot_outcome": "hard_fault", "semantic_state": {"device": {"serial": "TORN"}}},
+    ]
+
+    def _row(init_state: dict) -> dict:
+        return {
+            "boot_outcome": "hard_fault",
+            "final_boot_outcome": "hard_fault",
+            "boot_cycles": cycles,
+            "update_sequence": {
+                "phase_records": [
+                    {
+                        "phase_name": "init_store",
+                        "fault_injection": False,
+                        "semantic_state": init_state,
+                    },
+                    {
+                        "phase_name": "campaign",
+                        "fault_injection": True,
+                        "semantic_state": {"device": {"serial": "TORN"}},
+                    },
+                ]
+            },
+        }
+
+    bad_fault = FaultResult(
+        fault_at=1,
+        boot_outcome="hard_fault",
+        boot_slot=None,
+        nvm_state={"device": {"serial": "TORN"}},
+        raw_log="",
+        is_control=False,
+    )
+
+    # 1. Corrupted worker baseline fails closed even when both recovery cycles hard-fault.
+    with pytest.raises(ValueError, match="baseline path 'settings.threshold'"):
+        check_reference_state_atomicity(
+            bad_fault,
+            invariant_config={"reference_state_atomicity": cfg},
+            result_dict=_row({"settings": {"threshold": 99}, "crash_log": ""}),
+            boot_cycles=cycles,
+            control_state={"device": {"serial": "NEW"}},
+        )
+
+    # Dirty clean_state in worker setup phase also fails closed on two hard faults.
+    with pytest.raises(ValueError, match="clean_state phase 'init_store' path 'crash_log'"):
+        check_reference_state_atomicity(
+            bad_fault,
+            invariant_config={"reference_state_atomicity": cfg},
+            result_dict=_row({"settings": {"threshold": 42}, "crash_log": "unexpected"}),
+            boot_cycles=cycles,
+            control_state={"device": {"serial": "NEW"}},
+        )
+
+    # Forbidden leaf in worker clean setup phase also fails closed on two hard faults.
+    with pytest.raises(ValueError, match="forbidden reference path 'diag.\\*_error'"):
+        check_reference_state_atomicity(
+            bad_fault,
+            invariant_config={"reference_state_atomicity": cfg},
+            result_dict=_row({
+                "settings": {"threshold": 42},
+                "crash_log": "",
+                "diag": {"boot_error": "corrupt"},
+            }),
+            boot_cycles=cycles,
+            control_state={"device": {"serial": "NEW"}},
+        )
+
+    # 2. Valid worker baseline and clean phase records skip post-fault boot-cycle comparisons cleanly.
+    check_reference_state_atomicity(
+        bad_fault,
+        invariant_config={"reference_state_atomicity": cfg},
+        result_dict=_row({"settings": {"threshold": 42}, "crash_log": ""}),
+        boot_cycles=cycles,
+        control_state={"device": {"serial": "NEW"}},
+    )
+
+

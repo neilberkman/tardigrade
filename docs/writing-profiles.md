@@ -2455,8 +2455,10 @@ The optional `control` mapping makes reference construction fail closed.
 update-sequence phases. `clean_state` checks every non-fault setup phase
 (excluding a phase declared as `fault_site.phase`), every reported control boot
 cycle, and the control's final semantic state. Fault rows also validate declared
-`baseline` entries and clean-phase `clean_state` entries against their own
-`update_sequence.phase_records` before using the last uncut phase as `before`.
+`baseline` entries, clean-phase `clean_state` entries, and
+`forbidden_reference_paths` against their own `update_sequence.phase_records`
+even when the final recovery boot outcome is not `"success"` (only post-fault
+boot-cycle comparisons are skipped when the final recovery boot fails).
 `fault_site` checks an optional
 named phase (including the fault-injection phase) or the top-level control row
 for an allowed outcome and an inclusive address range. By default it uses
