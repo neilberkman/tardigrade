@@ -3118,6 +3118,7 @@ class FaultSweepConfig:
         "fault_handler_early_stop",
         "skip_followup_on_terminal_fault",
         "stimulus_early_stop",
+        "workers",
     )
 
     def __init__(
@@ -3199,6 +3200,7 @@ class FaultSweepConfig:
         fault_handler_early_stop: Optional[Dict[str, Any]] = None,
         skip_followup_on_terminal_fault: bool = False,
         stimulus_early_stop: Optional[Dict[str, Any]] = None,
+        workers: Optional[int] = None,
     ) -> None:
         self._driver_functions: Tuple[str, ...] = tuple(driver_functions or ())
         self.mode = mode
@@ -3376,6 +3378,12 @@ class FaultSweepConfig:
             if isinstance(stimulus_early_stop, dict)
             else {"mode": "off", "settle_s": 0.0}
         )
+        if workers is None:
+            self.workers: Optional[int] = None
+        else:
+            if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1 or workers > 64:
+                raise ProfileError("fault_sweep.workers must be an integer between 1 and 64")
+            self.workers = int(workers)
         self._raw_boot_cycle_hook = self.boot_cycle_hook
         self._resolved_boot_cycle_hook = self.boot_cycle_hook
         self.expected_rollback_at_cycle = (
@@ -8315,6 +8323,7 @@ def _parse_fault_sweep(
         stimulus_early_stop=_parse_stimulus_early_stop(
             raw.get("stimulus_early_stop")
         ),
+        workers=raw.get("workers"),
     )
     fs_cfg._raw_boot_cycle_hook = raw_boot_cycle_hook
     fs_cfg._resolved_boot_cycle_hook = resolved_boot_cycle_hook
@@ -13794,6 +13803,7 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "fault_handler_early_stop",
         "skip_followup_on_terminal_fault",
         "stimulus_early_stop",
+        "workers",
     }
 )
 
