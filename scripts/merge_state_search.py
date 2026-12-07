@@ -18,7 +18,7 @@ from audit_report import (
     compute_region_breakdown, compute_verdict, ownership_plan_for_report,
     qualify_ownership_verdict, summarize_runtime_sweep,
 )
-from chain_corpus import corpus_policy_failure
+from chain_corpus import corpus_policy_failure, count_approximate_records
 from fault_classification import (
     _effective_boot_result, result_is_infrastructure_error, result_is_skipped,
     result_is_timeout, result_issue_reasons,
@@ -907,6 +907,12 @@ def merge_corpus_reports(reports, exploration_boots):
                     )
     merged = {key: copy.deepcopy(value) for key, value in first.items() if key != "delta"}
     merged["exploration_boots"] = exploration_boots
+    merged_approx = count_approximate_records(merged.get("records") or ())
+    merged["entries_approximate"] = merged_approx
+    merged["entries_not_found"] = int(merged.get("entries_not_found", 0) or 0)
+    if isinstance(merged.get("summary"), dict):
+        merged["summary"]["entries_approximate"] = merged_approx
+        merged["summary"]["entries_not_found"] = merged["entries_not_found"]
     policy_errors = []
     for index, part in enumerate(parts):
         if part.get("replayed_here") is not True:
@@ -934,6 +940,7 @@ def merged_search_corpus(corpus):
         "configured",
         "replay_boots_counted_in_states_booted",
         "entries_replayed",
+        "entries_approximate",
         "entries_not_found",
         "entries_deferred",
         "replay_boots",
@@ -1278,6 +1285,9 @@ def merge_reports(reports):
         ),
         "require_judged_points_per_mode": bool(
             context.get("require_judged_points_per_mode", False)
+        ),
+        "require_evaluated_points_per_kind": bool(
+            context.get("require_evaluated_points_per_kind", False)
         ),
     }
     if isinstance(context.get("recovery_coverage_scope"), dict):

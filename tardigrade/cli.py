@@ -340,10 +340,21 @@ def main(argv=None):
     bisect_parser = commands.add_parser("bisect", help="find a change in a repeated point verdict", allow_abbrev=False)
     from .verdict_bisect import add_arguments, run as run_bisect
     add_arguments(bisect_parser)
-    report = commands.add_parser("report", help="render audit JSON as HTML", allow_abbrev=False)
-    report.add_argument("--input", required=True, action="append")
-    report.add_argument("--output", required=True)
+    report = commands.add_parser("report", help="render audit JSON as HTML or Markdown summary", allow_abbrev=False)
+    report.add_argument("paths", nargs="*", type=Path, help="report files or directories (with --markdown-summary)")
+    report.add_argument("--input", action="append", default=[])
+    report.add_argument("--output")
     report.add_argument("--clause-map", type=Path, help="replace the saved clause mapping")
+    report.add_argument(
+        "--markdown-summary",
+        action="store_true",
+        help="render a Markdown summary table across one or more reports or directories",
+    )
+    report.add_argument(
+        "--fail-on-error",
+        action="store_true",
+        help="with --markdown-summary, exit non-zero when any report failed",
+    )
     merge = commands.add_parser("merge-state-search", help="merge recovery state search shard reports", allow_abbrev=False)
     merge.add_argument("shards", nargs="+", type=Path, metavar="SHARD.json")
     merge.add_argument("--output", required=True, type=Path)
@@ -530,6 +541,22 @@ def main(argv=None):
             debug_argv.extend(["--ex", str(ex_cmd)])
         return debug_point.main(debug_argv, prog="tardigrade debug")
     if args.command == "report":
+        if args.markdown_summary:
+            sys.path.insert(0, str(RUNTIME / "scripts"))
+            from markdown_summary import main as markdown_summary_main
+
+            md_argv: list[str] = [str(p) for p in (args.paths or ())]
+            for item in args.input or ():
+                md_argv.extend(["--input", str(item)])
+            if args.output:
+                md_argv.extend(["--output", str(args.output)])
+            if args.fail_on_error:
+                md_argv.append("--fail-on-error")
+            return markdown_summary_main(md_argv)
+        if not args.input:
+            parser.error("report requires --input (or use --markdown-summary)")
+        if not args.output:
+            parser.error("report requires --output when rendering HTML")
         command = [sys.executable, str(RUNTIME / "scripts/render_results_html.py")]
         if args.clause_map:
             command.extend(["--clause-map", str(args.clause_map.expanduser().resolve())])

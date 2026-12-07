@@ -16,6 +16,7 @@ from verdicts import (
     expectation_mode,
     expectation_requires_findings,
     is_pass_verdict,
+    verdict_summary_fields,
 )
 from fault_types import TRACE_COVERAGE_FAULT_TYPES, _fault_type_label
 
@@ -24,9 +25,11 @@ SECURITY_AGGREGATE_VERSION = 1
 SECURITY_STATUSES = {"CLEAN", "FINDINGS", "INCONCLUSIVE"}
 
 _KNOWN_SUMMARY_SECTIONS = {
+    "chain_corpus",
     "combined",
     "fuzz_crash",
     "geometry_preflight",
+    "has_warnings",
     "initial_states",
     "multi_fault_plan",
     "multi_fault_runtime_sweep",
@@ -41,6 +44,8 @@ _KNOWN_SUMMARY_SECTIONS = {
     "terminal_error_campaign",
     "terminal_error_paths",
     "trigger_discovery",
+    "unclassified_findings",
+    "verdict_status",
 }
 
 
@@ -1416,7 +1421,72 @@ def validate_security_aggregate(value: Any) -> Dict[str, Any]:
     return aggregate
 
 
+def _summary_unclassified_findings(
+    report: Mapping[str, Any], aggregate: Mapping[str, Any]
+) -> int:
+    summary = report.get("summary")
+    if isinstance(summary, dict):
+        rs = summary.get("runtime_sweep")
+        if isinstance(rs, dict):
+            raw = rs.get("unclassified_findings")
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+                return raw
+            known = rs.get("known_findings")
+            if isinstance(known, dict):
+                k_raw = known.get("unclassified")
+                if isinstance(k_raw, int) and not isinstance(k_raw, bool) and k_raw >= 0:
+                    return k_raw
+            issues = rs.get("issue_points", rs.get("bricks", 0))
+            if isinstance(issues, int) and not isinstance(issues, bool) and issues >= 0:
+                return issues
+        per_comp = summary.get("per_component")
+        if isinstance(per_comp, dict) and per_comp:
+            total = 0
+            for comp in per_comp.values():
+                if not isinstance(comp, dict):
+                    continue
+                val = comp.get("unclassified_findings")
+                if not (isinstance(val, int) and not isinstance(val, bool) and val >= 0):
+                    val = comp.get("issue_points", comp.get("bricks", 0))
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                    total += val
+            return total
+        initial_results = report.get("initial_state_results")
+        if isinstance(initial_results, list) and initial_results:
+            total = 0
+            for child in initial_results:
+                if not isinstance(child, dict):
+                    continue
+                c_sum = child.get("summary")
+                if isinstance(c_sum, dict):
+                    val = c_sum.get("unclassified_findings")
+                    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                        total += val
+                        continue
+                    c_rs = c_sum.get("runtime_sweep")
+                    if isinstance(c_rs, dict):
+                        val = c_rs.get("unclassified_findings", c_rs.get("issue_points", 0))
+                        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                            total += val
+            return total
+    agg_issues = aggregate.get("issue_points", 0)
+    return int(agg_issues) if isinstance(agg_issues, int) and not isinstance(agg_issues, bool) and agg_issues >= 0 else 0
+
+
 def attach_security_aggregate(report: Dict[str, Any]) -> Dict[str, Any]:
-    """Attach a freshly computed aggregate and return *report*."""
-    report["security_aggregate"] = build_security_aggregate(report)
+    """Attach a freshly computed aggregate and structured summary fields."""
+    aggregate = build_security_aggregate(report)
+    report["security_aggregate"] = aggregate
+    summary = report.get("summary")
+    if isinstance(summary, dict):
+        rs = summary.get("runtime_sweep")
+        verdict_fields = verdict_summary_fields(
+            report.get("verdict"),
+            sweep_summary=rs if isinstance(rs, dict) else None,
+        )
+        summary["verdict_status"] = verdict_fields["verdict_status"]
+        summary["has_warnings"] = verdict_fields["has_warnings"]
+        summary["unclassified_findings"] = _summary_unclassified_findings(
+            report, aggregate
+        )
     return report
