@@ -2978,6 +2978,18 @@ except Exception:
     runfor_watchdog_timeout_s = 300.0
 if not (runfor_watchdog_timeout_s > 0):
     runfor_watchdog_timeout_s = 300.0
+point_budget_raw = get_optional_var('point_budget_s', '').strip()
+point_budget_s = None
+if point_budget_raw:
+    try:
+        _parsed_point_budget_s = float(point_budget_raw)
+        if _parsed_point_budget_s > 0:
+            point_budget_s = _parsed_point_budget_s
+    except Exception:
+        point_budget_s = None
+_active_point_start_t = None
+_active_point_deadline = None
+_active_point_budget_exceeded = False
 test_runfor_error_label = get_optional_var(
     'test_runfor_error_label', ''
 ).strip()
@@ -4445,6 +4457,60 @@ def _requeue_recovery_declarative_stimulus():
 def _begin_fault_point():
     """Reset point-local state before the fault point's first boot tree."""
     _begin_boot_tree()
+
+
+def _start_point_budget(budget_s=None):
+    """Start per-point wall-clock budget tracking for the active fault point."""
+    global _active_point_start_t, _active_point_deadline, _active_point_budget_exceeded
+    effective = globals().get('point_budget_s') if budget_s is None else budget_s
+    now = _time.time()
+    _active_point_start_t = now
+    _active_point_budget_exceeded = False
+    try:
+        eff_val = float(effective) if effective is not None else 0.0
+    except Exception:
+        eff_val = 0.0
+    _active_point_deadline = (now + eff_val) if eff_val > 0.0 else None
+
+
+def _clear_point_budget():
+    """Clear active per-point wall-clock budget state."""
+    global _active_point_start_t, _active_point_deadline, _active_point_budget_exceeded
+    _active_point_start_t = None
+    _active_point_deadline = None
+    _active_point_budget_exceeded = False
+
+
+def _point_budget_remaining_s():
+    """Return remaining wall-clock seconds for the active point, or None if unbounded."""
+    deadline = globals().get('_active_point_deadline')
+    if deadline is None:
+        return None
+    return max(0.0, float(deadline) - _time.time())
+
+
+def _point_budget_elapsed_s():
+    """Return elapsed wall-clock seconds since the active point started."""
+    start_t = globals().get('_active_point_start_t')
+    if start_t is None:
+        return 0.0
+    return max(0.0, _time.time() - float(start_t))
+
+
+def _point_budget_is_exceeded():
+    """Return True if the active point has exceeded its configured wall-clock budget."""
+    if globals().get('_active_point_budget_exceeded'):
+        return True
+    deadline = globals().get('_active_point_deadline')
+    if deadline is not None and _time.time() >= float(deadline):
+        globals()['_active_point_budget_exceeded'] = True
+        return True
+    return False
+
+
+def _point_budget_timeout_reason():
+    """Format the canonical wall_timeout stop reason for per-point budget expiry."""
+    return 'wall_timeout({:.1f}s;point_budget)'.format(_point_budget_elapsed_s())
 
 
 boundary_setup_env = get_optional_var('boundary_setup_env', '')
@@ -8538,6 +8604,8 @@ def _boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=
         stop_status=status,
         fault_injected=fault_injected,
     )
+    if isinstance(status, dict) and status.get('point_budget_exceeded'):
+        record['point_budget_exceeded'] = True
     _cycle_post_t1 = _time_mod.time() if _time_mod is not None else 0.0
     _cycle_post_delta = (
         _diff_fn(_cycle_post_counters0, _snap_fn())
@@ -8771,6 +8839,24 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
 
     try:
         for cycle_index in range(int(start_cycle_index), int(boot_cycles)):
+            _pb_exc_fn_fu = globals().get('_point_budget_is_exceeded')
+            if callable(_pb_exc_fn_fu) and _pb_exc_fn_fu():
+                _pb_rsn_fn_fu = globals().get('_point_budget_timeout_reason')
+                cycle_records.append({
+                    'cycle': int(cycle_index),
+                    'boot_outcome': 'timeout',
+                    'boot_slot': None,
+                    'stop_reason': (
+                        _pb_rsn_fn_fu()
+                        if callable(_pb_rsn_fn_fu)
+                        else 'wall_timeout(0.0s;point_budget)'
+                    ),
+                    'point_budget_exceeded': True,
+                    'skipped_due_to_point_budget': True,
+                    'writes': 0,
+                    'erases': 0,
+                })
+                break
             _cyc_t0 = _time.time()
             _cyc_counters0 = _snap_fn() if callable(_snap_fn) else None
             _stimulus_api = globals().get('stimulus')
@@ -9131,9 +9217,12 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                     },
                 }
             cycle_records.append(cycle_record)
+            _pb_exc_post_fu = globals().get('_point_budget_is_exceeded')
             if (
                 cycle_record.get('infrastructure_error')
                 or cycle_record.get('boot_outcome') == 'infra_error'
+                or cycle_record.get('point_budget_exceeded')
+                or (callable(_pb_exc_post_fu) and _pb_exc_post_fu())
             ):
                 break
     finally:
@@ -15142,7 +15231,13 @@ def evaluate_boot_outcome(
 
     # Keep execution failures separate from expectation mismatches:
     # a boot into a real slot with the "wrong" image/slot is not "no_boot".
-    if approved_failed_part == 'digest':
+    _point_budget_truncated = bool(
+        isinstance(p2_status, dict) and p2_status.get('point_budget_exceeded')
+    )
+    if _point_budget_truncated:
+        signals['point_budget_exceeded'] = True
+        boot_outcome = 'timeout'
+    elif approved_failed_part == 'digest':
         if (
             primary_execution_failure is not None
             and primary_execution_failure != 'timeout'
@@ -16075,15 +16170,24 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
     def stop_stalled_runfor():
         state['fired'] = True
         try:
+            cpu_ref.IsHalted = True
+        except Exception:
+            pass
+        try:
             state['pc'] = fmt_u32(
                 as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
             )
         except Exception:
             state['pc'] = None
-        try:
-            cpu_ref.IsHalted = True
-        except Exception:
-            pass
+        # In Renode, halting the CPU allows ``emulation RunFor`` to fast-forward
+        # the remaining idle virtual time and return cleanly. Calling
+        # Machine.Pause() prematurely stops the virtual clock and can deadlock
+        # RunFor waiting for the slice duration to elapse. Wait briefly for
+        # RunFor to exit on its own after halting the CPU; only force Pause()
+        # if RunFor is still blocked.
+        _halt_grace_s = 0.35 if watchdog_s < 1.0 else 1.0
+        if _runfor_exited.wait(_halt_grace_s):
+            return
         try:
             monitor.Machine.Pause()
         except Exception as exc:
@@ -16504,6 +16608,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             wall_timeout = max(float(wall_timeout), float(phase1_wall_timeout(default_s=4.0)))
     emulated_s = 0.0
     reason = 'budget'
+    point_budget_exceeded = False
     runfor_infrastructure_error = None
     unmapped_fetch_observation = None
     console_fatal = None
@@ -17831,9 +17936,32 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     stimulus_before_first_read_s = 0.0
     _fpr_snapshot = None
 
+    _pb_rem_fn = globals().get('_point_budget_remaining_s')
+    _pb_reason_fn = globals().get('_point_budget_timeout_reason')
+
     def _run_for_tracked(duration, call_label, is_settle=False):
         _stim0 = _stim_time_fn() if callable(_stim_time_fn) else 0.0
         _was_obs = bool(_fpr_observer is not None and getattr(_fpr_observer, 'Observed', False))
+        _eff_wd_s = runfor_watchdog_s
+        _pb_clamped = False
+        if callable(_pb_rem_fn):
+            _pb_left = _pb_rem_fn()
+            if _pb_left is not None:
+                if _pb_left <= 0.0:
+                    globals()['_active_point_budget_exceeded'] = True
+                    return (
+                        {
+                            'error_kind': 'point_budget_timeout',
+                            'point_budget_exceeded': True,
+                            'message': 'Point wall-clock budget exceeded',
+                        },
+                        0.0,
+                        0.0,
+                        _was_obs,
+                    )
+                if _pb_left < _eff_wd_s:
+                    _eff_wd_s = max(0.05, float(_pb_left))
+                    _pb_clamped = True
         if _fpr_observer is not None and not _was_obs and not is_settle:
             try:
                 _fpr_observer.EnterRunFor()
@@ -17844,7 +17972,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             _err = runfor_guard(
                 cpu_ref,
                 duration,
-                runfor_watchdog_s,
+                _eff_wd_s,
                 label=call_label,
             )
         finally:
@@ -17854,6 +17982,21 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     _fpr_observer.ExitRunFor()
                 except Exception:
                     pass
+        if (
+            _err is not None
+            and _err.get('error_kind') == 'runfor_watchdog'
+            and _pb_clamped
+            and callable(_pb_rem_fn)
+        ):
+            _pb_after = _pb_rem_fn()
+            if _pb_after is not None and _pb_after <= 0.25:
+                globals()['_active_point_budget_exceeded'] = True
+                _err = {
+                    'error_kind': 'point_budget_timeout',
+                    'point_budget_exceeded': True,
+                    'pc': _err.get('pc'),
+                    'message': 'Point wall-clock budget exceeded during RunFor',
+                }
         _stim1 = _stim_time_fn() if callable(_stim_time_fn) else 0.0
         _stim_dt = max(0.0, _stim1 - _stim0)
         return _err, _rf_dt, _stim_dt, _was_obs
@@ -17875,6 +18018,17 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     try:
         setup_before_first_slice_s = max(0.0, _time.time() - t0)
         for iters in range(max_iters):
+            if callable(_pb_rem_fn):
+                _pb_pre = _pb_rem_fn()
+                if _pb_pre is not None and _pb_pre <= 0.0:
+                    globals()['_active_point_budget_exceeded'] = True
+                    point_budget_exceeded = True
+                    reason = (
+                        _pb_reason_fn()
+                        if callable(_pb_reason_fn)
+                        else 'wall_timeout({:.1f}s;point_budget)'.format(max(0.0, _time.time() - t0))
+                    )
+                    break
             fault_timing_state['current_iter'] = iters + 1
             active_slice_s = slice_s
             active_slice_arg = time_slice
@@ -17909,7 +18063,15 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         stimulus_before_first_read_s += _slice_stim_dt
             run_for_calls += 1
             if runfor_infrastructure_error is not None:
-                if runfor_infrastructure_error.get('firmware_boot_fault'):
+                if runfor_infrastructure_error.get('point_budget_exceeded'):
+                    point_budget_exceeded = True
+                    runfor_infrastructure_error = None
+                    reason = (
+                        _pb_reason_fn()
+                        if callable(_pb_reason_fn)
+                        else 'wall_timeout({:.1f}s;point_budget)'.format(max(0.0, _time.time() - t0))
+                    )
+                elif runfor_infrastructure_error.get('firmware_boot_fault'):
                     unmapped_fetch_observation = dict(runfor_infrastructure_error)
                     runfor_infrastructure_error = None
                     reason = str(
@@ -18763,6 +18925,17 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             if elapsed > wall_timeout:
                 reason = 'wall_timeout({:.0f}s)'.format(elapsed)
                 break
+            if callable(_pb_rem_fn):
+                _pb_post = _pb_rem_fn()
+                if _pb_post is not None and _pb_post <= 0.0:
+                    globals()['_active_point_budget_exceeded'] = True
+                    point_budget_exceeded = True
+                    reason = (
+                        _pb_reason_fn()
+                        if callable(_pb_reason_fn)
+                        else 'wall_timeout({:.1f}s;point_budget)'.format(elapsed)
+                    )
+                    break
             if stimulus_early_stop_state.get('halted_mid_slice'):
                 stimulus_early_stop_state['halted_mid_slice'] = False
                 stimulus_early_stop_state['completed_boot_index'] = None
@@ -18791,7 +18964,13 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     reason,
                 )
             )
-        if reason == 'budget' and vtor_settle_remaining >= 0 and sticky_vtor['captured'] and approved_dwell_state is None:
+        if (
+            not point_budget_exceeded
+            and reason == 'budget'
+            and vtor_settle_remaining >= 0
+            and sticky_vtor['captured']
+            and approved_dwell_state is None
+        ):
             vtor_final = as_int(bus.ReadDoubleWord(0xE000ED08))
             if vtor_final != 0:
                 for sn, (s_lo, s_hi) in slot_ranges.items():
@@ -18815,7 +18994,15 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             settle_run_for_calls += 1
             stimulus_in_settle_s += _settle_stim_dt
             if runfor_infrastructure_error is not None:
-                if runfor_infrastructure_error.get('firmware_boot_fault'):
+                if runfor_infrastructure_error.get('point_budget_exceeded'):
+                    point_budget_exceeded = True
+                    runfor_infrastructure_error = None
+                    reason = (
+                        _pb_reason_fn()
+                        if callable(_pb_reason_fn)
+                        else 'wall_timeout({:.1f}s;point_budget)'.format(max(0.0, _time.time() - t0))
+                    )
+                elif runfor_infrastructure_error.get('firmware_boot_fault'):
                     unmapped_fetch_observation = dict(runfor_infrastructure_error)
                     runfor_infrastructure_error = None
                     reason = str(
@@ -19121,6 +19308,8 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         status['calibration_stop'] = dict(_calibration_stop_state)
     if approved_dwell_state is not None:
         status['approved_image_running'] = dict(approved_dwell_state)
+    if point_budget_exceeded:
+        status['point_budget_exceeded'] = True
     return status
 
 
@@ -21200,6 +21389,13 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
         skip_followup_if_failed = True
         signals['followup_skipped_on_terminal_fault'] = True
         signals['followup_skipped_reason'] = 'terminal_fault_no_nvm_change'
+    _pb_exc_build_fn = globals().get('_point_budget_is_exceeded')
+    _pb_initial_exceeded = bool(
+        (isinstance(p2_status, dict) and p2_status.get('point_budget_exceeded'))
+        or (callable(_pb_exc_build_fn) and _pb_exc_build_fn())
+    )
+    if _pb_initial_exceeded and boot_outcome == 'timeout':
+        skip_followup_if_failed = True
     globals()['_active_followup_boot_timing_context'] = _active_boot_ctx
     try:
         boot_cycle_records, multi_boot_analysis, followup_ms = run_followup_boot_cycles(
@@ -21494,7 +21690,42 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
     _attach_cov_fn = globals().get('_attach_result_recovery_coverage')
     if callable(_attach_cov_fn):
         _attach_cov_fn(result, signals, (p2_status,), boot_cycle_records)
-    if boot_outcome == 'no_boot' and postmortem_dump_no_boot:
+    _pb_any_exceeded = bool(
+        _pb_initial_exceeded
+        or (callable(_pb_exc_build_fn) and _pb_exc_build_fn())
+        or (
+            isinstance(boot_cycle_records, list)
+            and any(
+                isinstance(_cr, dict) and _cr.get('point_budget_exceeded')
+                for _cr in boot_cycle_records
+            )
+        )
+    )
+    if _pb_any_exceeded:
+        _pb_cfg_s = globals().get('point_budget_s')
+        _pb_el_fn = globals().get('_point_budget_elapsed_s')
+        _pb_el_s = round(_pb_el_fn(), 3) if callable(_pb_el_fn) else None
+        result['timeout'] = True
+        result['point_budget_exceeded'] = True
+        signals['point_budget_exceeded'] = True
+        if _pb_cfg_s is not None:
+            result['point_budget_s'] = float(_pb_cfg_s)
+            signals['point_budget_s'] = float(_pb_cfg_s)
+        if _pb_el_s is not None:
+            result['point_elapsed_s'] = _pb_el_s
+            signals['point_elapsed_s'] = _pb_el_s
+        if boot_outcome == 'timeout' or (
+            isinstance(boot_cycle_records, list)
+            and any(
+                isinstance(_cr, dict)
+                and _cr.get('point_budget_exceeded')
+                and _cr.get('boot_outcome') == 'timeout'
+                for _cr in boot_cycle_records
+            )
+        ):
+            result['boot_outcome'] = 'timeout'
+            result['fault_class'] = 'incomplete'
+    if boot_outcome == 'no_boot' and postmortem_dump_no_boot and not _pb_any_exceeded:
         dump_source = 'fault_snapshot' if fault_snapshot_bytes is not None else 'live_flash'
         result['postmortem_partition_dump'] = build_postmortem_partition_dump(
             snapshot_bytes=fault_snapshot_bytes,
@@ -21505,6 +21736,7 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
         and resume_trace_no_boot
         and fault_injected
         and saved_flash is not None
+        and not _pb_any_exceeded
     ):
         result['resume_trace'] = run_resume_trace_from_snapshot(
             saved_flash, fault_at, fault_type
@@ -23188,7 +23420,24 @@ def run_execute_fault(
             fault_at, fault_type, check_status
         )
 
-    if backend['kind'] != 'slow' and fault_injected:
+    _p1_budget_exceeded = bool(
+        (isinstance(phase1_status, dict) and phase1_status.get('point_budget_exceeded'))
+        or (
+            callable(globals().get('_point_budget_is_exceeded'))
+            and globals()['_point_budget_is_exceeded']()
+        )
+    )
+    if _p1_budget_exceeded and isinstance(phase1_status, dict):
+        phase1_status['point_budget_exceeded'] = True
+        if not str(phase1_status.get('reason') or '').startswith('wall_timeout('):
+            _pb_rsn_p1 = globals().get('_point_budget_timeout_reason')
+            phase1_status['reason'] = (
+                _pb_rsn_p1() if callable(_pb_rsn_p1) else 'wall_timeout(0.0s;point_budget)'
+            )
+
+    if _p1_budget_exceeded:
+        pass
+    elif backend['kind'] != 'slow' and fault_injected:
         # Snapshot the faulted NVM state.
         if backend['kind'] == 'mram':
             if mram_fault_snapshot_raw is not None:
@@ -36082,30 +36331,46 @@ def _execute_main_dispatch():
             run_fn = run_execute_fault
 
         for idx, fp in enumerate(fault_points):
-            _begin_fault_point()
-            if idx > 0 and evaluation_mode == 'state' and not use_trace_replay:
-                reload_images()
-                apply_pre_boot_state()
             # Determine fault type for this point.
             ft = 'w'
             if idx < len(fault_type_list):
                 ft = fault_type_list[idx]
-            if ft == 'f':
-                ensure_read_fault_preflight()
-            point_torn_word = _select_point_mram_torn_word(fp, ft)
-            point_flash_torn_word = _select_point_torn_word(fp, ft)
-            dispatched = _dispatch_fault_point(fp, ft, run_fn)
-            if isinstance(dispatched, list):
-                results.extend(dispatched)
-                continue
-            result = annotate_boot_span_result(
-                annotate_update_sequence_result(
-                    _finalize_recovery_marker_precondition_result(dispatched)
+            if ft != 'rs':
+                _start_point_budget()
+            else:
+                _clear_point_budget()
+            try:
+                _begin_fault_point()
+                if idx > 0 and evaluation_mode == 'state' and not use_trace_replay:
+                    reload_images()
+                    apply_pre_boot_state()
+                if ft == 'f':
+                    ensure_read_fault_preflight()
+                point_torn_word = _select_point_mram_torn_word(fp, ft)
+                point_flash_torn_word = _select_point_torn_word(fp, ft)
+                dispatched = _dispatch_fault_point(fp, ft, run_fn)
+                if isinstance(dispatched, list):
+                    results.extend(dispatched)
+                    continue
+                result = annotate_boot_span_result(
+                    annotate_update_sequence_result(
+                        _finalize_recovery_marker_precondition_result(dispatched)
+                    )
                 )
-            )
-            _record_point_mram_torn_word(result, point_torn_word)
-            _record_point_torn_word(result, point_flash_torn_word)
-            results.append(result)
+                _record_point_mram_torn_word(result, point_torn_word)
+                _record_point_torn_word(result, point_flash_torn_word)
+                results.append(result)
+            finally:
+                if _point_budget_is_exceeded():
+                    try:
+                        disarm_fault()
+                    except Exception:
+                        pass
+                    try:
+                        monitor.Machine['sysbus.cpu'].IsHalted = False
+                    except Exception:
+                        pass
+                _clear_point_budget()
 
             # Force .NET GC periodically to prevent memory exhaustion.
             # Every-iteration GC is wasteful; every 10th iteration is sufficient
@@ -36236,12 +36501,23 @@ def _apply_audit_session_request(cmd, req):
     global heuristic_trace_required, calibration_trace_required
     global torn_word_point_modes, trace_replay_cross_check_every
     global read_fault_stats, _writeback_preflight_before_machine_writes
+    global point_budget_s
 
     _SESSION_VAR_OVERRIDES.clear()
     raw_overrides = req.get('var_overrides')
     if isinstance(raw_overrides, dict):
         for k, v in raw_overrides.items():
             _SESSION_VAR_OVERRIDES[str(k).strip().lower()] = v
+
+    _req_pb_raw = get_optional_var('point_budget_s', '').strip()
+    point_budget_s = None
+    if _req_pb_raw:
+        try:
+            _parsed_req_pb = float(_req_pb_raw)
+            if _parsed_req_pb > 0:
+                point_budget_s = _parsed_req_pb
+        except Exception:
+            point_budget_s = None
 
     result_file = str(req['result_file'])
     if req.get('expected_exec_sha256'):

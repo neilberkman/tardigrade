@@ -84,6 +84,7 @@ ${PHASE1_TIME_SLICE}           ${EMPTY}
 ${PHASE2_TIME_SLICE}           ${EMPTY}
 ${PHASE1_WALL_TIMEOUT_S}       ${EMPTY}
 ${PHASE2_WALL_TIMEOUT_S}       30
+${POINT_BUDGET_S}              ${EMPTY}
 ${RUNFOR_WATCHDOG_TIMEOUT_S}   300
 ${TEST_RUNFOR_ERROR_LABEL}     ${EMPTY}
 ${FAULT_HANDLER_EARLY_STOP_B64}    ${EMPTY}
@@ -372,6 +373,7 @@ Run Runtime Fault Point
     Run Keyword If    '${PHASE2_TIME_SLICE}' != ''    Execute Command    $phase2_time_slice="${PHASE2_TIME_SLICE}"
     Run Keyword If    '${PHASE1_WALL_TIMEOUT_S}' != ''    Execute Command    $phase1_wall_timeout_s="${PHASE1_WALL_TIMEOUT_S}"
     Execute Command    $phase2_wall_timeout_s="${PHASE2_WALL_TIMEOUT_S}"
+    Run Keyword If    '${POINT_BUDGET_S}' != ''    Execute Command    $point_budget_s="${POINT_BUDGET_S}"
     Execute Command    $runfor_watchdog_timeout_s="${RUNFOR_WATCHDOG_TIMEOUT_S}"
     Execute Command    $test_runfor_error_label="${TEST_RUNFOR_ERROR_LABEL}"
     Execute Command    $fault_handler_early_stop_b64="${FAULT_HANDLER_EARLY_STOP_B64}"
