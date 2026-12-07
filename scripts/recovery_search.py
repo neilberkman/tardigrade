@@ -1743,6 +1743,8 @@ class RecoveryStateExplorer(object):
             raise RecoverySearchError(
                 "boot_state must return result, operations, and optional trace base"
             )
+        if isinstance(result, dict):
+            result.pop("_read_set_observation", None)
         attach_search_metadata(result, chain, state, generation)
         result["corpus_replay_step"] = True
         parent = len(self.results)

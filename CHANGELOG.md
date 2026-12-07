@@ -8,6 +8,13 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- `RecoveryStateExplorer._corpus_boot()` now strips internal
+  `_read_set_observation` payloads from corpus-replay result rows (and skips
+  recording read-set observations during corpus replay in both single-worker
+  and concurrent state search), preventing `TypeError: Object of type bytes is
+  not JSON serializable` in `write_audit_report()` under `workers > 1` with
+  `read_set_reuse: true` and eliminating leaked internal blobs under
+  `workers: 1`.
 - `fault_sweep.stimulus_early_stop` now evaluates configured `memory_checks`,
   `config_checks`, `bootloader_integrity`, and markers before mid-slice halt in
   `immediate` mode (and never halts mid-slice on fire-and-forget frame delivery

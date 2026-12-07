@@ -30954,7 +30954,10 @@ def run_recovery_state_search():
             if corpus_replay_active
             else None
         )
-        record_rs = bool(getattr(explorer, '_read_set_active', False))
+        record_rs = (
+            bool(getattr(explorer, '_read_set_active', False))
+            and not corpus_replay_active
+        )
         snap_rec = None
         variant_key = None
         if snapshot_mgr.requested:
