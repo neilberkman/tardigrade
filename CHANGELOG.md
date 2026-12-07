@@ -8,6 +8,13 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- `_merge_read_set_segments()` in `scripts/run_runtime_fault_sweep.py` now
+  tracks cumulative `written_spans` from earlier boot cycles and subtracts them
+  (via `read_set_reuse.subtract_byte_spans()`) from each subsequent cycle's
+  `read_spans`, restoring `read_set_reuse` hits on multi-cycle recovery
+  campaigns where cycle 0 overwrites storage unread and later cycles read it
+  back while preserving soundness for untouched bytes first read on later
+  cycles.
 - `_structured_checks_hold_mid_slice()` in `scripts/run_runtime_fault_sweep.py`
   now reads the single observations `dict` returned by
   `evaluate_structured_success_checks()` / `evaluate_success_checks()` without

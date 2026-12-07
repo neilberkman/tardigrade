@@ -1222,3 +1222,179 @@ expect:
     assert ss_decoded["persistent_ranges"] == [
         {"base": 0x001C0000, "name": "records", "size": 0x00040000}
     ]
+
+
+def test_subtract_byte_spans_edge_cases():
+    """Item 122: subtract_byte_spans handles partial, multi-hole, cross-span, and boundary cuts."""
+    from read_set_reuse import subtract_byte_spans
+
+    assert subtract_byte_spans([], [(0, 16)]) == ()
+    assert subtract_byte_spans([(0, 16)], []) == ((0, 16),)
+    assert subtract_byte_spans([(0, 0x1000)], [(0, 0xFE0)]) == ((0xFE0, 32),)
+    assert subtract_byte_spans([(0, 0x1000)], [(0, 0x400)]) == ((0x400, 0xC00),)
+    # Cut spanning across two disjoint base spans.
+    assert subtract_byte_spans([(0, 10), (20, 10)], [(5, 20)]) == ((0, 5), (25, 5))
+    # Multiple holes inside one span, plus unsorted/overlapping inputs.
+    assert subtract_byte_spans(
+        [(50, 50), (0, 60)], [(90, 50), (10, 10), (30, 20)]
+    ) == ((0, 10), (20, 10), (50, 40))
+    # Full coverage yields empty.
+    assert subtract_byte_spans([(10, 10)], [(0, 100)]) == ()
+    # Adjacent non-overlapping cuts leave span intact.
+    assert subtract_byte_spans([(10, 10)], [(0, 10), (20, 10)]) == ((10, 10),)
+
+
+def test_multicycle_rewrite_then_readback_achieves_read_set_reuse_hits():
+    """Item 122 Acceptance Test 3: in a 2-cycle recovery search where cycle 0 reads a
+    32-byte header and overwrites a 4096-byte body unread, and cycle 1 reads the full
+    repaired 4096-byte store back, sibling states differing only inside the overwritten
+    unread body achieve read-set reuse hits and pass sampled verification (while states
+    differing in the header or in untouched bytes first read on cycle 1 do not reuse)."""
+    import ast
+    from read_set_reuse import merge_byte_spans, subtract_byte_spans
+
+    runtime_path = ROOT / "scripts" / "run_runtime_fault_sweep.py"
+    tree = ast.parse(runtime_path.read_text(encoding="utf-8"), filename=str(runtime_path))
+    merge_nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_merge_read_set_segments"
+    ]
+    assert len(merge_nodes) == 1
+    ns = {
+        "merge_byte_spans": merge_byte_spans,
+        "subtract_byte_spans": subtract_byte_spans,
+    }
+    exec(
+        compile(ast.Module(body=merge_nodes, type_ignores=[]), str(runtime_path), "exec"),
+        ns,
+        ns,
+    )
+    merge_segments = ns["_merge_read_set_segments"]
+
+    # 8192-byte store:
+    #   [0x0000..0x0FE0): 4064-byte primary body rewritten unread by cycle 0 when header != 0xA5A5A5A5
+    #   [0x0FE0..0x1000): 32-byte header read by cycle 0
+    #   [0x1000..0x1004): untouched-in-cycle-0 sentinel read for the first time in cycle 1
+    initial = _make_state(b"\xFF" * 8192)
+    cal_ops = [
+        # Cuts 0..3 mutate distinct offsets inside the overwritten unread body [0x0000..0x0FE0).
+        _write_op(0, 0x0000, 0x11111111, width=4),
+        _write_op(1, 0x0100, 0x22222222, width=4),
+        _write_op(2, 0x0200, 0x33333333, width=4),
+        _write_op(3, 0x0300, 0x44444444, width=4),
+        # Cut 4 mutates untouched byte [0x1000..0x1004) first read on cycle 1 while
+        # header is still 0xFFFFFFFF (same cycle-0 repair path!) -> must NOT reuse donor!
+        _write_op(4, 0x1000, 0xDEAD0001, width=4),
+        # Cut 5 mutates the 32-byte header [0x0FE0..0x1000) -> must NOT reuse donor!
+        _write_op(5, 0x0FE0, 0xA5A5A5A5, width=4),
+        # Cut 6 runs after header=0xA5A5A5A5 is committed -> non-repair path!
+        _write_op(6, 0x0400, 0x55555555, width=4),
+    ]
+
+    boot_calls = []
+    verify_calls = []
+
+    def simulate_two_cycle_boot(state, chain, generation, *, record_read_set=True):
+        raw = bytearray(state.materialize()["nvm"])
+        # Cycle 0: reads 32-byte header at [0x0FE0..0x1000).
+        hdr = int.from_bytes(raw[0x0FE0:0x0FE4], "little")
+        seg0_reads = [(0x0FE0, 32)]
+        seg0_writes = []
+        if hdr != 0xA5A5A5A5:
+            # Header corrupt/uninitialized: overwrite entire [0x0000..0x0FE0) body unread
+            # and write clean header magic.
+            raw[0x0000:0x0FE0] = b"\x5A" * 0x0FE0
+            raw[0x0FE0:0x0FE4] = (0xA5A5A5A5).to_bytes(4, "little")
+            seg0_writes = [(0x0000, 0x0FE4)]
+            c0_repaired = True
+        else:
+            c0_repaired = False
+
+        # Cycle 1: reads entire 4096-byte region [0x0000..0x1000) AND untouched sentinel [0x1000..0x1004).
+        body_sum = sum(raw[0x0000:0x0FE0])
+        sentinel = int.from_bytes(raw[0x1000:0x1004], "little")
+        seg1_reads = [(0x0000, 0x1004)]
+        seg1_writes = []
+
+        outcome = "no_boot" if sentinel != 0xFFFFFFFF else "success"
+        res = _ok_result(outcome=outcome)
+        res["semantic_state"] = {
+            "repaired": c0_repaired,
+            "body_sum": body_sum,
+            "sentinel": sentinel,
+        }
+        final_state = _make_state(bytes(raw))
+
+        if record_read_set:
+            ok, merged_reads, merged_writes, reason = merge_segments([
+                {
+                    "cycle": 0,
+                    "complete": True,
+                    "read_spans": seg0_reads,
+                    "written_spans": seg0_writes,
+                },
+                {
+                    "cycle": 1,
+                    "complete": True,
+                    "read_spans": seg1_reads,
+                    "written_spans": seg1_writes,
+                },
+            ])
+            assert ok and reason is None
+            res["_read_set_observation"] = {
+                "complete": True,
+                "spans_by_region": {"nvm": merged_reads},
+                "written_spans_by_region": {"nvm": merged_writes},
+                "has_recovery_trace": False,
+                "final_state_delta": compute_state_delta(
+                    state,
+                    final_state,
+                    written_spans_by_region={"nvm": merged_writes},
+                ),
+            }
+        return res, [], final_state
+
+    def boot_state(state, chain, generation):
+        boot_calls.append(state.identity_hex())
+        res, ops, _ = simulate_two_cycle_boot(state, chain, generation, record_read_set=True)
+        return res, ops
+
+    def verify_boot(state, chain, generation, _donor):
+        verify_calls.append(state.identity_hex())
+        return simulate_two_cycle_boot(state, chain, generation, record_read_set=False)
+
+    explorer = RecoveryStateExplorer(
+        initial_state=initial,
+        calibration_operations=cal_ops,
+        first_cuts=[("write", i) for i in range(len(cal_ops))],
+        max_cuts=1,
+        max_new_states=64,
+        max_wall_time_s=60.0,
+        clock=lambda: 0.0,
+        boot_state=boot_state,
+        flash_base=0x10100000,
+        backend_kind="mram",
+        torn_word_mode="corrupted",
+        read_set_reuse={"enabled": True, "verify_every": 1},
+        determinism_verified=True,
+        read_tracking_complete=True,
+        verify_read_set_reuse=verify_boot,
+    )
+    rows, summary = explorer.run()
+    assert summary["stopped_reason"] == "complete"
+    # Cuts 0..3 all hit the repair path where cycle 0 overwrote [0x0000..0x0FE0) unread,
+    # so cuts 1, 2, 3 reuse cut 0's donor (at least 3 reuse hits)!
+    assert summary["states_reused_by_read_set"] >= 3
+    assert summary["read_set_reuse"]["verifications_run"] >= 3
+    assert summary["read_set_reuse"]["verifications_passed"] >= 3
+    assert summary["read_set_reuse"]["verifications_failed"] == 0
+    # Cut 4 (same cycle-0 repair path, changed untouched cycle-1 sentinel -> no_boot)
+    # and Cut 6 (changed header -> repaired=False) MUST NOT falsely reuse cut 0's donor!
+    assert any(
+        r["boot_outcome"] == "no_boot" and r.get("semantic_state", {}).get("repaired") is True
+        for r in rows
+    )
+    assert any(
+        r.get("semantic_state", {}).get("repaired") is False for r in rows
+    )

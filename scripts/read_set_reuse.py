@@ -46,6 +46,40 @@ def merge_byte_spans(spans):
     return tuple(merged)
 
 
+def subtract_byte_spans(spans, excluded):
+    """Return merged (offset, length) spans in ``spans`` not covered by ``excluded``."""
+    base = merge_byte_spans(spans)
+    if not base:
+        return ()
+    cut = merge_byte_spans(excluded)
+    if not cut:
+        return base
+    remaining = []
+    cut_idx = 0
+    cut_len = len(cut)
+    for b_start, b_length in base:
+        cur = b_start
+        b_end = b_start + b_length
+        while cut_idx < cut_len:
+            c_start, c_length = cut[cut_idx]
+            c_end = c_start + c_length
+            if c_end <= cur:
+                cut_idx += 1
+                continue
+            if c_start >= b_end:
+                break
+            if c_start > cur:
+                remaining.append((cur, c_start - cur))
+            if c_end >= b_end:
+                cur = b_end
+                break
+            cur = c_end
+            cut_idx += 1
+        if cur < b_end:
+            remaining.append((cur, b_end - cur))
+    return tuple(remaining)
+
+
 def format_byte_spans(spans):
     """Format (offset, length) spans as 'start:length' lines for C# trackers."""
     merged = merge_byte_spans(spans)

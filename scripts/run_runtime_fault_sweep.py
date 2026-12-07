@@ -102,6 +102,7 @@ from read_set_reuse import (
     format_byte_spans,
     merge_byte_spans,
     parse_byte_spans,
+    subtract_byte_spans,
 )
 from snapshot_boot_start import (
     SnapshotBootManager,
@@ -249,12 +250,18 @@ def _reattach_active_read_set_tracker(target_override=None, cpu_override=None):
 
 
 def _merge_read_set_segments(segments):
-    """Merge multi-cycle read-set segments, failing closed if any cycle is incomplete."""
+    """Merge ordered multi-cycle read-set segments, failing closed if any cycle is incomplete.
+
+    Bytes already written by earlier cycles are deterministic outputs of those
+    cycles rather than dependencies on the initial persistent state S_0, so
+    cumulative prior-cycle writes are subtracted from each later cycle's
+    read_spans before unioning into the merged initial-state read set.
+    """
     seg_list = [seg for seg in (segments or ()) if isinstance(seg, dict)]
     if not seg_list:
         return False, (), (), 'incomplete_read_tracking'
     all_reads = []
-    all_writes = []
+    prior_writes = ()
     for seg in seg_list:
         if not bool(seg.get('complete', False)):
             return (
@@ -263,9 +270,15 @@ def _merge_read_set_segments(segments):
                 (),
                 str(seg.get('incomplete_reason') or 'incomplete_read_tracking'),
             )
-        all_reads.extend(seg.get('read_spans') or ())
-        all_writes.extend(seg.get('written_spans') or ())
-    return True, merge_byte_spans(all_reads), merge_byte_spans(all_writes), None
+        seg_reads = seg.get('read_spans') or ()
+        if prior_writes and seg_reads:
+            seg_reads = subtract_byte_spans(seg_reads, prior_writes)
+        if seg_reads:
+            all_reads.extend(seg_reads)
+        seg_writes = seg.get('written_spans') or ()
+        if seg_writes:
+            prior_writes = merge_byte_spans(list(prior_writes) + list(seg_writes))
+    return True, merge_byte_spans(all_reads), prior_writes, None
 
 
 def _record_active_read_set_access(address, size, is_write=False):
