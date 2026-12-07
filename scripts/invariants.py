@@ -3965,6 +3965,16 @@ def check_reference_state_atomicity(
         }
     ]
     violations.extend(unchanged_failures)
+    def _cut_changed_path_exempt(path: str) -> bool:
+        phase = cut_by_path[path]["phase"]
+        if phase == "tolerated":
+            return True
+        if path in verification_specs_by_check and phase in {
+            "before", "after", "verified"
+        }:
+            return True
+        return False
+
     changed_phases = {
         (
             "after"
@@ -3972,11 +3982,7 @@ def check_reference_state_atomicity(
             else cut_by_path[path]["phase"]
         )
         for path in changed_paths
-        if cut_by_path[path]["phase"] != "tolerated"
-        and not (
-            path in verification_specs_by_check
-            and cut_by_path[path]["phase"] in {"before", "after", "verified"}
-        )
+        if not _cut_changed_path_exempt(path)
     }
     atomic_cut_ok = (
         tolerated_state_index is not None
@@ -3985,7 +3991,11 @@ def check_reference_state_atomicity(
         or changed_phases == {"after"}
     )
     if not atomic_cut_ok:
-        violations.extend(cut_by_path[path] for path in changed_paths)
+        violations.extend(
+            cut_by_path[path]
+            for path in changed_paths
+            if not _cut_changed_path_exempt(path)
+        )
 
     repeat_observations: List[Dict[str, Any]] = []
     inferred_append_once_cut_counts: Dict[str, int] = {}

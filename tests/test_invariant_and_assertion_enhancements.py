@@ -459,6 +459,93 @@ def test_verify_only_direct_leaf_predicate_list_and_mapping(tmp_path: Path) -> N
         )
 
 
+def test_verify_only_verified_and_tolerated_paths_excluded_from_cut_violations() -> None:
+    """Item 155 AT1 & AT2: verified verify_only and tolerated paths stay out of cut violations."""
+    cfg = {
+        "reference_state_atomicity": {
+            "finding_code": "non_atomic_cut",
+            "verify_only": {
+                "data.aux": {
+                    "valid_pattern": "^[0-9a-f]{8}$",
+                    "category": "rewritten",
+                },
+            },
+            "tolerated": {
+                "data.tol": ["mid"],
+            },
+        }
+    }
+    before = {"data": {"target": "old", "aux": "11111111", "tol": "start"}}
+    after = {"data": {"target": "new", "aux": "22222222", "tol": "end"}}
+
+    # AT1: data.target is unexpected while data.aux matches valid_pattern
+    # (phase="verified") and data.tol is tolerated (phase="tolerated").
+    # Only data.target may appear in cut violations, after_cut, and
+    # written_path_values.after_cut.
+    cut_state_verified = {
+        "data": {"target": "broken", "aux": "33333333", "tol": "mid"}
+    }
+    with pytest.raises(InvariantViolation) as exc_verified:
+        check_reference_state_atomicity(
+            _fault_result(cut_state_verified),
+            invariant_config=cfg,
+            result_dict=_fault_result_dict(
+                before,
+                [{"cycle": 0, "boot_outcome": "success", "semantic_state": cut_state_verified}],
+            ),
+            control_state=after,
+        )
+    details = exc_verified.value.details
+    cut_violation_paths = [v["path"] for v in details["violations"] if v["stage"] == "cut"]
+    assert cut_violation_paths == ["data.target"]
+    after_cut_paths = [item["path"] for item in details["after_cut"]]
+    assert after_cut_paths == ["data.target"]
+    assert details["written_path_values"]["after_cut"] == {"data.target": "broken"}
+    assert "data.aux" not in details["written_path_values"]["after_cut"]
+    assert "data.tol" not in details["written_path_values"]["after_cut"]
+
+    # AT2: Direct-leaf verify_only failure (data.aux="corrupt") IS still reported.
+    cut_state_corrupt = {
+        "data": {"target": "broken", "aux": "corrupt", "tol": "mid"}
+    }
+    with pytest.raises(InvariantViolation) as exc_corrupt:
+        check_reference_state_atomicity(
+            _fault_result(cut_state_corrupt),
+            invariant_config=cfg,
+            result_dict=_fault_result_dict(
+                before,
+                [{"cycle": 0, "boot_outcome": "success", "semantic_state": cut_state_corrupt}],
+            ),
+            control_state=after,
+        )
+    corrupt_details = exc_corrupt.value.details
+    corrupt_paths = [v["path"] for v in corrupt_details["violations"] if v["stage"] == "cut"]
+    assert corrupt_paths == ["data.aux", "data.target"]
+    assert corrupt_details["written_path_values"]["after_cut"] == {
+        "data.aux": "corrupt",
+        "data.target": "broken",
+    }
+
+    # Verify standalone verify_only failure when data.target is cleanly at before.
+    cut_only_aux_corrupt = {
+        "data": {"target": "old", "aux": "corrupt", "tol": "start"}
+    }
+    with pytest.raises(InvariantViolation) as exc_only_aux:
+        check_reference_state_atomicity(
+            _fault_result(cut_only_aux_corrupt),
+            invariant_config=cfg,
+            result_dict=_fault_result_dict(
+                before,
+                [{"cycle": 0, "boot_outcome": "success", "semantic_state": cut_only_aux_corrupt}],
+            ),
+            control_state=after,
+        )
+    assert any(
+        v["path"] == "data.aux" and v["actual"] == "corrupt"
+        for v in exc_only_aux.value.details["violations"]
+    )
+
+
 def test_semantic_assertions_allowed_keys_under_control_clean_and_faulted(
     tmp_path: Path,
 ) -> None:
