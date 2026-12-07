@@ -16167,8 +16167,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         _ses_settle_s = 0.0
     _stimulus_api_for_stop = globals().get('stimulus')
     _ses_active = bool(
-        (not calibration_mode)
-        and (not stop_on_fault)
+        (not stop_on_fault)
         and (_ses_mode in ('slice', 'immediate'))
         and _stimulus_api_for_stop is not None
         and hasattr(_stimulus_api_for_stop, 'has_pending')
@@ -16190,8 +16189,25 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     _prev_stim_queue_observer = None
     _stim_observers_installed = False
 
+    def _cpu_in_fault_or_lockup_now():
+        if fault_early_stop_state.get('detected') or lockup_state.get('detected'):
+            return True
+        try:
+            if bool(getattr(cpu_ref, 'IsLockedUp', False)):
+                return True
+        except Exception:
+            pass
+        try:
+            if (_read_cpu_pc_fast(cpu_ref) & ~1) == 0xEFFFFFFE:
+                return True
+        except Exception:
+            pass
+        return _read_cpu_ipsr(cpu_ref) in (3, 4, 5, 6)
+
     def _stimulus_blocks_early_stop(cur_emulated_s):
         if not _ses_active:
+            return False
+        if _cpu_in_fault_or_lockup_now():
             return False
         try:
             if bool(_stimulus_api_for_stop.has_pending()):
@@ -16223,10 +16239,61 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         except Exception:
             pass
 
+    def _structured_checks_hold_mid_slice():
+        _cfg_checks = globals().get('success_checks_config')
+        _has_structured = bool(
+            isinstance(_cfg_checks, dict)
+            and (
+                _cfg_checks.get('memory_checks')
+                or _cfg_checks.get('config_checks')
+                or _cfg_checks.get('bootloader_integrity')
+            )
+        )
+        if _has_structured:
+            _eval_checks_fn = globals().get('evaluate_structured_success_checks')
+            try:
+                if callable(_eval_checks_fn):
+                    _chk_ok, _chk_obs = _eval_checks_fn()
+                else:
+                    from success_checks import evaluate_success_checks as _eval_sc
+                    _chk_ok, _chk_obs = _eval_sc(
+                        _cfg_checks,
+                        bus,
+                        as_int,
+                        fmt_u32,
+                        None,
+                        int(globals().get('sram_start', 0) or 0),
+                        int(globals().get('sram_end', 0) or 0),
+                        globals().get('success_checks_parse_error'),
+                        globals().get('_mram_address_is_uncorrectable'),
+                    )
+                if not _chk_ok:
+                    return False
+                if isinstance(_chk_obs, dict) and (
+                    _chk_obs.get('memory_checks_ok') is False
+                    or _chk_obs.get('config_checks_ok') is False
+                    or _chk_obs.get('bootloader_integrity_ok') is False
+                ):
+                    return False
+            except Exception:
+                return False
+        _marker_addr = globals().get('success_marker_addr')
+        if _marker_addr:
+            try:
+                _marker_expected = globals().get('success_marker_value')
+                _marker_actual = as_int(bus.ReadDoubleWord(int(_marker_addr)))
+                if _marker_expected is not None and _marker_actual != int(_marker_expected):
+                    return False
+            except Exception:
+                return False
+        return True
+
     def _stimulus_criteria_ready_mid_slice():
         if terminal_after_reset and not reset_observation.get('observed'):
             return False
         if approved_dwell_state is not None and not approved_dwell_state.get('completed'):
+            return False
+        if _cpu_in_fault_or_lockup_now():
             return False
         try:
             pc_here = _read_cpu_pc_fast(cpu_ref)
@@ -16272,6 +16339,8 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 )
             except Exception:
                 return False
+        if not _structured_checks_hold_mid_slice():
+            return False
         if sticky_vtor['captured']:
             return int(vtor_settle_iters) == 0
         if pc_handoff_slot is not None:
@@ -16289,6 +16358,16 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             or fault_early_stop_state.get('detected')
             or lockup_state.get('detected')
             or stimulus_early_stop_state.get('halted_mid_slice')
+            or _cpu_in_fault_or_lockup_now()
+        ):
+            return
+        # Fire-and-forget frames (no response_predicate) emit status='delivered'
+        # as soon as bytes are queued into the peripheral's RX buffer, before
+        # firmware has drained or processed them. Never halt mid-slice on
+        # delivery alone; let the slice run so firmware processes the request.
+        if (
+            isinstance(trigger_event, dict)
+            and str(trigger_event.get('status') or '').strip().lower() == 'delivered'
         ):
             return
         if not _stimulus_criteria_ready_mid_slice():
@@ -17868,7 +17947,8 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     break
             pc_progress = None
             if (not expect_writes) and cur_writes == 0 and not sticky_vtor['captured']:
-                pc_progress = pc_now
+                if not _cpu_in_fault_or_lockup_now():
+                    pc_progress = pc_now
             progress_key = (
                 cur_writes,
                 cur_erases,

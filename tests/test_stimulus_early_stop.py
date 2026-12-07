@@ -800,3 +800,295 @@ def test_run_until_done_pc_progress_prevents_false_stall_while_stimulus_pending(
     assert status["stimulus_early_stop"]["deferred_slices"] == 4
 
 
+def test_immediate_mode_does_not_halt_fire_and_forget_or_unmet_memory_checks():
+    """Item 115 #1: immediate mode must not halt mid-slice on fire-and-forget
+    delivery or before configured memory_checks hold when poll_success_checks=False."""
+    delivered = []
+    installed = {}
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda sym, cb: (installed.__setitem__(sym, cb) or (sym, cb)),
+        hook_remover=lambda _tok: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    # Fire-and-forget setup frame (response_predicate=None).
+    api.queue_frame(
+        "uart",
+        b"init_store_req",
+        boot_index=0,
+        idle_symbol="idle",
+        quiet_gap=1,
+        response_predicate=None,
+    )
+
+    mem_words = {0x20000100: 0}
+    halted_after_delivery = []
+
+    class _MemBus(_FakeBus):
+        def ReadDoubleWord(self, addr):
+            if addr in mem_words:
+                return mem_words[addr]
+            return super().ReadDoubleWord(addr)
+
+    def fake_runfor(cpu_ref, _duration, _wd, label=""):
+        cpu_ref.ExecutedInstructions += 500
+        # Queue frame into UART mid-slice while memory_check is still 0.
+        installed["idle"]()
+        halted_after_delivery.append(cpu_ref.IsHalted)
+        # Firmware only drains UART and writes the postcondition if CPU was not halted!
+        if not cpu_ref.IsHalted:
+            mem_words[0x20000100] = 0xCAFEBABE
+        return None
+
+    ns, env = _make_runtime_env(
+        stimulus_api=api,
+        stimulus_early_stop_config={"mode": "immediate", "settle_s": 0.0},
+        runfor_handler=fake_runfor,
+        poll_success_checks=False,
+    )
+    ns["bus"] = _MemBus()
+    ns["sram_start"] = 0x20000000
+    ns["sram_end"] = 0x20004000
+    ns["success_checks_parse_error"] = None
+    ns["success_checks_config"] = {
+        "memory_checks": [
+            {
+                "name": "init_done",
+                "address": "0x20000100",
+                "width": 4,
+                "expected_value": "0xCAFEBABE",
+            }
+        ]
+    }
+    cpu = _FakeCPU(pc=0x10000100)
+    status = ns["run_until_done"](
+        cpu,
+        time_slice="0.5",
+        max_iters=10,
+        expect_writes=False,
+        zero_writes_is_brick=False,
+        stop_on_fault=False,
+    )
+    assert halted_after_delivery == [False]
+    assert mem_words[0x20000100] == 0xCAFEBABE
+    assert status["stimulus_early_stop"]["halted_mid_slice"] is False
+    assert status["reason"] == "pc_captured"
+
+    # Also verify response-matched immediate mode checks memory_checks even when
+    # poll_success_checks=False: refuse mid-slice halt when unmet, allow once met.
+    api2 = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda sym, cb: (installed.__setitem__(sym, cb) or (sym, cb)),
+        hook_remover=lambda _tok: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    api2.queue_frame(
+        "uart",
+        b"ping",
+        boot_index=0,
+        idle_symbol="idle",
+        quiet_gap=1,
+        response_predicate=lambda r: r == b"pong",
+    )
+    mem_words2 = {0x20000100: 0}
+    halted_obs = []
+
+    class _MemBus2(_FakeBus):
+        def ReadDoubleWord(self, addr):
+            if addr in mem_words2:
+                return mem_words2[addr]
+            return super().ReadDoubleWord(addr)
+
+    def fake_runfor2(cpu_ref, _duration, _wd, label=""):
+        cpu_ref.ExecutedInstructions += 500
+        installed["idle"]()
+        api2.observe_response(b"pong")
+        halted_obs.append(cpu_ref.IsHalted)
+        return None
+
+    ns2, _env2 = _make_runtime_env(
+        stimulus_api=api2,
+        stimulus_early_stop_config={"mode": "immediate", "settle_s": 0.0},
+        runfor_handler=fake_runfor2,
+        poll_success_checks=False,
+    )
+    ns2["bus"] = _MemBus2()
+    ns2["sram_start"] = 0x20000000
+    ns2["sram_end"] = 0x20004000
+    ns2["success_checks_parse_error"] = None
+    ns2["success_checks_config"] = {
+        "memory_checks": [
+            {
+                "name": "flag",
+                "address": "0x20000100",
+                "width": 4,
+                "expected_value": "0x1",
+            }
+        ]
+    }
+    status2 = ns2["run_until_done"](
+        _FakeCPU(pc=0x10000100),
+        time_slice="0.5",
+        max_iters=10,
+        expect_writes=False,
+        zero_writes_is_brick=False,
+        stop_on_fault=False,
+    )
+    # memory_check was 0 != 1, so immediate mode must NOT halt mid-slice.
+    assert halted_obs == [False]
+    assert status2["stimulus_early_stop"]["halted_mid_slice"] is False
+
+
+def test_slice_mode_remains_active_for_calibration_clean_followups():
+    """Item 115 #2: clean update_sequence / follow-up cycles run during calibration
+    must defer pc_captured until pending read-back stimulus completes."""
+    delivered = []
+    installed = {}
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda sym, cb: (installed.__setitem__(sym, cb) or (sym, cb)),
+        hook_remover=lambda _tok: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    api.queue_frame(
+        "uart",
+        b"readback_1",
+        boot_index=0,
+        idle_symbol="idle",
+        quiet_gap=1,
+        response_predicate=lambda r: r == b"rb1",
+    )
+    api.queue_frame(
+        "uart",
+        b"readback_2",
+        boot_index=0,
+        idle_symbol="idle",
+        quiet_gap=1,
+        response_predicate=lambda r: r == b"rb2",
+    )
+    step = [0]
+
+    def fake_runfor(cpu_ref, _duration, _wd, label=""):
+        step[0] += 1
+        cpu_ref.ExecutedInstructions += 500
+        if step[0] == 1:
+            installed["idle"]()
+        elif step[0] == 2:
+            api.observe_response(b"rb1")
+            installed["idle"]()
+        elif step[0] == 3:
+            api.observe_response(b"rb2")
+        return None
+
+    ns, _env = _make_runtime_env(
+        stimulus_api=api,
+        stimulus_early_stop_config={"mode": "slice", "settle_s": 0.0},
+        runfor_handler=fake_runfor,
+    )
+    # Simulate calibration_mode=True during clean follow-up (stop_on_fault=False).
+    ns["calibration_mode"] = True
+    status = ns["run_until_done"](
+        _FakeCPU(pc=0x10000100),
+        time_slice="0.5",
+        max_iters=10,
+        expect_writes=False,
+        zero_writes_is_brick=False,
+        stop_on_fault=False,
+        followup_cycle=True,
+    )
+    assert status["reason"] == "pc_captured"
+    assert status["iters"] == 3
+    assert status["stimulus_early_stop"]["mode"] == "slice"
+    assert status["stimulus_early_stop"]["deferred_slices"] == 2
+    assert status["stimulus_early_stop"]["triggered"] is True
+    assert delivered == [b"readback_1", b"readback_2"]
+
+
+@pytest.mark.parametrize("ses_mode", ["slice", "immediate"])
+def test_hard_faulted_boot_with_pending_stimulus_does_not_loop_to_max_step_limit(ses_mode):
+    """Item 115 #3: a boot entering HardFault (IPSR=3, non-self-branch loop)
+    with pending host stimulus must stop instead of deferring to max_step_limit."""
+    delivered = []
+    installed = {}
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda sym, cb: (installed.__setitem__(sym, cb) or (sym, cb)),
+        hook_remover=lambda _tok: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    api.queue_frame(
+        "uart",
+        b"never_answered_after_fault",
+        boot_index=0,
+        idle_symbol="idle",
+        quiet_gap=1,
+        response_predicate=lambda r: r == b"ok",
+    )
+    step = [0]
+
+    def fake_runfor(cpu_ref, _duration, _wd, label=""):
+        step[0] += 1
+        cpu_ref.ExecutedInstructions += 1_000_000
+        # Non-self-branch fault handler loop: PC changes every slice while IPSR=3!
+        cpu_ref.XProgramStatusRegister = 3
+        cpu_ref.PC = 0x10000400 + (step[0] % 4) * 4
+        return None
+
+    ns, _env = _make_runtime_env(
+        stimulus_api=api,
+        stimulus_early_stop_config={"mode": ses_mode, "settle_s": 0.0},
+        runfor_handler=fake_runfor,
+    )
+    ns["max_step_limit"] = 50_000_000
+    status = ns["run_until_done"](
+        _FakeCPU(pc=0x10000100),
+        time_slice="0.5",
+        max_iters=50,
+        expect_writes=False,
+        zero_writes_is_brick=False,
+        stop_on_fault=False,
+    )
+    # Must stop immediately on slice 1 instead of deferring to instruction_limit.
+    assert status["reason"] == "pc_captured"
+    assert status["iters"] == 1
+    assert not status["reason"].startswith("instruction_limit")
+    ses_obs = status.get("stimulus_early_stop") or {}
+    assert ses_obs.get("deferred_slices", 0) == 0
+    assert ses_obs.get("triggered", False) is False
+
+    # Also test fault BEFORE pc_captured (PC outside exec slot, varying inside
+    # non-self-branch HardFault handler): stalls cleanly instead of hitting max_step_limit.
+    step2 = [0]
+
+    def fake_runfor_pre_slot(cpu_ref, _duration, _wd, label=""):
+        step2[0] += 1
+        cpu_ref.ExecutedInstructions += 1_000_000
+        cpu_ref.XProgramStatusRegister = 3
+        cpu_ref.PC = 0x00000400 + (step2[0] % 4) * 4
+        return None
+
+    ns2, _env2 = _make_runtime_env(
+        stimulus_api=api,
+        stimulus_early_stop_config={"mode": ses_mode, "settle_s": 0.0},
+        runfor_handler=fake_runfor_pre_slot,
+    )
+    ns2["progress_stall_timeout_s"] = 1.0
+    ns2["max_step_limit"] = 50_000_000
+    status2 = ns2["run_until_done"](
+        _FakeCPU(pc=0x00000100),
+        time_slice="0.5",
+        max_iters=50,
+        expect_writes=False,
+        zero_writes_is_brick=False,
+        stop_on_fault=False,
+    )
+    assert status2["reason"].startswith("no_boot_stall(")
+    assert status2["iters"] <= 3
+    assert not status2["reason"].startswith("instruction_limit")
+
+
+

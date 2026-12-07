@@ -8,6 +8,13 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- `fault_sweep.stimulus_early_stop` now evaluates configured `memory_checks`,
+  `config_checks`, `bootloader_integrity`, and markers before mid-slice halt in
+  `immediate` mode (and never halts mid-slice on fire-and-forget frame delivery
+  without a `response_predicate`), remains active during clean
+  `update_sequence` setup and follow-up cycles run under calibration, and stops
+  deferring early stop once the CPU enters a Cortex-M fault exception (`IPSR`
+  3–6) or lockup instead of looping until `max_step_limit`.
 - `state_search.snapshot_start` now proactively refuses `ArrayMemory` XIP
   regions that break Renode `Save`/`Load`, tears down deserialized `Machine`
   instances and recreates a clean cold-boot `Machine` from the `.repl` platform
