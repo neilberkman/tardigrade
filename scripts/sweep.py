@@ -60,6 +60,7 @@ from point_counts import merge_point_counts
 from profile_loader import ProfileConfig, load_profile
 from renode_runner import (
     calibrate_flash_timing,
+    cleanup_transient_runtime_dirs,
     RenodeTimeoutError,
     _group_fault_plan_by_type,
     _progress,
@@ -1890,10 +1891,9 @@ def run_runtime_sweep(
         if r.get("fault_at", -1) >= 0
     )
     import shutil
-    # Always clean .dotnet_bundle — 160MB per worker, never useful.
-    for pattern in (".dotnet_bundle", "worker_*/.dotnet_bundle"):
-        for target in work_dir.glob(pattern):
-            shutil.rmtree(target, ignore_errors=True)
+    # Always clean transient .dotnet_bundle and .tmp dirs — large extracted
+    # .NET binaries and temp scratch files are never useful in retained artifacts.
+    cleanup_transient_runtime_dirs(work_dir)
     # Clean robot logs and finding_validation unless keeping artifacts
     # and there are actual findings worth investigating.
     if not keep_run_artifacts or not has_findings:

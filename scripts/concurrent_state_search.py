@@ -2129,5 +2129,7 @@ def run_concurrent_state_search(
                 continue
             if w.bundle_dir is not None:
                 shutil.rmtree(w.bundle_dir, ignore_errors=True)
+            if getattr(w, "temp_root", None) is not None:
+                shutil.rmtree(w.temp_root, ignore_errors=True)
             if not keep_run_artifacts:
                 shutil.rmtree(w.worker_dir, ignore_errors=True)

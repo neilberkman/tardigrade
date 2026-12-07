@@ -105,6 +105,7 @@ from renode_runner import (
     BUNDLED_ROBOT_SUITE,
     DEFAULT_ROBOT_SUITE,
     calibrate_flash_timing,
+    cleanup_transient_runtime_dirs,
     CalibrationResult,
     _progress,
     ensure_tool,
@@ -5072,6 +5073,12 @@ def _main_single() -> int:
         if active_session is not None:
             try:
                 active_session.close()
+            except Exception:
+                pass
+        active_work_dir = locals().get("work_dir")
+        if active_work_dir is not None:
+            try:
+                cleanup_transient_runtime_dirs(Path(active_work_dir))
             except Exception:
                 pass
         generated_robot_vars = locals().get("robot_vars")
