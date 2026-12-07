@@ -1672,7 +1672,6 @@ def run_runtime_sweep(
         execute_fault_types_list == ["rs"]
         and num_workers > 1
         and _ss_cfg is not None
-        and int(getattr(_ss_cfg, "shard_count", 1) or 1) == 1
         and not bool(getattr(_ss_cfg, "plan_only", False))
         and not bool(getattr(_ss_cfg, "replay_only", False))
     )
@@ -1700,6 +1699,8 @@ def run_runtime_sweep(
                 trace_file_bin=trace_file_bin,
                 erase_trace_file_bin=erase_trace_file_bin,
                 keep_run_artifacts=keep_run_artifacts,
+                audit_session=audit_session,
+                no_hash_bypass=no_hash_bypass,
             )
         except Exception as exc:
             verified_timeout = (

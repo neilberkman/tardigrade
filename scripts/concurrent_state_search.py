@@ -730,68 +730,97 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         trace_file_bin: Optional[str] = None,
         erase_trace_file_bin: Optional[str] = None,
         boot_timeout_s: float = 300.0,
+        audit_session: Optional[Any] = None,
+        hash_bypass: bool = True,
     ) -> None:
         self.worker_id = int(worker_id)
         self.repo_root = Path(repo_root)
         self.boot_timeout_s = max(30.0, float(boot_timeout_s))
-        self.worker_dir = (Path(work_dir) / "state_search_worker_{}".format(self.worker_id)).resolve()
-        self.ipc_dir = (self.worker_dir / "ipc").resolve()
-        self.ipc_dir.mkdir(parents=True, exist_ok=True)
-        self.rf_results = self.worker_dir / "robot"
-        self.temp_root = self.worker_dir / ".tmp"
-        self.bundle_dir = self.worker_dir / ".dotnet_bundle"
-        self.bundle_dir.mkdir(parents=True, exist_ok=True)
-        self.result_file = self.worker_dir / "result.json"
-        self.renode_config = self.worker_dir / "renode.config"
-        self.stdout_log = self.worker_dir / "worker_stdout.log"
-        self.stderr_log = self.worker_dir / "worker_stderr.log"
+        self._audit_session = audit_session
+        self._session_worker_seq: Optional[int] = None
+        self._session_robot_vars = list(robot_vars)
+        self._session_trace_files = {
+            "trace_file": trace_file,
+            "program_trace_file": program_trace_file,
+            "erase_trace_file": erase_trace_file,
+            "trace_file_bin": trace_file_bin,
+            "erase_trace_file_bin": erase_trace_file_bin,
+        }
+        self._session_hash_bypass = bool(hash_bypass)
+        if audit_session is not None:
+            self.worker_dir = (
+                Path(audit_session.session_dir) / "rs_worker_{}".format(self.worker_id)
+            ).resolve()
+            self.ipc_dir = self.worker_dir
+            self.ipc_dir.mkdir(parents=True, exist_ok=True)
+            self.rf_results = audit_session.rf_results
+            self.temp_root = audit_session.temp_root
+            self.bundle_dir = None
+            self.result_file = self.worker_dir / "session_worker_result.json"
+            self.renode_config = audit_session.renode_config
+            self.stdout_log = audit_session.stdout_log
+            self.stderr_log = audit_session.stderr_log
+            self._cmd = None
+            self._env = None
+        else:
+            self.worker_dir = (Path(work_dir) / "state_search_worker_{}".format(self.worker_id)).resolve()
+            self.ipc_dir = (self.worker_dir / "ipc").resolve()
+            self.ipc_dir.mkdir(parents=True, exist_ok=True)
+            self.rf_results = self.worker_dir / "robot"
+            self.temp_root = self.worker_dir / ".tmp"
+            self.bundle_dir = self.worker_dir / ".dotnet_bundle"
+            self.bundle_dir.mkdir(parents=True, exist_ok=True)
+            self.result_file = self.worker_dir / "result.json"
+            self.renode_config = self.worker_dir / "renode.config"
+            self.stdout_log = self.worker_dir / "worker_stdout.log"
+            self.stderr_log = self.worker_dir / "worker_stderr.log"
 
-        filtered_vars = [
-            v for v in robot_vars
-            if not v.startswith((
-                "TEST_TIMEOUT:",
-                "STATE_SEARCH_CHECKPOINT:",
-                "STATE_SEARCH_RESUME:",
-                "STATE_SEARCH_PARTIAL_REPORT:",
-                "STATE_SEARCH_GUARD_TIMEOUT_S:",
-                "STATE_SEARCH_WORKER_DIR:",
-            ))
-        ]
-        filtered_vars = merge_robot_vars(
-            filtered_vars,
-            ["STATE_SEARCH_WORKER_DIR:{}".format(self.ipc_dir)],
-        )
-        filtered_vars = externalize_large_runtime_payloads(filtered_vars, self.worker_dir)
+            filtered_vars = [
+                v for v in robot_vars
+                if not v.startswith((
+                    "TEST_TIMEOUT:",
+                    "STATE_SEARCH_CHECKPOINT:",
+                    "STATE_SEARCH_RESUME:",
+                    "STATE_SEARCH_PARTIAL_REPORT:",
+                    "STATE_SEARCH_GUARD_TIMEOUT_S:",
+                    "STATE_SEARCH_WORKER_DIR:",
+                ))
+            ]
+            filtered_vars = merge_robot_vars(
+                filtered_vars,
+                ["STATE_SEARCH_WORKER_DIR:{}".format(self.ipc_dir)],
+            )
+            filtered_vars = externalize_large_runtime_payloads(filtered_vars, self.worker_dir)
 
-        env = prepare_run_environment(os.environ.copy(), self.bundle_dir, self.temp_root)
-        cmd = [
-            renode_test,
-            "--renode-config", str(self.renode_config),
-            robot_suite,
-            "--results-dir", str(self.rf_results),
-            "--variable", "FAULT_POINTS_CSV:0",
-            "--variable", "FAULT_AT:0",
-            "--variable", "RESULT_FILE:{}".format(self.result_file),
-            "--variable", "CALIBRATION_MODE:false",
-            "--variable", "TRACE_FILE:{}".format(trace_file or ""),
-            "--variable", "PROGRAM_TRACE_FILE:{}".format(program_trace_file or ""),
-            "--variable", "ERASE_TRACE_FILE:{}".format(erase_trace_file or ""),
-            "--variable", "TRACE_FILE_BIN:{}".format(trace_file_bin or ""),
-            "--variable", "ERASE_TRACE_FILE_BIN:{}".format(erase_trace_file_bin or ""),
-            "--variable", "FAULT_TYPES:write",
-            "--variable", "FAULT_TYPE_CSV:rs_worker",
-            "--variable", "TEST_TIMEOUT:NONE",
-            "--variable", "HOST_LAUNCH_EPOCH_S:{:.6f}".format(time.time()),
-        ]
-        if renode_remote_server_dir:
-            cmd.extend([
-                "--robot-framework-remote-server-full-directory",
-                renode_remote_server_dir,
-            ])
-        for rv in filtered_vars:
-            cmd.extend(["--variable", rv])
-        self._cmd = prepare_renode_command(renode_test, cmd, self.repo_root, env)
-        self._env = env
+            env = prepare_run_environment(os.environ.copy(), self.bundle_dir, self.temp_root)
+            cmd = [
+                renode_test,
+                "--renode-config", str(self.renode_config),
+                robot_suite,
+                "--results-dir", str(self.rf_results),
+                "--variable", "FAULT_POINTS_CSV:0",
+                "--variable", "FAULT_AT:0",
+                "--variable", "RESULT_FILE:{}".format(self.result_file),
+                "--variable", "CALIBRATION_MODE:false",
+                "--variable", "TRACE_FILE:{}".format(trace_file or ""),
+                "--variable", "PROGRAM_TRACE_FILE:{}".format(program_trace_file or ""),
+                "--variable", "ERASE_TRACE_FILE:{}".format(erase_trace_file or ""),
+                "--variable", "TRACE_FILE_BIN:{}".format(trace_file_bin or ""),
+                "--variable", "ERASE_TRACE_FILE_BIN:{}".format(erase_trace_file_bin or ""),
+                "--variable", "FAULT_TYPES:write",
+                "--variable", "FAULT_TYPE_CSV:rs_worker",
+                "--variable", "TEST_TIMEOUT:NONE",
+                "--variable", "HOST_LAUNCH_EPOCH_S:{:.6f}".format(time.time()),
+            ]
+            if renode_remote_server_dir:
+                cmd.extend([
+                    "--robot-framework-remote-server-full-directory",
+                    renode_remote_server_dir,
+                ])
+            for rv in filtered_vars:
+                cmd.extend(["--variable", rv])
+            self._cmd = prepare_renode_command(renode_test, cmd, self.repo_root, env)
+            self._env = env
         self._proc: Optional[subprocess.Popen] = None
         self._stdout_fp = None
         self._stderr_fp = None
@@ -807,6 +836,21 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
 
     def start(self) -> None:
         self._launch_t = time.monotonic()
+        if self._audit_session is not None:
+            ready_path = self.ipc_dir / "ready.json"
+            if ready_path.exists():
+                try:
+                    ready_path.unlink()
+                except OSError:
+                    pass
+            self._session_worker_seq = self._audit_session.enter_rs_worker(
+                worker_dir=self.ipc_dir,
+                robot_vars=self._session_robot_vars,
+                hash_bypass=self._session_hash_bypass,
+                **self._session_trace_files,
+            )
+            self._proc = getattr(self._audit_session, "_proc", None)
+            return
         self._stdout_fp = open(self.stdout_log, "w", encoding="utf-8")
         self._stderr_fp = open(self.stderr_log, "w", encoding="utf-8")
         self._proc = subprocess.Popen(
@@ -854,10 +898,13 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                     )
                 self.ready_info = info
                 self.flash_base = int(info["flash_base"])
-                self.startup_s = max(
-                    float(info.get("startup_s", 0.0) or 0.0),
-                    max(0.0, time.monotonic() - self._launch_t),
-                )
+                if self._audit_session is not None:
+                    self.startup_s = float(info.get("startup_s", 0.0) or 0.0)
+                else:
+                    self.startup_s = max(
+                        float(info.get("startup_s", 0.0) or 0.0),
+                        max(0.0, time.monotonic() - self._launch_t),
+                    )
                 return info
             if self._proc is not None and self._proc.poll() is not None:
                 raise WorkerInfrastructureError(
@@ -1185,13 +1232,25 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                     if self._proc.poll() is not None:
                         break
                     time.sleep(0.02)
-                self._proc.wait(timeout=15.0)
+                if self._audit_session is not None:
+                    if self._session_worker_seq is not None:
+                        self._audit_session.finish_rs_worker(
+                            self._session_worker_seq, timeout_s=30.0
+                        )
+                else:
+                    self._proc.wait(timeout=15.0)
             except Exception:
                 self.terminate()
         self._close_logs()
         return snap_summary
 
     def terminate(self) -> None:
+        if self._audit_session is not None:
+            try:
+                self._audit_session._terminate_proc()
+            except Exception:
+                pass
+            return
         if self._proc is not None and self._proc.poll() is None:
             try:
                 os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
@@ -1291,6 +1350,8 @@ def run_concurrent_state_search(
     trace_file_bin: Optional[str] = None,
     erase_trace_file_bin: Optional[str] = None,
     keep_run_artifacts: bool = False,
+    audit_session: Optional[Any] = None,
+    no_hash_bypass: bool = False,
 ) -> List[Dict[str, Any]]:
     """Run one recovery state search concurrently across ``num_workers`` Renode workers."""
     n_workers = max(1, int(num_workers))
@@ -1300,6 +1361,20 @@ def run_concurrent_state_search(
     checkpoint_path = str(var_map.get("STATE_SEARCH_CHECKPOINT", "") or "").strip()
     partial_path = str(var_map.get("STATE_SEARCH_PARTIAL_REPORT", "") or "").strip()
     resume_path = str(var_map.get("STATE_SEARCH_RESUME", "") or "").strip()
+    shard_count = int(phase2_state_search.get("shard_count", 1) or 1)
+    shard_index = int(phase2_state_search.get("shard_index", 0) or 0)
+    shard_partition = str(
+        phase2_state_search.get("shard_partition", "state_identity") or "state_identity"
+    )
+    reusable_session = (
+        audit_session
+        if (
+            audit_session is not None
+            and hasattr(audit_session, "enter_rs_worker")
+            and hasattr(audit_session, "finish_rs_worker")
+        )
+        else None
+    )
 
     env_timeout = parse_renode_point_timeout(os.environ)
     profile_timeout_m = profile_robot_timeout_minutes(profile, include_state_search=False)
@@ -1326,6 +1401,8 @@ def run_concurrent_state_search(
             trace_file_bin=trace_file_bin,
             erase_trace_file_bin=erase_trace_file_bin,
             boot_timeout_s=boot_timeout_s,
+            audit_session=reusable_session if wid == 0 else None,
+            hash_bypass=not bool(no_hash_bypass),
         )
         workers.append(w)
 
@@ -1519,7 +1596,19 @@ def run_concurrent_state_search(
                 source_for=explorer.cross_check_source,
             )
 
-        explorer = RecoveryStateExplorer(
+        explorer_class: Any = RecoveryStateExplorer
+        shard_options: Dict[str, Any] = {}
+        if shard_count > 1:
+            from recovery_search_shard import ShardedRecoveryStateExplorer
+
+            explorer_class = ShardedRecoveryStateExplorer
+            shard_options = {
+                "shard_count": shard_count,
+                "shard_index": shard_index,
+                "shard_partition": shard_partition,
+            }
+
+        explorer = explorer_class(
             initial_state,
             calibration_operations,
             first_cuts=selected,
@@ -1569,6 +1658,7 @@ def run_concurrent_state_search(
             stimulus_setup_key=stimulus_setup_key if read_set_requested else None,
             verify_read_set_reuse=verify_read_set_reuse if read_set_requested else None,
             prefetch_frontier=coordinator.prefetch,
+            **shard_options,
         )
 
         inputs: Dict[str, Any] = {}
@@ -1836,8 +1926,26 @@ def run_concurrent_state_search(
                 if row.get("recovery_tracking_gate", {}).get("reached") is False
             )
 
+        if shard_options:
+            explorer.partition["renode_version"] = str(r0.get("renode_version") or "")
+            if not results:
+                results.append({
+                    "fault_type": "rs",
+                    "fault_requested": 0,
+                    "fault_at": 0,
+                    "fault_injected": False,
+                    "boot_outcome": "skipped",
+                    "skip_reason": summary.get("stopped_reason"),
+                    "signals": {},
+                })
+            results[0]["state_search_shard"] = explorer.partition
+
         summary["workers"] = n_workers
         summary["worker_utilization"] = worker_util
+        summary["session_reuse"] = {
+            "enabled": bool(reusable_session is not None),
+            "reused_worker_id": 0 if reusable_session is not None else None,
+        }
 
         resolved_vol = r0.get("resolved_volatile_regions")
         if isinstance(resolved_vol, list):
@@ -1865,6 +1973,9 @@ def run_concurrent_state_search(
         if os.path.isdir(spill_dir):
             shutil.rmtree(spill_dir, ignore_errors=True)
         for w in workers:
-            shutil.rmtree(w.bundle_dir, ignore_errors=True)
+            if getattr(w, "_audit_session", None) is not None:
+                continue
+            if w.bundle_dir is not None:
+                shutil.rmtree(w.bundle_dir, ignore_errors=True)
             if not keep_run_artifacts:
                 shutil.rmtree(w.worker_dir, ignore_errors=True)

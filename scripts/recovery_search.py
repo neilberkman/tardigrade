@@ -4864,6 +4864,9 @@ class RecoveryStateExplorer(object):
         )
         return not exclusion
 
+    def _prefetch_owns_candidate(self, _parent, _candidate_state, _chain, _generation):
+        return True
+
     def peek_independent_frontier_candidates(self, limit, selected):
         """Non-destructively peek up to ``limit`` upcoming distinct boot candidates.
 
@@ -4893,6 +4896,8 @@ class RecoveryStateExplorer(object):
             if identity in queued_identities:
                 return False
             if identity in self._seen or identity in self._read_set_seen:
+                return False
+            if not self._prefetch_owns_candidate(parent, candidate_state, chain, generation):
                 return False
             if self._read_set_active:
                 if self._lookup_read_set_entry(candidate_state, chain, generation) is not None:

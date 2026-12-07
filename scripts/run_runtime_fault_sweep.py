@@ -34738,6 +34738,15 @@ def _apply_audit_session_request(cmd, req):
         fault_points = [int(x) for x in (req.get('fault_points') or ())]
         fault_type_list = [str(x) for x in (req.get('fault_types') or ())]
         _set_session_hash_bypass(bool(req.get('hash_bypass', True)))
+    elif cmd == 'rs_worker':
+        calibration_mode = False
+        batch_mode = True
+        fault_points = [0]
+        fault_type_list = ['rs_worker']
+        _SESSION_VAR_OVERRIDES['state_search_worker_dir'] = str(
+            req.get('worker_dir') or ''
+        ).strip()
+        _set_session_hash_bypass(bool(req.get('hash_bypass', True)))
     else:
         raise RuntimeError('unknown audit session command: {!r}'.format(cmd))
 

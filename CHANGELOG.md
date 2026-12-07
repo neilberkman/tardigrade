@@ -21,6 +21,12 @@ The format follows [common-changelog](https://common-changelog.org/).
   and `forbidden_reference_paths`) before returning early on non-`"success"`
   final boot outcomes, so corrupted worker baselines fail closed even on
   terminal-fault rows while still skipping post-fault boot-cycle comparisons.
+- `state_search.workers > 1` now runs true concurrent multi-worker search on
+  sharded state searches (`shard_count > 1`) via `ShardedRecoveryStateExplorer`
+  with shard-aware frontier prefetching (avoiding speculative boots of foreign
+  shards) and reuses the persistent emulator session across calibration, clean
+  control, and Worker 0 when `workers > 1` (preventing extra calibration and
+  control emulator startups).
 - `state_search.snapshot_start` now holds `stimulus` delivery across
   `load_machine_snapshot()` and persistent-memory overlay, re-queues
   fault-phase declarative stimulus frames, re-runs the active recovery

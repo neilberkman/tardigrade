@@ -497,6 +497,82 @@ class PersistentAuditSession:
             _attach_read_fault_sidecar(batch_result_file, rows[0])
         return rows
 
+    def enter_rs_worker(
+        self,
+        *,
+        worker_dir: Path,
+        robot_vars: Sequence[str],
+        trace_file: Optional[str] = None,
+        program_trace_file: Optional[str] = None,
+        erase_trace_file: Optional[str] = None,
+        trace_file_bin: Optional[str] = None,
+        erase_trace_file_bin: Optional[str] = None,
+        hash_bypass: bool = True,
+    ) -> int:
+        """Transition this warm session into ``rs_worker`` IPC mode asynchronously."""
+        if self._proc is None or self._closed:
+            raise RuntimeError("audit session is not running")
+        worker_dir = Path(worker_dir).resolve()
+        worker_dir.mkdir(parents=True, exist_ok=True)
+        prepared_vars = externalize_large_runtime_payloads(
+            list(robot_vars), self.session_dir
+        )
+        overrides = _extract_var_overrides(prepared_vars)
+        expected_hash = overrides.pop("expected_exec_sha256", "")
+        self._seq += 1
+        seq = self._seq
+        req_path = self.session_dir / "req_{}.json".format(seq)
+        resp_path = self.session_dir / "resp_{}.json".format(seq)
+        if resp_path.exists():
+            try:
+                resp_path.unlink()
+            except OSError:
+                pass
+        req: Dict[str, Any] = {
+            "cmd": "rs_worker",
+            "result_file": str(worker_dir / "session_worker_result.json"),
+            "worker_dir": str(worker_dir),
+            "trace_file": _resolve_path_str(trace_file),
+            "program_trace_file": _resolve_path_str(program_trace_file),
+            "erase_trace_file": _resolve_path_str(erase_trace_file),
+            "trace_file_bin": _resolve_path_str(trace_file_bin),
+            "erase_trace_file_bin": _resolve_path_str(erase_trace_file_bin),
+            "hash_bypass": bool(hash_bypass),
+            "var_overrides": overrides,
+        }
+        if expected_hash:
+            req["expected_exec_sha256"] = expected_hash
+        _atomic_write_json(req_path, req)
+        self.commands_run.append("rs_worker")
+        return seq
+
+    def finish_rs_worker(self, seq: int, *, timeout_s: float = 30.0) -> None:
+        """Wait for the ``rs_worker`` session command to return after worker shutdown."""
+        if self._proc is None or self._closed:
+            return
+        resp_path = self.session_dir / "resp_{}.json".format(int(seq))
+        deadline = time.monotonic() + float(timeout_s)
+        while time.monotonic() < deadline:
+            if resp_path.is_file():
+                try:
+                    resp = json.loads(resp_path.read_text(encoding="utf-8"))
+                finally:
+                    try:
+                        resp_path.unlink()
+                    except OSError:
+                        pass
+                if not resp.get("ok"):
+                    raise RuntimeError(
+                        "audit session rs_worker failed: {}\n{}".format(
+                            resp.get("error", "unknown error"),
+                            resp.get("traceback", ""),
+                        )
+                    )
+                return
+            if self._proc.poll() is not None:
+                return
+            time.sleep(0.02)
+
     def close(self) -> None:
         if self._closed:
             return

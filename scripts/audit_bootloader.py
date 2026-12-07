@@ -145,7 +145,7 @@ def _should_reuse_single_worker_audit_session(
     args: argparse.Namespace,
     effective_workers: int,
 ) -> bool:
-    if effective_workers != 1 or eval_mode != "execute":
+    if effective_workers < 1 or eval_mode != "execute":
         return False
     search_cfg = getattr(
         getattr(getattr(profile, "fault_sweep", None), "phase2_fault", None),
@@ -1657,6 +1657,8 @@ def _compute_calibration_cache_key(
     # single cache identity across the runners that consume that trace.
     if state_search.shard_count > 1:
         state_search.shard_index = 0
+    if hasattr(state_search, "workers"):
+        state_search.workers = 1
 
     calibration_robot_vars = []
     for value in robot_vars or []:
@@ -1677,6 +1679,7 @@ def _compute_calibration_cache_key(
             continue
         if sharded:
             search["shard_index"] = 0
+        search.pop("workers", None)
         calibration_robot_vars.append(
             prefix
             + base64.b64encode(
@@ -1918,6 +1921,7 @@ def _state_search_shard_inputs(profile, repo_root, robot_overrides=(), no_hash_b
     search = raw["fault_sweep"]["phase2_fault"]["state_search"]
     search.pop("shard_count", None)
     search.pop("shard_index", None)
+    search.pop("workers", None)
     # The corpus location is a runner-local input path. Its bytes are bound
     # separately when the shard delta campaign is claimed, so retaining the
     # path here would make equivalent isolated runners disagree merely because
@@ -3887,7 +3891,7 @@ def _main_single() -> int:
             else max(1, int(getattr(search_config, "workers", 1) or 1))
         )
         _active_audit_session = None
-        if _use_persistent_session and not zero_point_execute_request and effective_workers == 1:
+        if _use_persistent_session and not zero_point_execute_request:
             _trace_mount_vars = []
             for _mk, _mv in (
                 ("TRACE_FILE", trace_file if use_calibration_traces else None),
