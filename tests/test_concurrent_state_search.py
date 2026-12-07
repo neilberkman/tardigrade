@@ -1105,6 +1105,312 @@ class TestConcurrentStateSearch(unittest.TestCase):
                 self.assertTrue(any(is_replay and not rec for is_replay, rec in recorded_flags))
             _assert_write_audit_report_succeeds(rows_conc, summary_conc)
 
+    def test_concurrent_search_propagates_recovery_coverage_mechanism_to_all_workers(self):
+        """Item 123: auto fallback, explicit mechanism, and fail-closed propagation."""
+        import base64
+        import json
+        import tempfile
+        from pathlib import Path
+        from concurrent_state_search import (
+            RenodeStateSearchWorker,
+            run_concurrent_state_search,
+        )
+
+        initial = PersistentState.from_bytes(
+            bytearray([0xFF] * 256), name="nvm", base_address=0x10000000
+        )
+        cal_ops = _make_calibration_ops(count=8)
+        base_boot_fn = _make_deterministic_boot_fn()
+
+        def _run_with_stub_workers(
+            *,
+            requested_mech: str,
+            candidates: list,
+            selected_mech: str,
+            fail_worker_id: int | None = None,
+            mismatch_worker_id: int | None = None,
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                init_bin = td_path / "initial_state.bin"
+                init_bin.write_bytes(bytes(initial.materialize()["nvm"]))
+                cal_json = td_path / "calibration_operations.json"
+                cal_json.write_text(
+                    json.dumps({"operations": cal_ops}), encoding="utf-8"
+                )
+                created_workers = []
+
+                class _CovStubWorker:
+                    def __init__(self, *, worker_id, **_kw):
+                        self.worker_id = int(worker_id)
+                        self.worker_dir = td_path / "w{}".format(worker_id)
+                        self.worker_dir.mkdir(exist_ok=True)
+                        self.bundle_dir = None
+                        self._audit_session = None
+                        self.startup_s = 0.01
+                        self.flash_base = 0x10000000
+                        self.preflight_calls = 0
+                        self.configure_calls = []
+                        self.selected_mechanism = None
+                        self.boot_mechanisms = []
+                        self.terminated = False
+                        self._seq = 0
+                        self._pending = None
+                        created_workers.append(self)
+
+                    def start(self):
+                        pass
+
+                    def wait_ready(self, timeout_s=180.0):
+                        return {
+                            "ok": True,
+                            "initial_state_file": str(init_bin),
+                            "initial_state_identity": initial.identity_hex(),
+                            "initial_state_uncorrectable_words": [],
+                            "calibration_operations_file": str(cal_json),
+                            "total_writes": len(cal_ops),
+                            "total_erases": 0,
+                            "flash_base": 0x10000000,
+                            "flash_size": 256,
+                            "page_size": 256,
+                            "erase_fill": 0xFF,
+                            "effective_backend_kind": "mram",
+                            "effective_program_unit": 4,
+                            "torn_word_mode": "corrupted",
+                            "torn_word_choices": [],
+                            "torn_word_seed": 0,
+                            "torn_word_point_modes": [],
+                            "slot_ranges": {"exec": [0x10000000, 0x10000100]},
+                            "metadata_regions": [],
+                            "bootloader_region": None,
+                            "initial_coverage": [],
+                            "deferred_tracking_base": False,
+                            "recovery_tracking_start_address": None,
+                            "recovery_tracking_start_effective": 0,
+                            "backend_kind": "mram",
+                            "write_site_status": {},
+                            "read_set_observability": {"complete": True},
+                            "stimulus_setup_static_parts": [],
+                            "stimulus_setup_gen_sensitive": False,
+                            "renode_version": "1.17.1",
+                            "image_loads": [],
+                            "resolved_volatile_regions": None,
+                            "startup_s": 0.01,
+                            "recovery_coverage_enabled": True,
+                            "recovery_coverage_candidates": list(candidates),
+                            "phase2_wall_timeout_s": 60.0,
+                        }
+
+                    def run_preflight(self, samples, remaining_wall_s):
+                        self.preflight_calls += 1
+                        # Worker 0 qualifies fallback candidate and updates its local state.
+                        self.selected_mechanism = selected_mech
+                        cand_log = []
+                        for c in candidates:
+                            if c == selected_mech:
+                                cand_log.append({"mechanism": c, "parity": True})
+                                break
+                            cand_log.append(
+                                {
+                                    "mechanism": c,
+                                    "parity": False,
+                                    "failed_comparison": "recording_on_vs_off",
+                                }
+                            )
+                        return {
+                            "ok": True,
+                            "preflight": [
+                                {"parity": True, "coverage_mechanism": selected_mech}
+                            ],
+                            "coverage_selection": {
+                                "requested": requested_mech,
+                                "selected": selected_mech,
+                                "candidates": cand_log,
+                            },
+                            "failure": None,
+                            "preflight_exhausted": False,
+                            "elapsed_s": 0.01,
+                        }
+
+                    def configure_coverage(self, mechanism, timeout_s=30.0):
+                        self.configure_calls.append(mechanism)
+                        if fail_worker_id == self.worker_id:
+                            raise WorkerInfrastructureError(
+                                "worker {} refused {}".format(self.worker_id, mechanism),
+                                worker_id=self.worker_id,
+                                error_kind="worker_coverage_config_error",
+                            )
+                        if mismatch_worker_id == self.worker_id:
+                            return "block_begin_hook"
+                        self.selected_mechanism = mechanism
+                        return mechanism
+
+                    def is_busy(self):
+                        return self._pending is not None
+
+                    def submit_boot(self, *, state, chain, generation, **_kw):
+                        self._seq += 1
+                        # Mirrors _recovery_coverage_mechanism(): falls back to candidates[0]
+                        # if selected_mechanism was never propagated!
+                        eff_mech = self.selected_mechanism or candidates[0]
+                        self.boot_mechanisms.append(eff_mech)
+                        res, ops, base = base_boot_fn(state, chain, generation)
+                        res["recovery_coverage_mechanism"] = eff_mech
+                        self._pending = (self._seq, res, ops, base, 0.005)
+                        return self._seq
+
+                    def poll_boot(self):
+                        if self._pending is None:
+                            return None
+                        payload = self._pending
+                        self._pending = None
+                        return payload
+
+                    def shutdown(self):
+                        return None
+
+                    def terminate(self):
+                        self.terminated = True
+
+                ss_cfg = {
+                    "enabled": True,
+                    "first_cuts": {"mode": "all"},
+                    "max_cuts": 2,
+                    "max_new_states": 32,
+                    "max_wall_time_s": 60.0,
+                    "cross_check_every": 0,
+                    "workers": 2,
+                }
+                ss_b64 = base64.b64encode(
+                    json.dumps(ss_cfg).encode("utf-8")
+                ).decode("ascii")
+                fake_profile = mock.MagicMock()
+                fake_profile.name = "cov_prop_test"
+                fake_profile.fault_sweep.phase2_fault.state_search = (
+                    RecoveryStateSearchConfig(enabled=True, workers=2)
+                )
+
+                with mock.patch(
+                    "concurrent_state_search.RenodeStateSearchWorker",
+                    side_effect=lambda **kw: _CovStubWorker(**kw),
+                ):
+                    rows = run_concurrent_state_search(
+                        repo_root=td_path,
+                        renode_test="renode-test",
+                        robot_suite="tests/ota_fault_point.robot",
+                        profile=fake_profile,
+                        robot_vars=["PHASE2_STATE_SEARCH_B64:" + ss_b64],
+                        work_dir=td_path,
+                        renode_remote_server_dir="",
+                        num_workers=2,
+                    )
+                return rows, created_workers
+
+        # Acceptance Test 1: auto mode rejects block_begin_hook on worker 0 and selects
+        # oneshot_address_hooks -> propagated to BOTH workers; zero boots use block_begin_hook.
+        rows_auto, workers_auto = _run_with_stub_workers(
+            requested_mech="auto",
+            candidates=["block_begin_hook", "oneshot_address_hooks", "execution_tracing"],
+            selected_mech="oneshot_address_hooks",
+        )
+        self.assertEqual(workers_auto[0].preflight_calls, 1)
+        self.assertEqual(workers_auto[1].preflight_calls, 0)
+        self.assertEqual(workers_auto[0].configure_calls, ["oneshot_address_hooks"])
+        self.assertEqual(workers_auto[1].configure_calls, ["oneshot_address_hooks"])
+        self.assertGreater(len(workers_auto[0].boot_mechanisms), 0)
+        self.assertGreater(len(workers_auto[1].boot_mechanisms), 0)
+        for w in workers_auto:
+            self.assertTrue(all(m == "oneshot_address_hooks" for m in w.boot_mechanisms))
+            self.assertNotIn("block_begin_hook", w.boot_mechanisms)
+        summary_auto = rows_auto[0]["recovery_state_search_summary"]
+        self.assertEqual(
+            summary_auto["recovery_coverage_mechanism_selection"]["selected"],
+            "oneshot_address_hooks",
+        )
+
+        # Acceptance Test 2: explicit mechanism execution_tracing qualifies once on worker 0
+        # and runs uniformly on both workers without requalifying on worker 1.
+        rows_exp, workers_exp = _run_with_stub_workers(
+            requested_mech="execution_tracing",
+            candidates=["execution_tracing"],
+            selected_mech="execution_tracing",
+        )
+        self.assertEqual(workers_exp[0].preflight_calls, 1)
+        self.assertEqual(workers_exp[1].preflight_calls, 0)
+        self.assertEqual(workers_exp[0].configure_calls, ["execution_tracing"])
+        self.assertEqual(workers_exp[1].configure_calls, ["execution_tracing"])
+        for w in workers_exp:
+            self.assertGreater(len(w.boot_mechanisms), 0)
+            self.assertTrue(all(m == "execution_tracing" for m in w.boot_mechanisms))
+        self.assertEqual(
+            rows_exp[0]["recovery_state_search_summary"][
+                "recovery_coverage_mechanism_selection"
+            ]["selected"],
+            "execution_tracing",
+        )
+
+        # Acceptance Test 3: worker 1 refuses configure_coverage (or returns wrong mechanism)
+        # -> fails closed with WorkerInfrastructureError before dispatching any boots.
+        with self.assertRaises(WorkerInfrastructureError) as ctx_refuse:
+            _run_with_stub_workers(
+                requested_mech="auto",
+                candidates=["block_begin_hook", "oneshot_address_hooks", "execution_tracing"],
+                selected_mech="oneshot_address_hooks",
+                fail_worker_id=1,
+            )
+        self.assertEqual(ctx_refuse.exception.error_kind, "worker_coverage_config_error")
+        self.assertEqual(ctx_refuse.exception.worker_id, 1)
+
+        with self.assertRaises(WorkerInfrastructureError) as ctx_mismatch:
+            _run_with_stub_workers(
+                requested_mech="auto",
+                candidates=["block_begin_hook", "oneshot_address_hooks", "execution_tracing"],
+                selected_mech="oneshot_address_hooks",
+                mismatch_worker_id=1,
+            )
+        self.assertEqual(ctx_mismatch.exception.error_kind, "worker_coverage_config_error")
+
+        # Also test RenodeStateSearchWorker.configure_coverage() and submit_boot() IPC wire format.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            w = object.__new__(RenodeStateSearchWorker)
+            w.worker_id = 1
+            w.ipc_dir = td_path
+            w._seq = 0
+            w._pending_seq = None
+            w._pending_state = None
+            w._pending_record_rs = False
+            w._pending_started_t = 0.0
+            w._proc = None
+            w._coverage_mechanism = None
+
+            # Positive ack + boot request carries coverage_mechanism.
+            (td_path / "resp_1.json").write_text(
+                json.dumps({"ok": True, "seq": 1, "selected_mechanism": "oneshot_address_hooks"}),
+                encoding="utf-8",
+            )
+            applied = w.configure_coverage("oneshot_address_hooks", timeout_s=5.0)
+            self.assertEqual(applied, "oneshot_address_hooks")
+            req1 = json.loads((td_path / "req_1.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                req1,
+                {"cmd": "configure_coverage", "seq": 1, "mechanism": "oneshot_address_hooks"},
+            )
+            w.submit_boot(state=initial, chain=(), generation=1)
+            req2 = json.loads((td_path / "req_2.json").read_text(encoding="utf-8"))
+            self.assertEqual(req2["cmd"], "boot")
+            self.assertEqual(req2["coverage_mechanism"], "oneshot_address_hooks")
+
+            # Negative refusal raises WorkerInfrastructureError.
+            w._pending_seq = None
+            (td_path / "resp_3.json").write_text(
+                json.dumps({"ok": False, "seq": 3, "error": "mechanism rejected"}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(WorkerInfrastructureError) as ctx_wire:
+                w.configure_coverage("execution_tracing", timeout_s=5.0)
+            self.assertEqual(ctx_wire.exception.error_kind, "worker_coverage_config_error")
+
 
 if __name__ == "__main__":
     unittest.main()
