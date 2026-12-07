@@ -131,6 +131,8 @@ from security_state_layout import analyze_persistent_state_layout
 from finding_validator import validate_runtime_findings
 from authorization_review_analyzer import analyze_authorization_review, load_trace
 from audit_session import PersistentAuditSession
+import renode_runner as _renode_runner_mod
+import sweep as _sweep_mod
 from sweep import (
     MultiFaultPhaseResult,
     build_fault_robot_vars,
@@ -144,6 +146,11 @@ from sweep import (
 
 _ORIG_RUN_CALIBRATION = run_calibration
 _ORIG_RUN_RUNTIME_SWEEP = run_runtime_sweep
+_ORIG_RUN_SINGLE_POINT = run_single_point
+_ORIG_SWEEP_RUN_SINGLE_POINT = _sweep_mod.run_single_point
+_ORIG_SWEEP_RUN_BATCHES_CHUNKED = _sweep_mod._run_batches_chunked
+_ORIG_RENODE_RUN_BATCH = _renode_runner_mod.run_batch
+_ORIG_RENODE_RUN_SINGLE_POINT = _renode_runner_mod.run_single_point
 
 
 def _should_reuse_single_worker_audit_session(
@@ -154,15 +161,30 @@ def _should_reuse_single_worker_audit_session(
 ) -> bool:
     if effective_workers < 1 or eval_mode != "execute":
         return False
+    fault_sweep = getattr(profile, "fault_sweep", None)
     search_cfg = getattr(
-        getattr(getattr(profile, "fault_sweep", None), "phase2_fault", None),
+        getattr(fault_sweep, "phase2_fault", None),
         "state_search",
         None,
     )
-    if search_cfg is None or not getattr(search_cfg, "enabled", False):
-        return False
-    if getattr(search_cfg, "plan_only", False) or getattr(search_cfg, "replay_only", False):
-        return False
+    search_enabled = bool(search_cfg is not None and getattr(search_cfg, "enabled", False))
+    if search_enabled:
+        if getattr(search_cfg, "plan_only", False) or getattr(search_cfg, "replay_only", False):
+            return False
+    elif effective_workers > 1:
+        # For parallel non-state-search sweeps, reuse a persistent session only
+        # when both calibration and the clean control will run before workers
+        # start (it closes before ProcessPoolExecutor launches).
+        if getattr(args, "no_control", False) or getattr(args, "reuse_calibration", None):
+            return False
+        max_writes_raw = getattr(fault_sweep, "max_writes", "auto")
+        if str(max_writes_raw).strip().lower() != "auto":
+            return False
+        if (
+            getattr(fault_sweep, "fault_types", None) is not None
+            and _can_skip_auto_calibration(profile, eval_mode)
+        ):
+            return False
     if getattr(args, "explain_multi_fault_plan", False):
         return False
     if os.environ.get("TARDIGRADE_DISABLE_SESSION_REUSE", "").strip().lower() in (
@@ -172,6 +194,12 @@ def _should_reuse_single_worker_audit_session(
     if (
         run_calibration is not _ORIG_RUN_CALIBRATION
         or run_runtime_sweep is not _ORIG_RUN_RUNTIME_SWEEP
+        or run_single_point is not _ORIG_RUN_SINGLE_POINT
+        or _sweep_mod.run_runtime_sweep is not _ORIG_RUN_RUNTIME_SWEEP
+        or _sweep_mod.run_single_point is not _ORIG_SWEEP_RUN_SINGLE_POINT
+        or _sweep_mod._run_batches_chunked is not _ORIG_SWEEP_RUN_BATCHES_CHUNKED
+        or _renode_runner_mod.run_batch is not _ORIG_RENODE_RUN_BATCH
+        or _renode_runner_mod.run_single_point is not _ORIG_RENODE_RUN_SINGLE_POINT
     ):
         return False
     return True
@@ -4195,17 +4223,26 @@ def _main_single() -> int:
         effective_workers = _resolve_effective_workers(args, profile)
         _active_audit_session = None
         if _use_persistent_session and not zero_point_execute_request:
-            _trace_mount_vars = []
-            for _mk, _mv in (
-                ("TRACE_FILE", trace_file if use_calibration_traces else None),
-                ("PROGRAM_TRACE_FILE", program_trace_file if use_calibration_traces else None),
-                ("ERASE_TRACE_FILE", erase_trace_file if use_calibration_traces else None),
-                ("TRACE_FILE_BIN", trace_file_bin if use_calibration_traces else None),
-                ("ERASE_TRACE_FILE_BIN", erase_trace_file_bin if use_calibration_traces else None),
-            ):
-                if _mv:
-                    _trace_mount_vars.append("{}:{}".format(_mk, _mv))
-            _active_audit_session = _ensure_audit_session(extra_mount_vars=_trace_mount_vars)
+            _should_start_session_for_sweep = bool(
+                audit_session is not None
+                or search_config.enabled
+                or (
+                    effective_workers == 1
+                    and (not args.no_control or bool(fault_points))
+                )
+            )
+            if _should_start_session_for_sweep:
+                _trace_mount_vars = []
+                for _mk, _mv in (
+                    ("TRACE_FILE", trace_file if use_calibration_traces else None),
+                    ("PROGRAM_TRACE_FILE", program_trace_file if use_calibration_traces else None),
+                    ("ERASE_TRACE_FILE", erase_trace_file if use_calibration_traces else None),
+                    ("TRACE_FILE_BIN", trace_file_bin if use_calibration_traces else None),
+                    ("ERASE_TRACE_FILE_BIN", erase_trace_file_bin if use_calibration_traces else None),
+                ):
+                    if _mv:
+                        _trace_mount_vars.append("{}:{}".format(_mk, _mv))
+                _active_audit_session = _ensure_audit_session(extra_mount_vars=_trace_mount_vars)
         try:
             sweep_results = run_runtime_sweep(
                 repo_root=repo_root,

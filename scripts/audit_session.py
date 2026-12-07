@@ -1,11 +1,11 @@
 # Copyright (c) 2026 Neil Berkman
 # SPDX-License-Identifier: Apache-2.0
 
-"""Single-process persistent Renode session for workers=1 execute-mode audits.
+"""Single-process persistent Renode session for execute-mode audits.
 
 Reuses one Renode process (and its compiled extra_peripherals, platform load,
 and prepared multi-phase baseline snapshot) across calibration, clean control,
-and the state-search batch instead of launching three separate processes.
+and fault sweep batches instead of launching separate processes per phase.
 """
 
 from __future__ import annotations
@@ -31,6 +31,8 @@ from renode_runner import (
     parse_renode_robot_timeout_minutes,
     prepare_renode_command,
     prepare_run_environment,
+    profile_robot_timeout_minutes,
+    timed_suite_minutes,
 )
 
 
@@ -208,6 +210,7 @@ class PersistentAuditSession:
 
         self._cmd = prepare_renode_command(self.renode_test, cmd, self.repo_root, env)
         self._env = env
+        self._startup_vars = list(startup_vars)
         self._proc: Optional[subprocess.Popen] = None
         self._stdout_fp = None
         self._stderr_fp = None
@@ -215,6 +218,14 @@ class PersistentAuditSession:
         self._closed = False
         self.startup_s: float = 0.0
         self.commands_run: List[str] = []
+
+    @property
+    def is_alive(self) -> bool:
+        return (
+            not self._closed
+            and self._proc is not None
+            and self._proc.poll() is None
+        )
 
     def __enter__(self) -> "PersistentAuditSession":
         self.start()
@@ -384,7 +395,7 @@ class PersistentAuditSession:
         *,
         profile: Any,
         robot_vars: Optional[Sequence[str]] = None,
-        timeout_s: float = 1800.0,
+        timeout_s: Optional[float] = None,
     ) -> CalibrationResult:
         cal_result_file = self.session_dir / "calibration_result.json"
         if cal_result_file.exists():
@@ -396,13 +407,22 @@ class PersistentAuditSession:
             robot_vars or (),
             keys=frozenset(("CALIBRATION_TRACE_REQUIRED", "HEURISTIC_TRACE_REQUIRED")),
         )
+        if timeout_s is None:
+            effective_timeout_s = 1800.0
+            profile_m = profile_robot_timeout_minutes(profile)
+            if profile_m is not None:
+                effective_timeout_s = max(effective_timeout_s, float(profile_m) * 60.0)
+            override_m = parse_renode_robot_timeout_minutes(self._env)
+            if override_m is not None:
+                effective_timeout_s = max(effective_timeout_s, float(override_m) * 60.0)
+            timeout_s = effective_timeout_s
         self._send_and_wait(
             {
                 "cmd": "calibrate",
                 "result_file": str(cal_result_file),
                 "var_overrides": overrides,
             },
-            timeout_s=timeout_s,
+            timeout_s=float(timeout_s),
         )
         self.commands_run.append("calibrate")
         data = json.loads(cal_result_file.read_text(encoding="utf-8"))
@@ -413,7 +433,7 @@ class PersistentAuditSession:
         *,
         fault_at: int = -1,
         expected_exec_sha256: Optional[str] = None,
-        timeout_s: float = 600.0,
+        timeout_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         ctrl_result_file = self.session_dir / "control_result.json"
         for p in (ctrl_result_file, Path(str(ctrl_result_file) + ".read_fault_summary.json")):
@@ -422,6 +442,27 @@ class PersistentAuditSession:
                     p.unlink()
                 except OSError:
                     pass
+        if timeout_s is None:
+            effective_timeout_s = 600.0
+            profile_m = profile_robot_timeout_minutes(self.profile)
+            phase_count = 1 + int(
+                getattr(getattr(self.profile, "fault_sweep", None), "boot_cycles", 1) or 1
+            )
+            wear = getattr(getattr(self.profile, "memory", None), "flash_wear", None)
+            if wear and wear.get("cycles", 1) > 1:
+                phase_count = 2 * int(wear["cycles"])
+                profile_m = 2 + phase_count * max(2, profile_m or 0)
+            timed_m = timed_suite_minutes(self._startup_vars, phase_count)
+            profile_m = max(profile_m or 0, timed_m) or None
+            if profile_m is not None:
+                effective_timeout_s = max(effective_timeout_s, float(profile_m) * 60.0)
+            override_m = parse_renode_robot_timeout_minutes(self._env)
+            if override_m is not None:
+                effective_timeout_s = max(effective_timeout_s, float(override_m) * 60.0)
+            per_point = parse_renode_point_timeout(self._env)
+            if per_point is not None:
+                effective_timeout_s = max(effective_timeout_s, float(per_point))
+            timeout_s = effective_timeout_s
         req: Dict[str, Any] = {
             "cmd": "control",
             "fault_at": -1,
@@ -432,7 +473,7 @@ class PersistentAuditSession:
             req["var_overrides"] = {"point_budget_s": str(explicit_point_budget)}
         if expected_exec_sha256:
             req["expected_exec_sha256"] = str(expected_exec_sha256).strip()
-        self._send_and_wait(req, timeout_s=timeout_s)
+        self._send_and_wait(req, timeout_s=float(timeout_s))
         self.commands_run.append("control")
         result = json.loads(ctrl_result_file.read_text(encoding="utf-8"))
         _attach_read_fault_sidecar(ctrl_result_file, result)
@@ -442,7 +483,7 @@ class PersistentAuditSession:
         self,
         *,
         fault_points: Sequence[int],
-        fault_types: Sequence[str],
+        fault_types: Optional[Sequence[str]],
         robot_vars: Sequence[str],
         trace_file: Optional[str] = None,
         program_trace_file: Optional[str] = None,
@@ -460,8 +501,13 @@ class PersistentAuditSession:
                 except OSError:
                     pass
 
+        normalized_fault_types = (
+            [str(x) for x in fault_types]
+            if fault_types is not None
+            else ["w"] * len(fault_points)
+        )
         prepared_vars = externalize_large_runtime_payloads(list(robot_vars), self.session_dir)
-        is_state_search = list(fault_types) == ["rs"]
+        is_state_search = normalized_fault_types == ["rs"]
         explicit_point_budget = configured_renode_point_budget(self._env)
         if (
             not is_state_search
@@ -482,7 +528,22 @@ class PersistentAuditSession:
                     guard_s = max(guard_s, float(per_point) * 2.0)
                 timeout_s = guard_s
             else:
-                timeout_s = max(600.0, float(per_point or 120.0) * max(1, len(fault_points)))
+                effective_timeout_s = max(
+                    600.0, float(per_point or 120.0) * max(1, len(fault_points))
+                )
+                profile_m = profile_robot_timeout_minutes(
+                    self.profile, include_state_search=False
+                )
+                phase_count = max(1, len(fault_points)) * (
+                    2 + int(getattr(getattr(self.profile, "fault_sweep", None), "boot_cycles", 1) or 1)
+                )
+                timed_m = timed_suite_minutes(prepared_vars, phase_count)
+                profile_m = max(profile_m or 0, timed_m) or None
+                if profile_m is not None:
+                    effective_timeout_s = max(effective_timeout_s, float(profile_m) * 60.0)
+                if override_m is not None:
+                    effective_timeout_s = max(effective_timeout_s, float(override_m) * 60.0)
+                timeout_s = effective_timeout_s
 
         if is_state_search:
             prepared_vars = merge_robot_vars(
@@ -502,7 +563,7 @@ class PersistentAuditSession:
             "cmd": "batch",
             "result_file": str(batch_result_file),
             "fault_points": [int(x) for x in fault_points],
-            "fault_types": [str(x) for x in fault_types],
+            "fault_types": normalized_fault_types,
             "trace_file": _resolve_path_str(trace_file),
             "program_trace_file": _resolve_path_str(program_trace_file),
             "erase_trace_file": _resolve_path_str(erase_trace_file),

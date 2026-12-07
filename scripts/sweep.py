@@ -61,13 +61,17 @@ from profile_loader import ProfileConfig, load_profile
 from renode_runner import (
     calibrate_flash_timing,
     cleanup_transient_runtime_dirs,
+    RenodeProtocolError,
     RenodeTimeoutError,
     _group_fault_plan_by_type,
     _progress,
     _relative_tool_diagnostic,
+    _run_batch_with_fallback,
     _run_batches_chunked,
+    _split_batch_plan,
     _base_fault_type_code,
     _synthetic_failed_batch_results,
+    _validate_batch_results,
     merge_robot_vars,
     quick_subset,
     run_calibration,
@@ -1522,6 +1526,151 @@ def run_partial_staging_sweep(
     return ps_results_typed, serial_dicts
 
 
+def _run_batches_in_audit_session(
+    *,
+    audit_session: Any,
+    repo_root: Path,
+    renode_test: str,
+    robot_suite: str,
+    profile: ProfileConfig,
+    fault_points: List[int],
+    robot_vars: List[str],
+    work_dir: Path,
+    renode_remote_server_dir: str,
+    trace_file: Optional[str] = None,
+    program_trace_file: Optional[str] = None,
+    erase_trace_file: Optional[str] = None,
+    trace_file_bin: Optional[str] = None,
+    erase_trace_file_bin: Optional[str] = None,
+    fault_types_list: Optional[List[str]] = None,
+    max_batch_points: int = 0,
+    max_batch_points_by_type: Optional[Dict[str, int]] = None,
+    keep_run_artifacts: bool = False,
+    no_hash_bypass: bool = False,
+) -> List[Dict[str, Any]]:
+    """Run ordinary execute-mode fault batches in a persistent audit session.
+
+    Splits work with the same chunk plan as ``_run_batches_chunked``.  If a
+    chunk fails or times out, falls back to ``_run_batch_with_fallback`` for
+    isolated bisection (and for any subsequent chunks if the session exited).
+    """
+    plan = _split_batch_plan(
+        fault_points=fault_points,
+        fault_types_list=fault_types_list,
+        max_batch_points=max_batch_points,
+        max_batch_points_by_type=max_batch_points_by_type,
+    )
+    if len(plan) > 1:
+        max_chunk_points = (
+            max(len(cp) for cp, _ in plan)
+            if max_batch_points_by_type
+            else max_batch_points
+        )
+        _progress(
+            "Persistent audit session sub-batching {} requested runtime plan entries "
+            "into {} chunks (max {} requested entries/chunk).".format(
+                len(fault_points), len(plan), max_chunk_points
+            )
+        )
+
+    shared_bundle_dir: Optional[Path] = None
+    combined: List[Dict[str, Any]] = []
+    for idx, (chunk_points, chunk_types) in enumerate(plan):
+        span = (
+            "{}..{}".format(chunk_points[0], chunk_points[-1])
+            if chunk_points
+            else "empty"
+        )
+        session_alive = bool(getattr(audit_session, "is_alive", True))
+        if session_alive:
+            chunk_start = _time_mod.monotonic()
+            _progress(
+                "session chunk {}/{} start: {} requested runtime plan entries "
+                "(faults {}).".format(idx + 1, len(plan), len(chunk_points), span)
+            )
+            try:
+                effective_types = (
+                    list(chunk_types)
+                    if chunk_types is not None
+                    else ["w"] * len(chunk_points)
+                )
+                chunk_results = audit_session.run_batch(
+                    fault_points=chunk_points,
+                    fault_types=effective_types,
+                    robot_vars=robot_vars,
+                    trace_file=trace_file,
+                    program_trace_file=program_trace_file,
+                    erase_trace_file=erase_trace_file,
+                    trace_file_bin=trace_file_bin,
+                    erase_trace_file_bin=erase_trace_file_bin,
+                    hash_bypass=not no_hash_bypass,
+                )
+                chunk_results = _validate_batch_results(
+                    chunk_results,
+                    chunk_points,
+                    fault_types_list=chunk_types,
+                )
+                elapsed = _time_mod.monotonic() - chunk_start
+                _progress(
+                    "session chunk {}/{} complete in {:.1f}s ({} results).".format(
+                        idx + 1, len(plan), elapsed, len(chunk_results)
+                    )
+                )
+                combined.extend(chunk_results)
+                continue
+            except Exception as exc:
+                if len(chunk_points) == 1 and isinstance(exc, RenodeTimeoutError):
+                    _progress(
+                        "Persistent audit session point {} exceeded the verified "
+                        "wall timeout; recording an incomplete result. {}".format(
+                            chunk_points[0], exc
+                        )
+                    )
+                    combined.extend(
+                        _synthetic_failed_batch_results(
+                            fault_points=chunk_points,
+                            fault_types_list=chunk_types,
+                            error=_relative_tool_diagnostic(str(exc)),
+                            timeout=True,
+                            error_kind="wall_timeout",
+                        )
+                    )
+                    continue
+                _progress(
+                    "Persistent audit session chunk {}/{} failed ({} points); "
+                    "falling back to isolated batch execution. {}".format(
+                        idx + 1, len(plan), len(chunk_points), exc
+                    )
+                )
+
+        if shared_bundle_dir is None:
+            shared_bundle_dir = work_dir / ".dotnet_bundle"
+            shared_bundle_dir.mkdir(parents=True, exist_ok=True)
+        chunk_dir = work_dir / "chunk_{:04d}".format(idx)
+        chunk_dir.mkdir(parents=True, exist_ok=True)
+        combined.extend(
+            _run_batch_with_fallback(
+                repo_root=repo_root,
+                renode_test=renode_test,
+                robot_suite=robot_suite,
+                profile=profile,
+                fault_points=chunk_points,
+                robot_vars=robot_vars,
+                work_dir=chunk_dir,
+                renode_remote_server_dir=renode_remote_server_dir,
+                trace_file=trace_file,
+                program_trace_file=program_trace_file,
+                erase_trace_file=erase_trace_file,
+                trace_file_bin=trace_file_bin,
+                erase_trace_file_bin=erase_trace_file_bin,
+                fault_types_list=chunk_types,
+                bundle_dir=shared_bundle_dir,
+                keep_run_artifacts=keep_run_artifacts,
+            )
+        )
+    return combined
+
+
 def run_runtime_sweep(
     repo_root: Path,
     renode_test: str,
@@ -1759,7 +1908,40 @@ def run_runtime_sweep(
                 timeout=verified_timeout,
                 error_kind="wall_timeout" if verified_timeout else "runner_error",
             )
+    elif (
+        audit_session is not None
+        and execute_fault_points
+        and num_workers == 1
+    ):
+        batch_results = _run_batches_in_audit_session(
+            audit_session=audit_session,
+            repo_root=repo_root,
+            renode_test=renode_test,
+            robot_suite=robot_suite,
+            profile=profile,
+            fault_points=execute_fault_points,
+            robot_vars=fault_robot_vars,
+            work_dir=work_dir,
+            renode_remote_server_dir=renode_remote_server_dir,
+            trace_file=trace_file,
+            program_trace_file=program_trace_file,
+            erase_trace_file=erase_trace_file,
+            trace_file_bin=trace_file_bin,
+            erase_trace_file_bin=erase_trace_file_bin,
+            fault_types_list=execute_fault_types_list,
+            max_batch_points=max_batch_points,
+            max_batch_points_by_type=max_batch_points_by_type,
+            keep_run_artifacts=keep_run_artifacts,
+            no_hash_bypass=no_hash_bypass,
+        )
     elif execute_fault_points and num_workers > 1:
+        if audit_session is not None:
+            # Close the pre-worker calibration/control session before spawning
+            # parallel Renode workers so no idle emulator process holds RAM.
+            try:
+                audit_session.close()
+            except Exception:
+                pass
         # Interleave fault points across workers for load balancing.
         # High-index fault points take 10-100x longer (more Phase 2 emulation).
         # Round-robin interleaving gives each worker a mix of fast and slow points.
