@@ -35,6 +35,50 @@ CHECKS_DIR_NAME = "checks"
 
 # Fields of a violation's details that say which rule failed, not what was read.
 _IDENTITY_DETAIL_FIELDS = ("relation", "group", "field", "path", "slot", "check")
+_METADATA_DETAIL_FIELDS = frozenset({"finding", "finding_code", "finding_codes"})
+# Volatile per-run / fault-identity telemetry keys ignored when comparing custom invariant details.
+_VOLATILE_DETAIL_FIELDS = frozenset({
+    "fault_at",
+    "fault_type",
+    "fault_address",
+    "fault_sequence",
+    "operation_kind",
+    "wall_time_s",
+    "elapsed_s",
+    "duration_s",
+    "timestamp",
+    "raw_log",
+})
+# Explicit canonical evidence keys honored ahead of arbitrary details fields.
+_EXPLICIT_EVIDENCE_DETAIL_FIELDS = ("evidence", "observed")
+# Built-in invariants whose existing details contracts are handled explicitly
+# (or omitted when their details carry sweep-only telemetry).
+_BUILTIN_INVARIANT_NAMES = frozenset({
+    "at_least_one_bootable",
+    "boot_matches_metadata",
+    "metadata_single_fault_consistency",
+    "no_oob_writes",
+    "slot_integrity",
+    "multi_boot_converges",
+    "successful_rollback",
+    "metadata_seq_monotonic",
+    "slot_hash_consistent",
+    "rollback_version_bounded",
+    "no_unauthorized_state_promotion",
+    "boot_registers_match",
+    "boot_target_matches_metadata",
+    "last_known_good_preserved",
+    "atomic_state_groups",
+    "stimulus_completion",
+    "reference_state_atomicity",
+    "monotonic_state_fields",
+    "state_relations",
+    "transaction_state_isolation",
+    "success_implies_effect",
+    "persistent_state_fail_closed",
+    "zephyr_fcb_durability",
+    "invariant_evaluation_error",
+})
 _MEMORY_CHECK_IDENTITY_FIELDS = ("index", "address", "op", "expected", "mask", "symbol", "image")
 # Signals of a sweep row that a bundle's recovery boot also records.
 BUNDLE_SIGNAL_FIELDS = (
@@ -80,6 +124,42 @@ def evidence_key(failure: Dict[str, Any]) -> str:
     )
 
 
+def _normalize_evidence_value(value: Any, *, sort_top_list: bool = False) -> Any:
+    """Canonicalize structured invariant evidence for deterministic comparison.
+
+    Dict keys are sorted recursively. Top-level evidence lists (such as
+    ``after_cut``, ``after_repeat``, and ``evidence``) and any list whose
+    elements are all mappings are sorted by their canonical JSON representation
+    so discovery order does not cause false mismatches. Ordered sequences of
+    scalars preserve element order.
+    """
+    if isinstance(value, dict):
+        return {
+            str(key): _normalize_evidence_value(val)
+            for key, val in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, (set, frozenset)):
+        normalized_set = [_normalize_evidence_value(item) for item in value]
+        return sorted(
+            normalized_set,
+            key=lambda item: json.dumps(item, sort_keys=True, default=str),
+        )
+    if isinstance(value, (list, tuple)):
+        normalized_list = [_normalize_evidence_value(item) for item in value]
+        if sort_top_list or (
+            normalized_list
+            and all(isinstance(item, dict) for item in normalized_list)
+        ):
+            return sorted(
+                normalized_list,
+                key=lambda item: json.dumps(item, sort_keys=True, default=str),
+            )
+        return normalized_list
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).hex()
+    return value
+
+
 def invariant_failures(violations: Any) -> List[Dict[str, Any]]:
     failures: List[Dict[str, Any]] = []
     for item in violations or ():
@@ -107,26 +187,44 @@ def invariant_failures(violations: Any) -> List[Dict[str, Any]]:
             )
             if codes:
                 failure["issue_findings"] = codes
-        # A state relation's operands are defined by the profile; what other
-        # invariants put in their details is not compared.
+        # 1. State relation operands defined by the profile.
         for field in ("observed_operands", "observed_tuple"):
             if name == "state_relations" and field in details:
                 failure["observed"] = details[field]
+        # 2. Staged list evidence (used by reference_state_atomicity and compatible checks).
         staged_evidence = {}
         for field in ("after_cut", "after_repeat"):
             values = details.get(field)
             if not isinstance(values, list):
                 continue
-            normalized = [
-                dict(sorted(value.items())) if isinstance(value, dict) else value
-                for value in values
-            ]
-            staged_evidence[field] = sorted(
-                normalized,
-                key=lambda value: json.dumps(value, sort_keys=True),
+            staged_evidence[field] = _normalize_evidence_value(
+                values, sort_top_list=True
             )
         if staged_evidence:
             failure["observed"] = staged_evidence
+        # 3. Explicit canonical evidence key (details["evidence"] or details["observed"]).
+        if "observed" not in failure:
+            for field in _EXPLICIT_EVIDENCE_DETAIL_FIELDS:
+                if field in details:
+                    failure["observed"] = _normalize_evidence_value(
+                        details[field], sort_top_list=(field == "evidence")
+                    )
+                    break
+        # 4. For custom invariants without an explicit evidence key, normalize and
+        # compare all remaining non-metadata, non-volatile keys in details.
+        if "observed" not in failure and name not in _BUILTIN_INVARIANT_NAMES:
+            custom_evidence: Dict[str, Any] = {}
+            for key in sorted(details, key=str):
+                key_str = str(key)
+                if (
+                    key_str in _METADATA_DETAIL_FIELDS
+                    or key_str in _VOLATILE_DETAIL_FIELDS
+                    or (key_str in _IDENTITY_DETAIL_FIELDS and key_str in failure)
+                ):
+                    continue
+                custom_evidence[key_str] = _normalize_evidence_value(details[key])
+            if custom_evidence:
+                failure["observed"] = custom_evidence
         failure["description"] = str(item.get("description") or "")
         failures.append(failure)
     return failures
