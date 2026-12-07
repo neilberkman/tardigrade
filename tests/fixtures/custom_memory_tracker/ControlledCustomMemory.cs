@@ -28,11 +28,13 @@ namespace Antmicro.Renode.Peripherals.Memory
         public byte EraseFill { get; }
 
         public Action<long, int, bool> ReadHook { get; set; }
-        public Func<long, int, bool> UncorrectableReadHook { get; set; }
+        public Func<long, int, bool> QueryUncorrectableReadHook { get; set; }
         public Func<long, byte[], byte[], ValueTuple<byte[], bool>> ProgramWithStatusHook { get; set; }
         public Func<long, int, byte[], ValueTuple<byte[], bool>> EraseWithStatusHook { get; set; }
         public Func<bool> OperationInterruptedHook { get; set; }
 
+        public bool SuppressFaultResponse { get; set; }
+        public Action<long, int> OnUncorrectableDetected { get; set; }
         public bool LastCompleted { get; private set; }
 
         public byte[] RawReadBytes(long offset, int count)
@@ -45,23 +47,37 @@ namespace Antmicro.Renode.Peripherals.Memory
         public void RawWriteBytes(long offset, byte[] data, int startingIndex, int count)
             => Array.Copy(data, startingIndex, backing, (int)offset, count);
 
+        private bool HandleUncorrectableRead(long offset, int width)
+        {
+            if(QueryUncorrectableReadHook == null || !QueryUncorrectableReadHook(offset, width))
+            {
+                return false;
+            }
+            OnUncorrectableDetected?.Invoke(offset, width);
+            if(!SuppressFaultResponse)
+            {
+                throw new BusAccessException(BusAccessError.GenericError);
+            }
+            return true;
+        }
+
         public byte ReadByte(long offset)
         {
-            if(UncorrectableReadHook != null && UncorrectableReadHook(offset, 1)) return 0;
+            if(HandleUncorrectableRead(offset, 1)) return 0;
             ReadHook?.Invoke(offset, 1, false);
             return backing[offset];
         }
 
         public ushort ReadWord(long offset)
         {
-            if(UncorrectableReadHook != null && UncorrectableReadHook(offset, 2)) return 0;
+            if(HandleUncorrectableRead(offset, 2)) return 0;
             ReadHook?.Invoke(offset, 2, false);
             return (ushort)(backing[offset] | (backing[offset + 1] << 8));
         }
 
         public uint ReadDoubleWord(long offset)
         {
-            if(UncorrectableReadHook != null && UncorrectableReadHook(offset, 4)) return 0;
+            if(HandleUncorrectableRead(offset, 4)) return 0;
             ReadHook?.Invoke(offset, 4, false);
             return (uint)(backing[offset] | (backing[offset + 1] << 8)
                 | (backing[offset + 2] << 16) | (backing[offset + 3] << 24));
@@ -74,7 +90,7 @@ namespace Antmicro.Renode.Peripherals.Memory
         {
             if(context != null)
             {
-                if(UncorrectableReadHook != null && UncorrectableReadHook(offset, count)) return new byte[count];
+                if(HandleUncorrectableRead(offset, count)) return new byte[count];
                 ReadHook?.Invoke(offset, count, false);
             }
             return RawReadBytes(offset, count);
@@ -175,11 +191,17 @@ namespace Antmicro.Renode.Peripherals.Memory
         public ControlledNvmController(ControlledCustomMemory memory)
         {
             this.memory = memory;
+            this.memory.OnUncorrectableDetected = OnUncorrectableDetected;
+            IRQ = new GPIO();
         }
 
         public long Size => 0x100;
+        public GPIO IRQ { get; }
         public uint Status => status;
         public uint DoneCount { get; private set; }
+        public uint CommandFailCount { get; private set; }
+        public bool UeLatched { get; private set; }
+        public long LastUeOffset { get; private set; } = -1;
 
         public uint ReadDoubleWord(long offset)
         {
@@ -188,6 +210,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 case 0x04: return targetOffset;
                 case 0x08: return dataWord;
                 case 0x0C: return status;
+                case 0x10: return ctrlReg;
                 default: return 0;
             }
         }
@@ -204,6 +227,15 @@ namespace Antmicro.Renode.Peripherals.Memory
                     break;
                 case 0x0C:
                     status &= ~value;
+                    if((status & 0x4u) == 0)
+                    {
+                        UeLatched = false;
+                        IRQ.Unset();
+                    }
+                    break;
+                case 0x10:
+                    ctrlReg = value;
+                    memory.SuppressFaultResponse = (ctrlReg & 0x1u) != 0;
                     break;
                 case 0x00:
                     ExecuteCommand(value);
@@ -211,9 +243,17 @@ namespace Antmicro.Renode.Peripherals.Memory
             }
         }
 
+        private void OnUncorrectableDetected(long offset, int width)
+        {
+            UeLatched = true;
+            LastUeOffset = offset;
+            status |= 0x4u; // UE_LATCH
+            IRQ.Set();
+        }
+
         private void ExecuteCommand(uint cmd)
         {
-            status = 0;
+            status &= ~0x3u; // Clear DONE and CMD_FAIL; preserve UE_LATCH unless cleared.
             bool completed = false;
             switch(cmd)
             {
@@ -229,6 +269,19 @@ namespace Antmicro.Renode.Peripherals.Memory
                 case 4: // EraseChip (full memory)
                     completed = memory.EraseSpan(0, (int)memory.Size);
                     break;
+                case 5: // IndirectRead (controller-owned read catching BusAccessException)
+                    try
+                    {
+                        dataWord = memory.ReadDoubleWord(targetOffset);
+                        completed = !UeLatched;
+                    }
+                    catch(BusAccessException)
+                    {
+                        status |= 0x2u; // CMD_FAIL
+                        CommandFailCount++;
+                        completed = false;
+                    }
+                    break;
             }
             if(completed)
             {
@@ -242,12 +295,19 @@ namespace Antmicro.Renode.Peripherals.Memory
             targetOffset = 0;
             dataWord = 0;
             status = 0;
+            ctrlReg = 0;
             DoneCount = 0;
+            CommandFailCount = 0;
+            UeLatched = false;
+            LastUeOffset = -1;
+            memory.SuppressFaultResponse = false;
+            IRQ.Unset();
         }
 
         private readonly ControlledCustomMemory memory;
         private uint targetOffset;
         private uint dataWord;
         private uint status;
+        private uint ctrlReg;
     }
 }

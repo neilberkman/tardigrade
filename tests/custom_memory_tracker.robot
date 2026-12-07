@@ -261,3 +261,50 @@ CustomMemoryFaultTracker Reports Command Interruption And Halts Before Next Inst
     ${corrupt_ok}=     Execute Command    python "b=monitor.Machine.SystemBus; t=monitor.Machine['sysbus.tracker']; ctrl=monitor.Machine['sysbus.ctrl']; c=monitor.Machine['sysbus.cpu']; m=monitor.Machine['sysbus.customMem']; w=int(t.ReadDoubleWord(0x100)); print('%s|%d|%d|%s|%d|%02X|%s|%s' % (str(w != 0x11223344 and w != 0xAAAAAAAA).lower(), int(ctrl.Status), int(ctrl.DoneCount), str(m.LastCompleted).lower(), int(b.ReadDoubleWord(0x20000100)), int(b.ReadDoubleWord(0x20000104)), str(c.IsHalted).lower(), str(t.LastOperationInterrupted).lower()))"
     ${corrupt_ok}=     Strip String    ${corrupt_ok}
     Should Be Equal As Strings    ${corrupt_ok}    true|1|1|true|1|5A|false|false
+
+CustomMemoryFaultTracker Record Only Uncorrectable Read Hook Supports Controller Managed ECC
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/CustomMemoryFaultTracker.cs"
+    Execute Command    include "${CTRL_FIXTURE}"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescriptionFromString "cpu: CPU.CortexM @ sysbus { cpuType: \\"cortex-m0+\\"; nvic: nvic }; nvic: IRQControllers.NVIC @ sysbus 0xE000E000 { -> cpu@0 }; boot: Memory.MappedMemory @ sysbus 0x00000000 { size: 0x1000 }; customMem: Memory.ControlledCustomMemory @ sysbus 0x10100000 { size: 0x4000; eraseFill: 0xFF }; ctrl: Memory.ControlledNvmController @ sysbus 0x40010000 { memory: customMem; IRQ -> nvic@5 }; tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000 { TargetPeripheral: customMem; FlashBaseAddress: 0x10100000; FlashSize: 0x4000; ProgramUnitSize: 4; EraseFill: 0xFF }; ram: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }"
+    # Vector table: SP=0x20002000, Reset=0x41, HardFault=0x81 (b . at 0x80).
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x00000041); b.WriteDoubleWord(0xC, 0x00000081); b.WriteWord(0x80, 0xE7FE)"
+    # AT1: Suppressed direct read at offset 0x2000 (0x10102000) records UE + PC without faulting CPU, while controller latches UE status and asserts IRQ.
+    #   0x40: ldr r0, [pc, #8]   (0x4802 -> 0x4C: 0x10102000)
+    #   0x42: ldr r1, [r0, #0]   (0x6801)  <-- direct read at PC=0x42!
+    #   0x44: movs r2, #0x77     (0x2277)  <-- proves CPU kept running cleanly!
+    #   0x46: b .                (0xE7FE)
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4802),(0x42,0x6801),(0x44,0x2277),(0x46,0xE7FE),(0x4C,0x2000),(0x4E,0x1010)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    python "b=monitor.Machine.SystemBus; t=monitor.Machine['sysbus.tracker']; ctrl=monitor.Machine['sysbus.ctrl']; t.ClearUncorrectableWords(); ctrl.Reset(); t.MarkWordUncorrectable(0x2000); b.WriteDoubleWord(0x40010010, 1)"
+    Execute Command    nvic Reset
+    Execute Command    cpu Reset
+    Execute Command    emulation RunFor "0.005"
+    ${suppressed}=     Execute Command    python "t=monitor.Machine['sysbus.tracker']; ctrl=monitor.Machine['sysbus.ctrl']; c=monitor.Machine['sysbus.cpu']; print('%d|0x%X|0x%X|0x%X|%s|%s|0x%X' % (int(t.UncorrectableReadCount), int(t.LastUncorrectableReadPC), int(c.PC.RawValue), int(c.GetRegisterUnsafe(2).RawValue), str(ctrl.UeLatched).lower(), str(ctrl.IRQ.IsSet).lower(), int(ctrl.Status)))"
+    ${suppressed}=     Strip String    ${suppressed}
+    Should Be Equal As Strings    ${suppressed}    1|0x42|0x46|0x77|true|true|0x4
+    # AT2: Controller indirect read (CMD=5) with suppression DISABLED fails command and latches UE without faulting CPU, and records UE in tracker.
+    #   0x40: ldr r0, [pc, #16]  (0x4804 -> 0x54: 0x40010000 ctrl)
+    #   0x42: movs r1, #5        (0x2105 -> CMD=5 indirect read)
+    #   0x44: str r1, [r0, #0]   (0x6001)  <-- triggers indirect read at PC=0x44!
+    #   0x46: movs r2, #0x33     (0x2233)  <-- proves CPU did not HardFault!
+    #   0x48: b .                (0xE7FE)
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4804),(0x42,0x2105),(0x44,0x6001),(0x46,0x2233),(0x48,0xE7FE),(0x54,0x0000),(0x56,0x4001)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    python "b=monitor.Machine.SystemBus; t=monitor.Machine['sysbus.tracker']; ctrl=monitor.Machine['sysbus.ctrl']; t.ClearUncorrectableReadLog(); ctrl.Reset(); b.WriteDoubleWord(0x40010010, 0); b.WriteDoubleWord(0x40010004, 0x2000)"
+    Execute Command    nvic Reset
+    Execute Command    cpu Reset
+    Execute Command    emulation RunFor "0.005"
+    ${indirect}=       Execute Command    python "t=monitor.Machine['sysbus.tracker']; ctrl=monitor.Machine['sysbus.ctrl']; c=monitor.Machine['sysbus.cpu']; print('%d|0x%X|0x%X|0x%X|%d|%d|%s|0x%X' % (int(t.UncorrectableReadCount), int(t.LastUncorrectableReadPC), int(c.PC.RawValue), int(c.GetRegisterUnsafe(2).RawValue), int(ctrl.CommandFailCount), int(ctrl.DoneCount), str(ctrl.UeLatched).lower(), int(ctrl.Status)))"
+    ${indirect}=       Strip String    ${indirect}
+    Should Be Equal As Strings    ${indirect}    1|0x44|0x48|0x33|1|0|true|0x6
+    # AT3: Direct unsuppressed read with suppression DISABLED throws synchronous BusAccessException -> CPU enters HardFault at 0x80 and tracker records UE!
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4802),(0x42,0x6801),(0x44,0x2277),(0x46,0xE7FE),(0x4C,0x2000),(0x4E,0x1010)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    python "b=monitor.Machine.SystemBus; t=monitor.Machine['sysbus.tracker']; ctrl=monitor.Machine['sysbus.ctrl']; t.ClearUncorrectableReadLog(); ctrl.Reset(); b.WriteDoubleWord(0x40010010, 0)"
+    Execute Command    nvic Reset
+    Execute Command    cpu Reset
+    Execute Command    emulation RunFor "0.005"
+    ${direct_hf}=      Execute Command    python "t=monitor.Machine['sysbus.tracker']; ctrl=monitor.Machine['sysbus.ctrl']; c=monitor.Machine['sysbus.cpu']; print('%d|0x%X|0x%X|0x%X|%s' % (int(t.UncorrectableReadCount), int(t.LastUncorrectableReadPC), int(c.PC.RawValue), int(c.GetRegisterUnsafe(2).RawValue), str(ctrl.UeLatched).lower()))"
+    ${direct_hf}=      Strip String    ${direct_hf}
+    Should Be Equal As Strings    ${direct_hf}    1|0x42|0x80|0x0|true
