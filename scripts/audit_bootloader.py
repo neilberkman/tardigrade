@@ -1642,6 +1642,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--recalibrate-on-unauthenticated-cache",
+        action="store_true",
+        help=(
+            "When --reuse-calibration points to an existing cache whose HMAC "
+            "cannot be verified (for example across disposable containers with "
+            "an ephemeral HOME) and --reuse-calibration-sha256 is not set, "
+            "warn, discard the unauthenticated cache, and run a fresh "
+            "calibration instead of aborting. Never trusts unverified cache "
+            "contents and never overrides --reuse-calibration-sha256."
+        ),
+    )
+    parser.add_argument(
         "--initial-state",
         default="",
         help=argparse.SUPPRESS,
@@ -1701,6 +1713,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     if args.trust_unsigned_calibration_cache and not args.reuse_calibration:
         parser.error(
             "--trust-unsigned-calibration-cache requires --reuse-calibration"
+        )
+    if (
+        args.recalibrate_on_unauthenticated_cache
+        and not args.reuse_calibration
+    ):
+        parser.error(
+            "--recalibrate-on-unauthenticated-cache requires --reuse-calibration"
         )
     return args
 
@@ -2651,6 +2670,9 @@ def _load_calibration_cache(args, profile, repo_root, renode_test, robot_vars, w
         allow_unsigned=args.trust_unsigned_calibration_cache,
         legacy_cache_key=legacy_key,
         hmac_key=local_hmac_key,
+        recalibrate_on_unauthenticated=bool(
+            getattr(args, "recalibrate_on_unauthenticated_cache", False)
+        ),
     )
     if calibration is not None:
         print("Loaded calibration from cache: {}".format(args.reuse_calibration), file=sys.stderr)

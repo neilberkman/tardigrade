@@ -339,15 +339,35 @@ tardigrade audit --profile profiles/my_target.yaml \
   --reuse-calibration /tmp/my_target.cal.json \
   --output results/run1.json
 
-# Subsequent local runs reuse the cached write/erase traces
+# Subsequent local runs under the same user/state key reuse the cached
+# write/erase traces automatically via the local HMAC companion
 tardigrade audit --profile profiles/my_target.yaml \
   --reuse-calibration /tmp/my_target.cal.json \
-  --trust-unsigned-calibration-cache \
   --output results/run2.json
 ```
 
-In shared CI, replace `--trust-unsigned-calibration-cache` with
-`--reuse-calibration-sha256 "$TRUSTED_CACHE_SHA256"`. See
+For consecutive disposable container runs (`docker run --rm -e HOME=/tmp -v <out>:/out ...`)
+sharing an output directory, persist the HMAC signing key in a private host
+state mount outside `<out>` via `TARDIGRADE_CALIBRATION_HMAC_KEY_FILE`:
+
+```sh
+docker run --rm \
+  -e HOME=/tmp \
+  -e TARDIGRADE_CALIBRATION_HMAC_KEY_FILE=/state/calibration_hmac.key \
+  -v /private/tardigrade-state:/state \
+  -v /path/to/out:/out \
+  tardigrade audit --profile profiles/my_target.yaml \
+  --reuse-calibration /out/my_target.cal.json \
+  --output /out/run.json
+```
+
+If an external key mount is unavailable in disposable containers, pass
+`--recalibrate-on-unauthenticated-cache` so an unauthenticated automatic cache
+warns, discards the unverified file, and recalibrates cleanly instead of
+aborting (without overriding `--reuse-calibration-sha256`).
+
+In shared CI, pin `--reuse-calibration-sha256 "$TRUSTED_CACHE_SHA256"` (never
+`--trust-unsigned-calibration-cache` on untrusted shared paths). See
 [Calibration caching](writing-profiles.md#calibration-caching) for cache key
 coverage and trust rules.
 

@@ -21,6 +21,7 @@ import os
 import re
 import secrets
 import struct
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -807,6 +808,10 @@ def _write_hmac_companion(cache_path: Path, digest: str) -> None:
                 pass
 
 
+class CalibrationCacheAuthError(ValueError):
+    """Raised when an existing calibration cache fails local HMAC authentication."""
+
+
 def _read_hmac_companion(cache_path: Path) -> Optional[str]:
     hmac_path = _hmac_companion_path(cache_path)
     if not hmac_path.is_file():
@@ -814,14 +819,26 @@ def _read_hmac_companion(cache_path: Path) -> Optional[str]:
     try:
         text = hmac_path.read_text(encoding="ascii").strip().lower()
     except (OSError, UnicodeDecodeError) as exc:
-        raise ValueError("calibration cache HMAC companion is unreadable") from exc
+        raise CalibrationCacheAuthError(
+            "calibration cache HMAC companion is unreadable"
+        ) from exc
     if text.startswith("v1:"):
         digest = text[3:].strip()
     else:
         digest = text
     if not SHA256_RE.fullmatch(digest):
-        raise ValueError("calibration cache HMAC companion is malformed")
+        raise CalibrationCacheAuthError(
+            "calibration cache HMAC companion is malformed"
+        )
     return digest
+
+
+def _discard_unauthenticated_cache(cache_path: Path) -> None:
+    for target in (cache_path, _hmac_companion_path(cache_path)):
+        try:
+            target.unlink()
+        except OSError:
+            pass
 
 
 def save_calibration(
@@ -945,12 +962,16 @@ def load_calibration(
     allow_unsigned: bool = False,
     legacy_cache_key: Optional[str] = None,
     hmac_key: Optional[bytes] = None,
+    recalibrate_on_unauthenticated: bool = False,
 ) -> Optional[CalibrationResult]:
     """Load a cached calibration result if the current or legacy key matches.
 
     Trace files are restored to *work_dir*. Returns None when the file is
-    missing, or for an explicitly trusted unsigned cache with a key mismatch.
-    Existing caches otherwise require a trusted whole-file digest.
+    missing, for an explicitly trusted unsigned or HMAC-authenticated cache
+    with a key mismatch, or when *recalibrate_on_unauthenticated* is True
+    (without *expected_sha256*) and an existing cache cannot be authenticated
+    (in which case the unauthenticated cache is discarded and never trusted).
+    Pinned caches (*expected_sha256*) always fail closed.
     """
     if expected_sha256 is not None:
         expected_sha256 = expected_sha256.strip().lower()
@@ -961,28 +982,42 @@ def load_calibration(
             raise ValueError("pinned calibration cache does not exist")
         return None
 
-    raw = Path(path).read_bytes()
+    resolved_path = Path(path).resolve()
+    raw = resolved_path.read_bytes()
     if len(raw) > MAX_CACHE_BYTES:
         raise ValueError("calibration cache exceeds size limit")
     actual_sha256 = hashlib.sha256(raw).hexdigest()
     hmac_verified = False
+    auth_error: Optional[str] = None
     if expected_sha256 is None and hmac_key is not None:
-        stored_hmac = _read_hmac_companion(Path(path).resolve())
+        try:
+            stored_hmac = _read_hmac_companion(resolved_path)
+        except CalibrationCacheAuthError as exc:
+            stored_hmac = None
+            auth_error = str(exc)
         if stored_hmac is not None:
             expected_hmac = _compute_cache_hmac(raw, hmac_key)
             if not hmac.compare_digest(stored_hmac, expected_hmac):
-                if not allow_unsigned:
-                    raise ValueError(
-                        "calibration cache HMAC mismatch; cache file was modified or "
-                        "written under a different key"
-                    )
+                auth_error = (
+                    "calibration cache HMAC mismatch; cache file was modified or "
+                    "written under a different key"
+                )
             else:
                 hmac_verified = True
     if expected_sha256 is None and not allow_unsigned and not hmac_verified:
-        raise ValueError(
+        reason = auth_error or (
             "refusing unsigned calibration cache; provide its trusted SHA-256 "
             "or explicitly allow unsigned cache input"
         )
+        if recalibrate_on_unauthenticated:
+            print(
+                "WARNING: discarding unauthenticated calibration cache '{}' ({}); "
+                "running fresh calibration.".format(path, reason),
+                file=sys.stderr,
+            )
+            _discard_unauthenticated_cache(resolved_path)
+            return None
+        raise CalibrationCacheAuthError(reason)
     if expected_sha256 is not None and actual_sha256 != expected_sha256:
         raise ValueError(
             "calibration cache SHA-256 mismatch: expected {}, got {}".format(
