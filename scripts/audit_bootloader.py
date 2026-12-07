@@ -124,6 +124,7 @@ from calibration_cache import (
 from fault_plan import CalibrationInputs, FaultPlan, build_fault_plan
 from fault_types import (
     EXECUTE_ONLY_FAULT_TYPES,
+    TRACE_COVERAGE_FAULT_TYPES,
     TRACE_REPLAY_FAULT_TYPES,
     operation_kind_for_fault_type,
 )
@@ -168,10 +169,7 @@ def _should_reuse_single_worker_audit_session(
         None,
     )
     search_enabled = bool(search_cfg is not None and getattr(search_cfg, "enabled", False))
-    if search_enabled:
-        if getattr(search_cfg, "plan_only", False) or getattr(search_cfg, "replay_only", False):
-            return False
-    elif effective_workers > 1:
+    if not search_enabled and effective_workers > 1:
         # For parallel non-state-search sweeps, reuse a persistent session only
         # when both calibration and the clean control will run before workers
         # start (it closes before ProcessPoolExecutor launches).
@@ -1890,6 +1888,249 @@ def _resolved_image_files(profile: ProfileConfig, repo_root: Path) -> Dict[str, 
     return resolved_images
 
 
+_FAULT_PHASE_ONLY_CALIBRATION_ROBOT_VARS = frozenset((
+    "BOOT_CYCLES",
+    "BOOT_CYCLE_HOOK",
+    "BOOT_CYCLE_HOOK_SKIP_ON_TERMINAL_FAULT",
+    "CALIBRATION_TRACE_REQUIRED",
+    "CHAIN_CORPUS_FILE",
+    "CHAIN_CORPUS_SYMBOL_COMMAND_B64",
+    "CONFIRM_CYCLE_ASSERTIONS",
+    "CONFIRM_CYCLE_ENABLED",
+    "CONFIRM_CYCLE_FUNCTION",
+    "CONFIRM_CYCLE_MAX_POINTS",
+    "CONFIRM_CYCLE_RATCHET_VERSION",
+    "EXPECTED_ROLLBACK_AT_CYCLE",
+    "EXPECT_CONTROL_OUTCOME",
+    "FAULT_HANDLER_EARLY_STOP_B64",
+    "FAULT_TYPES",
+    "FUNCTION_RETURN_PROBES",
+    "HASH_BYPASS_ADDRS",
+    "HASH_BYPASS_SYMBOLS",
+    "HEURISTIC_TRACE_REQUIRED",
+    "I2C_FAULT_AT_TRANSACTION",
+    "I2C_FAULT_SEED",
+    "I2C_FAULT_TYPES",
+    "I2C_FAULT_TYPE_CODES",
+    "INCLUDE_ERASE_FAULT_POINTS",
+    "INSTRUCTION_SKIP_COUNT",
+    "INSTRUCTION_SKIP_REGIONS",
+    "MARGINAL_OPERATIONS_B64",
+    "METADATA_DELTA_FIELDS",
+    "METADATA_FAULT_REGIONS",
+    "MRAM_TORN_WORD",
+    "MRAM_TORN_WORD_CHOICES",
+    "MRAM_TORN_WORD_SEED",
+    "NVS_CORRUPTION_MODES",
+    "NVS_CORRUPTION_SEED",
+    "NVS_CORRUPTION_VARIANTS_B64",
+    "PHASE2_FAULT_ENABLED",
+    "PHASE2_FAULT_MAX_POINTS",
+    "PHASE2_STATE_SEARCH_B64",
+    "PHASE2_STATE_SEARCH_FILE",
+    "PHASE2_TIME_SLICE",
+    "PHASE2_WALL_TIMEOUT_S",
+    "POSTMORTEM_LAYOUT_B64",
+    "PROGRESS_STALL_TIMEOUT_S",
+    "RC_INJECTION_REQUIRE_APPLIED",
+    "RC_INJECTION_RETURN_REGISTER",
+    "RC_INJECTION_RETURN_VALUE",
+    "RC_INJECTION_SYMBOLS",
+    "READ_FAULT_BIT_FLIPS",
+    "READ_FAULT_PROBABILITY",
+    "READ_FAULT_REGIONS",
+    "READ_FAULT_SEED",
+    "RECOVERY_COVERAGE_B64",
+    "RECOVERY_COVERAGE_FILE",
+    "RECOVERY_TRACKING_START_ADDRESS",
+    "SECURITY_ANTI_ROLLBACK",
+    "SECURITY_MINIMUM_VERSION",
+    "SECURITY_TOCTOU_PROTECTION",
+    "SETUP_ON_RECOVERY",
+    "SKIP_FOLLOWUP_ON_TERMINAL_FAULT",
+    "STATE_PROBE",
+    "STATE_PROBE_CONFIG_B64",
+    "STATE_PROBE_CONFIG_FILE",
+    "STATE_SEARCH_CHECKPOINT",
+    "STATE_SEARCH_GUARD_TIMEOUT_S",
+    "STATE_SEARCH_PARTIAL_REPORT",
+    "STATE_SEARCH_RESUME",
+    "SUCCESS_CRITERIA_OVERRIDES",
+    "SUCCESS_CRITERIA_OVERRIDES_FILE",
+    "TERMINAL_ERROR_ARTIFACT_HASH",
+    "TERMINAL_ERROR_PATHS_B64",
+    "TERMINAL_ERROR_SNAPSHOT_HASH",
+    "TORN_WORD",
+    "TORN_WORD_CHOICES",
+    "TORN_WORD_EXPLICIT",
+    "TORN_WORD_POINT_MODES_B64",
+    "TORN_WORD_SEED",
+    "TRACE_REPLAY_CROSS_CHECK_EVERY",
+    "VERIFICATION_PROBES",
+))
+
+
+def _calibration_trace_requirements(
+    profile: ProfileConfig,
+    robot_vars: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Return the effective calibration trace/counter capture requirements.
+
+    Normalizes fault-type, sweep-strategy, and state-search settings down to
+    only the capture modes that change what the unfaulted calibration run
+    records, so single-cut sweeps and state searches sharing the same
+    calibration window produce the same cache key.
+    """
+    fs = profile.fault_sweep
+    cal_stop = getattr(fs, "calibration_stop", None)
+    bounded = bool(
+        cal_stop is not None
+        and (
+            getattr(cal_stop, "address", None) is not None
+            or bool(getattr(cal_stop, "success_criteria", False))
+        )
+    )
+    durability_writeback = (
+        str(getattr(fs, "durability_model", "direct") or "direct").strip().lower()
+        == "writeback"
+    )
+    fault_types = list(getattr(fs, "fault_types", None) or [])
+    normalized_ft = {
+        str(ft or "power_loss").split(":", 1)[0]
+        for ft in fault_types
+    }
+    search_cfg = getattr(getattr(fs, "phase2_fault", None), "state_search", None)
+    search_enabled = bool(search_cfg is not None and getattr(search_cfg, "enabled", False))
+    sweep_strategy = str(getattr(fs, "sweep_strategy", "heuristic") or "heuristic")
+    sweep_strategy_explicit = bool(getattr(fs, "sweep_strategy_explicit", False))
+    distinct_states = bool(
+        sweep_strategy == "distinct_states"
+        or (
+            search_cfg is not None
+            and str(getattr(search_cfg, "first_cut_mode", "quick") or "quick")
+            == "distinct_states"
+        )
+    )
+    marginal_enabled = bool(
+        getattr(getattr(fs, "marginal_operations", None), "enabled", False)
+    )
+    include_erase_points = bool(getattr(fs, "include_erase_fault_points", False))
+    erase_trace_needed = bool(
+        bounded
+        or durability_writeback
+        or include_erase_points
+        or search_enabled
+        or distinct_states
+        or bool(
+            normalized_ft
+            & {
+                "interrupted_erase",
+                "multi_sector_atomicity",
+                "swap_progress",
+                "security_state_erase",
+                "power_loss",
+            }
+        )
+    )
+    fine_trace_needed = bool(
+        bounded
+        or durability_writeback
+        or erase_trace_needed
+        or search_enabled
+        or distinct_states
+        or marginal_enabled
+        or bool(normalized_ft & TRACE_COVERAGE_FAULT_TYPES)
+        or (sweep_strategy == "heuristic" and sweep_strategy_explicit)
+    )
+    for raw in robot_vars or ():
+        key, sep, val = str(raw).partition(":")
+        if not sep:
+            continue
+        upper = key.strip().upper()
+        lower_val = val.strip().lower()
+        if upper in ("CALIBRATION_TRACE_REQUIRED", "HEURISTIC_TRACE_REQUIRED") and lower_val in ("1", "true", "yes"):
+            fine_trace_needed = True
+        elif upper == "INCLUDE_ERASE_FAULT_POINTS" and lower_val in ("1", "true", "yes"):
+            erase_trace_needed = True
+            fine_trace_needed = True
+        elif upper == "FAULT_TYPES" and lower_val in ("erase", "both"):
+            erase_trace_needed = True
+            fine_trace_needed = True
+    i2c_calibration = None
+    if any(str(ft).startswith("i2c_") for ft in fault_types):
+        ifc = getattr(fs, "i2c_fault_config", None)
+        if ifc is not None:
+            i2c_calibration = {
+                "peripheral_name": getattr(ifc, "peripheral_name", None),
+                "target_address": getattr(ifc, "target_address", None),
+            }
+    return {
+        "bounded_calibration": bounded,
+        "fine_trace_needed": fine_trace_needed,
+        "erase_trace_needed": erase_trace_needed,
+        "i2c_calibration": i2c_calibration,
+    }
+
+
+def _calibration_fault_sweep_material(profile: ProfileConfig) -> Dict[str, Any]:
+    """Return only the fault_sweep fields that affect the unfaulted calibration run."""
+    fs = profile.fault_sweep
+    ses = getattr(fs, "stimulus_early_stop", None)
+    active_ses = (
+        dict(ses)
+        if isinstance(ses, dict)
+        and str(ses.get("mode", "off") or "off").strip().lower() != "off"
+        else None
+    )
+    has_update_sequence = bool(getattr(profile, "update_sequence", None))
+    return {
+        "mode": fs.mode,
+        "evaluation_mode": fs.evaluation_mode,
+        "max_writes_cap": fs.max_writes_cap,
+        "max_step_limit": fs.max_step_limit,
+        "run_duration": fs.run_duration,
+        "calibration_time_slice": fs.calibration_time_slice,
+        "phase1_time_slice": fs.phase1_time_slice if has_update_sequence else None,
+        "phase1_wall_timeout_s": fs.phase1_wall_timeout_s,
+        "runfor_watchdog_timeout_s": fs.runfor_watchdog_timeout_s,
+        "firmware_reset_symbol": fs.firmware_reset_symbol,
+        "stimulus_tick_counter_symbol": fs.stimulus_tick_counter_symbol,
+        "stimulus_scheduler_state_symbol": fs.stimulus_scheduler_state_symbol,
+        "setup_once_per_machine": fs.setup_once_per_machine,
+        "vtor_settle_iters": fs.vtor_settle_iters,
+        "tracking_start_address": fs.tracking_start_address,
+        "tracking_start_symbol": fs.tracking_start_symbol,
+        "calibration_stop": fs.calibration_stop,
+        "boot_registers": fs.boot_registers,
+        "reset_mode": fs.reset_mode,
+        "durability_model": fs.durability_model,
+        "writeback": fs.writeback,
+        "stimulus_early_stop": active_ses,
+    }
+
+
+def _calibration_update_sequence_material(profile: ProfileConfig) -> List[Dict[str, Any]]:
+    """Return calibration-relevant update_sequence fields (excluding fault-only knobs)."""
+    phases: List[Dict[str, Any]] = []
+    for phase in getattr(profile, "update_sequence", None) or ():
+        is_fault_phase = bool(getattr(phase, "fault_injection", False))
+        phases.append({
+            "name": phase.name,
+            "images": dict(phase.images or {}),
+            "start_images": dict(phase.start_images or {}),
+            "setup_script": phase.setup_script,
+            "setup_phases": list(phase.setup_phases or ()),
+            "setup_args": dict(phase.setup_args or {}),
+            "stimulus_frames": list(phase.stimulus_frames or ()),
+            "pre_boot_state": list(phase.pre_boot_state or ()),
+            "success_criteria": phase.success_criteria,
+            "fault_injection": is_fault_phase,
+            "boot_cycles": 1 if is_fault_phase else phase.boot_cycles,
+            "boot_cycle_hook": None if is_fault_phase else phase.boot_cycle_hook,
+        })
+    return phases
+
+
 def _compute_calibration_cache_key(
     profile: ProfileConfig,
     repo_root: Path,
@@ -1900,70 +2141,30 @@ def _compute_calibration_cache_key(
     *,
     legacy: bool = False,
 ) -> str:
-    """Compute a cache key for calibration based on profile inputs."""
-    fault_sweep = copy.deepcopy(profile.fault_sweep)
-    state_search = fault_sweep.phase2_fault.state_search
-    # Shards differ only in ownership of generation-two recovery work.  The
-    # clean calibration boot and its operation trace are identical, so keep a
-    # single cache identity across the runners that consume that trace.
-    if state_search.shard_count > 1:
-        state_search.shard_index = 0
-    if hasattr(state_search, "workers"):
-        state_search.workers = 1
-
-    calibration_robot_vars = []
+    """Compute a cache key for calibration based on calibration-affecting inputs."""
+    has_update_sequence = bool(getattr(profile, "update_sequence", None))
+    calibration_robot_vars: List[str] = []
     for value in robot_vars or []:
-        prefix = "PHASE2_STATE_SEARCH_B64:"
-        if not value.startswith(prefix):
-            calibration_robot_vars.append(value)
-            continue
-        encoded = value[len(prefix):]
-        try:
-            search = json.loads(base64.b64decode(encoded).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
-            calibration_robot_vars.append(value)
-            continue
-        try:
-            sharded = int(search.get("shard_count", 1)) > 1
-        except (TypeError, ValueError):
-            calibration_robot_vars.append(value)
-            continue
-        if sharded:
-            search["shard_index"] = 0
-        search.pop("workers", None)
-        calibration_robot_vars.append(
-            prefix
-            + base64.b64encode(
-                json.dumps(
-                    search, sort_keys=True, separators=(",", ":")
-                ).encode("utf-8")
-            ).decode("ascii")
-        )
+        key, sep, _val = str(value).partition(":")
+        if sep:
+            upper = key.strip().upper()
+            if upper in _FAULT_PHASE_ONLY_CALIBRATION_ROBOT_VARS:
+                continue
+            if upper == "PHASE1_TIME_SLICE" and not has_update_sequence:
+                continue
+        calibration_robot_vars.append(value)
 
     resolved_images = _resolved_image_files(profile, repo_root)
     setup_files: Dict[str, str] = {}
     hook_files: Dict[str, str] = {}
     if profile.setup_script:
         setup_files["profile"] = profile.resolve_path(repo_root, profile.setup_script)
-    boot_cycle_hook = profile.fault_sweep.boot_cycle_hook
-    if boot_cycle_hook:
-        candidate = profile.resolve_path(repo_root, boot_cycle_hook)
-        if os.path.isfile(candidate):
-            hook_files["profile"] = candidate
-    if profile.state_probe is not None and profile.state_probe.script:
-        candidate = profile.resolve_path(repo_root, profile.state_probe.script)
-        if os.path.isfile(candidate):
-            hook_files["state_probe"] = candidate
-    for index, provider in enumerate(profile.invariant_providers):
-        candidate = profile.resolve_path(repo_root, provider)
-        if os.path.isfile(candidate):
-            hook_files["invariant_provider{}".format(index)] = candidate
     for index, phase in enumerate(profile.update_sequence):
         if phase.setup_script:
             setup_files["phase{}".format(index)] = profile.resolve_path(
                 repo_root, phase.setup_script
             )
-        if phase.boot_cycle_hook:
+        if phase.boot_cycle_hook and not getattr(phase, "fault_injection", False):
             candidate = profile.resolve_path(repo_root, phase.boot_cycle_hook)
             if os.path.isfile(candidate):
                 hook_files["phase{}".format(index)] = candidate
@@ -2001,14 +2202,15 @@ def _compute_calibration_cache_key(
         renode_remote_server_dir=renode_remote_server_dir,
         checkout_root=None if legacy else repo_root,
     )
+    trace_requirements = _calibration_trace_requirements(profile, robot_vars)
     return compute_cache_key(
         bootloader_elf=profile.resolve_path(repo_root, profile.bootloader_elf),
         images=resolved_images,
-        fault_types=list(profile.fault_sweep.fault_types or []),
+        fault_types=[],
         flash_backend=profile.flash_backend,
         memory_slots=profile.memory.slots,
         pre_boot_state=list(profile.pre_boot_state),
-        hash_bypass_symbols=list(profile.fault_sweep.sweep_hash_bypass_symbols or []),
+        hash_bypass_symbols=[],
         write_granularity=profile.memory.write_granularity,
         platform_files=platform_files,
         setup_files=setup_files,
@@ -2020,30 +2222,26 @@ def _compute_calibration_cache_key(
             # Preserve the bundled suite's old identifier. The digest above
             # distinguishes suites without including their filenames.
             "robot_suite": robot_suite if legacy or not robot_suite else BUNDLED_ROBOT_SUITE,
-            "fault_sweep": fault_sweep,
+            "fault_sweep": _calibration_fault_sweep_material(profile),
+            "calibration_trace_requirements": trace_requirements,
             # Keep the activation boundary explicit in the cache material even
             # when callers omit the generated Robot variable list.
             "tracking_start_address": profile.fault_sweep.tracking_start_address,
             "memory": profile.memory,
+            "machine_properties": dict(getattr(profile, "machine_properties", None) or {}),
+            "setup_args": dict(getattr(profile, "setup_args", None) or {}),
+            "setup_phases": list(getattr(profile, "setup_phases", None) or ()),
+            "stimulus_frames": list(getattr(profile, "stimulus_frames", None) or ()),
+            "stimulus_config": dict(getattr(profile, "stimulus_config", None) or {}),
             "success_criteria": profile.success_criteria,
-            "success_criteria_overrides": profile.success_criteria_overrides,
-            "security_policy": profile.security_policy,
-            "state_probe": profile.state_probe,
-            "semantic_assertions": profile.semantic_assertions,
-            "invariants": profile.invariants,
-            "invariant_config": profile.invariant_config,
-            "expect_control_outcome": profile.expect.control_outcome,
             "bootloader_region": profile.bootloader_region,
             "update_trigger": profile.update_trigger,
-            "update_sequence": profile.update_sequence,
+            "update_sequence": _calibration_update_sequence_material(profile),
             "extra_peripherals": profile.extra_peripherals,
             "nvm_controller": profile.nvm_controller,
             "otp_peripheral": profile.otp_peripheral,
             "boot_register_pre_writes": profile.boot_register_pre_writes,
             "residual_image": profile.residual_image,
-            "terminal_error_paths": [
-                item.to_dict() for item in getattr(profile, "terminal_error_paths", [])
-            ],
             "nvs_region": profile.nvs_region,
             "boundary_campaign": (
                 {
@@ -3726,6 +3924,7 @@ def _main_single() -> int:
             or "security_state_erase" in fault_types
             or distinct_states_active
             or first_cut_accounting_active
+            or profile.fault_sweep.phase2_fault.state_search.enabled
         )
 
         # Pass fault_types to calibration so erase trace is captured.

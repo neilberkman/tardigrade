@@ -310,10 +310,16 @@ def test_should_reuse_single_worker_audit_session_eligibility(monkeypatch):
     ) is False
     assert audit_bootloader._should_reuse_single_worker_audit_session(
         _dummy_profile(plan_only=True), "execute", args, 1
-    ) is False
+    ) is True
     assert audit_bootloader._should_reuse_single_worker_audit_session(
         _dummy_profile(replay_only=True), "execute", args, 1
-    ) is False
+    ) is True
+    assert audit_bootloader._should_reuse_single_worker_audit_session(
+        _dummy_profile(plan_only=True), "execute", args, 2
+    ) is True
+    assert audit_bootloader._should_reuse_single_worker_audit_session(
+        _dummy_profile(replay_only=True), "execute", args, 2
+    ) is True
 
     # Ordinary (non-state-search) execute-mode sweeps.
     assert audit_bootloader._should_reuse_single_worker_audit_session(
@@ -765,6 +771,258 @@ def test_runtime_script_session_hygiene_hash_bypass_expected_hash_and_instructio
     skip_block = source[skip_start:skip_end]
     assert "finally:" in skip_block
     assert "restore_instruction_halfwords(patch_meta)" in skip_block
+
+
+def test_run_runtime_sweep_routes_plan_only_and_replay_only_through_audit_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        sweep_mod,
+        "run_single_point",
+        lambda **_kw: pytest.fail("should not launch separate control process"),
+    )
+    monkeypatch.setattr(
+        sweep_mod,
+        "ProcessPoolExecutor",
+        lambda **_kw: pytest.fail("should not spawn worker pool for plan_only/replay_only"),
+    )
+
+    for mode_kw in ({"plan_only": True}, {"replay_only": True}):
+        calls = []
+
+        class FakeModeSession:
+            def run_control(self, *, fault_at, expected_exec_sha256=None):
+                calls.append(("control", fault_at))
+                return {
+                    "fault_at": fault_at,
+                    "fault_type": "w",
+                    "boot_outcome": "success",
+                    "boot_slot": "exec",
+                    "signals": {},
+                }
+
+            def run_batch(self, **kwargs):
+                calls.append(("batch", list(kwargs["fault_points"]), list(kwargs["fault_types"])))
+                return [
+                    {
+                        "fault_at": 0,
+                        "fault_type": "rs",
+                        "boot_outcome": "success",
+                        "boot_slot": "exec",
+                        "signals": {},
+                    }
+                ]
+
+        results = sweep_mod.run_runtime_sweep(
+            repo_root=ROOT,
+            renode_test="renode-test",
+            robot_suite="tests/ota_fault_point.robot",
+            profile=_dummy_profile("success", **mode_kw),
+            fault_points=[0],
+            robot_vars=[],
+            work_dir=tmp_path,
+            renode_remote_server_dir="",
+            include_control=True,
+            num_workers=2,
+            evaluation_mode="execute",
+            fault_types_list=["rs"],
+            audit_session=FakeModeSession(),
+        )
+        assert calls == [("control", 1000000), ("batch", [0], ["rs"])]
+        assert len(results) == 2
+        assert results[-1]["is_control"] is True
+
+
+def test_single_worker_single_cut_sweep_with_setup_once_reuses_one_session(
+    tmp_path, monkeypatch
+):
+    """Item 163 acceptance test 3: calibration, control, and fault batch share 1 emulator."""
+    (tmp_path / "platform.repl").write_text("mach create\n", encoding="utf-8")
+    (tmp_path / "boot.elf").write_bytes(b"\x7fELF" + b"\x00" * 60)
+    (tmp_path / "slot.bin").write_bytes(b"\x11" * 256)
+    (tmp_path / "setup.resc").write_text("# setup\n", encoding="utf-8")
+    (tmp_path / "suite.robot").write_text("*** Test Cases ***\n", encoding="utf-8")
+    profile_path = tmp_path / "single_cut_profile.yaml"
+    profile_path.write_text(
+        """
+schema_version: 1
+name: single_cut_setup_once
+platform: platform.repl
+bootloader:
+  elf: boot.elf
+  entry: 0x10000000
+setup_script: setup.resc
+memory:
+  sram: { start: 0x20000000, end: 0x20010000 }
+  write_granularity: 4
+  slots:
+    exec: { base: 0x10000000, size: 0x2000 }
+    staging: { base: 0x10002000, size: 0x2000 }
+images:
+  exec: slot.bin
+  staging: slot.bin
+success_criteria:
+  vtor_in_slot: exec
+fault_sweep:
+  mode: runtime
+  evaluation_mode: execute
+  fault_types: [power_loss]
+  max_writes: auto
+  max_writes_cap: 16
+  setup_once_per_machine: true
+  workers: 1
+expect:
+  should_find_issues: false
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    launch_log = tmp_path / "session_launches.jsonl"
+    fake_renode = tmp_path / "fake_single_cut_session.py"
+    fake_renode.write_text(
+        f"""
+import json, os, sys, time
+from pathlib import Path
+
+session_dir = None
+setup_once = None
+for i, arg in enumerate(sys.argv):
+    if arg == "--variable" and i + 1 < len(sys.argv):
+        val = sys.argv[i + 1]
+        if val.startswith("AUDIT_SESSION_DIR:"):
+            session_dir = Path(val.split(":", 1)[1])
+        elif val.startswith("SETUP_ONCE_PER_MACHINE:"):
+            setup_once = val.split(":", 1)[1]
+
+assert session_dir is not None, "expected PersistentAuditSession launch"
+launch_log = Path({str(launch_log)!r})
+with launch_log.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"pid": os.getpid(), "setup_once": setup_once}}) + "\\n")
+
+(session_dir / "ready.json").write_text(
+    json.dumps({{"ok": True, "startup_s": 0.05}}), encoding="utf-8"
+)
+
+seq = 0
+seen = []
+while True:
+    seq += 1
+    req_path = session_dir / f"req_{{seq}}.json"
+    resp_path = session_dir / f"resp_{{seq}}.json"
+    while not req_path.is_file():
+        time.sleep(0.01)
+    req = json.loads(req_path.read_text(encoding="utf-8"))
+    cmd = req["cmd"]
+    seen.append(cmd)
+    req_path.unlink()
+    if cmd == "shutdown":
+        resp_path.write_text(json.dumps({{"ok": True, "seq": seq}}), encoding="utf-8")
+        break
+    res_file = Path(req["result_file"])
+    if cmd == "calibrate":
+        trace_path = session_dir / "calibration_result_trace.csv"
+        trace_path.write_text(
+            "write_index,flash_offset,value,width\\n"
+            "0,0,1,4\\n"
+            "1,4,2,4\\n"
+            "2,8,3,4\\n",
+            encoding="utf-8",
+        )
+        res_file.write_text(
+            json.dumps({{
+                "calibration": True,
+                "total_writes": 3,
+                "total_erases": 0,
+                "trace_file": str(trace_path),
+                "calibration_stop_reason": "vtor_captured",
+                "calibration_elapsed_s": 0.2,
+                "calibration_emulated_s": 0.1,
+                "boot_outcome": "success",
+            }}),
+            encoding="utf-8",
+        )
+    elif cmd == "control":
+        res_file.write_text(
+            json.dumps({{
+                "fault_at": req["fault_at"],
+                "fault_type": "w",
+                "fault_injected": False,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "signals": {{}},
+            }}),
+            encoding="utf-8",
+        )
+    elif cmd == "batch":
+        rows = [
+            {{
+                "fault_at": int(fp),
+                "fault_type": str(ft),
+                "fault_injected": True,
+                "fault_class": "clean_recovery",
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "signals": {{}},
+            }}
+            for fp, ft in zip(req["fault_points"], req["fault_types"])
+        ]
+        res_file.write_text(json.dumps(rows), encoding="utf-8")
+    resp_path.write_text(
+        json.dumps({{"ok": True, "seq": seq, "cmd": cmd, "result_file": str(res_file)}}),
+        encoding="utf-8",
+    )
+
+(session_dir / "seen_cmds.json").write_text(json.dumps(seen), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+
+    def fake_prepare(_renode_test, cmd, _repo_root, _env):
+        return [sys.executable, str(fake_renode)] + cmd[1:]
+
+    monkeypatch.setattr(audit_session_mod, "prepare_renode_command", fake_prepare)
+    monkeypatch.setattr(audit_bootloader, "ensure_tool", lambda name: name)
+    monkeypatch.delenv("TARDIGRADE_DISABLE_SESSION_REUSE", raising=False)
+
+    out_report = tmp_path / "report.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit_bootloader.py",
+            "--profile",
+            str(profile_path),
+            "--repo-root",
+            str(tmp_path),
+            "--robot-suite",
+            "suite.robot",
+            "--renode-test",
+            "renode-test",
+            "--output",
+            str(out_report),
+            "--keep-run-artifacts",
+            "--results-dir",
+            str(tmp_path / "results"),
+        ],
+    )
+    rc = audit_bootloader._main_single()
+    assert rc == 0
+    launches = [
+        json.loads(line)
+        for line in launch_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(launches) == 1
+    assert launches[0]["setup_once"] == "true"
+
+    seen_files = list((tmp_path / "results").rglob("seen_cmds.json"))
+    assert len(seen_files) == 1
+    seen_cmds = json.loads(seen_files[0].read_text(encoding="utf-8"))
+    assert seen_cmds == ["calibrate", "control", "batch", "shutdown"]
+
+    report = json.loads(out_report.read_text(encoding="utf-8"))
+    assert report["verdict"].startswith("PASS")
+    assert report["calibrated_writes"] == 3
+    assert report["fault_points_tested"] == 3
 
 
 
