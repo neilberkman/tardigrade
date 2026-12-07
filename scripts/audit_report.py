@@ -728,6 +728,8 @@ def categorize_failure(
         "finding_codes",
         "followup_timeout",
         "followup_timeout_cycles",
+        "followup_timeout_tolerated",
+        "verified",
     ):
         if result.get(field) is not None:
             payload[field] = result.get(field)
@@ -3405,6 +3407,24 @@ def summarize_runtime_sweep(
         if ctrl.get("fault_snapshot_file"):
             control_summary["fault_snapshot_file"] = ctrl.get("fault_snapshot_file")
         summary["control"] = control_summary
+
+    tolerated_followup_rows = [
+        r for r in injected if r.get("followup_timeout_tolerated") is True
+    ]
+    if tolerated_followup_rows:
+        summary["tolerated_followup_timeouts"] = {
+            "count": len(tolerated_followup_rows),
+            "points": [
+                {
+                    "point_id": r.get("point_id"),
+                    "fault_at": r.get("fault_at"),
+                    "followup_timeout_cycles": list(
+                        r.get("followup_timeout_cycles") or ()
+                    ),
+                }
+                for r in tolerated_followup_rows
+            ],
+        }
 
     # Aggregate per-step timing from signals.
     timing_keys = [

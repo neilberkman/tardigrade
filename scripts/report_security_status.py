@@ -43,6 +43,7 @@ _KNOWN_SUMMARY_SECTIONS = {
     "swap_progress_inference",
     "terminal_error_campaign",
     "terminal_error_paths",
+    "tolerated_followup_timeouts",
     "trigger_discovery",
     "unclassified_findings",
     "verdict_status",
