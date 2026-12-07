@@ -69,6 +69,7 @@ from repro_bundle_export import (  # noqa: E402
 from renode_runner import (  # noqa: E402
     DOCKER_RENODE_PREFIX,
     ensure_tool,
+    externalize_large_runtime_payloads,
     prepare_renode_command,
     prepare_run_environment,
 )
@@ -1179,6 +1180,7 @@ def _reconstruct_state_via_renode(
                 encoding="utf-8",
             )
 
+            robot_vars = externalize_large_runtime_payloads(robot_vars, work_dir)
             env = prepare_run_environment(os.environ.copy(), bundle_dir, temp_root)
             cmd = [
                 runner,

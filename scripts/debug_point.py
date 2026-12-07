@@ -60,6 +60,7 @@ from recovery_state import PersistentState  # noqa: E402
 from renode_runner import (  # noqa: E402
     DEFAULT_ROBOT_SUITE,
     ensure_tool,
+    externalize_large_runtime_payloads,
     merge_robot_vars,
     prepare_renode_command,
     prepare_run_environment,
@@ -2478,6 +2479,7 @@ def run_debug(
             timeout_s=timeout_s,
             repo_root=repo_root,
         )
+        robot_vars = externalize_large_runtime_payloads(robot_vars, work_dir)
         env = prepare_run_environment(os.environ.copy(), bundle_dir, temp_root)
 
         cmd = [
