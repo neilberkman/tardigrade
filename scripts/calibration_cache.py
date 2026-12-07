@@ -13,11 +13,13 @@ import csv
 import dataclasses
 import enum
 import hashlib
+import hmac
 import io
 import json
 import math
 import os
 import re
+import secrets
 import struct
 import tempfile
 from pathlib import Path
@@ -713,10 +715,121 @@ def compute_cache_key(
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _local_hmac_key_path() -> Optional[Path]:
+    env_path = os.environ.get("TARDIGRADE_CALIBRATION_HMAC_KEY_FILE", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    if xdg_state:
+        return Path(xdg_state).expanduser() / "tardigrade" / "calibration_hmac.key"
+    try:
+        return Path.home() / ".local" / "state" / "tardigrade" / "calibration_hmac.key"
+    except RuntimeError:
+        return None
+
+
+def get_local_calibration_hmac_key(*, create: bool = False) -> Optional[bytes]:
+    """Return the per-user private HMAC key for authenticating local calibration caches."""
+    key_path = _local_hmac_key_path()
+    if key_path is None:
+        return None
+    try:
+        if key_path.is_file():
+            raw = key_path.read_text(encoding="ascii").strip().lower()
+            if SHA256_RE.fullmatch(raw):
+                return bytes.fromhex(raw)
+            if not create:
+                return None
+        elif not create:
+            return None
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(key_path.parent, 0o700)
+        except OSError:
+            pass
+        key_bytes = secrets.token_bytes(32)
+        try:
+            fd = os.open(
+                str(key_path),
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o600,
+            )
+            try:
+                os.write(fd, (key_bytes.hex() + "\n").encode("ascii"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            return key_bytes
+        except FileExistsError:
+            raw = key_path.read_text(encoding="ascii").strip().lower()
+            if SHA256_RE.fullmatch(raw):
+                return bytes.fromhex(raw)
+            return None
+    except OSError:
+        return None
+
+
+def _hmac_companion_path(cache_path: Path) -> Path:
+    return Path(str(cache_path) + ".hmac")
+
+
+def _compute_cache_hmac(raw: bytes, hmac_key: bytes) -> str:
+    return hmac.new(hmac_key, raw, hashlib.sha256).hexdigest()
+
+
+def _write_hmac_companion(cache_path: Path, digest: str) -> None:
+    hmac_path = _hmac_companion_path(cache_path)
+    temp_name: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="ascii",
+            prefix=".{}-".format(hmac_path.name),
+            suffix=".tmp",
+            dir=str(hmac_path.parent),
+            delete=False,
+        ) as stream:
+            temp_name = stream.name
+            stream.write("v1:{}\n".format(digest))
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.chmod(temp_name, 0o600)
+        except OSError:
+            pass
+        os.replace(temp_name, hmac_path)
+        temp_name = None
+    finally:
+        if temp_name:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
+
+
+def _read_hmac_companion(cache_path: Path) -> Optional[str]:
+    hmac_path = _hmac_companion_path(cache_path)
+    if not hmac_path.is_file():
+        return None
+    try:
+        text = hmac_path.read_text(encoding="ascii").strip().lower()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError("calibration cache HMAC companion is unreadable") from exc
+    if text.startswith("v1:"):
+        digest = text[3:].strip()
+    else:
+        digest = text
+    if not SHA256_RE.fullmatch(digest):
+        raise ValueError("calibration cache HMAC companion is malformed")
+    return digest
+
+
 def save_calibration(
     path: str,
     cal: CalibrationResult,
     cache_key: str,
+    *,
+    hmac_key: Optional[bytes] = None,
 ) -> None:
     """Save calibration result and trace files to a JSON cache file."""
     if str(cal.stop_reason or "").startswith("runfor_infrastructure_error"):
@@ -813,6 +926,14 @@ def save_calibration(
                 os.unlink(temp_name)
             except FileNotFoundError:
                 pass
+    if hmac_key is not None:
+        raw_written = destination.read_bytes()
+        _write_hmac_companion(destination, _compute_cache_hmac(raw_written, hmac_key))
+    else:
+        try:
+            _hmac_companion_path(destination).unlink()
+        except FileNotFoundError:
+            pass
 
 
 def load_calibration(
@@ -823,6 +944,7 @@ def load_calibration(
     expected_sha256: Optional[str] = None,
     allow_unsigned: bool = False,
     legacy_cache_key: Optional[str] = None,
+    hmac_key: Optional[bytes] = None,
 ) -> Optional[CalibrationResult]:
     """Load a cached calibration result if the current or legacy key matches.
 
@@ -843,7 +965,20 @@ def load_calibration(
     if len(raw) > MAX_CACHE_BYTES:
         raise ValueError("calibration cache exceeds size limit")
     actual_sha256 = hashlib.sha256(raw).hexdigest()
-    if expected_sha256 is None and not allow_unsigned:
+    hmac_verified = False
+    if expected_sha256 is None and hmac_key is not None:
+        stored_hmac = _read_hmac_companion(Path(path).resolve())
+        if stored_hmac is not None:
+            expected_hmac = _compute_cache_hmac(raw, hmac_key)
+            if not hmac.compare_digest(stored_hmac, expected_hmac):
+                if not allow_unsigned:
+                    raise ValueError(
+                        "calibration cache HMAC mismatch; cache file was modified or "
+                        "written under a different key"
+                    )
+            else:
+                hmac_verified = True
+    if expected_sha256 is None and not allow_unsigned and not hmac_verified:
         raise ValueError(
             "refusing unsigned calibration cache; provide its trusted SHA-256 "
             "or explicitly allow unsigned cache input"

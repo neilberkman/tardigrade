@@ -113,7 +113,12 @@ from renode_runner import (
     run_calibration,
     run_single_point,
 )
-from calibration_cache import compute_cache_key, load_calibration, save_calibration
+from calibration_cache import (
+    compute_cache_key,
+    get_local_calibration_hmac_key,
+    load_calibration,
+    save_calibration,
+)
 from fault_plan import CalibrationInputs, FaultPlan, build_fault_plan
 from fault_types import (
     EXECUTE_ONLY_FAULT_TYPES,
@@ -2191,11 +2196,17 @@ def _load_calibration_cache(args, profile, repo_root, renode_test, robot_vars, w
             profile, repo_root, renode_test, legacy_suite, variables,
             args.renode_remote_server_dir, legacy=True,
         )
+    local_hmac_key = (
+        None
+        if args.reuse_calibration_sha256
+        else get_local_calibration_hmac_key(create=False)
+    )
     calibration = load_calibration(
         args.reuse_calibration, key, work_dir,
         expected_sha256=args.reuse_calibration_sha256 or None,
         allow_unsigned=args.trust_unsigned_calibration_cache,
         legacy_cache_key=legacy_key,
+        hmac_key=local_hmac_key,
     )
     if calibration is not None:
         print("Loaded calibration from cache: {}".format(args.reuse_calibration), file=sys.stderr)
@@ -3581,7 +3592,12 @@ def _main_single() -> int:
                             file=sys.stderr,
                         )
                     if _cal_cache_path and cal is not None:
-                        save_calibration(_cal_cache_path, cal, _cal_cache_key)
+                        save_calibration(
+                            _cal_cache_path,
+                            cal,
+                            _cal_cache_key,
+                            hmac_key=get_local_calibration_hmac_key(create=True),
+                        )
                         print(
                             "Saved calibration to cache: {}".format(_cal_cache_path),
                             file=sys.stderr,
@@ -3693,7 +3709,12 @@ def _main_single() -> int:
                             file=sys.stderr,
                         )
                     if _cal_cache_path and cal is not None:
-                        save_calibration(_cal_cache_path, cal, _cal_cache_key)
+                        save_calibration(
+                            _cal_cache_path,
+                            cal,
+                            _cal_cache_key,
+                            hmac_key=get_local_calibration_hmac_key(create=True),
+                        )
                         print(
                             "Saved calibration to cache: {}".format(_cal_cache_path),
                             file=sys.stderr,
