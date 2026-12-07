@@ -127,6 +127,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public bool TraceWritePc { get; set; } = true;
         public ulong DeferredHaltCount => deferredHaltCount;
         public bool DeferredHaltPending => deferredHaltPending;
+        public bool LastOperationInterrupted => lastOperationInterrupted;
+        public bool IsOperationInterrupted => lastOperationInterrupted || (!PassthroughMode && FaultRequiresImmediateStop);
 
         public ulong TotalWordWrites { get; set; }
         public ulong FaultAtWordWrite
@@ -139,6 +141,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 {
                     cutGeneration++;
                     deferredHaltPending = false;
+                    ClearPendingCutHook();
                 }
             }
         }
@@ -317,6 +320,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 {
                     cutGeneration++;
                     deferredHaltPending = false;
+                    ClearPendingCutHook();
                 }
             }
         }
@@ -673,6 +677,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public void Detach()
         {
+            ClearPendingCutHook();
             if(targetPeripheral != null)
             {
                 UnbindTargetHooks(targetPeripheral);
@@ -692,6 +697,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             cutGeneration++;
             deferredHaltPending = false;
+            ClearPendingCutHook();
+            lastOperationInterrupted = false;
             var count = checked((int)Math.Min((long)data.Length, Size));
             WriteBackingRaw(0, data, 0, count);
             ClearUncorrectableWords();
@@ -819,8 +826,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         {
             RemoveStartHook();
             RemoveStopHook();
+            ClearPendingCutHook();
             cutGeneration++;
             deferredHaltPending = false;
+            lastOperationInterrupted = false;
             cachedSystemBus = null;
             EnsureBackingDelegates();
             SyncReadHookBinding();
@@ -868,9 +877,25 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             return OnTargetProgram(offset, preBytes, intendedBytes);
         }
 
+        public bool TryInterceptProgram(long offset, byte[] preBytes, byte[] intendedBytes,
+                                        out byte[] effectiveBytes, out bool completed)
+        {
+            effectiveBytes = OnTargetProgram(offset, preBytes, intendedBytes);
+            completed = effectiveBytes != null && !lastOperationInterrupted;
+            return completed;
+        }
+
         public byte[] InterceptErase(long offset, int length, byte[] preEraseBytes)
         {
             return OnTargetErase(offset, length, preEraseBytes);
+        }
+
+        public bool TryInterceptErase(long offset, int length, byte[] preEraseBytes,
+                                      out byte[] effectiveBytes, out bool completed)
+        {
+            effectiveBytes = OnTargetErase(offset, length, preEraseBytes);
+            completed = effectiveBytes != null && !lastOperationInterrupted;
+            return completed;
         }
 
         // -------------------------------------------------------------------
@@ -1047,6 +1072,47 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             return false;
         }
 
+        private bool OnQueryOperationInterrupted()
+        {
+            return lastOperationInterrupted || (!PassthroughMode && FaultRequiresImmediateStop);
+        }
+
+        private ValueTuple<byte[], bool> OnTargetProgramWithStatus(long offset, byte[] preBytes, byte[] intendedBytes)
+        {
+            var effective = OnTargetProgram(offset, preBytes, intendedBytes);
+            return ValueTuple.Create(effective, effective != null && !lastOperationInterrupted);
+        }
+
+        private Tuple<byte[], bool> OnTargetProgramWithStatusTuple(long offset, byte[] preBytes, byte[] intendedBytes)
+        {
+            var effective = OnTargetProgram(offset, preBytes, intendedBytes);
+            return Tuple.Create(effective, effective != null && !lastOperationInterrupted);
+        }
+
+        private ValueTuple<byte[], bool> OnTargetProgramSpanWithStatus(long offset, int width, byte[] preBytes, byte[] intendedBytes)
+        {
+            var effective = OnTargetProgramSpan(offset, width, preBytes, intendedBytes);
+            return ValueTuple.Create(effective, effective != null && !lastOperationInterrupted);
+        }
+
+        private Tuple<byte[], bool> OnTargetProgramSpanWithStatusTuple(long offset, int width, byte[] preBytes, byte[] intendedBytes)
+        {
+            var effective = OnTargetProgramSpan(offset, width, preBytes, intendedBytes);
+            return Tuple.Create(effective, effective != null && !lastOperationInterrupted);
+        }
+
+        private ValueTuple<byte[], bool> OnTargetEraseWithStatus(long offset, int spanSize, byte[] preErase)
+        {
+            var effective = OnTargetErase(offset, spanSize, preErase);
+            return ValueTuple.Create(effective, effective != null && !lastOperationInterrupted);
+        }
+
+        private Tuple<byte[], bool> OnTargetEraseWithStatusTuple(long offset, int spanSize, byte[] preErase)
+        {
+            var effective = OnTargetErase(offset, spanSize, preErase);
+            return Tuple.Create(effective, effective != null && !lastOperationInterrupted);
+        }
+
         private byte[] OnTargetProgramSpan(long offset, int width, byte[] preBytes, byte[] intendedBytes)
         {
             if(intendedBytes == null || width <= 0)
@@ -1095,6 +1161,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 return intendedBytes;
             }
+            lastOperationInterrupted = false;
             if(!ValidRange(offset, intendedBytes.Length))
             {
                 return intendedBytes;
@@ -1116,6 +1183,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(!PassthroughMode && AnyFaultFired)
             {
                 // Power has already been cut; drop all subsequent writes cleanly.
+                lastOperationInterrupted = true;
                 return null;
             }
 
@@ -1225,6 +1293,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
                     if(FaultRequiresImmediateStop)
                     {
+                        lastOperationInterrupted = true;
                         ScheduleDeferredPowerLossHalt();
                     }
                 }
@@ -1276,6 +1345,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 return MakeErasedBuffer(Math.Max(0, spanSize));
             }
+            lastOperationInterrupted = false;
             var erasePc = CurrentCpuPc();
 
             if(Wear.Enabled && !EraseFaultFired)
@@ -1291,6 +1361,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
             if(!PassthroughMode && AnyFaultFired)
             {
+                lastOperationInterrupted = true;
                 return null;
             }
 
@@ -1333,6 +1404,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 faultMemorySnapshot = BuildPatchedSnapshot(offset, postErase);
                 faultUncorrectableWords.Clear();
                 faultUncorrectableWords.AddRange(uncorrectableWords);
+                lastOperationInterrupted = true;
                 ScheduleDeferredPowerLossHalt();
                 return postErase;
             }
@@ -1349,6 +1421,69 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         // tlib-safe deferred power-loss CPU halt
         // -------------------------------------------------------------------
 
+        private void ClearPendingCutHook()
+        {
+            if(pendingCutHookCpu != null && pendingCutHook != null)
+            {
+                try
+                {
+                    pendingCutHookCpu.RemoveHook(pendingCutHookPc, pendingCutHook);
+                }
+                catch
+                {
+                    // Ignore teardown/reset races.
+                }
+            }
+            pendingCutHookCpu = null;
+            pendingCutHook = null;
+            pendingCutHookPc = 0;
+        }
+
+        private ulong NextInstructionAddress(ICPU cpu, ulong pc)
+        {
+            var alignedPc = pc & ~1UL;
+            var bus = cachedSystemBus;
+            if(bus == null && machine != null && machine.IsRegistered(this))
+            {
+                bus = machine.GetSystemBus(this);
+                cachedSystemBus = bus;
+            }
+            if(cpu is CortexM)
+            {
+                if(bus != null)
+                {
+                    try
+                    {
+                        var hw = bus.ReadWord(alignedPc, cpu);
+                        return alignedPc + (hw >= 0xE800 ? 4UL : 2UL);
+                    }
+                    catch
+                    {
+                        return alignedPc + 2UL;
+                    }
+                }
+                return alignedPc + 2UL;
+            }
+            var typeName = cpu.GetType().Name;
+            if(typeName.IndexOf("RiscV", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                if(bus != null)
+                {
+                    try
+                    {
+                        var hw = bus.ReadWord(alignedPc, cpu);
+                        return alignedPc + ((hw & 0x3) != 0x3 ? 2UL : 4UL);
+                    }
+                    catch
+                    {
+                        return alignedPc + 4UL;
+                    }
+                }
+                return alignedPc + 4UL;
+            }
+            return pc + 4UL;
+        }
+
         private void ScheduleDeferredPowerLossHalt()
         {
             if(!HaltOnCut || machine == null || deferredHaltPending)
@@ -1356,14 +1491,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 return;
             }
             var targetCpu = CutCpu;
-            if(targetCpu == null)
+            ulong activePc = 0UL;
+            ICPU activeCpu = null;
+            if(TryGetActiveCpu(out activeCpu, out activePc) && targetCpu == null)
             {
-                ICPU curCpu;
-                ulong _pc;
-                if(TryGetActiveCpu(out curCpu, out _pc))
-                {
-                    targetCpu = curCpu;
-                }
+                targetCpu = activeCpu;
             }
             if(targetCpu == null)
             {
@@ -1371,10 +1503,48 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             var expectedGen = cutGeneration;
             deferredHaltPending = true;
-            // Defer CPU halt to the next synced time-source boundary so we never
-            // mutate IsHalted synchronously inside tlib's bus-write callback.
+
+            // When executing inside a tlib bus-write callback on the CPU's own
+            // thread, install a one-shot hook at the immediately following
+            // instruction and call RequestTranslationBlockRestart() so tlib
+            // unwinds the current translation block after the cut store and
+            // halts before any post-cut guest instruction can execute.
+            var tcpu = targetCpu as TranslationCPU;
+            if(tcpu != null && tcpu.OnPossessedThread)
+            {
+                var curPc = ReferenceEquals(activeCpu, targetCpu)
+                    ? activePc
+                    : targetCpu.PC.RawValue;
+                var nextPc = NextInstructionAddress(targetCpu, curPc);
+                ClearPendingCutHook();
+                pendingCutHookCpu = tcpu;
+                pendingCutHookPc = nextPc;
+                pendingCutHook = (hookCpu, _addr) =>
+                {
+                    if(cutGeneration != expectedGen || PassthroughMode || !FaultRequiresImmediateStop)
+                    {
+                        return;
+                    }
+                    if(deferredHaltPending)
+                    {
+                        deferredHaltPending = false;
+                        deferredHaltCount++;
+                    }
+                    hookCpu.IsHalted = true;
+                };
+                tcpu.AddHook(nextPc, pendingCutHook);
+                tcpu.RequestTranslationBlockRestart(true);
+            }
+
+            // Always schedule a synced-state cleanup/fallback so the one-shot
+            // hook is removed cleanly and non-CPU or redirected cuts still halt.
             machine.LocalTimeSource.ExecuteInNearestSyncedState(_ =>
             {
+                ClearPendingCutHook();
+                if(!deferredHaltPending)
+                {
+                    return;
+                }
                 deferredHaltPending = false;
                 if(cutGeneration != expectedGen || PassthroughMode || !FaultRequiresImmediateStop)
                 {
@@ -1812,6 +1982,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             // via SyncReadHookBinding() and SyncUncorrectableHookBinding() only
             // while an active consumer or uncorrectable word exists.
 
+            // Operation interruption query hook (returns true when a halting cut fired).
+            var interruptedProp = t.GetProperty("OperationInterruptedHook", flags);
+            if(interruptedProp != null && interruptedProp.CanWrite
+               && interruptedProp.PropertyType == typeof(Func<bool>))
+            {
+                interruptedProp.SetValue(target, (Func<bool>)OnQueryOperationInterrupted, null);
+            }
+
             // Program hook property or CLR event.
             var progProp = t.GetProperty("ProgramHook", flags);
             if(progProp != null && progProp.CanWrite)
@@ -1824,12 +2002,58 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 {
                     progProp.SetValue(target, (Func<long, int, byte[], byte[], byte[]>)OnTargetProgramSpan, null);
                 }
+                else if(progProp.PropertyType == typeof(Func<long, byte[], byte[], ValueTuple<byte[], bool>>))
+                {
+                    progProp.SetValue(target, (Func<long, byte[], byte[], ValueTuple<byte[], bool>>)OnTargetProgramWithStatus, null);
+                }
+                else if(progProp.PropertyType == typeof(Func<long, byte[], byte[], Tuple<byte[], bool>>))
+                {
+                    progProp.SetValue(target, (Func<long, byte[], byte[], Tuple<byte[], bool>>)OnTargetProgramWithStatusTuple, null);
+                }
+                else if(progProp.PropertyType == typeof(Func<long, int, byte[], byte[], ValueTuple<byte[], bool>>))
+                {
+                    progProp.SetValue(target, (Func<long, int, byte[], byte[], ValueTuple<byte[], bool>>)OnTargetProgramSpanWithStatus, null);
+                }
+                else if(progProp.PropertyType == typeof(Func<long, int, byte[], byte[], Tuple<byte[], bool>>))
+                {
+                    progProp.SetValue(target, (Func<long, int, byte[], byte[], Tuple<byte[], bool>>)OnTargetProgramSpanWithStatusTuple, null);
+                }
+            }
+            var progStatusProp = t.GetProperty("ProgramWithStatusHook", flags);
+            if(progStatusProp != null && progStatusProp.CanWrite)
+            {
+                if(progStatusProp.PropertyType == typeof(Func<long, byte[], byte[], ValueTuple<byte[], bool>>))
+                {
+                    progStatusProp.SetValue(target, (Func<long, byte[], byte[], ValueTuple<byte[], bool>>)OnTargetProgramWithStatus, null);
+                }
+                else if(progStatusProp.PropertyType == typeof(Func<long, byte[], byte[], Tuple<byte[], bool>>))
+                {
+                    progStatusProp.SetValue(target, (Func<long, byte[], byte[], Tuple<byte[], bool>>)OnTargetProgramWithStatusTuple, null);
+                }
+                else if(progStatusProp.PropertyType == typeof(Func<long, int, byte[], byte[], ValueTuple<byte[], bool>>))
+                {
+                    progStatusProp.SetValue(target, (Func<long, int, byte[], byte[], ValueTuple<byte[], bool>>)OnTargetProgramSpanWithStatus, null);
+                }
+                else if(progStatusProp.PropertyType == typeof(Func<long, int, byte[], byte[], Tuple<byte[], bool>>))
+                {
+                    progStatusProp.SetValue(target, (Func<long, int, byte[], byte[], Tuple<byte[], bool>>)OnTargetProgramSpanWithStatusTuple, null);
+                }
             }
             var progSpanProp = t.GetProperty("ProgramSpanHook", flags);
-            if(progSpanProp != null && progSpanProp.CanWrite
-               && progSpanProp.PropertyType == typeof(Func<long, int, byte[], byte[], byte[]>))
+            if(progSpanProp != null && progSpanProp.CanWrite)
             {
-                progSpanProp.SetValue(target, (Func<long, int, byte[], byte[], byte[]>)OnTargetProgramSpan, null);
+                if(progSpanProp.PropertyType == typeof(Func<long, int, byte[], byte[], byte[]>))
+                {
+                    progSpanProp.SetValue(target, (Func<long, int, byte[], byte[], byte[]>)OnTargetProgramSpan, null);
+                }
+                else if(progSpanProp.PropertyType == typeof(Func<long, int, byte[], byte[], ValueTuple<byte[], bool>>))
+                {
+                    progSpanProp.SetValue(target, (Func<long, int, byte[], byte[], ValueTuple<byte[], bool>>)OnTargetProgramSpanWithStatus, null);
+                }
+                else if(progSpanProp.PropertyType == typeof(Func<long, int, byte[], byte[], Tuple<byte[], bool>>))
+                {
+                    progSpanProp.SetValue(target, (Func<long, int, byte[], byte[], Tuple<byte[], bool>>)OnTargetProgramSpanWithStatusTuple, null);
+                }
             }
             var progEvt = t.GetEvent("WordProgrammed", flags);
             if(progEvt != null && progEvt.EventHandlerType == typeof(Action<long, byte[], byte[]>))
@@ -1839,10 +2063,32 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
             // Erase hook property or CLR event.
             var eraseProp = t.GetProperty("EraseHook", flags);
-            if(eraseProp != null && eraseProp.CanWrite
-               && eraseProp.PropertyType == typeof(Func<long, int, byte[], byte[]>))
+            if(eraseProp != null && eraseProp.CanWrite)
             {
-                eraseProp.SetValue(target, (Func<long, int, byte[], byte[]>)OnTargetErase, null);
+                if(eraseProp.PropertyType == typeof(Func<long, int, byte[], byte[]>))
+                {
+                    eraseProp.SetValue(target, (Func<long, int, byte[], byte[]>)OnTargetErase, null);
+                }
+                else if(eraseProp.PropertyType == typeof(Func<long, int, byte[], ValueTuple<byte[], bool>>))
+                {
+                    eraseProp.SetValue(target, (Func<long, int, byte[], ValueTuple<byte[], bool>>)OnTargetEraseWithStatus, null);
+                }
+                else if(eraseProp.PropertyType == typeof(Func<long, int, byte[], Tuple<byte[], bool>>))
+                {
+                    eraseProp.SetValue(target, (Func<long, int, byte[], Tuple<byte[], bool>>)OnTargetEraseWithStatusTuple, null);
+                }
+            }
+            var eraseStatusProp = t.GetProperty("EraseWithStatusHook", flags);
+            if(eraseStatusProp != null && eraseStatusProp.CanWrite)
+            {
+                if(eraseStatusProp.PropertyType == typeof(Func<long, int, byte[], ValueTuple<byte[], bool>>))
+                {
+                    eraseStatusProp.SetValue(target, (Func<long, int, byte[], ValueTuple<byte[], bool>>)OnTargetEraseWithStatus, null);
+                }
+                else if(eraseStatusProp.PropertyType == typeof(Func<long, int, byte[], Tuple<byte[], bool>>))
+                {
+                    eraseStatusProp.SetValue(target, (Func<long, int, byte[], Tuple<byte[], bool>>)OnTargetEraseWithStatusTuple, null);
+                }
             }
             var eraseEvt = t.GetEvent("BlockErased", flags);
             if(eraseEvt != null && eraseEvt.EventHandlerType == typeof(Action<long, int, byte[]>))
@@ -1881,10 +2127,21 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 uncProp.SetValue(target, null, null);
             }
 
+            var interruptedProp = t.GetProperty("OperationInterruptedHook", flags);
+            if(interruptedProp != null && interruptedProp.CanWrite)
+            {
+                interruptedProp.SetValue(target, null, null);
+            }
+
             var progProp = t.GetProperty("ProgramHook", flags);
             if(progProp != null && progProp.CanWrite)
             {
                 progProp.SetValue(target, null, null);
+            }
+            var progStatusProp = t.GetProperty("ProgramWithStatusHook", flags);
+            if(progStatusProp != null && progStatusProp.CanWrite)
+            {
+                progStatusProp.SetValue(target, null, null);
             }
             var progSpanProp = t.GetProperty("ProgramSpanHook", flags);
             if(progSpanProp != null && progSpanProp.CanWrite)
@@ -1901,6 +2158,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(eraseProp != null && eraseProp.CanWrite)
             {
                 eraseProp.SetValue(target, null, null);
+            }
+            var eraseStatusProp = t.GetProperty("EraseWithStatusHook", flags);
+            if(eraseStatusProp != null && eraseStatusProp.CanWrite)
+            {
+                eraseStatusProp.SetValue(target, null, null);
             }
             var eraseEvt = t.GetEvent("BlockErased", flags);
             if(eraseEvt != null && eraseEvt.EventHandlerType == typeof(Action<long, int, byte[]>))
@@ -2130,8 +2392,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void ResetCampaignObservability()
         {
+            ClearPendingCutHook();
             cutGeneration++;
             deferredHaltPending = false;
+            lastOperationInterrupted = false;
             TotalWordWrites = 0;
             TotalPageErases = 0;
             FaultFired = false;
@@ -2452,6 +2716,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private ulong cutGeneration;
         private ulong deferredHaltCount;
         private bool deferredHaltPending;
+        private bool lastOperationInterrupted;
+        [Transient]
+        private TranslationCPU pendingCutHookCpu;
+        [Transient]
+        private CpuAddressHook pendingCutHook;
+        [Transient]
+        private ulong pendingCutHookPc;
 
         private ulong cachedStackStart;
         private ulong cachedStackEnd;

@@ -6,6 +6,7 @@ Resource          ${RENODEKEYWORDS}
 
 *** Variables ***
 ${FIXTURE_MODEL}    ${CURDIR}/fixtures/custom_memory_tracker/MinimalCustomMemory.cs
+${CTRL_FIXTURE}     ${CURDIR}/fixtures/custom_memory_tracker/ControlledCustomMemory.cs
 
 *** Test Cases ***
 Standalone Custom Memory Model Compiles And Runs Without Tardigrade Sources
@@ -218,3 +219,45 @@ CustomMemoryFaultTracker Dual Cpu Faults Reading Cpu Only
     ${nvic_match}=     Execute Command    python "t=monitor.Machine['sysbus.tracker']; c0=monitor.Machine['sysbus.cpu0']; c1=monitor.Machine['sysbus.cpu1']; n0=monitor.Machine['sysbus.nvic0']; n1=monitor.Machine['sysbus.nvic1']; print('%s|%s' % (str(t.ResolveNvicForCpu(c0) == n0).lower(), str(t.ResolveNvicForCpu(c1) == n1).lower()))"
     ${nvic_match}=     Strip String    ${nvic_match}
     Should Be Equal As Strings    ${nvic_match}    true|true
+
+CustomMemoryFaultTracker Reports Command Interruption And Halts Before Next Instruction
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/CustomMemoryFaultTracker.cs"
+    Execute Command    include "${CTRL_FIXTURE}"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescriptionFromString "cpu: CPU.CortexM @ sysbus { cpuType: \\"cortex-m0+\\"; nvic: nvic }; nvic: IRQControllers.NVIC @ sysbus 0xE000E000 { -> cpu@0 }; boot: Memory.MappedMemory @ sysbus 0x00000000 { size: 0x1000 }; customMem: Memory.ControlledCustomMemory @ sysbus 0x10100000 { size: 0x1000; eraseFill: 0xFF }; ctrl: Memory.ControlledNvmController @ sysbus 0x40010000 { memory: customMem }; tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000 { TargetPeripheral: customMem; FlashBaseAddress: 0x10100000; FlashSize: 0x1000; ProgramUnitSize: 4; EraseFill: 0xFF }; ram: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }"
+    # Guest program at 0x40 (all in ONE translation block):
+    #   0x40: ldr r0, [pc, #20]  (0x4805 -> 0x58: 0x40010000 ctrl)
+    #   0x42: ldr r1, [pc, #24]  (0x4906 -> 0x5C: 0x20000100 ram)
+    #   0x44: ldr r2, [pc, #24]  (0x4A06 -> 0x60: cmd word set per test)
+    #   0x46: str r2, [r0, #0]   (0x6002 -> CMD trigger!)
+    #   0x48: ldr r3, [r0, #12]  (0x68C3 -> read STATUS immediately after trigger!)
+    #   0x4A: str r3, [r1, #0]   (0x600B -> store STATUS into RAM[0x20000100])
+    #   0x4C: movs r4, #0x5A     (0x245A -> canary)
+    #   0x4E: str r4, [r1, #4]   (0x604C -> store canary into RAM[0x20000104])
+    #   0x50: b .                (0xE7FE)
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x00000041); code=[(0x40,0x4805),(0x42,0x4906),(0x44,0x4A06),(0x46,0x6002),(0x48,0x68C3),(0x4A,0x600B),(0x4C,0x245A),(0x4E,0x604C),(0x50,0xE7FE),(0x58,0x0000),(0x5A,0x4001),(0x5C,0x0100),(0x5E,0x2000)]; [b.WriteWord(o, v) for o,v in code]"
+    # AT1: Interrupted program (WriteFaultMode=0, FaultAtWordWrite=1) across untouched, half, programmed.
+    FOR    ${mode}    ${expected_word}    IN    untouched    AAAAAAAA    half    FFFF3344    programmed    11223344
+        Execute Command    python "b=monitor.Machine.SystemBus; t=monitor.Machine['sysbus.tracker']; ctrl=monitor.Machine['sysbus.ctrl']; c=monitor.Machine['sysbus.cpu']; b.WriteDoubleWord(0x60, 1); b.WriteDoubleWord(0x20000100, 0xDEADBEEF); b.WriteDoubleWord(0x20000104, 0xDEADBEEF); t.WriteDoubleWord(0x100, 0xAAAAAAAA); t.FaultEverFired=False; t.EraseFaultFired=False; t.TrackingStartAddress=0; t.PreserveCountersAcrossReset=False; t.MramTornWordMode='${mode}'; t.WriteFaultMode=0; t.FaultAtPageErase=0xFFFFFFFFFFFFFFFF; t.CutCpu=c; t.HaltOnCut=True; ctrl.Reset(); t.Reset(); b.WriteDoubleWord(0x40010004, 0x100); b.WriteDoubleWord(0x40010008, 0x11223344); t.FaultAtWordWrite=1; c.Reset(); c.IsHalted=False"
+        Execute Command    emulation RunFor "0.005"
+        ${prog_cut}=       Execute Command    python "b=monitor.Machine.SystemBus; t=monitor.Machine['sysbus.tracker']; ctrl=monitor.Machine['sysbus.ctrl']; c=monitor.Machine['sysbus.cpu']; m=monitor.Machine['sysbus.customMem']; print('%08X|%d|%d|%s|%08X|%08X|0x%X|%s|%s' % (int(t.ReadDoubleWord(0x100)), int(ctrl.Status), int(ctrl.DoneCount), str(m.LastCompleted).lower(), int(b.ReadDoubleWord(0x20000100)), int(b.ReadDoubleWord(0x20000104)), int(c.PC.RawValue), str(c.IsHalted).lower(), str(t.LastOperationInterrupted).lower()))"
+        ${prog_cut}=       Strip String    ${prog_cut}
+        Should Be Equal As Strings    ${prog_cut}    ${expected_word}|0|0|false|DEADBEEF|DEADBEEF|0x48|true|true
+    END
+    # AT2: Interrupted erase (FaultAtPageErase=1) across word (cmd=2), sector (cmd=3), and chip (cmd=4) erases.
+    FOR    ${cmd}    IN    2    3    4
+        Execute Command    python "b=monitor.Machine.SystemBus; t=monitor.Machine['sysbus.tracker']; ctrl=monitor.Machine['sysbus.ctrl']; c=monitor.Machine['sysbus.cpu']; b.WriteDoubleWord(0x60, ${cmd}); b.WriteDoubleWord(0x20000100, 0xDEADBEEF); b.WriteDoubleWord(0x20000104, 0xDEADBEEF); t.WriteDoubleWord(0x100, 0xAAAAAAAA); t.FaultEverFired=False; t.EraseFaultFired=False; t.TrackingStartAddress=0; t.PreserveCountersAcrossReset=False; t.MramTornWordMode='untouched'; t.WriteFaultMode=0; t.FaultAtWordWrite=0xFFFFFFFFFFFFFFFF; t.CutCpu=c; t.HaltOnCut=True; ctrl.Reset(); t.Reset(); b.WriteDoubleWord(0x40010004, 0x100); t.FaultAtPageErase=1; c.Reset(); c.IsHalted=False"
+        Execute Command    emulation RunFor "0.005"
+        ${erase_cut}=      Execute Command    python "b=monitor.Machine.SystemBus; t=monitor.Machine['sysbus.tracker']; ctrl=monitor.Machine['sysbus.ctrl']; c=monitor.Machine['sysbus.cpu']; m=monitor.Machine['sysbus.customMem']; print('%08X|%d|%d|%s|%08X|%08X|0x%X|%s|%s' % (int(t.ReadDoubleWord(0x100)), int(ctrl.Status), int(ctrl.DoneCount), str(m.LastCompleted).lower(), int(b.ReadDoubleWord(0x20000100)), int(b.ReadDoubleWord(0x20000104)), int(c.PC.RawValue), str(c.IsHalted).lower(), str(t.LastOperationInterrupted).lower()))"
+        ${erase_cut}=      Strip String    ${erase_cut}
+        Should Be Equal As Strings    ${erase_cut}    AAAAAAAA|0|0|false|DEADBEEF|DEADBEEF|0x48|true|true
+    END
+    # AT3: Non-halting corruption (WriteFaultMode=1, FaultAtWordWrite=1) stores corrupted bytes and signals completion (DONE=1).
+    Execute Command    python "b=monitor.Machine.SystemBus; t=monitor.Machine['sysbus.tracker']; ctrl=monitor.Machine['sysbus.ctrl']; c=monitor.Machine['sysbus.cpu']; b.WriteDoubleWord(0x60, 1); b.WriteDoubleWord(0x20000100, 0); b.WriteDoubleWord(0x20000104, 0); t.WriteDoubleWord(0x100, 0xAAAAAAAA); t.FaultEverFired=False; t.EraseFaultFired=False; t.TrackingStartAddress=0; t.PreserveCountersAcrossReset=False; t.WriteFaultMode=1; t.CorruptionSeed=5; t.FaultAtPageErase=0xFFFFFFFFFFFFFFFF; t.CutCpu=c; t.HaltOnCut=True; ctrl.Reset(); t.Reset(); b.WriteDoubleWord(0x40010004, 0x100); b.WriteDoubleWord(0x40010008, 0x11223344); t.FaultAtWordWrite=1; c.Reset(); c.IsHalted=False"
+    Execute Command    emulation RunFor "0.005"
+    ${corrupt_ok}=     Execute Command    python "b=monitor.Machine.SystemBus; t=monitor.Machine['sysbus.tracker']; ctrl=monitor.Machine['sysbus.ctrl']; c=monitor.Machine['sysbus.cpu']; m=monitor.Machine['sysbus.customMem']; w=int(t.ReadDoubleWord(0x100)); print('%s|%d|%d|%s|%d|%02X|%s|%s' % (str(w != 0x11223344 and w != 0xAAAAAAAA).lower(), int(ctrl.Status), int(ctrl.DoneCount), str(m.LastCompleted).lower(), int(b.ReadDoubleWord(0x20000100)), int(b.ReadDoubleWord(0x20000104)), str(c.IsHalted).lower(), str(t.LastOperationInterrupted).lower()))"
+    ${corrupt_ok}=     Strip String    ${corrupt_ok}
+    Should Be Equal As Strings    ${corrupt_ok}    true|1|1|true|1|5A|false|false
