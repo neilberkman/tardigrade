@@ -1238,7 +1238,7 @@ def _write_trigger_discovery_failure(
             "run_utc": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
             "campaign_command": " ".join(shlex.quote(a) for a in (["python3"] + sys.argv)),
             "artifacts_dir": report_artifacts_dir,
-            "workers": args.workers,
+            "workers": _resolve_effective_workers(args, profile),
         },
         **_report_provenance(profile, repo_root),
     }
@@ -1328,9 +1328,10 @@ def _write_geometry_preflight_failure(
     )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Profile-driven bootloader fault-injection audit."
+        description="Profile-driven bootloader fault-injection audit.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--profile", required=True,
@@ -1456,12 +1457,57 @@ def parse_args() -> argparse.Namespace:
     )
     class _ExplicitWorkersAction(argparse.Action):
         def __call__(self, parser_obj, namespace, values, option_string=None):
-            setattr(namespace, self.dest, values)
+            raw = str(values).strip().lower()
+            if raw in ("profile", "auto"):
+                setattr(namespace, self.dest, 1)
+                setattr(namespace, "_workers_explicit", False)
+                setattr(namespace, "_workers_sentinel", raw)
+                return
+            try:
+                parsed = int(raw, 10)
+            except ValueError:
+                parser_obj.error(
+                    "--workers must be an integer between 1 and 64, or 'profile'/'auto'"
+                )
+            setattr(namespace, self.dest, parsed)
             setattr(namespace, "_workers_explicit", True)
+            setattr(namespace, "_workers_sentinel", None)
 
     parser.add_argument(
-        "--workers", type=int, default=1, action=_ExplicitWorkersAction,
-        help="Number of parallel Renode instances (default: 1).",
+        "--workers", default=1, action=_ExplicitWorkersAction,
+        help="Number of parallel Renode instances (1-64), or 'profile'/'auto' to defer to the profile (default: 1).",
+    )
+    parser.add_argument(
+        "--torn-word-mode",
+        action="append",
+        default=[],
+        metavar="MODE[,MODE...]",
+        help=(
+            "Override the profile's torn-word mode (repeatable or comma-separated, "
+            "for example --torn-word-mode untouched or --torn-word-mode untouched,corrupted)."
+        ),
+    )
+    parser.add_argument(
+        "--shard-count",
+        type=int,
+        default=None,
+        help="Override fault_sweep.phase2_fault.state_search.shard_count.",
+    )
+    parser.add_argument(
+        "--shard-index",
+        type=int,
+        default=None,
+        help="Override fault_sweep.phase2_fault.state_search.shard_index.",
+    )
+    parser.add_argument(
+        "--replay-only",
+        action="store_true",
+        help="Override fault_sweep.phase2_fault.state_search.replay_only=true (sets samples=0).",
+    )
+    parser.add_argument(
+        "--plan-only",
+        action="store_true",
+        help="Override fault_sweep.phase2_fault.state_search.plan_only=true.",
     )
     parser.add_argument(
         "--max-batch-points",
@@ -1565,7 +1611,7 @@ def parse_args() -> argparse.Namespace:
         default="",
         help=argparse.SUPPRESS,
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     validate_report_paths(parser, args, [args.profile, args.resume_state_search, args.clause_map, args.corpus])
     if args.clause_map:
         if args.clause_map.resolve() == Path(args.output).resolve():
@@ -1579,7 +1625,17 @@ def parse_args() -> argparse.Namespace:
     if args.corpus and args.corpus.resolve() == Path(args.output).resolve():
         parser.error("--output must be distinct from --corpus")
     if args.workers < 1 or args.workers > 64:
-        parser.error("--workers must be between 1 and 64")
+        parser.error("--workers must be between 1 and 64, or 'profile'/'auto'")
+    if args.shard_count is not None and args.shard_count < 1:
+        parser.error("--shard-count must be positive")
+    if args.shard_index is not None and args.shard_index < 0:
+        parser.error("--shard-index must be non-negative")
+    if (
+        args.shard_count is not None
+        and args.shard_index is not None
+        and args.shard_index >= args.shard_count
+    ):
+        parser.error("--shard-index must be less than --shard-count")
     if args.fault_step < 1:
         parser.error("--fault-step must be at least 1")
     if args.max_batch_points < 0 or args.max_batch_points > 100000:
@@ -1606,6 +1662,145 @@ def parse_args() -> argparse.Namespace:
             "--trust-unsigned-calibration-cache requires --reuse-calibration"
         )
     return args
+
+
+def _resolve_effective_workers(
+    args: argparse.Namespace,
+    profile: ProfileConfig,
+) -> int:
+    if getattr(args, "_workers_explicit", False):
+        return max(1, int(args.workers))
+    search_cfg = profile.fault_sweep.phase2_fault.state_search
+    if search_cfg.enabled:
+        return max(1, int(getattr(search_cfg, "workers", 1) or 1))
+    fs_workers = getattr(profile.fault_sweep, "workers", None)
+    if fs_workers is not None:
+        return max(1, int(fs_workers))
+    return max(1, int(args.workers))
+
+
+def _parse_cli_torn_word_modes(raw_values: Iterable[str]) -> List[Any]:
+    from profile_loader import ProfileError
+
+    parsed: List[Any] = []
+    for entry in raw_values:
+        for token in str(entry).split(","):
+            text = token.strip()
+            if not text:
+                continue
+            if ":" in text:
+                mode_part, weight_part = text.split(":", 1)
+                mode_name = mode_part.strip()
+                try:
+                    weight = int(weight_part.strip(), 10)
+                except ValueError as exc:
+                    raise ProfileError(
+                        "--torn-word-mode weight in {!r} must be a positive integer".format(
+                            text
+                        )
+                    ) from exc
+                parsed.append({mode_name: weight})
+            else:
+                parsed.append(text)
+    if not parsed:
+        raise ProfileError("--torn-word-mode requires at least one mode name")
+    return parsed
+
+
+def _apply_cli_profile_overrides(
+    profile: ProfileConfig,
+    args: argparse.Namespace,
+    repo_root: Path,
+) -> None:
+    from profile_loader import (
+        ProfileError,
+        _is_mram_backend,
+        _parse_mram_torn_word,
+        _parse_torn_word,
+        _validate_mram_torn_word_backend,
+        _validate_torn_word_backend,
+    )
+
+    fs = profile.fault_sweep
+    raw_modes = list(getattr(args, "torn_word_mode", None) or ())
+    if raw_modes:
+        modes_spec = _parse_cli_torn_word_modes(raw_modes)
+        value_spec: Any = modes_spec[0] if (len(modes_spec) == 1 and isinstance(modes_spec[0], str)) else modes_spec
+        is_mram = _is_mram_backend(
+            profile.platform,
+            profile.flash_backend,
+            profile.extra_peripherals,
+            profile_path=profile.profile_path,
+            repo_root=repo_root,
+        )
+        if is_mram:
+            mode, choices = _parse_mram_torn_word(value_spec)
+            fs.mram_torn_word = mode
+            fs.mram_torn_word_choices = choices
+            fs.mram_torn_word_explicit = True
+            fs.torn_word_choices = ()
+            fs.torn_word_explicit = False
+            _validate_mram_torn_word_backend(
+                fs,
+                profile.platform,
+                profile.flash_backend,
+                profile.extra_peripherals,
+                profile_path=profile.profile_path,
+            )
+        else:
+            mode, choices = _parse_torn_word(value_spec)
+            fs.torn_word = mode
+            fs.torn_word_choices = choices
+            fs.torn_word_explicit = True
+            fs.mram_torn_word_choices = ()
+            fs.mram_torn_word_explicit = False
+            _validate_torn_word_backend(
+                fs,
+                profile.platform,
+                profile.flash_backend,
+                profile.extra_peripherals,
+                profile_path=profile.profile_path,
+            )
+
+    search = fs.phase2_fault.state_search
+    shard_count = getattr(args, "shard_count", None)
+    shard_index = getattr(args, "shard_index", None)
+    replay_only = bool(getattr(args, "replay_only", False))
+    plan_only = bool(getattr(args, "plan_only", False))
+    if shard_count is not None or shard_index is not None:
+        if not search.enabled:
+            raise ProfileError(
+                "--shard-count and --shard-index require "
+                "fault_sweep.phase2_fault.state_search.enabled: true"
+            )
+        new_count = int(shard_count) if shard_count is not None else int(search.shard_count)
+        new_index = int(shard_index) if shard_index is not None else int(search.shard_index)
+        if new_count < 1:
+            raise ProfileError("--shard-count must be positive")
+        if new_index < 0 or new_index >= new_count:
+            raise ProfileError(
+                "effective shard_index ({}) must be in [0, {}) for shard_count={}".format(
+                    new_index, new_count, new_count
+                )
+            )
+        search.shard_count = new_count
+        search.shard_index = new_index
+    if replay_only and plan_only:
+        raise ProfileError("--replay-only and --plan-only cannot both be enabled")
+    if replay_only:
+        if not search.enabled:
+            raise ProfileError(
+                "--replay-only requires fault_sweep.phase2_fault.state_search.enabled: true"
+            )
+        search.plan_only = False
+        search.replay_only = True
+    if plan_only:
+        if not search.enabled:
+            raise ProfileError(
+                "--plan-only requires fault_sweep.phase2_fault.state_search.enabled: true"
+            )
+        search.replay_only = False
+        search.plan_only = True
 
 
 def _resolved_image_files(profile: ProfileConfig, repo_root: Path) -> Dict[str, str]:
@@ -2366,7 +2561,7 @@ def _build_fuzz_audit_command(
         "--fault-step",
         str(args.fault_step),
         "--workers",
-        str(args.workers),
+        str(getattr(args, "_workers_sentinel", None) or args.workers),
         "--max-batch-points",
         str(args.max_batch_points),
         "--progress-stall-timeout-s",
@@ -2396,6 +2591,16 @@ def _build_fuzz_audit_command(
         cmd.extend(["--fault-end", str(args.fault_end)])
     for robot_var in args.robot_var:
         cmd.extend(["--robot-var", robot_var])
+    for mode_spec in (getattr(args, "torn_word_mode", None) or ()):
+        cmd.extend(["--torn-word-mode", str(mode_spec)])
+    if getattr(args, "shard_count", None) is not None:
+        cmd.extend(["--shard-count", str(args.shard_count)])
+    if getattr(args, "shard_index", None) is not None:
+        cmd.extend(["--shard-index", str(args.shard_index)])
+    if getattr(args, "replay_only", False):
+        cmd.append("--replay-only")
+    if getattr(args, "plan_only", False):
+        cmd.append("--plan-only")
     return cmd
 
 
@@ -2935,6 +3140,7 @@ def _main_single() -> int:
         )
         if args.target_revision is not None:
             profile._target_revision_override = args.target_revision
+        _apply_cli_profile_overrides(profile, args, repo_root)
         if args.point_budget_s is not None:
             os.environ["OTA_RENODE_POINT_TIMEOUT_S"] = str(args.point_budget_s)
         previous = _checkpoint_header(args.resume_state_search)
@@ -2957,6 +3163,7 @@ def _main_single() -> int:
             profile = profile.resolve_initial_state(matches[0])
         if args.target_revision is not None:
             profile._target_revision_override = args.target_revision
+        _apply_cli_profile_overrides(profile, args, repo_root)
         if args.strict_profile:
             _validate_profile_asset_containment(profile, repo_root)
         if previous:
@@ -3130,7 +3337,7 @@ def _main_single() -> int:
                 fault_start=args.fault_start,
                 fault_end=args.fault_end,
                 max_cuts=args.max_cuts,
-                num_workers=args.workers,
+                num_workers=_resolve_effective_workers(args, profile),
                 max_batch_points=args.max_batch_points,
                 no_trace_replay=args.no_trace_replay,
                 no_hash_bypass=args.no_hash_bypass,
@@ -3224,7 +3431,7 @@ def _main_single() -> int:
                     "run_utc": dt.datetime.now(dt.timezone.utc).replace(
                         microsecond=0
                     ).isoformat().replace("+00:00", "Z"),
-                    "workers": args.workers,
+                    "workers": _resolve_effective_workers(args, profile),
                     "not_requested_expected_points": list(
                         not_requested_expected_points
                     ),
@@ -3456,12 +3663,7 @@ def _main_single() -> int:
                         "HASH_BYPASS_ADDRS:{}".format(",".join(addr_parts))
                     )
 
-        _session_search_cfg = profile.fault_sweep.phase2_fault.state_search
-        _session_workers = (
-            args.workers
-            if getattr(args, "_workers_explicit", False) or not _session_search_cfg.enabled
-            else max(1, int(getattr(_session_search_cfg, "workers", 1) or 1))
-        )
+        _session_workers = _resolve_effective_workers(args, profile)
         _use_persistent_session = _should_reuse_single_worker_audit_session(
             profile, eval_mode, args, _session_workers
         )
@@ -3906,11 +4108,7 @@ def _main_single() -> int:
                 chain_corpus_context=chain_corpus_context,
             )
         use_calibration_traces = search_config.enabled or not args.no_trace_replay
-        effective_workers = (
-            args.workers
-            if getattr(args, "_workers_explicit", False) or not search_config.enabled
-            else max(1, int(getattr(search_config, "workers", 1) or 1))
-        )
+        effective_workers = _resolve_effective_workers(args, profile)
         _active_audit_session = None
         if _use_persistent_session and not zero_point_execute_request:
             _trace_mount_vars = []
@@ -4055,7 +4253,7 @@ def _main_single() -> int:
                     work_dir=work_dir / "terminal_error_escape",
                     renode_remote_server_dir=args.renode_remote_server_dir,
                     include_control=True,
-                    num_workers=args.workers,
+                    num_workers=_resolve_effective_workers(args, profile),
                     evaluation_mode="execute",
                     max_batch_points=args.max_batch_points,
                     trace_file=None,
@@ -4240,7 +4438,7 @@ def _main_single() -> int:
             robot_vars=robot_vars,
             work_dir=work_dir,
             renode_remote_server_dir=args.renode_remote_server_dir,
-            num_workers=args.workers,
+            num_workers=_resolve_effective_workers(args, profile),
             max_batch_points=args.max_batch_points,
             max_writes=max_writes,
             no_hash_bypass=effective_no_hash_bypass,
@@ -4338,7 +4536,7 @@ def _main_single() -> int:
                             robot_vars=robot_vars,
                             work_dir=work_dir,
                             renode_remote_server_dir=args.renode_remote_server_dir,
-                            num_workers=args.workers,
+                            num_workers=_resolve_effective_workers(args, profile),
                             keep_run_artifacts=args.keep_run_artifacts,
                             profile_initial_state_name=args.initial_state or None,
                             profile_strict=args.strict_profile,
@@ -4553,7 +4751,7 @@ def _main_single() -> int:
                 "run_utc": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
                 "campaign_command": " ".join(shlex.quote(a) for a in command_parts),
                 "artifacts_dir": report_artifacts_dir,
-                "workers": args.workers,
+                "workers": effective_workers,
                 "not_requested_expected_points": list(
                     not_requested_expected_points
                 ),

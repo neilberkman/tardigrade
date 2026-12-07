@@ -263,12 +263,12 @@ def main(argv=None):
 
         return perf_mod.main(raw_argv[1:])
 
-    parser = argparse.ArgumentParser(prog="tardigrade")
+    parser = argparse.ArgumentParser(prog="tardigrade", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
-    check = commands.add_parser("doctor", help="check the local execution environment")
+    check = commands.add_parser("doctor", help="check the local execution environment", allow_abbrev=False)
     runner = os.environ.get("RENODE_TEST", "renode-test")
     check.add_argument("--renode-test", default=runner)
-    init = commands.add_parser("init", help="derive a starter profile from build artifacts")
+    init = commands.add_parser("init", help="derive a starter profile from build artifacts", allow_abbrev=False)
     init.add_argument("--bootloader", required=True, type=Path)
     init.add_argument("--primary", required=True, type=Path)
     init.add_argument("--update", required=True, type=Path)
@@ -277,7 +277,7 @@ def main(argv=None):
     init.add_argument("--control", action="store_true", help="boot the completed profile once")
     init.add_argument("--renode-test", default=runner)
     init.add_argument("--timeout", type=int, default=300, help="control wall-clock budget in seconds")
-    audit = commands.add_parser("audit", help="run the profile-driven bootloader audit")
+    audit = commands.add_parser("audit", help="run the profile-driven bootloader audit", allow_abbrev=False)
     audit.add_argument("--profile", required=True, type=Path)
     audit.add_argument("--output", required=True, type=Path)
     audit.add_argument("--repo-root", type=Path, help="target checkout used by profile paths")
@@ -332,24 +332,24 @@ def main(argv=None):
         help="assert expect.points failures even when verdict assertion is disabled",
     )
     audit.add_argument("--timeout", type=int, default=None, help="optional wall-clock budget in seconds")
-    demo = commands.add_parser("demo", help="run the two-profile power-loss demo")
+    demo = commands.add_parser("demo", help="run the two-profile power-loss demo", allow_abbrev=False)
     demo.add_argument("--renode-test", default=runner)
     demo.add_argument("--timeout", type=int, default=600)
     demo.add_argument("--workers", type=int, default=1)
     demo.add_argument("--output-dir", type=Path, default=Path("results/demo"))
-    bisect_parser = commands.add_parser("bisect", help="find a change in a repeated point verdict")
+    bisect_parser = commands.add_parser("bisect", help="find a change in a repeated point verdict", allow_abbrev=False)
     from .verdict_bisect import add_arguments, run as run_bisect
     add_arguments(bisect_parser)
-    report = commands.add_parser("report", help="render audit JSON as HTML")
+    report = commands.add_parser("report", help="render audit JSON as HTML", allow_abbrev=False)
     report.add_argument("--input", required=True, action="append")
     report.add_argument("--output", required=True)
     report.add_argument("--clause-map", type=Path, help="replace the saved clause mapping")
-    merge = commands.add_parser("merge-state-search", help="merge recovery state search shard reports")
+    merge = commands.add_parser("merge-state-search", help="merge recovery state search shard reports", allow_abbrev=False)
     merge.add_argument("shards", nargs="+", type=Path, metavar="SHARD.json")
     merge.add_argument("--output", required=True, type=Path)
-    corpus = commands.add_parser("corpus", help="manage recovery-chain corpus files")
+    corpus = commands.add_parser("corpus", help="manage recovery-chain corpus files", allow_abbrev=False)
     corpus_commands = corpus.add_subparsers(dest="corpus_command", required=True)
-    corpus_merge = corpus_commands.add_parser("merge", help="merge shard corpus deltas")
+    corpus_merge = corpus_commands.add_parser("merge", help="merge shard corpus deltas", allow_abbrev=False)
     corpus_merge.add_argument("deltas", nargs="+", type=Path, metavar="DELTA.yaml")
     corpus_merge.add_argument(
         "--profile",
@@ -387,7 +387,7 @@ def main(argv=None):
     corpus_merge.add_argument("--summary", "--report", dest="summary", type=Path,
                               help="write the merge summary, including retired entries, as JSON")
     corpus_supersede = corpus_commands.add_parser(
-        "supersede", help="retire a protected keyed chain in favor of new keys"
+        "supersede", help="retire a protected keyed chain in favor of new keys", allow_abbrev=False
     )
     corpus_supersede.add_argument("--working", required=True, type=Path)
     corpus_supersede.add_argument("--entry", required=True)
@@ -400,7 +400,7 @@ def main(argv=None):
     corpus_supersede.add_argument("--force", action="store_true")
     corpus_supersede.add_argument("--output", type=Path)
     corpus_supersede.add_argument("--summary", "--report", dest="summary", type=Path)
-    debug = commands.add_parser("debug", help="open a failing point or state in a Renode GDB session")
+    debug = commands.add_parser("debug", help="open a failing point or state in a Renode GDB session", allow_abbrev=False)
     debug.add_argument("--report", "--input", "--sarif", dest="report", type=Path)
     debug.add_argument("--point")
     debug.add_argument("--state", help="state identity/prefix or chain corpus entry id")
@@ -418,6 +418,7 @@ def main(argv=None):
     export_repro = commands.add_parser(
         "export-repro",
         help="export a failing point or state as a standalone reproducer bundle",
+        allow_abbrev=False,
     )
     export_repro.add_argument("positional", nargs="*", help="<report> <point or state id> [output]")
     export_repro.add_argument("--report", "--input", "--sarif", dest="report", type=Path)
