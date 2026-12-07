@@ -1496,6 +1496,24 @@ def _reference_atomicity_repeat_rule(
     return max(matches, key=lambda item: len(item[0]))[1]
 
 
+def _reference_atomicity_repeat_delta_len(
+    path: str,
+    repeat_rules: Dict[str, str],
+    repeat_delta_lens: Dict[str, int],
+) -> Optional[int]:
+    matches = [
+        (prefix, rule)
+        for prefix, rule in repeat_rules.items()
+        if path == prefix or path.startswith(prefix + ".")
+    ]
+    if not matches:
+        return None
+    best_prefix, best_rule = max(matches, key=lambda item: len(item[0]))
+    if best_rule != "append_once":
+        return None
+    return repeat_delta_lens.get(best_prefix)
+
+
 def _reference_atomicity_record_state(record: Any, label: str) -> Dict[str, Any]:
     if not isinstance(record, dict):
         raise ValueError("reference_state_atomicity {} record is missing".format(label))
@@ -1622,7 +1640,13 @@ def _check_reference_atomicity_control(
             "reference_state_atomicity control must be a non-empty mapping"
         )
     unknown = sorted(
-        set(raw_control) - {"baseline", "clean_state", "fault_site"}
+        set(raw_control) - {
+            "baseline",
+            "clean_state",
+            "fault_site",
+            "require_initial_cycle_change",
+            "cycle_states",
+        }
     )
     if unknown:
         raise ValueError(
@@ -1630,6 +1654,78 @@ def _check_reference_atomicity_control(
                 ", ".join(unknown)
             )
         )
+    req_initial = raw_control.get("require_initial_cycle_change")
+    if req_initial is not None and not isinstance(req_initial, bool):
+        raise ValueError(
+            "reference_state_atomicity control require_initial_cycle_change "
+            "must be boolean"
+        )
+    raw_cycle_states = raw_control.get("cycle_states")
+    parsed_cycle_states: List[Tuple[int, Dict[str, Any]]] = []
+    if raw_cycle_states is not None:
+        if not isinstance(raw_cycle_states, list) or not raw_cycle_states:
+            raise ValueError(
+                "reference_state_atomicity control cycle_states must be a "
+                "non-empty list"
+            )
+        seen_cycle_indices = set()
+        for index, item in enumerate(raw_cycle_states):
+            if not isinstance(item, dict) or set(item) != {"cycle", "state"}:
+                raise ValueError(
+                    "reference_state_atomicity control cycle_states[{}] "
+                    "requires cycle and state".format(index)
+                )
+            cyc_idx = item.get("cycle")
+            expected = item.get("state")
+            if (
+                isinstance(cyc_idx, bool)
+                or not isinstance(cyc_idx, int)
+                or cyc_idx < 0
+                or not isinstance(expected, dict)
+            ):
+                raise ValueError(
+                    "reference_state_atomicity control cycle_states[{}] "
+                    "requires a non-negative integer cycle and state mapping".format(
+                        index
+                    )
+                )
+            if cyc_idx in seen_cycle_indices:
+                raise ValueError(
+                    "reference_state_atomicity control cycle_states repeats "
+                    "cycle {}".format(cyc_idx)
+                )
+            seen_cycle_indices.add(cyc_idx)
+            if not _reference_atomicity_flatten(expected):
+                raise ValueError(
+                    "reference_state_atomicity control cycle_states[{}] must "
+                    "declare at least one state leaf".format(index)
+                )
+            parsed_cycle_states.append((cyc_idx, expected))
+    if is_control and parsed_cycle_states:
+        cycles = (
+            boot_cycles if boot_cycles is not None else result_dict.get("boot_cycles")
+        )
+        if not isinstance(cycles, list):
+            raise ValueError(
+                "reference_state_atomicity control cycle_states requires "
+                "control boot_cycles"
+            )
+        for index, (cyc_idx, expected) in enumerate(parsed_cycle_states):
+            if cyc_idx >= len(cycles):
+                raise ValueError(
+                    "reference_state_atomicity control cycle_states[{}] "
+                    "references missing control boot cycle {} (only {} recorded)".format(
+                        index, cyc_idx, len(cycles)
+                    )
+                )
+            actual_cycle = _reference_atomicity_record_state(
+                cycles[cyc_idx], "control boot cycle {}".format(cyc_idx)
+            )
+            _reference_atomicity_compare_declared_state(
+                actual_cycle,
+                expected,
+                "cycle_states[{}] (cycle {})".format(index, cyc_idx),
+            )
     sequence = result_dict.get("update_sequence")
     records = sequence.get("phase_records") if isinstance(sequence, dict) else None
 
@@ -2187,11 +2283,52 @@ def check_reference_state_atomicity(
     if not isinstance(raw_repeat, dict):
         raise ValueError("reference_state_atomicity repeat must be a mapping")
     repeat_rules: Dict[str, str] = {}
+    repeat_delta_lens: Dict[str, int] = {}
     for raw_path, raw_rule in raw_repeat.items():
         path = str(raw_path).strip()
-        rule = str(raw_rule).strip().lower()
         if not path:
             raise ValueError("reference_state_atomicity repeat paths must be non-empty")
+        delta_len_val: Optional[int] = None
+        if isinstance(raw_rule, str):
+            rule = raw_rule.strip().lower()
+        elif isinstance(raw_rule, dict):
+            unknown_repeat = sorted(
+                set(raw_rule) - {"mode", "delta_len", "expected_delta_len"}
+            )
+            if unknown_repeat:
+                raise ValueError(
+                    "reference_state_atomicity repeat path {!r} has unknown field(s): {}".format(
+                        path, ", ".join(unknown_repeat)
+                    )
+                )
+            raw_mode = raw_rule.get("mode")
+            rule = raw_mode.strip().lower() if isinstance(raw_mode, str) else ""
+            parsed_lens: List[int] = []
+            for key_name in ("delta_len", "expected_delta_len"):
+                if key_name in raw_rule and raw_rule[key_name] is not None:
+                    val = raw_rule[key_name]
+                    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                        raise ValueError(
+                            "reference_state_atomicity repeat path {!r} {} must be "
+                            "a positive integer".format(path, key_name)
+                        )
+                    parsed_lens.append(val)
+            if len(parsed_lens) == 2 and parsed_lens[0] != parsed_lens[1]:
+                raise ValueError(
+                    "reference_state_atomicity repeat path {!r} delta_len ({}) and "
+                    "expected_delta_len ({}) disagree".format(
+                        path, parsed_lens[0], parsed_lens[1]
+                    )
+                )
+            if parsed_lens:
+                if rule != "append_once":
+                    raise ValueError(
+                        "reference_state_atomicity repeat path {!r} delta_len is "
+                        "only valid for append_once".format(path)
+                    )
+                delta_len_val = parsed_lens[0]
+        else:
+            rule = ""
         if rule not in {"exact", "append_only", "append_once", "any"}:
             raise ValueError(
                 "reference_state_atomicity repeat path {!r} has unknown rule {!r}".format(
@@ -2199,6 +2336,8 @@ def check_reference_state_atomicity(
                 )
             )
         repeat_rules[path] = rule
+        if delta_len_val is not None:
+            repeat_delta_lens[path] = delta_len_val
     raw_first_boot_fault = raw_config.get("first_boot_fault")
     skip_fault_cycle_untouched = False
     fault_record_paths: List[str] = []
@@ -2439,23 +2578,41 @@ def check_reference_state_atomicity(
                 "does not extend the before value".format(path)
             )
         appended = after_value[len(before_value):]
-        if not appended or len(appended) % 2:
+        cycle_divisor = (
+            len(outcome_cycles)
+            if (is_control and isinstance(outcome_cycles, list) and len(outcome_cycles) >= 2)
+            else 2
+        )
+        if not appended or len(appended) % cycle_divisor:
             raise ValueError(
                 "reference_state_atomicity append_once path {!r} must append "
-                "the same non-empty delta in two control cycles".format(path)
+                "the same non-empty delta across {} control cycles".format(
+                    path, cycle_divisor
+                )
             )
-        midpoint = len(appended) // 2
-        delta = appended[:midpoint]
-        if appended[midpoint:] != delta:
+        step = len(appended) // cycle_divisor
+        delta = appended[:step]
+        for chunk_idx in range(1, cycle_divisor):
+            if appended[chunk_idx * step:(chunk_idx + 1) * step] != delta:
+                raise ValueError(
+                    "reference_state_atomicity append_once path {!r} must append "
+                    "the same delta in every control cycle".format(path)
+                )
+        expected_delta_len = _reference_atomicity_repeat_delta_len(
+            path, repeat_rules, repeat_delta_lens
+        )
+        if expected_delta_len is not None and len(delta) != expected_delta_len:
             raise ValueError(
-                "reference_state_atomicity append_once path {!r} must append "
-                "the same delta in both control cycles".format(path)
+                "reference_state_atomicity append_once path {!r} expected "
+                "per-cycle delta length {}, observed {} ({!r})".format(
+                    path, expected_delta_len, len(delta), delta
+                )
             )
         append_once_specs[path] = {
             "before": before_value,
             "delta": delta,
             "once": before_value + delta,
-            "twice": after_value,
+            "twice": before_value + delta + delta,
         }
     for path in fault_record_paths:
         if path not in tracked_paths:
@@ -2600,6 +2757,24 @@ def check_reference_state_atomicity(
                                     non_append_changed_phases.items()
                                 )
                             ),
+                        )
+                    )
+                raw_ctrl_cfg = raw_config.get("control")
+                require_initial_change = bool(
+                    isinstance(raw_ctrl_cfg, dict)
+                    and raw_ctrl_cfg.get("require_initial_cycle_change") is True
+                )
+                if (
+                    require_initial_change
+                    and non_append_changed_phases
+                    and set(non_append_changed_phases.values()) == {"before"}
+                ):
+                    raise ValueError(
+                        "reference_state_atomicity {} left changed path(s) at "
+                        "before ({}); control.require_initial_cycle_change "
+                        "requires completed operation on earlier control cycles".format(
+                            cycle_label,
+                            ", ".join(sorted(non_append_changed_phases)),
                         )
                     )
         return

@@ -2807,3 +2807,116 @@ def test_append_once_unreadable_cut_with_valid_repeat_fails_only_cut() -> None:
     ])
     assert [item.invariant_name for item in known_one] == ["repeat_applied"]
     assert known_one[0].details["after_repeat"][0]["expected"] == ["hdr", "a", "b", "b"]
+
+
+def test_control_require_initial_cycle_change_and_cycle_states_reject_missed_cycle0() -> None:
+    before = {"device": {"serial": "OLD-1", "token": "AAA"}, "untouched": 7}
+    after = {"device": {"serial": "NEW-2", "token": "BBB"}, "untouched": 7}
+
+    strict_cfg = {
+        "must_change": ["device.serial", "device.token"],
+        "control": {"require_initial_cycle_change": True},
+    }
+    _parse_invariant_config({"reference_state_atomicity": strict_cfg})
+
+    # Cycle 0 matching before and cycle 1 matching after fails closed.
+    with pytest.raises(ValueError, match="require_initial_cycle_change"):
+        _check_control_cycles(
+            before,
+            [
+                {"cycle": 0, "boot_outcome": "success", "semantic_state": before},
+                {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+            ],
+            strict_cfg,
+        )
+
+    # Cycle 0 already matching after passes.
+    _check_control_cycles(
+        before,
+        [
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": after},
+            {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+        ],
+        strict_cfg,
+    )
+
+    # control.cycle_states asserts explicit expected values on specific control cycles.
+    cycle_state_cfg = {
+        "must_change": ["device.serial", "device.token"],
+        "control": {
+            "cycle_states": [
+                {"cycle": 0, "state": {"device": {"serial": "NEW-2"}}},
+            ],
+        },
+    }
+    _parse_invariant_config({"reference_state_atomicity": cycle_state_cfg})
+    with pytest.raises(ValueError, match=r"cycle_states\[0\] \(cycle 0\)"):
+        _check_control_cycles(
+            before,
+            [
+                {"cycle": 0, "boot_outcome": "success", "semantic_state": before},
+                {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+            ],
+            cycle_state_cfg,
+        )
+    _check_control_cycles(
+        before,
+        [
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": after},
+            {"cycle": 1, "boot_outcome": "success", "semantic_state": after},
+        ],
+        cycle_state_cfg,
+    )
+
+
+def test_append_once_delta_len_rejects_doubled_control_delta() -> None:
+    before = {"queue": {"items": ["hdr", "a"]}}
+    cfg = {"repeat": {"queue.items": {"mode": "append_once", "delta_len": 1}}}
+    _parse_invariant_config({"reference_state_atomicity": cfg})
+
+    # Doubled per-cycle delta (2 elements per cycle) fails closed.
+    with pytest.raises(ValueError, match="expected per-cycle delta length 1, observed 2"):
+        _check_control_cycles(
+            before,
+            [
+                {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": ["hdr", "a", "b", "b"]}}},
+                {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": ["hdr", "a", "b", "b", "b", "b"]}}},
+            ],
+            cfg,
+        )
+
+    # Single element per cycle passes.
+    _check_control_cycles(
+        before,
+        [
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": ["hdr", "a", "b"]}}},
+            {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": ["hdr", "a", "b", "b"]}}},
+        ],
+        cfg,
+    )
+
+    # expected_delta_len alias and validation errors in profile_loader.
+    _parse_invariant_config({
+        "reference_state_atomicity": {
+            "repeat": {"queue.items": {"mode": "append_once", "expected_delta_len": 1}},
+        }
+    })
+    with pytest.raises(ProfileError, match="only valid for append_once"):
+        _parse_invariant_config({
+            "reference_state_atomicity": {
+                "repeat": {"queue.items": {"mode": "append_only", "delta_len": 1}},
+            }
+        })
+    with pytest.raises(ProfileError, match="expected positive integer"):
+        _parse_invariant_config({
+            "reference_state_atomicity": {
+                "repeat": {"queue.items": {"mode": "append_once", "delta_len": 0}},
+            }
+        })
+    with pytest.raises(ProfileError, match="expected boolean"):
+        _parse_invariant_config({
+            "reference_state_atomicity": {
+                "control": {"require_initial_cycle_change": "yes"},
+            }
+        })
+

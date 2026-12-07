@@ -12660,17 +12660,72 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
     repeat = raw.get("repeat", {})
     if not isinstance(repeat, dict):
         raise ProfileError("{}.repeat: expected mapping".format(context))
+    repeat_modes: Dict[str, str] = {}
     for path, rule in repeat.items():
         if not isinstance(path, str) or not path.strip():
             raise ProfileError("{}.repeat: paths must be non-empty strings".format(context))
-        if not isinstance(rule, str) or rule.strip().lower() not in {
-            "exact", "append_only", "append_once", "any",
-        }:
+        if isinstance(rule, str):
+            mode = rule.strip().lower()
+            if mode not in {"exact", "append_only", "append_once", "any"}:
+                raise ProfileError(
+                    "{}.repeat.{}: expected exact, append_only, append_once, or any".format(
+                        context, path
+                    )
+                )
+        elif isinstance(rule, dict):
+            unknown_repeat_keys = sorted(
+                set(rule) - {"mode", "delta_len", "expected_delta_len"}
+            )
+            if unknown_repeat_keys:
+                raise ProfileError(
+                    "{}.repeat.{}: unknown field(s): {}".format(
+                        context, path, ", ".join(unknown_repeat_keys)
+                    )
+                )
+            raw_mode = rule.get("mode")
+            if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in {
+                "exact", "append_only", "append_once", "any",
+            }:
+                raise ProfileError(
+                    "{}.repeat.{}.mode: expected exact, append_only, append_once, or any".format(
+                        context, path
+                    )
+                )
+            mode = raw_mode.strip().lower()
+            has_delta_len = "delta_len" in rule and rule["delta_len"] is not None
+            has_expected_len = (
+                "expected_delta_len" in rule and rule["expected_delta_len"] is not None
+            )
+            if (has_delta_len or has_expected_len) and mode != "append_once":
+                raise ProfileError(
+                    "{}.repeat.{}: delta_len is only valid for append_once".format(
+                        context, path
+                    )
+                )
+            parsed_lens = []
+            for key_name in ("delta_len", "expected_delta_len"):
+                if key_name in rule and rule[key_name] is not None:
+                    val = rule[key_name]
+                    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                        raise ProfileError(
+                            "{}.repeat.{}.{}: expected positive integer".format(
+                                context, path, key_name
+                            )
+                        )
+                    parsed_lens.append(val)
+            if len(parsed_lens) == 2 and parsed_lens[0] != parsed_lens[1]:
+                raise ProfileError(
+                    "{}.repeat.{}: delta_len ({}) and expected_delta_len ({}) disagree".format(
+                        context, path, parsed_lens[0], parsed_lens[1]
+                    )
+                )
+        else:
             raise ProfileError(
-                "{}.repeat.{}: expected exact, append_only, append_once, or any".format(
+                "{}.repeat.{}: expected exact, append_only, append_once, any, or mapping".format(
                     context, path
                 )
             )
+        repeat_modes[path.strip()] = mode
     first_boot_fault = raw.get("first_boot_fault")
     if first_boot_fault is not None:
         first_context = context + ".first_boot_fault"
@@ -12736,13 +12791,60 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
         control_context = context + ".control"
         if not isinstance(control, dict) or not control:
             raise ProfileError("{}: expected non-empty mapping".format(control_context))
-        unknown = sorted(set(control) - {"baseline", "clean_state", "fault_site"})
+        unknown = sorted(
+            set(control) - {
+                "baseline",
+                "clean_state",
+                "fault_site",
+                "require_initial_cycle_change",
+                "cycle_states",
+            }
+        )
         if unknown:
             raise ProfileError(
                 "{}: unknown field(s): {}".format(
                     control_context, ", ".join(unknown)
                 )
             )
+        req_initial = control.get("require_initial_cycle_change")
+        if req_initial is not None and not isinstance(req_initial, bool):
+            raise ProfileError(
+                "{}.require_initial_cycle_change: expected boolean".format(
+                    control_context
+                )
+            )
+        cycle_states = control.get("cycle_states")
+        if cycle_states is not None:
+            if not isinstance(cycle_states, list) or not cycle_states:
+                raise ProfileError(
+                    "{}.cycle_states: expected non-empty list".format(control_context)
+                )
+            seen_cycles = set()
+            for index, item in enumerate(cycle_states):
+                cs_context = "{}.cycle_states[{}]".format(control_context, index)
+                if not isinstance(item, dict) or set(item) != {"cycle", "state"}:
+                    raise ProfileError(
+                        "{}: expected exactly cycle and state".format(cs_context)
+                    )
+                cyc_val = item.get("cycle")
+                if isinstance(cyc_val, bool) or not isinstance(cyc_val, int) or cyc_val < 0:
+                    raise ProfileError(
+                        "{}.cycle: expected non-negative integer".format(cs_context)
+                    )
+                if cyc_val in seen_cycles:
+                    raise ProfileError(
+                        "{}.cycle: duplicate cycle {}".format(cs_context, cyc_val)
+                    )
+                seen_cycles.add(cyc_val)
+                if (
+                    not isinstance(item.get("state"), dict)
+                    or not _reference_atomicity_mapping_has_leaf(item["state"])
+                ):
+                    raise ProfileError(
+                        "{}.state: expected mapping with at least one leaf".format(
+                            cs_context
+                        )
+                    )
         baseline = control.get("baseline")
         if baseline is not None:
             baselines = baseline if isinstance(baseline, list) else [baseline]
@@ -12963,12 +13065,11 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                 )
             )
         repeat_matches = [
-            (prefix.strip(), str(rule).strip().lower())
-            for prefix, rule in repeat.items()
-            if isinstance(prefix, str)
-            and (
-                normalized_check == prefix.strip()
-                or normalized_check.startswith(prefix.strip() + ".")
+            (prefix, mode)
+            for prefix, mode in repeat_modes.items()
+            if (
+                normalized_check == prefix
+                or normalized_check.startswith(prefix + ".")
             )
         ]
         if repeat_matches and max(
