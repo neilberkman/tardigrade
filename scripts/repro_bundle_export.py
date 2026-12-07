@@ -405,8 +405,9 @@ def stage_runtime_sources(
                 )
                 for included, relative in includes
             )
+        search_roots = [source.parent] + [r for r in roots if r != source.parent]
         for name in imports:
-            pending.extend(_runtime_module_files(name, roots))
+            pending.extend(_runtime_module_files(name, search_roots))
 
     return ["hooks/" + relative for relative in sorted(destinations)]
 

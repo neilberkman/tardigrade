@@ -4401,6 +4401,226 @@ _ALL_INVARIANTS: List[InvariantFn] = [
 ]
 
 
+def _stimulus_status_is_incomplete(
+    status: Any,
+    *,
+    require_stimulus_present: bool = False,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(status, dict):
+        if require_stimulus_present:
+            return {
+                "reason": "missing_stimulus_status",
+                "expected": 0,
+                "completed": 0,
+                "pending": 0,
+                "rejected": 0,
+                "cancelled": 0,
+                "errors": [],
+            }
+        return None
+    expected = int(status.get("expected", 0) or 0)
+    completed = int(status.get("completed", 0) or 0)
+    pending = int(status.get("pending", 0) or 0)
+    rejected = int(status.get("rejected", 0) or 0)
+    cancelled = int(status.get("cancelled", 0) or 0)
+    failed = bool(status.get("failed", False))
+    all_completed = status.get("all_completed")
+    if expected <= 0:
+        if require_stimulus_present:
+            return {
+                "reason": "no_stimulus_queued",
+                "expected": 0,
+                "completed": 0,
+                "pending": 0,
+                "rejected": 0,
+                "cancelled": 0,
+                "errors": list(status.get("errors") or ()),
+            }
+        return None
+    if (
+        failed
+        or pending > 0
+        or rejected > 0
+        or cancelled > 0
+        or all_completed is False
+        or completed < expected
+    ):
+        reason = (
+            "response_rejected"
+            if rejected > 0
+            else "stimulus_cancelled"
+            if cancelled > 0
+            else "stimulus_pending"
+        )
+        return {
+            "reason": reason,
+            "expected": expected,
+            "completed": completed,
+            "pending": pending,
+            "rejected": rejected,
+            "cancelled": cancelled,
+            "errors": list(status.get("errors") or ()),
+            "exchanges": list(status.get("exchanges") or ()),
+        }
+    return None
+
+
+def check_stimulus_completion(
+    result: FaultResult,
+    *,
+    result_dict: Optional[Dict[str, Any]] = None,
+    boot_cycles: Optional[List[Dict[str, Any]]] = None,
+    invariant_config: Optional[Dict[str, Any]] = None,
+    **_kwargs: Any,
+) -> None:
+    """Verify expected host stimulus exchanges completed cleanly.
+
+    Fails closed on clean setup phases and control boots, and emits a
+    structured finding (``finding_code="stimulus_incomplete"``) on judged
+    faulted recovery boots when expected exchanges do not complete.
+    """
+    cfg = (
+        (invariant_config or {}).get("stimulus_completion")
+        if isinstance(invariant_config, dict)
+        else None
+    )
+    if not isinstance(cfg, dict):
+        cfg = {}
+    require_on_control = bool(cfg.get("require_on_control", True))
+    require_on_clean_phases = bool(cfg.get("require_on_clean_phases", True))
+    require_on_faulted = bool(cfg.get("require_on_faulted", True))
+    require_present = bool(cfg.get("require_stimulus_present", False))
+
+    row = result_dict if isinstance(result_dict, dict) else {}
+    cycles = (
+        list(boot_cycles)
+        if isinstance(boot_cycles, list)
+        else (
+            list(row.get("boot_cycles"))
+            if isinstance(row.get("boot_cycles"), list)
+            else []
+        )
+    )
+
+    # 1. Check preceding clean update_sequence phases first (fail closed).
+    sequence = row.get("update_sequence")
+    phase_records = (
+        sequence.get("phase_records")
+        if isinstance(sequence, dict) and isinstance(sequence.get("phase_records"), list)
+        else []
+    )
+    if require_on_clean_phases:
+        for p_idx, prec in enumerate(phase_records):
+            if not isinstance(prec, dict) or prec.get("fault_injection") is not False:
+                continue
+            pname = str(prec.get("phase_name") or "phase_{}".format(p_idx))
+            phase_status = prec.get("stimulus_status")
+            issue = _stimulus_status_is_incomplete(
+                phase_status, require_stimulus_present=require_present
+            )
+            if issue is not None:
+                raise InvariantViolation(
+                    "stimulus_completion",
+                    "clean update_sequence phase '{}' failed stimulus completion "
+                    "({}: completed {}/{}, pending={}, rejected={}, cancelled={})".format(
+                        pname,
+                        issue["reason"],
+                        issue["completed"],
+                        issue["expected"],
+                        issue["pending"],
+                        issue["rejected"],
+                        issue["cancelled"],
+                    ),
+                    result,
+                    details={
+                        "finding_code": "stimulus_incomplete_clean_phase",
+                        "scope": "clean_phase",
+                        "phase_name": pname,
+                        **issue,
+                    },
+                )
+
+    is_control = bool(result.is_control or row.get("is_control", False))
+    if is_control and not require_on_control:
+        return
+    if not is_control and not require_on_faulted:
+        return
+
+    finding_code = (
+        "stimulus_incomplete_control" if is_control else "stimulus_incomplete"
+    )
+    scope = "control" if is_control else "faulted"
+
+    # 2. Check per-cycle stimulus status when boot_cycles are recorded.
+    checked_any_cycle = False
+    for idx, cycle in enumerate(cycles):
+        if not isinstance(cycle, dict):
+            continue
+        outcome = str(cycle.get("boot_outcome") or "").strip().lower()
+        if outcome in ("skipped", "unreached"):
+            continue
+        cyc_status = cycle.get("stimulus_status")
+        if cyc_status is None:
+            continue
+        checked_any_cycle = True
+        issue = _stimulus_status_is_incomplete(
+            cyc_status, require_stimulus_present=require_present
+        )
+        if issue is not None:
+            cyc_num = int(cycle.get("cycle", idx))
+            raise InvariantViolation(
+                "stimulus_completion",
+                "{} boot cycle {} failed stimulus completion "
+                "({}: completed {}/{}, pending={}, rejected={}, cancelled={})".format(
+                    scope,
+                    cyc_num,
+                    issue["reason"],
+                    issue["completed"],
+                    issue["expected"],
+                    issue["pending"],
+                    issue["rejected"],
+                    issue["cancelled"],
+                ),
+                result,
+                details={
+                    "finding_code": finding_code,
+                    "scope": scope,
+                    "cycle": cyc_num,
+                    "boot_outcome": outcome or str(result.boot_outcome),
+                    **issue,
+                },
+            )
+
+    # 3. Check top-level stimulus_status (single-cycle or aggregate summary).
+    top_status = row.get("stimulus_status")
+    if top_status is not None or (not checked_any_cycle and require_present):
+        issue = _stimulus_status_is_incomplete(
+            top_status,
+            require_stimulus_present=(require_present and not checked_any_cycle),
+        )
+        if issue is not None:
+            raise InvariantViolation(
+                "stimulus_completion",
+                "{} boot failed stimulus completion "
+                "({}: completed {}/{}, pending={}, rejected={}, cancelled={})".format(
+                    scope,
+                    issue["reason"],
+                    issue["completed"],
+                    issue["expected"],
+                    issue["pending"],
+                    issue["rejected"],
+                    issue["cancelled"],
+                ),
+                result,
+                details={
+                    "finding_code": finding_code,
+                    "scope": scope,
+                    "boot_outcome": str(result.boot_outcome),
+                    **issue,
+                },
+            )
+
+
 def check_zephyr_fcb_durability(result: FaultResult, **kwargs: Any) -> None:
     """Delegate to the Zephyr FCB / settings-on-FCB durability oracle."""
     from zephyr_fcb_oracle import (
@@ -4426,6 +4646,7 @@ _INVARIANT_REGISTRY: Dict[str, InvariantFn] = {
     "boot_target_matches_metadata": check_boot_target_matches_metadata,
     "last_known_good_preserved": check_last_known_good_preserved,
     "atomic_state_groups": check_atomic_state_groups,
+    "stimulus_completion": check_stimulus_completion,
     "reference_state_atomicity": check_reference_state_atomicity,
     "monotonic_state_fields": check_monotonic_state_fields,
     "state_relations": check_state_relations,

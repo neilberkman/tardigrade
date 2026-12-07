@@ -2516,7 +2516,10 @@ class ComponentConfig:
                 else getattr(parent, "driver_functions", ())
             ),
             setup_args=parent.setup_args,
+            setup_phases=list(getattr(parent, "setup_phases", ()) or ()),
+            setup_on_recovery=bool(getattr(parent, "setup_on_recovery", True)),
             stimulus_frames=parent.stimulus_frames,
+            stimulus_config=dict(getattr(parent, "stimulus_config", None) or {}),
             bundle_support_files=parent.bundle_support_files,
             machine_properties=dict(getattr(parent, "machine_properties", None) or {}),
         )
@@ -3815,6 +3818,8 @@ class UpdatePhase:
         "images",
         "start_images",
         "setup_script",
+        "setup_phases",
+        "setup_on_recovery",
         "setup_args",
         "stimulus_frames",
         "pre_boot_state",
@@ -3837,6 +3842,8 @@ class UpdatePhase:
         images: Optional[Dict[str, str]] = None,
         start_images: Optional[Dict[str, str]] = None,
         setup_script: Optional[str] = None,
+        setup_phases: Optional[Sequence[str]] = None,
+        setup_on_recovery: bool = True,
         setup_args: Optional[Dict[str, Any]] = None,
         stimulus_frames: Optional[List[Dict[str, Any]]] = None,
         pre_boot_state: Optional[List["PreBootWrite"]] = None,
@@ -3854,6 +3861,10 @@ class UpdatePhase:
         self.images = images or {}
         self.start_images = start_images or {}
         self.setup_script = str(setup_script).strip() if setup_script else None
+        self.setup_phases: Tuple[str, ...] = tuple(
+            str(p).strip() for p in (setup_phases or ()) if str(p).strip()
+        )
+        self.setup_on_recovery: bool = bool(setup_on_recovery)
         self.setup_args = dict(setup_args or {})
         self.stimulus_frames = [dict(item) for item in (stimulus_frames or [])]
         self.pre_boot_state = pre_boot_state or []
@@ -4662,7 +4673,10 @@ class ProfileConfig:
         bootloader_algorithm: Optional[str] = None,
         driver_functions: Optional[List[str]] = None,
         setup_args: Optional[Dict[str, Any]] = None,
+        setup_phases: Optional[Sequence[str]] = None,
+        setup_on_recovery: bool = True,
         stimulus_frames: Optional[List[Dict[str, Any]]] = None,
+        stimulus_config: Optional[Dict[str, Any]] = None,
         bundle_support_files: Optional[List[str]] = None,
         machine_properties: Optional[Dict[str, Dict[str, Any]]] = None,
 
@@ -4687,10 +4701,15 @@ class ProfileConfig:
         self.images = images
         self.pre_boot_state = pre_boot_state
         self.setup_script = setup_script
+        self.setup_phases: Tuple[str, ...] = tuple(
+            str(p).strip() for p in (setup_phases or ()) if str(p).strip()
+        )
+        self.setup_on_recovery: bool = bool(setup_on_recovery)
         self.setup_args: Dict[str, Any] = dict(setup_args or {})
         self.stimulus_frames: List[Dict[str, Any]] = [
             dict(item) for item in (stimulus_frames or [])
         ]
+        self.stimulus_config: Dict[str, Any] = dict(stimulus_config or {})
         self.bundle_support_files: List[str] = list(bundle_support_files or [])
         self.machine_properties: Dict[str, Dict[str, Any]] = {
             str(periph): dict(props)
@@ -4962,7 +4981,10 @@ class ProfileConfig:
             ownership_manifest_complete=self.ownership_manifest_complete,
             driver_functions=list(getattr(self, "driver_functions", ()) or ()),
             setup_args=self.setup_args,
+            setup_phases=list(self.setup_phases),
+            setup_on_recovery=bool(self.setup_on_recovery),
             stimulus_frames=self.stimulus_frames,
+            stimulus_config=dict(self.stimulus_config),
             bundle_support_files=self.bundle_support_files,
             machine_properties=self.machine_properties,
 
@@ -5534,6 +5556,10 @@ class ProfileConfig:
                         self.resolve_path(repo_root, phase.setup_script)
                         if phase.setup_script
                         else ""
+                    ),
+                    "setup_phases": list(getattr(phase, "setup_phases", ()) or ()),
+                    "setup_on_recovery": bool(
+                        getattr(phase, "setup_on_recovery", True)
                     ),
                     "setup_args": {
                         **self.setup_args,
@@ -6240,10 +6266,19 @@ class ProfileConfig:
             vars_list.append("UPDATE_SEQUENCE_FILE:{}".format(update_sequence_file))
 
         # Setup script.
+        vars_list.append(
+            "PROFILE_REPO_ROOT:{}".format(str(Path(repo_root).resolve()))
+        )
         if self.setup_script:
             vars_list.append(
                 "SETUP_SCRIPT:{}".format(self.resolve_path(repo_root, self.setup_script))
             )
+        if self.setup_phases:
+            vars_list.append("SETUP_PHASES:{}".format(",".join(self.setup_phases)))
+        if not self.setup_on_recovery:
+            vars_list.append("SETUP_ON_RECOVERY:false")
+        if bool((self.stimulus_config or {}).get("require_completion", False)):
+            vars_list.append("STIMULUS_REQUIRE_COMPLETION:true")
         if self.setup_args:
             vars_list.append(
                 "SETUP_ARGS_B64:{}".format(
@@ -12380,6 +12415,112 @@ def _parse_rc_injection_config(raw: Optional[Any]) -> RcInjectionConfig:
     )
 
 
+def _parse_setup_script_spec(
+    raw_script: Any,
+    raw_phases: Any,
+    raw_on_recovery: Any,
+    ctx: str,
+) -> Tuple[Optional[str], Tuple[str, ...], bool]:
+    """Parse setup_script (string or {path, phases, on_recovery}) plus sibling filters."""
+    script_path: Optional[str] = None
+    inline_phases: Any = None
+    inline_on_recovery: Any = None
+    if isinstance(raw_script, dict):
+        allowed = frozenset(("path", "phases", "on_recovery"))
+        unknown = sorted(str(k) for k in set(raw_script) - allowed)
+        if unknown:
+            raise ProfileError(
+                "{}: unknown field(s): {}".format(ctx, ", ".join(unknown))
+            )
+        path_val = raw_script.get("path")
+        if not isinstance(path_val, str) or not path_val.strip():
+            raise ProfileError(
+                "{}.path: expected non-empty path".format(ctx)
+            )
+        script_path = path_val.strip()
+        if "phases" in raw_script:
+            inline_phases = raw_script.get("phases")
+        if "on_recovery" in raw_script:
+            inline_on_recovery = raw_script.get("on_recovery")
+    elif raw_script is not None:
+        script_path = str(raw_script).strip()
+        if not script_path:
+            raise ProfileError("{}: expected non-empty path".format(ctx))
+
+    if inline_phases is not None and raw_phases is not None:
+        raise ProfileError(
+            "{}: specify phases either inside setup_script.phases or via setup_phases, not both".format(
+                ctx
+            )
+        )
+    if inline_on_recovery is not None and raw_on_recovery is not None:
+        raise ProfileError(
+            "{}: specify on_recovery either inside setup_script.on_recovery or via setup_on_recovery, not both".format(
+                ctx
+            )
+        )
+
+    effective_phases_raw = inline_phases if inline_phases is not None else raw_phases
+    phases_out: List[str] = []
+    if effective_phases_raw is not None:
+        if isinstance(effective_phases_raw, str):
+            effective_phases_raw = [effective_phases_raw]
+        if not isinstance(effective_phases_raw, list):
+            raise ProfileError(
+                "{}.phases: expected list of phase names".format(ctx)
+            )
+        for p_idx, p_val in enumerate(effective_phases_raw):
+            p_str = str(p_val or "").strip()
+            if not p_str:
+                raise ProfileError(
+                    "{}.phases[{}]: expected non-empty phase name".format(ctx, p_idx)
+                )
+            if p_str not in phases_out:
+                phases_out.append(p_str)
+
+    effective_on_recovery_raw = (
+        inline_on_recovery if inline_on_recovery is not None else raw_on_recovery
+    )
+    on_recovery = True
+    if effective_on_recovery_raw is not None:
+        on_recovery = _parse_bool(
+            effective_on_recovery_raw,
+            "{}.on_recovery".format(ctx),
+        )
+    return script_path, tuple(phases_out), on_recovery
+
+
+def _parse_stimulus_config(raw: Any, ctx: str) -> Dict[str, Any]:
+    """Parse top-level ``stimulus:`` or ``fault_sweep.stimulus:`` configuration."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ProfileError("{}: expected mapping".format(ctx))
+    allowed = frozenset((
+        "require_completion",
+        "require_on_control",
+        "require_on_clean_phases",
+        "require_on_faulted",
+        "require_stimulus_present",
+    ))
+    unknown = sorted(str(k) for k in set(raw) - allowed)
+    if unknown:
+        raise ProfileError(
+            "{}: unknown field(s): {}".format(ctx, ", ".join(unknown))
+        )
+    out: Dict[str, Any] = {}
+    for key in (
+        "require_completion",
+        "require_on_control",
+        "require_on_clean_phases",
+        "require_on_faulted",
+        "require_stimulus_present",
+    ):
+        if key in raw and raw[key] is not None:
+            out[key] = _parse_bool(raw[key], "{}.{}".format(ctx, key))
+    return out
+
+
 def _parse_update_sequence(
     raw: Optional[Any],
     *,
@@ -12453,16 +12594,21 @@ def _parse_update_sequence(
             entry.get("fault_types", list(fault_sweep.fault_types)),
             "{}.fault_types".format(ctx),
         )
-        phase_setup_script = entry.get("setup_script")
-        if phase_setup_script is not None:
-            phase_setup_script = str(phase_setup_script).strip()
-            if not phase_setup_script:
-                raise ProfileError("{}.setup_script: expected non-empty path".format(ctx))
+        phase_setup_script, phase_setup_phases, phase_setup_on_recovery = (
+            _parse_setup_script_spec(
+                entry.get("setup_script"),
+                entry.get("setup_phases"),
+                entry.get("setup_on_recovery"),
+                "{}.setup_script".format(ctx),
+            )
+        )
         phase_obj = UpdatePhase(
             name=name,
             description=str(entry.get("description", "")),
             images=phase_images,
             setup_script=phase_setup_script,
+            setup_phases=phase_setup_phases,
+            setup_on_recovery=phase_setup_on_recovery,
             setup_args=_parse_runtime_mapping(
                 entry.get("setup_args"), ctx + ".setup_args"
             ),
@@ -14413,7 +14559,8 @@ _STRICT_TOP_LEVEL_KEYS = frozenset(
     {
         "schema_version", "name", "description", "platform", "bootloader",
         "memory", "images", "pre_boot_state", "update_trigger", "setup_script",
-        "setup_args", "stimulus_frames", "bundle_support_files",
+        "setup_phases", "setup_on_recovery",
+        "setup_args", "stimulus", "stimulus_frames", "bundle_support_files",
         "machine_properties", "peripheral_properties",
         "flash_backend", "nvm_controller", "otp_peripheral", "extra_peripherals",
         "state_probe", "success_criteria", "success_criteria_overrides",
@@ -14493,6 +14640,7 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "fault_handler_early_stop",
         "skip_followup_on_terminal_fault",
         "stimulus_early_stop",
+        "stimulus",
         "workers",
     }
 )
@@ -14507,7 +14655,8 @@ _STRICT_UPDATE_TRIGGER_KEYS = frozenset(
 
 _STRICT_UPDATE_PHASE_KEYS = frozenset(
     {
-        "name", "description", "images", "setup_script", "setup_args",
+        "name", "description", "images", "setup_script",
+        "setup_phases", "setup_on_recovery", "setup_args",
         "stimulus_frames", "pre_boot_state",
         "success_criteria", "boot_cycles", "boot_cycle_hook",
         "boot_cycle_hook_mutates_state", "boot_cycle_hook_skip_on_terminal_fault",
@@ -15188,7 +15337,20 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
             image_path,
             "images.{}".format(slot_name),
         )
-    for field_name in ("setup_script", "firmware_elf", "symbols_elf", "fuzz_corpus"):
+    raw_setup_script = data.get("setup_script")
+    if isinstance(raw_setup_script, dict):
+        _reject_unknown_keys(
+            raw_setup_script,
+            frozenset({"path", "phases", "on_recovery"}),
+            "setup_script",
+        )
+        if raw_setup_script.get("path"):
+            _validate_strict_relative_path(
+                raw_setup_script.get("path"), "setup_script.path"
+            )
+    elif raw_setup_script:
+        _validate_strict_relative_path(raw_setup_script, "setup_script")
+    for field_name in ("firmware_elf", "symbols_elf", "fuzz_corpus"):
         if data.get(field_name):
             _validate_strict_relative_path(data.get(field_name), field_name)
     _validate_strict_path_list(data.get("extra_peripherals"), "extra_peripherals")
@@ -15306,9 +15468,21 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                 phase.get("success_criteria"),
                 "{}.success_criteria".format(context),
             )
-        if phase.get("setup_script"):
+        phase_ss = phase.get("setup_script")
+        if isinstance(phase_ss, dict):
+            _reject_unknown_keys(
+                phase_ss,
+                frozenset({"path", "phases", "on_recovery"}),
+                "{}.setup_script".format(context),
+            )
+            if phase_ss.get("path"):
+                _validate_strict_relative_path(
+                    phase_ss.get("path"),
+                    "{}.setup_script.path".format(context),
+                )
+        elif phase_ss:
             _validate_strict_relative_path(
-                phase.get("setup_script"),
+                phase_ss,
                 "{}.setup_script".format(context),
             )
         phase_bch = phase.get("boot_cycle_hook")
@@ -15680,12 +15854,29 @@ def _load_profile(
     update_trigger, auto_update_trigger = _parse_update_trigger_config(
         data.get("update_trigger")
     )
-    setup_script = data.get("setup_script")
-    if setup_script is not None:
-        setup_script = str(setup_script)
+    setup_script, setup_phases, setup_on_recovery = _parse_setup_script_spec(
+        data.get("setup_script"),
+        data.get("setup_phases"),
+        data.get("setup_on_recovery"),
+        "setup_script",
+    )
     setup_args = _parse_runtime_mapping(data.get("setup_args"), "setup_args")
     stimulus_frames = _parse_stimulus_frames(
         data.get("stimulus_frames"), "stimulus_frames"
+    )
+    top_stimulus_raw = data.get("stimulus")
+    fs_stimulus_raw = (
+        data.get("fault_sweep", {}).get("stimulus")
+        if isinstance(data.get("fault_sweep"), dict)
+        else None
+    )
+    if top_stimulus_raw is not None and fs_stimulus_raw is not None:
+        raise ProfileError(
+            "profile: specify either top-level 'stimulus' or 'fault_sweep.stimulus', not both"
+        )
+    stimulus_config = _parse_stimulus_config(
+        top_stimulus_raw if top_stimulus_raw is not None else fs_stimulus_raw,
+        "stimulus" if top_stimulus_raw is not None else "fault_sweep.stimulus",
     )
     bundle_support_files = _parse_string_list_field(
         data.get("bundle_support_files"), "bundle_support_files"
@@ -16167,6 +16358,22 @@ def _load_profile(
             "vector table alone, so the digest contract has no effect."
         )
 
+    if stimulus_config.get("require_completion"):
+        if "stimulus_completion" not in invariants:
+            invariants = list(invariants) + ["stimulus_completion"]
+        existing_sc = invariant_config.get("stimulus_completion")
+        merged_sc = dict(existing_sc) if isinstance(existing_sc, dict) else {}
+        for sc_key in (
+            "require_on_control",
+            "require_on_clean_phases",
+            "require_on_faulted",
+            "require_stimulus_present",
+        ):
+            if sc_key in stimulus_config and sc_key not in merged_sc:
+                merged_sc[sc_key] = stimulus_config[sc_key]
+        invariant_config = dict(invariant_config)
+        invariant_config["stimulus_completion"] = merged_sc
+
     profile = ProfileConfig(
         schema_version=schema_version,
         name=name,
@@ -16222,7 +16429,10 @@ def _load_profile(
         ownership_manifest_complete=ownership_manifest_complete,
         driver_functions=driver_functions,
         setup_args=setup_args,
+        setup_phases=setup_phases,
+        setup_on_recovery=setup_on_recovery,
         stimulus_frames=stimulus_frames,
+        stimulus_config=stimulus_config,
         bundle_support_files=bundle_support_files,
         machine_properties=machine_properties,
 

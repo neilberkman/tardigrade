@@ -2580,6 +2580,20 @@ def _build_recovery_config_dict(
         recovery_cfg["symbol_addresses"] = symbol_addresses
     if setup_args:
         recovery_cfg["setup_args"] = setup_args
+    setup_phases = list(
+        (getattr(phase, "setup_phases", None) if phase is not None else None)
+        or getattr(prof, "setup_phases", ())
+        or ()
+    )
+    if setup_phases:
+        recovery_cfg["setup_phases"] = setup_phases
+    setup_on_recovery = (
+        bool(getattr(phase, "setup_on_recovery", True))
+        if phase is not None and getattr(phase, "setup_script", None)
+        else bool(getattr(prof, "setup_on_recovery", True))
+    )
+    if not setup_on_recovery:
+        recovery_cfg["setup_on_recovery"] = False
     if stimulus_frames:
         recovery_cfg["stimulus_frames"] = stimulus_frames
     machine_properties = dict(getattr(prof, "machine_properties", None) or {})
@@ -3323,6 +3337,16 @@ def _collect_probe_state(meta, cwd, bus, stage, boot_outcome, boot_slot, signals
     ))
     if signals is not None:
         context['signals'] = signals
+    _probe_stim = globals().get('stimulus')
+    if (
+        'stimulus_status' not in context
+        and _probe_stim is not None
+        and hasattr(_probe_stim, 'status')
+    ):
+        try:
+            context['stimulus_status'] = _probe_stim.status()
+        except Exception:
+            pass
     with open(probe_path, 'r') as pf:
         code = compile(pf.read(), probe_path, 'exec')
     probe_ns = {'__builtins__': __builtins__, '__file__': probe_path}
@@ -3342,8 +3366,9 @@ def _collect_probe_state(meta, cwd, bus, stage, boot_outcome, boot_slot, signals
 def run_standalone_reproducer():
     cwd = os.environ.get('REPRO_BUNDLE_DIR') or os.getcwd()
     hooks_path = os.path.join(cwd, 'hooks')
-    if os.path.isdir(hooks_path) and hooks_path not in sys.path:
-        sys.path.insert(0, hooks_path)
+    for _sp_entry in (cwd, hooks_path):
+        if _sp_entry and os.path.isdir(_sp_entry) and _sp_entry not in sys.path:
+            sys.path.insert(0, _sp_entry)
     meta_path = os.path.join(cwd, 'state', 'persistent_state.json')
     with open(meta_path, 'r') as f:
         meta = json.loads(f.read())
@@ -3656,20 +3681,46 @@ def run_standalone_reproducer():
                 label='profile:recovery:{}'.format(group_index),
             )
         if setup_rel:
-            if setup_path.lower().endswith('.py'):
-                setup_globals = dict(globals())
-                setup_globals.update({
-                    '__name__': '__tardigrade_recovery_setup__',
-                    '__file__': setup_path,
-                    'monitor': monitor,
-                    'bus': bus,
-                    'boot_role': boot_role,
-                    'setup_args': dict(rcfg.get('setup_args') or {}),
-                })
-                with open(setup_path, 'r') as setup_file:
-                    exec(compile(setup_file.read(), setup_path, 'exec'), setup_globals, setup_globals)
-            else:
-                monitor.Parse('include @' + setup_path)
+            _repro_on_recovery = bool(rcfg.get('setup_on_recovery', True))
+            _repro_phases = [
+                str(p).strip().lower()
+                for p in (rcfg.get('setup_phases') or ())
+                if str(p).strip()
+            ]
+            _repro_role_phase = str(boot_role.get('phase') or 'recovery').strip().lower()
+            _run_repro_setup = True
+            if not _repro_on_recovery and _repro_role_phase == 'recovery':
+                _run_repro_setup = False
+            if _repro_phases and _repro_role_phase not in _repro_phases:
+                _run_repro_setup = False
+            if _run_repro_setup:
+                _setup_dir = os.path.dirname(os.path.abspath(setup_path))
+                for _sp_dir in (cwd, hooks_path, _setup_dir):
+                    if _sp_dir and os.path.isdir(_sp_dir) and _sp_dir not in sys.path:
+                        sys.path.insert(0, _sp_dir)
+                if setup_path.lower().endswith('.py'):
+                    setup_globals = dict(globals())
+                    setup_globals.update({
+                        '__name__': '__tardigrade_recovery_setup__',
+                        '__file__': setup_path,
+                        'monitor': monitor,
+                        'machine': m_ref,
+                        'bus': bus,
+                        'repo_root': cwd,
+                        'boot_role': boot_role,
+                        'boot_phase': boot_role.get('phase'),
+                        'boot_generation': boot_role.get('generation'),
+                        'boot_source': boot_role.get('source'),
+                        'boot_preceding_cut': boot_role.get('preceding_cut'),
+                        'boot_preceding_cuts': boot_role.get('preceding_cuts'),
+                        'boot_reset_kind': boot_role.get('reset_kind'),
+                        'boot_cycle': boot_role.get('cycle'),
+                        'setup_args': dict(rcfg.get('setup_args') or {}),
+                    })
+                    with open(setup_path, 'r') as setup_file:
+                        exec(compile(setup_file.read(), setup_path, 'exec'), setup_globals, setup_globals)
+                else:
+                    monitor.Parse('include @' + setup_path)
     finally:
         stimulus.release_delivery()
     if setup_rel or rcfg.get('stimulus_frames'):
@@ -4583,8 +4634,19 @@ def run_standalone_reproducer():
     stimulus_events = stimulus.report()
     if stimulus_events:
         result_payload['stimulus'] = stimulus_events
+    _repro_stim_status_all = (
+        stimulus.status('all') if hasattr(stimulus, 'status') else None
+    )
+    if isinstance(_repro_stim_status_all, dict) and (
+        _repro_stim_status_all.get('has_stimulus')
+        or _repro_stim_status_all.get('sessions')
+    ):
+        result_payload['stimulus_status'] = _repro_stim_status_all
+    _repro_c0_stim_status = (
+        stimulus.status(boot_index=0) if hasattr(stimulus, 'status') else None
+    )
     first_cycle_events, first_event_start, first_event_end = stimulus.drain_report()
-    cycle_records = [{
+    _cycle0_rec = {
         'cycle': 0,
         'boot_outcome': observed_outcome,
         'boot_slot': boot_slot,
@@ -4598,7 +4660,13 @@ def run_standalone_reproducer():
             'start': first_event_start, 'end': first_event_end,
         },
         'reset_kind': str(boot_role.get('reset_kind') or 'power_on'),
-    }]
+    }
+    if isinstance(_repro_c0_stim_status, dict) and (
+        _repro_c0_stim_status.get('has_stimulus')
+        or _repro_c0_stim_status.get('sessions')
+    ):
+        _cycle0_rec['stimulus_status'] = _repro_c0_stim_status
+    cycle_records = [_cycle0_rec]
 
     def _run_boot_cycle_hook(next_cycle_index):
         hook_rel = str(rcfg.get('boot_cycle_hook') or '').strip()
@@ -4901,7 +4969,12 @@ def run_standalone_reproducer():
                 cycle_index, type(cycle_probe_exc).__name__, cycle_probe_exc
             )
         cycle_events, event_start, event_end = stimulus.drain_report()
-        return {
+        _cyc_stim_status = (
+            stimulus.status(boot_index=int(stimulus.boot_index))
+            if hasattr(stimulus, 'status')
+            else None
+        )
+        _cyc_rec = {
             'cycle': int(cycle_index),
             'boot_outcome': cycle_outcome,
             'boot_slot': cycle_slot,
@@ -4918,10 +4991,24 @@ def run_standalone_reproducer():
             'reset_kind': str(boot_role['reset_kind']),
             'emulated_s': round(max(0.0, _read_machine_virtual_s(m_ref) - local_start_virt), 6),
         }
+        if isinstance(_cyc_stim_status, dict) and (
+            _cyc_stim_status.get('has_stimulus')
+            or _cyc_stim_status.get('sessions')
+        ):
+            _cyc_rec['stimulus_status'] = _cyc_stim_status
+        return _cyc_rec
 
     for cycle_index in range(1, int(rcfg.get('boot_cycles', 1) or 1)):
         cycle_records.append(_followup_cycle(cycle_index))
     if len(cycle_records) > 1:
+        _repro_stim_status_final = (
+            stimulus.status('all') if hasattr(stimulus, 'status') else None
+        )
+        if isinstance(_repro_stim_status_final, dict) and (
+            _repro_stim_status_final.get('has_stimulus')
+            or _repro_stim_status_final.get('sessions')
+        ):
+            result_payload['stimulus_status'] = _repro_stim_status_final
         final_cycle = cycle_records[-1]
         result_payload.update({
             'observed_outcome': final_cycle['boot_outcome'],

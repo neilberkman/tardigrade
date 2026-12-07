@@ -22,6 +22,352 @@ def _frame_bytes(frame):
         )
 
 
+def _as_net_byte(value):
+    b = int(value) & 0xFF
+    try:
+        from System import Byte as _NetByte
+        return _NetByte(b)
+    except Exception:
+        return b
+
+
+def _make_char_received_delegate(callback):
+    try:
+        from System import Action as _NetAction, Byte as _NetByte
+        return _NetAction[_NetByte](callback)
+    except Exception:
+        return callback
+
+
+def _write_uart_byte(target, byte_val, paced=True):
+    net_byte = _as_net_byte(byte_val)
+    raw_byte = int(byte_val) & 0xFF
+    methods = (
+        ("PacedReceive", "WriteChar", "ReceiveByte", "InjectByte")
+        if paced
+        else ("WriteChar", "ReceiveByte", "InjectByte")
+    )
+    for method_name in methods:
+        writer = getattr(target, method_name, None)
+        if writer is None:
+            continue
+        try:
+            writer(net_byte)
+            return
+        except TypeError:
+            writer(raw_byte)
+            return
+    raise StimulusError(
+        "UART peripheral must be callable or expose PacedReceive, "
+        "WriteChar, ReceiveByte, or InjectByte"
+    )
+
+
+def _normalize_response_matcher(matcher):
+    if matcher is None:
+        return None
+    if callable(matcher):
+        return matcher
+    if isinstance(matcher, (bytes, bytearray)):
+        expected_bytes = bytes(matcher)
+
+        def _match_bytes(response):
+            if isinstance(response, (bytes, bytearray)):
+                return bytes(response) == expected_bytes
+            if isinstance(response, str):
+                return response.encode("utf-8") == expected_bytes
+            return False
+
+        return _match_bytes
+    if isinstance(matcher, str):
+        expected_text = matcher
+
+        def _match_text(response):
+            if isinstance(response, str):
+                return response == expected_text
+            if isinstance(response, (bytes, bytearray)):
+                try:
+                    return bytes(response).decode("utf-8") == expected_text
+                except Exception:
+                    return False
+            return str(response) == expected_text
+
+        return _match_text
+    raise StimulusError(
+        "match_response must be callable, bytes, str, sequence of matchers, or None"
+    )
+
+
+class UartSession:
+    """Managed bidirectional UART session owned by :class:`StimulusAPI`.
+
+    Owns ``CharReceived`` delegate registration, generation-guarded delivery,
+    RX buffer clearing across resets, and automatic re-attachment after
+    machine resets or ``snapshot_start`` restores.
+    """
+
+    def __init__(
+        self,
+        stimulus_api,
+        peripheral_spec,
+        rx_parser=None,
+        paced=True,
+        name=None,
+        delimiter=b"\n",
+        on_response=None,
+    ):
+        self._stimulus = stimulus_api
+        self._peripheral_spec = peripheral_spec
+        if isinstance(peripheral_spec, str):
+            self._peripheral_name = peripheral_spec.strip()
+        else:
+            self._peripheral_name = (
+                str(getattr(peripheral_spec, "Name", "") or "").strip() or None
+            )
+        self._name = str(name or self._peripheral_name or "uart")
+        self._rx_parser = rx_parser
+        self._delimiter = (
+            _frame_bytes(delimiter) if delimiter is not None else None
+        )
+        self._paced = bool(paced)
+        if on_response is not None and not callable(on_response):
+            raise StimulusError("on_response must be callable or None")
+        self._on_response = on_response
+        self._attached_target = None
+        self._delegate = None
+        self._generation = 0
+        self._attach_count = 0
+        self._rx_buf = bytearray()
+        self._responses = []
+        self._rx_bytes_received = 0
+        self._rx_errors = []
+
+    @property
+    def name(self):
+        return self._name
+
+    @property
+    def is_attached(self):
+        return self._attached_target is not None and self._delegate is not None
+
+    @property
+    def attach_count(self):
+        return int(self._attach_count)
+
+    @property
+    def generation(self):
+        return int(self._generation)
+
+    @property
+    def rx_buffer(self):
+        return bytes(self._rx_buf)
+
+    @property
+    def responses(self):
+        return list(self._responses)
+
+    def configure(
+        self,
+        rx_parser=None,
+        paced=None,
+        delimiter=None,
+        on_response=None,
+        update_delimiter=False,
+    ):
+        if rx_parser is not None:
+            self._rx_parser = rx_parser
+        if paced is not None:
+            self._paced = bool(paced)
+        if update_delimiter:
+            self._delimiter = (
+                _frame_bytes(delimiter) if delimiter is not None else None
+            )
+        if on_response is not None:
+            if not callable(on_response):
+                raise StimulusError("on_response must be callable or None")
+            self._on_response = on_response
+
+    def _resolve_target(self, prefer_fresh=False):
+        if isinstance(self._peripheral_spec, str):
+            return self._stimulus._resolve_peripheral(self._peripheral_spec)
+        if prefer_fresh and self._peripheral_name:
+            try:
+                resolved = self._stimulus._resolve_peripheral(self._peripheral_name)
+                if resolved is not None:
+                    return resolved
+            except Exception:
+                pass
+        return self._stimulus._resolve_peripheral(self._peripheral_spec)
+
+    def reset_rx(self):
+        self._rx_buf = bytearray()
+        if self._rx_parser is not None and hasattr(self._rx_parser, "reset"):
+            try:
+                self._rx_parser.reset()
+            except Exception:
+                pass
+
+    def detach(self):
+        self._generation += 1
+        target = self._attached_target
+        delegate = self._delegate
+        self._attached_target = None
+        self._delegate = None
+        if target is None or delegate is None:
+            return False
+        try:
+            if hasattr(target, "remove_CharReceived"):
+                target.remove_CharReceived(delegate)
+            elif hasattr(target, "CharReceived"):
+                target.CharReceived -= delegate
+        except Exception:
+            pass
+        return True
+
+    def attach(self, prefer_fresh=False):
+        target = self._resolve_target(prefer_fresh=prefer_fresh)
+        if target is None:
+            raise StimulusError(
+                "UART peripheral {!r} was not found".format(self._peripheral_spec)
+            )
+        if self._attached_target is target and self._delegate is not None:
+            return False
+        if self._attached_target is not None or self._delegate is not None:
+            self.detach()
+        if not hasattr(target, "CharReceived") and not hasattr(
+            target, "add_CharReceived"
+        ):
+            self._attached_target = target
+            self._delegate = None
+            return False
+        self._generation += 1
+        gen = int(self._generation)
+
+        def _handler(byte_val):
+            self._on_char_received(gen, byte_val)
+
+        delegate = _make_char_received_delegate(_handler)
+        if hasattr(target, "add_CharReceived"):
+            target.add_CharReceived(delegate)
+        else:
+            target.CharReceived += delegate
+        self._attached_target = target
+        self._delegate = delegate
+        self._attach_count += 1
+        return True
+
+    def _extract_responses(self, byte_int):
+        parser = self._rx_parser
+        if parser is not None:
+            if hasattr(parser, "feed") and callable(parser.feed):
+                out = parser.feed(byte_int)
+                if out is None:
+                    return []
+                if isinstance(out, list):
+                    return out
+                return [out]
+            if callable(parser):
+                self._rx_buf.append(byte_int)
+                parsed = []
+                while True:
+                    before_len = len(self._rx_buf)
+                    res = parser(self._rx_buf)
+                    if res is None:
+                        break
+                    if len(self._rx_buf) == before_len:
+                        # Simple parser returned a response without slicing rx_buf;
+                        # consume buffered bytes so it cannot re-parse endlessly.
+                        del self._rx_buf[:]
+                    parsed.append(res)
+                    if not self._rx_buf:
+                        break
+                return parsed
+            raise StimulusError(
+                "rx_parser must be callable or expose a feed(byte) method"
+            )
+        self._rx_buf.append(byte_int)
+        if self._delimiter is None:
+            out_bytes = bytes(self._rx_buf)
+            del self._rx_buf[:]
+            return [out_bytes]
+        parsed = []
+        delim = self._delimiter
+        delim_len = len(delim)
+        while True:
+            idx = self._rx_buf.find(delim)
+            if idx < 0:
+                break
+            chunk = bytes(self._rx_buf[:idx])
+            del self._rx_buf[: idx + delim_len]
+            parsed.append(chunk)
+        return parsed
+
+    def _on_char_received(self, gen, byte_val):
+        if gen != self._generation:
+            return
+        if self._stimulus._reset_pending or self._stimulus._delivery_hold_depth:
+            return
+        byte_int = int(byte_val) & 0xFF
+        self._rx_bytes_received += 1
+        try:
+            responses = self._extract_responses(byte_int)
+        except Exception as exc:
+            self._rx_errors.append(str(exc))
+            return
+        for resp in responses:
+            self._responses.append(resp)
+            if self._on_response is not None:
+                self._on_response(resp)
+            self._stimulus.observe_response(resp)
+
+    def is_line_idle(self):
+        if not self._paced:
+            return True
+        target = self._attached_target or self._resolve_target()
+        if target is None:
+            return True
+        if hasattr(target, "PendingRxBytes"):
+            try:
+                return int(target.PendingRxBytes) == 0
+            except Exception:
+                return True
+        return True
+
+    def write(self, frame):
+        raw = _frame_bytes(frame)
+        target = self._attached_target or self._resolve_target()
+        if target is None:
+            raise StimulusError(
+                "UART peripheral {!r} was not found".format(self._peripheral_spec)
+            )
+        if callable(target):
+            target(raw)
+            return
+        for byte_val in bytearray(raw):
+            _write_uart_byte(target, byte_val, paced=self._paced)
+
+    def queue_exchange(self, requests, match_response=None, **options):
+        return self._stimulus.queue_exchange(
+            self,
+            requests,
+            match_response=match_response,
+            **options
+        )
+
+    def summary(self):
+        return {
+            "name": self._name,
+            "peripheral": self._peripheral_name or str(self._peripheral_spec),
+            "attached": bool(self.is_attached),
+            "attach_count": int(self._attach_count),
+            "generation": int(self._generation),
+            "rx_bytes_buffered": len(self._rx_buf),
+            "rx_bytes_received": int(self._rx_bytes_received),
+            "responses_received": len(self._responses),
+            "rx_errors": list(self._rx_errors),
+        }
+
+
 class StimulusAPI:
     """Queue byte frames and release them from firmware-idle hooks.
 
@@ -74,6 +420,9 @@ class StimulusAPI:
         self._completion_observer = None
         self._queue_observer = None
         self._last_completion_marker = None
+        self._uart_sessions = {}
+        self._exchanges = []
+        self._next_exchange_id = 1
 
     def set_completion_observer(self, callback):
         """Register an internal observer invoked when a boot's stimulus completes."""
@@ -189,6 +538,8 @@ class StimulusAPI:
         if not self._delivery_hold_depth and self._reset_completion_observed:
             self.after_machine_reset()
         else:
+            if not self._delivery_hold_depth and not self._reset_pending:
+                self._reattach_uart_sessions(prefer_fresh=False, reset_rx=False)
             self._refresh_idle_hooks()
 
     def once(self, key, callback):
@@ -359,6 +710,220 @@ class StimulusAPI:
 
     def queue_frames(self, peripheral, frames, **options):
         return [self.queue_frame(peripheral, frame, **options) for frame in frames]
+
+    def _session_key(self, uart, name=None):
+        if isinstance(uart, UartSession):
+            return ("session", id(uart))
+        if isinstance(uart, str):
+            periph_key = ("name", uart.strip())
+        else:
+            periph_name = str(getattr(uart, "Name", "") or "").strip()
+            periph_key = ("name", periph_name) if periph_name else ("obj", id(uart))
+        return (periph_key, str(name) if name is not None else "")
+
+    def uart_session(
+        self,
+        uart,
+        rx_parser=None,
+        paced=True,
+        name=None,
+        delimiter=b"\n",
+        on_response=None,
+    ):
+        """Return a managed :class:`UartSession`, attaching ``CharReceived`` once."""
+        if isinstance(uart, UartSession):
+            uart.configure(
+                rx_parser=rx_parser,
+                paced=paced,
+                on_response=on_response,
+            )
+            uart.attach()
+            return uart
+        key = self._session_key(uart, name=name)
+        existing = self._uart_sessions.get(key)
+        if existing is not None:
+            existing.configure(
+                rx_parser=rx_parser,
+                paced=paced,
+                delimiter=delimiter,
+                on_response=on_response,
+                update_delimiter=(delimiter != b"\n"),
+            )
+            existing.attach()
+            return existing
+        session = UartSession(
+            self,
+            uart,
+            rx_parser=rx_parser,
+            paced=paced,
+            name=name,
+            delimiter=delimiter,
+            on_response=on_response,
+        )
+        self._uart_sessions[key] = session
+        session.attach()
+        return session
+
+    def queue_exchange(
+        self,
+        uart,
+        requests,
+        match_response=None,
+        rx_parser=None,
+        paced=True,
+        delimiter=b"\n",
+        boot_index=None,
+        idle_symbol=None,
+        quiet_gap=1,
+        handoff="response",
+        label=None,
+        tick_counter=None,
+        not_before_tick=None,
+        scheduler_gate=None,
+        scheduler_running_value=None,
+        require_previous_reset_kind=None,
+        line_idle=None,
+        on_response=None,
+    ):
+        """Queue a declarative sequential request/response UART exchange.
+
+        Steps execute strictly in order: request ``k+1`` is released via
+        response handoff only after response ``k`` satisfies its matcher.
+        """
+        steps = list(requests or ())
+        if not steps:
+            raise StimulusError("queue_exchange requires at least one request")
+        if isinstance(uart, UartSession):
+            session = uart
+            session.configure(
+                rx_parser=rx_parser,
+                paced=paced if rx_parser is not None else None,
+                on_response=on_response,
+            )
+            session.attach()
+        else:
+            session = self.uart_session(
+                uart,
+                rx_parser=rx_parser,
+                paced=paced,
+                delimiter=delimiter,
+                on_response=on_response,
+            )
+        per_step_matchers = None
+        default_matcher = None
+        if isinstance(match_response, (list, tuple)):
+            if len(match_response) != len(steps):
+                raise StimulusError(
+                    "match_response sequence length ({}) must match requests length ({})".format(
+                        len(match_response), len(steps)
+                    )
+                )
+            per_step_matchers = [
+                _normalize_response_matcher(m) for m in match_response
+            ]
+        else:
+            default_matcher = _normalize_response_matcher(match_response)
+
+        if line_idle is not None and not callable(line_idle):
+            raise StimulusError("line_idle must be callable")
+
+        def _combined_line_idle():
+            if not session.is_line_idle():
+                return False
+            if line_idle is not None:
+                return bool(line_idle())
+            return True
+
+        effective_line_idle = (
+            _combined_line_idle if (session._paced or line_idle is not None) else None
+        )
+        target_boot = self.boot_index if boot_index is None else int(boot_index)
+        exchange_id = self._next_exchange_id
+        self._next_exchange_id += 1
+        exchange_label = str(label) if label is not None else "exchange:{}".format(exchange_id)
+        frame_ids = []
+        # Hold delivery while enqueueing all steps so step 0 cannot complete
+        # synchronously before steps 1..N-1 are in the FIFO.
+        self._delivery_hold_depth += 1
+        try:
+            for idx, step in enumerate(steps):
+                step_label = "{}:{}".format(exchange_label, idx)
+                step_quiet_gap = quiet_gap
+                step_not_before = not_before_tick if idx == 0 else None
+                step_handoff = None if idx == 0 else handoff
+                step_matcher = (
+                    per_step_matchers[idx]
+                    if per_step_matchers is not None
+                    else default_matcher
+                )
+                if isinstance(step, dict):
+                    if "frame" not in step:
+                        raise StimulusError(
+                            "queue_exchange request[{}] dict must contain 'frame'".format(idx)
+                        )
+                    step_frame = step["frame"]
+                    if "match_response" in step:
+                        step_matcher = _normalize_response_matcher(
+                            step.get("match_response")
+                        )
+                    elif "response_predicate" in step:
+                        step_matcher = _normalize_response_matcher(
+                            step.get("response_predicate")
+                        )
+                    if step.get("label") is not None:
+                        step_label = str(step.get("label"))
+                    if "quiet_gap" in step:
+                        step_quiet_gap = step["quiet_gap"]
+                    if "not_before_tick" in step:
+                        step_not_before = step["not_before_tick"]
+                    if "handoff" in step:
+                        step_handoff = step["handoff"]
+                elif (
+                    isinstance(step, tuple)
+                    and len(step) == 2
+                    and (
+                        step[1] is None
+                        or callable(step[1])
+                        or isinstance(step[1], (bytes, bytearray, str))
+                    )
+                ):
+                    step_frame = step[0]
+                    step_matcher = _normalize_response_matcher(step[1])
+                else:
+                    step_frame = step
+                fid = self.queue_frame(
+                    session,
+                    step_frame,
+                    boot_index=target_boot,
+                    idle_symbol=idle_symbol,
+                    quiet_gap=step_quiet_gap,
+                    response_predicate=step_matcher,
+                    line_idle=effective_line_idle,
+                    label=step_label,
+                    tick_counter=tick_counter,
+                    not_before_tick=step_not_before,
+                    scheduler_gate=scheduler_gate,
+                    scheduler_running_value=scheduler_running_value,
+                    require_previous_reset_kind=require_previous_reset_kind,
+                    handoff=step_handoff,
+                )
+                frame_ids.append(fid)
+        finally:
+            self._delivery_hold_depth -= 1
+        self._exchanges.append(
+            {
+                "id": int(exchange_id),
+                "label": exchange_label,
+                "boot_index": int(target_boot),
+                "peripheral": session.name,
+                "frame_ids": list(frame_ids),
+            }
+        )
+        if not self._delivery_hold_depth and not self._reset_pending:
+            if not idle_symbol and target_boot == self.boot_index:
+                self.pump(None)
+            self._refresh_idle_hooks()
+        return frame_ids
 
     def _ensure_idle_hook(self, symbol):
         if symbol in self._hooks:
@@ -628,13 +1193,19 @@ class StimulusAPI:
         return int(item["id"])
 
     def _deliver(self, item, handoff=None):
-        peripheral = self._resolve_peripheral(item["peripheral"])
+        raw_peripheral = item["peripheral"]
+        is_uart_session = isinstance(raw_peripheral, UartSession)
+        peripheral = (
+            raw_peripheral
+            if is_uart_session
+            else self._resolve_peripheral(raw_peripheral)
+        )
         source = item["frame"]
         frame = _frame_bytes(source() if callable(source) else source)
         if peripheral is None:
             raise StimulusError("stimulus peripheral was not found")
         writer = None
-        if not callable(peripheral):
+        if not is_uart_session and not callable(peripheral):
             writer = next(
                 (
                     getattr(peripheral, method)
@@ -672,7 +1243,9 @@ class StimulusAPI:
         event_index = len(self._events)
         self._events.append(event)
         try:
-            if callable(peripheral):
+            if is_uart_session:
+                peripheral.write(frame)
+            elif callable(peripheral):
                 peripheral(frame)
             else:
                 for value in bytearray(frame):
@@ -751,6 +1324,7 @@ class StimulusAPI:
                 completed.append(item)
             else:
                 item["response_rejected"] = True
+                item["rejection_response"] = str(response)
                 frame_id = int(item["id"])
                 self._events.append(
                     {
@@ -776,11 +1350,36 @@ class StimulusAPI:
         self._maybe_notify_boot_complete(current_boot, last_event)
         return matched
 
+    def _detach_uart_sessions(self, reset_rx=False):
+        for session in list(self._uart_sessions.values()):
+            session.detach()
+            if reset_rx:
+                session.reset_rx()
+
+    def _reattach_uart_sessions(self, prefer_fresh=False, reset_rx=False):
+        for session in list(self._uart_sessions.values()):
+            if reset_rx:
+                session.reset_rx()
+            try:
+                session.attach(prefer_fresh=prefer_fresh)
+            except Exception:
+                pass
+
+    def on_snapshot_restore(self):
+        """Detach stale UART listeners, clear RX buffers, and re-attach on the restored machine."""
+        self._enter_timing()
+        try:
+            self._detach_uart_sessions(reset_rx=True)
+            self._reattach_uart_sessions(prefer_fresh=True, reset_rx=False)
+        finally:
+            self._exit_timing()
+
     def before_machine_reset(self):
         for token in list(self._hooks.values()):
             self._remove_hook(token)
         self._hooks.clear()
         self._hook_callbacks.clear()
+        self._detach_uart_sessions(reset_rx=True)
         for item in self._queued:
             if not item["delivered"]:
                 item["quiet_ticks"] = 0
@@ -796,6 +1395,7 @@ class StimulusAPI:
             self._complete_pending_reset(force=True)
             if not reset_was_pending and self._observed_reset_kind is None:
                 self._observed_reset_kind = str(self._reset_kind() or "warm")
+            self._reattach_uart_sessions(prefer_fresh=True, reset_rx=True)
             while self.pump(None) is not None:
                 pass
             self._refresh_idle_hooks()
@@ -837,8 +1437,11 @@ class StimulusAPI:
         return int(self._observed_boot_index)
 
     def clear(self):
-        """Drop all boot-tree-local frames, events, hooks, and once keys."""
+        """Drop all boot-tree-local frames, events, hooks, sessions, and once keys."""
         self.before_machine_reset()
+        self._uart_sessions = {}
+        self._exchanges = []
+        self._next_exchange_id = 1
         self._queued = []
         self._events = []
         self._hook_callbacks = {}
@@ -859,6 +1462,203 @@ class StimulusAPI:
         self._timing_depth = 0
         self._timing_started = 0.0
         self._last_completion_marker = None
+
+    def _status_for_boot(self, target_boot):
+        boot_items = [
+            item
+            for item in self._queued
+            if int(item.get("boot_index", 0)) == int(target_boot)
+        ]
+        by_id = dict((int(item["id"]), item) for item in boot_items)
+        expected = len(boot_items)
+        delivered = 0
+        completed = 0
+        pending = 0
+        rejected = 0
+        cancelled = 0
+        errors = []
+        for item in boot_items:
+            if item.get("delivered"):
+                delivered += 1
+            if item.get("cancelled"):
+                cancelled += 1
+                cancel_reason = "cancelled"
+                for ev in self._events:
+                    if (
+                        ev.get("id") == int(item["id"])
+                        and ev.get("status") == "cancelled"
+                    ):
+                        cancel_reason = str(ev.get("reason") or "cancelled")
+                        break
+                errors.append(
+                    {
+                        "id": int(item["id"]),
+                        "label": item.get("label"),
+                        "kind": "cancelled",
+                        "reason": cancel_reason,
+                    }
+                )
+            elif item.get("response_rejected"):
+                rejected += 1
+                errors.append(
+                    {
+                        "id": int(item["id"]),
+                        "label": item.get("label"),
+                        "kind": "response_rejected",
+                        "response": item.get("rejection_response"),
+                    }
+                )
+            elif self._item_complete(item):
+                completed += 1
+            else:
+                pending += 1
+                errors.append(
+                    {
+                        "id": int(item["id"]),
+                        "label": item.get("label"),
+                        "kind": (
+                            "awaiting_response"
+                            if item.get("delivered")
+                            else "undelivered"
+                        ),
+                    }
+                )
+        exchanges_out = []
+        for ex in self._exchanges:
+            if int(ex.get("boot_index", 0)) != int(target_boot):
+                continue
+            fids = list(ex.get("frame_ids") or ())
+            ex_completed = 0
+            ex_rejected = 0
+            ex_cancelled = 0
+            ex_pending = 0
+            for fid in fids:
+                it = by_id.get(int(fid))
+                if it is None:
+                    continue
+                if it.get("cancelled"):
+                    ex_cancelled += 1
+                elif it.get("response_rejected"):
+                    ex_rejected += 1
+                elif self._item_complete(it):
+                    ex_completed += 1
+                else:
+                    ex_pending += 1
+            if ex_rejected > 0:
+                ex_status = "rejected"
+            elif ex_cancelled > 0:
+                ex_status = "cancelled"
+            elif ex_pending > 0:
+                ex_status = "incomplete"
+            else:
+                ex_status = "completed"
+            exchanges_out.append(
+                {
+                    "id": int(ex["id"]),
+                    "label": ex.get("label"),
+                    "peripheral": ex.get("peripheral"),
+                    "steps": len(fids),
+                    "completed_steps": int(ex_completed),
+                    "pending_steps": int(ex_pending),
+                    "rejected_steps": int(ex_rejected),
+                    "cancelled_steps": int(ex_cancelled),
+                    "status": ex_status,
+                }
+            )
+        sessions_out = [
+            session.summary() for session in self._uart_sessions.values()
+        ]
+        all_completed = bool(
+            expected > 0 and pending == 0 and rejected == 0 and cancelled == 0
+        )
+        failed = bool(
+            expected > 0 and (pending > 0 or rejected > 0 or cancelled > 0)
+        )
+        return {
+            "boot_index": int(target_boot),
+            "has_stimulus": bool(expected > 0),
+            "expected": int(expected),
+            "delivered": int(delivered),
+            "completed": int(completed),
+            "pending": int(pending),
+            "rejected": int(rejected),
+            "cancelled": int(cancelled),
+            "all_completed": all_completed,
+            "failed": failed,
+            "errors": errors,
+            "exchanges": exchanges_out,
+            "sessions": sessions_out,
+        }
+
+    def status(self, boot_index=None):
+        """Return structured per-boot (or 'all' boots) stimulus completion status."""
+        if boot_index == "all":
+            boot_indices = sorted(
+                set(int(item.get("boot_index", 0)) for item in self._queued)
+            )
+            by_boot = {}
+            total_expected = 0
+            total_delivered = 0
+            total_completed = 0
+            total_pending = 0
+            total_rejected = 0
+            total_cancelled = 0
+            all_errors = []
+            all_exchanges = []
+            for b_idx in boot_indices:
+                st = self._status_for_boot(b_idx)
+                by_boot[str(b_idx)] = st
+                total_expected += st["expected"]
+                total_delivered += st["delivered"]
+                total_completed += st["completed"]
+                total_pending += st["pending"]
+                total_rejected += st["rejected"]
+                total_cancelled += st["cancelled"]
+                for err in st["errors"]:
+                    e_copy = dict(err)
+                    e_copy["boot_index"] = int(b_idx)
+                    all_errors.append(e_copy)
+                for ex in st["exchanges"]:
+                    ex_copy = dict(ex)
+                    ex_copy["boot_index"] = int(b_idx)
+                    all_exchanges.append(ex_copy)
+            sessions_out = [
+                session.summary() for session in self._uart_sessions.values()
+            ]
+            return {
+                "scope": "all",
+                "has_stimulus": bool(total_expected > 0),
+                "expected": int(total_expected),
+                "delivered": int(total_delivered),
+                "completed": int(total_completed),
+                "pending": int(total_pending),
+                "rejected": int(total_rejected),
+                "cancelled": int(total_cancelled),
+                "all_completed": bool(
+                    total_expected > 0
+                    and total_pending == 0
+                    and total_rejected == 0
+                    and total_cancelled == 0
+                ),
+                "failed": bool(
+                    total_expected > 0
+                    and (
+                        total_pending > 0
+                        or total_rejected > 0
+                        or total_cancelled > 0
+                    )
+                ),
+                "errors": all_errors,
+                "exchanges": all_exchanges,
+                "sessions": sessions_out,
+                "by_boot": by_boot,
+            }
+        target_boot = self.boot_index if boot_index is None else int(boot_index)
+        return self._status_for_boot(target_boot)
+
+    def exchange_status(self, boot_index=None):
+        """Alias for :meth:`status`."""
+        return self.status(boot_index=boot_index)
 
     def report(self, boot_index=None):
         events = self._events
@@ -892,6 +1692,9 @@ class StimulusAPI:
             "delivery_hold_depth": int(self._delivery_hold_depth),
             "reported_event_count": int(self._reported_event_count),
             "last_completion_marker": self._last_completion_marker,
+            "exchanges": [dict(ex) for ex in self._exchanges],
+            "next_exchange_id": int(self._next_exchange_id),
+            "uart_sessions": dict(self._uart_sessions),
         }
 
     def restore_state(self, saved):
@@ -915,3 +1718,8 @@ class StimulusAPI:
         self._delivery_hold_depth = int(saved.get("delivery_hold_depth", 0))
         self._reported_event_count = int(saved.get("reported_event_count", 0))
         self._last_completion_marker = saved.get("last_completion_marker")
+        self._exchanges = [dict(ex) for ex in saved.get("exchanges", ())]
+        self._next_exchange_id = int(saved.get("next_exchange_id", 1))
+        if "uart_sessions" in saved and isinstance(saved.get("uart_sessions"), dict):
+            self._uart_sessions = dict(saved.get("uart_sessions"))
+        self._reattach_uart_sessions(prefer_fresh=True, reset_rx=True)
