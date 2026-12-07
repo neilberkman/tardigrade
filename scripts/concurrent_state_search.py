@@ -853,15 +853,19 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
             self._proc = getattr(self._audit_session, "_proc", None)
             return
         self._stdout_fp = open(self.stdout_log, "w", encoding="utf-8")
-        self._stderr_fp = open(self.stderr_log, "w", encoding="utf-8")
-        self._proc = subprocess.Popen(
-            self._cmd,
-            cwd=str(self.repo_root),
-            env=self._env,
-            stdout=self._stdout_fp,
-            stderr=self._stderr_fp,
-            start_new_session=True,
-        )
+        try:
+            self._stderr_fp = open(self.stderr_log, "w", encoding="utf-8")
+            self._proc = subprocess.Popen(
+                self._cmd,
+                cwd=str(self.repo_root),
+                env=self._env,
+                stdout=self._stdout_fp,
+                stderr=self._stderr_fp,
+                start_new_session=True,
+            )
+        except BaseException:
+            self._close_logs()
+            raise
 
     def _read_tail_logs(self) -> str:
         snippets = []
@@ -1335,6 +1339,9 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                 self._audit_session._terminate_proc()
             except Exception:
                 pass
+            self._proc = None
+            self._session_worker_seq = None
+            self._close_logs()
             return
         if self._proc is not None and self._proc.poll() is None:
             try:
@@ -1494,12 +1501,13 @@ def run_concurrent_state_search(
     spill_dir = tempfile.mkdtemp(prefix="state-search-traces-host-")
     configure_trace_spill(spill_dir)
     snapshot_summaries: List[Optional[Dict[str, Any]]] = []
-    started_workers = False
+    started_workers: List[RenodeStateSearchWorker] = []
     try:
-        # Start all N workers concurrently so startup costs overlap.
+        # Start all N workers concurrently so startup costs overlap; track each
+        # worker immediately so partial launch failures still clean up earlier ones.
         for w in workers:
             w.start()
-        started_workers = True
+            started_workers.append(w)
         ready_infos = [w.wait_ready(timeout_s=max(180.0, boot_timeout_s)) for w in workers]
         r0 = ready_infos[0]
         for wid, info in enumerate(ready_infos[1:], start=1):
@@ -1952,7 +1960,8 @@ def run_concurrent_state_search(
         # Shut down workers cleanly and collect snapshot_start summaries before report finalize.
         for w in workers:
             snapshot_summaries.append(w.shutdown())
-        started_workers = False
+            if w in started_workers:
+                started_workers.remove(w)
 
         merged_snapshot_start = _merge_worker_snapshot_summaries(snapshot_summaries)
         if merged_snapshot_start is not None:
@@ -2107,9 +2116,11 @@ def run_concurrent_state_search(
 
         return results
     finally:
-        if started_workers:
-            for w in workers:
+        for w in started_workers:
+            try:
                 w.terminate()
+            except Exception:
+                pass
         discard_trace_spill()
         if os.path.isdir(spill_dir):
             shutil.rmtree(spill_dir, ignore_errors=True)
