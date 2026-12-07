@@ -5408,12 +5408,12 @@ def _resolve_provable_fault_self_branch_target(start_addr, max_hops=8):
 
 
 def _is_unrecoverable_terminal_fault_for_followup_skip(
-    boot_outcome, fault_class, signals, p2_status, actual_writes
+    boot_outcome, fault_class, signals, p2_status, recovery_writes
 ):
     """Return True when cycle 0 hit an unrecoverable terminal fault with unchanged NVM."""
     if boot_outcome in ('success', 'success_wrong_slot'):
         return False
-    if int(actual_writes or 0) != 0:
+    if recovery_writes is None or int(recovery_writes) != 0:
         return False
     if isinstance(p2_status, dict) and int(p2_status.get('erases', 0) or 0) != 0:
         return False
@@ -21679,7 +21679,8 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
                         persist_snapshot=False, cycle_wall_timeout=None,
                         skip_followup_if_failed=False,
                         fault_uncorrectable_words=None,
-                        boot_timing_context=None):
+                        boot_timing_context=None,
+                        recovery_writes=None):
     # Shared epilogue for all fault runners.
     #
     # Handles: classify_fault_result, run_followup_boot_cycles, semantic state
@@ -21744,17 +21745,14 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
         if (_active_boot_ctx is not None and callable(_snap_counters_fn))
         else None
     )
-    _cycle0_recovery_writes = (
-        extra_fields.get('recovery_writes')
-        if isinstance(extra_fields, dict)
-        and extra_fields.get('recovery_writes') is not None
-        else (
-            p2_status.get('writes')
-            if isinstance(p2_status, dict)
-            and p2_status.get('writes') is not None
-            else actual_writes
-        )
-    )
+    if recovery_writes is not None:
+        _cycle0_recovery_writes = recovery_writes
+    elif isinstance(extra_fields, dict) and extra_fields.get('recovery_writes') is not None:
+        _cycle0_recovery_writes = extra_fields.get('recovery_writes')
+    elif isinstance(p2_status, dict) and p2_status.get('writes') is not None:
+        _cycle0_recovery_writes = p2_status.get('writes')
+    else:
+        _cycle0_recovery_writes = None
     if (
         not skip_followup_if_failed
         and bool(globals().get('skip_followup_on_terminal_fault', False))
@@ -24320,6 +24318,7 @@ def run_execute_fault(
                 and fault_snapshot_bytes is not None
             ),
             fault_uncorrectable_words=fault_uncorrectable_addresses,
+            recovery_writes=recovery_writes,
         )
     finally:
         globals().pop('_pending_boot_timing_context', None)
@@ -28465,6 +28464,7 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
             extra_fields=native_extra_fields,
             metadata_delta_pre_snapshot=md_pre_snapshot,
             fault_semantic_state=fault_semantic_state,
+            recovery_writes=recovery_writes,
         )
     finally:
         globals().pop('_pending_boot_timing_context', None)
@@ -29018,6 +29018,7 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
             metadata_delta_pre_snapshot=md_pre_snapshot,
             fault_semantic_state=fault_semantic_state,
             fault_uncorrectable_words=fault_uncorrectable_addresses,
+            recovery_writes=recovery_writes,
         )
     finally:
         globals().pop('_pending_boot_timing_context', None)
@@ -31728,6 +31729,7 @@ def _state_search_boot_state(
                 extra_fields=state_search_extra_fields,
                 fault_semantic_state=fault_semantic_state,
                 fault_uncorrectable_words=marked_addresses,
+                recovery_writes=recovery_writes,
             )
         finally:
             globals().pop('_pending_boot_timing_context', None)
