@@ -480,8 +480,10 @@ NVMemory Read Set Tracker Captures Exact Spans And Ignores Tooling
     Should Be Equal As Strings    ${complete}    true
     ${read_spans}=     Execute Command    python "print('|'.join(monitor.Machine['sysbus.mram'].ReadSetTracker.ReadSpansToString().strip().splitlines()))"
     ${read_spans}=     Strip String    ${read_spans}
-    # Default TrackPartialUnitSiblingReads=true marks unwritten sibling bytes of the 8-byte word as read (first 4B write leaves 68..71, second leaves 64..67).
-    Should Be Equal As Strings    ${read_spans}    4:4|32:4|64:8
+    # Default TrackPartialUnitSiblingReads=true marks unwritten sibling bytes of the 8-byte word as read:
+    # first 4B write (64..67) blinds 64..67 and marks unread sibling 68..71 as read;
+    # second 4B write (68..71) finds sibling 64..67 already in blindWriteMask, so 64..67 is not added to read_spans.
+    Should Be Equal As Strings    ${read_spans}    4:4|32:4|68:4
     ${write_spans}=    Execute Command    python "print('|'.join(monitor.Machine['sysbus.mram'].ReadSetTracker.WriteSpansToString().strip().splitlines()))"
     ${write_spans}=    Strip String    ${write_spans}
     Should Be Equal As Strings    ${write_spans}    64:8
@@ -669,3 +671,58 @@ MappedMRAMTracker XIP Code With Observed Persistent Ranges Tracks Record Reads A
     ${bad_xip}=        Execute Command    python "t=monitor.Machine['sysbus.mramTracker'].ReadSetTracker; print('%s|%s' % (str(t.Complete).lower(), t.IncompleteReason))"
     ${bad_xip}=        Strip String    ${bad_xip}
     Should Be Equal As Strings    ${bad_xip}    false|mapped_memory_xip_unobserved
+
+Read Set Tracker Blind Write Mask And Unmasked Read Semantics
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/NVMemoryController.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${CURDIR}/../platforms/cortex_m0_mram.repl
+    Execute Command    mram ProgramAddressBase 0x10100000
+    # 1. Blind erase/write 0x100..0x10F followed by read 0x100..0x10F -> excluded from read_spans, present in written_spans.
+    Execute Command    python "t=monitor.Machine['sysbus.mram'].ReadSetTracker; t.Begin(4096); t.MarkEraseBitRange(0x100, 16); t.MarkWriteBitRange(0x100, 16); t.RecordRead(0x100, 16)"
+    ${case1}=          Execute Command    python "t=monitor.Machine['sysbus.mram'].ReadSetTracker; print('%s|%s|%s' % ('|'.join(t.ReadSpansToString().strip().splitlines()), '|'.join(t.WriteSpansToString().strip().splitlines()), '|'.join(t.BlindWriteSpansToString().strip().splitlines())))"
+    ${case1}=          Strip String    ${case1}
+    Should Be Equal As Strings    ${case1}    |256:16|256:16
+    # 2. Read 0x200..0x20F before erase and program -> appears in BOTH read_spans and written_spans.
+    Execute Command    python "t=monitor.Machine['sysbus.mram'].ReadSetTracker; t.Begin(4096); t.RecordRead(0x200, 16); t.RecordErase(0x200, 16); t.RecordWrite(0x200, 16, False)"
+    ${case2}=          Execute Command    python "t=monitor.Machine['sysbus.mram'].ReadSetTracker; print('%s|%s' % ('|'.join(t.ReadSpansToString().strip().splitlines()), '|'.join(t.WriteSpansToString().strip().splitlines())))"
+    ${case2}=          Strip String    ${case2}
+    Should Be Equal As Strings    ${case2}    512:16|512:16
+    # 3. Partial blind overwrite 0x300..0x303 then read 0x300..0x30F -> read_spans records only 0x304..0x30F (772:12).
+    Execute Command    python "t=monitor.Machine['sysbus.mram'].ReadSetTracker; t.Begin(4096); t.RecordWrite(0x300, 4, False); t.RecordRead(0x300, 16)"
+    ${case3}=          Execute Command    python "t=monitor.Machine['sysbus.mram'].ReadSetTracker; print('%s|%s' % ('|'.join(t.ReadSpansToString().strip().splitlines()), '|'.join(t.WriteSpansToString().strip().splitlines())))"
+    ${case3}=          Strip String    ${case3}
+    Should Be Equal As Strings    ${case3}    772:12|768:4
+    # 4. Unmasked read (RecordUnmaskedRead and maskBlindWrites=False) records dependency even when blind-masked, and Begin clears blindWriteMask.
+    Execute Command    python "t=monitor.Machine['sysbus.mram'].ReadSetTracker; t.Begin(4096); t.RecordWrite(0x400, 8, False); t.RecordRead(0x400, 8); t.RecordUnmaskedRead(0x400, 4); t.RecordRead(0x404, 4, False)"
+    ${case4}=          Execute Command    python "t=monitor.Machine['sysbus.mram'].ReadSetTracker; print('%s|%s' % ('|'.join(t.ReadSpansToString().strip().splitlines()), '|'.join(t.WriteSpansToString().strip().splitlines())))"
+    ${case4}=          Strip String    ${case4}
+    Should Be Equal As Strings    ${case4}    1024:8|1024:8
+    # 5. NOR RMW write after blind erase does not add erased bytes to read_spans, while RMW without prior erase does.
+    Execute Command    python "t=monitor.Machine['sysbus.mram'].ReadSetTracker; t.Begin(4096); t.RecordErase(0x500, 16); t.RecordWrite(0x500, 8, True); t.RecordRead(0x500, 16); t.RecordWrite(0x600, 4, True)"
+    ${case5}=          Execute Command    python "t=monitor.Machine['sysbus.mram'].ReadSetTracker; print('%s|%s' % ('|'.join(t.ReadSpansToString().strip().splitlines()), '|'.join(t.WriteSpansToString().strip().splitlines())))"
+    ${case5}=          Strip String    ${case5}
+    Should Be Equal As Strings    ${case5}    1536:4|1280:16|1536:4
+    # 6. Begin clears prior blindWriteMask so a subsequent boot reading 0x100..0x10F records the read.
+    Execute Command    python "t=monitor.Machine['sysbus.mram'].ReadSetTracker; t.Begin(4096); t.RecordRead(0x100, 16)"
+    ${case6}=          Execute Command    python "t=monitor.Machine['sysbus.mram'].ReadSetTracker; print('%s|%d' % ('|'.join(t.ReadSpansToString().strip().splitlines()), int(t.BlindWrittenByteCount)))"
+    ${case6}=          Strip String    ${case6}
+    Should Be Equal As Strings    ${case6}    256:16|0
+    # 7. Real CPU boot blindly overwrites 8-byte word at 0x10100100..0x10100107 then reads it back -> excluded from read_spans!
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x10000000, 0x20002000); b.WriteDoubleWord(0x10000004, 0x10000041); b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x10000041)"
+    # ROM program at 0x40:
+    #   ldr r0, [pc, #16] -> 0x10100100 (at 0x54: aligned 0x44 + 0x10 = 0x54 -> 0x4804)
+    #   movs r1, #0x55 (0x2155); str r1, [r0, #0] (0x6001); str r1, [r0, #4] (0x6041)
+    #   ldr r2, [r0, #0] (0x6802); ldr r3, [r0, #4] (0x6843); b . (0xE7FE)
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4804),(0x42,0x2155),(0x44,0x6001),(0x46,0x6041),(0x48,0x6802),(0x4A,0x6843),(0x4C,0xE7FE),(0x54,0x0100),(0x56,0x1010)]; [b.WriteWord(0x10000000+o, v) for o,v in code]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    cpu Reset
+    Execute Command    cpu SP 0x20002000
+    Execute Command    cpu PC 0x10000041
+    Execute Command    python "m=monitor.Machine['sysbus.mram']; c=monitor.Machine['sysbus.cpu']; m.BeginReadSetTracking(c); m.ReadSetTracker.TrackPartialUnitSiblingReads = False"
+    Execute Command    emulation RunFor "0.005"
+    Execute Command    python "m=monitor.Machine['sysbus.mram']; c=monitor.Machine['sysbus.cpu']; m.StopReadSetTracking(c)"
+    ${cpu_case}=       Execute Command    python "t=monitor.Machine['sysbus.mram'].ReadSetTracker; print('%s|%s|%s' % (str(t.Complete).lower(), '|'.join(t.ReadSpansToString().strip().splitlines()), '|'.join(t.WriteSpansToString().strip().splitlines())))"
+    ${cpu_case}=       Strip String    ${cpu_case}
+    Should Be Equal As Strings    ${cpu_case}    true||256:8
