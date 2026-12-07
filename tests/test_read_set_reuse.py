@@ -1398,3 +1398,97 @@ def test_multicycle_rewrite_then_readback_achieves_read_set_reuse_hits():
     assert any(
         r.get("semantic_state", {}).get("repaired") is False for r in rows
     )
+
+
+def test_blind_overwrite_then_read_reuse_verifies_and_unmasked_pre_erase_prevents_false_reuse() -> None:
+    """Item 131: blind overwrite + read-back excludes overwritten region from read_spans,
+    enabling verified reuse hits (verifications_failed == 0), while an unmasked pre-erase
+    check keeps the dependency in read_spans so differing states do not falsely reuse."""
+    initial = _make_state(b"\xAA" * 0x400)
+    cal_ops = [
+        _write_op(0, 0x100, 0x11111111, 4),
+        _write_op(1, 0x104, 0x22222222, 4),
+        _write_op(2, 0x108, 0x33333333, 4),
+        _write_op(3, 0x200, 0x44444444, 4),
+    ]
+
+    def run_explorer(unmasked_pre_erase_check: bool):
+        def simulate_boot(state, _chain, _gen, *, record_read_set: bool):
+            raw = bytearray(state.materialize()["nvm"])
+            pre_erase_word = int.from_bytes(raw[0x100:0x104], "little")
+            # Blindly overwrite 0x100..0x10F and read it back for verification.
+            raw[0x100:0x110] = b"\x55" * 16
+            readback = bytes(raw[0x100:0x110])
+            # Always read control header at 0x000..0x004.
+            header = int.from_bytes(raw[0x000:0x004], "little")
+            # When unmasked_pre_erase_check is True, the recovery path also inspected
+            # 0x100..0x103 BEFORE erasing it (changing semantic output based on pre-boot bits).
+            sem = {
+                "header": header,
+                "readback_sum": sum(readback),
+            }
+            if unmasked_pre_erase_check:
+                sem["pre_erase_word"] = pre_erase_word
+            res = _ok_result(outcome="success", probe=sem)
+            final_state = _make_state(bytes(raw))
+            if record_read_set:
+                # Blind overwrite of 0x100..0x10F masks subsequent readback of 0x100..0x10F.
+                # Only 0x000..0x004 (plus 0x100..0x104 if unmasked pre-erase read occurred)
+                # appears in read_spans.
+                read_spans = [(0x000, 4)]
+                if unmasked_pre_erase_check:
+                    read_spans.append((0x100, 4))
+                written_spans = [(0x100, 16)]
+                res["_read_set_observation"] = {
+                    "complete": True,
+                    "spans_by_region": {"nvm": tuple(read_spans)},
+                    "written_spans_by_region": {"nvm": tuple(written_spans)},
+                    "has_recovery_trace": False,
+                    "final_state_delta": compute_state_delta(
+                        state,
+                        final_state,
+                        written_spans_by_region={"nvm": tuple(written_spans)},
+                    ),
+                }
+            return res, [], final_state
+
+        explorer = RecoveryStateExplorer(
+            initial_state=initial,
+            calibration_operations=cal_ops,
+            first_cuts=[("write", i) for i in range(len(cal_ops))],
+            max_cuts=1,
+            max_new_states=32,
+            max_wall_time_s=60.0,
+            clock=lambda: 0.0,
+            boot_state=lambda s, c, g: simulate_boot(s, c, g, record_read_set=True)[:2],
+            flash_base=0x10100000,
+            backend_kind="mram",
+            torn_word_mode="corrupted",
+            read_set_reuse={"enabled": True, "verify_every": 1},
+            determinism_verified=True,
+            read_tracking_complete=True,
+            verify_read_set_reuse=lambda s, c, g, _d: simulate_boot(
+                s, c, g, record_read_set=False
+            ),
+        )
+        return explorer.run()
+
+    # Positive: blind overwrite + read-back excludes 0x100..0x10F -> cuts 1, 2, 3 reuse cut 0!
+    rows_masked, summary_masked = run_explorer(unmasked_pre_erase_check=False)
+    assert summary_masked["stopped_reason"] == "complete"
+    assert summary_masked["states_reused_by_read_set"] == 3
+    assert summary_masked["read_set_reuse"]["verifications_run"] == 3
+    assert summary_masked["read_set_reuse"]["verifications_passed"] == 3
+    assert summary_masked["read_set_reuse"]["verifications_failed"] == 0
+
+    # Negative: unmasked pre-erase read keeps 0x100..0x104 in read_spans ->
+    # cut 0 (corrupted 0x100..0x104) differs from cuts 1..3 (committed 0x11111111 at 0x100..0x104),
+    # so cut 1 MUST execute cleanly while cuts 2 and 3 reuse cut 1, with zero verification failures!
+    rows_unmasked, summary_unmasked = run_explorer(unmasked_pre_erase_check=True)
+    assert summary_unmasked["stopped_reason"] == "complete"
+    assert summary_unmasked["states_reused_by_read_set"] == 2
+    assert summary_unmasked["read_set_reuse"]["verifications_run"] == 2
+    assert summary_unmasked["read_set_reuse"]["verifications_passed"] == 2
+    assert summary_unmasked["read_set_reuse"]["verifications_failed"] == 0
+    seen_pre_words = {r["semantic_state"]["pre_erase_word"] for r in rows_unmasked}
+    assert 0x11111111 in seen_pre_words and len(seen_pre_words) == 2

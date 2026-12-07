@@ -662,6 +662,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public long Size { get; private set; }
         public long ReadByteCount { get; private set; }
         public long WrittenByteCount { get; private set; }
+        public long BlindWrittenByteCount { get; private set; }
         public bool HasObservedRanges => observedRangeStarts != null && observedRangeStarts.Length > 0;
         // When true (e.g. non-terminal generations capturing whole-unit ProgramTrace),
         // unwritten sibling bytes inside a partially written program unit are added
@@ -705,10 +706,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             TotalWrites = 0;
             ReadByteCount = 0;
             WrittenByteCount = 0;
+            BlindWrittenByteCount = 0;
             if(memorySize <= 0)
             {
                 readBits = null;
                 writtenBits = null;
+                blindWriteMask = null;
                 MarkIncomplete("non_positive_memory_size");
                 return;
             }
@@ -716,6 +719,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 readBits = null;
                 writtenBits = null;
+                blindWriteMask = null;
                 MarkIncomplete("memory_size_exceeds_read_set_limit");
                 return;
             }
@@ -724,11 +728,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 readBits = new ulong[words];
                 writtenBits = new ulong[words];
+                blindWriteMask = new ulong[words];
             }
             else
             {
                 Array.Clear(readBits, 0, readBits.Length);
                 Array.Clear(writtenBits, 0, writtenBits.Length);
+                Array.Clear(blindWriteMask, 0, blindWriteMask.Length);
             }
         }
 
@@ -746,6 +752,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             TotalWrites = 0;
             ReadByteCount = 0;
             WrittenByteCount = 0;
+            BlindWrittenByteCount = 0;
             if(readBits != null)
             {
                 Array.Clear(readBits, 0, readBits.Length);
@@ -753,6 +760,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(writtenBits != null)
             {
                 Array.Clear(writtenBits, 0, writtenBits.Length);
+            }
+            if(blindWriteMask != null)
+            {
+                Array.Clear(blindWriteMask, 0, blindWriteMask.Length);
             }
         }
 
@@ -766,6 +777,16 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         }
 
         public void RecordRead(long offset, int length)
+        {
+            RecordRead(offset, length, true);
+        }
+
+        public void RecordUnmaskedRead(long offset, int length)
+        {
+            RecordRead(offset, length, false);
+        }
+
+        public void RecordRead(long offset, int length, bool maskBlindWrites)
         {
             if(!Enabled || !Complete || length <= 0 || readBits == null)
             {
@@ -785,10 +806,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 return;
             }
+            ulong[] excludeMask = maskBlindWrites ? blindWriteMask : null;
             if(!HasObservedRanges)
             {
                 TotalReads++;
-                ReadByteCount += MarkBitRange(readBits, start, end);
+                ReadByteCount += MarkBitRangeMasked(readBits, excludeMask, start, end);
                 return;
             }
             bool matched = false;
@@ -809,7 +831,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 if(ovStart < ovEnd)
                 {
                     matched = true;
-                    ReadByteCount += MarkBitRange(readBits, ovStart, ovEnd);
+                    ReadByteCount += MarkBitRangeMasked(readBits, excludeMask, ovStart, ovEnd);
                 }
             }
             if(matched)
@@ -845,10 +867,32 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             TotalWrites++;
             WrittenByteCount += MarkBitRange(writtenBits, start, end);
-            if(readModifyWrite && readBits != null)
+            if(readModifyWrite)
             {
-                ReadByteCount += MarkBitRange(readBits, start, end);
+                if(readBits != null)
+                {
+                    ReadByteCount += MarkBitRangeMasked(readBits, blindWriteMask, start, end);
+                }
             }
+            else if(blindWriteMask != null)
+            {
+                BlindWrittenByteCount += MarkBitRange(blindWriteMask, start, end);
+            }
+        }
+
+        public void RecordErase(long offset, int length)
+        {
+            RecordWrite(offset, length, false);
+        }
+
+        public void MarkWriteBitRange(long offset, int length)
+        {
+            RecordWrite(offset, length, false);
+        }
+
+        public void MarkEraseBitRange(long offset, int length)
+        {
+            RecordErase(offset, length);
         }
 
         public void RecordPartialUnitWrite(long unitOffset, int unitSize, long writeStart, int writeLength)
@@ -897,6 +941,15 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             return FormatSpans(writtenBits, Size);
         }
 
+        public string BlindWriteSpansToString()
+        {
+            if(!Complete || blindWriteMask == null || BlindWrittenByteCount == 0)
+            {
+                return string.Empty;
+            }
+            return FormatSpans(blindWriteMask, Size);
+        }
+
         private static long MarkBitRange(ulong[] bits, long start, long end)
         {
             long added = 0;
@@ -925,6 +978,37 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 {
                     bits[wordIdx] = before | mask;
                     added += PopCount(newlySet);
+                }
+                pos += run;
+            }
+            return added;
+        }
+
+        private static long MarkBitRangeMasked(ulong[] bits, ulong[] excludeMask, long start, long end)
+        {
+            if(excludeMask == null)
+            {
+                return MarkBitRange(bits, start, end);
+            }
+            long added = 0;
+            long pos = start;
+            while(pos < end)
+            {
+                int wordIdx = (int)(pos >> 6);
+                int bitOffset = (int)(pos & 63L);
+                long remaining = end - pos;
+                int run = (int)Math.Min(64L - bitOffset, remaining);
+                ulong mask = run == 64 ? ulong.MaxValue : (((1UL << run) - 1UL) << bitOffset);
+                ulong allowed = mask & ~excludeMask[wordIdx];
+                if(allowed != 0UL)
+                {
+                    ulong before = bits[wordIdx];
+                    ulong newlySet = allowed & ~before;
+                    if(newlySet != 0UL)
+                    {
+                        bits[wordIdx] = before | allowed;
+                        added += PopCount(newlySet);
+                    }
                 }
                 pos += run;
             }
@@ -990,6 +1074,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private ulong[] readBits;
         private ulong[] writtenBits;
+        private ulong[] blindWriteMask;
         private long[] observedRangeStarts;
         private long[] observedRangeEnds;
     }
