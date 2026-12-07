@@ -2681,6 +2681,18 @@ invariants:
 
 The module must define either `register_invariants()` returning a `{name: callable}` dict, or a module-level `INVARIANTS` dict.
 
+#### Custom invariant evidence in standalone reproducer bundles
+
+When a standalone reproducer bundle runs `verify_bundle()` (`checks/scripts/repro_bundle_checks.py`), each `InvariantViolation` is compared against the recorded report row by both **identity** and **observed evidence**:
+
+- **Identity:** `(name, finding_code)` plus any scalar string/integer values under `details` keys `relation`, `group`, `field`, `path`, `slot`, or `check`.
+- **Observed evidence (first matching rule wins):**
+  1. `details["after_cut"]` and/or `details["after_repeat"]` (lists of per-stage findings, matching `reference_state_atomicity`).
+  2. `details["evidence"]` or `details["observed"]` — recommended when your invariant also attaches ancillary diagnostic fields (timings, log excerpts, etc.) that should not participate in bundle matching. When `details["evidence"]` (or `details["observed"]`) is present, only that value is compared.
+  3. Otherwise, for custom invariants, **all remaining non-metadata, non-volatile keys** in `details` are normalized and compared (excluding `finding`, `finding_code`, `finding_codes`, promoted scalar identity fields, and volatile/fault-identity telemetry keys `fault_at`, `fault_type`, `fault_address`, `fault_sequence`, `operation_kind`, `wall_time_s`, `elapsed_s`, `duration_s`, `timestamp`, and `raw_log`).
+
+Evidence normalization sorts mapping keys recursively and compares top-level `evidence` / `after_cut` / `after_repeat` lists and any list-of-mappings order-insensitively, while preserving element order on ordered scalar lists. If replay raises the same `(name, finding_code)` with different evidence (for example, failing on cycle 1 instead of cycle 0 or with a different reason), `compare_failures()` reports it under `changed` and `verify_bundle()` sets `matches_report: false` and exits non-zero.
+
 ## Expect block
 
 The `expect` block tells the self-test harness whether this profile _should_ find issues:
