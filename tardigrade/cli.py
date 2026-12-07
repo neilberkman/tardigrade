@@ -80,9 +80,29 @@ def _resolve_runner_arg(value: str) -> str:
     return value
 
 
-def _audit_workdir(profile_path: Path) -> Path:
+def _looks_like_project_root(candidate: Path) -> bool:
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    if resolved == RUNTIME.resolve():
+        return True
+    return (
+        (resolved / "scripts" / "audit_bootloader.py").is_file()
+        or (resolved / "platforms").is_dir()
+        or (resolved / ".git").exists()
+    )
+
+
+def _audit_workdir(profile_path: Path, repo_root: Path | None = None) -> Path:
+    if repo_root is not None:
+        return repo_root.expanduser().resolve()
     parent = profile_path.parent
-    if parent.name == "profiles" and (parent.parent / "profiles").is_dir():
+    if (
+        parent.name == "profiles"
+        and (parent.parent / "profiles").is_dir()
+        and _looks_like_project_root(parent.parent)
+    ):
         return parent.parent
     return Path.cwd()
 
@@ -115,12 +135,12 @@ def _print_corpus_refusal(report):
         print("refused {}{}: {}".format(rule, identity, reason), file=sys.stderr)
 
 
-def _corpus_profile_settings(profile_path: Path):
+def _corpus_profile_settings(profile_path: Path, repo_root: Path | None = None):
     sys.path.insert(0, str(RUNTIME / "scripts"))
     from profile_loader import load_profile
 
     resolved_profile = profile_path.expanduser().resolve()
-    project_root = _audit_workdir(resolved_profile)
+    project_root = _audit_workdir(resolved_profile, repo_root=repo_root)
     profile = load_profile(resolved_profile, repo_root=project_root)
     search = profile.fault_sweep.phase2_fault.state_search
     corpus = search.corpus
@@ -180,12 +200,31 @@ def _missing_replay_shard_report(paths, replay_shard, shard_count):
     }
 
 
-def run_audit(profile: Path, output: Path, renode_test: str, timeout: int | None = None, extra_args=()):
+def run_audit(
+    profile: Path,
+    output: Path,
+    renode_test: str,
+    timeout: int | None = None,
+    extra_args=(),
+    repo_root: Path | None = None,
+):
     if timeout is not None and timeout <= 0:
         raise ValueError("--timeout must be positive")
     resolved_profile = profile.expanduser().resolve()
     resolved_output = output.expanduser().resolve()
     runner = _resolve_runner_arg(renode_test)
+    extra_list = list(extra_args)
+    resolved_repo_root = repo_root.expanduser().resolve() if repo_root is not None else None
+    if resolved_repo_root is None:
+        for idx, token in enumerate(extra_list):
+            if token == "--repo-root" and idx + 1 < len(extra_list):
+                resolved_repo_root = Path(extra_list[idx + 1]).expanduser().resolve()
+                break
+            if token.startswith("--repo-root="):
+                resolved_repo_root = Path(token.split("=", 1)[1]).expanduser().resolve()
+                break
+    elif not any(t == "--repo-root" or t.startswith("--repo-root=") for t in extra_list):
+        extra_list.extend(["--repo-root", str(resolved_repo_root)])
     command = [
         sys.executable,
         str(RUNTIME / "scripts/audit_bootloader.py"),
@@ -195,13 +234,13 @@ def run_audit(profile: Path, output: Path, renode_test: str, timeout: int | None
         str(resolved_output),
         "--renode-test",
         runner,
-        *extra_args,
+        *extra_list,
     ]
     env = os.environ.copy()
     env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
     if timeout is not None:
         env.setdefault("OTA_RENODE_POINT_TIMEOUT_S", str(timeout))
-    workdir = _audit_workdir(resolved_profile)
+    workdir = _audit_workdir(resolved_profile, repo_root=resolved_repo_root)
     process = subprocess.Popen(command, cwd=str(workdir), env=env, start_new_session=True)
     try:
         return process.wait(timeout=timeout)
@@ -241,6 +280,7 @@ def main(argv=None):
     audit = commands.add_parser("audit", help="run the profile-driven bootloader audit")
     audit.add_argument("--profile", required=True, type=Path)
     audit.add_argument("--output", required=True, type=Path)
+    audit.add_argument("--repo-root", type=Path, help="target checkout used by profile paths")
     audit.add_argument("--clause-map", type=Path, help="replace the software update clause mapping")
     audit.add_argument("--renode-test", default=runner)
     audit.add_argument("--resume-state-search", type=Path, metavar="CHECKPOINT",
@@ -315,6 +355,11 @@ def main(argv=None):
         "--profile",
         type=Path,
         help="derive the corpus path, retention limits, seeds, and replay shard",
+    )
+    corpus_merge.add_argument(
+        "--repo-root",
+        type=Path,
+        help="target checkout used by profile paths",
     )
     corpus_merge.add_argument(
         "--working",
@@ -557,7 +602,7 @@ def main(argv=None):
                 return 0
             if args.corpus_command == "merge":
                 profile_settings = (
-                    _corpus_profile_settings(args.profile)
+                    _corpus_profile_settings(args.profile, repo_root=args.repo_root)
                     if args.profile is not None
                     else None
                 )
@@ -765,6 +810,7 @@ def main(argv=None):
             args.renode_test,
             args.timeout,
             unknown,
+            repo_root=args.repo_root,
         )
     except (OSError, ValueError) as exc:
         parser.exit(2, f"tardigrade {args.command}: {exc}\n")
