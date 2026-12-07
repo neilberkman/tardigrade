@@ -223,3 +223,14 @@ def test_custom_memory_fault_tracker_short_circuits_reads_before_cpu_lookup() ->
     assert body.index("HasUncorrectableWordInSpan(") < cpu_lookup_pos
     assert "if(!needReadSet && !needReadObserver && !needUncorrectable)" in body[:cpu_lookup_pos]
     assert "SyncReadHookBinding(" in body
+
+
+def test_custom_memory_fault_tracker_raises_synchronous_bus_access_exception() -> None:
+    """Item 158: RaiseBusError throws BusAccessException and never picks NVIC via FirstOrDefault."""
+    src = (ROOT / "peripherals" / "CustomMemoryFaultTracker.cs").read_text(encoding="utf-8")
+    start = src.index("private void RaiseBusError(")
+    end = src.index("private bool TryResolveAddress(", start)
+    body = src[start:end]
+    assert "throw new BusAccessException(BusAccessError.GenericError);" in body
+    assert "ResolveNvicForCpu(" in body
+    assert "GetPeripheralsOfType<NVIC>().FirstOrDefault()" not in src

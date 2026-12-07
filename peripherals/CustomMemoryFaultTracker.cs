@@ -196,6 +196,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         }
 
         public int UncorrectableWordCount => uncorrectableWords.Count;
+        public bool ThrowBusAccessException { get; set; } = true;
         public bool LastFaultMarkedUncorrectable => lastFaultMarkedUncorrectable;
         public ulong UncorrectableReadCount => uncorrectableReadCount;
         public ulong LastUncorrectableReadWordAddress => lastUncorrectableReadWordAddress;
@@ -2212,16 +2213,54 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
         }
 
+        public NVIC ResolveNvicForCpu(CortexM cortexM)
+        {
+            if(cortexM == null || machine == null)
+            {
+                return null;
+            }
+            var allNvics = machine.GetPeripheralsOfType<NVIC>().ToList();
+            foreach(var candidate in allNvics)
+            {
+                if(candidate == null || candidate.IRQ == null || candidate.IRQ.Endpoints == null)
+                {
+                    continue;
+                }
+                foreach(var endpoint in candidate.IRQ.Endpoints)
+                {
+                    if(endpoint != null && ReferenceEquals(endpoint.Receiver, cortexM))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+            var nvicField = typeof(CortexM).GetField(
+                "nvic", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            if(nvicField != null)
+            {
+                var attached = nvicField.GetValue(cortexM) as NVIC;
+                if(attached != null)
+                {
+                    return attached;
+                }
+            }
+            return allNvics.Count == 1 ? allNvics[0] : null;
+        }
+
         private void RaiseBusError(ICPU cpu)
         {
             if(cpu == null || machine == null)
             {
                 return;
             }
+            if(ThrowBusAccessException)
+            {
+                throw new BusAccessException(BusAccessError.GenericError);
+            }
             var cortexM = cpu as CortexM;
             if(cortexM != null)
             {
-                var nvic = machine.GetPeripheralsOfType<NVIC>().FirstOrDefault();
+                var nvic = ResolveNvicForCpu(cortexM);
                 if(nvic != null)
                 {
                     var model = (cortexM.Model ?? string.Empty).ToLowerInvariant();

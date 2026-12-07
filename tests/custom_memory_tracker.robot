@@ -149,3 +149,72 @@ CustomMemoryFaultTracker Short Circuits Out Of Range Reads And Unbinds ReadHook 
     ${obs_after}=      Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; print('%d|%s|%s|%s' % (int(t.ReadCpuLookupCount), str(t.ReadObserver.Observed).lower(), str(t.ReadHookActive).lower(), str(m.ReadHook is None).lower()))"
     ${obs_after}=      Strip String    ${obs_after}
     Should Be Equal As Strings    ${obs_after}    1|true|false|true
+
+CustomMemoryFaultTracker Raises Synchronous Bus Fault On Byte Loop And Nested Lockup
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/CustomMemoryFaultTracker.cs"
+    Execute Command    include "${FIXTURE_MODEL}"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescriptionFromString "cpu: CPU.CortexM @ sysbus { cpuType: \\"cortex-m0+\\"; nvic: nvic }; nvic: IRQControllers.NVIC @ sysbus 0xE000E000 { -> cpu@0 }; boot: Memory.MappedMemory @ sysbus 0x00000000 { size: 0x1000 }; customMem: Memory.MinimalCustomMemory @ sysbus 0x10100000 { size: 0x2000; eraseFill: 0xFF }; tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000 { TargetPeripheral: customMem; FlashBaseAddress: 0x10100000; FlashSize: 0x2000; ProgramUnitSize: 16; EraseFill: 0xFF }; ram: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }"
+    # Acceptance test 1: 16-byte loop on ARMv6-M with PRIMASK=1 (cpsid i) reading marked 16-byte word at 0x10100100.
+    #   0x40: cpsid i            (0xB672)
+    #   0x42: ldr r0, [pc, #12]  (0x4803 -> 0x50: 0x10100100)
+    #   0x44: movs r1, #0        (0x2100)
+    #   0x46: ldrb r2, [r0, r1]  (0x5C42)  <-- must fault synchronously on r1==0!
+    #   0x48: adds r1, #1        (0x3101)
+    #   0x4A: cmp r1, #16        (0x2910)
+    #   0x4C: bne 0x46           (0xD1FB)
+    #   0x4E: b .                (0xE7FE)
+    #   HardFault at 0x80: b .   (0xE7FE)
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x00000041); b.WriteDoubleWord(0xC, 0x00000081); b.WriteWord(0x80, 0xE7FE)"
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0xB672),(0x42,0x4803),(0x44,0x2100),(0x46,0x5C42),(0x48,0x3101),(0x4A,0x2910),(0x4C,0xD1FB),(0x4E,0xE7FE),(0x50,0x0100),(0x52,0x1010)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.MarkWordUncorrectable(0x100)"
+    Execute Command    cpu Reset
+    Execute Command    emulation RunFor "0.005"
+    ${sync_summary}=   Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; print('%d|0x%08X|0x%08X|%d' % (int(t.UncorrectableReadCount), int(t.LastUncorrectableReadAddress), int(c.PC.RawValue), int(c.GetRegisterUnsafe(1).RawValue)))"
+    ${sync_summary}=   Strip String    ${sync_summary}
+    # Exactly 1 uncorrectable read at offset +0 (0x10100100), HardFault entered at 0x80, r1 stayed 0!
+    Should Be Equal As Strings    ${sync_summary}    1|0x10100100|0x00000080|0
+    # Acceptance test 2: Nested uncorrectable read inside HardFault handler triggers architectural lockup (0xEFFFFFFE).
+    #   0x80: ldr r0, [pc, #8]   (0x4802 -> 0x8C: 0x10100100)
+    #   0x82: ldr r1, [r0, #0]   (0x6801)  <-- nested fault inside exception 3!
+    #   0x84: movs r3, #0x55     (0x2355)  <-- must never execute!
+    #   0x86: b .                (0xE7FE)
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x80,0x4802),(0x82,0x6801),(0x84,0x2355),(0x86,0xE7FE),(0x8C,0x0100),(0x8E,0x1010)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.ClearUncorrectableReadLog()"
+    Execute Command    nvic Reset
+    Execute Command    cpu Reset
+    Execute Command    emulation RunFor "0.005"
+    ${lockup_summary}=    Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; print('%d|0x%08X|0x%X' % (int(t.UncorrectableReadCount), int(c.PC.RawValue), int(c.GetRegisterUnsafe(3).RawValue)))"
+    ${lockup_summary}=    Strip String    ${lockup_summary}
+    # 2 uncorrectable reads (main + nested inside HardFault), CPU entered lockup 0xEFFFFFFE, r3 stayed 0!
+    Should Be Equal As Strings    ${lockup_summary}    2|0xEFFFFFFE|0x0
+
+CustomMemoryFaultTracker Dual Cpu Faults Reading Cpu Only
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/CustomMemoryFaultTracker.cs"
+    Execute Command    include "${FIXTURE_MODEL}"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescriptionFromString "cpu0: CPU.CortexM @ sysbus { cpuType: \\"cortex-m0+\\"; nvic: nvic0 }; nvic0: IRQControllers.NVIC @ sysbus 0xE000E000 { -> cpu0@0 }; cpu1: CPU.CortexM @ sysbus { cpuType: \\"cortex-m0+\\"; nvic: nvic1 }; nvic1: IRQControllers.NVIC @ sysbus 0xE001E000 { -> cpu1@0 }; boot0: Memory.MappedMemory @ sysbus 0x00000000 { size: 0x1000 }; boot1: Memory.MappedMemory @ sysbus 0x00010000 { size: 0x1000 }; customMem: Memory.MinimalCustomMemory @ sysbus 0x10100000 { size: 0x2000; eraseFill: 0xFF }; tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000 { TargetPeripheral: customMem; FlashBaseAddress: 0x10100000; FlashSize: 0x2000; ProgramUnitSize: 16; EraseFill: 0xFF }; ram0: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }; ram1: Memory.MappedMemory @ sysbus 0x20010000 { size: 0x2000 }"
+    # cpu0 vector table at 0x00000000: reset=0x41 (b .), HardFault=0x81 (b .).
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x00000041); b.WriteDoubleWord(0xC, 0x00000081); b.WriteWord(0x40, 0xE7FE); b.WriteWord(0x80, 0xE7FE)"
+    # cpu1 vector table at 0x00010000: reset=0x10041 (reads marked 0x10100100), HardFault=0x10081 (b .).
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x10000, 0x20012000); b.WriteDoubleWord(0x10004, 0x00010041); b.WriteDoubleWord(0x1000C, 0x00010081); b.WriteWord(0x10080, 0xE7FE)"
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x10040,0x4802),(0x10042,0x6801),(0x10044,0xE7FE),(0x1004C,0x0100),(0x1004E,0x1010)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.MarkWordUncorrectable(0x100); monitor.Machine['sysbus.cpu0'].VectorTableOffset=0x0; monitor.Machine['sysbus.cpu1'].VectorTableOffset=0x10000"
+    Execute Command    cpu0 Reset
+    Execute Command    cpu1 Reset
+    Execute Command    python "monitor.Machine['sysbus.cpu1'].VectorTableOffset=0x10000"
+    Execute Command    emulation RunFor "0.005"
+    ${dual_sync}=      Execute Command    python "c0=monitor.Machine['sysbus.cpu0']; c1=monitor.Machine['sysbus.cpu1']; t=monitor.Machine['sysbus.tracker']; print('%d|0x%08X|0x%08X' % (int(t.UncorrectableReadCount), int(c0.PC.RawValue), int(c1.PC.RawValue)))"
+    ${dual_sync}=      Strip String    ${dual_sync}
+    # CPU 1 took HardFault at 0x00010080 while CPU 0 remained untouched at 0x00000040!
+    Should Be Equal As Strings    ${dual_sync}    1|0x00000040|0x00010080
+    # Verify per-CPU NVIC resolution returns each CPU's own attached NVIC (never FirstOrDefault).
+    ${nvic_match}=     Execute Command    python "t=monitor.Machine['sysbus.tracker']; c0=monitor.Machine['sysbus.cpu0']; c1=monitor.Machine['sysbus.cpu1']; n0=monitor.Machine['sysbus.nvic0']; n1=monitor.Machine['sysbus.nvic1']; print('%s|%s' % (str(t.ResolveNvicForCpu(c0) == n0).lower(), str(t.ResolveNvicForCpu(c1) == n1).lower()))"
+    ${nvic_match}=     Strip String    ${nvic_match}
+    Should Be Equal As Strings    ${nvic_match}    true|true
