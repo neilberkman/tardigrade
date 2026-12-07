@@ -642,6 +642,49 @@ def test_matched_chain_cross_check_defers_final_boot_to_explorer() -> None:
     assert "pchain_final_3" not in runtime.marks_seen_by_boot
 
 
+def test_pair_and_chain_cross_check_defer_live_trace_materialization_to_mismatch() -> None:
+    expected = SimpleNamespace(identity_hex=lambda: "computed-state")
+    for is_chain in (False, True):
+        # 1. Matched cross-check ends tracing without materializing the trace.
+        rt_ok = _Phase2Runtime()
+        events_ok: list[str] = []
+        rt_ok.ns["first_persistent_difference"] = lambda *_args: None
+        rt_ok.ns["_snapshot_mram_uncorrectable_offsets"] = rt_ok._fault_offsets
+        rt_ok.ns["_state_search_begin_live_trace"] = lambda _d: "obs"
+        rt_ok.ns["_state_search_end_live_trace"] = lambda _d: events_ok.append("end")
+        rt_ok.ns["_state_search_materialize_live_trace"] = lambda _o, _c=None: (
+            events_ok.append("materialize") or ("start", (), "base")
+        )
+        diag_ok: dict[str, object] = {}
+        if is_chain:
+            rt_ok.ns["run_phase2_fault_chain"]([(0, "w"), (1, "w"), (2, "w")], cross_check_expected=expected, diagnostic=diag_ok)
+        else:
+            rt_ok.ns["run_phase2_fault"](0, 1, cross_check_expected=expected, diagnostic=diag_ok)
+        assert "end" in events_ok
+        assert "materialize" not in events_ok
+        assert "live" not in diag_ok
+
+        # 2. Mismatched cross-check materializes diagnostic['live'] before returning.
+        rt_bad = _Phase2Runtime()
+        events_bad: list[str] = []
+        rt_bad.ns["first_persistent_difference"] = lambda *_args: {"kind": "bytes", "offset": 0}
+        rt_bad.ns["_snapshot_mram_uncorrectable_offsets"] = rt_bad._fault_offsets
+        rt_bad.ns["_state_search_begin_live_trace"] = lambda _d: "obs"
+        rt_bad.ns["_state_search_end_live_trace"] = lambda _d: events_bad.append("end")
+        rt_bad.ns["_state_search_materialize_live_trace"] = lambda _o, _c=None: (
+            events_bad.append("materialize") or ("start", [{"kind": "write"}], "base")
+        )
+        diag_bad: dict[str, object] = {}
+        if is_chain:
+            rt_bad.ns["run_phase2_fault_chain"]([(0, "w"), (1, "w"), (2, "w")], cross_check_expected=expected, diagnostic=diag_bad)
+            assert diag_bad.get("ordinal") == 3
+        else:
+            rt_bad.ns["run_phase2_fault"](0, 1, cross_check_expected=expected, diagnostic=diag_bad)
+            assert diag_bad.get("ordinal") == 2
+        assert events_bad.count("materialize") == 1
+        assert diag_bad.get("live") == ("start", [{"kind": "write"}], "base")
+
+
 def test_deferred_state_search_pair_cross_check_reuses_tracking_gate() -> None:
     runtime = _Phase2Runtime()
     runtime.miss_pair_second = True

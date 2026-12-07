@@ -47,7 +47,7 @@ from recovery_search import (
     select_first_cut_operations,
 )
 from recovery_state import PersistentState
-from recovery_trace_comparison import RecoveryTraceMismatch
+from recovery_trace_comparison import RecoveryTraceMismatch, compare_recovery_traces
 from renode_runner import (
     RenodeTimeoutError,
     externalize_large_runtime_payloads,
@@ -439,6 +439,9 @@ class ConcurrentBootCoordinator:
         self.poll_interval_s = float(poll_interval_s)
         self.clock = clock
         self._in_flight: Dict[int, Tuple[Tuple[Any, ...], int, float]] = {}
+        self._in_flight_cc: Dict[int, Tuple[int, float]] = {}
+        self._external_busy: set[int] = set()
+        self._completed_cc_wall_s: float = 0.0
         self._key_to_worker: Dict[Tuple[Any, ...], int] = {}
         self._completed: Dict[
             Tuple[Any, ...],
@@ -503,9 +506,58 @@ class ConcurrentBootCoordinator:
             stats["boots_completed"] += 1
             stats["active_s"] += min(elapsed_wall, measured_active) if elapsed_wall > 0 else measured_active
             self._completed[key] = (wid, result, ops, trace_base)
+        for worker in self.workers:
+            wid = worker.worker_id
+            if wid not in self._in_flight_cc:
+                continue
+            try:
+                cc_done = worker.poll_cross_check()
+            except BaseException as exc:
+                self._first_error = exc
+                self._abort_all_workers()
+                raise
+            if cc_done is None:
+                continue
+            seq, status, cc_s = cc_done
+            expected_seq, started_t = self._in_flight_cc.pop(wid)
+            if seq != expected_seq:
+                err = WorkerInfrastructureError(
+                    "worker {} returned out-of-order cross-check response seq {} (expected {})".format(
+                        wid, seq, expected_seq
+                    ),
+                    worker_id=wid,
+                    error_kind="worker_protocol_error",
+                )
+                self._first_error = err
+                self._abort_all_workers()
+                raise err
+            if not isinstance(status, dict) or status.get("matched") is not True:
+                err = WorkerInfrastructureError(
+                    "worker {} cross-check returned no positive proof".format(wid),
+                    worker_id=wid,
+                    error_kind="worker_cross_check_error",
+                )
+                self._first_error = err
+                self._abort_all_workers()
+                raise err
+            elapsed_wall = max(0.0, self.clock() - started_t)
+            measured_active = float(cc_s) if cc_s and cc_s > 0 else elapsed_wall
+            active_add = min(elapsed_wall, measured_active) if elapsed_wall > 0 else measured_active
+            self._per_worker[wid]["active_s"] += active_add
+            self._completed_cc_wall_s += active_add
+
+    @property
+    def completed_cc_wall_s(self) -> float:
+        return self._completed_cc_wall_s
 
     def _idle_workers(self) -> List[StateSearchWorkerInterface]:
-        return [w for w in self.workers if w.worker_id not in self._in_flight]
+        return [
+            w
+            for w in self.workers
+            if w.worker_id not in self._in_flight
+            and w.worker_id not in self._in_flight_cc
+            and w.worker_id not in self._external_busy
+        ]
 
     def _submit_to_worker(
         self,
@@ -647,10 +699,106 @@ class ConcurrentBootCoordinator:
         return result, ops, trace_base
 
     def wait_all_idle(self) -> None:
-        while self._in_flight:
+        while self._in_flight or self._in_flight_cc:
             self._poll_all()
-            if self._in_flight:
+            if self._in_flight or self._in_flight_cc:
                 time.sleep(self.poll_interval_s)
+
+    def wait_cross_checks_idle(self) -> None:
+        """Wait for all in-flight asynchronous cross-checks to finish and pass."""
+        while self._in_flight_cc:
+            self._poll_all()
+            if self._in_flight_cc:
+                time.sleep(self.poll_interval_s)
+
+    def submit_cross_check(
+        self,
+        *,
+        state: PersistentState,
+        chain: Sequence[Dict[str, Any]],
+        generation: int,
+        operation: Dict[str, Any],
+        source_for: Optional[Callable[[Sequence[Dict[str, Any]]], Tuple[Any, int, Any, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Dispatch a live cross-check onto an idle worker.
+
+        With ``len(workers) > 1`` and workers supporting async
+        ``submit_cross_check``/``poll_cross_check``, the check runs in parallel
+        with frontier boots and peer cross-checks; every dispatched check is
+        polled during exploration and awaited before finalizing results or
+        writing checkpoints, failing closed on any mismatch.
+        """
+        if self._started_at is None:
+            self._started_at = self.clock()
+        while True:
+            self._poll_all()
+            idle = self._idle_workers()
+            if idle:
+                worker = idle[0]
+                break
+            time.sleep(self.poll_interval_s)
+        if len(self.workers) <= 1 or not hasattr(worker, "submit_cross_check"):
+            wid = worker.worker_id
+            self._external_busy.add(wid)
+            t0 = self.clock()
+            try:
+                return worker.run_cross_check(
+                    state=state,
+                    chain=chain,
+                    generation=generation,
+                    operation=operation,
+                    source_for=source_for,
+                )
+            finally:
+                elapsed = max(0.0, self.clock() - t0)
+                self._per_worker[wid]["active_s"] += elapsed
+                self._completed_cc_wall_s += elapsed
+                self._external_busy.discard(wid)
+        try:
+            seq = worker.submit_cross_check(
+                state=state,
+                chain=chain,
+                generation=generation,
+                operation=operation,
+                source_for=source_for,
+            )
+        except BaseException as exc:
+            self._first_error = exc
+            self._abort_all_workers()
+            raise
+        self._in_flight_cc[worker.worker_id] = (seq, self.clock())
+        return {
+            "matched": True,
+            "state_identity": state.identity_hex(),
+        }
+
+    def run_on_idle_worker(
+        self,
+        fn: Callable[[StateSearchWorkerInterface], Any],
+        *,
+        on_start: Optional[Callable[[], None]] = None,
+    ) -> Any:
+        """Reserve one idle worker for a synchronous task while peers keep running."""
+        if self._started_at is None:
+            self._started_at = self.clock()
+        while True:
+            self._poll_all()
+            idle = self._idle_workers()
+            if idle:
+                worker = idle[0]
+                break
+            time.sleep(self.poll_interval_s)
+        wid = worker.worker_id
+        self._external_busy.add(wid)
+        t0 = self.clock()
+        try:
+            if on_start is not None:
+                on_start()
+            return fn(worker)
+        finally:
+            elapsed = max(0.0, self.clock() - t0)
+            self._per_worker[wid]["active_s"] += elapsed
+            self._external_busy.discard(wid)
 
     def drain_and_summarize(self, wall_time_s: Optional[float] = None) -> Dict[str, Any]:
         """Drain remaining speculative boots and compute utilization metrics."""
@@ -829,6 +977,12 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         self._pending_state: Optional[PersistentState] = None
         self._pending_record_rs: bool = False
         self._pending_started_t: float = 0.0
+        self._pending_cc_seq: Optional[int] = None
+        self._pending_cc_chain: List[Dict[str, Any]] = []
+        self._pending_cc_source_for: Optional[
+            Callable[[Sequence[Dict[str, Any]]], Tuple[Any, int, Any, Any]]
+        ] = None
+        self._pending_cc_deadline: float = 0.0
         self.ready_info: Optional[Dict[str, Any]] = None
         self.flash_base: int = 0
         self.startup_s: float = 0.0
@@ -930,7 +1084,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
             time.sleep(0.02)
 
     def is_busy(self) -> bool:
-        return self._pending_seq is not None
+        return self._pending_seq is not None or getattr(self, "_pending_cc_seq", None) is not None
 
     def _next_seq(self) -> int:
         self._seq += 1
@@ -1215,7 +1369,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                 )
             time.sleep(0.01)
 
-    def run_cross_check(
+    def submit_cross_check(
         self,
         *,
         state: PersistentState,
@@ -1223,25 +1377,12 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         generation: int,
         operation: Dict[str, Any],
         source_for: Optional[Callable[[Sequence[Dict[str, Any]]], Tuple[Any, int, Any, Any]]] = None,
-    ) -> Dict[str, Any]:
-        if self._pending_seq is not None:
+    ) -> int:
+        if self._pending_seq is not None or getattr(self, "_pending_cc_seq", None) is not None:
             raise RuntimeError("worker {} is busy".format(self.worker_id))
         seq = self._next_seq()
         sf = self.ipc_dir / "cc_{}.bin".format(seq)
         _atomic_write_bytes(sf, bytes(state.materialize()["nvm"]))
-        sources: Dict[str, Any] = {}
-        if source_for is not None:
-            for depth in range(1, len(chain) + 1):
-                try:
-                    expected_ops, full_len, comp_start, comp_base = source_for(chain[:depth])
-                    sources[str(depth)] = {
-                        "operations": [dict(op) for op in expected_ops],
-                        "full_length": int(full_len),
-                        "computed_start": comp_start,
-                        "computed_base": comp_base,
-                    }
-                except Exception:
-                    pass
         req_file = self.ipc_dir / "req_{}.json".format(seq)
         _atomic_write_json(req_file, {
             "cmd": "cross_check",
@@ -1253,51 +1394,144 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
             "chain": list(chain),
             "generation": int(generation),
             "operation": dict(operation) if isinstance(operation, dict) else operation,
-            "sources": sources,
+            "include_diagnostic": bool(source_for is not None),
         })
+        self._pending_cc_seq = seq
+        self._pending_cc_chain = list(chain)
+        self._pending_cc_source_for = source_for
+        self._pending_cc_deadline = time.monotonic() + self.boot_timeout_s * max(1, len(chain))
+        return seq
+
+    def poll_cross_check(self) -> Optional[Tuple[int, Dict[str, Any], float]]:
+        seq = getattr(self, "_pending_cc_seq", None)
+        if seq is None:
+            return None
         resp_file = self.ipc_dir / "resp_{}.json".format(seq)
-        deadline = time.monotonic() + self.boot_timeout_s * max(1, len(chain))
-        while True:
-            if resp_file.is_file():
+        if resp_file.is_file():
+            try:
+                resp = json.loads(resp_file.read_text(encoding="utf-8"))
+            finally:
                 try:
-                    resp = json.loads(resp_file.read_text(encoding="utf-8"))
-                finally:
-                    try:
-                        resp_file.unlink()
-                    except OSError:
-                        pass
-                if resp.get("ok"):
-                    return resp.get("status")
-                if isinstance(resp.get("mismatch"), dict):
-                    mm = resp["mismatch"]
-                    raise RecoveryTraceMismatch(
-                        mm.get("reason", "recovery state cross-check mismatch"),
-                        mm.get("comparison") or {},
-                        mm.get("kind", "recovery_state_cross_check_mismatch"),
+                    resp_file.unlink()
+                except OSError:
+                    pass
+            chain = self._pending_cc_chain
+            source_for = self._pending_cc_source_for
+            self._pending_cc_seq = None
+            self._pending_cc_chain = []
+            self._pending_cc_source_for = None
+            if resp.get("ok"):
+                cc_s = float(resp.get("worker_boot_s", 0.0) or 0.0)
+                return seq, resp.get("status"), cc_s
+            if isinstance(resp.get("deferred_mismatch"), dict):
+                dm = resp["deferred_mismatch"]
+                status = dm.get("status") or {}
+                ordinal = int(dm.get("ordinal", len(chain)))
+                live_start = dm.get("live_start")
+                live_ops = dm.get("live_operations") or []
+                live_base = dm.get("live_base")
+                base = int(dm.get("base", self.flash_base))
+                fill = int(dm.get("fill", 0xFF))
+                if source_for is not None:
+                    expected, full_length, computed_start, computed_base = source_for(
+                        chain[:ordinal]
                     )
-                raise WorkerInfrastructureError(
-                    "worker {} cross-check error: {}\n{}".format(
-                        self.worker_id,
-                        resp.get("error", "unknown"),
-                        resp.get("traceback", ""),
-                    ),
-                    worker_id=self.worker_id,
-                    error_kind="worker_cross_check_error",
+                else:
+                    expected, full_length, computed_start, computed_base = (
+                        [], 0, None, None
+                    )
+                difference = status.get("first_difference")
+                comparison = compare_recovery_traces(
+                    expected,
+                    live_ops,
+                    computed_start,
+                    live_start,
+                    base,
+                    fill,
+                    difference,
+                    cut_reached=difference is not None,
+                    trace_bases=(computed_base, live_base),
                 )
-            if self._proc is not None and self._proc.poll() is not None:
-                raise WorkerInfrastructureError(
-                    "worker {} crashed during cross-check (rc={})\n{}".format(
-                        self.worker_id, self._proc.returncode, self._read_tail_logs()
-                    ),
-                    worker_id=self.worker_id,
-                    error_kind="worker_crash",
+                comparison["cuts"] = list(chain[:ordinal])
+                if status.get("first_unreached_cut"):
+                    comparison["first_unreached_cut"] = status["first_unreached_cut"]
+                    comparison["live_boot_outcome"] = status.get("live_boot_outcome")
+                    comparison["live_fault_class"] = status.get("live_fault_class")
+                comparison["computed_full_trace_length"] = full_length
+                comparison["cut"] = ordinal
+                reason = status.get("error") or "recovery state cross-check mismatch"
+                if difference:
+                    reason = (
+                        "recovery state cross-check mismatch at {} "
+                        "({}; expected={} observed={})"
+                    ).format(
+                        difference.get("address", difference.get("name")),
+                        difference["kind"],
+                        difference.get("expected"),
+                        difference.get("observed"),
+                    )
+                raise RecoveryTraceMismatch(
+                    reason,
+                    comparison,
+                    status.get("error_kind", "recovery_state_cross_check_mismatch"),
                 )
-            if time.monotonic() >= deadline:
-                raise WorkerInfrastructureError(
-                    "worker {} timed out during cross-check".format(self.worker_id),
-                    worker_id=self.worker_id,
-                    error_kind="worker_timeout",
+            if isinstance(resp.get("mismatch"), dict):
+                mm = resp["mismatch"]
+                raise RecoveryTraceMismatch(
+                    mm.get("reason", "recovery state cross-check mismatch"),
+                    mm.get("comparison") or {},
+                    mm.get("kind", "recovery_state_cross_check_mismatch"),
                 )
+            raise WorkerInfrastructureError(
+                "worker {} cross-check error: {}\n{}".format(
+                    self.worker_id,
+                    resp.get("error", "unknown"),
+                    resp.get("traceback", ""),
+                ),
+                worker_id=self.worker_id,
+                error_kind="worker_cross_check_error",
+            )
+        if self._proc is not None and self._proc.poll() is not None:
+            self._pending_cc_seq = None
+            raise WorkerInfrastructureError(
+                "worker {} crashed during cross-check (rc={})\n{}".format(
+                    self.worker_id, self._proc.returncode, self._read_tail_logs()
+                ),
+                worker_id=self.worker_id,
+                error_kind="worker_crash",
+            )
+        if time.monotonic() >= self._pending_cc_deadline:
+            self._pending_cc_seq = None
+            raise WorkerInfrastructureError(
+                "worker {} timed out during cross-check".format(self.worker_id),
+                worker_id=self.worker_id,
+                error_kind="worker_timeout",
+            )
+        return None
+
+    def run_cross_check(
+        self,
+        *,
+        state: PersistentState,
+        chain: Sequence[Dict[str, Any]],
+        generation: int,
+        operation: Dict[str, Any],
+        source_for: Optional[Callable[[Sequence[Dict[str, Any]]], Tuple[Any, int, Any, Any]]] = None,
+        on_wait: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
+        self.submit_cross_check(
+            state=state,
+            chain=chain,
+            generation=generation,
+            operation=operation,
+            source_for=source_for,
+        )
+        while True:
+            done = self.poll_cross_check()
+            if done is not None:
+                return done[1]
+            if on_wait is not None:
+                on_wait()
             time.sleep(0.01)
 
     def shutdown(self) -> Optional[Dict[str, Any]]:
@@ -1683,8 +1917,7 @@ def run_concurrent_state_search(
         def cross_check(state: PersistentState, chain: Any, generation: int, operation: Any):
             if int(generation) < 2 or len(chain) < 2:
                 return False
-            coordinator.wait_all_idle()
-            return workers[0].run_cross_check(
+            return coordinator.submit_cross_check(
                 state=state,
                 chain=chain,
                 generation=generation,
@@ -1796,6 +2029,9 @@ def run_concurrent_state_search(
             now = clock()
             if not cadence.due(now, len(explorer.results)):
                 return
+            # Ensure every cross-check counted in explorer.summary has passed
+            # before persisting an intermediate checkpoint.
+            coordinator.wait_cross_checks_idle()
             cp = explorer.checkpoint(
                 inputs,
                 elapsed_s,
@@ -1956,10 +2192,19 @@ def run_concurrent_state_search(
         coordinator.start_window()
         try:
             results, summary = explorer.run(save_progress, preflight_exhausted)
+            coordinator.wait_all_idle()
         except RecoveryTraceMismatch as exc:
             return _mismatch_results(explorer, exc, preflight)
         run_wall_s = max(0.0, time.monotonic() - run_started)
         worker_util = coordinator.drain_and_summarize(wall_time_s=run_wall_s)
+        if coordinator.completed_cc_wall_s > 0.0:
+            summary["cross_check_wall_s"] = round(
+                max(
+                    float(summary.get("cross_check_wall_s", 0.0) or 0.0),
+                    coordinator.completed_cc_wall_s,
+                ),
+                6,
+            )
 
         if preflight:
             summary["determinism_preflight"] = preflight

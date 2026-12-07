@@ -181,6 +181,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public RecoveryTraceTimes TraceTimes => tracker.TraceTimes;
         public string WriteCallContextToString() => tracker.WriteCallContextToString();
         public string EraseCallContextToString() => tracker.EraseCallContextToString();
+        public void SetCallContextRanges(string spec) => tracker.SetCallContextRanges(spec);
+        public void ClearCallContextRanges() => tracker.ClearCallContextRanges();
 
         public byte[] FaultFlashSnapshot { get => tracker.FaultFlashSnapshot; set => tracker.FaultFlashSnapshot = value; }
 

@@ -407,6 +407,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public RecoveryTraceTimes TraceTimes => tracker.TraceTimes;
         public string WriteCallContextToString() => tracker.WriteCallContextToString();
         public string EraseCallContextToString() => tracker.EraseCallContextToString();
+        public void SetCallContextRanges(string spec) => tracker.SetCallContextRanges(spec);
+        public void ClearCallContextRanges() => tracker.ClearCallContextRanges();
 
         private ulong GetCurrentCpuPC()
         {
@@ -507,6 +509,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public void WriteTraceClear() => tracker.WriteTraceClear();
         public void EraseTraceClear() => tracker.EraseTraceClear();
         public string WriteTraceToString() => tracker.WriteTraceToString();
+        public IEnumerable<Tuple<ulong, int, ulong, int, ulong, string>> DrainWriteTraceContexts()
+            => tracker.DrainWriteTraceContexts();
         public string EraseTraceToString() => tracker.EraseTraceToString();
 
         private void WriteAcr(uint value)
