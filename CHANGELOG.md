@@ -8,6 +8,14 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- `_structured_checks_hold_mid_slice()` in `scripts/run_runtime_fault_sweep.py`
+  now reads the single observations `dict` returned by
+  `evaluate_structured_success_checks()` / `evaluate_success_checks()` without
+  tuple-unpacking it (which previously raised `ValueError` caught as `False`),
+  allowing `fault_sweep.stimulus_early_stop: immediate` to halt the CPU
+  mid-slice when configured `memory_checks`, `config_checks`, or
+  `bootloader_integrity` hold and reporting the mid-slice virtual halt timestamp
+  in `stopped_at_emulated_s`.
 - `RecoveryStateExplorer._corpus_boot()` now strips internal
   `_read_set_observation` payloads from corpus-replay result rows (and skips
   recording read-set observations during corpus replay in both single-worker
