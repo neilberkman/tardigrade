@@ -11186,6 +11186,17 @@ def parse_mram_program_trace(trace_text, memory_size, bus_base, call_context_tex
     return events
 
 
+def _embed_mram_evidence_write_trace():
+    if bool(globals().get('embed_mram_evidence_write_trace', False)):
+        return True
+    _os_mod = globals().get('os')
+    if _os_mod is None:
+        return False
+    return str(
+        _os_mod.environ.get('TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE', '') or ''
+    ).strip().lower() in ('1', 'true', 'yes')
+
+
 def collect_mram_fault_evidence(selected_write_index, expected_backend_index, operation_kind=None):
     """Return validated MRAM evidence plus the peripheral's immediate snapshot."""
     data = backend['data']
@@ -11520,15 +11531,11 @@ def collect_mram_fault_evidence(selected_write_index, expected_backend_index, op
         trace = parse_mram_program_trace(
             data.ProgramTraceToString(), memory_size, bus_base
         )
-        if hasattr(data, 'WriteCallContextToString'):
-            try:
-                mram_ctx_map = parse_call_context_map(data.WriteCallContextToString())
-                for item in trace:
-                    item_ctx = mram_ctx_map.get(int(item['write_index']))
-                    if item_ctx:
-                        item['call_context'] = item_ctx
-            except Exception:
-                pass
+        embed_trace = (
+            _embed_mram_evidence_write_trace()
+            if callable(globals().get('_embed_mram_evidence_write_trace'))
+            else False
+        )
         if len(trace) != int(data.ProgramTraceCount):
             raise ValueError('program trace count does not match exported trace')
         if not trace:
@@ -11541,6 +11548,20 @@ def collect_mram_fault_evidence(selected_write_index, expected_backend_index, op
                 )
             )
         fault_event = fault_events[0]
+        if hasattr(data, 'WriteCallContextToString'):
+            try:
+                mram_ctx_map = parse_call_context_map(data.WriteCallContextToString())
+                if embed_trace:
+                    for item in trace:
+                        item_ctx = mram_ctx_map.get(int(item['write_index']))
+                        if item_ctx:
+                            item['call_context'] = item_ctx
+                else:
+                    fault_ctx = mram_ctx_map.get(int(fault_event['write_index']))
+                    if fault_ctx:
+                        fault_event['call_context'] = fault_ctx
+            except Exception:
+                pass
         if (
             int(fault_event['write_index']) != write_index
             or int(fault_event['offset']) != offset
@@ -11558,9 +11579,11 @@ def collect_mram_fault_evidence(selected_write_index, expected_backend_index, op
             'intended_bytes': _program_bytes_hex(intended),
             'pre_program_bytes': _program_bytes_hex(pre_program),
             'post_fault_bytes': _program_bytes_hex(post_fault),
-            'write_trace': trace,
+            'write_trace_count': len(trace),
             'exact': True,
         })
+        if embed_trace:
+            evidence['write_trace'] = trace
         if fault_event.get('pc'):
             evidence['fault_pc'] = fault_event['pc']
         if fault_event.get('call_context'):
@@ -27291,35 +27314,43 @@ def _deferred_mram_replay_fault_evidence(
         )
 
     bus_base = int(backend.get('bus_base') or 0)
-    trace = []
+    embed_trace = (
+        _embed_mram_evidence_write_trace()
+        if callable(globals().get('_embed_mram_evidence_write_trace'))
+        else False
+    )
+    write_trace_count = 0
+    trace = [] if embed_trace else None
     for trace_event in events:
         trace_index = int(trace_event['write_index'])
         if trace_index > backend_index:
             break
-        is_fault = trace_index == backend_index
-        trace_item = {
-            'write_index': trace_index,
-            'program_address': fmt_u32(
-                bus_base + int(trace_event['offset'])
-            ),
-            'offset': int(trace_event['offset']),
-            'program_width': int(trace_event['width']),
-            'intended_bytes': value_hex(trace_event['value']),
-            'pre_program_bytes': value_hex(
-                trace_event['pre_program_value']
-            ),
-            'post_program_bytes': value_hex(
-                post_fault_value
-                if is_fault
-                else trace_event['completed_value']
-            ),
-            'faulted': is_fault,
-        }
-        if trace_event.get('pc'):
-            trace_item['pc'] = trace_event['pc']
-        if trace_event.get('call_context'):
-            trace_item['call_context'] = trace_event['call_context']
-        trace.append(trace_item)
+        write_trace_count += 1
+        if embed_trace:
+            is_fault = trace_index == backend_index
+            trace_item = {
+                'write_index': trace_index,
+                'program_address': fmt_u32(
+                    bus_base + int(trace_event['offset'])
+                ),
+                'offset': int(trace_event['offset']),
+                'program_width': int(trace_event['width']),
+                'intended_bytes': value_hex(trace_event['value']),
+                'pre_program_bytes': value_hex(
+                    trace_event['pre_program_value']
+                ),
+                'post_program_bytes': value_hex(
+                    post_fault_value
+                    if is_fault
+                    else trace_event['completed_value']
+                ),
+                'faulted': is_fault,
+            }
+            if trace_event.get('pc'):
+                trace_item['pc'] = trace_event['pc']
+            if trace_event.get('call_context'):
+                trace_item['call_context'] = trace_event['call_context']
+            trace.append(trace_item)
     evidence = {
         'contract_version': 1,
         'operation_kind': 'program',
@@ -27331,9 +27362,11 @@ def _deferred_mram_replay_fault_evidence(
         'intended_bytes': value_hex(event['value']),
         'pre_program_bytes': value_hex(event['pre_program_value']),
         'post_fault_bytes': value_hex(post_fault_value),
-        'write_trace': trace,
+        'write_trace_count': write_trace_count,
         'exact': True,
     }
+    if embed_trace:
+        evidence['write_trace'] = trace
     if event.get('pc'):
         evidence['fault_pc'] = event['pc']
     if event.get('call_context'):

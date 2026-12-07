@@ -125,9 +125,17 @@ def test_mram_contract_validates_address_width_snapshot_and_trace() -> None:
     assert evidence["program_address"] == "0x10000000"
     assert evidence["program_width"] == 16
     assert evidence["post_fault_bytes"] == post.hex()
-    assert len(evidence["write_trace"]) == 1
+    assert evidence["write_trace_count"] == 1
+    assert "write_trace" not in evidence
     assert observed_snapshot == bytearray(snapshot)
     assert raw_snapshot == snapshot
+
+    # Explicit opt-in embeds the full prefix when requested.
+    ns["embed_mram_evidence_write_trace"] = True
+    ns["_embed_mram_evidence_write_trace"] = lambda: True
+    opt_evidence, _, _ = ns["collect_mram_fault_evidence"](0, 1)
+    assert len(opt_evidence["write_trace"]) == 1
+    assert opt_evidence["write_trace_count"] == 1
 
 
 def test_mram_contract_fails_closed_without_trustworthy_width() -> None:
@@ -1192,5 +1200,118 @@ def test_attach_uncorrectable_read_signals_call_sites_match_signature() -> None:
         assert set(kw_names) <= allowed_kwargs
         assert "marked_at_fault" in kw_names
         assert "marked_offsets" not in kw_names
+
+
+def test_mram_fault_evidence_bounded_size_and_no_prefix_duplication() -> None:
+    """Item 161 acceptance tests 1 & 2: 16 cuts over 10,000 word writes stay compact with no write_trace bloat."""
+    import json
+    from audit_report import summarize_runtime_sweep
+
+    # Build 10,000 synthetic 8-byte program events.
+    events = [
+        {
+            "write_index": i + 1,
+            "offset": (i * 8) & 0x3FFFF,
+            "width": 8,
+            "value": 0x1122334455667788 ^ i,
+            "pre_program_value": 0xFFFFFFFFFFFFFFFF,
+            "completed_value": 0x1122334455667788 ^ i,
+            "pc": "0x08001234",
+            "call_context": "0x08001234@0x08001000@0x20001000@0x0@0x0@" + ("ab" * 64),
+        }
+        for i in range(10000)
+    ]
+    ns = _runtime_functions(
+        "_embed_mram_evidence_write_trace",
+        "_deferred_mram_replay_fault_evidence",
+        globals_dict={
+            "backend": {"kind": "mram", "bus_base": 0x10100000},
+            "tracking_start_address_config": 0x08000100,
+            "program_trace_file_path": "/tmp/fake_program_trace.csv",
+            "load_mram_program_trace_data": lambda _p: events,
+            "fmt_u32": lambda value: "0x{:08X}".format(int(value) & 0xFFFFFFFF),
+            "os": __import__("os"),
+        },
+    )
+
+    cut_indices = [int(round(i * 9999 / 15.0)) for i in range(16)]
+    rows = []
+    for idx in cut_indices:
+        ev = ns["_deferred_mram_replay_fault_evidence"](
+            selected_write_index=idx,
+            observed_pre_program_value=0xFFFFFFFFFFFFFFFF,
+            post_fault_value=0x0000000055667788 ^ idx,
+            marked_uncorrectable=False,
+        )
+        assert ev["exact"] is True
+        assert "write_trace" not in ev
+        assert ev["write_trace_count"] == idx + 1
+        for required_key in (
+            "backend_write_index",
+            "program_address",
+            "offset",
+            "program_width",
+            "intended_bytes",
+            "pre_program_bytes",
+            "post_fault_bytes",
+        ):
+            assert required_key in ev
+        rows.append({
+            "fault_at": idx,
+            "fault_requested": idx,
+            "fault_type": "w",
+            "fault_injected": True,
+            "fault_address": ev["program_address"],
+            "boot_outcome": "hardfault" if idx % 3 == 0 else "success",
+            "fault_class": "unrecoverable" if idx % 3 == 0 else "benign",
+            "mram_fault_evidence": ev,
+            "signals": {},
+        })
+
+    from profile_loader import load_profile
+
+    minimal_profile = load_profile(
+        str(ROOT / "examples" / "phase2_mram_parity" / "profile_deferred_state_search_16_uncorrectable.yaml"),
+        repo_root=ROOT,
+    )
+    summary = summarize_runtime_sweep(rows, total_writes=10000, profile=minimal_profile)
+    first_cut_states = {
+        "distinct_states": len(cut_indices),
+        "representatives": [
+            {"operation": "program", "operation_index": idx, "state_identity": f"st_{idx}"}
+            for idx in cut_indices
+        ],
+    }
+    report = {
+        "runtime_sweep_results": rows,
+        "summary": {"runtime_sweep": summary},
+        "first_cut_states": first_cut_states,
+    }
+    serialized = json.dumps(report)
+    assert len(serialized) < 5 * 1024 * 1024
+    # In practice, 16 cuts without O(K*N) prefixes are well under 100 KB.
+    assert len(serialized) < 100_000
+
+    # Verify summary failures still report write_trace_events counts from write_trace_count.
+    failure_rows = summary.get("failures") or []
+    assert failure_rows
+    for f_row in failure_rows:
+        f_ev = f_row.get("mram_fault_evidence") or {}
+        assert "write_trace" not in f_ev
+        assert f_ev.get("write_trace_events") == int(f_row["fault_at"]) + 1
+
+    def _contains_write_trace_list(obj) -> bool:
+        if isinstance(obj, dict):
+            if "write_trace" in obj and isinstance(obj["write_trace"], list):
+                return True
+            return any(_contains_write_trace_list(v) for v in obj.values())
+        if isinstance(obj, list):
+            return any(_contains_write_trace_list(v) for v in obj)
+        return False
+
+    assert not _contains_write_trace_list(report["summary"]["runtime_sweep"])
+    assert not _contains_write_trace_list(report["first_cut_states"])
+    assert not _contains_write_trace_list(report["runtime_sweep_results"])
+
 
 
