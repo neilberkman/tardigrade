@@ -3990,11 +3990,15 @@ def check_reference_state_atomicity(
     repeat_observations: List[Dict[str, Any]] = []
     inferred_append_once_cut_counts: Dict[str, int] = {}
     prev_repeat_append_once: Dict[str, Tuple[int, List[Any]]] = {}
+    unexpected_cut_append_once: Dict[str, Tuple[int, List[Any]]] = {}
     for path in append_once_specs:
-        if cut_by_path[path]["phase"] in {"before", "append_once"} and isinstance(
-            cut_by_path[path]["actual"], list
-        ):
-            prev_repeat_append_once[path] = (0, list(cut_by_path[path]["actual"]))
+        cut_phase_init = cut_by_path[path]["phase"]
+        cut_actual_init = cut_by_path[path]["actual"]
+        if isinstance(cut_actual_init, list):
+            if cut_phase_init in {"before", "append_once"}:
+                prev_repeat_append_once[path] = (0, list(cut_actual_init))
+            elif cut_phase_init == "unexpected":
+                unexpected_cut_append_once[path] = (0, list(cut_actual_init))
     for cycle_index, state in repeat_states:
         repeat_flat = _reference_atomicity_flatten(state)
         for path in tracked_paths:
@@ -4003,6 +4007,8 @@ def check_reference_state_atomicity(
             )
             expected = after_flat[path] if path in changed_paths else before_flat[path]
             repeat_rule = _reference_atomicity_repeat_rule(path, repeat_rules)
+            rewritten_prefix_positions: List[int] = []
+            rewritten_prefix_source: Optional[List[Any]] = None
             if recovered_first_boot_fault and path in fault_record_values:
                 expected = fault_record_values[path]
                 phase = (
@@ -4081,28 +4087,80 @@ def check_reference_state_atomicity(
                         cursor = end_cursor
                     return True
 
-                if cut_count is None:
-                    valid_expected = [
-                        _append_once_expected_for(candidate)
-                        for candidate in (0, 1)
+                def _find_rewritten_prefix_positions(
+                    candidate_actual: Any, persisted_prefix: List[Any]
+                ) -> List[int]:
+                    if not isinstance(candidate_actual, list):
+                        return []
+                    rewritten: List[int] = []
+                    for pos, expected_item in enumerate(persisted_prefix):
+                        if pos >= len(candidate_actual) or not _reference_atomicity_strict_equal(
+                            candidate_actual[pos], expected_item
+                        ):
+                            rewritten.append(pos)
+                    return rewritten
+
+                def _repeat_chunks_after(prev_cyc: int) -> List[List[Any]]:
+                    if cycle_deltas is None:
+                        return [spec["delta"]] * max(0, cycle_index - prev_cyc)
+                    start_idx = prev_cyc + 1
+                    missing_idx = [
+                        idx for idx in range(start_idx, cycle_index + 1)
+                        if idx not in cycle_deltas
                     ]
-                    if _append_once_matches_sequence(
-                        actual, spec["before"], _append_once_chunks_for(0, from_cycle=0)
-                    ):
-                        inferred_append_once_cut_counts[path] = 0
-                        prev_repeat_append_once[path] = (cycle_index, list(actual))
-                        expected = valid_expected[0]
-                        phase = "append_once"
-                    elif _append_once_matches_sequence(
-                        actual, spec["before"], _append_once_chunks_for(1, from_cycle=0)
-                    ):
-                        inferred_append_once_cut_counts[path] = 1
-                        prev_repeat_append_once[path] = (cycle_index, list(actual))
-                        expected = valid_expected[1]
-                        phase = "append_once"
+                    if missing_idx:
+                        raise ValueError(
+                            "reference_state_atomicity append_once path {!r} "
+                            "expected_cycle_deltas is missing repeat cycle "
+                            "index(es): {}".format(
+                                path, ", ".join(str(idx) for idx in missing_idx)
+                            )
+                        )
+                    return [cycle_deltas[idx] for idx in range(start_idx, cycle_index + 1)]
+
+                if cut_count is None:
+                    if path in unexpected_cut_append_once:
+                        prev_cyc, prev_list = unexpected_cut_append_once[path]
+                        new_chunks = _repeat_chunks_after(prev_cyc)
+                        cut_expected = list(prev_list)
+                        for chunk in new_chunks:
+                            cut_expected.extend(chunk)
+                        expected = cut_expected
+                        if _append_once_matches_sequence(actual, prev_list, new_chunks):
+                            unexpected_cut_append_once[path] = (cycle_index, list(actual))
+                            phase = "append_once"
+                        else:
+                            rewritten_pos = _find_rewritten_prefix_positions(
+                                actual, prev_list
+                            )
+                            if rewritten_pos:
+                                rewritten_prefix_positions = rewritten_pos
+                                rewritten_prefix_source = prev_list
+                                phase = "rewritten_after_unexpected_cut"
+                            else:
+                                phase = "unexpected"
                     else:
-                        expected = valid_expected
-                        phase = "unexpected"
+                        valid_expected = [
+                            _append_once_expected_for(candidate)
+                            for candidate in (0, 1)
+                        ]
+                        if _append_once_matches_sequence(
+                            actual, spec["before"], _append_once_chunks_for(0, from_cycle=0)
+                        ):
+                            inferred_append_once_cut_counts[path] = 0
+                            prev_repeat_append_once[path] = (cycle_index, list(actual))
+                            expected = valid_expected[0]
+                            phase = "append_once"
+                        elif _append_once_matches_sequence(
+                            actual, spec["before"], _append_once_chunks_for(1, from_cycle=0)
+                        ):
+                            inferred_append_once_cut_counts[path] = 1
+                            prev_repeat_append_once[path] = (cycle_index, list(actual))
+                            expected = valid_expected[1]
+                            phase = "append_once"
+                        else:
+                            expected = valid_expected
+                            phase = "unexpected"
                 else:
                     expected = _append_once_expected_for(cut_count)
                     prev_entry = prev_repeat_append_once.get(path)
@@ -4180,6 +4238,21 @@ def check_reference_state_atomicity(
             if repeat_rule == "append_once":
                 observation["append_once_delta"] = append_once_specs[path]["delta"]
                 observation["expected"] = expected
+                if rewritten_prefix_positions and rewritten_prefix_source is not None:
+                    observation["cut_actual"] = list(rewritten_prefix_source)
+                    observation["rewritten_positions"] = list(rewritten_prefix_positions)
+                    observation["rewritten_items"] = [
+                        {
+                            "position": pos,
+                            "cut": rewritten_prefix_source[pos],
+                            "actual": (
+                                actual[pos]
+                                if isinstance(actual, list) and pos < len(actual)
+                                else None
+                            ),
+                        }
+                        for pos in rewritten_prefix_positions
+                    ]
             if recovered_first_boot_fault and path in fault_record_values:
                 observation["first_boot_fault_record"] = True
                 observation["expected"] = expected
@@ -4192,7 +4265,7 @@ def check_reference_state_atomicity(
             ):
                 observation["repeat_rule"] = repeat_rule
             repeat_observations.append(observation)
-            if phase == "unexpected":
+            if phase in {"unexpected", "rewritten_after_unexpected_cut"}:
                 violations.append(observation)
         for path in sorted(set(repeat_flat) - reference_paths):
             if (
@@ -4312,12 +4385,19 @@ def check_reference_state_atomicity(
             details["finding_code"] = applied_finding_codes[0]
     else:
         details["finding_code"] = finding_code
+    def _format_violation_tag(item: Dict[str, Any]) -> str:
+        base = "{}:{}".format(item["stage"], item["path"])
+        positions = item.get("rewritten_positions")
+        if item.get("phase") == "rewritten_after_unexpected_cut" and positions:
+            pos_text = ", ".join(str(pos) for pos in positions)
+            return "{} (rewrote cut position{} {})".format(
+                base, "s" if len(positions) != 1 else "", pos_text
+            )
+        return base
+
     description = (
         "Observed state did not match an atomic reference boundary: {}.".format(
-            ", ".join(
-                "{}:{}".format(item["stage"], item["path"])
-                for item in unique_violations
-            )
+            ", ".join(_format_violation_tag(item) for item in unique_violations)
         )
     )
     failed_names: List[str] = []

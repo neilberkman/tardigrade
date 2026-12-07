@@ -2809,6 +2809,158 @@ def test_append_once_unreadable_cut_with_valid_repeat_fails_only_cut() -> None:
     assert known_one[0].details["after_repeat"][0]["expected"] == ["hdr", "a", "b", "b"]
 
 
+def test_append_once_repeat_after_unexpected_cut_checks_cut_prefix() -> None:
+    """Item 151 AT1-AT3: after an unexpected cut list, repeat must preserve the cut prefix."""
+    item_a = "A"
+    item_a_corrupt = "A'"
+    item_b = "B"
+    before = {"queue": {"items": [item_a]}}
+    after = {"queue": {"items": [item_a, item_b, item_b]}}
+    config = {
+        "repeat": {"queue.items": "append_once"},
+        "check_names": {
+            "rewritten_cut": "write_atomic",
+            "rewritten_repeat": "repeat_applied",
+        },
+    }
+
+    def _run(cycles, cfg=config, ref_before=before, ref_after=after):
+        cut = cycles[0]["semantic_state"]
+        result_dict = {
+            "boot_outcome": "success",
+            "final_boot_outcome": "success",
+            "boot_cycles": cycles,
+            "update_sequence": {"phase_records": [
+                {
+                    "phase_name": "prepare",
+                    "fault_injection": False,
+                    "semantic_state": ref_before,
+                },
+                {
+                    "phase_name": "campaign",
+                    "fault_injection": True,
+                    "semantic_state": cut,
+                },
+            ]},
+        }
+        return run_invariants(
+            _fault_result(cut),
+            [check_reference_state_atomicity],
+            invariant_config={"reference_state_atomicity": cfg},
+            result_dict=result_dict,
+            boot_cycles=cycles,
+            control_state=ref_after,
+        )
+
+    # AT1: Cut leaves [A', B] and repeat writes [A, B, B], rewriting position 0.
+    at1 = _run([
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a_corrupt, item_b]}}},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a, item_b, item_b]}}},
+    ])
+    assert [item.invariant_name for item in at1] == ["write_atomic", "repeat_applied"]
+    assert "position 0" in at1[1].description
+    rep_ev = at1[1].details["after_repeat"][0]
+    assert rep_ev["stage"] == "repeat"
+    assert rep_ev["path"] == "queue.items"
+    assert rep_ev["phase"] == "rewritten_after_unexpected_cut"
+    assert rep_ev["rewritten_positions"] == [0]
+    assert rep_ev["rewritten_items"] == [{"position": 0, "cut": item_a_corrupt, "actual": item_a}]
+    assert rep_ev["cut_actual"] == [item_a_corrupt, item_b]
+    assert rep_ev["expected"] == [item_a_corrupt, item_b, item_b]
+
+    # Truncating an item left at the cut also fails the repeat stage naming that position.
+    truncated = _run([
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a_corrupt, item_b]}}},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a_corrupt]}}},
+    ])
+    assert [item.invariant_name for item in truncated] == ["write_atomic", "repeat_applied"]
+    assert truncated[1].details["after_repeat"][0]["phase"] == "rewritten_after_unexpected_cut"
+    assert truncated[1].details["after_repeat"][0]["rewritten_positions"] == [1]
+    assert truncated[1].details["after_repeat"][0]["rewritten_items"] == [
+        {"position": 1, "cut": item_b, "actual": None}
+    ]
+
+    # Preserving the cut prefix but appending the wrong delta still fails the repeat stage.
+    wrong_delta = _run([
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a_corrupt, item_b]}}},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a_corrupt, item_b, "C"]}}},
+    ])
+    assert [item.invariant_name for item in wrong_delta] == ["write_atomic", "repeat_applied"]
+    assert wrong_delta[1].details["after_repeat"][0]["phase"] == "unexpected"
+
+    # AT2: Repeat preserves [A', B] and appends B -> only cut-stage violation.
+    at2 = _run([
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a_corrupt, item_b]}}},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a_corrupt, item_b, item_b]}}},
+    ])
+    assert [item.invariant_name for item in at2] == ["write_atomic"]
+    assert "after_repeat" not in at2[0].details
+
+    # Multi-cycle repeat after unexpected cut: preserving across cycles stays cut-only;
+    # rewriting position 0 on cycle 2 reports repeat cycle 2 naming position 0.
+    at2_multi_ok = _run([
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a_corrupt, item_b]}}},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a_corrupt, item_b, item_b]}}},
+        {"cycle": 2, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a_corrupt, item_b, item_b, item_b]}}},
+    ])
+    assert [item.invariant_name for item in at2_multi_ok] == ["write_atomic"]
+
+    at2_multi_rewrite = _run([
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a_corrupt, item_b]}}},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a_corrupt, item_b, item_b]}}},
+        {"cycle": 2, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a, item_b, item_b, item_b]}}},
+    ])
+    assert [item.invariant_name for item in at2_multi_rewrite] == ["write_atomic", "repeat_applied"]
+    assert at2_multi_rewrite[1].details["after_repeat"][0]["cycle"] == 2
+    assert at2_multi_rewrite[1].details["after_repeat"][0]["rewritten_positions"] == [0]
+
+    # AT3: Expected cut [A, B] and repeat [A, B, B] pass with zero violations.
+    at3 = _run([
+        {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a, item_b]}}},
+        {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": [item_a, item_b, item_b]}}},
+    ])
+    assert at3 == []
+
+    # Composition with ignore_fields (Item 148): cut prefix stays whole-element exact
+    # (including raw), while newly appended repeat items compare selected fields.
+    b0 = {"id": 10, "payload": "a", "raw": "11"}
+    b0_corrupt = {"id": 10, "payload": "a", "raw": "99"}
+    d_c0 = {"id": 20, "payload": "b", "raw": "22"}
+    d_c1 = {"id": 20, "payload": "b", "raw": "33"}
+    d_cut = {"id": 20, "payload": "b", "raw": "55"}
+    d_rep = {"id": 20, "payload": "b", "raw": "44"}
+    ign_cfg = {
+        "repeat": {"queue.items": {"mode": "append_once", "delta_len": 1, "ignore_fields": ["raw"]}},
+        "check_names": {
+            "rewritten_cut": "write_atomic",
+            "rewritten_repeat": "repeat_applied",
+        },
+    }
+    ign_preserve = _run(
+        [
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": [b0_corrupt, d_cut]}}},
+            {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": [b0_corrupt, d_cut, d_rep]}}},
+        ],
+        cfg=ign_cfg,
+        ref_before={"queue": {"items": [b0]}},
+        ref_after={"queue": {"items": [b0, d_c0, d_c1]}},
+    )
+    assert [item.invariant_name for item in ign_preserve] == ["write_atomic"]
+
+    ign_rewrite = _run(
+        [
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": {"queue": {"items": [b0_corrupt, d_cut]}}},
+            {"cycle": 1, "boot_outcome": "success", "semantic_state": {"queue": {"items": [b0, d_cut, d_rep]}}},
+        ],
+        cfg=ign_cfg,
+        ref_before={"queue": {"items": [b0]}},
+        ref_after={"queue": {"items": [b0, d_c0, d_c1]}},
+    )
+    assert [item.invariant_name for item in ign_rewrite] == ["write_atomic", "repeat_applied"]
+    assert ign_rewrite[1].details["after_repeat"][0]["phase"] == "rewritten_after_unexpected_cut"
+    assert ign_rewrite[1].details["after_repeat"][0]["rewritten_positions"] == [0]
+
+
 def test_control_require_initial_cycle_change_and_cycle_states_reject_missed_cycle0() -> None:
     before = {"device": {"serial": "OLD-1", "token": "AAA"}, "untouched": 7}
     after = {"device": {"serial": "NEW-2", "token": "BBB"}, "untouched": 7}
