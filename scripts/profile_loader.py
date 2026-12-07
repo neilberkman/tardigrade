@@ -12536,6 +12536,8 @@ def _parse_stimulus_config(raw: Any, ctx: str) -> Dict[str, Any]:
         "require_on_clean_phases",
         "require_on_faulted",
         "require_stimulus_present",
+        "only_on_success_boots",
+        "ignore_boot_outcomes",
     ))
     unknown = sorted(str(k) for k in set(raw) - allowed)
     if unknown:
@@ -12549,9 +12551,26 @@ def _parse_stimulus_config(raw: Any, ctx: str) -> Dict[str, Any]:
         "require_on_clean_phases",
         "require_on_faulted",
         "require_stimulus_present",
+        "only_on_success_boots",
     ):
         if key in raw and raw[key] is not None:
             out[key] = _parse_bool(raw[key], "{}.{}".format(ctx, key))
+    if "ignore_boot_outcomes" in raw and raw["ignore_boot_outcomes"] is not None:
+        raw_ignored = raw["ignore_boot_outcomes"]
+        if not isinstance(raw_ignored, list):
+            raise ProfileError(
+                "{}.ignore_boot_outcomes: expected list of outcome strings".format(ctx)
+            )
+        normalized_ignored: List[str] = []
+        for idx, entry in enumerate(raw_ignored):
+            if not isinstance(entry, str) or not entry.strip():
+                raise ProfileError(
+                    "{}.ignore_boot_outcomes[{}]: expected non-empty string".format(
+                        ctx, idx
+                    )
+                )
+            normalized_ignored.append(entry.strip().lower())
+        out["ignore_boot_outcomes"] = normalized_ignored
     return out
 
 
@@ -16598,6 +16617,8 @@ def _load_profile(
             "require_on_clean_phases",
             "require_on_faulted",
             "require_stimulus_present",
+            "only_on_success_boots",
+            "ignore_boot_outcomes",
         ):
             if sc_key in stimulus_config and sc_key not in merged_sc:
                 merged_sc[sc_key] = stimulus_config[sc_key]

@@ -7,6 +7,10 @@ class StimulusError(RuntimeError):
     """Raised when a queued stimulus cannot be configured or delivered."""
 
 
+class StimulusExchangeFailure(StimulusError):
+    """Raised by a callable frame producer to fail the active stimulus exchange."""
+
+
 def _frame_bytes(frame):
     if isinstance(frame, bytes):
         return frame
@@ -432,6 +436,10 @@ class StimulusAPI:
         self._exchanges = []
         self._next_exchange_id = 1
         self._last_progress_at_s = {}
+        self._boot_failures = []
+        self._active_producer_item = None
+
+    ExchangeFailure = StimulusExchangeFailure
 
     @staticmethod
     def _validate_response_timeout(value):
@@ -747,6 +755,9 @@ class StimulusAPI:
             "response_rejected": False,
             "response_timed_out": False,
             "response_skipped": False,
+            "producer_failed": False,
+            "producer_failure_reason": None,
+            "cancelled_intentionally": False,
             "response_timeout_s": validated_timeout,
             "timeout_at_s": None,
             "skip_empty": bool(skip_empty),
@@ -1010,7 +1021,11 @@ class StimulusAPI:
 
     @staticmethod
     def _item_complete(item):
-        if item.get("cancelled") or item.get("response_skipped"):
+        if (
+            item.get("cancelled")
+            or item.get("response_skipped")
+            or item.get("producer_failed")
+        ):
             return True
         if not item.get("delivered"):
             return False
@@ -1150,31 +1165,50 @@ class StimulusAPI:
         finally:
             self._exit_timing()
 
-    def _cancel_item(self, item, reason):
-        if item.get("delivered") or item.get("cancelled"):
-            return False
+    def _cancel_item(self, item, reason, intentional=False):
+        if intentional:
+            if self._item_complete(item):
+                return False
+        else:
+            if item.get("delivered") or item.get("cancelled"):
+                return False
         item["cancelled"] = True
-        self._events.append(
-            {
-                "id": int(item["id"]),
-                "label": item.get("label"),
-                "status": "cancelled",
-                "boot_index": int(item["boot_index"]),
-                "idle_symbol": item.get("idle_symbol"),
-                "reason": str(reason or "cancelled"),
-            }
-        )
+        if intentional:
+            item["cancelled_intentionally"] = True
+        event = {
+            "id": int(item["id"]),
+            "label": item.get("label"),
+            "status": "reset_cancelled" if intentional else "cancelled",
+            "boot_index": int(item["boot_index"]),
+            "idle_symbol": item.get("idle_symbol"),
+            "reason": str(
+                reason or ("reset_cancelled" if intentional else "cancelled")
+            ),
+        }
+        if intentional:
+            event["intentional"] = True
+        self._events.append(event)
         return True
 
-    def cancel_pending(self, boot_index=None, reason="cancelled by script"):
-        """Cancel undelivered frames without clearing boot-tree history."""
+    def cancel_pending(
+        self,
+        boot_index=None,
+        reason="cancelled by script",
+        intentional=False,
+    ):
+        """Cancel pending frames without clearing boot-tree history.
+
+        When ``intentional=True``, cancellations (for example from a reset hook
+        superseding pre-reboot frames) are recorded as ``reset_cancelled`` and
+        do not fail ``stimulus_completion``.
+        """
         selected_boot = None if boot_index is None else int(boot_index)
         cancelled = []
         affected_boots = set()
         for item in self._queued:
             if selected_boot is not None and item.get("boot_index") != selected_boot:
                 continue
-            if self._cancel_item(item, reason):
+            if self._cancel_item(item, reason, intentional=bool(intentional)):
                 cancelled.append(int(item["id"]))
                 affected_boots.add(int(item["boot_index"]))
         self._refresh_idle_hooks()
@@ -1182,6 +1216,62 @@ class StimulusAPI:
         for b_idx in sorted(affected_boots):
             self._maybe_notify_boot_complete(b_idx, last_event)
         return cancelled
+
+    def _record_producer_failure(self, item, reason, label=None):
+        reason_text = str(reason or "exchange_failed").strip() or "exchange_failed"
+        item["delivered"] = True
+        item["producer_failed"] = True
+        item["producer_failure_reason"] = reason_text
+        self._events.append(
+            {
+                "id": int(item["id"]),
+                "label": str(label) if label is not None else item.get("label"),
+                "status": "exchange_failed",
+                "boot_index": int(item["boot_index"]),
+                "idle_symbol": item.get("idle_symbol"),
+                "reason": reason_text,
+            }
+        )
+        self._cancel_dependent_handoff_items(
+            item, "exchange failed: {}".format(reason_text)
+        )
+
+    def fail_exchange(self, reason, boot_index=None, label=None):
+        """Explicitly fail the active callable frame producer or boot exchange.
+
+        Calling this inside a callable frame producer marks the current frame
+        as failed (with ``failed=True``, ``all_completed=False``, and
+        ``reason=<reason>``) rather than skipped when the callable returns
+        ``None``. Calling it outside a producer records a boot-level exchange
+        failure on ``boot_index`` (default: current boot).
+        """
+        reason_text = str(reason or "exchange_failed").strip() or "exchange_failed"
+        active_item = self._active_producer_item
+        if active_item is not None and (
+            boot_index is None
+            or int(boot_index) == int(active_item.get("boot_index", 0))
+        ):
+            self._record_producer_failure(active_item, reason_text, label=label)
+            return reason_text
+        target_boot = self.boot_index if boot_index is None else int(boot_index)
+        self._boot_failures.append(
+            {
+                "boot_index": int(target_boot),
+                "label": str(label) if label is not None else None,
+                "reason": reason_text,
+            }
+        )
+        self._events.append(
+            {
+                "id": None,
+                "label": str(label) if label is not None else None,
+                "status": "exchange_failed",
+                "boot_index": int(target_boot),
+                "idle_symbol": None,
+                "reason": reason_text,
+            }
+        )
+        return reason_text
 
     def _notify_boot(self):
         boot_index = self.boot_index
@@ -1402,7 +1492,19 @@ class StimulusAPI:
         )
         source = item["frame"]
         if callable(source):
-            produced = source()
+            prev_active = self._active_producer_item
+            self._active_producer_item = item
+            try:
+                produced = source()
+            except StimulusExchangeFailure as exc:
+                self._record_producer_failure(
+                    item, str(exc) or "exchange_failed"
+                )
+                return
+            finally:
+                self._active_producer_item = prev_active
+            if item.get("producer_failed"):
+                return
             if produced is None:
                 item["delivered"] = True
                 item["response_skipped"] = True
@@ -1556,6 +1658,8 @@ class StimulusAPI:
                 or item.get("response_rejected")
                 or item.get("response_timed_out")
                 or item.get("response_skipped")
+                or item.get("cancelled")
+                or item.get("producer_failed")
                 or predicate is None
             ):
                 continue
@@ -1695,6 +1799,8 @@ class StimulusAPI:
         self._exchanges = []
         self._next_exchange_id = 1
         self._last_progress_at_s = {}
+        self._boot_failures = []
+        self._active_producer_item = None
         self._queued = []
         self._events = []
         self._hook_callbacks = {}
@@ -1722,6 +1828,11 @@ class StimulusAPI:
             for item in self._queued
             if int(item.get("boot_index", 0)) == int(target_boot)
         ]
+        boot_failures = [
+            entry
+            for entry in self._boot_failures
+            if int(entry.get("boot_index", 0)) == int(target_boot)
+        ]
         by_id = dict((int(item["id"]), item) for item in boot_items)
         expected = len(boot_items)
         delivered = 0
@@ -1730,12 +1841,31 @@ class StimulusAPI:
         rejected = 0
         timed_out = 0
         cancelled = 0
+        intentionally_cancelled = 0
+        producer_failed = 0
         skipped = 0
+        failure_reason = None
         errors = []
         for item in boot_items:
             if item.get("delivered"):
                 delivered += 1
-            if item.get("response_skipped"):
+            if item.get("producer_failed"):
+                producer_failed += 1
+                fail_reason = (
+                    str(item.get("producer_failure_reason") or "exchange_failed").strip()
+                    or "exchange_failed"
+                )
+                if failure_reason is None:
+                    failure_reason = fail_reason
+                errors.append(
+                    {
+                        "id": int(item["id"]),
+                        "label": item.get("label"),
+                        "kind": "exchange_failed",
+                        "reason": fail_reason,
+                    }
+                )
+            elif item.get("response_skipped"):
                 skipped += 1
                 completed += 1
             elif item.get("response_timed_out"):
@@ -1749,6 +1879,8 @@ class StimulusAPI:
                         "timed_out_at_s": item.get("timeout_at_s"),
                     }
                 )
+            elif item.get("cancelled_intentionally"):
+                intentionally_cancelled += 1
             elif item.get("cancelled"):
                 cancelled += 1
                 cancel_reason = "cancelled"
@@ -1792,6 +1924,22 @@ class StimulusAPI:
                         ),
                     }
                 )
+        for bf in boot_failures:
+            producer_failed += 1
+            bf_reason = (
+                str(bf.get("reason") or "exchange_failed").strip()
+                or "exchange_failed"
+            )
+            if failure_reason is None:
+                failure_reason = bf_reason
+            errors.append(
+                {
+                    "id": None,
+                    "label": bf.get("label"),
+                    "kind": "exchange_failed",
+                    "reason": bf_reason,
+                }
+            )
         exchanges_out = []
         for ex in self._exchanges:
             if int(ex.get("boot_index", 0)) != int(target_boot):
@@ -1801,15 +1949,21 @@ class StimulusAPI:
             ex_rejected = 0
             ex_timed_out = 0
             ex_cancelled = 0
+            ex_intentionally_cancelled = 0
+            ex_failed = 0
             ex_pending = 0
             for fid in fids:
                 it = by_id.get(int(fid))
                 if it is None:
                     continue
-                if it.get("response_skipped"):
+                if it.get("producer_failed"):
+                    ex_failed += 1
+                elif it.get("response_skipped"):
                     ex_completed += 1
                 elif it.get("response_timed_out"):
                     ex_timed_out += 1
+                elif it.get("cancelled_intentionally"):
+                    ex_intentionally_cancelled += 1
                 elif it.get("cancelled"):
                     ex_cancelled += 1
                 elif it.get("response_rejected"):
@@ -1818,7 +1972,9 @@ class StimulusAPI:
                     ex_completed += 1
                 else:
                     ex_pending += 1
-            if ex_rejected > 0:
+            if ex_failed > 0:
+                ex_status = "exchange_failed"
+            elif ex_rejected > 0:
                 ex_status = "rejected"
             elif ex_timed_out > 0:
                 ex_status = "response_timeout"
@@ -1826,6 +1982,8 @@ class StimulusAPI:
                 ex_status = "cancelled"
             elif ex_pending > 0:
                 ex_status = "incomplete"
+            elif ex_intentionally_cancelled > 0 and ex_completed == 0:
+                ex_status = "reset_cancelled"
             else:
                 ex_status = "completed"
             exchanges_out.append(
@@ -1839,6 +1997,8 @@ class StimulusAPI:
                     "rejected_steps": int(ex_rejected),
                     "timed_out_steps": int(ex_timed_out),
                     "cancelled_steps": int(ex_cancelled),
+                    "intentionally_cancelled_steps": int(ex_intentionally_cancelled),
+                    "failed_steps": int(ex_failed),
                     "status": ex_status,
                 }
             )
@@ -1851,14 +2011,23 @@ class StimulusAPI:
             and rejected == 0
             and timed_out == 0
             and cancelled == 0
+            and producer_failed == 0
         )
         failed = bool(
-            expected > 0
-            and (pending > 0 or rejected > 0 or timed_out > 0 or cancelled > 0)
+            producer_failed > 0
+            or (
+                expected > 0
+                and (
+                    pending > 0
+                    or rejected > 0
+                    or timed_out > 0
+                    or cancelled > 0
+                )
+            )
         )
-        return {
+        out = {
             "boot_index": int(target_boot),
-            "has_stimulus": bool(expected > 0),
+            "has_stimulus": bool(expected > 0 or producer_failed > 0),
             "expected": int(expected),
             "delivered": int(delivered),
             "completed": int(completed),
@@ -1866,6 +2035,8 @@ class StimulusAPI:
             "rejected": int(rejected),
             "timed_out": int(timed_out),
             "cancelled": int(cancelled),
+            "intentionally_cancelled": int(intentionally_cancelled),
+            "producer_failed": int(producer_failed),
             "skipped": int(skipped),
             "all_completed": all_completed,
             "failed": failed,
@@ -1873,12 +2044,16 @@ class StimulusAPI:
             "exchanges": exchanges_out,
             "sessions": sessions_out,
         }
+        if failure_reason is not None:
+            out["reason"] = failure_reason
+        return out
 
     def status(self, boot_index=None):
         """Return structured per-boot (or 'all' boots) stimulus completion status."""
         if boot_index == "all":
             boot_indices = sorted(
                 set(int(item.get("boot_index", 0)) for item in self._queued)
+                | set(int(bf.get("boot_index", 0)) for bf in self._boot_failures)
             )
             by_boot = {}
             total_expected = 0
@@ -1888,7 +2063,10 @@ class StimulusAPI:
             total_rejected = 0
             total_timed_out = 0
             total_cancelled = 0
+            total_intentionally_cancelled = 0
+            total_producer_failed = 0
             total_skipped = 0
+            first_failure_reason = None
             all_errors = []
             all_exchanges = []
             for b_idx in boot_indices:
@@ -1901,7 +2079,11 @@ class StimulusAPI:
                 total_rejected += st["rejected"]
                 total_timed_out += st["timed_out"]
                 total_cancelled += st["cancelled"]
+                total_intentionally_cancelled += st["intentionally_cancelled"]
+                total_producer_failed += st["producer_failed"]
                 total_skipped += st["skipped"]
+                if first_failure_reason is None and st.get("reason"):
+                    first_failure_reason = str(st["reason"])
                 for err in st["errors"]:
                     e_copy = dict(err)
                     e_copy["boot_index"] = int(b_idx)
@@ -1913,9 +2095,9 @@ class StimulusAPI:
             sessions_out = [
                 session.summary() for session in self._uart_sessions.values()
             ]
-            return {
+            out = {
                 "scope": "all",
-                "has_stimulus": bool(total_expected > 0),
+                "has_stimulus": bool(total_expected > 0 or total_producer_failed > 0),
                 "expected": int(total_expected),
                 "delivered": int(total_delivered),
                 "completed": int(total_completed),
@@ -1923,6 +2105,8 @@ class StimulusAPI:
                 "rejected": int(total_rejected),
                 "timed_out": int(total_timed_out),
                 "cancelled": int(total_cancelled),
+                "intentionally_cancelled": int(total_intentionally_cancelled),
+                "producer_failed": int(total_producer_failed),
                 "skipped": int(total_skipped),
                 "all_completed": bool(
                     total_expected > 0
@@ -1930,14 +2114,18 @@ class StimulusAPI:
                     and total_rejected == 0
                     and total_timed_out == 0
                     and total_cancelled == 0
+                    and total_producer_failed == 0
                 ),
                 "failed": bool(
-                    total_expected > 0
-                    and (
-                        total_pending > 0
-                        or total_rejected > 0
-                        or total_timed_out > 0
-                        or total_cancelled > 0
+                    total_producer_failed > 0
+                    or (
+                        total_expected > 0
+                        and (
+                            total_pending > 0
+                            or total_rejected > 0
+                            or total_timed_out > 0
+                            or total_cancelled > 0
+                        )
                     )
                 ),
                 "errors": all_errors,
@@ -1945,6 +2133,9 @@ class StimulusAPI:
                 "sessions": sessions_out,
                 "by_boot": by_boot,
             }
+            if first_failure_reason is not None:
+                out["reason"] = first_failure_reason
+            return out
         target_boot = self.boot_index if boot_index is None else int(boot_index)
         return self._status_for_boot(target_boot)
 
@@ -1986,6 +2177,8 @@ class StimulusAPI:
             "last_completion_marker": self._last_completion_marker,
             "exchanges": [dict(ex) for ex in self._exchanges],
             "next_exchange_id": int(self._next_exchange_id),
+            "last_progress_at_s": dict(self._last_progress_at_s),
+            "boot_failures": [dict(entry) for entry in self._boot_failures],
             "uart_sessions": dict(self._uart_sessions),
         }
 
@@ -2012,6 +2205,11 @@ class StimulusAPI:
         self._last_completion_marker = saved.get("last_completion_marker")
         self._exchanges = [dict(ex) for ex in saved.get("exchanges", ())]
         self._next_exchange_id = int(saved.get("next_exchange_id", 1))
+        self._last_progress_at_s = dict(saved.get("last_progress_at_s") or {})
+        self._boot_failures = [
+            dict(entry) for entry in saved.get("boot_failures", ())
+        ]
+        self._active_producer_item = None
         if "uart_sessions" in saved and isinstance(saved.get("uart_sessions"), dict):
             self._uart_sessions = dict(saved.get("uart_sessions"))
         self._reattach_uart_sessions(prefer_fresh=True, reset_rx=True)
