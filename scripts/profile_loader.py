@@ -1316,6 +1316,7 @@ class ChainCorpusConfig:
 
     __slots__ = (
         "path",
+        "output_path",
         "replay_max_entries",
         "replay_max_wall_time_s",
         "retain_not_found_runs",
@@ -1327,11 +1328,13 @@ class ChainCorpusConfig:
         "error_on_approximate",
         "seed_chains",
         "replay_shard",
+        "_error_on_deferred_explicit",
     )
 
     def __init__(
         self,
         path: Optional[str] = None,
+        output_path: Optional[str] = None,
         replay_max_entries: int = 100,
         replay_max_wall_time_s: Optional[float] = None,
         retain_not_found_runs: int = 3,
@@ -1343,10 +1346,15 @@ class ChainCorpusConfig:
         error_on_approximate: bool = False,
         seed_chains: Optional[List[str]] = None,
         replay_shard: Any = 0,
+        error_on_deferred_explicit: bool = False,
     ) -> None:
         self.path = str(path).strip() if path is not None else None
         if self.path == "":
             raise ProfileError("state_search.corpus.path must not be empty")
+        self.output_path = str(output_path).strip() if output_path is not None else None
+        if self.output_path == "":
+            raise ProfileError("state_search.corpus.output_path must not be empty")
+        self._error_on_deferred_explicit = bool(error_on_deferred_explicit)
         if type(replay_max_entries) is not int or not 0 <= replay_max_entries <= MAX_PROFILE_FAULT_POINTS:
             raise ProfileError(
                 "state_search.corpus.replay_max_entries must be an integer from 0 through {}".format(
@@ -8817,14 +8825,27 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
                 "expected positive integer"
             )
         max_boots_without_new_coverage = int(raw_plateau)
+    replay_only_val = _parse_bool(
+        raw.get("replay_only", False),
+        "fault_sweep.phase2_fault.state_search.replay_only",
+    )
     corpus_raw = raw.get("corpus")
     if corpus_raw is None:
-        corpus = ChainCorpusConfig()
+        corpus = ChainCorpusConfig(error_on_deferred=bool(replay_only_val))
     elif isinstance(corpus_raw, str):
-        corpus = ChainCorpusConfig(path=corpus_raw)
+        corpus = ChainCorpusConfig(
+            path=corpus_raw,
+            error_on_deferred=bool(replay_only_val),
+        )
     elif isinstance(corpus_raw, dict):
+        eod_explicit = (
+            "error_on_deferred" in corpus_raw
+            and corpus_raw["error_on_deferred"] is not None
+        )
+        default_eod = bool(replay_only_val)
         corpus = ChainCorpusConfig(
             path=corpus_raw.get("path"),
+            output_path=corpus_raw.get("output_path"),
             replay_max_entries=corpus_raw.get("replay_max_entries", 100),
             replay_max_wall_time_s=corpus_raw.get("replay_max_wall_time_s"),
             retain_not_found_runs=corpus_raw.get("retain_not_found_runs", 3),
@@ -8842,7 +8863,7 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
                 "fault_sweep.phase2_fault.state_search.corpus.error_on_not_found",
             ),
             error_on_deferred=_parse_bool(
-                corpus_raw.get("error_on_deferred", False),
+                corpus_raw.get("error_on_deferred", default_eod),
                 "fault_sweep.phase2_fault.state_search.corpus.error_on_deferred",
             ),
             error_on_approximate=_parse_bool(
@@ -8851,6 +8872,7 @@ def _parse_recovery_state_search(raw: Optional[Dict[str, Any]]) -> RecoveryState
             ),
             seed_chains=corpus_raw.get("seed_chains", []),
             replay_shard=corpus_raw.get("replay_shard", 0),
+            error_on_deferred_explicit=eod_explicit,
         )
     else:
         raise ProfileError(
@@ -14528,7 +14550,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                     corpus,
                     frozenset(
                         {
-                            "path", "replay_max_entries", "replay_max_wall_time_s",
+                            "path", "output_path", "replay_max_entries", "replay_max_wall_time_s",
                             "retain_not_found_runs", "max_entries",
                             "error_on_regression", "error_on_different_failure",
                             "error_on_not_found", "error_on_deferred",

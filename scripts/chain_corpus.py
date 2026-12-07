@@ -1004,6 +1004,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     details = []
     completed_updates: Dict[str, List[Dict[str, Any]]] = {}
     rekeyed_sources: set[str] = set()
+    rekeyed_map: Dict[str, str] = {}
     retained_replay_row_ids: set[int] = set()
     for record in replay_records:
         entry_id_value = str(record.get("entry_id") or "")
@@ -1136,6 +1137,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                 if seeds:
                     entry["seed_ids"] = sorted(seeds)
                 rekeyed_sources.add(entry_id_value)
+                rekeyed_map[entry_id_value] = target_id
                 entry_id_value = target_id
             elif (
                 len(resolved_keys) == len(entry.get("keys") or ())
@@ -1298,10 +1300,19 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         "entries": sorted(keep, key=lambda item: item["id"]),
         "retired": [retired[chain_id] for chain_id in sorted(retired.keys() - kept_ids)],
     }
+    rekeyed_targets = {
+        dst for src, dst in rekeyed_map.items() if dst in kept_ids and src != dst
+    }
     summary = corpus_summary(
         result["entries"], classifications, details,
         new_ids=kept_ids - input_active_ids,
     )
+    summary["discoveries"] = sorted(kept_ids - input_active_ids - rekeyed_targets)
+    summary["rekeyed"] = [
+        {"from_entry_id": src, "entry_id": dst}
+        for src, dst in sorted(rekeyed_map.items())
+        if dst in kept_ids and src != dst
+    ]
     retirement_ids = sorted(newly_retired.keys() - kept_ids)
     if retirement_ids:
         summary["retired"] = [
@@ -1367,7 +1378,8 @@ def corpus_policy_refusals(
     if policy.get("error_on_deferred"):
         entry_ids = sorted({
             str(record.get("entry_id")) for record in records
-            if record.get("status") in {"deferred", "budget_exhausted"}
+            if record.get("replayed_here") is not False
+            and record.get("status") not in {"replayed", "not_found"}
             and record.get("entry_id")
         })
         if entry_ids:
@@ -1375,6 +1387,38 @@ def corpus_policy_refusals(
                 "rule": "error_on_deferred",
                 "entry_ids": entry_ids,
                 "reason": "deferred: " + ", ".join(entry_ids),
+            })
+    if not policy.get("allow_incomplete_replay"):
+        plan_trace_ids = sorted({
+            str(record.get("entry_id")) for record in records
+            if record.get("replayed_here") is not False
+            and record.get("status") == "plan_requires_recovery_trace"
+            and record.get("entry_id")
+        })
+        if plan_trace_ids and not any(
+            item.get("rule") == "error_on_deferred"
+            and set(plan_trace_ids).issubset(set(item.get("entry_ids") or ()))
+            for item in refusals
+        ):
+            refusals.append({
+                "rule": "plan_requires_recovery_trace",
+                "entry_ids": plan_trace_ids,
+                "reason": "plan_requires_recovery_trace: " + ", ".join(plan_trace_ids),
+            })
+        unknown_incomplete_ids = sorted({
+            str(record.get("entry_id")) for record in records
+            if record.get("replayed_here") is not False
+            and record.get("status") not in {
+                "replayed", "not_found", "deferred", "budget_exhausted",
+                "plan_requires_recovery_trace",
+            }
+            and record.get("entry_id")
+        })
+        if unknown_incomplete_ids:
+            refusals.append({
+                "rule": "incomplete_replay_status",
+                "entry_ids": unknown_incomplete_ids,
+                "reason": "incomplete replay status: " + ", ".join(unknown_incomplete_ids),
             })
     if policy.get("error_on_approximate"):
         expected_counts = dict(entry_cut_counts or {})
@@ -1529,12 +1573,23 @@ def _validate_delta_schema(deltas: Sequence[Mapping[str, Any]]) -> None:
                 )
 
 
+_SHARD_DELTA_FILENAME_RE = re.compile(r"\.shard-(\d+)\.delta\.ya?ml$")
+
+
+def _filename_shard_index(path: Path | str | None) -> int | None:
+    if path is None:
+        return None
+    match = _SHARD_DELTA_FILENAME_RE.search(Path(path).name)
+    return int(match.group(1)) if match else None
+
+
 def _delta_provenance_refusals(
     deltas: Sequence[Mapping[str, Any]],
     *,
     required: bool = False,
     expected_shard_count: int | None = None,
     expected_replay_shard: int | str | None = None,
+    delta_paths: Sequence[Path | str | None] | None = None,
 ) -> List[Dict[str, Any]]:
     """Return fail-closed audit and firmware provenance refusals."""
     refusals: List[Dict[str, Any]] = []
@@ -1650,6 +1705,22 @@ def _delta_provenance_refusals(
                     "observed_shard_count": shard_count,
                     "reason": "shard delta count disagrees with the profile",
                 })
+            if delta_paths is not None and index < len(delta_paths):
+                source_path = delta_paths[index]
+                filename_shard = _filename_shard_index(source_path)
+                if filename_shard is not None and filename_shard != shard_index:
+                    refusals.append({
+                        "rule": "filename_shard_mismatch",
+                        "delta": index,
+                        "filename": Path(source_path).name,
+                        "filename_shard": filename_shard,
+                        "provenance_shard": shard_index,
+                        "shard": shard_index,
+                        "reason": (
+                            "delta filename shard-{} disagrees with "
+                            "provenance.shard_index {}"
+                        ).format(filename_shard, shard_index),
+                    })
 
     if len(images) > 1:
         refusals.append({
@@ -1709,6 +1780,7 @@ def delta_provenance_refusals(
     required: bool = False,
     expected_shard_count: int | None = None,
     expected_replay_shard: int | str | None = None,
+    delta_paths: Sequence[Path | str | None] | None = None,
 ) -> List[Dict[str, Any]]:
     """Validate publishable shard identity without mutating corpus state."""
     _validate_delta_schema(deltas)
@@ -1717,6 +1789,7 @@ def delta_provenance_refusals(
         required=required,
         expected_shard_count=expected_shard_count,
         expected_replay_shard=expected_replay_shard,
+        delta_paths=delta_paths,
     )
 
 
@@ -1828,6 +1901,7 @@ def merge_deltas(
     require_provenance: bool = False,
     expected_shard_count: int | None = None,
     expected_replay_shard: int | str | None = None,
+    delta_paths: Sequence[Path | str | None] | None = None,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     _validate_delta_schema(deltas)
     refusals = _delta_provenance_refusals(
@@ -1835,6 +1909,7 @@ def merge_deltas(
         required=require_provenance,
         expected_shard_count=expected_shard_count,
         expected_replay_shard=expected_replay_shard,
+        delta_paths=delta_paths,
     )
     if refusals:
         base = (
@@ -2138,6 +2213,8 @@ def publish_deltas(
     require_provenance: bool = False,
     expected_shard_count: int | None = None,
     expected_replay_shard: int | str | None = None,
+    delta_paths: Sequence[Path | str | None] | None = None,
+    allow_incomplete_replay: bool = False,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """Merge shard deltas after enforcing working-corpus history invariants."""
     _validate_delta_schema(deltas)
@@ -2147,6 +2224,7 @@ def publish_deltas(
         required=require_provenance,
         expected_shard_count=expected_shard_count,
         expected_replay_shard=expected_replay_shard,
+        delta_paths=delta_paths,
     )
     for index, delta in enumerate(deltas):
         delta_base = normalize_corpus(dict(delta.get("base") or {}))
@@ -2302,6 +2380,60 @@ def publish_deltas(
             }],
         })
 
+    if not allow_incomplete_replay:
+        plan_trace_ids = sorted({
+            str(record.get("entry_id") or "")
+            for record in selected_replay_records
+            if record.get("status") == "plan_requires_recovery_trace"
+            and record.get("entry_id")
+        })
+        if plan_trace_ids:
+            raise CorpusPublishRefused({
+                "status": "refused",
+                "added": [],
+                "discoveries": [],
+                "rekeyed": [],
+                "retired": [],
+                "kept": [entry["id"] for entry in base["entries"]],
+                "refused": [{
+                    "rule": "plan_requires_recovery_trace",
+                    "entry_ids": plan_trace_ids,
+                    "reason": (
+                        "plan_requires_recovery_trace records cannot be published: "
+                        + ", ".join(plan_trace_ids)
+                    ),
+                }],
+            })
+        unknown_status_ids = sorted({
+            str(record.get("entry_id") or "")
+            for record in selected_replay_records
+            if record.get("status") not in {
+                "replayed", "not_found", "deferred", "budget_exhausted",
+                "plan_requires_recovery_trace",
+            }
+            and record.get("entry_id")
+        })
+        if unknown_status_ids:
+            raise CorpusPublishRefused({
+                "status": "refused",
+                "added": [],
+                "discoveries": [],
+                "rekeyed": [],
+                "retired": [],
+                "kept": [entry["id"] for entry in base["entries"]],
+                "refused": [{
+                    "rule": "incomplete_replay_status",
+                    "entry_ids": unknown_status_ids,
+                    "reason": (
+                        "incomplete replay status cannot be published: "
+                        + ", ".join(unknown_status_ids)
+                    ),
+                }],
+            })
+
+    effective_policy = dict(policy or {})
+    if allow_incomplete_replay:
+        effective_policy["allow_incomplete_replay"] = True
     merged, merge_summary = _merge_deltas_with_records(
         deltas,
         selected_replay_records,
@@ -2312,7 +2444,7 @@ def publish_deltas(
     refusals.extend(guard["refused"])
     refusals.extend(corpus_policy_refusals(
         merge_summary,
-        policy or {},
+        effective_policy,
         selected_replay_records,
         entries=base.get("entries") or (),
     ))
@@ -2329,6 +2461,14 @@ def publish_deltas(
     rekeyed_target_ids = {
         target_id for target_id in rekeyed_seeds.values() if target_id in after
     }
+    all_rekeyed_pairs = [
+        {"from_entry_id": source_id, "entry_id": target_id}
+        for source_id, target_id in sorted(rekeyed_entry_ids.items())
+        if target_id in after and source_id != target_id
+    ]
+    all_rekeyed_target_ids = {
+        item["entry_id"] for item in all_rekeyed_pairs
+    } | rekeyed_target_ids
     supersessions = [
         {
             "entry_id": entry["id"],
@@ -2342,9 +2482,19 @@ def publish_deltas(
         and entry["id"] not in after
     ]
     superseded_ids = {item["entry_id"] for item in supersessions}
+    superseded_target_ids = {
+        item["successor_id"]
+        for item in supersessions
+        if item.get("successor_id") in after
+    }
+    discoveries = sorted(
+        set(after) - set(before) - all_rekeyed_target_ids - superseded_target_ids
+    )
     report = {
         "status": "refused" if refusals else "published",
         "added": sorted(set(after) - set(before) - rekeyed_target_ids),
+        "discoveries": discoveries,
+        "rekeyed": all_rekeyed_pairs,
         "retired": sorted(
             set(before) - set(after) - rekeyed_source_ids - superseded_ids
         ),
@@ -2361,6 +2511,54 @@ def publish_deltas(
     if refusals:
         raise CorpusPublishRefused(report)
     return merged, report
+
+
+def validate_exploration_deltas(
+    working: Mapping[str, Any],
+    deltas: Sequence[Mapping[str, Any]],
+    *,
+    seeds: Sequence[Any] = (),
+    expected_shard_count: int | None = None,
+    delta_paths: Sequence[Path | str | None] | None = None,
+) -> Dict[str, Any]:
+    """Validate exploration-only shard deltas against working corpus and provenance."""
+    _validate_delta_schema(deltas)
+    base = _import_seeds(working, seeds)
+    refusals = _delta_provenance_refusals(
+        deltas,
+        required=True,
+        expected_shard_count=expected_shard_count,
+        expected_replay_shard=None,
+        delta_paths=delta_paths,
+    )
+    for index, delta in enumerate(deltas):
+        delta_base = normalize_corpus(dict(delta.get("base") or {}))
+        if canonical(delta_base) != canonical(base):
+            refusals.append({
+                "rule": "working_base",
+                "delta": index,
+                "reason": "delta base does not match the complete working corpus",
+            })
+    before_ids = {entry["id"] for entry in base["entries"]}
+    discovered_ids = set()
+    for delta in deltas:
+        expected_outcome = str(delta.get("expected_outcome") or "success")
+        for cand in discovery_candidates(delta.get("rows") or (), expected_outcome):
+            cid = str(cand.get("id") or "")
+            if cid and cid not in before_ids:
+                discovered_ids.add(cid)
+    report = {
+        "status": "refused" if refusals else "validated_exploration_shard",
+        "added": sorted(discovered_ids),
+        "discoveries": sorted(discovered_ids),
+        "rekeyed": [],
+        "retired": [],
+        "kept": sorted(before_ids),
+        "refused": refusals,
+    }
+    if refusals:
+        raise CorpusPublishRefused(report)
+    return report
 
 
 def load_delta(path: Path | str) -> Dict[str, Any]:
