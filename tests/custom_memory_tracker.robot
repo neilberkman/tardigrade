@@ -1,0 +1,92 @@
+*** Settings ***
+Suite Setup       Setup
+Suite Teardown    Teardown
+Test Setup        Reset Emulation
+Resource          ${RENODEKEYWORDS}
+
+*** Variables ***
+${FIXTURE_MODEL}    ${CURDIR}/fixtures/custom_memory_tracker/MinimalCustomMemory.cs
+
+*** Test Cases ***
+Standalone Custom Memory Model Compiles And Runs Without Tardigrade Sources
+    Execute Command    include "${FIXTURE_MODEL}"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescriptionFromString "cpu: CPU.CortexM @ sysbus { cpuType: \\"cortex-m0+\\"; nvic: nvic }; nvic: IRQControllers.NVIC @ sysbus 0xE000E000 { -> cpu@0 }; customMem: Memory.MinimalCustomMemory @ sysbus 0x10100000 { size: 0x2000; eraseFill: 0xFF }; ram: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }"
+    Execute Command    sysbus WriteDoubleWord 0x10100000 0xCAFEBABE
+    ${val}=            Execute Command    sysbus ReadDoubleWord 0x10100000
+    Should Be Equal As Numbers    ${val}    0xCAFEBABE
+
+CustomMemoryFaultTracker Supports Torn Modes Traces Read Set And Deferred Halt
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/CustomMemoryFaultTracker.cs"
+    Execute Command    include "${FIXTURE_MODEL}"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescriptionFromString "cpu: CPU.CortexM @ sysbus { cpuType: \\"cortex-m4\\"; nvic: nvic }; nvic: IRQControllers.NVIC @ sysbus 0xE000E000 { -> cpu@0 }; boot: Memory.MappedMemory @ sysbus 0x00000000 { size: 0x1000 }; customMem: Memory.MinimalCustomMemory @ sysbus 0x10100000 { size: 0x2000; eraseFill: 0xFF }; tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000 { TargetPeripheral: customMem; FlashBaseAddress: 0x10100000; FlashSize: 0x2000; ProgramUnitSize: 4; EraseFill: 0xFF }; ram: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }"
+    # Program at 0x00000040:
+    #   ldr r0, [pc, #20]  -> 0x10100100 (0x58: aligned 0x44 + 0x14 -> 0x4805)
+    #   ldr r1, [pc, #20]  -> 0x11223344 (0x5C: aligned 0x46 + 0x14 = 0x58? Wait: 0x42 aligned 0x44 + 0x18 = 0x5C -> 0x4906)
+    #   ldr r2, [pc, #20]  -> 0x55667788 (0x60: 0x44 aligned 0x48 + 0x18 = 0x60 -> 0x4A06)
+    #   str r1, [r0, #0]   (0x6001)  -- write #1 at 0x10100100
+    #   str r2, [r0, #4]   (0x6042)  -- write #2 at 0x10100104 (must be dropped on cut at #1!)
+    #   ldr r3, [r0, #0]   (0x6803)  -- read back blindly written word
+    #   ldr r4, [r0, #8]   (0x6884)  -- read pre-existing word at 0x10100108
+    #   b .                (0xE7FE)
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x00000041); b.WriteDoubleWord(0xC, 0x00000081); b.WriteWord(0x80, 0xE7FE)"
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4805),(0x42,0x4906),(0x44,0x4A06),(0x46,0x6001),(0x48,0x6042),(0x4A,0x6803),(0x4C,0x6884),(0x4E,0xE7FE),(0x58,0x0100),(0x5A,0x1010),(0x5C,0x3344),(0x5E,0x1122),(0x60,0x7788),(0x62,0x5566)]; [b.WriteWord(o, v) for o,v in code]"
+    # Seed initial persistent state via tracker (raw host write, no tracking).
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.WriteDoubleWord(0x100, 0xAAAAAAAA); t.WriteDoubleWord(0x104, 0xBBBBBBBB); t.WriteDoubleWord(0x108, 0xCCCCCCCC)"
+    # 1. Clean run with ReadObserver, ReadSetTracker (blindWriteMask!), WriteTrace, ProgramTrace, CallContext.
+    Execute Command    cpu Reset
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; t.CutCpu=c; t.HaltOnCut=True; t.WriteTraceEnabled=True; t.TraceWrites=True; t.TraceWritePc=True; t.BeginFirstReadObservation(c); t.BeginReadSetTracking(c)"
+    Execute Command    emulation RunFor "0.005"
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; t.StopFirstReadObservation(); t.StopReadSetTracking(c)"
+    ${clean_summary}=  Execute Command    python "t=monitor.Machine['sysbus.tracker']; ctxs=list(t.DrainProgramTraceContexts()); print('%d|%d|%d|%s|%s|%s|%s' % (int(t.TotalWordWrites), int(t.ProgramTraceCount), len(ctxs), str(bool(ctxs[0].CallContext)).lower(), str(t.ReadObserver.Observed).lower(), '|'.join(t.ReadSetTracker.ReadSpansToString().strip().splitlines()), '|'.join(t.ReadSetTracker.WriteSpansToString().strip().splitlines())))"
+    ${clean_summary}=  Strip String    ${clean_summary}
+    # Write #1 blinds 0x100..0x103 so subsequent ldr r3,[r0,#0] is masked; only 0x108..0x10B (264:4) is in read_spans!
+    Should Be Equal As Strings    ${clean_summary}    2|2|2|true|true|264:4|256:8
+    # 2. Power-loss cut at write #1 with corrupted torn-word mode AND deferred CPU halt inside bus write callback!
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.WriteDoubleWord(0x100, 0xAAAAAAAA); t.WriteDoubleWord(0x104, 0xBBBBBBBB); t.MramTornWordMode='corrupted'; t.MramTornWordSeed=0x12345678; t.PreserveCountersAcrossReset=False"
+    Execute Command    machine Reset
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; t.CutCpu=c; t.HaltOnCut=True; t.FaultAtWordWrite=1; c.IsHalted=False"
+    Execute Command    emulation RunFor "0.01"
+    ${cut_summary}=    Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; w0=t.ReadDoubleWord(0x100); w1=t.ReadDoubleWord(0x104); print('%s|%s|%s|%d|%d|%s|%08X' % (str(t.FaultEverFired).lower(), str(t.FaultEvidenceExact).lower(), str(c.IsHalted).lower(), int(t.DeferredHaltCount), int(t.TotalWordWrites), str(w0 != 0x11223344 and w0 != 0xAAAAAAAA).lower(), int(w1)))"
+    ${cut_summary}=    Strip String    ${cut_summary}
+    # CPU halted cleanly via deferred halt, write #2 was suppressed (w1 stayed BBBBBBBB), w0 was deterministically corrupted!
+    Should Be Equal As Strings    ${cut_summary}    true|true|true|1|1|true|BBBBBBBB
+    # 3. Reboot after deferred halt works cleanly without tlib TB corruption!
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.FaultEverFired=False; t.EraseFaultFired=False; t.TrackingStartAddress=0; t.PreserveCountersAcrossReset=False; t.FaultAtWordWrite=0xFFFFFFFFFFFFFFFF"
+    Execute Command    machine Reset
+    Execute Command    python "c=monitor.Machine['sysbus.cpu']; c.IsHalted=False"
+    Execute Command    emulation RunFor "0.005"
+    ${reboot_w1}=      Execute Command    python "print('%08X' % int(monitor.Machine['sysbus.tracker'].ReadDoubleWord(0x104)))"
+    ${reboot_w1}=      Strip String    ${reboot_w1}
+    Should Be Equal As Strings    ${reboot_w1}    55667788
+    # 4. Uncorrectable torn-word cut marks word uncorrectable and raises bus error / HardFault on recovery read!
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.WriteDoubleWord(0x100, 0xAAAAAAAA); t.MramTornWordMode='uncorrectable'; t.FaultEverFired=False; t.EraseFaultFired=False; t.TrackingStartAddress=0; t.PreserveCountersAcrossReset=False"
+    Execute Command    machine Reset
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; t.FaultAtWordWrite=1; t.HaltOnCut=True; c.IsHalted=False"
+    Execute Command    emulation RunFor "0.01"
+    ${unc_mark}=       Execute Command    python "t=monitor.Machine['sysbus.tracker']; print('%s|%d' % (str(t.IsWordUncorrectable(0x100)).lower(), int(t.UncorrectableWordCount)))"
+    ${unc_mark}=       Strip String    ${unc_mark}
+    Should Be Equal As Strings    ${unc_mark}    true|1
+    # Recovery program that reads 0x10100100 directly (at 0x40: ldr r0,[pc,#8]; ldr r1,[r0]; b .)
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4801),(0x42,0x6801),(0x44,0xE7FE),(0x48,0x0100),(0x4A,0x1010)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.FaultEverFired=False; t.EraseFaultFired=False; t.TrackingStartAddress=0; t.PreserveCountersAcrossReset=False; t.FaultAtWordWrite=0xFFFFFFFFFFFFFFFF"
+    Execute Command    machine Reset
+    Execute Command    python "c=monitor.Machine['sysbus.cpu']; c.IsHalted=False"
+    Execute Command    emulation RunFor "0.005"
+    ${unc_read}=       Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; print('%d|%08X' % (int(t.UncorrectableReadCount), int(c.PC.RawValue)))"
+    ${unc_read}=       Strip String    ${unc_read}
+    # Bus error dispatched HardFault handler at 0x00000080!
+    Should Be Equal As Strings    ${unc_read}    1|00000080
+    # 5. Migrant Save @ / Load @ preserves attachment and tracking!
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.ClearUncorrectableWords()"
+    Execute Command    Save @/tmp/tardigrade_custom_mem_snap.save
+    Execute Command    Load @/tmp/tardigrade_custom_mem_snap.save
+    Execute Command    mach set 0
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.WriteDoubleWord(0x100, 0xDEADBEEF)"
+    ${post_snap}=      Execute Command    python "print('%08X|%s' % (int(monitor.Machine['sysbus.tracker'].ReadDoubleWord(0x100)), str(monitor.Machine['sysbus.tracker'].IsAttached).lower()))"
+    ${post_snap}=      Strip String    ${post_snap}
+    Should Be Equal As Strings    ${post_snap}    DEADBEEF|true

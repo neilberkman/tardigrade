@@ -1206,6 +1206,7 @@ def resolve_backend():
         # reset path clears that latch and only the MRAM replay path applies
         # that mode.
         or 'MappedMRAMTracker' in str(type(backend_obj))
+        or 'CustomMemoryFaultTracker' in str(type(backend_obj))
         or (
             hasattr(backend_obj, 'EnforceWordWriteSemantics')
             and hasattr(backend_obj, 'WordSize')
@@ -1330,6 +1331,96 @@ def resolve_backend():
     }
 
 backend = resolve_backend()
+
+
+def _resolve_backend_cut_cpu():
+    try:
+        m = monitor.Machine
+        if m is not None:
+            try:
+                c = m['sysbus.cpu']
+                if c is not None:
+                    return c
+            except Exception:
+                pass
+            sb = getattr(m, 'SystemBus', None)
+            if sb is not None:
+                cpus = list(sb.GetCPUs())
+                if cpus:
+                    return cpus[0]
+    except Exception:
+        pass
+    return globals().get('cpu')
+
+
+def _arm_backend_cut_and_trace_properties(
+    enable_trace=True, halt_on_cut=True, target=None
+):
+    """Automatically wire CutCpu, HaltOnCut, TraceWrites, and TraceWritePc when exposed."""
+    candidates = []
+    if target is not None:
+        candidates.append(target)
+    else:
+        b = globals().get('backend')
+        if isinstance(b, dict):
+            data = b.get('data')
+            if data is not None:
+                candidates.append(data)
+                nvm = getattr(data, 'Nvm', None)
+                if nvm is not None:
+                    candidates.append(nvm)
+            ctrl = b.get('controller')
+            if ctrl is not None:
+                candidates.append(ctrl)
+    target_cpu = _resolve_backend_cut_cpu()
+    seen = set()
+    for obj in candidates:
+        if obj is None:
+            continue
+        oid = id(obj)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        if target_cpu is not None and hasattr(obj, 'CutCpu'):
+            try:
+                obj.CutCpu = target_cpu
+            except Exception as exc:
+                log(
+                    'WARNING: failed to set CutCpu on {}: {}'.format(
+                        type(obj).__name__, exc
+                    )
+                )
+        if halt_on_cut is not None and hasattr(obj, 'HaltOnCut'):
+            try:
+                obj.HaltOnCut = bool(halt_on_cut)
+            except Exception as exc:
+                log(
+                    'WARNING: failed to set HaltOnCut on {}: {}'.format(
+                        type(obj).__name__, exc
+                    )
+                )
+        if enable_trace is not None:
+            if hasattr(obj, 'TraceWrites'):
+                try:
+                    obj.TraceWrites = bool(enable_trace)
+                except Exception as exc:
+                    log(
+                        'WARNING: failed to set TraceWrites on {}: {}'.format(
+                            type(obj).__name__, exc
+                        )
+                    )
+            if hasattr(obj, 'TraceWritePc'):
+                try:
+                    obj.TraceWritePc = bool(enable_trace)
+                except Exception as exc:
+                    log(
+                        'WARNING: failed to set TraceWritePc on {}: {}'.format(
+                            type(obj).__name__, exc
+                        )
+                    )
+
+
+_arm_backend_cut_and_trace_properties()
 
 tracking_start_address_config = get_optional_int_var('tracking_start_address', 0)
 if tracking_start_address_config < 0 or tracking_start_address_config > 0xFFFFFFFF:
@@ -2123,6 +2214,9 @@ def refresh_runtime_handles():
             globals()['power_domain'] = monitor.Machine['sysbus.powerDomain']
         except Exception:
             pass
+    _arm_fn = globals().get('_arm_backend_cut_and_trace_properties')
+    if callable(_arm_fn):
+        _arm_fn()
     console_peripherals, console_peripheral_names = _get_console_peripherals()
     log('console_peripherals_refresh: {}'.format(','.join(console_peripheral_names) if console_peripheral_names else 'none'))
 
@@ -10165,6 +10259,9 @@ def arm_fault(absolute_write_index, write_fault_mode=0):
         b['data'].Nvm.FaultAtWordWrite = absolute_write_index
         b['data'].Nvm.FaultEverFired = False
         b['data'].Nvm.DriverErrorFired = False
+    _arm_fn = globals().get('_arm_backend_cut_and_trace_properties')
+    if callable(_arm_fn):
+        _arm_fn(enable_trace=None, halt_on_cut=(write_fault_mode == 0))
 
 def arm_controller_fault(absolute_command_index, command_fault_mode=1):
     ctrl = backend['controller']
@@ -10200,6 +10297,9 @@ def arm_erase_fault(absolute_erase_index, erase_fault_mode=0):
         target.EraseFaultFired = False
         if hasattr(target, 'LastFaultInjected'):
             target.LastFaultInjected = False
+    _arm_fn = globals().get('_arm_backend_cut_and_trace_properties')
+    if callable(_arm_fn):
+        _arm_fn(enable_trace=None, halt_on_cut=True)
 
 
 def _erase_fault_capability_error(require_trace=True):
@@ -11505,6 +11605,9 @@ def reset_nvmc_for_sweep(tracking_start=None):
             b['data'].LastFaultCallContext = ''
         b['data'].Nvm.DriverErrorFired = False
     _set_preserve_counters_across_reset(True)
+    _arm_fn = globals().get('_arm_backend_cut_and_trace_properties')
+    if callable(_arm_fn):
+        _arm_fn(enable_trace=True, halt_on_cut=True)
     # Reset controller fault state on all backends — command_drop can be
     # used with any backend via the separate nvm_controller field.
     disarm_controller_fault()
@@ -11555,6 +11658,9 @@ def reset_nvmc_for_recovery(tracking_start=0):
         if hasattr(b['data'], 'PassthroughMode'):
             b['data'].PassthroughMode = False
         _set_preserve_counters_across_reset(True)
+        _arm_fn = globals().get('_arm_backend_cut_and_trace_properties')
+        if callable(_arm_fn):
+            _arm_fn(enable_trace=True, halt_on_cut=True)
         disarm_fault()
         return
     if b['kind'] == 'fast':
@@ -11607,6 +11713,9 @@ def reset_nvmc_for_recovery(tracking_start=0):
         b['data'].Nvm.DriverErrorFired = False
         disarm_fault()
     _set_preserve_counters_across_reset(True)
+    _arm_fn = globals().get('_arm_backend_cut_and_trace_properties')
+    if callable(_arm_fn):
+        _arm_fn(enable_trace=True, halt_on_cut=True)
     # Reset I2C fault state for recovery boot.
     disarm_i2c_fault()
     _active_flash_timing = globals().get('get_optional_var', lambda *_a: '')('flash_timing', '')
@@ -28644,8 +28753,13 @@ def _evaluate_read_set_observability(initial_state):
     # Check for independent untracked persistent peripherals (e.g. OTP, backup SRAM,
     # or secondary NVM/flash memories not covered by the active tracker).
     active_nvm = getattr(target, 'Nvm', target)
+    attached_target = getattr(target, 'TargetPeripheral', None)
     for pname, periph in machine_peripherals:
-        if _same_peripheral(periph, target) or _same_peripheral(periph, active_nvm):
+        if (
+            _same_peripheral(periph, target)
+            or _same_peripheral(periph, active_nvm)
+            or (attached_target is not None and _same_peripheral(periph, attached_target))
+        ):
             continue
         alias_target = getattr(periph, 'AliasTarget', None)
         if alias_target is not None and _same_peripheral(alias_target, active_nvm):
@@ -32314,6 +32428,9 @@ def _enable_fine_trace(data):
                 data.InvalidateShadow()
     data.WriteTraceClear()
     data.WriteTraceEnabled = True
+    _arm_fn = globals().get('_arm_backend_cut_and_trace_properties')
+    if callable(_arm_fn):
+        _arm_fn(enable_trace=True, halt_on_cut=None, target=data)
     if hasattr(data, 'EraseTraceClear'):
         data.EraseTraceClear()
     if hasattr(data, 'EraseTraceEnabled'):

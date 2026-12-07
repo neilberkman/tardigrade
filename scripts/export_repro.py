@@ -887,7 +887,11 @@ def _infer_platform_nvm_geometry(target: DebugTarget, repo_root: Path) -> tuple[
         else 0xFF
     )
 
-    if fb == "mramTracker" or "MappedMRAMTracker" in repl_text:
+    if (
+        fb == "mramTracker"
+        or "MappedMRAMTracker" in repl_text
+        or "CustomMemoryFaultTracker" in repl_text
+    ):
         m_base = re.search(r"FlashBaseAddress:\s*(0x[0-9A-Fa-f]+|\d+)", repl_text)
         m_size = re.search(r"FlashSize:\s*(0x[0-9A-Fa-f]+|\d+)", repl_text)
         m_fill = re.search(r"EraseFill:\s*(0x[0-9A-Fa-f]+|\d+)", repl_text)
