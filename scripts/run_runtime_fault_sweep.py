@@ -2717,7 +2717,7 @@ def _verify_recovery_marker_cleared():
 # Read monitor variables.
 result_file = str(monitor.GetVariable('result_file'))
 
-def _load_runtime_json_payload(b64_variable, file_variable, label):
+def _load_runtime_json_payload(b64_variable, file_variable, label, expected_type=dict):
     inline_value = get_optional_var(b64_variable, '').strip()
     file_name = get_optional_var(file_variable, '').strip()
     if inline_value and file_name:
@@ -2764,8 +2764,9 @@ def _load_runtime_json_payload(b64_variable, file_variable, label):
         payload = json.loads(decoded.decode('utf-8'))
     except Exception as exc:
         raise RuntimeError('{} configuration is malformed: {}'.format(label, exc))
-    if not isinstance(payload, dict):
-        raise RuntimeError('{} configuration must be a mapping'.format(label))
+    if not isinstance(payload, expected_type):
+        expected_label = 'a list' if expected_type is list else 'a mapping'
+        raise RuntimeError('{} configuration must be {}'.format(label, expected_label))
     return payload
 
 
@@ -3026,12 +3027,29 @@ boot_cycle_hook_skip_on_terminal_fault = get_optional_var(
 ).strip().lower() in ('1', 'true', 'yes')
 
 
-setup_args = _decode_profile_json_variable('setup_args_b64', {}, dict)
-declarative_stimulus_frames = _decode_profile_json_variable(
-    'stimulus_frames_b64', [], list
+setup_args = (
+    _load_runtime_json_payload(
+        'setup_args_b64', 'setup_args_file', 'setup args', expected_type=dict
+    )
+    or {}
 )
-state_probe_config = _decode_profile_json_variable(
-    'state_probe_config_b64', {}, dict
+declarative_stimulus_frames = (
+    _load_runtime_json_payload(
+        'stimulus_frames_b64',
+        'stimulus_frames_file',
+        'stimulus frames',
+        expected_type=list,
+    )
+    or []
+)
+state_probe_config = (
+    _load_runtime_json_payload(
+        'state_probe_config_b64',
+        'state_probe_config_file',
+        'state probe config',
+        expected_type=dict,
+    )
+    or {}
 )
 fault_handler_early_stop_config = _decode_profile_json_variable(
     'fault_handler_early_stop_b64',
@@ -36526,6 +36544,7 @@ def _apply_audit_session_request(cmd, req):
     global _native_writeback_replay_eligibility, tracking_base_state_loaded
     global phase2_state_search, chain_corpus_file, chain_corpus
     global chain_corpus_symbol_command, recovery_coverage_config
+    global setup_args, declarative_stimulus_frames, state_probe_config
     global heuristic_trace_required, calibration_trace_required
     global torn_word_point_modes, trace_replay_cross_check_every
     global read_fault_stats, _writeback_preflight_before_machine_writes
@@ -36605,6 +36624,47 @@ def _apply_audit_session_request(cmd, req):
     if 'recovery_coverage_b64' in _SESSION_VAR_OVERRIDES or 'recovery_coverage_file' in _SESSION_VAR_OVERRIDES:
         recovery_coverage_config = _load_runtime_json_payload(
             'recovery_coverage_b64', 'recovery_coverage_file', 'recovery coverage'
+        )
+    if 'setup_args_file' in _SESSION_VAR_OVERRIDES and 'setup_args_b64' not in _SESSION_VAR_OVERRIDES:
+        _SESSION_VAR_OVERRIDES['setup_args_b64'] = ''
+    elif 'setup_args_b64' in _SESSION_VAR_OVERRIDES and 'setup_args_file' not in _SESSION_VAR_OVERRIDES:
+        _SESSION_VAR_OVERRIDES['setup_args_file'] = ''
+    if 'setup_args_b64' in _SESSION_VAR_OVERRIDES or 'setup_args_file' in _SESSION_VAR_OVERRIDES:
+        setup_args = (
+            _load_runtime_json_payload(
+                'setup_args_b64', 'setup_args_file', 'setup args', expected_type=dict
+            )
+            or {}
+        )
+        _base_phase_context['setup_args'] = dict(setup_args)
+    if 'stimulus_frames_file' in _SESSION_VAR_OVERRIDES and 'stimulus_frames_b64' not in _SESSION_VAR_OVERRIDES:
+        _SESSION_VAR_OVERRIDES['stimulus_frames_b64'] = ''
+    elif 'stimulus_frames_b64' in _SESSION_VAR_OVERRIDES and 'stimulus_frames_file' not in _SESSION_VAR_OVERRIDES:
+        _SESSION_VAR_OVERRIDES['stimulus_frames_file'] = ''
+    if 'stimulus_frames_b64' in _SESSION_VAR_OVERRIDES or 'stimulus_frames_file' in _SESSION_VAR_OVERRIDES:
+        declarative_stimulus_frames = (
+            _load_runtime_json_payload(
+                'stimulus_frames_b64',
+                'stimulus_frames_file',
+                'stimulus frames',
+                expected_type=list,
+            )
+            or []
+        )
+        _base_phase_context['stimulus_frames'] = list(declarative_stimulus_frames)
+    if 'state_probe_config_file' in _SESSION_VAR_OVERRIDES and 'state_probe_config_b64' not in _SESSION_VAR_OVERRIDES:
+        _SESSION_VAR_OVERRIDES['state_probe_config_b64'] = ''
+    elif 'state_probe_config_b64' in _SESSION_VAR_OVERRIDES and 'state_probe_config_file' not in _SESSION_VAR_OVERRIDES:
+        _SESSION_VAR_OVERRIDES['state_probe_config_file'] = ''
+    if 'state_probe_config_b64' in _SESSION_VAR_OVERRIDES or 'state_probe_config_file' in _SESSION_VAR_OVERRIDES:
+        state_probe_config = (
+            _load_runtime_json_payload(
+                'state_probe_config_b64',
+                'state_probe_config_file',
+                'state probe config',
+                expected_type=dict,
+            )
+            or {}
         )
     if 'torn_word_point_modes_b64' in _SESSION_VAR_OVERRIDES:
         torn_word_point_modes = _parse_torn_word_point_modes(

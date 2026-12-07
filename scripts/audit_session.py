@@ -45,6 +45,12 @@ _SESSION_BATCH_OVERRIDE_KEYS = frozenset((
     "CHAIN_CORPUS_SYMBOL_COMMAND_B64",
     "RECOVERY_COVERAGE_B64",
     "RECOVERY_COVERAGE_FILE",
+    "SETUP_ARGS_B64",
+    "SETUP_ARGS_FILE",
+    "STIMULUS_FRAMES_B64",
+    "STIMULUS_FRAMES_FILE",
+    "STATE_PROBE_CONFIG_B64",
+    "STATE_PROBE_CONFIG_FILE",
     "TORN_WORD_POINT_MODES_B64",
     "TRACE_REPLAY_CROSS_CHECK_EVERY",
     "HEURISTIC_TRACE_REQUIRED",
@@ -113,6 +119,9 @@ def _extract_var_overrides(
                 "PHASE2_STATE_SEARCH_FILE",
                 "CHAIN_CORPUS_FILE",
                 "RECOVERY_COVERAGE_FILE",
+                "SETUP_ARGS_FILE",
+                "STIMULUS_FRAMES_FILE",
+                "STATE_PROBE_CONFIG_FILE",
             ):
                 overrides[upper.lower()] = _resolve_path_str(value)
             else:

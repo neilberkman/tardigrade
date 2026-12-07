@@ -163,8 +163,11 @@ ${RECOVERY_COVERAGE_B64}       ${EMPTY}
 ${RECOVERY_COVERAGE_FILE}      ${EMPTY}
 ${SYMBOLS_ELF}                 ${EMPTY}
 ${SETUP_ARGS_B64}              ${EMPTY}
+${SETUP_ARGS_FILE}             ${EMPTY}
 ${STIMULUS_FRAMES_B64}         ${EMPTY}
+${STIMULUS_FRAMES_FILE}        ${EMPTY}
 ${STATE_PROBE_CONFIG_B64}      ${EMPTY}
+${STATE_PROBE_CONFIG_FILE}     ${EMPTY}
 ${SUCCESS_CRITERIA_OVERRIDES}    ${EMPTY}
 ${SUCCESS_CRITERIA_OVERRIDES_FILE}    ${EMPTY}
 ${OTP_PERIPHERAL}              ${EMPTY}
@@ -315,7 +318,9 @@ Run Runtime Fault Point
     Run Keyword If    '${UPDATE_SEQUENCE_FILE}' != ''    Execute Command    $update_sequence_file="${UPDATE_SEQUENCE_FILE}"
     Execute Command    $setup_script="${SETUP_SCRIPT}"
     Execute Command    $setup_args_b64="${SETUP_ARGS_B64}"
+    Execute Command    $setup_args_file="${SETUP_ARGS_FILE}"
     Execute Command    $stimulus_frames_b64="${STIMULUS_FRAMES_B64}"
+    Execute Command    $stimulus_frames_file="${STIMULUS_FRAMES_FILE}"
     Execute Command    $boundary_setup_env="${BOUNDARY_SETUP_ENV}"
     Execute Command    $boundary_value="${BOUNDARY_VALUE}"
     Execute Command    $boundary_durable_state_file="${BOUNDARY_DURABLE_STATE_FILE}"
@@ -406,6 +411,7 @@ Run Runtime Fault Point
     Execute Command    $security_anti_rollback="${SECURITY_ANTI_ROLLBACK}"
     Execute Command    $state_probe="${STATE_PROBE}"
     Execute Command    $state_probe_config_b64="${STATE_PROBE_CONFIG_B64}"
+    Execute Command    $state_probe_config_file="${STATE_PROBE_CONFIG_FILE}"
     Execute Command    $hash_bypass_symbols="${HASH_BYPASS_SYMBOLS}"
     Execute Command    $hash_bypass_addrs="${HASH_BYPASS_ADDRS}"
     Execute Command    $progress_stall_timeout_s="${PROGRESS_STALL_TIMEOUT_S}"

@@ -19,23 +19,27 @@ from renode_runner import (  # noqa: E402
 )
 
 
-def _encoded_payload(size: int) -> str:
+def _encoded_payload(size: int, *, as_list: bool = False) -> str:
+    obj = [{"data": "x" * size}] if as_list else {"data": "x" * size}
     return base64.b64encode(
-        json.dumps({"data": "x" * size}, separators=(",", ":")).encode("utf-8")
+        json.dumps(obj, separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
 
 
 @pytest.mark.parametrize(
-    ("inline_key", "file_key", "size"),
+    ("inline_key", "file_key", "size", "as_list"),
     [
-        ("RECOVERY_COVERAGE_B64", "RECOVERY_COVERAGE_FILE", 1024 * 1024),
-        ("PHASE2_STATE_SEARCH_B64", "PHASE2_STATE_SEARCH_FILE", 256 * 1024),
+        ("RECOVERY_COVERAGE_B64", "RECOVERY_COVERAGE_FILE", 1024 * 1024, False),
+        ("PHASE2_STATE_SEARCH_B64", "PHASE2_STATE_SEARCH_FILE", 256 * 1024, False),
+        ("SETUP_ARGS_B64", "SETUP_ARGS_FILE", 256 * 1024, False),
+        ("STIMULUS_FRAMES_B64", "STIMULUS_FRAMES_FILE", 256 * 1024, True),
+        ("STATE_PROBE_CONFIG_B64", "STATE_PROBE_CONFIG_FILE", 256 * 1024, False),
     ],
 )
 def test_large_payload_is_externalized_without_changing_bytes(
-    tmp_path: Path, inline_key: str, file_key: str, size: int
+    tmp_path: Path, inline_key: str, file_key: str, size: int, as_list: bool
 ) -> None:
-    encoded = _encoded_payload(size)
+    encoded = _encoded_payload(size, as_list=as_list)
     output = externalize_large_runtime_payloads(
         ["{}:{}".format(inline_key, encoded)], tmp_path
     )
@@ -102,3 +106,167 @@ def test_runtime_payload_file_refuses_missing_and_truncated_files(
         namespace["_load_runtime_json_payload"](
             "recovery_coverage_b64", "recovery_coverage_file", "recovery coverage"
         )
+
+
+def test_large_setup_args_and_stimulus_frames_roundtrip_and_type_checks(
+    tmp_path: Path,
+) -> None:
+    namespace = _runtime_payload_loader()
+    big_setup_args = {
+        "table": {"entry_{:04d}".format(i): "v" * 256 for i in range(1024)},
+        "sentinel": "exact-256k-payload",
+    }
+    raw_setup_bytes = json.dumps(
+        big_setup_args, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    assert len(raw_setup_bytes) > 256 * 1024
+    encoded_setup = base64.b64encode(raw_setup_bytes).decode("ascii")
+
+    big_frames = [
+        {"peripheral": "uart0", "frames": ["aa" * 512]} for _ in range(260)
+    ]
+    raw_frames_bytes = json.dumps(
+        big_frames, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    assert len(raw_frames_bytes) > 256 * 1024
+    encoded_frames = base64.b64encode(raw_frames_bytes).decode("ascii")
+
+    externalized = externalize_large_runtime_payloads(
+        [
+            "SETUP_ARGS_B64:" + encoded_setup,
+            "STIMULUS_FRAMES_B64:" + encoded_frames,
+        ],
+        tmp_path,
+    )
+    assert max(map(len, externalized)) < LARGE_RUNTIME_PAYLOAD_THRESHOLD
+    ext_map = dict(item.split(":", 1) for item in externalized)
+    assert "SETUP_ARGS_FILE" in ext_map
+    assert "STIMULUS_FRAMES_FILE" in ext_map
+
+    values = {
+        "setup_args_b64": "",
+        "setup_args_file": ext_map["SETUP_ARGS_FILE"],
+        "stimulus_frames_b64": "",
+        "stimulus_frames_file": ext_map["STIMULUS_FRAMES_FILE"],
+    }
+    namespace["get_optional_var"] = lambda key, default="": values.get(key, default)
+
+    loaded_setup = namespace["_load_runtime_json_payload"](
+        "setup_args_b64", "setup_args_file", "setup args", expected_type=dict
+    )
+    assert loaded_setup == big_setup_args
+
+    loaded_frames = namespace["_load_runtime_json_payload"](
+        "stimulus_frames_b64",
+        "stimulus_frames_file",
+        "stimulus frames",
+        expected_type=list,
+    )
+    assert loaded_frames == big_frames
+
+    # Negative check: mismatched expected_type is rejected.
+    with pytest.raises(RuntimeError, match="must be a list"):
+        namespace["_load_runtime_json_payload"](
+            "setup_args_b64", "setup_args_file", "setup args", expected_type=list
+        )
+    with pytest.raises(RuntimeError, match="must be a mapping"):
+        namespace["_load_runtime_json_payload"](
+            "stimulus_frames_b64",
+            "stimulus_frames_file",
+            "stimulus frames",
+            expected_type=dict,
+        )
+
+    # Negative check: inline and file variables are mutually exclusive.
+    values["setup_args_b64"] = encoded_setup
+    with pytest.raises(RuntimeError, match="mutually exclusive"):
+        namespace["_load_runtime_json_payload"](
+            "setup_args_b64", "setup_args_file", "setup args", expected_type=dict
+        )
+
+
+def test_profile_256k_setup_args_and_update_sequence_use_file_transport(
+    tmp_path: Path,
+) -> None:
+    import yaml
+
+    from audit_session import _extract_var_overrides
+    from profile_loader import load_profile
+
+    elf_path = tmp_path / "bl.elf"
+    elf_path.write_bytes(b"\x7fELF")
+    img_path = tmp_path / "app.bin"
+    img_path.write_bytes(b"\x11" * 64)
+    setup_py = tmp_path / "setup.resc"
+    setup_py.write_text("# setup\n", encoding="utf-8")
+
+    top_payload = {"k_{:04d}".format(i): "a" * 256 for i in range(1050)}
+    phase_payload = {"p_{:04d}".format(i): "b" * 256 for i in range(1050)}
+    assert len(json.dumps(top_payload)) > 256 * 1024
+    assert len(json.dumps(phase_payload)) > 256 * 1024
+
+    profile_data = {
+        "schema_version": 1,
+        "name": "large_setup_args_test",
+        "platform": str(ROOT / "platforms/cortex_m0_nvm.repl"),
+        "bootloader": {"elf": str(elf_path), "entry": 0x10000000},
+        "memory": {
+            "sram": {"start": 0x20000000, "end": 0x20020000},
+            "write_granularity": 4,
+            "slots": {
+                "exec": {"base": 0x10000000, "size": 0x4000},
+                "staging": {"base": 0x10004000, "size": 0x4000},
+            },
+        },
+        "images": {"staging": str(img_path)},
+        "setup_args": top_payload,
+        "success_criteria": {"vtor_in_slot": "exec"},
+        "update_sequence": [
+            {
+                "name": "seed",
+                "setup_script": str(setup_py),
+                "setup_args": phase_payload,
+                "fault_injection": False,
+                "images": {"staging": str(img_path)},
+                "success_criteria": {
+                    "vtor_in_slot": "exec",
+                    "expected_image": "staging",
+                },
+            },
+            {
+                "name": "faulted",
+                "setup_script": str(setup_py),
+                "setup_args": {"phase": "faulted"},
+                "fault_injection": True,
+                "images": {"staging": str(img_path)},
+            },
+        ],
+    }
+    prof_path = tmp_path / "profile.yaml"
+    prof_path.write_text(yaml.safe_dump(profile_data), encoding="utf-8")
+    prof = load_profile(prof_path)
+    raw_vars = prof.robot_vars(ROOT)
+    update_seq_var = next(v for v in raw_vars if v.startswith("UPDATE_SEQUENCE_FILE:"))
+    update_seq_path = Path(update_seq_var.split(":", 1)[1])
+    try:
+        externalized = externalize_large_runtime_payloads(raw_vars, tmp_path / "run")
+        assert max(len(v) for v in externalized) < LARGE_RUNTIME_PAYLOAD_THRESHOLD
+        assert any(v.startswith("SETUP_ARGS_FILE:") for v in externalized)
+        assert not any(v.startswith("SETUP_ARGS_B64:") for v in externalized)
+
+        overrides = _extract_var_overrides(externalized)
+        assert "setup_args_file" in overrides
+        assert Path(overrides["setup_args_file"]).is_file()
+
+        seq_doc = json.loads(update_seq_path.read_text(encoding="utf-8"))
+        assert seq_doc["phases"][0]["setup_args"]["k_0000"] == "a" * 256
+        assert seq_doc["phases"][0]["setup_args"]["p_0000"] == "b" * 256
+    finally:
+        if update_seq_path.exists():
+            update_seq_path.unlink()
+
+
+def test_debug_point_and_export_repro_externalize_large_payloads() -> None:
+    for rel in ("scripts/debug_point.py", "scripts/export_repro.py"):
+        source = (ROOT / rel).read_text(encoding="utf-8")
+        assert "externalize_large_runtime_payloads(" in source
