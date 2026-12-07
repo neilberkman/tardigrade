@@ -28464,6 +28464,11 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
             extra_fields=native_extra_fields,
             metadata_delta_pre_snapshot=md_pre_snapshot,
             fault_semantic_state=fault_semantic_state,
+            persist_snapshot=bool(
+                backend['kind'] == 'mram'
+                and fault_injected
+                and fault_snapshot_bytes is not None
+            ),
             recovery_writes=recovery_writes,
         )
     finally:
@@ -29017,6 +29022,11 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
             extra_fields=extra_fields,
             metadata_delta_pre_snapshot=md_pre_snapshot,
             fault_semantic_state=fault_semantic_state,
+            persist_snapshot=bool(
+                (backend['kind'] == 'mram' or mram_fault_evidence is not None)
+                and fault_injected
+                and fault_snapshot_bytes is not None
+            ),
             fault_uncorrectable_words=fault_uncorrectable_addresses,
             recovery_writes=recovery_writes,
         )
