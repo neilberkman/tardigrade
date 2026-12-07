@@ -1121,6 +1121,159 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
                 self.assertEqual(raw["expect"]["control_outcome"], "previous_image")
                 self.assertTrue(raw["expect"]["allow_control_only_issues"])
 
+    def test_self_test_jobs_runs_profiles_concurrently_longest_first_and_preserves_order(self):
+        """self_test.py --jobs 2 overlaps profiles, dispatches longest-first, and keeps summary order."""
+        import threading
+        from unittest import mock
+        import self_test as st
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            p_fast = td_path / "fast_a.yaml"
+            p_slow = td_path / "slow_b.yaml"
+            p_fail = td_path / "mid_c.yaml"
+            for path in (p_fast, p_slow, p_fail):
+                path.write_text(
+                    "expect:\n  should_find_issues: false\n", encoding="utf-8"
+                )
+            manifest = td_path / "manifest.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "default_cost_s": 60.0,
+                        "profiles": {
+                            "fast_a.yaml": 10.0,
+                            "slow_b.yaml": 200.0,
+                            "mid_c.yaml": 80.0,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_json = td_path / "summary.json"
+
+            # Barrier proves two profiles actually run concurrently under --jobs 2.
+            barrier = threading.Barrier(2, timeout=5.0)
+            start_order = []
+            start_lock = threading.Lock()
+
+            def _fake_run_audit(*, profile_path, **_kw):
+                with start_lock:
+                    start_order.append(profile_path.name)
+                if profile_path.name in ("slow_b.yaml", "mid_c.yaml"):
+                    barrier.wait()
+                if profile_path.name == "mid_c.yaml":
+                    return (
+                        1,
+                        {
+                            "verdict": "FAIL",
+                            "summary": {
+                                "runtime_sweep": {
+                                    "issue_points": 1,
+                                    "bricks": 1,
+                                    "control": {"effective_outcome": "success"},
+                                }
+                            },
+                        },
+                        "",
+                    )
+                return (
+                    0,
+                    {
+                        "verdict": "PASS",
+                        "summary": {
+                            "runtime_sweep": {
+                                "issue_points": 0,
+                                "bricks": 0,
+                                "control": {"effective_outcome": "success"},
+                            }
+                        },
+                    },
+                    "",
+                )
+
+            argv = [
+                "self_test.py",
+                "--jobs",
+                "2",
+                "--runtime-manifest",
+                str(manifest),
+                "--profile",
+                str(p_fast),
+                "--profile",
+                str(p_slow),
+                "--profile",
+                str(p_fail),
+                "--output",
+                str(out_json),
+            ]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                st, "run_audit", side_effect=_fake_run_audit
+            ):
+                rc = st.main()
+
+            # Negative check: one failing profile yields exit code 1.
+            self.assertEqual(rc, 1)
+            # Longest-cost-first dispatch starts slow_b and mid_c together first.
+            self.assertEqual(set(start_order[:2]), {"slow_b.yaml", "mid_c.yaml"})
+            self.assertEqual(start_order[2], "fast_a.yaml")
+            # Output summary preserves original deterministic input order.
+            summary = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [r["profile"] for r in summary["results"]],
+                ["fast_a", "slow_b", "mid_c"],
+            )
+            self.assertEqual(
+                [r["passed"] for r in summary["results"]],
+                [True, True, False],
+            )
+            self.assertEqual(summary["passed"], 2)
+            self.assertEqual(summary["failed"], 1)
+
+            # Positive check: all passing profiles return exit code 0.
+            argv_ok = [
+                "self_test.py",
+                "--jobs",
+                "2",
+                "--runtime-manifest",
+                str(manifest),
+                "--profile",
+                str(p_fast),
+                "--profile",
+                str(p_slow),
+                "--output",
+                str(out_json),
+            ]
+            barrier2 = threading.Barrier(2, timeout=5.0)
+
+            def _fake_ok(*, profile_path, **_kw):
+                barrier2.wait()
+                return (
+                    0,
+                    {
+                        "verdict": "PASS",
+                        "summary": {
+                            "runtime_sweep": {
+                                "issue_points": 0,
+                                "bricks": 0,
+                                "control": {"effective_outcome": "success"},
+                            }
+                        },
+                    },
+                    "",
+                )
+
+            with mock.patch.object(sys, "argv", argv_ok), mock.patch.object(
+                st, "run_audit", side_effect=_fake_ok
+            ):
+                self.assertEqual(st.main(), 0)
+
+            # Invalid --jobs 0 rejected by argparse.
+            with mock.patch.object(sys, "argv", ["self_test.py", "--jobs", "0"]):
+                with self.assertRaises(SystemExit) as exc_ctx:
+                    st.main()
+                self.assertEqual(exc_ctx.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

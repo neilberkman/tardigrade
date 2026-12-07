@@ -14,11 +14,13 @@ Usage::
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 import datetime as dt
@@ -766,6 +768,116 @@ def check_verdict(
         )
 
 
+def _ordered_dispatch_indices(
+    profiles: List[Path],
+    profile_costs: Dict[str, float],
+    default_cost_s: float,
+) -> List[int]:
+    """Return profile indices sorted longest-estimated-cost-first (LPT)."""
+    return sorted(
+        range(len(profiles)),
+        key=lambda idx: (-estimate_profile_cost(profiles[idx], profile_costs, default_cost_s), idx),
+    )
+
+
+def _evaluate_one_profile(
+    *,
+    repo_root: Path,
+    profile_path: Path,
+    tmp_path: Path,
+    args: argparse.Namespace,
+) -> Tuple[Tuple[str, bool, str], Dict[str, Any], List[str]]:
+    """Run and evaluate a single self-test profile; return (summary_tuple, detailed, log_lines)."""
+    profile_started = time.monotonic()
+    name = profile_path.stem
+    output_path = tmp_path / "{}_result.json".format(name)
+    log_lines: List[str] = ["\n--- {} ---".format(name)]
+
+    try:
+        profile_raw = load_profile_raw(profile_path)
+    except Exception as exc:
+        log_lines.append("  SKIP: failed to load profile: {}".format(exc))
+        reason = "profile load error: {}".format(exc)
+        return (
+            (name, False, reason),
+            build_detailed_result(
+                profile=name,
+                passed=False,
+                reason=reason,
+                exit_code=None,
+                elapsed_s=time.monotonic() - profile_started,
+            ),
+            log_lines,
+        )
+
+    extra_args = child_report_args(args, output_path)
+    if args.renode_remote_server_dir:
+        extra_args.extend(["--renode-remote-server-dir", args.renode_remote_server_dir])
+    if args.fault_step is not None:
+        extra_args.extend(["--fault-step", str(args.fault_step)])
+    if args.workers is not None:
+        extra_args.extend(["--workers", str(args.workers)])
+
+    try:
+        exit_code, report, audit_stderr = run_audit(
+            repo_root=repo_root,
+            profile_path=profile_path,
+            output_path=output_path,
+            quick=args.quick,
+            renode_test=args.renode_test,
+            extra_args=extra_args,
+        )
+    except Exception as exc:
+        log_lines.append("  FAIL: audit crashed: {}".format(exc))
+        reason = "audit crash: {}".format(exc)
+        return (
+            (name, False, reason),
+            build_detailed_result(
+                profile=name,
+                passed=False,
+                reason=reason,
+                exit_code=None,
+                elapsed_s=time.monotonic() - profile_started,
+            ),
+            log_lines,
+        )
+
+    if not report:
+        log_lines.append("  FAIL: no report produced (exit={})".format(exit_code))
+        if audit_stderr:
+            for line in audit_stderr.strip().splitlines()[-80:]:
+                log_lines.append("    stderr: {}".format(line))
+        reason = "no report (exit={})".format(exit_code)
+        return (
+            (name, False, reason),
+            build_detailed_result(
+                profile=name,
+                passed=False,
+                reason=reason,
+                exit_code=exit_code,
+                elapsed_s=time.monotonic() - profile_started,
+            ),
+            log_lines,
+        )
+
+    passed, reason = check_verdict(profile_path, profile_raw, report, exit_code)
+    status = "PASS" if passed else "FAIL"
+    elapsed_s = time.monotonic() - profile_started
+    log_lines.append("  {}: {} ({:.1f}s)".format(status, reason, elapsed_s))
+    return (
+        (name, passed, reason),
+        build_detailed_result(
+            profile=name,
+            passed=passed,
+            reason=reason,
+            exit_code=exit_code,
+            report=report,
+            elapsed_s=elapsed_s,
+        ),
+        log_lines,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Self-test for audit_bootloader.py")
     parser.add_argument(
@@ -790,6 +902,10 @@ def main() -> int:
         help="Pass --workers to each audit run.",
     )
     parser.add_argument(
+        "--jobs", type=int, default=1,
+        help="Maximum number of profiles to evaluate concurrently (default: 1).",
+    )
+    parser.add_argument(
         "--output", default=None,
         help="Optional JSON summary output path.",
     )
@@ -804,6 +920,8 @@ def main() -> int:
     )
     add_report_options(parser)
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be >= 1")
     validate_report_paths(parser, args, args.profile)
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -839,7 +957,13 @@ def main() -> int:
         print("No profiles found.", file=sys.stderr)
         return 1
 
-    print("Self-test: {} profiles".format(len(profiles)))
+    effective_jobs = min(args.jobs, len(profiles))
+    print(
+        "Self-test: {} profiles{}".format(
+            len(profiles),
+            " (jobs={})".format(effective_jobs) if effective_jobs > 1 else "",
+        )
+    )
     if shard_estimate_s is not None:
         print(
             "Shard {} estimated runtime: {:.1f}m".format(
@@ -848,95 +972,82 @@ def main() -> int:
         )
     print("=" * 60)
 
-    results: List[Tuple[str, bool, str]] = []
-    detailed_results: List[Dict[str, Any]] = []
+    ordered_results: List[Optional[Tuple[str, bool, str]]] = [None] * len(profiles)
+    ordered_detailed: List[Optional[Dict[str, Any]]] = [None] * len(profiles)
 
     with tempfile.TemporaryDirectory(prefix="self_test_") as tmp:
         tmp_path = Path(tmp)
         current_profile_path = tmp_path / "current_profile.txt"
-        for profile_path in profiles:
-            profile_started = time.monotonic()
-            name = profile_path.stem
-            output_path = tmp_path / "{}_result.json".format(name)
-            current_profile_path.write_text(str(profile_path), encoding="utf-8")
-
-            print("\n--- {} ---".format(name))
-
-            # Read raw YAML for expect section.
-            try:
-                profile_raw = load_profile_raw(profile_path)
-            except Exception as exc:
-                print("  SKIP: failed to load profile: {}".format(exc))
-                results.append((name, False, "profile load error: {}".format(exc)))
-                detailed_results.append(build_detailed_result(
-                    profile=name,
-                    passed=False,
-                    reason="profile load error: {}".format(exc),
-                    exit_code=None,
-                    elapsed_s=time.monotonic() - profile_started,
-                ))
-                write_summary(args.output, len(profiles), detailed_results)
-                continue
-
-            extra_args = child_report_args(args, output_path)
-            if args.renode_remote_server_dir:
-                extra_args.extend(["--renode-remote-server-dir", args.renode_remote_server_dir])
-            if args.fault_step is not None:
-                extra_args.extend(["--fault-step", str(args.fault_step)])
-            if args.workers is not None:
-                extra_args.extend(["--workers", str(args.workers)])
-
-            try:
-                exit_code, report, audit_stderr = run_audit(
+        if effective_jobs == 1:
+            for idx, profile_path in enumerate(profiles):
+                current_profile_path.write_text(str(profile_path), encoding="utf-8")
+                summary_tuple, detailed, log_lines = _evaluate_one_profile(
                     repo_root=repo_root,
                     profile_path=profile_path,
-                    output_path=output_path,
-                    quick=args.quick,
-                    renode_test=args.renode_test,
-                    extra_args=extra_args,
+                    tmp_path=tmp_path,
+                    args=args,
                 )
-            except Exception as exc:
-                print("  FAIL: audit crashed: {}".format(exc))
-                results.append((name, False, "audit crash: {}".format(exc)))
-                detailed_results.append(build_detailed_result(
-                    profile=name,
-                    passed=False,
-                    reason="audit crash: {}".format(exc),
-                    exit_code=None,
-                    elapsed_s=time.monotonic() - profile_started,
-                ))
-                write_summary(args.output, len(profiles), detailed_results)
-                continue
+                for line in log_lines:
+                    print(line)
+                ordered_results[idx] = summary_tuple
+                ordered_detailed[idx] = detailed
+                write_summary(
+                    args.output,
+                    len(profiles),
+                    [item for item in ordered_detailed if item is not None],
+                )
+        else:
+            state_lock = threading.Lock()
+            active_profiles: set[str] = set()
+            dispatch_indices = _ordered_dispatch_indices(
+                profiles, profile_costs, default_cost_s
+            )
 
-            if not report:
-                print("  FAIL: no report produced (exit={})".format(exit_code))
-                if audit_stderr:
-                    for line in audit_stderr.strip().splitlines()[-80:]:
-                        print("    stderr: {}".format(line))
-                results.append((name, False, "no report (exit={})".format(exit_code)))
-                detailed_results.append(build_detailed_result(
-                    profile=name,
-                    passed=False,
-                    reason="no report (exit={})".format(exit_code),
-                    exit_code=exit_code,
-                    elapsed_s=time.monotonic() - profile_started,
-                ))
-                write_summary(args.output, len(profiles), detailed_results)
-                continue
+            def _worker(idx: int) -> Tuple[int, Tuple[str, bool, str], Dict[str, Any], List[str]]:
+                profile_path = profiles[idx]
+                with state_lock:
+                    active_profiles.add(str(profile_path))
+                    current_profile_path.write_text(
+                        "\n".join(sorted(active_profiles)) + "\n", encoding="utf-8"
+                    )
+                    print("[start] {}".format(profile_path.stem), flush=True)
+                try:
+                    summary_tuple, detailed, log_lines = _evaluate_one_profile(
+                        repo_root=repo_root,
+                        profile_path=profile_path,
+                        tmp_path=tmp_path,
+                        args=args,
+                    )
+                finally:
+                    with state_lock:
+                        active_profiles.discard(str(profile_path))
+                        current_profile_path.write_text(
+                            ("\n".join(sorted(active_profiles)) + "\n") if active_profiles else "",
+                            encoding="utf-8",
+                        )
+                return idx, summary_tuple, detailed, log_lines
 
-            passed, reason = check_verdict(profile_path, profile_raw, report, exit_code)
-            status = "PASS" if passed else "FAIL"
-            print("  {}: {}".format(status, reason))
-            results.append((name, passed, reason))
-            detailed_results.append(build_detailed_result(
-                profile=name,
-                passed=passed,
-                reason=reason,
-                exit_code=exit_code,
-                report=report,
-                elapsed_s=time.monotonic() - profile_started,
-            ))
-            write_summary(args.output, len(profiles), detailed_results)
+            with ThreadPoolExecutor(max_workers=effective_jobs) as pool:
+                futures = [pool.submit(_worker, idx) for idx in dispatch_indices]
+                for fut in as_completed(futures):
+                    idx, summary_tuple, detailed, log_lines = fut.result()
+                    with state_lock:
+                        for line in log_lines:
+                            print(line)
+                        ordered_results[idx] = summary_tuple
+                        ordered_detailed[idx] = detailed
+                        write_summary(
+                            args.output,
+                            len(profiles),
+                            [item for item in ordered_detailed if item is not None],
+                        )
+
+        results: List[Tuple[str, bool, str]] = [
+            item for item in ordered_results if item is not None
+        ]
+        detailed_results: List[Dict[str, Any]] = [
+            item for item in ordered_detailed if item is not None
+        ]
 
         if args.junit or args.sarif:
             collect_child_reports(args, [
