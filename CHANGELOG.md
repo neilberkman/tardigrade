@@ -8,6 +8,14 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- `state_search.snapshot_start` now proactively refuses `ArrayMemory` XIP
+  regions that break Renode `Save`/`Load`, tears down deserialized `Machine`
+  instances and recreates a clean cold-boot `Machine` from the `.repl` platform
+  (restoring volatile-region bindings, peripheral hooks, and observer targets)
+  whenever verification falls back to cold boots or runs a cold reference check
+  after loading a snapshot, runs ordinal-1 cold-boot verification on the
+  pristine `.repl` machine first, and re-attaches `ReadSetTracker` on freshly
+  loaded follow-up snapshot machines when combined with `read_set_reuse: true`.
 - Exported standalone reproducer bundles (`reproduce_recovery.py`) now honor
   `success_criteria.allow_fault_after_success` across cycle 0 and follow-up
   boot cycles using the same interrupt-begin and slice-poll fault-timing rules

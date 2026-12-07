@@ -361,6 +361,7 @@ class SnapshotBootManager(object):
         self.fallback_to_cold = True
         self.fallback_reason = "snapshot_cold_boot_mismatch"
         self.active = False
+        self.followup_active = False
         self.last_mismatch = {
             "classification": "snapshot_cold_boot_mismatch",
             "differences": copy.deepcopy(differences),
@@ -373,6 +374,54 @@ class SnapshotBootManager(object):
             "fallback_to_cold": True,
             "differences": copy.deepcopy(differences),
         }
+
+    def note_load_failure(self, reason="snapshot_load_failed", detail=None, chain=None):
+        """Force cold-boot fallback after a snapshot load or execution failure."""
+        self.verifications_run += 1
+        self.verifications_failed += 1
+        self.fallback_to_cold = True
+        self.fallback_reason = str(reason or "snapshot_load_failed")
+        self.active = False
+        self.followup_active = False
+        self.last_mismatch = {
+            "classification": self.fallback_reason,
+            "differences": [
+                {
+                    "field": "snapshot_load",
+                    "expected": "clean_cold_boot",
+                    "observed": str(detail or self.fallback_reason),
+                }
+            ],
+        }
+        if chain is not None:
+            self.last_mismatch["chain"] = copy.deepcopy(chain)
+
+    def note_followup_load_failure(
+        self,
+        reason="followup_snapshot_load_failed",
+        detail=None,
+        cycle_index=1,
+        chain=None,
+    ):
+        """Force cold-boot fallback for follow-up cycles after a load failure."""
+        self.followup_verifications_run += 1
+        self.followup_verifications_failed += 1
+        self.followup_fallback_to_cold = True
+        self.followup_fallback_reason = str(reason or "followup_snapshot_load_failed")
+        self.followup_active = False
+        self.followup_last_mismatch = {
+            "classification": self.followup_fallback_reason,
+            "cycle": int(cycle_index),
+            "differences": [
+                {
+                    "field": "followup_cycle[{}].snapshot_load".format(int(cycle_index)),
+                    "expected": "clean_cold_boot",
+                    "observed": str(detail or self.followup_fallback_reason),
+                }
+            ],
+        }
+        if chain is not None:
+            self.followup_last_mismatch["chain"] = copy.deepcopy(chain)
 
     def summary(self):
         first_snapshot = None
