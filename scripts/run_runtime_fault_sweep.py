@@ -31677,6 +31677,8 @@ def run_recovery_state_search_worker():
         )
 
         cov_cfg = globals().get('recovery_coverage_config') or {}
+        if isinstance(cov_cfg, dict):
+            cov_cfg.pop('selected_mechanism', None)
         cov_enabled = bool(isinstance(cov_cfg, dict) and cov_cfg.get('enabled'))
         cov_candidates = (
             list(_recovery_coverage_candidates())
@@ -31835,6 +31837,21 @@ def run_recovery_state_search_worker():
             capture_final_state=capture_final,
         )
 
+    def _apply_worker_coverage_mechanism(raw_mechanism):
+        mech = str(raw_mechanism or '').strip().lower()
+        cfg = globals().get('recovery_coverage_config')
+        if not isinstance(cfg, dict) or not cfg.get('enabled'):
+            raise RuntimeError('recovery_coverage is not enabled on this worker')
+        allowed = list(_recovery_coverage_candidates())
+        if not mech or mech not in _RECOVERY_COVERAGE_AUTO_ORDER or mech not in allowed:
+            raise RuntimeError(
+                'unsupported recovery_coverage mechanism {!r} (allowed: {})'.format(
+                    mech, ', '.join(allowed)
+                )
+            )
+        cfg['selected_mechanism'] = mech
+        return _recovery_coverage_mechanism()
+
     next_seq = 1
     boots_executed = 0
     while True:
@@ -31858,9 +31875,31 @@ def run_recovery_state_search_worker():
             except Exception:
                 pass
             break
+        elif cmd == 'configure_coverage':
+            try:
+                applied_mech = _apply_worker_coverage_mechanism(req.get('mechanism'))
+                _write_state_search_json(resp_path, {
+                    'ok': True,
+                    'seq': next_seq,
+                    'selected_mechanism': applied_mech,
+                })
+            except Exception as exc:
+                _write_state_search_json(resp_path, {
+                    'ok': False,
+                    'seq': next_seq,
+                    'error': str(exc),
+                    'traceback': _traceback.format_exc(),
+                })
+            finally:
+                try:
+                    os.unlink(req_path)
+                except Exception:
+                    pass
         elif cmd == 'boot':
             boot_t0 = _time.time()
             try:
+                if req.get('coverage_mechanism') is not None:
+                    _apply_worker_coverage_mechanism(req.get('coverage_mechanism'))
                 st = _load_req_state(req)
                 chain = tuple(req.get('chain') or ())
                 generation = int(req.get('generation', 1))

@@ -8,6 +8,12 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Concurrent state search (`workers > 1`) with `recovery_coverage` now
+  propagates the qualified `selected_mechanism` from worker 0's parity
+  preflight to every worker via an acknowledged `configure_coverage` IPC
+  command (and carries `coverage_mechanism` on `boot` requests), failing closed
+  with `WorkerInfrastructureError` if any worker refuses or fails to apply the
+  selected mechanism.
 - `_merge_read_set_segments()` in `scripts/run_runtime_fault_sweep.py` now
   tracks cumulative `written_spans` from earlier boot cycles and subtracts them
   (via `read_set_reuse.subtract_byte_spans()`) from each subsequent cycle's

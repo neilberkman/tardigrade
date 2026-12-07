@@ -833,6 +833,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         self.flash_base: int = 0
         self.startup_s: float = 0.0
         self._launch_t: float = 0.0
+        self._coverage_mechanism: Optional[str] = None
 
     def start(self) -> None:
         self._launch_t = time.monotonic()
@@ -943,6 +944,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         record_read_set: bool = False,
         capture_final_state: bool = False,
         allow_snapshot_start: bool = True,
+        coverage_mechanism: Optional[str] = None,
     ) -> int:
         if self._pending_seq is not None:
             raise RuntimeError("worker {} already has an in-flight request".format(self.worker_id))
@@ -950,7 +952,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         state_file = self.ipc_dir / "state_{}.bin".format(seq)
         _atomic_write_bytes(state_file, bytes(state.materialize()["nvm"]))
         req_file = self.ipc_dir / "req_{}.json".format(seq)
-        _atomic_write_json(req_file, {
+        payload: Dict[str, Any] = {
             "cmd": "boot",
             "seq": seq,
             "state_file": str(state_file),
@@ -965,7 +967,15 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
             "record_read_set": bool(record_read_set),
             "capture_final_state": bool(capture_final_state),
             "allow_snapshot_start": bool(allow_snapshot_start),
-        })
+        }
+        eff_cov = (
+            coverage_mechanism
+            if coverage_mechanism is not None
+            else self._coverage_mechanism
+        )
+        if eff_cov is not None:
+            payload["coverage_mechanism"] = str(eff_cov)
+        _atomic_write_json(req_file, payload)
         self._pending_seq = seq
         self._pending_state = state
         self._pending_record_rs = bool(record_read_set or capture_final_state)
@@ -1061,6 +1071,81 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                 error_kind="worker_timeout",
             )
         return None
+
+    def configure_coverage(self, mechanism: str, timeout_s: float = 30.0) -> str:
+        """Apply the qualified recovery_coverage mechanism on this worker."""
+        if self._pending_seq is not None:
+            raise RuntimeError("worker {} is busy".format(self.worker_id))
+        mech = str(mechanism or "").strip().lower()
+        if not mech:
+            raise WorkerInfrastructureError(
+                "worker {} received empty recovery coverage mechanism".format(self.worker_id),
+                worker_id=self.worker_id,
+                error_kind="worker_coverage_config_error",
+            )
+        seq = self._next_seq()
+        req_file = self.ipc_dir / "req_{}.json".format(seq)
+        _atomic_write_json(req_file, {
+            "cmd": "configure_coverage",
+            "seq": seq,
+            "mechanism": mech,
+        })
+        resp_file = self.ipc_dir / "resp_{}.json".format(seq)
+        deadline = time.monotonic() + max(5.0, float(timeout_s))
+        while True:
+            if resp_file.is_file():
+                try:
+                    resp = json.loads(resp_file.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    raise WorkerInfrastructureError(
+                        "worker {} returned malformed configure_coverage JSON for seq {}: {}".format(
+                            self.worker_id, seq, exc
+                        ),
+                        worker_id=self.worker_id,
+                        error_kind="worker_coverage_config_error",
+                    )
+                finally:
+                    try:
+                        resp_file.unlink()
+                    except OSError:
+                        pass
+                if not resp.get("ok"):
+                    raise WorkerInfrastructureError(
+                        "worker {} refused recovery coverage mechanism {!r}: {}\n{}".format(
+                            self.worker_id,
+                            mech,
+                            resp.get("error", "unknown"),
+                            resp.get("traceback", ""),
+                        ),
+                        worker_id=self.worker_id,
+                        error_kind="worker_coverage_config_error",
+                    )
+                applied = str(resp.get("selected_mechanism") or "").strip().lower()
+                if applied != mech:
+                    raise WorkerInfrastructureError(
+                        "worker {} acknowledged recovery coverage mechanism {!r}, expected {!r}".format(
+                            self.worker_id, applied, mech
+                        ),
+                        worker_id=self.worker_id,
+                        error_kind="worker_coverage_config_error",
+                    )
+                self._coverage_mechanism = mech
+                return applied
+            if self._proc is not None and self._proc.poll() is not None:
+                raise WorkerInfrastructureError(
+                    "worker {} crashed during configure_coverage (rc={})\n{}".format(
+                        self.worker_id, self._proc.returncode, self._read_tail_logs()
+                    ),
+                    worker_id=self.worker_id,
+                    error_kind="worker_crash",
+                )
+            if time.monotonic() >= deadline:
+                raise WorkerInfrastructureError(
+                    "worker {} timed out during configure_coverage".format(self.worker_id),
+                    worker_id=self.worker_id,
+                    error_kind="worker_timeout",
+                )
+            time.sleep(0.01)
 
     def run_preflight(
         self,
@@ -1785,6 +1870,59 @@ def run_concurrent_state_search(
 
         determinism_ok = bool(not preflight_exhausted and len(preflight) >= 1)
         explorer.set_determinism_verified(determinism_ok)
+
+        selected_coverage_mechanism: Optional[str] = None
+        if isinstance(coverage_selection, dict) and coverage_selection.get("selected"):
+            selected_coverage_mechanism = (
+                str(coverage_selection["selected"]).strip().lower()
+            )
+        elif coverage_parity_required and not preflight_exhausted:
+            if preflight_ran:
+                raise WorkerInfrastructureError(
+                    "recovery coverage preflight completed without selecting a mechanism",
+                    worker_id=0,
+                    error_kind="worker_coverage_config_error",
+                )
+            cov_candidates = [
+                str(c).strip().lower()
+                for c in (r0.get("recovery_coverage_candidates") or ())
+                if str(c).strip()
+            ]
+            if cov_candidates:
+                selected_coverage_mechanism = cov_candidates[0]
+
+        if selected_coverage_mechanism:
+            for w in workers:
+                configure_fn = getattr(w, "configure_coverage", None)
+                if not callable(configure_fn):
+                    raise WorkerInfrastructureError(
+                        "worker {} does not support recovery coverage mechanism propagation".format(
+                            w.worker_id
+                        ),
+                        worker_id=w.worker_id,
+                        error_kind="worker_coverage_config_error",
+                    )
+                try:
+                    applied_mech = configure_fn(selected_coverage_mechanism)
+                except WorkerInfrastructureError:
+                    raise
+                except Exception as exc:
+                    raise WorkerInfrastructureError(
+                        "worker {} failed to apply recovery coverage mechanism {!r}: {}".format(
+                            w.worker_id, selected_coverage_mechanism, exc
+                        ),
+                        worker_id=w.worker_id,
+                        error_kind="worker_coverage_config_error",
+                    )
+                if str(applied_mech or "").strip().lower() != selected_coverage_mechanism:
+                    raise WorkerInfrastructureError(
+                        "worker {} applied recovery coverage mechanism {!r}, expected {!r}".format(
+                            w.worker_id, applied_mech, selected_coverage_mechanism
+                        ),
+                        worker_id=w.worker_id,
+                        error_kind="worker_coverage_config_error",
+                    )
+
         if read_set_requested:
             explorer.configure_read_set_reuse(
                 determinism_verified=determinism_ok,
