@@ -4422,6 +4422,7 @@ def _stimulus_status_is_incomplete(
     completed = int(status.get("completed", 0) or 0)
     pending = int(status.get("pending", 0) or 0)
     rejected = int(status.get("rejected", 0) or 0)
+    timed_out = int(status.get("timed_out", 0) or 0)
     cancelled = int(status.get("cancelled", 0) or 0)
     failed = bool(status.get("failed", False))
     all_completed = status.get("all_completed")
@@ -4433,6 +4434,7 @@ def _stimulus_status_is_incomplete(
                 "completed": 0,
                 "pending": 0,
                 "rejected": 0,
+                "timed_out": 0,
                 "cancelled": 0,
                 "errors": list(status.get("errors") or ()),
             }
@@ -4441,6 +4443,7 @@ def _stimulus_status_is_incomplete(
         failed
         or pending > 0
         or rejected > 0
+        or timed_out > 0
         or cancelled > 0
         or all_completed is False
         or completed < expected
@@ -4448,6 +4451,8 @@ def _stimulus_status_is_incomplete(
         reason = (
             "response_rejected"
             if rejected > 0
+            else "response_timeout"
+            if timed_out > 0
             else "stimulus_cancelled"
             if cancelled > 0
             else "stimulus_pending"
@@ -4458,6 +4463,7 @@ def _stimulus_status_is_incomplete(
             "completed": completed,
             "pending": pending,
             "rejected": rejected,
+            "timed_out": timed_out,
             "cancelled": cancelled,
             "errors": list(status.get("errors") or ()),
             "exchanges": list(status.get("exchanges") or ()),

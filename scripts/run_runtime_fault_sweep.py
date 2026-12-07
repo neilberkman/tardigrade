@@ -5582,6 +5582,29 @@ def _stimulus_symbol_value(value):
     return as_int(bus.ReadDoubleWord(int(address)))
 
 
+def _stimulus_emulated_time_s():
+    m_ref = getattr(monitor, 'Machine', None)
+    if m_ref is None:
+        return None
+    try:
+        evt = getattr(m_ref, 'ElapsedVirtualTime', None)
+        if evt is None:
+            return None
+        time_elapsed = getattr(evt, 'TimeElapsed', evt)
+        total_us = getattr(time_elapsed, 'TotalMicroseconds', None)
+        if total_us is not None:
+            return float(total_us) / 1000000.0
+        total_s = getattr(time_elapsed, 'TotalSeconds', None)
+        if total_s is not None:
+            return float(total_s)
+        to_timespan = getattr(time_elapsed, 'ToTimeSpan', None)
+        if callable(to_timespan):
+            return float(to_timespan().TotalSeconds)
+    except Exception:
+        return None
+    return None
+
+
 stimulus = StimulusAPI(
     peripheral_resolver=_stimulus_peripheral,
     hook_installer=_install_stimulus_symbol_hook,
@@ -5592,6 +5615,7 @@ stimulus = StimulusAPI(
     default_tick_counter=(stimulus_tick_counter_symbol or None),
     default_scheduler_gate=(stimulus_scheduler_state_symbol or None),
     reset_generation_provider=_stimulus_reset_generation,
+    time_provider=_stimulus_emulated_time_s,
 )
 stimulus_api = stimulus
 _declarative_stimulus_runs = set()
@@ -17107,15 +17131,44 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         and _stimulus_api_for_stop is not None
         and hasattr(_stimulus_api_for_stop, 'has_pending')
     )
+    _ses_configured_timeout_s = None
+    if _ses_cfg.get('response_timeout_s') is not None:
+        try:
+            _parsed_rt = float(_ses_cfg.get('response_timeout_s'))
+            if _parsed_rt > 0.0:
+                _ses_configured_timeout_s = _parsed_rt
+        except Exception:
+            _ses_configured_timeout_s = None
+    _ses_total_budget_s = float(max_iters) * float(slice_s)
+    if _ses_configured_timeout_s is not None:
+        _ses_response_timeout_s = _ses_configured_timeout_s
+    elif _ses_active:
+        if _ses_total_budget_s > float(slice_s):
+            _ses_response_timeout_s = min(
+                _ses_total_budget_s - float(slice_s),
+                max(float(slice_s), 0.5 * _ses_total_budget_s),
+            )
+        else:
+            _ses_response_timeout_s = max(float(slice_s), 0.05)
+    else:
+        _ses_response_timeout_s = None
     stimulus_early_stop_state = {
         'mode': _ses_mode if _ses_active else 'off',
         'settle_s': round(_ses_settle_s, 6) if _ses_active else 0.0,
+        'response_timeout_s': (
+            round(_ses_response_timeout_s, 6)
+            if (_ses_active and _ses_response_timeout_s is not None)
+            else None
+        ),
         'triggered': False,
         'halted_mid_slice': False,
         'deferred_slices': 0,
         'completed_boot_index': None,
         'completed_at_emulated_s': None,
         'completed_at_virtual_s': None,
+        'criteria_held_since_s': None,
+        'deferred_stop_reason': None,
+        'timed_out_frames': [],
         'stopped_at_iter': None,
         'stopped_at_emulated_s': None,
         'completed_event': None,
@@ -17139,12 +17192,36 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             pass
         return _read_cpu_ipsr(cpu_ref) in (3, 4, 5, 6)
 
+    def _stimulus_deadline_clock_s(cur_emulated_s):
+        if (
+            _stimulus_api_for_stop is not None
+            and hasattr(_stimulus_api_for_stop, '_current_time_s')
+        ):
+            try:
+                provided = _stimulus_api_for_stop._current_time_s()
+                if provided is not None:
+                    return float(provided)
+            except Exception:
+                pass
+        return float(cur_emulated_s)
+
     def _stimulus_blocks_early_stop(cur_emulated_s):
         if not _ses_active:
             return False
         if _cpu_in_fault_or_lockup_now():
             return False
         try:
+            if hasattr(_stimulus_api_for_stop, 'expire_overdue_responses'):
+                _clk_now = _stimulus_deadline_clock_s(cur_emulated_s)
+                _expired = _stimulus_api_for_stop.expire_overdue_responses(
+                    now_s=_clk_now,
+                    default_timeout_s=_ses_response_timeout_s,
+                    criteria_held_since_s=stimulus_early_stop_state.get(
+                        'criteria_held_since_s'
+                    ),
+                )
+                if _expired:
+                    stimulus_early_stop_state['timed_out_frames'].extend(_expired)
             if bool(_stimulus_api_for_stop.has_pending()):
                 stimulus_early_stop_state['completed_at_emulated_s'] = None
                 return True
@@ -17160,6 +17237,15 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         except Exception:
             return False
         return False
+
+    def _note_stimulus_criteria_deferred(cur_emulated_s, stop_reason_label):
+        stimulus_early_stop_state['deferred_slices'] += 1
+        if stimulus_early_stop_state.get('criteria_held_since_s') is None:
+            stimulus_early_stop_state['criteria_held_since_s'] = _stimulus_deadline_clock_s(
+                cur_emulated_s
+            )
+        if stimulus_early_stop_state.get('deferred_stop_reason') is None:
+            stimulus_early_stop_state['deferred_stop_reason'] = str(stop_reason_label)
 
     def _stimulus_note_triggered(cur_iter, cur_emulated_s):
         if not _ses_active:
@@ -18753,7 +18839,12 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         approved_dwell_state['ok'] = True
                         if not poll_success_checks:
                             if _stim_pending_now:
-                                stimulus_early_stop_state['deferred_slices'] += 1
+                                _note_stimulus_criteria_deferred(
+                                    emulated_s,
+                                    'vtor_captured'
+                                    if sticky_vtor['captured']
+                                    else 'pc_captured',
+                                )
                             else:
                                 _stimulus_note_triggered(iters, emulated_s)
                                 reason = (
@@ -18825,7 +18916,12 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 if terminal_outcome == 'success':
                     record_checks_held(iters, emulated_s)
                     if _stim_pending_now:
-                        stimulus_early_stop_state['deferred_slices'] += 1
+                        _note_stimulus_criteria_deferred(
+                            emulated_s,
+                            'success_terminal_after_reset'
+                            if terminal_after_reset
+                            else 'success_terminal',
+                        )
                         success_terminal_observation = None
                     else:
                         _stimulus_note_triggered(iters, emulated_s)
@@ -18846,7 +18942,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 )
             ):
                 if _stim_pending_now:
-                    stimulus_early_stop_state['deferred_slices'] += 1
+                    _note_stimulus_criteria_deferred(emulated_s, 'vtor_captured')
                 elif vtor_settle_remaining < 0:
                     # First capture.
                     if vtor_settle_iters == 0:
@@ -18951,7 +19047,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 and not sticky_vtor['captured']
             ):
                 if _stim_pending_now:
-                    stimulus_early_stop_state['deferred_slices'] += 1
+                    _note_stimulus_criteria_deferred(emulated_s, 'pc_captured')
                 else:
                     _stimulus_note_triggered(iters, emulated_s)
                     reason = 'pc_captured'
@@ -19061,6 +19157,33 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 # (e.g. SHA-256 hash validation) while a fast runner does not,
                 # producing different flash states and false-positive findings.
                 emulated_stall = emulated_s - last_progress_emulated_s
+                if (
+                    emulated_stall >= progress_stall_timeout_s
+                    and _ses_active
+                    and _stim_pending_now
+                    and stimulus_early_stop_state.get('criteria_held_since_s') is not None
+                    and hasattr(_stimulus_api_for_stop, 'expire_overdue_responses')
+                ):
+                    _expired_on_stall = _stimulus_api_for_stop.expire_overdue_responses(
+                        now_s=_stimulus_deadline_clock_s(emulated_s),
+                        default_timeout_s=0.0,
+                        criteria_held_since_s=stimulus_early_stop_state.get(
+                            'criteria_held_since_s'
+                        ),
+                        force=True,
+                    )
+                    if _expired_on_stall:
+                        stimulus_early_stop_state['timed_out_frames'].extend(
+                            _expired_on_stall
+                        )
+                    if not _stimulus_blocks_early_stop(emulated_s):
+                        _stimulus_note_triggered(iters, emulated_s)
+                        cpu_ref.IsHalted = True
+                        reason = str(
+                            stimulus_early_stop_state.get('deferred_stop_reason')
+                            or 'success_terminal'
+                        )
+                        break
                 if emulated_stall >= progress_stall_timeout_s:
                     if cur_writes == 0:
                         reason = 'no_boot_stall({:.2f}s_emulated)'.format(emulated_stall)
