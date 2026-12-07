@@ -4,7 +4,9 @@
 audit's profile, arguments, or point plan. Its sampling adds a small amount of
 host work, so a campaign stopped by a wall-clock limit can be observer-
 perturbed. The script can also summarize an existing audit report and enforce
-an explicit JSON budget.
+an explicit JSON budget. For guidance on acting on these breakdowns to speed up
+audits without weakening coverage, see
+[Performance and speed tuning](performance-tuning.md).
 
 ## Record a campaign
 

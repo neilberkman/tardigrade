@@ -100,6 +100,7 @@ The Action runs on Linux x86-64 runners. Its `verdict` output is `PASS` only whe
 - [Getting started](docs/getting-started.md) walks through the demo and a first sweep.
 - [Install and commands](docs/installed-command.md) covers `doctor`, `init`, `audit`, `debug` and `export-repro`.
 - [Writing profiles](docs/writing-profiles.md) is the profile reference.
+- [Performance and speed tuning](docs/performance-tuning.md) explains how to diagnose bottlenecks and accelerate sweeps and recovery state searches.
 - [Documentation index](docs/index.md) lists every guide, model and result.
 
 ## Results

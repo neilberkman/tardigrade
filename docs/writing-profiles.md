@@ -585,7 +585,7 @@ update_trigger:
   max_align: 32
 ```
 
-Default is 8. The value must fit in a 16-bit field (max 65535). When set, tardigrade generates the align-aware magic bytes (`struct.pack("<H", max_align)` + fixed suffix) instead of the default 4-word GOOD magic.
+Default is 8. The value must fit in a 16-bit field (max 65535). When set, tardigrade generates the align-aware magic bytes (`struct.pack("<H", max_align)` + fixed suffix) instead of the default 4-word GOOD magic. Additional optional MCUboot/wolfBoot trailer fields include `image_num` (4-bit image index combined with `swap_type` into `swap_info`), `unprotected_tlv_sizes` (u32 trailer field placed ahead of `swap_info`), and `hdr_len` (custom header length for non-default image headers).
 
 ### Automatic trigger discovery
 
@@ -1111,11 +1111,13 @@ only when **all** of the following hold:
 Follow-up boot cycles (`boot_cycles > 1`) evaluate the same per-boot criteria
 (`memory_checks`, `config_checks`, `bootloader_integrity`, volatile/non-slot
 markers, and `image_hash`) as cycle 0. Only cycle-0-specific state assertions
-that legitimately change on an unconfirmed reboot (`otadata_expect`, a static
-in-slot header `marker_address` without `boot_cycle_hook`, or the staging-only
-restriction of `image_hash` when an unconfirmed upgrade reverts to the initial
-`exec` image) are relaxed on follow-up cycles, and a skipped criterion never
-counts as held for post-success fault suppression.
+that legitimately change on an unconfirmed reboot (`otadata_expect` — whose
+evaluation scope can also be pinned to `otadata_expect_scope: always` [default]
+or `control` — a static in-slot header `marker_address` without
+`boot_cycle_hook`, or the staging-only restriction of `image_hash` when an
+unconfirmed upgrade reverts to the initial `exec` image) are relaxed on
+follow-up cycles, and a skipped criterion never counts as held for post-success
+fault suppression.
 
 See `examples/deliberate_crash_report/profile.yaml` and its companion variant
 profiles for complete examples.
@@ -1956,16 +1958,24 @@ When `include_erase_fault_points: true` is set:
 
 ```yaml
 fault_sweep:
+  phase1_wall_timeout_s: 60.0 # optional wall-clock budget for Phase 1 setup / cut-1 boot
   phase2_time_slice: "0.05" # emulation slice for recovery boot (default: calibration_time_slice)
   phase2_wall_timeout_s: 30.0 # wall-clock budget per regular recovery boot (default: 30)
   runfor_watchdog_timeout_s: 300.0 # non-returning RunFor guard (default: 300)
   progress_stall_timeout_s: 10.0 # emulated-time threshold for zero-progress stall detection
   fault_handler_early_stop: self_branch # optional: off (default) | self_branch | any | {mode, symbols, addresses}
   skip_followup_on_terminal_fault: true # optional: skip follow-up cycles after terminal fault with no NVM writes (default: false)
-  stimulus_early_stop: immediate # optional: off (default) | slice | immediate | {mode, settle_s}
+  allow_followup_timeout: false # optional: fail closed on unresolved follow-up cycle timeout by default (also accepted under expect)
+  stimulus_early_stop: immediate # optional: off (default) | slice | immediate | {mode, settle_s, response_timeout_s}
+  workers: 1 # optional default worker count for ordinary sweeps (overridden by explicit --workers N)
+  require_evaluated_points_per_kind: false # optional: fail closed if any planned operation kind evaluates zero points
 ```
 
-`phase2_time_slice` controls the emulation time per slice during Phase 2 recovery boot. Defaults to the calibration slice. Larger values mean fewer IPC round-trips but coarser progress detection. When a profile uses a long single slice (for example, `3.5` seconds for post-boot host stimulus), enabling `fault_handler_early_stop: self_branch` (or `true`) installs a dynamic CPU execution hook whenever a Cortex-M fault exception targets a provable self-branch (`b .` / `b.w .`, including unconditional branch trampolines) and halts the CPU on the first handler instruction rather than spinning through the full slice. Use `fault_handler_early_stop: any` (or `{mode: self_branch, symbols: [...], addresses: [...]}`) when your firmware's fault or halt handlers are known to be non-returning loops; profiles with recoverable fault handlers that trigger a system reset should keep `self_branch` or `off`. Setting `skip_followup_on_terminal_fault: true` skips remaining `boot_cycles` when cycle 0 hits a provable terminal fault or CPU lockup with zero persistent writes/erases — including when declarative `machine_properties` (or its `peripheral_properties` alias) is configured, or when `boot_cycle_hook` declares `mutates_state: false` or `skip_on_terminal_fault: true` (via mapping syntax `{path: ..., mutates_state: false}` or `boot_cycle_hook_mutates_state: false` / `boot_cycle_hook_skip_on_terminal_fault: true`). Use top-level `machine_properties: {"sysbus.cpu": {"PerformanceInMips": 80}, ...}` to declare CPU or peripheral properties that Tardigrade applies automatically on machine creation (before deriving `max_step_limit`), cold reset, snapshot restore, follow-up boot cycles, and exported reproducer bundles without needing a `setup_script` or `boot_cycle_hook`. Enabling `stimulus_early_stop: immediate` (or `true`) defers early success termination (`pc_captured`, `vtor_captured`, `success_terminal`, `approved_image_running`) across slices while `stimulus` still has undelivered frames or unmatched `response_predicate` entries for the current boot (stopping deferral immediately if the CPU enters a Cortex-M fault exception `IPSR` 3–6 or lockup), and halts the CPU mid-slice once a response-matched final stimulus completes and all configured `success_criteria` (including `memory_checks` and markers) hold (cancelling the halt automatically if the callback dynamically queues another frame; fire-and-forget frames without a `response_predicate` do not halt mid-slice on delivery). Use `stimulus_early_stop: slice` (or `{mode: slice, settle_s: 0.05}`) to defer termination while stimulus is pending and stop cleanly at the next slice boundary (optionally after `settle_s` emulated seconds) without halting mid-slice — including during clean `update_sequence` setup and follow-up cycles run under calibration — allowing profiles driven by host stimulus to use short `phase2_time_slice` windows instead of burning a worst-case slice on every passing recovery and follow-up boot. `phase2_wall_timeout_s` bounds the wall-clock time for each regular execute/replay recovery boot and defaults to 30 seconds. It is checked after a `RunFor` slice returns, so firmware state produced by that slice is evaluated first even when the phase budget passed while Renode was running. The outer Renode/Robot timeout remains the hard cap for the run. Specialized Phase 2 fault-injection paths may use their own larger budget.
+`phase2_time_slice` controls the emulation time per slice during Phase 2 recovery boot (and `phase1_wall_timeout_s` optionally bounds wall-clock time for Phase 1 / cut-1 boots). Defaults to the calibration slice. Larger values mean fewer IPC round-trips but coarser progress detection. When `fault_sweep.calibration_time_slice` is explicitly declared, calibration phase 1 honors it even when `calibration_stop` is omitted (falling back to `1.0` s only when `calibration_time_slice` is omitted). When a profile uses a long single slice (for example, `3.5` seconds for post-boot host stimulus), enabling `fault_handler_early_stop: self_branch` (or `true`) installs a dynamic CPU execution hook whenever a Cortex-M fault exception targets a provable self-branch (`b .` / `b.w .`, including unconditional branch trampolines) and halts the CPU on the first handler instruction rather than spinning through the full slice. Use `fault_handler_early_stop: any` (or `{mode: self_branch, symbols: [...], addresses: [...]}`) when your firmware's fault or halt handlers are known to be non-returning loops; profiles with recoverable fault handlers that trigger a system reset should keep `self_branch` or `off`. Setting `skip_followup_on_terminal_fault: true` skips remaining `boot_cycles` when cycle 0 hits a provable terminal fault or CPU lockup with zero persistent writes/erases — including when declarative `machine_properties` (or its `peripheral_properties` alias) is configured, or when `boot_cycle_hook` declares `mutates_state: false` or `skip_on_terminal_fault: true` (via mapping syntax `{path: ..., mutates_state: false}` or `boot_cycle_hook_mutates_state: false` / `boot_cycle_hook_skip_on_terminal_fault: true`). Use top-level `machine_properties: {"sysbus.cpu": {"PerformanceInMips": 80}, ...}` to declare CPU or peripheral properties that Tardigrade applies automatically on machine creation (before deriving `max_step_limit`), cold reset, snapshot restore, follow-up boot cycles, and exported reproducer bundles without needing a `setup_script` or `boot_cycle_hook`.
+
+By default, an unresolved follow-up cycle timeout after a passing cycle 0 fails closed: the row is marked unverified (`verified: false`, `status: "infrastructure_failure"`, `error_kind: "followup_timeout"`), counted as a timeout point in `campaign_integrity`, and fails the verdict (preserving any concrete cycle-0 failure). Set `fault_sweep.allow_followup_timeout: true` (or `expect.allow_followup_timeout: true`) only when follow-up cycle timeouts are deliberately tolerated; tolerated occurrences are listed under `summary.tolerated_followup_timeouts`.
+
+Enabling `stimulus_early_stop: immediate` (or `true`) defers early success termination (`pc_captured`, `vtor_captured`, `success_terminal`, `approved_image_running`) across slices while `stimulus` still has undelivered frames or unmatched `response_predicate` entries for the current boot (stopping deferral immediately if the CPU enters a Cortex-M fault exception `IPSR` 3–6 or lockup), and halts the CPU mid-slice once a response-matched final stimulus completes and all configured `success_criteria` (including `memory_checks` and markers) hold (cancelling the halt automatically if the callback dynamically queues another frame; fire-and-forget frames without a `response_predicate` do not halt mid-slice on delivery). Use `stimulus_early_stop: slice` (or `{mode: slice, settle_s: 0.05, response_timeout_s: 0.5}`) to defer termination while stimulus is pending and stop cleanly at the next slice boundary (optionally after `settle_s` emulated seconds) without halting mid-slice — including during clean `update_sequence` setup and follow-up cycles run under calibration — allowing profiles driven by host stimulus to use short `phase2_time_slice` windows instead of burning a worst-case slice on every passing recovery and follow-up boot. Optional `response_timeout_s` (also configurable per frame on `stimulus.queue_frame()` / `stimulus.queue_exchange()`, defaulting to a bounded emulated-time deadline strictly below the boot's slice budget when omitted) expires overdue unanswered responses cleanly by recording a structured `status: "response_timeout"` event, cancelling dependent `handoff: "response"` frames queued behind the overdue item, and releasing the live boot for normal classification and invariant evaluation (including `stimulus_completion`). Standalone reproducer bundles exported via `tardigrade export-repro` mirror the same `stimulus_early_stop` and `response_timeout_s` semantics. `phase2_wall_timeout_s` bounds the wall-clock time for each regular execute/replay recovery boot and defaults to 30 seconds. It is checked after a `RunFor` slice returns, so firmware state produced by that slice is evaluated first even when the phase budget passed while Renode was running. The outer Renode/Robot timeout remains the hard cap for the run. Specialized Phase 2 fault-injection paths may use their own larger budget. See [Performance and speed tuning](performance-tuning.md) for a diagnostic guide to choosing timing and early-stop settings.
 
 `runfor_watchdog_timeout_s` is an independent wall-clock guard for an individual `RunFor` call that does not return. It defaults to 300 seconds, ten times the ordinary Phase 2 wall limit. Loaded-host measurements included returning slices of 35.5 seconds and 70–86 seconds, so the default leaves more than three times the measured maximum while still bounding a genuine Renode hang. Set it above the longest plausible slice for the profile and host; changing a phase wall limit does not change this guard. Before every `RunFor`, the runner also rejects an instruction fetch from the dynamically compiled `NVMemory` storage peripheral because Renode 1.17.1 raises a fetch fault and locks up before running the instruction. Unmapped addresses, architectural lockup addresses, and other non-memory peripherals remain firmware observations for the existing outcome evaluator. An `NVMemory` instruction fetch, a `RunFor` exception, or a watchdog expiration produces a per-point `infra_error` with the PC and diagnostic instead of leaving the batch to its outer timeout.
 
@@ -2113,11 +2123,33 @@ the handoff, normal idle-hook pacing resumes. The delivery event records
 `handoff: response` when this path is used.
 
 Frame data may be a callable; it is evaluated immediately before delivery, so
-the frame can use state learned from earlier responses. Set
+the frame can use state learned from earlier responses. If a callable returns
+`None` (or empty bytes under `skip_empty=True`), the frame is skipped cleanly
+without leaving an unanswered `response_predicate` pending. Set
 `require_previous_reset_kind="firmware_requested"` (or another reset kind) to
 bind a frame to the transition that starts its target boot. A mismatch records
-a `cancelled` event instead of delivering the frame. Scripts can use
-`stimulus.cancel_pending(boot_index=None, reason="...")` to cancel only
+a `cancelled` event instead of delivering the frame.
+
+For request/response protocols over UART, `stimulus.uart_session(...)` and
+`stimulus.queue_exchange(...)` provide a managed UART transport that handles
+`CharReceived` listener attachment, reset/snapshot re-attachment
+(`stimulus.on_snapshot_restore(...)`), RX buffer clearing, response deadlines
+(`response_timeout_s`), and structured completion telemetry
+(`stimulus.status()` / `stimulus.exchange_status()`, automatically exposed in
+`probe_context`, cycle records, report rows, and standalone reproducer bundles).
+Add the built-in `stimulus_completion` invariant or set
+`stimulus: {require_completion: true}` to fail closed on clean setup phases and
+control boots when exchanges do not complete, while emitting structured
+`stimulus_incomplete` findings on judged faulted recovery boots.
+
+`setup_script` accepts native Python `.py` modules in addition to `.resc`
+scripts, with optional `setup_phases` and `setup_on_recovery` filters (either
+as inline mapping fields `{script: ..., phases: [...], on_recovery: true}` or
+sibling profile fields). Tardigrade automatically adds the script directory,
+`REPRO_BUNDLE_DIR`, and `repo_root` to `sys.path` and traces transitive local
+Python helpers during standalone reproducer export.
+
+Scripts can use `stimulus.cancel_pending(boot_index=None, reason="...")` to cancel only
 undelivered frames while retaining earlier events, boot observations, and
 `once()` keys. `stimulus.on_boot(callback)` invokes `callback(boot_index,
 previous_reset_kind)` once after each physical boot completes; restoring a
@@ -2254,9 +2286,16 @@ semantic_assertions:
     semantic_state.roles.primary_confirmed: false
     semantic_state.roles.recovery_valid: true
     multi_boot_analysis.final_outcome: success
+  faulted:
+    allowed_keys_under:
+      semantic_state.records: ["header", "entries", "crc"]
 ```
 
-A point fails if any assertion doesn't match, even if the device booted.
+A point fails if any assertion doesn't match, even if the device booted. In
+addition to exact dotted-path equality, `allowed_keys_under` (and its
+`forbidden_prefix_except` alias) enforces prefix-scoped key whitelists across
+`control`, `faulted`, `all_cycles`, `clean_phases`, and named phases so
+unexpected keys appearing beneath a semantic subtree fail closed.
 
 ## Invariants
 
@@ -2400,10 +2439,12 @@ all `after`. `tolerated` accepts additional values for individual paths;
 every changed path, using `$before`, `$after`, or a literal value. An `ignore`
 entry excludes that path and its descendants.
 
-`verify_only` maps a mutable container to an integrity leaf. Its compact form
-maps the container directly to a boolean leaf that must remain `true`. The
-structured form names `check`, can classify its failures as `rewritten` or
-`untouched`, and can declare non-boolean `valid_values`. Descendant values may
+`verify_only` maps a mutable container to an integrity leaf (in mapping or list
+form). Its compact form maps the container directly to a boolean leaf that must
+remain `true`. The structured form names `check`, can classify its failures as
+`rewritten` or `untouched`, and can apply direct leaf predicates
+(`valid_values`, `invalid_values`, `valid_pattern`) without requiring a separate
+boolean check leaf. Descendant values may
 change without being compared literally, while the integrity leaf must match a
 valid value on cut and repeat boots. A value listed under top-level `tolerated`
 is accepted only on the cut boot; repeats still require a valid value. The
@@ -2419,22 +2460,37 @@ configure this invariant retain their existing behavior.
 `finding_code` replaces the default `REFERENCE_STATE_ATOMICITY_VIOLATION`
 code used by known-finding classification. Under `repeat`, `exact` keeps the
 default comparison, `append_only` accepts a list with the reference list as
-its prefix, and `any` records but does not judge repeat values. `append_once`
-models a non-idempotent append performed once per boot. It accepts either the
-string `"append_once"` or a structured mapping
-`{"mode": "append_once", "delta_len": N}` (alias `expected_delta_len`) to
-constrain the per-cycle appended element count so doubled or truncated control
-deltas fail closed. It requires the clean
-two-cycle `after` list to equal `before + delta + delta`, derives `delta`, and
-accepts either `before` or `before + delta` on the cut boot. The first repeat
-must then contain respectively one or two copies of `delta`; later repeats
-must add exactly one more copy each. When the cut boot itself was unexpected
-or unreadable, the cut violation is reported on its own and repeat cycles
-accept either progression consistent with 0 or 1 cut-cycle applications
+its prefix, and `any` records but does not judge repeat values. `append_once` models a non-idempotent append performed once per boot. It accepts
+either the string `"append_once"` or a structured mapping supporting:
+
+- `delta_len` (alias `expected_delta_len`): constrains the per-cycle appended
+  element count so doubled or truncated control deltas fail closed.
+- `expected_delta` / `expected_cycle_deltas`: verifies appended content (not
+  only length) on control and repeat cycles.
+- `compare_fields` or `ignore_fields` (mutually exclusive): compares newly
+  appended list-of-mapping elements by selected fields across control, cut, and
+  repeat cycles while **continuing to enforce whole-element exact equality on
+  already-persisted prefix elements** (so bit flips in ignored raw fields of
+  earlier persisted entries still raise rewritten violations).
+
+`append_once` requires the clean two-cycle `after` list to equal
+`before + delta + delta`, derives `delta`, and accepts either `before` or
+`before + delta` on the cut boot. The first repeat must then contain
+respectively one or two copies of `delta`; later repeats must add exactly one
+more copy each. When the cut boot itself produces an unexpected list (rather
+than an unreadable non-list state), repeat cycles are judged against the actual
+list left at the cut: if the repeat preserves every cut-stage prefix item
+(whole-element exact) and appends the expected delta, only the cut-stage
+violation is reported; if the repeat rewrites or truncates any cut-stage prefix
+item, an additional repeat-stage violation is emitted with
+`phase: "rewritten_after_unexpected_cut"` naming `rewritten_positions`,
+`rewritten_items`, `cut_actual`, and `description`. When the cut boot itself was
+unreadable (non-list), the cut violation is reported on its own and repeat
+cycles accept either progression consistent with 0 or 1 cut-cycle applications
 (`before + delta * cycle_index` or `before + delta * (1 + cycle_index)`,
-remaining consistent across subsequent repeat cycles). A malformed control reference or a wrong,
-missing, duplicated, or reordered delta fails closed. Rules apply to the named
-path and its descendants.
+remaining consistent across subsequent repeat cycles). A malformed control
+reference or a wrong, missing, duplicated, or reordered delta fails closed.
+Rules apply to the named path and its descendants.
 
 `first_boot_fault` is opt-in handling for a failed cut boot followed by a
 successful repeat. `skip_untouched` avoids requiring unreadable unchanged
@@ -2454,14 +2510,20 @@ The optional `control` mapping makes reference construction fail closed.
 `baseline` accepts one phase assertion or a list of assertions for distinct
 update-sequence phases. `clean_state` checks every non-fault setup phase
 (excluding a phase declared as `fault_site.phase`), every reported control boot
-cycle, and the control's final semantic state. Fault rows also validate declared
+cycle, and the control's final semantic state. `control.baseline`,
+`control.cycle_states`, and `control.clean_state` support field-masked and
+predicate matching on structured mapping and list-of-mapping leaves — omitting
+unasserted keys, declaring explicit `ignore_fields` masks, or using per-field
+predicates (`$any`, `$ignore`, `$pattern`, `$in`, `$not_in`) — while cross-cut
+comparisons remain exact across the full leaf. Fault rows also validate declared
 `baseline` entries, clean-phase `clean_state` entries, and
 `forbidden_reference_paths` against their own `update_sequence.phase_records`
 even when the final recovery boot outcome is not `"success"` (only post-fault
 boot-cycle comparisons are skipped when the final recovery boot fails).
 `fault_site` checks an optional
 named phase (including the fault-injection phase) or the top-level control row
-for an allowed outcome and an inclusive address range. By default it uses
+for an allowed outcome and an inclusive address range (`{start, end}` or
+symbolic `{symbol}` / `{file, line}` resolved via ELF/DWARF source locations). By default it uses
 runtime fault-site telemetry (preferring the captured fault-entry PC over the
 stop PC); `address_path` instead selects an authoritative dotted leaf from that
 record's semantic state, such as a stacked exception PC saved by firmware, and
@@ -2736,7 +2798,17 @@ expect:
 
 When `allow_control_only_issues: true` and the control boot matches `control_outcome`, tardigrade treats the profile as having found issues even if the fault sweep itself produces no additional issue points. Without this flag, a sweep with zero fault-induced issues would fail the `should_find_issues: true` assertion.
 
+Additional `expect` controls:
+
+- `ignored_issue_fault_types`: list of fault types whose issue points are excluded from `should_find_issues` regression assertions (useful when isolating one fault family while keeping another exploratory).
+- `allow_followup_timeout`: boolean (default `false`; also accepted under `fault_sweep.allow_followup_timeout`) permitting unresolved follow-up cycle timeouts instead of failing closed with `error_kind: "followup_timeout"`.
+
 ## Advanced features
+
+### Targeted fault distribution and timed TOCTOU bit corruption
+
+- `fault_sweep.fault_distribution`: optional mapping (`mode: uniform | clustered`, `cluster_sectors: [start, end]` or `cluster_start`/`cluster_end`, `flip_probability_in_cluster`, `flip_probability_outside`, `seed`) for weighting probabilistic bit-flip distributions toward specific flash sectors.
+- `fault_sweep.timed_bit_corruption_config`: optional `{pairs: [{trigger, corrupt_address, ...}]}` list for modeling TOCTOU read-after-verify corruption where hitting `trigger` arms a read-fault at `corrupt_address`.
 
 ### Metadata fault injection
 
@@ -2928,7 +3000,21 @@ Selection is applied independently to the write and erase domains named by
 `first_fault_types`; for example, range `0..8` selects those erase indices in an
 erase-only search. Address ranges restrict recovery operations that may become
 later cuts. Operations outside the ranges still update the computed prefix, so
-later states remain exact.
+later states remain exact. When `state_search.address_ranges` is omitted and
+`memory.persistent_ranges` is configured, `address_ranges` defaults
+automatically from `memory.persistent_ranges`; both `state_search.address_ranges`
+and `metadata_fault_regions` accept `{start, end}`, `{base, size}`,
+`{range: name}`, and `'persistent_ranges'` shorthand. Similarly, when
+`fault_sweep.fault_types` includes `interrupted_erase`,
+`fault_sweep.include_erase_fault_points` and omitted
+`phase2_fault.first_fault_types` / `fault_types` derive erase participation
+automatically.
+
+When `driver_functions` are declared on the profile, Tardigrade strips those
+wrapper frames when constructing chain keys, resolving `first_cuts.keys` and
+corpus keys, and matching `known_findings` `cut_chain` positions; set
+`state_search.chain_keys.strip_driver_functions: false` to retain raw driver
+frames.
 Operation-qualified torn-word overrides are authoritative for both distinct
 first-cut reduction and the subsequent interrupted-operation application.
 Multi-component campaigns forward the component profile's overrides into
@@ -3328,11 +3414,17 @@ For each sample the runner boots the computed first-cut state twice, then
 recreates the first cut with the live injector and traces its recovery to
 completion. The report records both comparisons. A different starting state
 or storage trace stops the search with an infrastructure error. A normal
-search defaults to zero samples. A plan checks at least one state, even if
-periodic cross-checking is disabled. The sample count is limited by the
-number of distinct selected first cuts. Recovery coverage adds a mandatory
-first sample even when this setting is zero, and a fourth boot with no
-recorder; see [Recording parity check](#recording-parity-check).
+search defaults to zero samples when `determinism_preflight` is omitted.
+Omitting `determinism_preflight` with `read_set_reuse` or `recovery_coverage`
+enabled automatically runs 1 preflight sample; explicitly setting
+`determinism_preflight: 0` alongside either feature is rejected at profile
+load. Under `plan_only: true` or `replay_only: true`, exploration-only
+determinism preflight boots are never run even when the base profile declares
+`read_set_reuse`, `workers`, or `recovery_coverage`. A plan checks at least one
+state, even if periodic cross-checking is disabled. The sample count is limited
+by the number of distinct selected first cuts. Recovery coverage adds a fourth
+boot with no recorder on its preflight sample; see
+[Recording parity check](#recording-parity-check).
 
 Each returned result is an ordinary recovery result, so follow-up boots,
 hooks, assertions, and invariants run unchanged. `recovery_state_search`
@@ -3812,19 +3904,23 @@ fault_sweep:
   encounters an IPC/protocol error, all peer workers are terminated immediately
   and the infrastructure failure is reported identically to a serial boot
   failure without dropping or duplicating any state.
-- **CLI precedence**: Passing `--workers N` on the CLI overrides
-  `state_search.workers` from the profile (including `--workers 1` to force a
-  serial run).
-- **Persistent session reuse**: For execute-mode state searches (`plan_only:
-  false`, `replay_only: false`, both unsharded and sharded), Tardigrade reuses
-  one persistent Renode process (and its compiled `extra_peripherals`, platform
-  load, and prepared multi-phase baseline) across calibration, clean control
-  (with hash bypass disabled and validated fail-closed before fault dispatch),
-  and state search — serving the entire search on `workers: 1` or acting as
-  Worker 0 alongside `N - 1` newly launched peers when `workers > 1` (recorded
-  under `recovery_state_search.session_reuse`). Set
-  `TARDIGRADE_DISABLE_SESSION_REUSE=1` to force separate processes for
-  troubleshooting.
+- **CLI precedence**: Passing an explicit integer `--workers N` on the CLI
+  overrides `state_search.workers` from the profile (including `--workers 1` to
+  force a serial run). Omitting `--workers`, or passing `--workers=profile` /
+  `--workers=auto`, defers to `state_search.workers` (or `fault_sweep.workers`
+  on ordinary sweeps).
+- **Persistent session reuse**: For execute-mode sweeps (both ordinary sweeps
+  and `state_search` sweeps with `plan_only: false`, `replay_only: false`,
+  unsharded or sharded), Tardigrade automatically reuses one persistent Renode
+  process (and its compiled `extra_peripherals`, platform load, and prepared
+  multi-phase baseline) across calibration, clean control (with hash bypass
+  disabled and validated fail-closed before fault dispatch), and fault batches
+  — serving every single-worker batch chunk in one process, acting as Worker 0
+  alongside `N - 1` peer workers in concurrent `state_search`, or closing
+  cleanly after calibration and control before spawning parallel workers on
+  ordinary sweeps. Set `TARDIGRADE_DISABLE_SESSION_REUSE=1` to force separate
+  processes for troubleshooting. See
+  [Performance and speed tuning](performance-tuning.md).
 
 ###### Preflight time budget
 
@@ -5161,11 +5257,18 @@ alone cannot substitute for it. The key identity excludes the ordinal hint, so
 an exact replay keeps matching when operation indices move. Approximate,
 incomplete, or contradictory replay evidence is rejected. An explored row can
 carry newly observed keys whose ID is not yet listed by the class and still use
-the positional constraints as its fallback. By default, replay rows remain
-bound to exact accepted IDs. Set `replay_positions: recorded` on a `cut_chain`
-that declares `positions` to let an exact replay whose ID is not listed test
-those positions against the corpus entry's original keys and ordinal hints.
-Intermediate rows use the original key prefix. The row must still prove its
+the positional constraints as its fallback. By default, replay rows remain bound to exact accepted IDs. Set
+`replay_positions` on a `cut_chain` that declares `positions` to:
+
+- `recorded` — test `positions` against the corpus entry's original keys and
+  ordinal hints when an exact replay's ID is not listed;
+- `observed` — test `positions` against the current run's verified
+  `observed_key` evidence (allowing declarative positional rules to match exact
+  corpus replays without maintaining external `stable_chain_ids` lists); or
+- `observed_or_recorded` — match when either the verified observed keys or the
+  original recorded keys satisfy `positions`.
+
+Intermediate rows use the original or observed key prefix. The row must still prove its
 current replay with complete exact resolutions, and its recorded keys must
 agree with both the current key identities and its entry or prefix ID.
 Approximate, incomplete, or contradictory replay evidence never falls back to
@@ -5639,15 +5742,41 @@ python3 scripts/run_scenario.py \
 
 ## Running sweeps
 
-### Parallel workers
+See [Performance and speed tuning](performance-tuning.md) for a diagnostic
+guide to speeding up sweeps and recovery state searches, and
+[Performance measurement and budgets](performance-budgets.md) for
+`tardigrade perf` instrumentation.
 
-`--workers N` distributes fault points across N Renode instances. Points are interleaved (round-robin) for balanced load:
+### Parallel workers and CLI campaign overrides
+
+`--workers N` distributes fault points across N Renode instances (round-robin
+interleaved on ordinary sweeps, or concurrent frontier workers with serial
+commit order on `state_search`). Pass `--workers=profile` or `--workers=auto`
+(or omit `--workers`) to defer to `state_search.workers` / `fault_sweep.workers`.
+Common CLI overrides for scripted and CI runs include:
+
+- `--point-budget-s <seconds>` — enforces a per-point wall-clock budget inside
+  batch runners (recording a verified `wall_timeout` on slow/hung points without
+  stalling the rest of the batch).
+- `--torn-word-mode <mode[,mode...]>` — overrides the profile's torn-word mode.
+- `--shard-count N --shard-index K` — overrides `state_search` sharding without
+  editing YAML.
+- `--replay-only` / `--plan-only` — switches a `state_search` profile to
+  corpus-only replay or dry-run planning.
+- `--corpus <path>` / `--corpus-output <path>` — supplies a chain corpus and
+  optional non-mutating output path.
 
 ```bash
 python3 scripts/audit_bootloader.py \
     --profile profiles/mcuboot_head_upgrade.yaml \
-    --workers 4
+    --workers 4 \
+    --point-budget-s 60
 ```
+
+### Self-test parallelism
+
+Pass `--jobs N` to `scripts/self_test.py` to run independent profiles in
+parallel across N worker slots (`python3 scripts/self_test.py --quick --jobs 2`).
 
 ### Docker
 
