@@ -12361,35 +12361,145 @@ def _parse_pre_boot_state(raw: Optional[list]) -> List[PreBootWrite]:
     return writes
 
 
+def _parse_allowed_keys_under(
+    raw: Any, context: str
+) -> Dict[str, List[str]]:
+    if not isinstance(raw, dict):
+        raise ProfileError(
+            "{}: expected mapping of prefix -> list of allowed key suffixes".format(
+                context
+            )
+        )
+    parsed: Dict[str, List[str]] = {}
+    for raw_prefix, raw_allowed in raw.items():
+        if not isinstance(raw_prefix, str) or not raw_prefix.strip():
+            raise ProfileError(
+                "{}: prefixes must be non-empty strings".format(context)
+            )
+        prefix = raw_prefix.strip()
+        if not isinstance(raw_allowed, list):
+            raise ProfileError(
+                "{}.{}: expected list of allowed key suffixes".format(
+                    context, prefix
+                )
+            )
+        allowed_items: List[str] = []
+        for idx, item in enumerate(raw_allowed):
+            if not isinstance(item, str) or not item.strip():
+                raise ProfileError(
+                    "{}.{}[{}]: expected non-empty string".format(
+                        context, prefix, idx
+                    )
+                )
+            allowed_items.append(item.strip())
+        parsed[prefix] = allowed_items
+    return parsed
+
+
+def _merge_allowed_keys_rules(
+    target: Dict[str, List[str]],
+    incoming: Dict[str, List[str]],
+    context: str,
+) -> None:
+    for prefix, allowed in incoming.items():
+        if prefix in target and target[prefix] != allowed:
+            raise ProfileError(
+                "{}: conflicting allowed_keys_under / forbidden_prefix_except "
+                "rules for prefix {!r}".format(context, prefix)
+            )
+        target[prefix] = list(allowed)
+
+
+def _parse_semantic_assertion_scope(
+    scope_raw: Any, context: str
+) -> Dict[str, Any]:
+    if not isinstance(scope_raw, dict):
+        raise ProfileError(
+            "{}: expected mapping of path -> expected value".format(context)
+        )
+    parsed_scope: Dict[str, Any] = {}
+    merged_allowed: Dict[str, List[str]] = {}
+    for key, value in scope_raw.items():
+        path = str(key).strip()
+        if not path:
+            raise ProfileError(
+                "{}: expected non-empty assertion path".format(context)
+            )
+        if path in {"allowed_keys_under", "forbidden_prefix_except"}:
+            rules = _parse_allowed_keys_under(
+                value, "{}.{}".format(context, path)
+            )
+            _merge_allowed_keys_rules(merged_allowed, rules, context)
+            continue
+        parsed_scope[path] = value
+    if merged_allowed:
+        parsed_scope["allowed_keys_under"] = merged_allowed
+    return parsed_scope
+
+
 def _parse_semantic_assertions(raw: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     if raw is None:
         return {}
     if not isinstance(raw, dict):
         raise ProfileError("semantic_assertions: expected mapping")
     parsed: Dict[str, Dict[str, Any]] = {}
-    for scope in ("always", "control", "faulted"):
+    allowed_scopes = (
+        "always",
+        "control",
+        "faulted",
+        "all_cycles",
+        "clean_phases",
+    )
+    for scope in allowed_scopes:
         scope_raw = raw.get(scope)
         if scope_raw is None:
             continue
-        if not isinstance(scope_raw, dict):
-            raise ProfileError(
-                "semantic_assertions.{}: expected mapping of path -> expected value".format(
-                    scope
-                )
-            )
-        parsed_scope: Dict[str, Any] = {}
-        for key, value in scope_raw.items():
-            path = str(key).strip()
-            if not path:
-                raise ProfileError(
-                    "semantic_assertions.{}: expected non-empty assertion path".format(
-                        scope
-                    )
-                )
-            parsed_scope[path] = value
+        parsed_scope = _parse_semantic_assertion_scope(
+            scope_raw, "semantic_assertions.{}".format(scope)
+        )
         if parsed_scope:
             parsed[scope] = parsed_scope
-    unknown_scopes = sorted(set(raw.keys()) - {"always", "control", "faulted"})
+    top_allowed: Dict[str, List[str]] = {}
+    for alias in ("allowed_keys_under", "forbidden_prefix_except"):
+        if alias in raw and raw[alias] is not None:
+            rules = _parse_allowed_keys_under(
+                raw[alias], "semantic_assertions.{}".format(alias)
+            )
+            _merge_allowed_keys_rules(top_allowed, rules, "semantic_assertions")
+    if top_allowed:
+        always_scope = dict(parsed.get("always", {}))
+        existing_always = dict(always_scope.get("allowed_keys_under") or {})
+        _merge_allowed_keys_rules(
+            existing_always, top_allowed, "semantic_assertions.always"
+        )
+        always_scope["allowed_keys_under"] = existing_always
+        parsed["always"] = always_scope
+    phases_raw = raw.get("phases")
+    if phases_raw is not None:
+        if not isinstance(phases_raw, dict):
+            raise ProfileError(
+                "semantic_assertions.phases: expected mapping of phase_name -> assertions"
+            )
+        parsed_phases: Dict[str, Dict[str, Any]] = {}
+        for raw_phase, phase_assertions in phases_raw.items():
+            if not isinstance(raw_phase, str) or not raw_phase.strip():
+                raise ProfileError(
+                    "semantic_assertions.phases: phase names must be non-empty strings"
+                )
+            phase_name = raw_phase.strip()
+            parsed_phase = _parse_semantic_assertion_scope(
+                phase_assertions,
+                "semantic_assertions.phases.{}".format(phase_name),
+            )
+            if parsed_phase:
+                parsed_phases[phase_name] = parsed_phase
+        if parsed_phases:
+            parsed["phases"] = parsed_phases
+    unknown_scopes = sorted(
+        set(raw.keys())
+        - set(allowed_scopes)
+        - {"allowed_keys_under", "forbidden_prefix_except", "phases"}
+    )
     if unknown_scopes:
         raise ProfileError(
             "semantic_assertions: unknown scope(s): {}".format(", ".join(unknown_scopes))
@@ -12879,7 +12989,14 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                 )
         elif isinstance(rule, dict):
             unknown_repeat_keys = sorted(
-                set(rule) - {"mode", "delta_len", "expected_delta_len"}
+                set(rule)
+                - {
+                    "mode",
+                    "delta_len",
+                    "expected_delta_len",
+                    "expected_delta",
+                    "expected_cycle_deltas",
+                }
             )
             if unknown_repeat_keys:
                 raise ProfileError(
@@ -12901,9 +13018,28 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
             has_expected_len = (
                 "expected_delta_len" in rule and rule["expected_delta_len"] is not None
             )
+            has_expected_delta = (
+                "expected_delta" in rule and rule["expected_delta"] is not None
+            )
+            has_expected_cycle_deltas = (
+                "expected_cycle_deltas" in rule
+                and rule["expected_cycle_deltas"] is not None
+            )
             if (has_delta_len or has_expected_len) and mode != "append_once":
                 raise ProfileError(
                     "{}.repeat.{}: delta_len is only valid for append_once".format(
+                        context, path
+                    )
+                )
+            if (has_expected_delta or has_expected_cycle_deltas) and mode != "append_once":
+                raise ProfileError(
+                    "{}.repeat.{}: expected_delta/expected_cycle_deltas are only valid for append_once".format(
+                        context, path
+                    )
+                )
+            if has_expected_delta and has_expected_cycle_deltas:
+                raise ProfileError(
+                    "{}.repeat.{}: expected_delta and expected_cycle_deltas are mutually exclusive".format(
                         context, path
                     )
                 )
@@ -12924,6 +13060,72 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                         context, path, parsed_lens[0], parsed_lens[1]
                     )
                 )
+            if has_expected_delta:
+                exp_delta = rule["expected_delta"]
+                if not isinstance(exp_delta, list) or not exp_delta:
+                    raise ProfileError(
+                        "{}.repeat.{}.expected_delta: expected non-empty list".format(
+                            context, path
+                        )
+                    )
+                if parsed_lens and len(exp_delta) != parsed_lens[0]:
+                    raise ProfileError(
+                        "{}.repeat.{}: expected_delta length ({}) disagrees with delta_len ({})".format(
+                            context, path, len(exp_delta), parsed_lens[0]
+                        )
+                    )
+            if has_expected_cycle_deltas:
+                exp_cycles = rule["expected_cycle_deltas"]
+                if not isinstance(exp_cycles, dict) or not exp_cycles:
+                    raise ProfileError(
+                        "{}.repeat.{}.expected_cycle_deltas: expected non-empty mapping of cycle index -> list".format(
+                            context, path
+                        )
+                    )
+                seen_cycles = set()
+                for raw_cycle_key, cycle_delta in exp_cycles.items():
+                    if isinstance(raw_cycle_key, bool):
+                        raise ProfileError(
+                            "{}.repeat.{}.expected_cycle_deltas: cycle key {!r} must be a non-negative integer".format(
+                                context, path, raw_cycle_key
+                            )
+                        )
+                    try:
+                        cycle_idx = int(raw_cycle_key)
+                    except (TypeError, ValueError):
+                        raise ProfileError(
+                            "{}.repeat.{}.expected_cycle_deltas: cycle key {!r} must be a non-negative integer".format(
+                                context, path, raw_cycle_key
+                            )
+                        )
+                    if cycle_idx < 0 or (
+                        isinstance(raw_cycle_key, str)
+                        and str(cycle_idx) != raw_cycle_key.strip()
+                    ):
+                        raise ProfileError(
+                            "{}.repeat.{}.expected_cycle_deltas: cycle key {!r} must be a non-negative integer".format(
+                                context, path, raw_cycle_key
+                            )
+                        )
+                    if cycle_idx in seen_cycles:
+                        raise ProfileError(
+                            "{}.repeat.{}.expected_cycle_deltas: duplicate cycle index {}".format(
+                                context, path, cycle_idx
+                            )
+                        )
+                    seen_cycles.add(cycle_idx)
+                    if not isinstance(cycle_delta, list) or not cycle_delta:
+                        raise ProfileError(
+                            "{}.repeat.{}.expected_cycle_deltas.{}: expected non-empty list".format(
+                                context, path, cycle_idx
+                            )
+                        )
+                    if parsed_lens and len(cycle_delta) != parsed_lens[0]:
+                        raise ProfileError(
+                            "{}.repeat.{}.expected_cycle_deltas.{}: length ({}) disagrees with delta_len ({})".format(
+                                context, path, cycle_idx, len(cycle_delta), parsed_lens[0]
+                            )
+                        )
         else:
             raise ProfileError(
                 "{}.repeat.{}: expected exact, append_only, append_once, any, or mapping".format(
@@ -13214,18 +13416,49 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                 "{}.tolerated.{}: expected non-empty list".format(context, path)
             )
     verify_only = raw.get("verify_only", {})
-    if not isinstance(verify_only, dict):
-        raise ProfileError("{}.verify_only: expected mapping".format(context))
-    for path, spec in verify_only.items():
-        if not isinstance(path, str) or not path.strip():
-            raise ProfileError(
-                "{}.verify_only: paths must be non-empty strings".format(context)
-            )
+    verify_only_items: List[Tuple[str, Any]] = []
+    if isinstance(verify_only, dict):
+        for raw_path, spec in verify_only.items():
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise ProfileError(
+                    "{}.verify_only: paths must be non-empty strings".format(context)
+                )
+            verify_only_items.append((raw_path.strip(), spec))
+    elif isinstance(verify_only, list):
+        seen_verify_paths = set()
+        for idx, entry in enumerate(verify_only):
+            if not isinstance(entry, dict):
+                raise ProfileError(
+                    "{}.verify_only[{}]: expected mapping with 'path'".format(
+                        context, idx
+                    )
+                )
+            raw_path = entry.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise ProfileError(
+                    "{}.verify_only[{}].path: expected non-empty string".format(
+                        context, idx
+                    )
+                )
+            norm_path = raw_path.strip()
+            if norm_path in seen_verify_paths:
+                raise ProfileError(
+                    "{}.verify_only: duplicate path {!r}".format(context, norm_path)
+                )
+            seen_verify_paths.add(norm_path)
+            spec_copy = {k: v for k, v in entry.items() if k != "path"}
+            verify_only_items.append((norm_path, spec_copy))
+    else:
+        raise ProfileError(
+            "{}.verify_only: expected mapping or list of mappings".format(context)
+        )
+    for path, spec in verify_only_items:
         if isinstance(spec, str):
             check = spec
         elif isinstance(spec, dict):
             unknown = sorted(
-                set(spec) - {"check", "category", "valid_values"}
+                set(spec)
+                - {"check", "category", "valid_values", "valid_pattern", "invalid_values"}
             )
             if unknown:
                 raise ProfileError(
@@ -13233,7 +13466,7 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                         context, path, ", ".join(unknown)
                     )
                 )
-            check = spec.get("check")
+            raw_check = spec.get("check")
             category = spec.get("category")
             if category is not None and (
                 not isinstance(category, str)
@@ -13243,13 +13476,47 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                     "{}.verify_only.{}.category: expected rewritten or "
                     "untouched".format(context, path)
                 )
-            valid_values = spec.get("valid_values", [True])
-            if not isinstance(valid_values, list) or not valid_values:
-                raise ProfileError(
-                    "{}.verify_only.{}.valid_values: expected non-empty list".format(
-                        context, path
+            has_valid_values = "valid_values" in spec and spec["valid_values"] is not None
+            has_valid_pattern = "valid_pattern" in spec and spec["valid_pattern"] is not None
+            has_invalid_values = "invalid_values" in spec and spec["invalid_values"] is not None
+            if has_valid_values:
+                valid_values = spec["valid_values"]
+                if not isinstance(valid_values, list) or not valid_values:
+                    raise ProfileError(
+                        "{}.verify_only.{}.valid_values: expected non-empty list".format(
+                            context, path
+                        )
                     )
-                )
+            if has_invalid_values:
+                invalid_values = spec["invalid_values"]
+                if not isinstance(invalid_values, list) or not invalid_values:
+                    raise ProfileError(
+                        "{}.verify_only.{}.invalid_values: expected non-empty list".format(
+                            context, path
+                        )
+                    )
+            if has_valid_pattern:
+                valid_pattern = spec["valid_pattern"]
+                if not isinstance(valid_pattern, str) or not valid_pattern:
+                    raise ProfileError(
+                        "{}.verify_only.{}.valid_pattern: expected non-empty regex string".format(
+                            context, path
+                        )
+                    )
+                try:
+                    re.compile(valid_pattern)
+                except re.error as exc:
+                    raise ProfileError(
+                        "{}.verify_only.{}.valid_pattern: invalid regex {!r}: {}".format(
+                            context, path, valid_pattern, exc
+                        )
+                    )
+            if raw_check is not None:
+                check = raw_check
+            elif has_valid_values or has_valid_pattern or has_invalid_values:
+                check = path
+            else:
+                check = None
         else:
             check = None
         if not isinstance(check, str) or not check.strip():

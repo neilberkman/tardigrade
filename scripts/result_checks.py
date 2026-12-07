@@ -6,6 +6,7 @@ post-sweep result validation logic.
 
 from __future__ import annotations
 
+import fnmatch
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -597,16 +598,199 @@ def _profile_partition_ranges(profile: ProfileConfig) -> List[Tuple[int, int]]:
     ]
 
 
+def _flatten_state_paths(
+    mapping: Dict[str, Any], prefix: str = ""
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key in sorted(mapping, key=str):
+        key_str = str(key)
+        full = "{}.{}".format(prefix, key_str) if prefix else key_str
+        value = mapping[key]
+        if isinstance(value, dict) and value:
+            out.update(_flatten_state_paths(value, full))
+        else:
+            out[full] = value
+    return out
+
+
+def _normalize_allowed_prefix(raw_prefix: str) -> str:
+    prefix = str(raw_prefix).strip()
+    for leading in ("semantic_state.", "nvm_state."):
+        if prefix.startswith(leading):
+            prefix = prefix[len(leading):]
+            break
+    return prefix.rstrip(".") + "."
+
+
+def _suffix_matches_allowed(
+    suffix: str, allowed_list: List[str], norm_prefix: str
+) -> bool:
+    for raw_allowed in allowed_list:
+        pattern = str(raw_allowed).strip()
+        if pattern.startswith(norm_prefix):
+            pattern = pattern[len(norm_prefix):]
+        pattern = pattern.lstrip(".")
+        if not pattern:
+            continue
+        if any(ch in pattern for ch in "*?["):
+            if fnmatch.fnmatchcase(suffix, pattern):
+                return True
+        elif suffix == pattern or suffix.startswith(pattern + "."):
+            return True
+    return False
+
+
+def _extract_allowed_keys_rules(mapping: Any) -> Dict[str, List[str]]:
+    if not isinstance(mapping, dict):
+        return {}
+    merged: Dict[str, List[str]] = {}
+    for key_name in ("allowed_keys_under", "forbidden_prefix_except"):
+        raw = mapping.get(key_name)
+        if isinstance(raw, dict):
+            for prefix, allowed in raw.items():
+                if isinstance(prefix, str) and isinstance(allowed, list):
+                    merged[prefix] = [str(item) for item in allowed]
+    return merged
+
+
+def _evaluate_allowed_keys_on_state(
+    state: Any,
+    rules: Dict[str, List[str]],
+    scope: str,
+    *,
+    cycle: Optional[int] = None,
+    phase_name: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    failures: List[Dict[str, Any]] = []
+    observation_failures: List[Dict[str, Any]] = []
+    if not rules:
+        return failures, observation_failures
+    if not isinstance(state, dict):
+        for raw_prefix in sorted(rules):
+            obs: Dict[str, Any] = {
+                "scope": scope,
+                "rule": "allowed_keys_under",
+                "path": raw_prefix,
+                "expected": "semantic_state mapping",
+                "actual": "<missing>",
+            }
+            if cycle is not None:
+                obs["cycle"] = cycle
+            if phase_name is not None:
+                obs["phase_name"] = phase_name
+            observation_failures.append(obs)
+        return failures, observation_failures
+    flattened = _flatten_state_paths(state)
+    for raw_prefix, allowed_list in rules.items():
+        norm_prefix = _normalize_allowed_prefix(raw_prefix)
+        for leaf in sorted(flattened):
+            if not leaf.startswith(norm_prefix):
+                continue
+            suffix = leaf[len(norm_prefix):]
+            if not _suffix_matches_allowed(suffix, allowed_list, norm_prefix):
+                item: Dict[str, Any] = {
+                    "scope": scope,
+                    "rule": "allowed_keys_under",
+                    "prefix": raw_prefix,
+                    "path": leaf,
+                    "allowed": list(allowed_list),
+                    "expected": "only keys under {!r} in {!r}".format(
+                        raw_prefix, list(allowed_list)
+                    ),
+                    "actual": _serialize_value(flattened[leaf]),
+                }
+                if cycle is not None:
+                    item["cycle"] = cycle
+                if phase_name is not None:
+                    item["phase_name"] = phase_name
+                failures.append(item)
+    return failures, observation_failures
+
+
+def _evaluate_scope_expectations_on_state(
+    state: Any,
+    expectations: Dict[str, Any],
+    scope: str,
+    *,
+    cycle: Optional[int] = None,
+    phase_name: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    failures: List[Dict[str, Any]] = []
+    observation_failures: List[Dict[str, Any]] = []
+    rules = _extract_allowed_keys_rules(expectations)
+    if rules:
+        ak_fail, ak_obs = _evaluate_allowed_keys_on_state(
+            state, rules, scope, cycle=cycle, phase_name=phase_name
+        )
+        failures.extend(ak_fail)
+        observation_failures.extend(ak_obs)
+    for path, expected in expectations.items():
+        if path in {"allowed_keys_under", "forbidden_prefix_except"}:
+            continue
+        lookup_path = path
+        for leading in ("semantic_state.", "nvm_state."):
+            if lookup_path.startswith(leading):
+                lookup_path = lookup_path[len(leading):]
+                break
+        actual = _lookup_path(state, lookup_path) if isinstance(state, dict) else _MISSING
+        if actual is _MISSING:
+            obs: Dict[str, Any] = {
+                "scope": scope,
+                "path": path,
+                "expected": _serialize_value(expected),
+                "actual": "<missing>",
+            }
+            if cycle is not None:
+                obs["cycle"] = cycle
+            if phase_name is not None:
+                obs["phase_name"] = phase_name
+            observation_failures.append(obs)
+            continue
+        if not _value_matches(actual, expected):
+            fail: Dict[str, Any] = {
+                "scope": scope,
+                "path": path,
+                "expected": _serialize_value(expected),
+                "actual": _serialize_value(actual),
+            }
+            if cycle is not None:
+                fail["cycle"] = cycle
+            if phase_name is not None:
+                fail["phase_name"] = phase_name
+            failures.append(fail)
+    return failures, observation_failures
+
+
 def _evaluate_semantic_assertions(
     result: Dict[str, Any],
     profile: ProfileConfig,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     failures: List[Dict[str, Any]] = []
     observation_failures: List[Dict[str, Any]] = []
+    sa = profile.semantic_assertions if isinstance(profile.semantic_assertions, dict) else {}
+    top_rules = _extract_allowed_keys_rules(sa)
+    if top_rules:
+        ak_fail, ak_obs = _evaluate_allowed_keys_on_state(
+            _result_state_payload(result), top_rules, "always"
+        )
+        failures.extend(ak_fail)
+        observation_failures.extend(ak_obs)
+
     scopes = ["always", "control" if result.get("is_control") else "faulted"]
     for scope in scopes:
-        expectations = profile.semantic_assertions.get(scope, {})
+        expectations = sa.get(scope, {})
+        if not isinstance(expectations, dict):
+            continue
+        scope_rules = _extract_allowed_keys_rules(expectations)
+        if scope_rules:
+            ak_fail, ak_obs = _evaluate_allowed_keys_on_state(
+                _result_state_payload(result), scope_rules, scope
+            )
+            failures.extend(ak_fail)
+            observation_failures.extend(ak_obs)
         for path, expected in expectations.items():
+            if path in {"allowed_keys_under", "forbidden_prefix_except"}:
+                continue
             actual = _lookup_result_path(result, path)
             if actual is _MISSING:
                 observation_failures.append(
@@ -627,6 +811,73 @@ def _evaluate_semantic_assertions(
                         "actual": _serialize_value(actual),
                     }
                 )
+
+    all_cycles_expectations = sa.get("all_cycles")
+    if isinstance(all_cycles_expectations, dict) and all_cycles_expectations:
+        boot_cycles = result.get("boot_cycles")
+        if isinstance(boot_cycles, list) and boot_cycles:
+            for idx, cycle_rec in enumerate(boot_cycles):
+                if not isinstance(cycle_rec, dict):
+                    continue
+                c_idx = cycle_rec.get("cycle", idx)
+                c_state = cycle_rec.get("semantic_state")
+                c_fail, c_obs = _evaluate_scope_expectations_on_state(
+                    c_state, all_cycles_expectations, "all_cycles", cycle=c_idx
+                )
+                failures.extend(c_fail)
+                observation_failures.extend(c_obs)
+        else:
+            c_fail, c_obs = _evaluate_scope_expectations_on_state(
+                _result_state_payload(result), all_cycles_expectations, "all_cycles"
+            )
+            failures.extend(c_fail)
+            observation_failures.extend(c_obs)
+
+    clean_phase_expectations = sa.get("clean_phases")
+    phase_map = sa.get("phases")
+    if (
+        (isinstance(clean_phase_expectations, dict) and clean_phase_expectations)
+        or (isinstance(phase_map, dict) and phase_map)
+    ):
+        seq = result.get("update_sequence")
+        records = seq.get("phase_records") if isinstance(seq, dict) else None
+        if isinstance(records, list):
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                p_name = str(rec.get("phase_name") or "")
+                p_state = rec.get("semantic_state")
+                if not isinstance(p_state, dict):
+                    signals = rec.get("signals")
+                    if isinstance(signals, dict) and isinstance(
+                        signals.get("semantic_state"), dict
+                    ):
+                        p_state = signals.get("semantic_state")
+                if (
+                    isinstance(clean_phase_expectations, dict)
+                    and clean_phase_expectations
+                    and rec.get("fault_injection") is False
+                ):
+                    p_fail, p_obs = _evaluate_scope_expectations_on_state(
+                        p_state,
+                        clean_phase_expectations,
+                        "clean_phases",
+                        phase_name=p_name or None,
+                    )
+                    failures.extend(p_fail)
+                    observation_failures.extend(p_obs)
+                if isinstance(phase_map, dict) and p_name in phase_map:
+                    p_exp = phase_map[p_name]
+                    if isinstance(p_exp, dict) and p_exp:
+                        p_fail, p_obs = _evaluate_scope_expectations_on_state(
+                            p_state,
+                            p_exp,
+                            "phases.{}".format(p_name),
+                            phase_name=p_name,
+                        )
+                        failures.extend(p_fail)
+                        observation_failures.extend(p_obs)
+
     return failures, observation_failures
 
 
