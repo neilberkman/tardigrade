@@ -34228,6 +34228,65 @@ def _debug_note_boot_entry(cpu_ref):
     return _debug_boot_entry['slot']
 
 
+def _debug_stimulus_pending():
+    api = globals().get('stimulus')
+    if api is None:
+        return False
+    pending_fn = getattr(api, 'has_pending_work', None)
+    if callable(pending_fn):
+        try:
+            return bool(pending_fn())
+        except Exception:
+            return False
+    pending_frames = getattr(api, 'pending_frames', None)
+    if callable(pending_frames):
+        try:
+            return bool(pending_frames())
+        except Exception:
+            return False
+    return False
+
+
+def _debug_first_fault_handoff_complete(entry_slot, vtor_now, pc_now):
+    """Return True when boot handoff proves no further recovery fault can occur."""
+    if not _debug_handoff_observed(entry_slot):
+        return False
+    if _debug_stimulus_pending():
+        return False
+    checks_cfg = globals().get('success_checks_config') or {}
+    has_checks = bool(
+        isinstance(checks_cfg, dict)
+        and (
+            checks_cfg.get('memory_checks')
+            or checks_cfg.get('config_checks')
+            or checks_cfg.get('approved_image_running')
+        )
+    ) or bool(int(globals().get('success_marker_addr', 0) or 0) != 0)
+    if not has_checks:
+        try:
+            from success_checks import has_image_scoped_checks as _has_isc
+            has_checks = bool(_has_isc(checks_cfg))
+        except Exception:
+            pass
+    terminal_after_reset = bool(globals().get('success_terminal_after_reset', False))
+    has_app_symbols = bool(
+        str(globals().get('symbols_elf', '') or '').strip()
+        or str(globals().get('firmware_elf', '') or '').strip()
+    )
+    if has_checks or terminal_after_reset:
+        eval_fn = globals().get('evaluate_boot_outcome')
+        if callable(eval_fn):
+            outcome, _slot, _sig = eval_fn(vtor_now, pc_now, fault_injected=True)
+            return outcome == 'success'
+        return False
+    if has_app_symbols and not sticky_vtor['captured']:
+        # Separate boot ROM + application ELF running inside pc_in_slot without
+        # explicit image-scoped completion checks: keep watching the boot window
+        # so faults inside the application are caught instead of stopping at ROM handoff.
+        return False
+    return True
+
+
 def _debug_handoff_observed(entry_slot):
     """True once a boot stage has handed off to a slot other than entry_slot."""
     if sticky_vtor['captured'] and (
@@ -34301,7 +34360,11 @@ def _debug_run_to_first_fault(
                 fired_slice = s_idx
                 fired_reason = reason
                 break
-            if _debug_handoff_observed(entry_slot):
+            _ff_complete = globals().get('_debug_first_fault_handoff_complete')
+            if callable(_ff_complete):
+                if _ff_complete(entry_slot, vtor_now, pc_now):
+                    break
+            elif _debug_handoff_observed(entry_slot):
                 break
     finally:
         disarm_vtor_watchpoint()
@@ -34829,18 +34892,36 @@ def run_debug_session(fault_at, fault_type='w'):
         entry_is_success_slot = (
             pc_handoff_slot is not None and pc_handoff_slot == boot_entry_slot
         )
-        if entry_is_success_slot:
+        _app_in_pc_slot = bool(
+            pc_handoff_slot is not None
+            and (
+                str(globals().get('symbols_elf', '') or '').strip()
+                or str(globals().get('firmware_elf', '') or '').strip()
+                or bool(globals().get('success_terminal_after_reset', False))
+            )
+        )
+        if entry_is_success_slot or _app_in_pc_slot:
             pc_handoff_slot = None
         poll_image_checks = recovery_boot_active and has_image_scoped_checks(success_checks_config)
         if poll_image_checks:
-            check_budget_s = DEFAULT_BOOT_OBSERVATION_SLICES * max(0.001, float(phase2_time_slice))
+            check_budget_s = max(
+                float(parse_duration_seconds(default=2.0)),
+                DEFAULT_BOOT_OBSERVATION_SLICES * max(0.001, float(phase2_time_slice)),
+            )
         entry_fault_addrs = ()
         entry_has_fsr = False
         entry_fault_pending = None
-        if entry_is_success_slot:
+        if entry_is_success_slot or _app_in_pc_slot:
             entry_fault_addrs = _debug_collect_fault_handler_addresses()
             _fsr_fn = globals().get('_cpu_supports_fault_status_registers')
             entry_has_fsr = bool(_fsr_fn(cpu_ref)) if callable(_fsr_fn) else False
+
+        gdb_auto_pause_latched = False
+        gdb_awaiting_resume = False
+
+        def _auto_pause_once():
+            _debug_pause_for_gdb(m_ref, cpu_ref)
+            return True
 
         try:
             while _time.time() < deadline:
@@ -34862,7 +34943,11 @@ def run_debug_session(fault_at, fault_type='w'):
                     except Exception:
                         is_continuing = not bool(getattr(m_ref, 'IsPaused', True))
 
-                if is_continuing:
+                if not is_continuing and gdb_awaiting_resume:
+                    gdb_auto_pause_latched = True
+                    gdb_awaiting_resume = False
+
+                if is_continuing and not gdb_auto_pause_latched and not gdb_awaiting_resume:
                     reason_before_poll = gdb_terminal_reason
                     gdb_terminal_reason = None
                     now_virtual_s = _debug_read_machine_virtual_s(m_ref)
@@ -34890,7 +34975,7 @@ def run_debug_session(fault_at, fault_type='w'):
                         last_progress_wall_s = now_wall_s
 
                     entry_fault_now = None
-                    if entry_is_success_slot and not poll_image_checks:
+                    if (entry_is_success_slot or _app_in_pc_slot) and not poll_image_checks:
                         entry_fault_now = _debug_check_first_fault_now(
                             cpu_ref, entry_fault_addrs, entry_has_fsr
                         )
@@ -34901,6 +34986,7 @@ def run_debug_session(fault_at, fault_type='w'):
                         )
                     else:
                         pause_for_entry_fault = False
+                    stim_pending = _debug_stimulus_pending()
                     if poll_image_checks and (sticky_vtor['captured'] or sticky_pc['captured']):
                         outcome, _slot, _signals = evaluate_boot_outcome(
                             vtor_now, pc_now,
@@ -34908,26 +34994,39 @@ def run_debug_session(fault_at, fault_type='w'):
                             effective_criteria=eff_criteria,
                             p2_status={'reason': 'success_terminal_poll'},
                         )
-                        if outcome not in ('no_boot', 'memory_checks_unmet'):
+                        checks_still_pending = (
+                            outcome == 'wrong_image'
+                            and isinstance(_signals, dict)
+                            and _signals.get('memory_checks_ok') is False
+                        )
+                        if (
+                            outcome not in ('no_boot', 'memory_checks_unmet')
+                            and not checks_still_pending
+                            and not stim_pending
+                        ):
                             gdb_terminal_reason = 'outcome_terminal({})'.format(outcome)
-                            _debug_pause_for_gdb(m_ref, cpu_ref)
+                            gdb_awaiting_resume = _auto_pause_once()
                         elif now_virtual_s - boot_start_virtual_s >= check_budget_s:
                             gdb_terminal_reason = (
                                 'post_reset_checks_unmet' if outcome == 'memory_checks_unmet' else 'budget'
                             )
-                            _debug_pause_for_gdb(m_ref, cpu_ref)
+                            gdb_awaiting_resume = _auto_pause_once()
                     elif entry_fault_now is not None and pause_for_entry_fault:
                         gdb_terminal_reason = 'pc_captured'
                         gdb_terminal_detail = entry_fault_now
-                        _debug_pause_for_gdb(m_ref, cpu_ref)
+                        gdb_awaiting_resume = _auto_pause_once()
                     elif entry_fault_now is not None:
                         # A user breakpoint at the handler entry and the
                         # observer can see the same PC concurrently. Yield one
                         # poll so the GDB stub reports the breakpoint itself.
                         pass
-                    elif sticky_vtor['captured'] and not (
-                        entry_is_success_slot
-                        and sticky_vtor.get('slot') == boot_entry_slot
+                    elif (
+                        not stim_pending
+                        and sticky_vtor['captured']
+                        and not (
+                            (entry_is_success_slot or _app_in_pc_slot)
+                            and sticky_vtor.get('slot') == boot_entry_slot
+                        )
                     ):
                         vtor_captured_polls += 1
                         if vtor_captured_virtual_s is None:
@@ -34938,23 +35037,24 @@ def run_debug_session(fault_at, fault_type='w'):
                         ):
                             gdb_terminal_reason = 'vtor_captured'
                             vtor_captured_polls = 0
-                            _debug_pause_for_gdb(m_ref, cpu_ref)
+                            gdb_awaiting_resume = _auto_pause_once()
                     elif (
-                        pc_handoff_slot is not None
+                        not stim_pending
+                        and pc_handoff_slot is not None
                         and sticky_pc['captured']
                         and sticky_pc.get('slot') == pc_handoff_slot
                     ):
                         gdb_terminal_reason = 'pc_captured'
-                        _debug_pause_for_gdb(m_ref, cpu_ref)
+                        gdb_awaiting_resume = _auto_pause_once()
                     elif check_console_fatal():
                         gdb_terminal_reason = 'console_fatal'
-                        _debug_pause_for_gdb(m_ref, cpu_ref)
+                        gdb_awaiting_resume = _auto_pause_once()
                     elif (
                         bool(getattr(cpu_ref, 'IsLockedUp', False))
                         or (pc_now & ~1) == 0xEFFFFFFE
                     ):
                         gdb_terminal_reason = 'cpu_lockup'
-                        _debug_pause_for_gdb(m_ref, cpu_ref)
+                        gdb_awaiting_resume = _auto_pause_once()
                     else:
                         is_halt_pc = _debug_is_terminal_halt_pc(cpu_ref, pc_now)
                         if _debug_is_repeated_terminal_pc(
@@ -34967,7 +35067,7 @@ def run_debug_session(fault_at, fault_type='w'):
                         if terminal_loop_hits >= 2:
                             gdb_terminal_reason = 'no_boot_terminal_loop'
                             terminal_loop_hits = 0
-                            _debug_pause_for_gdb(m_ref, cpu_ref)
+                            gdb_awaiting_resume = _auto_pause_once()
                         elif (
                             progress_stall_timeout_s > 0
                             and (
@@ -34979,12 +35079,12 @@ def run_debug_session(fault_at, fault_type='w'):
                         ):
                             gdb_terminal_reason = 'no_boot_stall'
                             last_progress_wall_s = now_wall_s
-                            _debug_pause_for_gdb(m_ref, cpu_ref)
+                            gdb_awaiting_resume = _auto_pause_once()
                         elif (now_virtual_s - boot_start_virtual_s) >= max(
                             2.0, parse_duration_seconds(default=2.0)
                         ):
                             gdb_terminal_reason = 'budget'
-                            _debug_pause_for_gdb(m_ref, cpu_ref)
+                            gdb_awaiting_resume = _auto_pause_once()
                     if gdb_terminal_reason is None:
                         gdb_terminal_reason = reason_before_poll
                     elif (

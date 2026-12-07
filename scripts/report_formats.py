@@ -150,7 +150,11 @@ def saved_run(data, path, root, profile_path=None, elf=None, name=None, *, expla
     if profile_path and profile_path.is_file():
         from profile_loader import _resolve_profile_input_path, load_profile_raw
         raw_profile = load_profile_raw(profile_path)
-        raw_elf = (raw_profile.get("bootloader") or {}).get("elf")
+        raw_elf = (
+            raw_profile.get("symbols_elf")
+            or raw_profile.get("firmware_elf")
+            or (raw_profile.get("bootloader") or {}).get("elf")
+        )
         if not elf and raw_elf:
             elf = _resolve_profile_input_path(raw_elf, repo_root=root, profile_path=profile_path)
     if kind == "runtime":

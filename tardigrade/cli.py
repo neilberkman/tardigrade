@@ -431,6 +431,13 @@ def main(argv=None):
     export_repro.add_argument("--archive", action="store_true")
     export_repro.add_argument("--renode-test", default=runner)
     export_repro.add_argument("--renode-version")
+    export_repro.add_argument(
+        "--allow-renode-version",
+        nargs="?",
+        const="any",
+        default=None,
+        metavar="VERSION",
+    )
     export_repro.add_argument("--timeout", type=int, default=300)
     export_repro.add_argument("--repo-root", type=Path, help="target checkout used by profile paths")
     commands.add_parser(
@@ -481,6 +488,8 @@ def main(argv=None):
             export_argv.append("--archive")
         if args.renode_version is not None:
             export_argv.extend(["--renode-version", str(args.renode_version)])
+        if args.allow_renode_version is not None:
+            export_argv.extend(["--allow-renode-version", str(args.allow_renode_version)])
         for extra_pos in pos:
             export_argv.append(str(extra_pos))
         return export_repro_mod.main(export_argv, prog="tardigrade export-repro")
