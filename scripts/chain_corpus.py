@@ -622,6 +622,56 @@ def _result_finding_codes(value: Any, context: str) -> List[str]:
     return codes
 
 
+def _result_affected_paths(row: Mapping[str, Any]) -> List[str]:
+    """Return sorted, value-free semantic paths affected by invariant/assertion failures."""
+    paths: set[str] = set()
+
+    def _add_path(raw: Any) -> None:
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text:
+                paths.add(text)
+
+    for violation in row.get("invariant_violations") or ():
+        if not isinstance(violation, Mapping):
+            continue
+        details = violation.get("details")
+        if not isinstance(details, Mapping):
+            continue
+        _add_path(details.get("path"))
+        for list_key in ("affected_paths", "rewritten_paths"):
+            raw_list = details.get(list_key)
+            if isinstance(raw_list, (list, tuple, set)):
+                for item in raw_list:
+                    _add_path(item)
+        for detail_key in ("violations", "after_cut", "after_repeat"):
+            items = details.get(detail_key)
+            if isinstance(items, (list, tuple)):
+                for item in items:
+                    if isinstance(item, Mapping):
+                        _add_path(item.get("path"))
+
+    for failure in row.get("semantic_assertion_failures") or ():
+        if isinstance(failure, Mapping):
+            _add_path(failure.get("path"))
+
+    for evidence in row.get("fault_evidence") or ():
+        if not isinstance(evidence, Mapping):
+            continue
+        is_finding = evidence.get("passed") is False or any(
+            evidence.get(field) for field in ("finding", "finding_code", "code")
+        )
+        if not is_finding:
+            continue
+        _add_path(evidence.get("path"))
+        raw_paths = evidence.get("affected_paths")
+        if isinstance(raw_paths, (list, tuple, set)):
+            for item in raw_paths:
+                _add_path(item)
+
+    return sorted(paths)
+
+
 def result_signature(row: Mapping[str, Any], expected_outcome: str = "success") -> Dict[str, Any]:
     findings = set(_result_finding_codes(row.get("finding_codes"), "row.finding_codes"))
     failed_checks = set()
@@ -653,6 +703,7 @@ def result_signature(row: Mapping[str, Any], expected_outcome: str = "success") 
                     findings.add(str(details["finding_code"]))
         elif violation:
             failed_checks.add(str(violation))
+    affected_paths = _result_affected_paths(row)
     signature = {
         "outcome": str(row.get("boot_outcome") or "unknown"),
         "issue_reasons": sorted(result_issue_reasons(dict(row), expected_outcome)),
@@ -663,6 +714,8 @@ def result_signature(row: Mapping[str, Any], expected_outcome: str = "success") 
         signature["finding_codes"] = sorted(findings)
     if failed_checks:
         signature["failed_checks"] = sorted(failed_checks)
+    if affected_paths:
+        signature["affected_paths"] = affected_paths
     return signature
 
 
@@ -681,8 +734,22 @@ def replay_classification(previous: Mapping[str, Any], current_outcome: str,
         return "now_passes" if prior_outcome == "fail" else "still_passes"
     if ever_passed or prior_outcome == "pass":
         return "fails_again_after_passing"
-    if prior_signature and canonical(prior_signature) != canonical(current_signature):
-        return "fails_differently"
+    if prior_signature:
+        compared_current = current_signature
+        if (
+            isinstance(prior_signature, Mapping)
+            and "affected_paths" not in prior_signature
+            and isinstance(current_signature, Mapping)
+            and "affected_paths" in current_signature
+        ):
+            # Preserve backward compatibility when upgrading a legacy v1 corpus
+            # entry whose stored signature predates affected_paths tracking; the
+            # refreshed corpus entry will store affected_paths for future runs.
+            compared_current = {
+                k: v for k, v in current_signature.items() if k != "affected_paths"
+            }
+        if canonical(prior_signature) != canonical(compared_current):
+            return "fails_differently"
     return "fails_the_same_way"
 
 
