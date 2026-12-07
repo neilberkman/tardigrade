@@ -17,11 +17,16 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from audit_report import compute_verdict, summarize_runtime_sweep  # noqa: E402
+from invariants import (  # noqa: E402
+    FaultResult,
+    InvariantViolation,
+    check_stimulus_completion,
+)
 from profile_loader import ProfileError, load_profile  # noqa: E402
 from repro_bundle_checks import bundle_observation  # noqa: E402
 from repro_bundle_export import stage_runtime_sources  # noqa: E402
 from result_checks import annotate_result_checks  # noqa: E402
-from stimulus import StimulusAPI, StimulusError  # noqa: E402
+from stimulus import StimulusAPI, StimulusError, StimulusExchangeFailure  # noqa: E402
 
 
 class _MockEvent:
@@ -684,3 +689,350 @@ def test_stage_runtime_sources_traces_sibling_and_nested_helpers_without_bundle_
             "leaf_helper",
         ):
             sys.modules.pop(mod_name, None)
+
+
+# ---------------------------------------------------------------------------
+# Item 154 Acceptance Tests: faulted outcome filtering, intentional reset
+# cancellation, and explicit callable producer failure signaling
+# ---------------------------------------------------------------------------
+
+
+def _make_fault_result(
+    fault_at: int,
+    *,
+    is_control: bool = False,
+    boot_outcome: str = "success",
+    boot_slot: str = "exec",
+) -> FaultResult:
+    return FaultResult(
+        fault_at=fault_at,
+        boot_outcome=boot_outcome,
+        boot_slot=boot_slot,
+        nvm_state=None,
+        raw_log="",
+        is_control=is_control,
+    )
+
+
+def test_stimulus_completion_skips_faulted_non_success_boots_when_configured(
+    tmp_path: Path,
+) -> None:
+    """Item 154 AT1: only_on_success_boots & ignore_boot_outcomes skip non-success faulted cycles."""
+    prof_path = _write_basic_profile(
+        tmp_path,
+        {
+            "stimulus": {
+                "require_completion": True,
+                "only_on_success_boots": True,
+            }
+        },
+    )
+    prof = load_profile(prof_path)
+    assert prof.invariant_config["stimulus_completion"]["only_on_success_boots"] is True
+
+    # Aggregate top-level status reflects cycle 0's undelivered frame plus
+    # cycle 1's completed frame, matching what run_runtime_fault_sweep emits.
+    cycle0_status = _incomplete_status(0, 1)
+    cycle0_status["boot_index"] = 0
+    cycle1_ok_status = _complete_status(1)
+    cycle1_ok_status["boot_index"] = 1
+    agg_status = {
+        "scope": "all",
+        "has_stimulus": True,
+        "expected": 2,
+        "delivered": 1,
+        "completed": 1,
+        "pending": 1,
+        "rejected": 0,
+        "timed_out": 0,
+        "cancelled": 0,
+        "intentionally_cancelled": 0,
+        "producer_failed": 0,
+        "skipped": 0,
+        "all_completed": False,
+        "failed": True,
+        "errors": [{"id": 1, "kind": "undelivered", "boot_index": 0}],
+        "exchanges": [],
+        "sessions": [],
+        "by_boot": {"0": cycle0_status, "1": cycle1_ok_status},
+    }
+
+    # Cycle 0 hard_fault (undelivered) + cycle 1 success (completed) -> PASS.
+    result_ok = _make_fault_result(10, is_control=False, boot_outcome="success")
+    cycles_ok = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "boot_slot": "exec",
+            "stimulus_status": cycle0_status,
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "stimulus_status": cycle1_ok_status,
+        },
+    ]
+    check_stimulus_completion(
+        result_ok,
+        result_dict={"boot_cycles": cycles_ok, "stimulus_status": agg_status},
+        boot_cycles=cycles_ok,
+        invariant_config={"stimulus_completion": {"only_on_success_boots": True}},
+    )
+
+    # Cycle 0 hard_fault (skipped) + cycle 1 success (incomplete) -> FAIL on cycle 1.
+    cycle1_bad = _incomplete_status(0, 1)
+    cycle1_bad["boot_index"] = 1
+    cycles_bad = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "boot_slot": "exec",
+            "stimulus_status": cycle0_status,
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "stimulus_status": cycle1_bad,
+        },
+    ]
+    with pytest.raises(InvariantViolation) as exc_info:
+        check_stimulus_completion(
+            result_ok,
+            result_dict={"boot_cycles": cycles_bad, "stimulus_status": agg_status},
+            boot_cycles=cycles_bad,
+            invariant_config={"stimulus_completion": {"only_on_success_boots": True}},
+        )
+    assert exc_info.value.details["cycle"] == 1
+    assert exc_info.value.details["finding_code"] == "stimulus_incomplete"
+
+    # ignore_boot_outcomes skips listed faulted outcomes (e.g. hard_fault) but
+    # still checks unlisted outcomes (e.g. bus_fault).
+    ignore_dir = tmp_path / "ignore"
+    ignore_dir.mkdir()
+    prof_ignore = load_profile(
+        _write_basic_profile(
+            ignore_dir,
+            {
+                "stimulus": {
+                    "require_completion": True,
+                    "ignore_boot_outcomes": ["Hard_Fault"],
+                }
+            },
+        )
+    )
+    assert prof_ignore.invariant_config["stimulus_completion"][
+        "ignore_boot_outcomes"
+    ] == ["hard_fault"]
+    check_stimulus_completion(
+        result_ok,
+        result_dict={"boot_cycles": cycles_ok, "stimulus_status": agg_status},
+        boot_cycles=cycles_ok,
+        invariant_config=prof_ignore.invariant_config,
+    )
+    cycles_bus_fault = [
+        {
+            "cycle": 0,
+            "boot_outcome": "bus_fault",
+            "boot_slot": "exec",
+            "stimulus_status": cycle0_status,
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "stimulus_status": cycle1_ok_status,
+        },
+    ]
+    with pytest.raises(InvariantViolation) as bus_exc:
+        check_stimulus_completion(
+            result_ok,
+            result_dict={"boot_cycles": cycles_bus_fault},
+            boot_cycles=cycles_bus_fault,
+            invariant_config=prof_ignore.invariant_config,
+        )
+    assert bus_exc.value.details["cycle"] == 0
+
+    # Control boots NEVER get skipped by only_on_success_boots.
+    control_res = _make_fault_result(-1, is_control=True, boot_outcome="hard_fault")
+    with pytest.raises(InvariantViolation) as ctrl_exc:
+        check_stimulus_completion(
+            control_res,
+            result_dict={"is_control": True, "boot_cycles": cycles_ok},
+            boot_cycles=cycles_ok,
+            invariant_config={"stimulus_completion": {"only_on_success_boots": True}},
+        )
+    assert ctrl_exc.value.details["finding_code"] == "stimulus_incomplete_control"
+
+
+def test_stimulus_intentional_reset_cancellation_passes_completion() -> None:
+    """Item 154 AT2: intentional reset cancel on boot 0 + completed boot 1 passes."""
+    boot = [0]
+    reset_kind = ["power_on"]
+    idle_hooks: Dict[str, Any] = {}
+    delivered: List[bytes] = []
+
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda sym, cb: idle_hooks.__setitem__(sym, cb) or sym,
+        hook_remover=lambda sym: idle_hooks.pop(sym, None),
+        boot_index_provider=lambda: boot[0],
+        reset_kind_provider=lambda: reset_kind[0],
+    )
+
+    # Queue an idle-gated frame on boot 0 (never delivered before firmware reboot).
+    f0 = api.queue_frame("uart", b"pre_reset_req", boot_index=0, idle_symbol="idle", quiet_gap=0)
+    assert api.status(0)["pending"] == 1
+
+    # Firmware triggers reboot; reset hook intentionally cancels boot 0's pending frame.
+    cancelled_ids = api.cancel_pending(
+        boot_index=0,
+        reason="firmware_requested reboot",
+        intentional=True,
+    )
+    assert cancelled_ids == [f0]
+    boot0_st = api.status(0)
+    assert boot0_st["cancelled"] == 0
+    assert boot0_st["intentionally_cancelled"] == 1
+    assert boot0_st["failed"] is False
+    assert boot0_st["all_completed"] is True
+    assert any(
+        ev.get("status") == "reset_cancelled" and ev.get("intentional") is True
+        for ev in api.report(0)
+    )
+
+    # Boot 1 queues and completes its post-reset exchange.
+    boot[0] = 1
+    reset_kind[0] = "firmware_requested"
+    api.queue_frame(
+        "uart",
+        b"post_reset_req",
+        boot_index=1,
+        idle_symbol="idle",
+        quiet_gap=0,
+        response_predicate=lambda resp: resp == "OK",
+    )
+    idle_hooks["idle"]()
+    api.observe_response("OK")
+    assert delivered == [b"post_reset_req"]
+
+    boot1_st = api.status(1)
+    all_st = api.status("all")
+    assert boot1_st["all_completed"] is True
+    assert all_st["all_completed"] is True
+    assert all_st["failed"] is False
+    assert all_st["cancelled"] == 0
+    assert all_st["intentionally_cancelled"] == 1
+
+    # check_stimulus_completion passes both per-cycle and aggregate checks.
+    cycles = [
+        {"cycle": 0, "boot_outcome": "success", "stimulus_status": boot0_st},
+        {"cycle": 1, "boot_outcome": "success", "stimulus_status": boot1_st},
+    ]
+    check_stimulus_completion(
+        _make_fault_result(5, is_control=False, boot_outcome="success"),
+        result_dict={"boot_cycles": cycles, "stimulus_status": all_st},
+        boot_cycles=cycles,
+    )
+
+    # Contrast: non-intentional cancel still fails stimulus_completion.
+    api2 = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda sym, cb: sym,
+        hook_remover=lambda _sym: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    api2.queue_frame("uart", b"aborted", boot_index=0, idle_symbol="idle", quiet_gap=0)
+    api2.cancel_pending(boot_index=0, reason="unexpected abort")
+    st_bad = api2.status(0)
+    assert st_bad["cancelled"] == 1
+    assert st_bad["failed"] is True
+    with pytest.raises(InvariantViolation) as exc_info:
+        check_stimulus_completion(
+            _make_fault_result(5, is_control=False, boot_outcome="success"),
+            result_dict={"stimulus_status": st_bad},
+        )
+    assert exc_info.value.details["reason"] == "stimulus_cancelled"
+
+
+def test_stimulus_callable_producer_explicit_failure_fails_closed() -> None:
+    """Item 154 AT3: fail_exchange() and StimulusExchangeFailure fail closed with reason."""
+    for mode in ("fail_exchange_return_none", "raise_exception"):
+        idle_hooks: Dict[str, Any] = {}
+        delivered: List[bytes] = []
+        api = StimulusAPI(
+            peripheral_resolver=lambda _name: delivered.append,
+            hook_installer=lambda sym, cb: idle_hooks.__setitem__(sym, cb) or sym,
+            hook_remover=lambda sym: idle_hooks.pop(sym, None),
+            boot_index_provider=lambda: 0,
+            reset_kind_provider=lambda: "power_on",
+        )
+        reason_text = "unreadable_nv_store: corrupt header"
+
+        def _failing_producer(_mode: str = mode, _api: StimulusAPI = api) -> Any:
+            if _mode == "fail_exchange_return_none":
+                _api.fail_exchange(reason_text)
+                return None
+            raise StimulusExchangeFailure(reason_text)
+
+        api.queue_frame(
+            "uart",
+            _failing_producer,
+            boot_index=0,
+            idle_symbol="idle",
+            quiet_gap=0,
+            label="readback_step0",
+            response_predicate=lambda resp: resp == "OK",
+        )
+        api.queue_frame(
+            "uart",
+            b"step1_dependent",
+            boot_index=0,
+            idle_symbol="idle",
+            quiet_gap=0,
+            handoff="response",
+            label="readback_step1",
+        )
+        idle_hooks["idle"]()
+
+        assert delivered == []
+        st = api.status(0)
+        assert st["failed"] is True
+        assert st["all_completed"] is False
+        assert st["producer_failed"] == 1
+        assert st["skipped"] == 0
+        assert st["reason"] == reason_text
+        assert api.pending_count(0) == 0
+
+        with pytest.raises(InvariantViolation) as exc_info:
+            check_stimulus_completion(
+                _make_fault_result(12, is_control=False, boot_outcome="success"),
+                result_dict={"stimulus_status": st},
+            )
+        assert reason_text in str(exc_info.value)
+        assert exc_info.value.details["reason"] == reason_text
+        assert exc_info.value.details["failure_reason"] == reason_text
+
+    # Standalone fail_exchange (outside a callable producer, 0 queued frames) also fails closed.
+    api_standalone = StimulusAPI(
+        peripheral_resolver=lambda _name: (lambda _b: None),
+        hook_installer=lambda sym, cb: sym,
+        hook_remover=lambda _sym: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    api_standalone.fail_exchange("store_open_failed")
+    st_standalone = api_standalone.status(0)
+    assert st_standalone["has_stimulus"] is True
+    assert st_standalone["failed"] is True
+    assert st_standalone["all_completed"] is False
+    assert st_standalone["reason"] == "store_open_failed"
+    with pytest.raises(InvariantViolation) as standalone_exc:
+        check_stimulus_completion(
+            _make_fault_result(3, is_control=False, boot_outcome="success"),
+            result_dict={"stimulus_status": st_standalone},
+        )
+    assert "store_open_failed" in str(standalone_exc.value)
+    assert standalone_exc.value.details["reason"] == "store_open_failed"

@@ -5215,9 +5215,22 @@ def _stimulus_status_is_incomplete(
     rejected = int(status.get("rejected", 0) or 0)
     timed_out = int(status.get("timed_out", 0) or 0)
     cancelled = int(status.get("cancelled", 0) or 0)
+    intentionally_cancelled = int(status.get("intentionally_cancelled", 0) or 0)
+    producer_failed = int(status.get("producer_failed", 0) or 0)
     failed = bool(status.get("failed", False))
     all_completed = status.get("all_completed")
-    if expected <= 0:
+    errors = list(status.get("errors") or ())
+    explicit_reason = str(status.get("reason") or "").strip()
+    if not explicit_reason:
+        for err in errors:
+            if (
+                isinstance(err, dict)
+                and str(err.get("kind") or "") in ("exchange_failed", "producer_failed")
+                and str(err.get("reason") or "").strip()
+            ):
+                explicit_reason = str(err.get("reason")).strip()
+                break
+    if expected <= 0 and not failed and producer_failed <= 0:
         if require_stimulus_present:
             return {
                 "reason": "no_stimulus_queued",
@@ -5227,20 +5240,27 @@ def _stimulus_status_is_incomplete(
                 "rejected": 0,
                 "timed_out": 0,
                 "cancelled": 0,
-                "errors": list(status.get("errors") or ()),
+                "intentionally_cancelled": 0,
+                "producer_failed": 0,
+                "errors": errors,
             }
         return None
     if (
         failed
+        or producer_failed > 0
         or pending > 0
         or rejected > 0
         or timed_out > 0
         or cancelled > 0
         or all_completed is False
-        or completed < expected
+        or (expected > 0 and (completed + intentionally_cancelled) < expected)
     ):
         reason = (
-            "response_rejected"
+            explicit_reason
+            if (explicit_reason and (producer_failed > 0 or failed))
+            else "exchange_failed"
+            if producer_failed > 0
+            else "response_rejected"
             if rejected > 0
             else "response_timeout"
             if timed_out > 0
@@ -5248,7 +5268,7 @@ def _stimulus_status_is_incomplete(
             if cancelled > 0
             else "stimulus_pending"
         )
-        return {
+        issue_out: Dict[str, Any] = {
             "reason": reason,
             "expected": expected,
             "completed": completed,
@@ -5256,9 +5276,14 @@ def _stimulus_status_is_incomplete(
             "rejected": rejected,
             "timed_out": timed_out,
             "cancelled": cancelled,
-            "errors": list(status.get("errors") or ()),
+            "intentionally_cancelled": intentionally_cancelled,
+            "producer_failed": producer_failed,
+            "errors": errors,
             "exchanges": list(status.get("exchanges") or ()),
         }
+        if explicit_reason:
+            issue_out["failure_reason"] = explicit_reason
+        return issue_out
     return None
 
 
@@ -5287,6 +5312,14 @@ def check_stimulus_completion(
     require_on_clean_phases = bool(cfg.get("require_on_clean_phases", True))
     require_on_faulted = bool(cfg.get("require_on_faulted", True))
     require_present = bool(cfg.get("require_stimulus_present", False))
+    only_on_success_boots = bool(cfg.get("only_on_success_boots", False))
+    raw_ignored_outcomes = cfg.get("ignore_boot_outcomes")
+    ignore_boot_outcomes = set()
+    if isinstance(raw_ignored_outcomes, (list, tuple, set)):
+        for entry in raw_ignored_outcomes:
+            norm_outcome = str(entry or "").strip().lower()
+            if norm_outcome:
+                ignore_boot_outcomes.add(norm_outcome)
 
     row = result_dict if isinstance(result_dict, dict) else {}
     cycles = (
@@ -5348,23 +5381,52 @@ def check_stimulus_completion(
     )
     scope = "control" if is_control else "faulted"
 
+    def _skip_faulted_outcome(outcome_str: str) -> bool:
+        if is_control:
+            return False
+        norm = str(outcome_str or "").strip().lower()
+        if norm in ignore_boot_outcomes:
+            return True
+        if only_on_success_boots and norm != "success":
+            return True
+        return False
+
     # 2. Check per-cycle stimulus status when boot_cycles are recorded.
     checked_any_cycle = False
+    saw_cycle_status = False
+    skipped_any_cycle = False
+    skipped_boot_indices = set()
+    checked_boot_indices = set()
     for idx, cycle in enumerate(cycles):
         if not isinstance(cycle, dict):
             continue
+        cyc_num = int(cycle.get("cycle", idx))
         outcome = str(cycle.get("boot_outcome") or "").strip().lower()
-        if outcome in ("skipped", "unreached"):
-            continue
         cyc_status = cycle.get("stimulus_status")
+        boot_idx_for_cycle = (
+            int(cyc_status["boot_index"])
+            if isinstance(cyc_status, dict) and cyc_status.get("boot_index") is not None
+            else cyc_num
+        )
+        if outcome in ("skipped", "unreached"):
+            skipped_any_cycle = True
+            skipped_boot_indices.add(boot_idx_for_cycle)
+            continue
+        if _skip_faulted_outcome(outcome):
+            skipped_any_cycle = True
+            skipped_boot_indices.add(boot_idx_for_cycle)
+            if cyc_status is not None:
+                saw_cycle_status = True
+            continue
         if cyc_status is None:
             continue
+        saw_cycle_status = True
         checked_any_cycle = True
+        checked_boot_indices.add(boot_idx_for_cycle)
         issue = _stimulus_status_is_incomplete(
             cyc_status, require_stimulus_present=require_present
         )
         if issue is not None:
-            cyc_num = int(cycle.get("cycle", idx))
             raise InvariantViolation(
                 "stimulus_completion",
                 "{} boot cycle {} failed stimulus completion "
@@ -5389,7 +5451,56 @@ def check_stimulus_completion(
             )
 
     # 3. Check top-level stimulus_status (single-cycle or aggregate summary).
+    # When any boot cycle was skipped by outcome filtering, inspect only
+    # non-skipped per-boot entries inside ``by_boot`` (if present) rather than
+    # failing on an aggregate top-level summary containing the skipped boot.
     top_status = row.get("stimulus_status")
+    if skipped_any_cycle:
+        if isinstance(top_status, dict) and isinstance(top_status.get("by_boot"), dict):
+            for raw_b_idx, boot_st in sorted(
+                top_status["by_boot"].items(),
+                key=lambda pair: int(pair[0]) if str(pair[0]).isdigit() else 0,
+            ):
+                try:
+                    b_idx_int = int(raw_b_idx)
+                except (TypeError, ValueError):
+                    continue
+                if b_idx_int in skipped_boot_indices or b_idx_int in checked_boot_indices:
+                    continue
+                issue = _stimulus_status_is_incomplete(
+                    boot_st, require_stimulus_present=False
+                )
+                if issue is not None:
+                    raise InvariantViolation(
+                        "stimulus_completion",
+                        "{} boot {} failed stimulus completion "
+                        "({}: completed {}/{}, pending={}, rejected={}, cancelled={})".format(
+                            scope,
+                            b_idx_int,
+                            issue["reason"],
+                            issue["completed"],
+                            issue["expected"],
+                            issue["pending"],
+                            issue["rejected"],
+                            issue["cancelled"],
+                        ),
+                        result,
+                        details={
+                            "finding_code": finding_code,
+                            "scope": scope,
+                            "boot_index": b_idx_int,
+                            "boot_outcome": str(result.boot_outcome),
+                            **issue,
+                        },
+                    )
+        return
+
+    top_outcome = str(
+        result.boot_outcome or row.get("boot_outcome") or ""
+    ).strip().lower()
+    if not saw_cycle_status and _skip_faulted_outcome(top_outcome):
+        return
+
     if top_status is not None or (not checked_any_cycle and require_present):
         issue = _stimulus_status_is_incomplete(
             top_status,
