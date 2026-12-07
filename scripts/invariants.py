@@ -1789,6 +1789,11 @@ def _check_reference_atomicity_control(
                 "least one state leaf"
             )
         observations: List[Tuple[str, Dict[str, Any]]] = []
+        if not is_control and (not isinstance(records, list) or not records):
+            raise ValueError(
+                "reference_state_atomicity control clean_state requires "
+                "update_sequence phase_records telemetry"
+            )
         if isinstance(records, list):
             for index, record in enumerate(records):
                 if (
@@ -2022,6 +2027,24 @@ def _reference_atomicity_valid_value(actual: Any, valid_values: Sequence[Any]) -
     )
 
 
+def _check_reference_atomicity_forbidden_paths(
+    flattened: Dict[str, Any], label: str, patterns: Sequence[str]
+) -> None:
+    if not patterns:
+        return
+    for path in sorted(flattened):
+        for pattern in patterns:
+            if any(character in pattern for character in "*?["):
+                matched = fnmatch.fnmatchcase(path, pattern)
+            else:
+                matched = path == pattern or path.startswith(pattern + ".")
+            if matched:
+                raise ValueError(
+                    "reference_state_atomicity forbidden reference path {!r} "
+                    "matched {} leaf {!r}".format(pattern, label, path)
+                )
+
+
 def _reference_atomicity_extra_category(
     path: str, rules: Dict[str, str]
 ) -> str:
@@ -2067,6 +2090,20 @@ def check_reference_state_atomicity(
     outcome_cycles = boot_cycles
     if outcome_cycles is None:
         outcome_cycles = result_dict.get("boot_cycles")
+    raw_forbidden_reference_paths = raw_config.get("forbidden_reference_paths")
+    if raw_forbidden_reference_paths is None:
+        raw_forbidden_reference_paths = []
+    if not isinstance(raw_forbidden_reference_paths, list) or not all(
+        isinstance(path, str) and path.strip()
+        for path in raw_forbidden_reference_paths
+    ):
+        raise ValueError(
+            "reference_state_atomicity forbidden_reference_paths must be a list "
+            "of patterns"
+        )
+    forbidden_reference_paths = [
+        path.strip() for path in raw_forbidden_reference_paths
+    ]
     if is_control:
         _check_reference_atomicity_control(
             result,
@@ -2084,10 +2121,30 @@ def check_reference_state_atomicity(
         final_outcome = outcome_cycles[-1].get("boot_outcome")
     if final_outcome is None:
         final_outcome = result.boot_outcome
-    if not is_control and str(final_outcome or "") != "success":
-        return
     sequence = result_dict.get("update_sequence")
     phase_records = sequence.get("phase_records") if isinstance(sequence, dict) else None
+    if not is_control and str(final_outcome or "") != "success":
+        # Validate clean worker setup phases before skipping post-fault
+        # boot-cycle comparisons on non-success final outcomes.
+        _check_reference_atomicity_control(
+            result,
+            raw_config.get("control"),
+            result_dict,
+            boot_cycles=outcome_cycles,
+            is_control=False,
+        )
+        if forbidden_reference_paths and isinstance(phase_records, list):
+            for index, record in enumerate(phase_records):
+                if isinstance(record, dict) and record.get("fault_injection") is False:
+                    clean_state = _reference_atomicity_record_state(
+                        record, "uncut phase {}".format(index)
+                    )
+                    _check_reference_atomicity_forbidden_paths(
+                        _reference_atomicity_flatten(clean_state),
+                        "clean phase {}".format(index),
+                        forbidden_reference_paths,
+                    )
+        return
     if not isinstance(phase_records, list) or not phase_records:
         raise ValueError(
             "reference_state_atomicity requires update_sequence phase_records telemetry"
@@ -2107,8 +2164,13 @@ def check_reference_state_atomicity(
                 )
             )
         if record["fault_injection"] is False:
-            _reference_atomicity_record_state(
+            clean_state = _reference_atomicity_record_state(
                 record, "uncut phase {}".format(index)
+            )
+            _check_reference_atomicity_forbidden_paths(
+                _reference_atomicity_flatten(clean_state),
+                "clean phase {}".format(index),
+                forbidden_reference_paths,
             )
             clean_records.append(record)
     if not clean_records:
@@ -2139,9 +2201,6 @@ def check_reference_state_atomicity(
 
     raw_ignored = raw_config.get("ignore", [])
     raw_must_change = raw_config.get("must_change", [])
-    raw_forbidden_reference_paths = raw_config.get("forbidden_reference_paths")
-    if raw_forbidden_reference_paths is None:
-        raw_forbidden_reference_paths = []
     raw_verify_only = raw_config.get("verify_only", {}) or {}
     if not isinstance(raw_verify_only, dict):
         raise ValueError("reference_state_atomicity verify_only must be a mapping")
@@ -2414,19 +2473,8 @@ def check_reference_state_atomicity(
         isinstance(path, str) and path.strip() for path in raw_must_change
     ):
         raise ValueError("reference_state_atomicity must_change must be a list of paths")
-    if not isinstance(raw_forbidden_reference_paths, list) or not all(
-        isinstance(path, str) and path.strip()
-        for path in raw_forbidden_reference_paths
-    ):
-        raise ValueError(
-            "reference_state_atomicity forbidden_reference_paths must be a list "
-            "of patterns"
-        )
     ignored = [path.strip() for path in raw_ignored]
     must_change = [path.strip() for path in raw_must_change]
-    forbidden_reference_paths = [
-        path.strip() for path in raw_forbidden_reference_paths
-    ]
     tolerated = raw_config.get("tolerated", {}) or {}
     tolerated_states = raw_config.get("tolerated_states", []) or []
     if not isinstance(tolerated, dict) or any(
