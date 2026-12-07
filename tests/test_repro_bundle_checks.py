@@ -1573,3 +1573,405 @@ def test_bundle_lists_cut_word_finding_as_unchecked_when_read_logging_unavailabl
     assert status != 0
     assert verified_ecc["matches_report"] is False
     assert len(verified_ecc["unchecked_failures"]) == 1
+
+
+def _export_allow_fault_after_success_bundle(
+    tmp_path: Path,
+    *,
+    allow_fault_after_success: bool = True,
+    boot_cycles: int = 2,
+    final_boot_outcome: str = "success",
+) -> Path:
+    import yaml
+
+    fixture = ROOT / "examples/phase2_mram_parity"
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "name": "repro_allow_fault_after_success",
+                "platform": str(ROOT / "platforms/cortex_m0_mram_tracked.repl"),
+                "flash_backend": "mramTracker",
+                "bootloader": {
+                    "elf": str(fixture / "firmware.elf"),
+                    "entry": 0x10000000,
+                },
+                "memory": {
+                    "sram": {"start": 0x20000000, "end": 0x20002000},
+                    "write_granularity": 8,
+                    "page_size": 4096,
+                    "slots": {
+                        "exec": {"base": 0x10100000, "size": 0x2000},
+                        "staging": {"base": 0x10102000, "size": 0x2000},
+                    },
+                },
+                "images": {"exec": str(fixture / "slot.bin")},
+                "success_criteria": {
+                    "pc_in_slot": "exec",
+                    "allow_fault_after_success": bool(allow_fault_after_success),
+                    "memory_checks": [
+                        {
+                            "address": "0x20000100",
+                            "width": 4,
+                            "op": "eq",
+                            "expected_value": "0x50325041",
+                        }
+                    ],
+                },
+                "fault_sweep": {
+                    "mode": "runtime",
+                    "evaluation_mode": "execute",
+                    "fault_types": ["power_loss"],
+                    "mram_torn_word": "uncorrectable",
+                    "boot_cycles": int(boot_cycles),
+                    "phase2_time_slice": "0.05",
+                    "phase2_fault": {
+                        "enabled": True,
+                        "fault_types": ["power_loss"],
+                        "state_search": {"enabled": True},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    nvm = bytearray(0x4000)
+    base_addr = 0x10100000
+    cut_addr = f"0x{base_addr + 0x200:08X}"
+    state_id = PersistentState.from_bytes(
+        nvm,
+        name="nvm",
+        base_address=base_addr,
+        uncorrectable_words=(("nvm", 0x200),),
+    ).identity_hex().lower()
+    cycles = [
+        {
+            "cycle": idx,
+            "boot_outcome": "success" if idx == 0 else final_boot_outcome,
+            "boot_slot": "exec",
+            "signals": {},
+        }
+        for idx in range(boot_cycles)
+    ]
+    control = {
+        "is_control": True,
+        "fault_at": -1,
+        "fault_type": "control",
+        "fault_injected": False,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "fault_class": "recoverable",
+        "signals": {},
+    }
+    row = {
+        "fault_type": "rs",
+        "fault_at": 0,
+        "fault_requested": 0,
+        "fault_injected": True,
+        "fault_address": cut_addr,
+        "boot_outcome": "success",
+        "final_boot_outcome": final_boot_outcome,
+        "boot_slot": "exec",
+        "fault_class": "recoverable" if final_boot_outcome == "success" else "hard_fault",
+        "actual_writes": 1,
+        "boot_cycles": cycles,
+        "signals": {},
+        "_pre_recovery_state": {
+            "base_address": f"0x{base_addr:08X}",
+            "size": len(nvm),
+            "zlib_b64": base64.b64encode(zlib.compress(bytes(nvm), level=1)).decode("ascii"),
+            "uncorrectable_words": [cut_addr],
+        },
+        "recovery_state_search": {
+            "generation": 1,
+            "state_identity": state_id,
+            "reused": False,
+            "cut_count": 1,
+            "cuts": [{
+                "cut": 1,
+                "operation": "write",
+                "operation_index": 0,
+                "fault_type": "power_loss",
+                "address": cut_addr,
+                "offset": 0x200,
+                "size": 16,
+            }],
+            "chain": {"cut_count": 1, "text": f"write[0]@{cut_addr}"},
+        },
+    }
+    report = {
+        "profile": "repro_allow_fault_after_success",
+        "profile_path": str(profile_path),
+        "verdict": "PASS" if final_boot_outcome == "success" else "FAIL",
+        "renode_version": "Renode v1.17.1.40905",
+        "control_result": control,
+        "runtime_sweep_results": [row],
+    }
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    out_dir = tmp_path / "bundle"
+    export_reproducer(
+        report=report_path,
+        state=state_id[:12],
+        output=out_dir,
+        repo_root=ROOT,
+    )
+    return out_dir
+
+
+def _write_allow_fault_fake_renode(script_path: Path) -> Path:
+    script_path.write_text(
+        f"#!{sys.executable}\n"
+        '''\
+import ast, json, os, sys
+if "--version" in sys.argv:
+    print("Renode v1.17.1")
+    sys.exit(0)
+bundle = os.path.dirname(os.path.abspath(sys.argv[-1]))
+os.environ["REPRO_BUNDLE_DIR"] = bundle
+meta = json.load(open(os.path.join(bundle, "state", "persistent_state.json")))
+pstate = meta["persistent_state"]
+base = int(pstate["base_address"], 0)
+nvm = bytearray(int(pstate["size"]))
+memory = {}
+scenario = os.environ.get("FAULT_SCENARIO", "post_success_repeat_fault")
+
+class FakeMram(object):
+    WordSize = 16
+    def __init__(self):
+        self.marked = set()
+        self.reads = []
+    def Reset(self):
+        pass
+    def RestoreSnapshotRaw(self, data):
+        nvm[:] = bytearray(data)
+    def WriteBytes(self, offset, data, src_offset, count):
+        nvm[offset:offset + count] = bytearray(data)[src_offset:src_offset + count]
+    def ReadBytes(self, offset, count):
+        return bytearray(nvm[offset:offset + count])
+    def ClearUncorrectableWords(self):
+        self.marked.clear()
+    def MarkWordUncorrectable(self, offset):
+        self.marked.add(int(offset))
+    def ClearUncorrectableReadLog(self):
+        self.reads.clear()
+    def UncorrectableWordsToString(self):
+        return "\\n".join("0x{:X}:0x{:X}".format(off, base + off) for off in sorted(self.marked))
+    @property
+    def UncorrectableReadCount(self):
+        return len(self.reads)
+    def UncorrectableReadsToString(self):
+        return "\\n".join(
+            "{}:0x{:X}:0x{:X}:0x{:X}:4:0x10100020".format(i, off, base + off, base + off)
+            for i, off in enumerate(self.reads)
+        )
+
+mram = FakeMram()
+
+class Bus(object):
+    def WriteBytes(self, data, address):
+        for offset, value in enumerate(bytearray(data)):
+            memory[int(address) + offset] = value
+    def ReadBytes(self, address, count):
+        return bytearray(memory.get(int(address) + i, 0) for i in range(int(count)))
+    def ReadDoubleWord(self, address):
+        return int.from_bytes(self.ReadBytes(address, 4), "little")
+    def WriteDoubleWord(self, address, value):
+        self.WriteBytes(int(value).to_bytes(4, "little"), address)
+    def ReadWord(self, address):
+        return int.from_bytes(self.ReadBytes(address, 2), "little")
+    def WriteWord(self, address, value):
+        self.WriteBytes(int(value).to_bytes(2, "little"), address)
+
+bus = Bus()
+
+class Nvic(object):
+    def __init__(self):
+        self.pending = None
+    def FindPendingInterrupt(self):
+        return self.pending
+
+nvic = Nvic()
+
+class Cpu(object):
+    def __init__(self):
+        self.IsHalted = False
+        self.PC = 0x10000010
+        self.ExecutedInstructions = 0
+        self.XProgramStatusRegister = 0
+        self.IsLockedUp = False
+        self.irq_hooks = []
+    def SetRegisterUnsafe(self, register, value):
+        if register == 15:
+            self.PC = int(value)
+    def GetRegisterUnsafe(self, register):
+        if register == 15:
+            return int(self.PC)
+        return 0
+    def AddHookAtInterruptBegin(self, cb):
+        self.irq_hooks.append(cb)
+    def fire_fault_entry(self, exc_num):
+        nvic.pending = int(exc_num)
+        for cb in list(self.irq_hooks):
+            cb(5)
+        nvic.pending = None
+        self.XProgramStatusRegister = int(exc_num)
+        self.PC = 0x10000080  # HardFault handler in bootloader outside exec slot
+
+cpu = Cpu()
+run_cycle = [0]
+
+class Machine(object):
+    SystemBus = bus
+    def __getitem__(self, name):
+        if name == "sysbus.cpu":
+            return cpu
+        if name in ("sysbus.nvic", "nvic"):
+            return nvic
+        if name in ("mramTracker", "sysbus.mramTracker"):
+            return mram
+        raise KeyError(name)
+
+class Monitor(object):
+    Machine = Machine()
+    def Parse(self, command):
+        if command.strip() == "machine Reset":
+            run_cycle[0] += 1
+            cpu.XProgramStatusRegister = 0
+            cpu.IsLockedUp = False
+            cpu.ExecutedInstructions = 0
+            return
+        if "RunFor" not in command:
+            return
+        cyc = run_cycle[0]
+        cpu.ExecutedInstructions += 500
+        if cyc == 0:
+            # Cycle 0: reaches exec slot, satisfies memory_checks cleanly.
+            cpu.PC = 0x10100020
+            bus.WriteDoubleWord(0x20000100, 0x50325041)
+            return
+        # Cycle 1 (repeat boot):
+        if scenario == "post_success_repeat_fault":
+            # Same-slice intentional post-success HardFault: exec PC + memory_check hold first,
+            # then CPU enters HardFault(3) without any uncorrectable read.
+            cpu.PC = 0x10100020
+            bus.WriteDoubleWord(0x20000100, 0x50325041)
+            cpu.ExecutedInstructions += 100
+            cpu.fire_fault_entry(3)
+        elif scenario == "pre_success_repeat_fault":
+            # Fault fires BEFORE memory_checks hold (0x20000100 still 0).
+            cpu.PC = 0x10100020
+            bus.WriteDoubleWord(0x20000100, 0)
+            cpu.fire_fault_entry(3)
+            # Even if fault handler later wrote the address, checks did NOT hold before fault.
+            bus.WriteDoubleWord(0x20000100, 0x50325041)
+        elif scenario == "uncorrectable_read_post_success_fault":
+            # memory_checks hold, then an uncorrectable read triggers HardFault(3).
+            cpu.PC = 0x10100020
+            bus.WriteDoubleWord(0x20000100, 0x50325041)
+            mram.reads.append(0x200)
+            cpu.fire_fault_entry(3)
+        elif scenario == "checks_broken_after_fault":
+            # memory_checks held before fault, but the fault handler clobbered the marker.
+            cpu.PC = 0x10100020
+            bus.WriteDoubleWord(0x20000100, 0x50325041)
+            cpu.fire_fault_entry(3)
+            bus.WriteDoubleWord(0x20000100, 0xDEADBEEF)
+
+script = os.path.join(bundle, "reproduce_recovery.py")
+tree = ast.parse(open(script).read())
+tree.body = [
+    node for node in tree.body
+    if not (isinstance(node, ast.ImportFrom) and node.module.split(".")[0] in ("Antmicro", "System"))
+]
+namespace = {
+    "__name__": "reproduce_recovery",
+    "RegisterValue": type("RegisterValue", (), {"Create": staticmethod(lambda value, width: value)}),
+    "Array": type("Array", (), {"CreateInstance": staticmethod(lambda kind, count: bytearray(count))}),
+    "Byte": int,
+    "Convert": type("Convert", (), {}),
+    "NetFile": type("NetFile", (), {"ReadAllBytes": staticmethod(lambda path: bytearray(open(path, "rb").read()))}),
+    "monitor": Monitor(),
+}
+exec(compile(tree, script, "exec"), namespace)
+''',
+        encoding="utf-8",
+    )
+    script_path.chmod(script_path.stat().st_mode | stat.S_IXUSR)
+    return script_path
+
+
+def test_reproduce_recovery_honors_allow_fault_after_success(tmp_path):
+    fake_renode = _write_allow_fault_fake_renode(tmp_path / "fake-allow-fault-renode")
+
+    # 1. Post-success intentional fault reproduces as "success" and passes verify_bundle().
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    ok_bundle = _export_allow_fault_after_success_bundle(
+        ok_dir,
+        allow_fault_after_success=True,
+        boot_cycles=2,
+        final_boot_outcome="success",
+    )
+    run_ok = _run_bundle(
+        ok_bundle, fake_renode, FAULT_SCENARIO="post_success_repeat_fault"
+    )
+    assert run_ok.returncode == 0, run_ok.stdout
+    ok_result = json.loads((ok_bundle / "result.json").read_text(encoding="utf-8"))
+    assert ok_result["final_boot_outcome"] == "success"
+    assert ok_result["observed_outcome"] == "success"
+    assert ok_result["matches_report"] is True
+    cyc1 = ok_result["boot_cycles"][1]
+    assert cyc1["boot_outcome"] == "success"
+    assert cyc1["signals"]["recovery_execution"]["allow_fault_after_success"] is True
+    assert cyc1["signals"]["recovery_execution"]["checks_held_before_fault"] is True
+    assert cyc1["signals"]["recovery_execution"]["post_success_fault_suppressed"] is True
+
+    # 2a. Pre-success fault still classifies as "hard_fault" even with allow_fault_after_success=True.
+    pre_run = _run_bundle(
+        ok_bundle, fake_renode, FAULT_SCENARIO="pre_success_repeat_fault"
+    )
+    assert pre_run.returncode != 0, pre_run.stdout
+    pre_result = json.loads((ok_bundle / "result.json").read_text(encoding="utf-8"))
+    assert pre_result["final_boot_outcome"] == "hard_fault"
+    assert pre_result["matches_report"] is False
+    assert pre_result["boot_cycles"][1]["signals"]["recovery_execution"]["checks_held_before_fault"] is False
+
+    # 2b. Uncorrectable-read fault still classifies as "hard_fault" under allow_fault_after_success=True.
+    uncorr_run = _run_bundle(
+        ok_bundle, fake_renode, FAULT_SCENARIO="uncorrectable_read_post_success_fault"
+    )
+    assert uncorr_run.returncode != 0, uncorr_run.stdout
+    uncorr_result = json.loads((ok_bundle / "result.json").read_text(encoding="utf-8"))
+    assert uncorr_result["final_boot_outcome"] == "hard_fault"
+    assert uncorr_result["matches_report"] is False
+    ft_uncorr = uncorr_result["boot_cycles"][1]["signals"]["recovery_execution"]["fault_timing"]
+    assert ft_uncorr["uncorrectable_read_triggered_fault"] is True
+    assert ft_uncorr["checks_held_before_fault"] is False
+
+    # 2c. Fault that clobbers memory_checks after entry still classifies as "hard_fault".
+    broken_run = _run_bundle(
+        ok_bundle, fake_renode, FAULT_SCENARIO="checks_broken_after_fault"
+    )
+    assert broken_run.returncode != 0, broken_run.stdout
+    broken_result = json.loads((ok_bundle / "result.json").read_text(encoding="utf-8"))
+    assert broken_result["final_boot_outcome"] == "hard_fault"
+
+    # 3. With allow_fault_after_success=False (default), post-success fault stays "hard_fault".
+    strict_dir = tmp_path / "strict"
+    strict_dir.mkdir()
+    strict_bundle = _export_allow_fault_after_success_bundle(
+        strict_dir,
+        allow_fault_after_success=False,
+        boot_cycles=2,
+        final_boot_outcome="hard_fault",
+    )
+    strict_run = _run_bundle(
+        strict_bundle, fake_renode, FAULT_SCENARIO="post_success_repeat_fault"
+    )
+    assert strict_run.returncode == 0, strict_run.stdout
+    strict_result = json.loads((strict_bundle / "result.json").read_text(encoding="utf-8"))
+    assert strict_result["final_boot_outcome"] == "hard_fault"
+    assert strict_result["matches_report"] is True
+

@@ -8,6 +8,14 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Exported standalone reproducer bundles (`reproduce_recovery.py`) now honor
+  `success_criteria.allow_fault_after_success` across cycle 0 and follow-up
+  boot cycles using the same interrupt-begin and slice-poll fault-timing rules
+  as `scripts/run_runtime_fault_sweep.py` (`checks_held_before_fault`,
+  `uncorrectable_read_triggered_fault`), reproducing intentional post-success
+  fault exceptions as `success` while still classifying pre-success,
+  uncorrectable-read, lockup, or post-fault check-breaking exceptions as
+  `hard_fault`/`bus_fault`.
 - `state_search.snapshot_start` now holds `stimulus` delivery across
   `load_machine_snapshot()` and persistent-memory overlay, re-queues
   fault-phase declarative stimulus frames, re-runs the active recovery

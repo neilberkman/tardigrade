@@ -3754,6 +3754,331 @@ def run_standalone_reproducer():
         )
         return hash_ok, matched_image, checks, booted_digest, booted_extent, image_policy_rejected
 
+    def _current_uncorrectable_read_count():
+        if mram_target is None:
+            return 0
+        try:
+            return int(getattr(mram_target, 'UncorrectableReadCount', 0) or 0)
+        except Exception:
+            return 0
+
+    _active_irq_begin_observer = [None]
+    _irq_begin_hook_cpus = []
+
+    def _dispatch_irq_begin(exc_idx):
+        cb = _active_irq_begin_observer[0]
+        if callable(cb):
+            try:
+                cb(exc_idx)
+            except Exception:
+                pass
+
+    def _ensure_irq_begin_hook(c_ref):
+        if c_ref is None or not hasattr(c_ref, 'AddHookAtInterruptBegin'):
+            return False
+        for existing in _irq_begin_hook_cpus:
+            if existing is c_ref or existing == c_ref:
+                return True
+        try:
+            try:
+                from System import Action as _NetAction, UInt64 as _NetUInt64
+                delegate = _NetAction[_NetUInt64](_dispatch_irq_begin)
+            except Exception:
+                delegate = _dispatch_irq_begin
+            c_ref.AddHookAtInterruptBegin(delegate)
+            _irq_begin_hook_cpus.append(c_ref)
+            return True
+        except Exception:
+            return False
+
+    def _resolve_nvic(mach):
+        if mach is None:
+            return None
+        for nvic_name in ('sysbus.nvic', 'nvic'):
+            try:
+                return mach[nvic_name]
+            except Exception:
+                pass
+        return None
+
+    nvic_ref = _resolve_nvic(m_ref)
+    allow_fault_after_success = bool(sc.get('allow_fault_after_success', False))
+
+    def _criteria_hold_now(sticky_vtor_ref, sticky_pc_ref, vtor_val, pc_val, reset_gate_fn):
+        if not reset_gate_fn():
+            return False
+        cur_vtor = sticky_vtor_ref['value'] if sticky_vtor_ref['captured'] else _as_int(vtor_val)
+        cur_slot = None
+        for sn, (s_lo, s_hi) in slot_ranges.items():
+            if s_lo <= cur_vtor < s_hi:
+                cur_slot = sn
+                break
+        if cur_slot is None and sticky_pc_ref['captured']:
+            cur_slot = sticky_pc_ref['slot']
+        if cur_slot is None and eff_pc_slot in slot_ranges:
+            s_lo, s_hi = slot_ranges[eff_pc_slot]
+            if s_lo <= (_as_int(pc_val) & ~1) < s_hi:
+                cur_slot = eff_pc_slot
+        if cur_slot is None:
+            return False
+        if cur_vtor % 128 != 0:
+            return False
+        v_ok = not bool(eff_vtor_slot)
+        if eff_vtor_slot == 'any':
+            if vec_offset > 0:
+                v_ok = cur_slot in slot_ranges and cur_vtor == slot_ranges[cur_slot][0] + vec_offset
+            else:
+                v_ok = cur_slot is not None
+        elif eff_vtor_slot in slot_ranges:
+            s_lo, s_hi = slot_ranges[eff_vtor_slot]
+            if vec_offset > 0:
+                v_ok = (s_lo <= cur_vtor < s_hi) and (cur_vtor == s_lo + vec_offset)
+            else:
+                v_ok = (s_lo <= cur_vtor < s_hi)
+        if not v_ok:
+            return False
+        p_ok = True
+        if eff_pc_slot in slot_ranges:
+            s_lo, s_hi = slot_ranges[eff_pc_slot]
+            p_lo = s_lo + vec_offset
+            p_norm = _as_int(pc_val) & ~1
+            p_ok = (p_lo <= p_norm < s_hi) or (
+                sticky_pc_ref['captured'] and sticky_pc_ref['slot'] == eff_pc_slot
+            )
+        if not p_ok:
+            return False
+        if marker_addr != 0:
+            if _as_int(bus.ReadDoubleWord(marker_addr)) != marker_value:
+                return False
+        h_ok, _m_img, chk_res, _bd, _be, _ipr = evaluate_boot_checks(cur_slot)
+        if (
+            not h_ok
+            or not chk_res['config_checks_ok']
+            or not chk_res['bootloader_integrity_ok']
+            or not chk_res['memory_checks_ok']
+        ):
+            return False
+        app_cfg_now = sc.get('approved_image_running')
+        if isinstance(app_cfg_now, dict):
+            app_slot_now = str(app_cfg_now.get('slot') or 'exec').strip()
+            if app_slot_now in slot_ranges:
+                as_lo, as_hi = slot_ranges[app_slot_now]
+                ext_now, _ = _resolve_slot_hash_extent(
+                    bus, backend_dev, backend_kind, nvm_base,
+                    as_lo, as_hi - as_lo, erase_regions, page_size,
+                    hash_extents.get(app_slot_now),
+                )
+                slot_bytes_now = _read_nvm_bytes(
+                    bus, backend_dev, backend_kind, nvm_base, as_lo, ext_now
+                )
+                actual_h_now = hashlib.sha256(slot_bytes_now).hexdigest().lower()
+                if not any(
+                    isinstance(e, dict)
+                    and str(e.get('sha256') or '').strip().lower() == actual_h_now
+                    for e in (app_cfg_now.get('images') or ())
+                ):
+                    return False
+        return True
+
+    def _make_fault_timing_tracker(
+        sticky_vtor_ref,
+        sticky_pc_ref,
+        reset_gate_fn,
+        check_vtor_fn,
+        check_pc_fn,
+        start_virt_s,
+    ):
+        state = {
+            'checks_first_held': None,
+            'fault_first_active': None,
+            'uncorrectable_read_triggered_fault': False,
+            'seen_uncorrectable_reads': _current_uncorrectable_read_count(),
+            'interrupt_hook_installed': False,
+            'current_iter': 0,
+            'seq': 0,
+            'evaluating': False,
+        }
+
+        def _next_seq():
+            state['seq'] += 1
+            return state['seq']
+
+        def _now_insns():
+            try:
+                return int(getattr(cpu_ref, 'ExecutedInstructions', 0) or 0)
+            except Exception:
+                return 0
+
+        def _now_emulated_s():
+            return round(max(0.0, _read_machine_virtual_s(m_ref) - start_virt_s), 6)
+
+        def _safe_criteria_hold(vtor_val, pc_val):
+            if state['evaluating']:
+                return False
+            state['evaluating'] = True
+            try:
+                return _criteria_hold_now(
+                    sticky_vtor_ref, sticky_pc_ref, vtor_val, pc_val, reset_gate_fn
+                )
+            except Exception:
+                return False
+            finally:
+                state['evaluating'] = False
+
+        def on_interrupt_begin(exc_idx):
+            try:
+                exc_num = int(exc_idx)
+            except Exception:
+                return
+            if exc_num != 5 or nvic_ref is None:
+                return
+            try:
+                raw_pending = nvic_ref.FindPendingInterrupt()
+                if raw_pending is None:
+                    return
+                pending = int(raw_pending)
+            except Exception:
+                return
+            if pending not in (3, 4, 5, 6):
+                return
+            try:
+                cur_ipsr = _as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF
+            except Exception:
+                cur_ipsr = 0
+            if cur_ipsr in (3, 4, 5, 6):
+                return
+            now_s = _now_emulated_s()
+            now_insns = _now_insns()
+            uncorr_now = _current_uncorrectable_read_count()
+            uncorr_triggered = bool(uncorr_now > state['seen_uncorrectable_reads'])
+            if uncorr_now > state['seen_uncorrectable_reads']:
+                state['seen_uncorrectable_reads'] = uncorr_now
+            if (
+                reset_gate_fn()
+                and state['checks_first_held'] is None
+                and not uncorr_triggered
+            ):
+                pc_h = _as_int(cpu_ref.GetRegisterUnsafe(15))
+                vtor_h = _as_int(bus.ReadDoubleWord(0xE000ED08))
+                check_pc_fn(pc_h)
+                check_vtor_fn(vtor_h)
+                if _safe_criteria_hold(vtor_h, pc_h):
+                    state['checks_first_held'] = {
+                        'emulated_s': now_s,
+                        'instructions': now_insns,
+                        'iter': state['current_iter'],
+                        'ipsr': cur_ipsr,
+                        'source': 'pre_fault_entry',
+                        'seq': _next_seq(),
+                        'before_fault_entry': True,
+                    }
+            checks_held_at_entry = bool(
+                state['checks_first_held'] is not None and not uncorr_triggered
+            )
+            state['fault_first_active'] = {
+                'emulated_s': now_s,
+                'instructions': now_insns,
+                'iter': state['current_iter'],
+                'exception': pending,
+                'source': 'interrupt_begin',
+                'seq': _next_seq(),
+                'checks_held_at_entry': checks_held_at_entry,
+                'uncorrectable_read_triggered': uncorr_triggered,
+            }
+            state['uncorrectable_read_triggered_fault'] = uncorr_triggered
+
+        def record_slice(iter_idx, vtor_val, pc_val, ipsr_now):
+            now_s = _now_emulated_s()
+            now_insns = _now_insns()
+            uncorr_now = _current_uncorrectable_read_count()
+            if ipsr_now in (3, 4, 5, 6):
+                if state['fault_first_active'] is None:
+                    uncorr_triggered = bool(
+                        uncorr_now > state['seen_uncorrectable_reads']
+                    )
+                    if uncorr_now > state['seen_uncorrectable_reads']:
+                        state['seen_uncorrectable_reads'] = uncorr_now
+                    checks_held_at_entry = bool(
+                        state['checks_first_held'] is not None and not uncorr_triggered
+                    )
+                    state['fault_first_active'] = {
+                        'emulated_s': now_s,
+                        'instructions': now_insns,
+                        'iter': int(iter_idx),
+                        'exception': int(ipsr_now),
+                        'source': 'slice_poll',
+                        'seq': _next_seq(),
+                        'checks_held_at_entry': checks_held_at_entry,
+                        'uncorrectable_read_triggered': uncorr_triggered,
+                    }
+                    state['uncorrectable_read_triggered_fault'] = uncorr_triggered
+            else:
+                if state['fault_first_active'] is not None:
+                    state['fault_first_active'] = None
+                    state['uncorrectable_read_triggered_fault'] = False
+                if uncorr_now > state['seen_uncorrectable_reads']:
+                    state['seen_uncorrectable_reads'] = uncorr_now
+                if state['checks_first_held'] is None:
+                    if _safe_criteria_hold(vtor_val, pc_val):
+                        state['checks_first_held'] = {
+                            'emulated_s': now_s,
+                            'instructions': now_insns,
+                            'iter': int(iter_idx),
+                            'ipsr': int(ipsr_now),
+                            'source': 'slice_poll',
+                            'seq': _next_seq(),
+                        }
+
+        def build_snapshot(current_ipsr_now):
+            ipsr_val = int(current_ipsr_now)
+            checks_rec = state['checks_first_held']
+            fault_rec = state['fault_first_active']
+            fault_active_now = ipsr_val in (3, 4, 5, 6)
+            uncorr_triggered = bool(state['uncorrectable_read_triggered_fault'])
+            if not fault_active_now:
+                checks_held_before_fault = None
+            elif fault_rec is not None and fault_rec.get('uncorrectable_read_triggered'):
+                checks_held_before_fault = False
+                uncorr_triggered = True
+            elif checks_rec is None:
+                checks_held_before_fault = False
+            elif checks_rec.get('ipsr', 0) in (3, 4, 5, 6):
+                checks_held_before_fault = False
+            elif fault_rec is None:
+                uncorr_now = _current_uncorrectable_read_count()
+                if uncorr_now > state['seen_uncorrectable_reads']:
+                    checks_held_before_fault = False
+                    uncorr_triggered = True
+                else:
+                    checks_held_before_fault = True
+            else:
+                c_key = (
+                    float(checks_rec.get('emulated_s', 0.0)),
+                    int(checks_rec.get('instructions', 0)),
+                    int(checks_rec.get('seq', 0)),
+                )
+                f_key = (
+                    float(fault_rec.get('emulated_s', 0.0)),
+                    int(fault_rec.get('instructions', 0)),
+                    int(fault_rec.get('seq', 0)),
+                )
+                checks_held_before_fault = bool(c_key < f_key)
+            return {
+                'checks_first_held': dict(checks_rec) if checks_rec is not None else None,
+                'fault_first_active': dict(fault_rec) if fault_rec is not None else None,
+                'checks_held_before_fault': checks_held_before_fault,
+                'fault_exception_active_at_stop': fault_active_now,
+                'uncorrectable_read_triggered_fault': uncorr_triggered,
+                'interrupt_hook_installed': bool(state['interrupt_hook_installed']),
+            }
+
+        return {
+            'state': state,
+            'on_interrupt_begin': on_interrupt_begin,
+            'record_slice': record_slice,
+            'build_snapshot': build_snapshot,
+        }
+
     started_wall = _time.time()
     start_virt = _read_machine_virtual_s(m_ref)
     last_progress_virt = start_virt
@@ -3766,98 +4091,113 @@ def run_standalone_reproducer():
     exception_active = 0
     lockup_observed = False
 
-    for _it in range(1, max_iters + 1):
-        monitor.Parse('emulation RunFor "{}"'.format(slice_str))
-        now_wall = _time.time()
-        now_virt = _read_machine_virtual_s(m_ref)
-        pc_now = _as_int(cpu_ref.GetRegisterUnsafe(15))
-        vtor_now = _as_int(bus.ReadDoubleWord(0xE000ED08))
-        _check_vtor(vtor_now)
-        _check_pc(pc_now)
+    cycle0_ft = _make_fault_timing_tracker(
+        sticky_vtor, sticky_pc, _reset_gate_satisfied, _check_vtor, _check_pc, start_virt
+    )
+    _prev_irq_obs_c0 = _active_irq_begin_observer[0]
+    if _ensure_irq_begin_hook(cpu_ref):
+        _active_irq_begin_observer[0] = cycle0_ft['on_interrupt_begin']
+        cycle0_ft['state']['interrupt_hook_installed'] = True
 
-        try:
-            xpsr = _as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0))
-            ipsr = xpsr & 0x1FF
-            if ipsr in (3, 4, 5, 6):
-                exception_active = ipsr
-        except Exception:
-            pass
+    try:
+        for _it in range(1, max_iters + 1):
+            cycle0_ft['state']['current_iter'] = _it
+            monitor.Parse('emulation RunFor "{}"'.format(slice_str))
+            now_wall = _time.time()
+            now_virt = _read_machine_virtual_s(m_ref)
+            pc_now = _as_int(cpu_ref.GetRegisterUnsafe(15))
+            vtor_now = _as_int(bus.ReadDoubleWord(0xE000ED08))
+            _check_vtor(vtor_now)
+            _check_pc(pc_now)
 
-        try:
-            if bool(getattr(cpu_ref, 'IsLockedUp', False)) or (pc_now & ~1) == 0xEFFFFFFE:
-                lockup_observed = True
-        except Exception:
-            pass
+            ipsr = 0
+            try:
+                xpsr = _as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0))
+                ipsr = xpsr & 0x1FF
+                if ipsr in (3, 4, 5, 6):
+                    exception_active = ipsr
+            except Exception:
+                pass
 
-        pending_checks = False
-        if poll_address_checks:
-            if lockup_observed or exception_active in (3, 4, 5, 6):
-                stop_reason = 'fault_exception'
-                break
-            sample_slot = sticky_vtor['slot'] or sticky_pc['slot']
-            if sample_slot:
-                if not _reset_gate_satisfied():
+            try:
+                if bool(getattr(cpu_ref, 'IsLockedUp', False)) or (pc_now & ~1) == 0xEFFFFFFE:
+                    lockup_observed = True
+            except Exception:
+                pass
+
+            cycle0_ft['record_slice'](_it, vtor_now, pc_now, ipsr)
+
+            pending_checks = False
+            if poll_address_checks:
+                if lockup_observed or exception_active in (3, 4, 5, 6):
+                    stop_reason = 'fault_exception'
+                    break
+                sample_slot = sticky_vtor['slot'] or sticky_pc['slot']
+                if sample_slot:
+                    if not _reset_gate_satisfied():
+                        pending_checks = True
+                    elif sticky_vtor['captured'] and vtor_settle_remaining > 0:
+                        vtor_settle_remaining -= 1
+                    else:
+                        hash_ok, _matched_image, checks, _bd, _be, _ipr = evaluate_boot_checks(sample_slot)
+                        if not hash_ok or not checks['config_checks_ok'] or not checks['bootloader_integrity_ok']:
+                            stop_reason = 'content_mismatch'
+                            break
+                        if checks['memory_checks_ok']:
+                            stop_reason = 'success_checks_held'
+                            break
                     pending_checks = True
-                elif sticky_vtor['captured'] and vtor_settle_remaining > 0:
-                    vtor_settle_remaining -= 1
-                else:
-                    hash_ok, _matched_image, checks, _bd, _be, _ipr = evaluate_boot_checks(sample_slot)
-                    if not hash_ok or not checks['config_checks_ok'] or not checks['bootloader_integrity_ok']:
-                        stop_reason = 'content_mismatch'
+            else:
+                if sticky_vtor['captured'] and _reset_gate_satisfied():
+                    if vtor_settle_remaining > 0:
+                        vtor_settle_remaining -= 1
+                    else:
+                        stop_reason = 'vtor_captured'
                         break
-                    if checks['memory_checks_ok']:
-                        stop_reason = 'success_checks_held'
-                        break
-                pending_checks = True
-        else:
-            if sticky_vtor['captured'] and _reset_gate_satisfied():
-                if vtor_settle_remaining > 0:
-                    vtor_settle_remaining -= 1
-                else:
-                    stop_reason = 'vtor_captured'
+
+                if (
+                    eff_pc_slot
+                    and sticky_pc['captured']
+                    and sticky_pc['slot'] == eff_pc_slot
+                    and _reset_gate_satisfied()
+                ):
+                    stop_reason = 'pc_captured'
                     break
 
-            if (
-                eff_pc_slot
-                and sticky_pc['captured']
-                and sticky_pc['slot'] == eff_pc_slot
-                and _reset_gate_satisfied()
-            ):
-                stop_reason = 'pc_captured'
+                if lockup_observed or exception_active in (3, 4, 5, 6):
+                    stop_reason = 'fault_exception'
+                    break
+
+            pc_norm = pc_now & ~1
+            if not pending_checks and last_pc_norm == pc_norm and _is_terminal_halt_pc(bus, pc_now):
+                halt_hits += 1
+                if halt_hits >= 2:
+                    stop_reason = 'no_boot_terminal_loop'
+                    break
+            else:
+                halt_hits = 0
+            last_pc_norm = pc_norm
+
+            try:
+                insns = int(cpu_ref.ExecutedInstructions)
+            except Exception:
+                insns = 0
+            w_cnt = int(getattr(backend_dev, 'TotalWordWrites', 0) or 0) if backend_dev is not None else 0
+            e_cnt = int(getattr(backend_dev, 'TotalPageErases', 0) or 0) if backend_dev is not None else 0
+            cur_key = (w_cnt, e_cnt, sticky_vtor['captured'], sticky_pc['captured'], pc_norm)
+            if pending_checks or last_key is None or cur_key != last_key:
+                last_key = cur_key
+                last_progress_virt = now_virt
+                last_progress_wall = now_wall
+            elif stall_timeout_s > 0 and (now_virt - last_progress_virt) >= max(0.05, stall_timeout_s):
+                stop_reason = 'no_boot_stall'
                 break
 
-            if lockup_observed or exception_active in (3, 4, 5, 6):
-                stop_reason = 'fault_exception'
+            if (now_wall - started_wall) >= wall_timeout_s:
+                stop_reason = 'wall_timeout'
                 break
-
-        pc_norm = pc_now & ~1
-        if not pending_checks and last_pc_norm == pc_norm and _is_terminal_halt_pc(bus, pc_now):
-            halt_hits += 1
-            if halt_hits >= 2:
-                stop_reason = 'no_boot_terminal_loop'
-                break
-        else:
-            halt_hits = 0
-        last_pc_norm = pc_norm
-
-        try:
-            insns = int(cpu_ref.ExecutedInstructions)
-        except Exception:
-            insns = 0
-        w_cnt = int(getattr(backend_dev, 'TotalWordWrites', 0) or 0) if backend_dev is not None else 0
-        e_cnt = int(getattr(backend_dev, 'TotalPageErases', 0) or 0) if backend_dev is not None else 0
-        cur_key = (w_cnt, e_cnt, sticky_vtor['captured'], sticky_pc['captured'], pc_norm)
-        if pending_checks or last_key is None or cur_key != last_key:
-            last_key = cur_key
-            last_progress_virt = now_virt
-            last_progress_wall = now_wall
-        elif stall_timeout_s > 0 and (now_virt - last_progress_virt) >= max(0.05, stall_timeout_s):
-            stop_reason = 'no_boot_stall'
-            break
-
-        if (now_wall - started_wall) >= wall_timeout_s:
-            stop_reason = 'wall_timeout'
-            break
+    finally:
+        _active_irq_begin_observer[0] = _prev_irq_obs_c0
 
     # Evaluate outcome
     final_vtor = _as_int(bus.ReadDoubleWord(0xE000ED08))
@@ -3980,11 +4320,39 @@ def run_standalone_reproducer():
             failed_mem_checks.append(failure)
             unmet_mem_checks.append(summary)
 
+    cycle0_fault_timing = cycle0_ft['build_snapshot'](exception_active)
+    cycle0_checks_held_before_fault = bool(
+        cycle0_fault_timing.get('checks_held_before_fault') is True
+        and not cycle0_fault_timing.get('uncorrectable_read_triggered_fault')
+    )
+    cycle0_expectations_met = bool(
+        execution_observed
+        and vtor_aligned
+        and pc_ok
+        and vtor_ok
+        and marker_ok
+        and hash_ok
+        and approved_failed_part is None
+        and check_results['config_checks_ok']
+        and check_results['bootloader_integrity_ok']
+        and check_results['memory_checks_ok']
+    )
+    cycle0_suppress_post_success_fault = bool(
+        allow_fault_after_success
+        and cycle0_checks_held_before_fault
+        and not lockup_observed
+        and cycle0_expectations_met
+    )
+    cycle0_fault_fatal = bool(
+        exception_active in (3, 4, 5, 6)
+        and not cycle0_suppress_post_success_fault
+    )
+
     if approved_failed_part == 'digest':
         observed_outcome = 'wrong_image'
-    elif exception_active == 5:
+    elif cycle0_fault_fatal and exception_active == 5:
         observed_outcome = 'bus_fault'
-    elif exception_active in (3, 4, 6) or lockup_observed:
+    elif (cycle0_fault_fatal and exception_active in (3, 4, 6)) or lockup_observed:
         observed_outcome = 'hard_fault'
     elif stop_reason == 'wall_timeout':
         observed_outcome = 'timeout'
@@ -4081,6 +4449,19 @@ def run_standalone_reproducer():
     if matched_image is not None:
         check_signals['matched_image'] = matched_image
         check_signals['matched_allowed_image'] = matched_image
+    check_signals['recovery_execution'] = {
+        'ipsr': int(exception_active),
+        'fault_exception_active': bool(exception_active in (3, 4, 5, 6)),
+        'lockup_observed': bool(lockup_observed),
+        'allow_fault_after_success': bool(allow_fault_after_success),
+        'checks_held_before_fault': bool(
+            cycle0_checks_held_before_fault and cycle0_expectations_met
+        ),
+        'post_success_fault_suppressed': bool(
+            exception_active in (3, 4, 5, 6) and cycle0_suppress_post_success_fault
+        ),
+        'fault_timing': dict(cycle0_fault_timing),
+    }
     cycle0_read_logging_available = _attach_uncorrectable_read_signals(
         check_signals,
         mram_target,
@@ -4215,6 +4596,22 @@ def run_standalone_reproducer():
 
         local_vtor = {'captured': False, 'value': 0, 'slot': None}
         local_pc = {'captured': False, 'value': 0, 'slot': None}
+
+        def _check_local_vtor(v_val):
+            v_int = _as_int(v_val)
+            if v_int != 0:
+                for name, bounds in slot_ranges.items():
+                    if bounds[0] <= v_int < bounds[1]:
+                        local_vtor.update(captured=True, value=v_int, slot=name)
+                        break
+
+        def _check_local_pc(p_val):
+            p_norm = _as_int(p_val) & ~1
+            for name, bounds in slot_ranges.items():
+                if bounds[0] <= p_norm < bounds[1]:
+                    local_pc.update(captured=True, value=p_norm, slot=name)
+                    break
+
         local_stop = 'budget'
         local_exception = 0
         local_lockup = False
@@ -4224,62 +4621,78 @@ def run_standalone_reproducer():
         local_last_pc = None
         local_halt_hits = 0
         settle_remaining = settle_iters
-        for _cycle_it in range(1, max_iters + 1):
-            monitor.Parse('emulation RunFor "{}"'.format(slice_str))
-            now_virt = _read_machine_virtual_s(m_ref)
-            pc_value = _as_int(cpu_ref.GetRegisterUnsafe(15))
-            vtor_value = _as_int(bus.ReadDoubleWord(0xE000ED08))
-            for name, bounds in slot_ranges.items():
-                if bounds[0] <= vtor_value < bounds[1] and vtor_value != 0:
-                    local_vtor.update(captured=True, value=vtor_value, slot=name)
-                if bounds[0] <= (pc_value & ~1) < bounds[1]:
-                    local_pc.update(captured=True, value=pc_value, slot=name)
-            try:
-                ipsr = _as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF
-                if ipsr in (3, 4, 5, 6):
-                    local_exception = ipsr
-                local_lockup = bool(getattr(cpu_ref, 'IsLockedUp', False))
-            except Exception:
-                pass
-            sample_slot = local_vtor['slot'] or local_pc['slot']
-            if sample_slot and poll_address_checks:
-                if settle_remaining > 0:
-                    settle_remaining -= 1
-                else:
-                    _hash_ok, _matched, _checks, _digest, _extent, _rejected = evaluate_boot_checks(sample_slot)
-                    if (not _hash_ok or not _checks['config_checks_ok']
-                            or not _checks['bootloader_integrity_ok']):
-                        local_stop = 'content_mismatch'
+
+        cycle_ft = _make_fault_timing_tracker(
+            local_vtor, local_pc, lambda: True, _check_local_vtor, _check_local_pc, local_start_virt
+        )
+        _prev_irq_obs_cyc = _active_irq_begin_observer[0]
+        if _ensure_irq_begin_hook(cpu_ref):
+            _active_irq_begin_observer[0] = cycle_ft['on_interrupt_begin']
+            cycle_ft['state']['interrupt_hook_installed'] = True
+
+        try:
+            for _cycle_it in range(1, max_iters + 1):
+                cycle_ft['state']['current_iter'] = _cycle_it
+                monitor.Parse('emulation RunFor "{}"'.format(slice_str))
+                now_virt = _read_machine_virtual_s(m_ref)
+                pc_value = _as_int(cpu_ref.GetRegisterUnsafe(15))
+                vtor_value = _as_int(bus.ReadDoubleWord(0xE000ED08))
+                _check_local_vtor(vtor_value)
+                _check_local_pc(pc_value)
+                ipsr = 0
+                try:
+                    ipsr = _as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF
+                    if ipsr in (3, 4, 5, 6):
+                        local_exception = ipsr
+                    if bool(getattr(cpu_ref, 'IsLockedUp', False)) or (pc_value & ~1) == 0xEFFFFFFE:
+                        local_lockup = True
+                except Exception:
+                    pass
+                cycle_ft['record_slice'](_cycle_it, vtor_value, pc_value, ipsr)
+                sample_slot = local_vtor['slot'] or local_pc['slot']
+                if sample_slot and poll_address_checks:
+                    if local_lockup or local_exception in (3, 4, 5, 6):
+                        local_stop = 'fault_exception'
                         break
-                    if _checks['memory_checks_ok']:
-                        local_stop = 'success_checks_held'
+                    if settle_remaining > 0:
+                        settle_remaining -= 1
+                    else:
+                        _hash_ok, _matched, _checks, _digest, _extent, _rejected = evaluate_boot_checks(sample_slot)
+                        if (not _hash_ok or not _checks['config_checks_ok']
+                                or not _checks['bootloader_integrity_ok']):
+                            local_stop = 'content_mismatch'
+                            break
+                        if _checks['memory_checks_ok']:
+                            local_stop = 'success_checks_held'
+                            break
+                elif local_vtor['captured']:
+                    if settle_remaining > 0:
+                        settle_remaining -= 1
+                    else:
+                        local_stop = 'vtor_captured'
                         break
-            elif local_vtor['captured']:
-                if settle_remaining > 0:
-                    settle_remaining -= 1
+                if local_lockup or local_exception:
+                    local_stop = 'fault_exception'
+                    break
+                pc_norm = pc_value & ~1
+                if local_last_pc == pc_norm and _is_terminal_halt_pc(bus, pc_value):
+                    local_halt_hits += 1
+                    if local_halt_hits >= 2:
+                        local_stop = 'no_boot_terminal_loop'
+                        break
                 else:
-                    local_stop = 'vtor_captured'
+                    local_halt_hits = 0
+                if local_last_pc != pc_norm:
+                    local_last_progress = now_virt
+                elif stall_timeout_s > 0 and now_virt - local_last_progress >= max(0.05, stall_timeout_s):
+                    local_stop = 'no_boot_stall'
                     break
-            if local_lockup or local_exception:
-                local_stop = 'fault_exception'
-                break
-            pc_norm = pc_value & ~1
-            if local_last_pc == pc_norm and _is_terminal_halt_pc(bus, pc_value):
-                local_halt_hits += 1
-                if local_halt_hits >= 2:
-                    local_stop = 'no_boot_terminal_loop'
+                local_last_pc = pc_norm
+                if _time.time() - local_start_wall >= wall_timeout_s:
+                    local_stop = 'wall_timeout'
                     break
-            else:
-                local_halt_hits = 0
-            if local_last_pc != pc_norm:
-                local_last_progress = now_virt
-            elif stall_timeout_s > 0 and now_virt - local_last_progress >= max(0.05, stall_timeout_s):
-                local_stop = 'no_boot_stall'
-                break
-            local_last_pc = pc_norm
-            if _time.time() - local_start_wall >= wall_timeout_s:
-                local_stop = 'wall_timeout'
-                break
+        finally:
+            _active_irq_begin_observer[0] = _prev_irq_obs_cyc
 
         final_cycle_vtor = _as_int(bus.ReadDoubleWord(0xE000ED08))
         final_cycle_pc = _as_int(cpu_ref.GetRegisterUnsafe(15))
@@ -4298,9 +4711,35 @@ def run_standalone_reproducer():
             cycle_pc_ok = lo + vec_offset <= (final_cycle_pc & ~1) < hi or local_pc['slot'] == eff_pc_slot
         cycle_marker = _as_int(bus.ReadDoubleWord(marker_addr)) if marker_addr else 0
         cycle_marker_ok = not marker_addr or cycle_marker == marker_value
-        if local_exception == 5:
+        cycle_fault_timing = cycle_ft['build_snapshot'](local_exception)
+        cycle_checks_held_before_fault = bool(
+            cycle_fault_timing.get('checks_held_before_fault') is True
+            and not cycle_fault_timing.get('uncorrectable_read_triggered_fault')
+        )
+        cycle_expectations_met = bool(
+            cycle_slot is not None
+            and (cycle_vtor % 128 == 0)
+            and cycle_pc_ok
+            and cycle_vtor_ok
+            and cycle_marker_ok
+            and cycle_hash_ok
+            and cycle_checks['config_checks_ok']
+            and cycle_checks['bootloader_integrity_ok']
+            and cycle_checks['memory_checks_ok']
+        )
+        cycle_suppress_post_success_fault = bool(
+            allow_fault_after_success
+            and cycle_checks_held_before_fault
+            and not local_lockup
+            and cycle_expectations_met
+        )
+        cycle_fault_fatal = bool(
+            local_exception in (3, 4, 5, 6)
+            and not cycle_suppress_post_success_fault
+        )
+        if cycle_fault_fatal and local_exception == 5:
             cycle_outcome = 'bus_fault'
-        elif local_exception in (3, 4, 6) or local_lockup:
+        elif (cycle_fault_fatal and local_exception in (3, 4, 6)) or local_lockup:
             cycle_outcome = 'hard_fault'
         elif local_stop == 'wall_timeout':
             cycle_outcome = 'timeout'
@@ -4332,6 +4771,19 @@ def run_standalone_reproducer():
         if cycle_image is not None:
             cycle_signals['matched_image'] = cycle_image
             cycle_signals['matched_allowed_image'] = cycle_image
+        cycle_signals['recovery_execution'] = {
+            'ipsr': int(local_exception),
+            'fault_exception_active': bool(local_exception in (3, 4, 5, 6)),
+            'lockup_observed': bool(local_lockup),
+            'allow_fault_after_success': bool(allow_fault_after_success),
+            'checks_held_before_fault': bool(
+                cycle_checks_held_before_fault and cycle_expectations_met
+            ),
+            'post_success_fault_suppressed': bool(
+                local_exception in (3, 4, 5, 6) and cycle_suppress_post_success_fault
+            ),
+            'fault_timing': dict(cycle_fault_timing),
+        }
         _attach_uncorrectable_read_signals(
             cycle_signals,
             mram_target,
