@@ -46,6 +46,7 @@ from export_repro_licenses import detect_gpl_license_marker, load_license_policy
 from peripheral_sources import (  # noqa: E402
     PeripheralSourceError,
     PeripheralSources,
+    peripheral_search_dirs,
     platform_description_files,
     platform_included_sources,
     resolve_platform_peripherals,
@@ -716,7 +717,7 @@ def resolve_platform_and_peripherals(
     if getattr(target.profile, "nvm_controller", None):
         script_types.append("GenericNvmController")
 
-    peripherals_dir = (repo_root / "peripherals").resolve()
+    search_dirs = peripheral_search_dirs(repo_root)
     # A profile's extra peripherals load after the tracked ones.  One that is
     # itself a tracked source, or uses a tracked type, brings in what it needs.
     extra_paths: list[Path] = []
@@ -728,7 +729,7 @@ def resolve_platform_and_peripherals(
             extra_paths.append(extra_path)
 
     try:
-        sources = PeripheralSources.scan(peripherals_dir)
+        sources = PeripheralSources.scan_directories(search_dirs)
         needed = resolve_platform_peripherals(sources, combined_repl_text, script_types)
         if not needed.all_files:
             needed = resolve_platform_peripherals(
@@ -737,7 +738,10 @@ def resolve_platform_and_peripherals(
         tracked = set(needed.include)
         untracked_extras: list[Path] = []
         for extra_path in extra_paths:
-            if extra_path.parent == peripherals_dir and extra_path.name in sources.declares:
+            if (
+                extra_path.name in sources.declares
+                and sources.path_for(extra_path.name).resolve() == extra_path
+            ):
                 tracked.add(extra_path.name)
             else:
                 untracked_extras.append(extra_path)
@@ -755,7 +759,7 @@ def resolve_platform_and_peripherals(
     # reproduce.resc includes every bundled file except the ones the platform
     # description compiles itself; those are only copied.
     ordered_cs_paths: list[Path] = [
-        peripherals_dir / cs_name
+        sources.path_for(cs_name)
         for cs_name in (*include_names, *needed.platform_included)
     ]
     ordered_cs_paths.extend(untracked_extras)
