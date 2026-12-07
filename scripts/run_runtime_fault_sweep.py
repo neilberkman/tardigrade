@@ -2180,6 +2180,100 @@ _last_phase1_setup_detail = None
 _last_recovery_setup_detail = None
 
 
+def _resolve_machine_property_peripheral(mach, periph_name):
+    name = str(periph_name or '').strip()
+    if not name or mach is None:
+        return None
+    candidates = [name]
+    if not name.startswith('sysbus.'):
+        candidates.append('sysbus.' + name)
+    else:
+        short = name[len('sysbus.'):]
+        if short:
+            candidates.append(short)
+    for cand in candidates:
+        try:
+            dev = mach[cand]
+            if dev is not None:
+                return dev
+        except Exception:
+            continue
+    return None
+
+
+def _coerce_machine_property_value(target_obj, attr_name, raw_value):
+    try:
+        import System as _clr_sys
+        clr_type = target_obj.GetType()
+        prop_info = clr_type.GetProperty(attr_name)
+        if prop_info is not None:
+            prop_type = prop_info.PropertyType
+            if prop_type.IsEnum and not isinstance(raw_value, bool):
+                return _clr_sys.Enum.Parse(prop_type, str(raw_value), True)
+            if not isinstance(raw_value, bool) or prop_type == _clr_sys.Boolean:
+                return _clr_sys.Convert.ChangeType(raw_value, prop_type)
+    except Exception:
+        pass
+    return raw_value
+
+
+def apply_machine_properties(machine_ref=None, properties=None):
+    props_map = globals().get('machine_properties') if properties is None else properties
+    if not isinstance(props_map, dict) or not props_map:
+        return 0
+    mach = machine_ref
+    if mach is None:
+        mon = globals().get('monitor')
+        mach = getattr(mon, 'Machine', None) if mon is not None else None
+    if mach is None:
+        return 0
+    applied = 0
+    for periph_name in sorted(props_map.keys()):
+        prop_dict = props_map.get(periph_name)
+        if not isinstance(prop_dict, dict):
+            continue
+        dev = _resolve_machine_property_peripheral(mach, periph_name)
+        if dev is None:
+            raise RuntimeError(
+                'machine_properties: peripheral {!r} not found on machine'.format(periph_name)
+            )
+        for prop_path in sorted(prop_dict.keys()):
+            val = prop_dict[prop_path]
+            parts = [p for p in str(prop_path).split('.') if p]
+            if not parts:
+                continue
+            target = dev
+            for seg in parts[:-1]:
+                if not hasattr(target, seg):
+                    raise RuntimeError(
+                        'machine_properties: peripheral {!r} has no attribute {!r} (for {!r})'.format(
+                            periph_name, seg, prop_path
+                        )
+                    )
+                target = getattr(target, seg)
+            attr = parts[-1]
+            if not hasattr(target, attr):
+                raise RuntimeError(
+                    'machine_properties: peripheral {!r} has no property {!r}'.format(
+                        periph_name, prop_path
+                    )
+                )
+            try:
+                setattr(target, attr, val)
+            except Exception as first_exc:
+                coerced = _coerce_machine_property_value(target, attr, val)
+                try:
+                    setattr(target, attr, coerced)
+                except Exception as second_exc:
+                    raise RuntimeError(
+                        'machine_properties: failed to set {}.{}={!r}: {} ({})'.format(
+                            periph_name, prop_path, val, second_exc, first_exc
+                        )
+                    )
+            applied += 1
+    return applied
+
+
 def refresh_runtime_handles():
     global backend, bus, console_peripherals, console_peripheral_names
     bus = monitor.Machine.SystemBus
@@ -2217,6 +2311,9 @@ def refresh_runtime_handles():
     _arm_fn = globals().get('_arm_backend_cut_and_trace_properties')
     if callable(_arm_fn):
         _arm_fn()
+    _apply_mprops_fn = globals().get('apply_machine_properties')
+    if callable(_apply_mprops_fn):
+        _apply_mprops_fn()
     console_peripherals, console_peripheral_names = _get_console_peripherals()
     log('console_peripherals_refresh: {}'.format(','.join(console_peripheral_names) if console_peripheral_names else 'none'))
 
@@ -2731,6 +2828,27 @@ if (get_optional_var('flash_timing', '').lower() not in ('', 'off')
         and not flash_timing_probe
         and int(get_optional_var('flash_timing_phase_wall_s', '0')) <= 0):
     raise ValueError('run_duration and phase2_wall_timeout_s require a calibrated flash timing budget')
+def _decode_profile_json_variable(name, default, expected_type):
+    raw = get_optional_var(name, '').strip()
+    if not raw:
+        return default
+    try:
+        value = json.loads(base64.b64decode(raw).decode('utf-8'))
+    except Exception as exc:
+        raise RuntimeError('{} is malformed: {}'.format(name, exc))
+    if not isinstance(value, expected_type):
+        raise RuntimeError('{} decoded to the wrong type'.format(name))
+    return value
+
+
+machine_properties = _decode_profile_json_variable('machine_properties_b64', {}, dict)
+if machine_properties:
+    _mprops_applied = apply_machine_properties()
+    log(
+        'machine_properties: applied {} property setting(s) across {}'.format(
+            _mprops_applied, ','.join(sorted(machine_properties.keys()))
+        )
+    )
 run_duration = str(monitor.GetVariable('run_duration'))
 max_step_limit_configured = int(monitor.GetVariable('max_step_limit'))
 max_step_limit_resolution = resolve_runtime_step_limit(
@@ -2888,19 +3006,9 @@ setup_once_per_machine = get_optional_var(
 skip_followup_on_terminal_fault = get_optional_var(
     'skip_followup_on_terminal_fault', 'false'
 ).strip().lower() in ('1', 'true', 'yes')
-
-
-def _decode_profile_json_variable(name, default, expected_type):
-    raw = get_optional_var(name, '').strip()
-    if not raw:
-        return default
-    try:
-        value = json.loads(base64.b64decode(raw).decode('utf-8'))
-    except Exception as exc:
-        raise RuntimeError('{} is malformed: {}'.format(name, exc))
-    if not isinstance(value, expected_type):
-        raise RuntimeError('{} decoded to the wrong type'.format(name))
-    return value
+boot_cycle_hook_skip_on_terminal_fault = get_optional_var(
+    'boot_cycle_hook_skip_on_terminal_fault', 'false'
+).strip().lower() in ('1', 'true', 'yes')
 
 
 setup_args = _decode_profile_json_variable('setup_args_b64', {}, dict)
@@ -3481,6 +3589,9 @@ def _after_machine_reset():
     _restore_hooks_fn = globals().get('_restore_tardigrade_boot_hooks')
     if callable(_restore_hooks_fn):
         _restore_hooks_fn()
+    _apply_mprops_fn = globals().get('apply_machine_properties')
+    if callable(_apply_mprops_fn):
+        _apply_mprops_fn()
 
 
 _ensure_power_reset_domain()
@@ -3943,6 +4054,9 @@ metadata_delta_enabled = len(metadata_delta_fields) > 0
 _base_phase_context = {
     'boot_cycles': int(boot_cycles),
     'boot_cycle_hook': boot_cycle_hook,
+    'boot_cycle_hook_skip_on_terminal_fault': bool(
+        boot_cycle_hook_skip_on_terminal_fault
+    ),
     'expected_rollback_at_cycle': expected_rollback_at_cycle,
     'setup_args': dict(setup_args),
     'stimulus_frames': list(declarative_stimulus_frames),
@@ -3972,7 +4086,8 @@ _base_phase_context = {
 
 
 def _apply_phase_context(phase=None):
-    global boot_cycles, boot_cycle_hook, expected_rollback_at_cycle
+    global boot_cycles, boot_cycle_hook, boot_cycle_hook_skip_on_terminal_fault
+    global expected_rollback_at_cycle
     global success_vtor_slot, success_vector_offset, success_pc_slot
     global success_marker_addr, success_marker_value
     global success_image_hash, success_image_hash_slot, image_hash_extents
@@ -4005,6 +4120,12 @@ def _apply_phase_context(phase=None):
     boot_cycle_hook = str(
         context.get('boot_cycle_hook', _base_phase_context['boot_cycle_hook']) or ''
     ).strip()
+    boot_cycle_hook_skip_on_terminal_fault = bool(
+        context.get(
+            'boot_cycle_hook_skip_on_terminal_fault',
+            _base_phase_context['boot_cycle_hook_skip_on_terminal_fault'],
+        )
+    )
     expected_rollback_at_cycle = context.get(
         'expected_rollback_at_cycle',
         _base_phase_context['expected_rollback_at_cycle'],
@@ -5085,7 +5206,9 @@ def _is_unrecoverable_terminal_fault_for_followup_skip(
         return False
     if isinstance(p2_status, dict) and int(p2_status.get('erases', 0) or 0) != 0:
         return False
-    if globals().get('boot_cycle_hook'):
+    if globals().get('boot_cycle_hook') and not bool(
+        globals().get('boot_cycle_hook_skip_on_terminal_fault', False)
+    ):
         return False
     if isinstance(p2_status, dict):
         p2_reason = str(p2_status.get('reason') or '')
@@ -8341,6 +8464,9 @@ def _boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=
         else []
     )
     reset_nvmc_for_recovery()
+    _apply_mprops_fn = globals().get('apply_machine_properties')
+    if callable(_apply_mprops_fn):
+        _apply_mprops_fn()
     arm_vtor_watchpoint()
     _cycle_run_t0 = _time_mod.time() if _time_mod is not None else 0.0
     _cycle_load_extra_delta = (
@@ -12007,6 +12133,9 @@ def _recreate_clean_cold_machine(reason='snapshot_fallback', disable_machine_sna
     _restore_hooks_fn = globals().get('_restore_tardigrade_boot_hooks')
     if callable(_restore_hooks_fn):
         _restore_hooks_fn()
+    _apply_mprops_fn = globals().get('apply_machine_properties')
+    if callable(_apply_mprops_fn):
+        _apply_mprops_fn()
     _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
     if callable(_enable_th_fn):
         _enable_th_fn()
@@ -21049,12 +21178,23 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
         if (_active_boot_ctx is not None and callable(_snap_counters_fn))
         else None
     )
+    _cycle0_recovery_writes = (
+        extra_fields.get('recovery_writes')
+        if isinstance(extra_fields, dict)
+        and extra_fields.get('recovery_writes') is not None
+        else (
+            p2_status.get('writes')
+            if isinstance(p2_status, dict)
+            and p2_status.get('writes') is not None
+            else actual_writes
+        )
+    )
     if (
         not skip_followup_if_failed
         and bool(globals().get('skip_followup_on_terminal_fault', False))
         and int(globals().get('boot_cycles', 1) or 1) > 1
         and _is_unrecoverable_terminal_fault_for_followup_skip(
-            boot_outcome, fault_class, signals, p2_status, actual_writes
+            boot_outcome, fault_class, signals, p2_status, _cycle0_recovery_writes
         )
     ):
         skip_followup_if_failed = True
@@ -29318,6 +29458,7 @@ def _state_search_stimulus_setup_key_fn():
         str(globals().get('stimulus_script') or ''),
         json.dumps(globals().get('stimulus_config') or {}, sort_keys=True),
         str(globals().get('boot_cycle_hook') or ''),
+        json.dumps(globals().get('machine_properties') or {}, sort_keys=True),
         int(globals().get('boot_cycles', 1) or 1),
         str(globals().get('state_probe_script') or ''),
         json.dumps(globals().get('state_probe_config') or {}, sort_keys=True),
@@ -29538,6 +29679,9 @@ def _restore_pre_first_read_snapshot_state(
         if callable(_requeue_fn):
             _requeue_fn()
         _run_active_recovery_setup_script_for_snapshot(cur_phase='recovery')
+        _apply_mprops_fn = globals().get('apply_machine_properties')
+        if callable(_apply_mprops_fn):
+            _apply_mprops_fn()
         _snap_cpu = monitor.Machine['sysbus.cpu'] if getattr(monitor, 'Machine', None) is not None else None
         if _snap_cpu is not None:
             _snap_cpu.IsHalted = False
