@@ -36171,6 +36171,22 @@ else:
         0.0, _script_ready_epoch_s - _SCRIPT_IMPORT_STARTED_EPOCH_S
     )
 
+def _reset_machine_for_calibration_phase():
+    """Reset the machine and restore the phase-1 baseline for calibration."""
+    if update_sequence_enabled:
+        restore_phase1_baseline()
+    else:
+        _begin_tree_fn = globals().get('_begin_boot_tree')
+        if callable(_begin_tree_fn):
+            _begin_tree_fn()
+        _reset_trial_boot_history('power_on')
+        _machine_reset()
+        reload_images()
+        apply_pre_boot_state()
+        if _hash_bypass_active:
+            apply_hash_bypass()
+
+
 def _execute_main_dispatch():
     global progress_stall_timeout_s
     if calibration_mode:
@@ -36192,18 +36208,7 @@ def _execute_main_dispatch():
             calibration_trace_target = _calibration_trace_target()
             cpu_ref = monitor.Machine['sysbus.cpu']
             disarm_fault()
-            if update_sequence_enabled:
-                restore_phase1_baseline()
-            else:
-                _begin_tree_fn = globals().get('_begin_boot_tree')
-                if callable(_begin_tree_fn):
-                    _begin_tree_fn()
-                _reset_trial_boot_history('power_on')
-                _machine_reset()
-                reload_images()
-                apply_pre_boot_state()
-                if _hash_bypass_active:
-                    apply_hash_bypass()
+            _reset_machine_for_calibration_phase()
             # Force per-program diff for calibration so the count matches sweep.
             # NOTE: Write/erase trace is NOT enabled in phase 1 (coarse detection).
             # It's enabled in phase 2 only if trace replay is needed. The write
@@ -36213,6 +36218,7 @@ def _execute_main_dispatch():
             bounded_calibration = bool(
                 calibration_stop_address or calibration_stop_on_success
             )
+            phase1_fine_trace_enabled = False
             if (
                 backend['kind'] in ('mram', 'slow')
                 and calibration_trace_target is not None
@@ -36222,8 +36228,10 @@ def _execute_main_dispatch():
                 # cheaply.  Keeping this active also covers successful boots that
                 # do not require the optional fine rerun.
                 _enable_fine_trace(calibration_trace_target)
+                phase1_fine_trace_enabled = True
             elif bounded_calibration and backend['kind'] == 'fast':
                 _enable_fine_trace(backend['data'])
+                phase1_fine_trace_enabled = True
             elif (
                 (fault_types_mode in ('erase', 'both') or include_erase_fault_points)
                 and hasattr(backend['data'], 'EraseTraceEnabled')
@@ -36300,8 +36308,17 @@ def _execute_main_dispatch():
                 or (heuristic_trace_required and backend['kind'] == 'fast')
                 or calibration_trace_required
             )
-            if (not bounded_calibration) and _calibration_phase2_trace_allowed(
-                    phase1_reason, trace_capable, semantic_trace_required):
+            phase1_already_fine = (
+                phase1_fine_trace_enabled
+                and coarse_slice_s <= float(calibration_time_slice)
+            )
+            if (
+                (not bounded_calibration)
+                and (not phase1_already_fine)
+                and _calibration_phase2_trace_allowed(
+                    phase1_reason, trace_capable, semantic_trace_required
+                )
+            ):
                 # Phase 2: Reset and re-run with fine slices, bounded by phase 1 time.
                 fine_margin_s = max(1.0, phase1_emulated_s * 0.2)
                 fine_budget_s = phase1_emulated_s + fine_margin_s
@@ -36318,15 +36335,7 @@ def _execute_main_dispatch():
                 )
                 _cal_boot_ctx = _start_boot_timing_context(started_t=_cal_phase1_end_t)
                 _cal_boot_ctx['calibration_phase1_wall_s'] = _cal_phase1_wall_s
-                _begin_tree_fn = globals().get('_begin_boot_tree')
-                if callable(_begin_tree_fn):
-                    _begin_tree_fn()
-                _reset_trial_boot_history('power_on')
-                _machine_reset()
-                reload_images()
-                apply_pre_boot_state()
-                if _hash_bypass_active:
-                    apply_hash_bypass()
+                _reset_machine_for_calibration_phase()
                 reset_nvmc_for_sweep()
                 _prepare_calibration_stop()
                 if trace_capable:
