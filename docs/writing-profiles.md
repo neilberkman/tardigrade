@@ -5840,8 +5840,43 @@ either the digest or key check. A valid cache bypasses calibration. The
 audit still runs its configured control and fault points.
 
 A calibration cache can determine which fault points run, so an existing cache
-is trusted input. Loading one requires either a SHA-256 obtained through a
-trusted channel:
+is trusted input. When `audit_bootloader.py` saves a cache, it writes a
+`<cache>.hmac` companion signed with a per-user private HMAC key resolved in
+this order:
+
+1. `TARDIGRADE_CALIBRATION_HMAC_KEY_FILE` (explicit key file path),
+2. `$XDG_STATE_HOME/tardigrade/calibration_hmac.key`,
+3. `~/.local/state/tardigrade/calibration_hmac.key`.
+
+Subsequent runs under the same key authenticate and reuse the cache
+automatically without extra flags. When running consecutive disposable
+containers (`docker run --rm -e HOME=/tmp -v <out>:/out ...`) that share an
+output directory, mount a private host state directory **outside** the shared
+output directory and point `TARDIGRADE_CALIBRATION_HMAC_KEY_FILE` at it so the
+key persists across containers without ever being written into `<out>`:
+
+```bash
+docker run --rm \
+    -e HOME=/tmp \
+    -e TARDIGRADE_CALIBRATION_HMAC_KEY_FILE=/state/calibration_hmac.key \
+    -v /path/to/private-state:/state \
+    -v /path/to/out:/out \
+    tardigrade audit \
+    --profile profiles/mcuboot_head_upgrade.yaml \
+    --reuse-calibration /out/cal_cache.json
+```
+
+If disposable containers cannot persist an external key directory and no
+`--reuse-calibration-sha256` pin is requested, pass
+`--recalibrate-on-unauthenticated-cache` to treat an unauthenticated existing
+cache as a cache miss: Tardigrade warns on `stderr`, discards the unverified
+cache file and its `.hmac` companion (never trusting unverified contents), runs
+a fresh calibration, and writes a freshly signed cache. Pinned
+`--reuse-calibration-sha256` runs always fail closed even if
+`--recalibrate-on-unauthenticated-cache` is also set.
+
+Alternatively, loading a cache across a trust boundary can pin a SHA-256
+obtained through a trusted channel:
 
 ```bash
 python3 scripts/audit_bootloader.py \

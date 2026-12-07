@@ -255,3 +255,259 @@ def test_local_hmac_calibration_cache_reuses_safely_and_rejects_tampering(
             tmp_path / "work4",
             hmac_key=hmac_key,
         )
+
+
+def test_disposable_containers_reuse_cache_with_external_hmac_key_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 169 AT1: consecutive containers with ephemeral HOME reuse cache via external key mount."""
+    from calibration_cache import (
+        get_local_calibration_hmac_key,
+        load_calibration,
+        save_calibration,
+    )
+    from renode_runner import CalibrationResult
+
+    shared_out = tmp_path / "out"
+    private_state = tmp_path / "state"
+    home_container_1 = tmp_path / "container1_home"
+    home_container_2 = tmp_path / "container2_home"
+    shared_out.mkdir()
+    home_container_1.mkdir()
+    home_container_2.mkdir()
+
+    key_file = private_state / "calibration_hmac.key"
+    cache_path = shared_out / "calibration-cache.json"
+    cal = CalibrationResult(
+        total_writes=24,
+        total_erases=3,
+        trace_file=None,
+        erase_trace_file=None,
+        trace_file_bin=None,
+        erase_trace_file_bin=None,
+        calibration_exec_hash="b" * 64,
+        calibration_matched_image="staging",
+        calibration_boot_outcome="success",
+        stop_reason="vtor_captured",
+        emulated_s=0.08,
+        elapsed_s=0.5,
+        pc="0x10000020",
+    )
+
+    # Container 1: ephemeral HOME + mounted external key path outside /out.
+    monkeypatch.setenv("HOME", str(home_container_1))
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.setenv("TARDIGRADE_CALIBRATION_HMAC_KEY_FILE", str(key_file))
+    key1 = get_local_calibration_hmac_key(create=True)
+    assert key1 is not None
+    save_calibration(str(cache_path), cal, "container-cache-key", hmac_key=key1)
+
+    # Verify the key lives under /state and NO key file was written inside /out.
+    assert key_file.is_file()
+    out_files = {p.name for p in shared_out.rglob("*") if p.is_file()}
+    assert out_files == {"calibration-cache.json", "calibration-cache.json.hmac"}
+
+    # Container 2: fresh ephemeral HOME, same /state mount -> loads cleanly.
+    monkeypatch.setenv("HOME", str(home_container_2))
+    key2 = get_local_calibration_hmac_key(create=False)
+    assert key2 == key1
+    loaded = load_calibration(
+        str(cache_path),
+        "container-cache-key",
+        tmp_path / "work_c2",
+        hmac_key=key2,
+    )
+    assert loaded is not None
+    assert loaded.total_writes == 24
+    assert loaded.total_erases == 3
+
+
+def test_recalibrate_on_unauthenticated_cache_warns_recalibrates_and_resigns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Item 169 AT2 & AT3: opt-in recalibrates safely on missing/wrong key; pinned SHA-256 stays fail-closed."""
+    import audit_bootloader
+    from calibration_cache import (
+        get_local_calibration_hmac_key,
+        load_calibration,
+        save_calibration,
+    )
+    from profile_loader import load_profile
+    from renode_runner import CalibrationResult
+
+    home_a = tmp_path / "home_a"
+    home_b = tmp_path / "home_b"
+    home_a.mkdir()
+    home_b.mkdir()
+    cache_path = tmp_path / "shared_out" / "cal_cache.json"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    # Create a minimal profile so _load_calibration_cache computes a real cache key.
+    elf = tmp_path / "bl.elf"
+    img = tmp_path / "app.bin"
+    elf.write_bytes(b"\x7fELF" + b"\x00" * 60)
+    img.write_bytes(b"\x11\x22\x33\x44" * 16)
+    prof_path = tmp_path / "profile.yaml"
+    prof_path.write_text(
+        f"""
+schema_version: 1
+name: cal_recal_test
+description: test
+platform: platforms/cortex_m4_flash_fast.repl
+bootloader:
+  elf: {elf}
+  entry: 0x10000000
+memory:
+  sram: {{ start: 0x20000000, end: 0x20020000 }}
+  write_granularity: 4
+  slots:
+    exec: {{ base: 0x10000000, size: 0x1000 }}
+    staging: {{ base: 0x10001000, size: 0x1000 }}
+images:
+  staging: {img}
+success_criteria:
+  vtor_in_slot: exec
+expect:
+  should_find_issues: false
+""",
+        encoding="utf-8",
+    )
+    profile = load_profile(prof_path)
+    old_cal = CalibrationResult(
+        total_writes=999,
+        total_erases=9,
+        trace_file=None,
+        erase_trace_file=None,
+        trace_file_bin=None,
+        erase_trace_file_bin=None,
+        calibration_exec_hash="c" * 64,
+        calibration_matched_image="staging",
+        calibration_boot_outcome="success",
+        stop_reason="vtor_captured",
+        emulated_s=0.1,
+        elapsed_s=0.6,
+        pc="0x10000010",
+    )
+
+    # Container 1 (HOME A): save calibration signed with ephemeral key A.
+    out_report = tmp_path / "report.json"
+    monkeypatch.delenv("TARDIGRADE_CALIBRATION_HMAC_KEY_FILE", raising=False)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(home_a))
+    args_a = audit_bootloader.parse_args([
+        "--profile", str(prof_path),
+        "--output", str(out_report),
+        "--reuse-calibration", str(cache_path),
+    ])
+    key_str, miss_first = audit_bootloader._load_calibration_cache(
+        args_a, profile, REPO_ROOT, "renode-test", [], work_dir,
+    )
+    assert miss_first is None
+    key_a = get_local_calibration_hmac_key(create=True)
+    assert key_a is not None
+    save_calibration(str(cache_path), old_cal, key_str, hmac_key=key_a)
+    assert cache_path.is_file()
+    assert Path(str(cache_path) + ".hmac").is_file()
+
+    # Container 2 (fresh HOME B, without key A):
+    monkeypatch.setenv("HOME", str(home_b))
+    # (a) Default mode still refuses the unauthenticated cache.
+    args_default = audit_bootloader.parse_args([
+        "--profile", str(prof_path),
+        "--output", str(out_report),
+        "--reuse-calibration", str(cache_path),
+    ])
+    with pytest.raises(ValueError, match="refusing unsigned"):
+        audit_bootloader._load_calibration_cache(
+            args_default, profile, REPO_ROOT, "renode-test", [], work_dir,
+        )
+
+    # (b) With --recalibrate-on-unauthenticated-cache: warns, discards old cache,
+    # returns None so audit runs a fresh calibration, and fresh save re-signs under key B.
+    args_recal = audit_bootloader.parse_args([
+        "--profile", str(prof_path),
+        "--output", str(out_report),
+        "--reuse-calibration", str(cache_path),
+        "--recalibrate-on-unauthenticated-cache",
+    ])
+    assert args_recal.recalibrate_on_unauthenticated_cache is True
+    capsys.readouterr()
+    recal_key, loaded = audit_bootloader._load_calibration_cache(
+        args_recal, profile, REPO_ROOT, "renode-test", [], work_dir,
+    )
+    stderr_text = capsys.readouterr().err
+    assert recal_key == key_str
+    assert loaded is None
+    assert "WARNING: discarding unauthenticated calibration cache" in stderr_text
+    assert not cache_path.exists()
+    assert not Path(str(cache_path) + ".hmac").exists()
+
+    # Simulate fresh calibration completing and saving under container 2's key B.
+    fresh_cal = CalibrationResult(
+        total_writes=42,
+        total_erases=2,
+        trace_file=None,
+        erase_trace_file=None,
+        trace_file_bin=None,
+        erase_trace_file_bin=None,
+        calibration_exec_hash="d" * 64,
+        calibration_matched_image="staging",
+        calibration_boot_outcome="success",
+        stop_reason="vtor_captured",
+        emulated_s=0.05,
+        elapsed_s=0.4,
+        pc="0x10000010",
+    )
+    key_b = get_local_calibration_hmac_key(create=True)
+    assert key_b is not None and key_b != key_a
+    save_calibration(str(cache_path), fresh_cal, recal_key, hmac_key=key_b)
+
+    # Subsequent load under HOME B now hits the freshly signed cache cleanly.
+    _, reloaded = audit_bootloader._load_calibration_cache(
+        args_recal, profile, REPO_ROOT, "renode-test", [], work_dir,
+    )
+    assert reloaded is not None
+    assert reloaded.total_writes == 42
+
+    # Also verify a cache signed under a DIFFERENT existing key (HMAC mismatch)
+    # discards and recalibrates cleanly when --recalibrate-on-unauthenticated-cache is set.
+    save_calibration(str(cache_path), old_cal, recal_key, hmac_key=key_a)
+    capsys.readouterr()
+    _, mismatch_miss = audit_bootloader._load_calibration_cache(
+        args_recal, profile, REPO_ROOT, "renode-test", [], work_dir,
+    )
+    mismatch_err = capsys.readouterr().err
+    assert mismatch_miss is None
+    assert "HMAC mismatch" in mismatch_err
+    assert not cache_path.exists()
+    # Restore fresh cache under key B for AT3 check.
+    save_calibration(str(cache_path), fresh_cal, recal_key, hmac_key=key_b)
+
+    # (c) AT3: Pinned --reuse-calibration-sha256 STILL fails closed even when
+    # recalibrate_on_unauthenticated=True is requested.
+    wrong_sha = "0" * 64
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_calibration(
+            str(cache_path),
+            recal_key,
+            work_dir,
+            expected_sha256=wrong_sha,
+            recalibrate_on_unauthenticated=True,
+        )
+    # Pinned failure must NOT delete the cache file either.
+    assert cache_path.is_file()
+
+    # Also verify CLI flag validation rejects --recalibrate-on-unauthenticated-cache without --reuse-calibration.
+    with pytest.raises(SystemExit):
+        audit_bootloader.parse_args([
+            "--profile", str(prof_path),
+            "--output", str(out_report),
+            "--recalibrate-on-unauthenticated-cache",
+        ])
+
+    # Docs mention both TARDIGRADE_CALIBRATION_HMAC_KEY_FILE and --recalibrate-on-unauthenticated-cache.
+    for doc_rel in ("docs/writing-profiles.md", "docs/performance-tuning.md"):
+        doc_text = (REPO_ROOT / doc_rel).read_text(encoding="utf-8")
+        assert "TARDIGRADE_CALIBRATION_HMAC_KEY_FILE" in doc_text
+        assert "--recalibrate-on-unauthenticated-cache" in doc_text
