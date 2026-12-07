@@ -387,6 +387,8 @@ class StimulusAPI:
         default_tick_counter=None,
         default_scheduler_gate=None,
         reset_generation_provider=None,
+        time_provider=None,
+        default_response_timeout_s=None,
     ):
         self._resolve_peripheral = peripheral_resolver
         self._install_hook = hook_installer
@@ -397,6 +399,12 @@ class StimulusAPI:
         self._default_tick_counter = default_tick_counter
         self._default_scheduler_gate = default_scheduler_gate
         self._reset_generation = reset_generation_provider
+        self._time_provider = time_provider
+        self._default_response_timeout_s = (
+            self._validate_response_timeout(default_response_timeout_s)
+            if default_response_timeout_s is not None
+            else None
+        )
         self._queued = []
         self._events = []
         self._hooks = {}
@@ -423,6 +431,38 @@ class StimulusAPI:
         self._uart_sessions = {}
         self._exchanges = []
         self._next_exchange_id = 1
+
+    @staticmethod
+    def _validate_response_timeout(value):
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise StimulusError("response_timeout_s must be a positive number")
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            raise StimulusError("response_timeout_s must be a positive number")
+        if parsed <= 0.0 or parsed != parsed or parsed == float("inf"):
+            raise StimulusError("response_timeout_s must be a positive finite number")
+        return parsed
+
+    def _current_time_s(self):
+        provider = self._time_provider
+        if provider is None or not callable(provider):
+            return None
+        try:
+            val = provider()
+            return None if val is None else float(val)
+        except Exception:
+            return None
+
+    def set_time_provider(self, provider):
+        """Register or replace the emulated-time provider (callable returning seconds)."""
+        if provider is not None and not callable(provider):
+            raise StimulusError("time_provider must be callable or None")
+        previous = self._time_provider
+        self._time_provider = provider
+        return previous
 
     def set_completion_observer(self, callback):
         """Register an internal observer invoked when a boot's stimulus completes."""
@@ -601,6 +641,8 @@ class StimulusAPI:
         scheduler_running_value=None,
         require_previous_reset_kind=None,
         handoff=None,
+        response_timeout_s=None,
+        skip_empty=False,
     ):
         self._enter_timing()
         try:
@@ -619,6 +661,8 @@ class StimulusAPI:
                 scheduler_running_value=scheduler_running_value,
                 require_previous_reset_kind=require_previous_reset_kind,
                 handoff=handoff,
+                response_timeout_s=response_timeout_s,
+                skip_empty=skip_empty,
             )
         finally:
             self._exit_timing()
@@ -639,6 +683,8 @@ class StimulusAPI:
         scheduler_running_value=None,
         require_previous_reset_kind=None,
         handoff=None,
+        response_timeout_s=None,
+        skip_empty=False,
     ):
         target_boot = self.boot_index if boot_index is None else int(boot_index)
         if target_boot < 0:
@@ -675,6 +721,7 @@ class StimulusAPI:
             not_before_tick = int(not_before_tick)
             if counter is None:
                 raise StimulusError("not_before_tick requires a tick_counter")
+        validated_timeout = self._validate_response_timeout(response_timeout_s)
         frame_id = self._next_id
         self._next_id += 1
         item = {
@@ -694,8 +741,14 @@ class StimulusAPI:
             "line_idle": line_idle,
             "label": str(label) if label is not None else None,
             "delivered": False,
+            "delivered_at_s": None,
             "response_matched": False,
             "response_rejected": False,
+            "response_timed_out": False,
+            "response_skipped": False,
+            "response_timeout_s": validated_timeout,
+            "timeout_at_s": None,
+            "skip_empty": bool(skip_empty),
             "require_previous_reset_kind": required_reset,
             "handoff": normalized_handoff,
         }
@@ -784,6 +837,8 @@ class StimulusAPI:
         require_previous_reset_kind=None,
         line_idle=None,
         on_response=None,
+        response_timeout_s=None,
+        skip_empty=False,
     ):
         """Queue a declarative sequential request/response UART exchange.
 
@@ -851,6 +906,8 @@ class StimulusAPI:
                 step_quiet_gap = quiet_gap
                 step_not_before = not_before_tick if idx == 0 else None
                 step_handoff = None if idx == 0 else handoff
+                step_timeout_s = response_timeout_s
+                step_skip_empty = skip_empty
                 step_matcher = (
                     per_step_matchers[idx]
                     if per_step_matchers is not None
@@ -878,6 +935,10 @@ class StimulusAPI:
                         step_not_before = step["not_before_tick"]
                     if "handoff" in step:
                         step_handoff = step["handoff"]
+                    if "response_timeout_s" in step:
+                        step_timeout_s = step["response_timeout_s"]
+                    if "skip_empty" in step:
+                        step_skip_empty = bool(step["skip_empty"])
                 elif (
                     isinstance(step, tuple)
                     and len(step) == 2
@@ -906,6 +967,8 @@ class StimulusAPI:
                     scheduler_running_value=scheduler_running_value,
                     require_previous_reset_kind=require_previous_reset_kind,
                     handoff=step_handoff,
+                    response_timeout_s=step_timeout_s,
+                    skip_empty=step_skip_empty,
                 )
                 frame_ids.append(fid)
         finally:
@@ -946,7 +1009,7 @@ class StimulusAPI:
 
     @staticmethod
     def _item_complete(item):
-        if item.get("cancelled"):
+        if item.get("cancelled") or item.get("response_skipped"):
             return True
         if not item.get("delivered"):
             return False
@@ -955,7 +1018,119 @@ class StimulusAPI:
             predicate is None
             or bool(item.get("response_matched"))
             or bool(item.get("response_rejected"))
+            or bool(item.get("response_timed_out"))
         )
+
+    def _cancel_dependent_handoff_items(self, item, reason):
+        seen = False
+        for candidate in self._queued:
+            if candidate is item:
+                seen = True
+                continue
+            if not seen:
+                continue
+            if candidate.get("boot_index") != item.get("boot_index"):
+                continue
+            if candidate.get("idle_symbol") != item.get("idle_symbol"):
+                continue
+            if candidate.get("handoff") != "response":
+                break
+            self._cancel_item(candidate, reason)
+
+    def expire_overdue_responses(
+        self,
+        now_s,
+        default_timeout_s=None,
+        criteria_held_since_s=None,
+        boot_index=None,
+        force=False,
+    ):
+        """Expire response-matched frames past their deadline and cancel dependent handoffs."""
+        self._enter_timing()
+        try:
+            now_val = float(now_s)
+            target_boot = self.boot_index if boot_index is None else int(boot_index)
+            expired_ids = []
+            for item in self._queued:
+                if int(item.get("boot_index", 0)) != target_boot:
+                    continue
+                if self._item_complete(item):
+                    continue
+                if item.get("delivered") and item.get("response_predicate") is not None:
+                    eff_timeout = item.get("response_timeout_s")
+                    if eff_timeout is None:
+                        eff_timeout = self._default_response_timeout_s
+                    if eff_timeout is None and default_timeout_s is not None:
+                        eff_timeout = float(default_timeout_s)
+                    if eff_timeout is None and not force:
+                        continue
+                    delivered_at = item.get("delivered_at_s")
+                    if delivered_at is None:
+                        delivered_at = now_val
+                        item["delivered_at_s"] = delivered_at
+                    elif now_val < float(delivered_at):
+                        delivered_at = now_val
+                        item["delivered_at_s"] = delivered_at
+                    elapsed = max(0.0, now_val - float(delivered_at))
+                    if not force and (elapsed + 1e-9) < float(eff_timeout):
+                        continue
+                    item["response_timed_out"] = True
+                    item["timeout_at_s"] = now_val
+                    frame_id = int(item["id"])
+                    expired_ids.append(frame_id)
+                    self._events.append(
+                        {
+                            "id": frame_id,
+                            "label": item.get("label"),
+                            "status": "response_timeout",
+                            "boot_index": target_boot,
+                            "idle_symbol": item.get("idle_symbol"),
+                            "timeout_s": round(float(eff_timeout or 0.0), 6),
+                            "delivered_at_s": round(float(delivered_at), 6),
+                            "timed_out_at_s": round(now_val, 6),
+                            "elapsed_s": round(elapsed, 6),
+                        }
+                    )
+                    self._cancel_dependent_handoff_items(item, "response timeout")
+                elif (
+                    not item.get("delivered")
+                    and not force
+                    and criteria_held_since_s is not None
+                ):
+                    eff_timeout = item.get("response_timeout_s")
+                    if eff_timeout is None:
+                        eff_timeout = self._default_response_timeout_s
+                    if eff_timeout is None and default_timeout_s is not None:
+                        eff_timeout = float(default_timeout_s)
+                    if eff_timeout is None and not force:
+                        continue
+                    elapsed_held = max(0.0, now_val - float(criteria_held_since_s))
+                    if not force and (elapsed_held + 1e-9) < float(eff_timeout):
+                        continue
+                    item["response_timed_out"] = True
+                    item["timeout_at_s"] = now_val
+                    item["cancelled"] = True
+                    frame_id = int(item["id"])
+                    expired_ids.append(frame_id)
+                    self._events.append(
+                        {
+                            "id": frame_id,
+                            "label": item.get("label"),
+                            "status": "response_timeout",
+                            "boot_index": target_boot,
+                            "idle_symbol": item.get("idle_symbol"),
+                            "reason": "undelivered after success criteria held",
+                            "timeout_s": round(float(eff_timeout or 0.0), 6),
+                            "timed_out_at_s": round(now_val, 6),
+                            "elapsed_s": round(elapsed_held, 6),
+                        }
+                    )
+                    self._cancel_dependent_handoff_items(item, "response timeout")
+            if expired_ids:
+                self._refresh_idle_hooks()
+            return expired_ids
+        finally:
+            self._exit_timing()
 
     def _cancel_item(self, item, reason):
         if item.get("delivered") or item.get("cancelled"):
@@ -1201,7 +1376,53 @@ class StimulusAPI:
             else self._resolve_peripheral(raw_peripheral)
         )
         source = item["frame"]
-        frame = _frame_bytes(source() if callable(source) else source)
+        if callable(source):
+            produced = source()
+            if produced is None:
+                item["delivered"] = True
+                item["response_skipped"] = True
+                self._events.append(
+                    {
+                        "id": int(item["id"]),
+                        "label": item.get("label"),
+                        "status": "skipped",
+                        "boot_index": int(item["boot_index"]),
+                        "idle_symbol": item.get("idle_symbol"),
+                        "reason": "callable returned None",
+                    }
+                )
+                return
+            frame = _frame_bytes(produced)
+            if item.get("skip_empty") and len(frame) == 0:
+                item["delivered"] = True
+                item["response_skipped"] = True
+                self._events.append(
+                    {
+                        "id": int(item["id"]),
+                        "label": item.get("label"),
+                        "status": "skipped",
+                        "boot_index": int(item["boot_index"]),
+                        "idle_symbol": item.get("idle_symbol"),
+                        "reason": "empty frame skipped",
+                    }
+                )
+                return
+        else:
+            frame = _frame_bytes(source)
+            if item.get("skip_empty") and len(frame) == 0:
+                item["delivered"] = True
+                item["response_skipped"] = True
+                self._events.append(
+                    {
+                        "id": int(item["id"]),
+                        "label": item.get("label"),
+                        "status": "skipped",
+                        "boot_index": int(item["boot_index"]),
+                        "idle_symbol": item.get("idle_symbol"),
+                        "reason": "empty frame skipped",
+                    }
+                )
+                return
         if peripheral is None:
             raise StimulusError("stimulus peripheral was not found")
         writer = None
@@ -1240,6 +1461,7 @@ class StimulusAPI:
         if handoff is not None:
             event["handoff"] = str(handoff)
         item["delivered"] = True
+        item["delivered_at_s"] = self._current_time_s()
         event_index = len(self._events)
         self._events.append(event)
         try:
@@ -1305,6 +1527,9 @@ class StimulusAPI:
                 item.get("boot_index") != current_boot
                 or not item["delivered"]
                 or item["response_matched"]
+                or item.get("response_rejected")
+                or item.get("response_timed_out")
+                or item.get("response_skipped")
                 or predicate is None
             ):
                 continue
@@ -1475,12 +1700,28 @@ class StimulusAPI:
         completed = 0
         pending = 0
         rejected = 0
+        timed_out = 0
         cancelled = 0
+        skipped = 0
         errors = []
         for item in boot_items:
             if item.get("delivered"):
                 delivered += 1
-            if item.get("cancelled"):
+            if item.get("response_skipped"):
+                skipped += 1
+                completed += 1
+            elif item.get("response_timed_out"):
+                timed_out += 1
+                errors.append(
+                    {
+                        "id": int(item["id"]),
+                        "label": item.get("label"),
+                        "kind": "response_timeout",
+                        "timeout_s": item.get("response_timeout_s"),
+                        "timed_out_at_s": item.get("timeout_at_s"),
+                    }
+                )
+            elif item.get("cancelled"):
                 cancelled += 1
                 cancel_reason = "cancelled"
                 for ev in self._events:
@@ -1530,13 +1771,18 @@ class StimulusAPI:
             fids = list(ex.get("frame_ids") or ())
             ex_completed = 0
             ex_rejected = 0
+            ex_timed_out = 0
             ex_cancelled = 0
             ex_pending = 0
             for fid in fids:
                 it = by_id.get(int(fid))
                 if it is None:
                     continue
-                if it.get("cancelled"):
+                if it.get("response_skipped"):
+                    ex_completed += 1
+                elif it.get("response_timed_out"):
+                    ex_timed_out += 1
+                elif it.get("cancelled"):
                     ex_cancelled += 1
                 elif it.get("response_rejected"):
                     ex_rejected += 1
@@ -1546,6 +1792,8 @@ class StimulusAPI:
                     ex_pending += 1
             if ex_rejected > 0:
                 ex_status = "rejected"
+            elif ex_timed_out > 0:
+                ex_status = "response_timeout"
             elif ex_cancelled > 0:
                 ex_status = "cancelled"
             elif ex_pending > 0:
@@ -1561,6 +1809,7 @@ class StimulusAPI:
                     "completed_steps": int(ex_completed),
                     "pending_steps": int(ex_pending),
                     "rejected_steps": int(ex_rejected),
+                    "timed_out_steps": int(ex_timed_out),
                     "cancelled_steps": int(ex_cancelled),
                     "status": ex_status,
                 }
@@ -1569,10 +1818,15 @@ class StimulusAPI:
             session.summary() for session in self._uart_sessions.values()
         ]
         all_completed = bool(
-            expected > 0 and pending == 0 and rejected == 0 and cancelled == 0
+            expected > 0
+            and pending == 0
+            and rejected == 0
+            and timed_out == 0
+            and cancelled == 0
         )
         failed = bool(
-            expected > 0 and (pending > 0 or rejected > 0 or cancelled > 0)
+            expected > 0
+            and (pending > 0 or rejected > 0 or timed_out > 0 or cancelled > 0)
         )
         return {
             "boot_index": int(target_boot),
@@ -1582,7 +1836,9 @@ class StimulusAPI:
             "completed": int(completed),
             "pending": int(pending),
             "rejected": int(rejected),
+            "timed_out": int(timed_out),
             "cancelled": int(cancelled),
+            "skipped": int(skipped),
             "all_completed": all_completed,
             "failed": failed,
             "errors": errors,
@@ -1602,7 +1858,9 @@ class StimulusAPI:
             total_completed = 0
             total_pending = 0
             total_rejected = 0
+            total_timed_out = 0
             total_cancelled = 0
+            total_skipped = 0
             all_errors = []
             all_exchanges = []
             for b_idx in boot_indices:
@@ -1613,7 +1871,9 @@ class StimulusAPI:
                 total_completed += st["completed"]
                 total_pending += st["pending"]
                 total_rejected += st["rejected"]
+                total_timed_out += st["timed_out"]
                 total_cancelled += st["cancelled"]
+                total_skipped += st["skipped"]
                 for err in st["errors"]:
                     e_copy = dict(err)
                     e_copy["boot_index"] = int(b_idx)
@@ -1633,11 +1893,14 @@ class StimulusAPI:
                 "completed": int(total_completed),
                 "pending": int(total_pending),
                 "rejected": int(total_rejected),
+                "timed_out": int(total_timed_out),
                 "cancelled": int(total_cancelled),
+                "skipped": int(total_skipped),
                 "all_completed": bool(
                     total_expected > 0
                     and total_pending == 0
                     and total_rejected == 0
+                    and total_timed_out == 0
                     and total_cancelled == 0
                 ),
                 "failed": bool(
@@ -1645,6 +1908,7 @@ class StimulusAPI:
                     and (
                         total_pending > 0
                         or total_rejected > 0
+                        or total_timed_out > 0
                         or total_cancelled > 0
                     )
                 ),

@@ -7976,7 +7976,7 @@ def _parse_stimulus_early_stop(raw: Any) -> Dict[str, Any]:
         raise ProfileError(
             "fault_sweep.stimulus_early_stop: expected boolean, string, or mapping"
         )
-    allowed = {"mode", "settle_s"}
+    allowed = {"mode", "settle_s", "response_timeout_s"}
     unknown = set(raw.keys()) - allowed
     if unknown:
         raise ProfileError(
@@ -8011,7 +8011,20 @@ def _parse_stimulus_early_stop(raw: Any) -> Dict[str, Any]:
         raise ProfileError(
             "fault_sweep.stimulus_early_stop.settle_s: expected non-negative finite number"
         )
-    return {"mode": mode, "settle_s": float(settle_raw)}
+    parsed: Dict[str, Any] = {"mode": mode, "settle_s": float(settle_raw)}
+    if "response_timeout_s" in raw and raw["response_timeout_s"] is not None:
+        timeout_raw = raw["response_timeout_s"]
+        if (
+            isinstance(timeout_raw, bool)
+            or not isinstance(timeout_raw, (int, float))
+            or not math.isfinite(float(timeout_raw))
+            or float(timeout_raw) <= 0.0
+        ):
+            raise ProfileError(
+                "fault_sweep.stimulus_early_stop.response_timeout_s: expected positive finite number"
+            )
+        parsed["response_timeout_s"] = float(timeout_raw)
+    return parsed
 
 
 def _parse_fault_sweep(
