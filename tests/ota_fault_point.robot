@@ -460,4 +460,5 @@ Run Runtime Fault Point
 *** Test Cases ***
 Run OTA Fault Point
     [Timeout]    ${TEST_TIMEOUT}
+    Run Keyword And Ignore Error    Set Crash On Abort    False
     Run Runtime Fault Point

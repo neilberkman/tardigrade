@@ -232,8 +232,16 @@ def test_runtime_erased_vector_and_real_lockup_classify_identically():
         }
         vectors = {
             0x10000000: 0x20002000,
-            0x10000004: 0x10000041,
-            0x1000000C: 0xFFFFFFFF if mode == "erased_hf" else 0x10000061,
+            0x10000004: (
+                0xFFFFFFFF
+                if mode == "exc_return_zero_progress_erased"
+                else 0x10000041
+            ),
+            0x1000000C: (
+                0xFFFFFFFF
+                if mode in ("erased_hf", "exc_return_zero_progress_erased")
+                else 0x10000061
+            ),
             0x10000014: 0x10000061,
             0x10000018: 0xFFFFFFFF if mode == "erased_hf" else 0x10000061,
         }
@@ -316,7 +324,7 @@ def test_runtime_erased_vector_and_real_lockup_classify_identically():
                 state["pc"] = 0xEFFFFFFE
                 state["ipsr"] = 3
                 cpu.IsLockedUp = True
-            elif mode == "exc_return_zero_progress":
+            elif mode in ("exc_return_zero_progress", "exc_return_zero_progress_erased"):
                 state["pc"] = 0xFFFFFFFE
                 state["ipsr"] = 3
 
@@ -453,14 +461,30 @@ def test_runtime_erased_vector_and_real_lockup_classify_identically():
     assert sig_boot["recovery_execution"]["erased_vector_lockup"] is True
     assert cpu_boot.IsHalted is True
 
+    # Item 144 Acceptance Test 3: PC >= 0xFFFFFFF0 with zero instructions while
+    # reset and HardFault vectors are valid non-erased addresses must classify
+    # as cpu_lockup, NOT lockup_erased_vector.
     st_loop, out_loop, class_loop, sig_loop, _, _ = _run_scenario(
         "exc_return_zero_progress"
     )
-    assert st_loop["reason"] == "lockup_erased_vector"
+    assert st_loop["reason"] == "cpu_lockup"
     assert out_loop == out_real == "hard_fault"
     assert class_loop == class_real == "unrecoverable"
     assert sig_loop["recovery_execution"]["lockup_observed"] is True
-    assert sig_loop["recovery_execution"]["erased_vector_lockup"] is True
+    assert sig_loop["recovery_execution"]["lockup_kind"] == "cpu_lockup"
+    assert sig_loop["recovery_execution"].get("erased_vector_lockup") is None
+
+    # Paired positive: when VTOR reset/HardFault vectors ARE erased (0xFFFFFFFF),
+    # PC >= 0xFFFFFFF0 with zero instructions classifies as lockup_erased_vector.
+    st_loop_erased, out_le, class_le, sig_le, _, _ = _run_scenario(
+        "exc_return_zero_progress_erased"
+    )
+    assert st_loop_erased["reason"] == "lockup_erased_vector"
+    assert out_le == "hard_fault"
+    assert class_le == "unrecoverable"
+    assert sig_le["recovery_execution"]["lockup_observed"] is True
+    assert sig_le["recovery_execution"]["lockup_kind"] == "lockup_erased_vector"
+    assert sig_le["recovery_execution"]["erased_vector_lockup"] is True
 
     for mode in ("initial_erased_vector", "initial_lockup"):
         status, outcome, fault_class, signals, _, _ = _run_scenario(mode)
@@ -490,3 +514,311 @@ def test_erased_vector_fixture_loads_and_targets_erased_reset_and_hardfault():
     assert 'udf #0' in src
     assert (FIXTURE / "erased_vector.elf").stat().st_size < 64 * 1024
     assert (FIXTURE / "erased_vector.bin").stat().st_size < 8192
+
+
+def test_unmapped_fetch_abort_classifies_as_no_boot_not_infra_error():
+    """Item 144 Acceptance Test 1: unmapped instruction fetch at 0x60000001 classifies as
+    no_boot / unmapped_fetch (a firmware finding), never infra_error."""
+    import time as _time
+
+    state = {"pc": 0x60000001, "vtor": 0x10000000, "insns": 4, "ipsr": 0}
+    vectors = {
+        0x10000000: 0x20002000,
+        0x10000004: 0x60000001,
+        0x1000000C: 0x10000061,
+    }
+
+    class _FakeEvent:
+        def __init__(self):
+            self.handlers = []
+
+        def __iadd__(self, cb):
+            self.handlers.append(cb)
+            return self
+
+        def __isub__(self, cb):
+            if cb in self.handlers:
+                self.handlers.remove(cb)
+            return self
+
+        def fire(self, mach, cur_state):
+            for cb in list(self.handlers):
+                cb(mach, SimpleNamespace(CurrentState=cur_state))
+
+    class _AbortingMachine(dict):
+        def __init__(self, entries):
+            super().__init__(entries)
+            self.StateChanged = _FakeEvent()
+            self.IsAborted = False
+
+        def Pause(self):
+            pass
+
+    class _Cpu:
+        IsHalted = False
+        IsLockedUp = False
+        Model = "cortex-m4"
+
+        @property
+        def ExecutedInstructions(self):
+            return state["insns"]
+
+        @property
+        def PC(self):
+            return state["pc"]
+
+        @property
+        def XProgramStatusRegister(self):
+            return state["ipsr"]
+
+        def GetRegisterUnsafe(self, idx):
+            assert idx == 15
+            return state["pc"]
+
+    cpu = _Cpu()
+    machine = _AbortingMachine({"sysbus.cpu": cpu})
+    bus = SimpleNamespace(
+        ReadDoubleWord=lambda addr: (
+            state["vtor"]
+            if addr == 0xE000ED08
+            else (0 if addr in (0xE000ED28, 0xE000ED2C) else vectors.get(int(addr), 0))
+        ),
+        WhatPeripheralIsAt=lambda addr: None,
+    )
+
+    def parse_abort(cmd: str):
+        assert cmd.startswith("emulation RunFor")
+        machine.IsAborted = True
+        machine.StateChanged.fire(machine, "Aborted")
+
+    ns = {
+        "_time": _time,
+        "as_int": int,
+        "fmt_u32": lambda v: "0x{:08X}".format(int(v) & 0xFFFFFFFF),
+        "log": lambda _m: None,
+        "bus": bus,
+        "monitor": SimpleNamespace(Machine=machine, Parse=parse_abort),
+        "slot_ranges": {"exec": (0x10000000, 0x10001000)},
+        "sram_start": 0x20000000,
+        "sram_end": 0x20002000,
+        "sticky_vtor": {"captured": False, "value": 0, "slot": None},
+        "sticky_pc": {"captured": False, "value": 0, "slot": None},
+        "success_vtor_slot": "exec",
+        "success_pc_slot": "",
+        "success_vector_offset": 0,
+        "success_image_hash": False,
+        "success_image_hash_slot": "",
+        "success_marker_addr": 0,
+        "success_marker_value": 0,
+        "success_otadata_expect": {},
+        "success_otadata_expect_scope": "always",
+        "success_allow_fault_after_success": False,
+        "success_terminal_after_reset": False,
+        "security_anti_rollback": False,
+        "max_reset_vector_offset": None,
+        "allowed_image_hashes": [],
+        "expected_exec_sha256": "",
+        "image_exec_sha256": "",
+        "image_staging_sha256": "",
+        "expect_control_outcome": "success",
+        "phase1_time_slice": "0.02",
+        "runfor_watchdog_timeout_s": 0.5,
+        "max_step_limit": 100000,
+        "progress_stall_timeout_s": 0.04,
+        "no_boot_zero_write_slices": 10,
+        "no_boot_min_emulated_s": 0.1,
+        "calibration_mode": False,
+        "_calibration_stop_state": {},
+        "calibration_stop_address": 0,
+        "_recovery_zero_vector_guard": False,
+        "_recovery_erased_vector_lockup": None,
+        "get_total_writes": lambda: 0,
+        "get_total_erases": lambda: 0,
+        "capture_console_state": lambda include_recent=False: {},
+        "check_console_fatal": lambda: None,
+        "fault_requires_immediate_stop": lambda: False,
+        "was_otp_fault_injected": lambda: False,
+        "capture_sticky_pc": lambda _pc: None,
+        "_calibration_success_stop_observation": lambda *a, **kw: None,
+        "_reset_gated_success_stop_observation": lambda *a, **kw: None,
+        "collect_otadata_signals": lambda: {},
+        "evaluate_structured_success_checks": lambda: {"requested": False, "all_ok": True},
+        "capture_boot_registers": lambda: None,
+        "boot_outcome_after_stop": lambda outcome, _r: outcome,
+    }
+    _load_runtime_functions(
+        "_runfor_fetch_preflight",
+        "_run_for_with_watchdog",
+        "run_until_done",
+        "collect_recovery_execution_evidence",
+        "recovery_failure_outcome",
+        "evaluate_boot_outcome",
+        "classify_fault_result",
+        namespace=ns,
+    )
+    status = ns["run_until_done"](cpu, time_slice="0.02", max_iters=3)
+    assert status["reason"] == "unmapped_fetch"
+    assert not status.get("infrastructure_error")
+    assert status["unmapped_fetch"]["pc"] == "0x60000000"
+    assert status["unmapped_fetch"]["reset_vector"] == "0x60000001"
+    outcome, _slot, signals = ns["evaluate_boot_outcome"](
+        state["vtor"], state["pc"], fault_injected=True, p2_status=status
+    )
+    fault_class = ns["classify_fault_result"](outcome, _slot, signals)
+    assert outcome == "no_boot"
+    assert fault_class == "unrecoverable"
+    assert signals["recovery_execution"]["unmapped_fetch_observed"] is True
+    assert signals["recovery_execution"]["infrastructure_error"] is False
+
+
+def test_cortex_m_always_on_lockup_detector_works_with_custom_nvic_name_and_fhes_off():
+    """Item 144 Acceptance Test 2: Cortex-M erased-vector & double-fault lockup detection
+    works without any consumer lockup peripheral, even when fault_handler_early_stop is off
+    and NVIC is registered under a non-default sysbus name."""
+    import time as _time
+
+    state = {"pc": 0x10000040, "vtor": 0x10000000, "insns": 10, "ipsr": 3, "pending": 3, "irq_hooks": []}
+
+    class _CustomNvic:
+        def GetType(self):
+            return SimpleNamespace(Name="NVIC")
+
+        def FindPendingInterrupt(self):
+            return state["pending"]
+
+        def AcknowledgeIRQ(self):
+            p = state["pending"]
+            state["pending"] = None
+            return p
+
+    class _Cpu:
+        IsHalted = False
+        IsLockedUp = False
+        Model = "cortex-m4"
+
+        @property
+        def ExecutedInstructions(self):
+            return state["insns"]
+
+        @property
+        def PC(self):
+            return state["pc"]
+
+        @property
+        def XProgramStatusRegister(self):
+            return state["ipsr"]
+
+        def GetRegisterUnsafe(self, idx):
+            assert idx == 15
+            return state["pc"]
+
+        def AddHookAtInterruptBegin(self, cb):
+            state["irq_hooks"].append(cb)
+
+    cpu = _Cpu()
+    custom_nvic = _CustomNvic()
+
+    class _Machine(dict):
+        def GetRegisteredPeripherals(self):
+            return [cpu, custom_nvic]
+
+        def Pause(self):
+            pass
+
+    # Test 1: double-fault lockup escalation (IPSR == 3, pending == 3) with valid vectors & fhes=off!
+    vectors = {0x10000000: 0x20002000, 0x10000004: 0x10000041, 0x1000000C: 0x10000061}
+    bus = SimpleNamespace(
+        ReadDoubleWord=lambda addr: (
+            state["vtor"]
+            if addr == 0xE000ED08
+            else (0 if addr in (0xE000ED28, 0xE000ED2C) else vectors.get(int(addr), 0))
+        ),
+        WhatPeripheralIsAt=lambda _addr: SimpleNamespace(
+            GetType=lambda: SimpleNamespace(FullName="Antmicro.Renode.Peripherals.Memory.MappedMemory")
+        ),
+    )
+
+    def parse_double_fault(_cmd: str):
+        state["insns"] += 2
+        for cb in list(state["irq_hooks"]):
+            cb(5)
+
+    ns = {
+        "_time": _time,
+        "as_int": int,
+        "fmt_u32": lambda v: "0x{:08X}".format(int(v) & 0xFFFFFFFF),
+        "log": lambda _m: None,
+        "bus": bus,
+        "monitor": SimpleNamespace(Machine=_Machine({"sysbus.cpu": cpu}), Parse=parse_double_fault),
+        "fault_handler_early_stop_config": {"mode": "off"},
+        "slot_ranges": {"exec": (0x10000000, 0x10001000)},
+        "sram_start": 0x20000000,
+        "sram_end": 0x20002000,
+        "sticky_vtor": {"captured": False, "value": 0, "slot": None},
+        "sticky_pc": {"captured": False, "value": 0, "slot": None},
+        "success_vtor_slot": "exec",
+        "success_pc_slot": "",
+        "success_vector_offset": 0,
+        "success_image_hash": False,
+        "success_image_hash_slot": "",
+        "success_marker_addr": 0,
+        "success_marker_value": 0,
+        "success_otadata_expect": {},
+        "success_otadata_expect_scope": "always",
+        "success_allow_fault_after_success": False,
+        "success_terminal_after_reset": False,
+        "security_anti_rollback": False,
+        "max_reset_vector_offset": None,
+        "allowed_image_hashes": [],
+        "expected_exec_sha256": "",
+        "image_exec_sha256": "",
+        "image_staging_sha256": "",
+        "expect_control_outcome": "success",
+        "phase1_time_slice": "0.02",
+        "runfor_watchdog_timeout_s": 0.5,
+        "max_step_limit": 100000,
+        "progress_stall_timeout_s": 0.04,
+        "no_boot_zero_write_slices": 10,
+        "no_boot_min_emulated_s": 0.1,
+        "calibration_mode": False,
+        "_calibration_stop_state": {},
+        "calibration_stop_address": 0,
+        "_recovery_zero_vector_guard": False,
+        "_recovery_erased_vector_lockup": None,
+        "get_total_writes": lambda: 0,
+        "get_total_erases": lambda: 0,
+        "capture_console_state": lambda include_recent=False: {},
+        "check_console_fatal": lambda: None,
+        "fault_requires_immediate_stop": lambda: False,
+        "was_otp_fault_injected": lambda: False,
+        "capture_sticky_pc": lambda _pc: None,
+        "_calibration_success_stop_observation": lambda *a, **kw: None,
+        "_reset_gated_success_stop_observation": lambda *a, **kw: None,
+        "collect_otadata_signals": lambda: {},
+        "evaluate_structured_success_checks": lambda: {"requested": False, "all_ok": True},
+        "capture_boot_registers": lambda: None,
+        "boot_outcome_after_stop": lambda outcome, _r: outcome,
+    }
+    _load_runtime_functions(
+        "_runfor_fetch_preflight",
+        "_run_for_with_watchdog",
+        "run_until_done",
+        "collect_recovery_execution_evidence",
+        "recovery_failure_outcome",
+        "evaluate_boot_outcome",
+        "classify_fault_result",
+        namespace=ns,
+    )
+    st_df = ns["run_until_done"](cpu, time_slice="0.02", max_iters=3)
+    assert st_df["reason"] == "cpu_lockup"
+    assert cpu.IsHalted is True
+
+    # Test 2: pre-slice erased vector table (0xFF) halts immediately at iters == 0!
+    state["pc"] = 0xFFFFFFFF
+    vectors[0x10000004] = 0xFFFFFFFF
+    vectors[0x1000000C] = 0xFFFFFFFF
+    cpu.IsHalted = False
+    st_erased = ns["run_until_done"](cpu, time_slice="0.02", max_iters=3)
+    assert st_erased["reason"] == "lockup_erased_vector"
+    assert st_erased["iters"] == 0
+    assert cpu.IsHalted is True

@@ -5089,9 +5089,11 @@ def _is_unrecoverable_terminal_fault_for_followup_skip(
         return False
     if isinstance(p2_status, dict):
         p2_reason = str(p2_status.get('reason') or '')
-        if p2_reason in ('cpu_lockup', 'lockup_erased_vector') or p2_reason.startswith(
-            'fault_handler_early_stop'
-        ):
+        if p2_reason in (
+            'cpu_lockup', 'lockup_erased_vector', 'unmapped_fetch'
+        ) or p2_reason.startswith('fault_handler_early_stop'):
+            return True
+        if p2_status.get('unmapped_fetch') is not None:
             return True
         if p2_status.get('terminal_self_branch_observation') is not None:
             return True
@@ -5099,7 +5101,11 @@ def _is_unrecoverable_terminal_fault_for_followup_skip(
         if isinstance(fhes, dict) and fhes.get('detected') is True:
             return True
     if isinstance(signals, dict):
-        if signals.get('cpu_lockup') is True or signals.get('erased_vector_lockup') is True:
+        if (
+            signals.get('cpu_lockup') is True
+            or signals.get('erased_vector_lockup') is True
+            or signals.get('unmapped_fetch_observed') is True
+        ):
             return True
         if signals.get('phase2_terminal_self_branch_observation') is not None:
             return True
@@ -8370,7 +8376,12 @@ def _boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=
     _cycle_post_counters0 = _snap_fn() if callable(_snap_fn) else None
     disarm_vtor_watchpoint()
     vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
-    pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
+    _read_pc_fn = globals().get('_safe_read_pc')
+    pc_value = (
+        _read_pc_fn(cpu_ref, status)
+        if callable(_read_pc_fn)
+        else as_int(cpu_ref.GetRegisterUnsafe(15))
+    )
     boot_outcome, boot_slot, signals = evaluate_boot_outcome(
         vtor_value,
         pc_value,
@@ -11252,8 +11263,34 @@ def prime_bootloader_entry():
                     continue
         zero_vector_guard = initial_sp == 0 and initial_pc == 0
         _recovery_zero_vector_guard = zero_vector_guard
+        _fill_fn = globals().get('_runtime_erase_fill_byte')
+        if callable(_fill_fn):
+            try:
+                _ef = int(_fill_fn()) & 0xFF
+            except Exception:
+                _ef = 0xFF
+        else:
+            _ef = globals().get('memory_erase_fill')
+            if _ef is None:
+                _b_ef = globals().get('backend')
+                if isinstance(_b_ef, dict) and _b_ef.get('data') is not None:
+                    try:
+                        _ef = int(getattr(_b_ef['data'], 'EraseFill', 0xFF)) & 0xFF
+                    except Exception:
+                        _ef = 0xFF
+            _ef = 0xFF if _ef is None else (int(_ef) & 0xFF)
+        _erased_vec_word = (_ef << 24) | (_ef << 16) | (_ef << 8) | _ef
+        def _vec_is_erased(w):
+            if w is None:
+                return False
+            w32 = int(w) & 0xFFFFFFFF
+            if w32 == _erased_vec_word:
+                return True
+            if _erased_vec_word == 0xFFFFFFFF and (w32 & 0xFFFFFFF0) == 0xFFFFFFF0:
+                return True
+            return False
         erased_vector_lockup = None
-        if (int(initial_pc) & 0xFFFFFFF0) == 0xFFFFFFF0:
+        if not zero_vector_guard and _vec_is_erased(initial_pc):
             hardfault_vec = None
             try:
                 hardfault_vec = (
@@ -11261,10 +11298,7 @@ def prime_bootloader_entry():
                 )
             except Exception:
                 hardfault_vec = None
-            hf_erased = (
-                hardfault_vec is not None
-                and (hardfault_vec & 0xFFFFFFF0) == 0xFFFFFFF0
-            )
+            hf_erased = _vec_is_erased(hardfault_vec)
             if hf_erased:
                 erased_vector_lockup = {
                     'detected': True,
@@ -13921,10 +13955,31 @@ def collect_recovery_execution_evidence(
         or 'lockup_erased_vector' in reason_lower
     )
     evidence['lockup_observed'] = lockup_observed
+    if lockup_observed:
+        evidence['lockup_kind'] = (
+            'lockup_erased_vector' if erased_vector_lockup else 'cpu_lockup'
+        )
     if erased_vector_lockup:
         evidence['erased_vector_lockup'] = True
     if lockup_obs is not None and lockup_obs.get('detected'):
         evidence['lockup_observation'] = dict(lockup_obs)
+    unmapped_obs = (
+        p2_status.get('unmapped_fetch')
+        if isinstance(p2_status, dict) and isinstance(p2_status.get('unmapped_fetch'), dict)
+        else None
+    )
+    if unmapped_obs is not None or reason_lower == 'unmapped_fetch':
+        evidence['unmapped_fetch_observed'] = True
+        evidence['infrastructure_error'] = False
+        if unmapped_obs is not None:
+            evidence['unmapped_fetch'] = {
+                k: v for k, v in unmapped_obs.items()
+                if k != 'flash_snapshot'
+            }
+            if unmapped_obs.get('reset_vector') and 'reset_vector' not in evidence:
+                evidence['reset_vector'] = unmapped_obs['reset_vector']
+            if unmapped_obs.get('hardfault_vector') and 'hardfault_vector' not in evidence:
+                evidence['hardfault_vector'] = unmapped_obs['hardfault_vector']
 
     fault_timing = (
         p2_status.get('fault_timing')
@@ -14130,6 +14185,12 @@ def recovery_failure_outcome(
     if execution_evidence.get('infrastructure_error'):
         return 'infra_error'
     reason = str(execution_evidence.get('stop_reason', '') or '').lower()
+    if (
+        execution_evidence.get('unmapped_fetch_observed')
+        or reason == 'unmapped_fetch'
+        or reason.startswith('unmapped_fetch')
+    ):
+        return 'no_boot'
     if execution_evidence.get('lockup_observed'):
         return 'hard_fault'
     if execution_evidence.get('hardfault_observed'):
@@ -15728,7 +15789,7 @@ def _runfor_fetch_preflight(cpu_ref):
 
 
 def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
-    """Run one emulation slice with fetch validation and a wall watchdog."""
+    """Run one emulation slice with fetch validation, abort detection, and a wall watchdog."""
     fetch_error = _runfor_fetch_preflight(cpu_ref)
     if fetch_error is not None:
         return fetch_error
@@ -15738,6 +15799,149 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
     except Exception:
         watchdog_s = 300.0
     state = {'fired': False, 'pc': None, 'pause_error': None}
+    abort_state = {
+        'aborted': False,
+        'unmapped_fetch': False,
+        'pc': None,
+        'pc_int': None,
+        'vtor': None,
+        'vtor_int': None,
+        'reset_vector': None,
+        'hardfault_vector': None,
+        'peripheral': None,
+        'instructions': None,
+        'ipsr': None,
+        'writes': None,
+        'erases': None,
+        'flash_snapshot': None,
+        'remove_thread': None,
+    }
+    import threading as _runfor_threading
+    _runfor_exited = _runfor_threading.Event()
+
+    def _capture_pc_aligned():
+        try:
+            pc_attr = getattr(cpu_ref, 'PC', None)
+            if pc_attr is not None:
+                return as_int(pc_attr) & ~1
+        except Exception:
+            pass
+        try:
+            return as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
+        except Exception:
+            return 0
+
+    def _inspect_unmapped_fetch(pc_aligned):
+        periph = None
+        periph_name = None
+        try:
+            periph = bus.WhatPeripheralIsAt(pc_aligned)
+            if periph is not None:
+                periph_name = str(periph.GetType().FullName)
+        except Exception:
+            periph = None
+            periph_name = None
+        is_unmapped = bool(
+            periph is None
+            or (periph_name and not periph_name.endswith('.NVMemory'))
+        )
+        return is_unmapped, periph_name
+
+    machine_ref = getattr(monitor, 'Machine', None)
+    state_changed_delegate = None
+    if machine_ref is not None and hasattr(machine_ref, 'StateChanged'):
+        def _on_machine_state_changed(mach, args):
+            try:
+                cur_state = str(getattr(args, 'CurrentState', '') or '')
+            except Exception:
+                cur_state = ''
+            if cur_state != 'Aborted' or abort_state['aborted']:
+                return
+            abort_state['aborted'] = True
+            pc_aligned = _capture_pc_aligned()
+            abort_state['pc_int'] = pc_aligned
+            abort_state['pc'] = fmt_u32(pc_aligned)
+            try:
+                abort_state['instructions'] = as_int(
+                    getattr(cpu_ref, 'ExecutedInstructions', 0)
+                )
+            except Exception:
+                abort_state['instructions'] = 0
+            try:
+                abort_state['ipsr'] = (
+                    as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF
+                )
+            except Exception:
+                abort_state['ipsr'] = 0
+            try:
+                vtor_val = as_int(bus.ReadDoubleWord(0xE000ED08)) & 0xFFFFFFFF
+                abort_state['vtor_int'] = vtor_val
+                abort_state['vtor'] = fmt_u32(vtor_val)
+                abort_state['reset_vector'] = fmt_u32(
+                    as_int(bus.ReadDoubleWord(vtor_val + 4)) & 0xFFFFFFFF
+                )
+                abort_state['hardfault_vector'] = fmt_u32(
+                    as_int(bus.ReadDoubleWord(vtor_val + 12)) & 0xFFFFFFFF
+                )
+            except Exception:
+                pass
+            is_unmapped, periph_name = _inspect_unmapped_fetch(pc_aligned)
+            abort_state['peripheral'] = periph_name
+            abort_state['unmapped_fetch'] = is_unmapped
+            try:
+                _gw = globals().get('get_total_writes')
+                if callable(_gw):
+                    abort_state['writes'] = int(_gw())
+                _ge = globals().get('get_total_erases')
+                if callable(_ge):
+                    abort_state['erases'] = int(_ge())
+            except Exception:
+                pass
+            try:
+                _b_snap = globals().get('backend')
+                if isinstance(_b_snap, dict) and _b_snap.get('data') is not None:
+                    _bk = _b_snap.get('kind')
+                    if _bk == 'mram':
+                        abort_state['flash_snapshot'] = _b_snap['data'].ReadBytes(
+                            0, int(_b_snap['data'].Size)
+                        )
+                    elif (
+                        _bk == 'slow'
+                        and getattr(_b_snap['data'], 'Nvm', None) is not None
+                    ):
+                        abort_state['flash_snapshot'] = _b_snap['data'].Nvm.ReadBytes(
+                            0, int(_b_snap['data'].Nvm.Size)
+                        )
+                    elif getattr(_b_snap['data'], 'Flash', None) is not None:
+                        abort_state['flash_snapshot'] = _b_snap['data'].Flash.ReadBytes(
+                            0, int(_b_snap['data'].FlashSize)
+                        )
+            except Exception:
+                pass
+            def _remove_aborted_machine():
+                try:
+                    if _runfor_exited.wait(0.15):
+                        return
+                except Exception:
+                    pass
+                try:
+                    from Antmicro.Renode.Core import EmulationManager as _EmuMgr
+                    _EmuMgr.Instance.CurrentEmulation.RemoveMachine(mach)
+                except Exception:
+                    try:
+                        mach.Pause()
+                    except Exception:
+                        pass
+            _rem = _runfor_threading.Thread(target=_remove_aborted_machine)
+            _rem.daemon = True
+            abort_state['remove_thread'] = _rem
+            _rem.start()
+
+        try:
+            machine_ref.StateChanged += _on_machine_state_changed
+            state_changed_delegate = _on_machine_state_changed
+        except Exception:
+            state_changed_delegate = None
 
     def stop_stalled_runfor():
         state['fired'] = True
@@ -15756,7 +15960,6 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
         except Exception as exc:
             state['pause_error'] = str(exc)
 
-    import threading as _runfor_threading
     watchdog = _runfor_threading.Timer(watchdog_s, stop_stalled_runfor)
     watchdog.daemon = True
     watchdog.start()
@@ -15767,11 +15970,93 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
     except Exception as exc:
         runfor_exception = exc
     finally:
+        _runfor_exited.set()
         watchdog.cancel()
+        if state_changed_delegate is not None and machine_ref is not None:
+            try:
+                machine_ref.StateChanged -= state_changed_delegate
+            except Exception:
+                pass
+        _rem_thread = abort_state.get('remove_thread')
+        if _rem_thread is not None:
+            try:
+                _rem_thread.join(5.0)
+            except Exception:
+                pass
+    if abort_state['aborted']:
+        pc_str = abort_state['pc'] or fmt_u32(_capture_pc_aligned())
+        if abort_state['unmapped_fetch']:
+            return {
+                'firmware_boot_fault': True,
+                'error_kind': 'unmapped_fetch',
+                'pc': pc_str,
+                'pc_int': abort_state['pc_int'],
+                'vtor': abort_state['vtor'],
+                'vtor_int': abort_state['vtor_int'],
+                'reset_vector': abort_state['reset_vector'],
+                'hardfault_vector': abort_state['hardfault_vector'],
+                'peripheral': abort_state['peripheral'],
+                'instructions': abort_state['instructions'],
+                'ipsr': abort_state['ipsr'],
+                'writes': abort_state['writes'],
+                'erases': abort_state['erases'],
+                'flash_snapshot': abort_state['flash_snapshot'],
+                'machine_aborted': True,
+                'message': 'Unmapped instruction fetch at {} (VTOR={})'.format(
+                    pc_str, abort_state['vtor'] or 'unknown'
+                ),
+            }
+        return {
+            'error_kind': 'machine_aborted',
+            'pc': pc_str,
+            'peripheral': abort_state['peripheral'],
+            'machine_aborted': True,
+            'message': 'Machine aborted during RunFor at PC={}'.format(pc_str),
+        }
     if runfor_exception is not None and not state['fired']:
+        pc_aligned = _capture_pc_aligned()
+        exc_msg = str(runfor_exception)
+        is_unmapped_exc, periph_name = _inspect_unmapped_fetch(pc_aligned)
+        if is_unmapped_exc and (
+            'outside ram or rom' in exc_msg.lower()
+            or 'unmapped' in exc_msg.lower()
+            or (
+                bus is not None
+                and periph_name is None
+                and pc_aligned < 0xFFFFFFF0
+            )
+        ):
+            vtor_str = None
+            reset_vec_str = None
+            hf_vec_str = None
+            try:
+                vtor_val = as_int(bus.ReadDoubleWord(0xE000ED08)) & 0xFFFFFFFF
+                vtor_str = fmt_u32(vtor_val)
+                reset_vec_str = fmt_u32(
+                    as_int(bus.ReadDoubleWord(vtor_val + 4)) & 0xFFFFFFFF
+                )
+                hf_vec_str = fmt_u32(
+                    as_int(bus.ReadDoubleWord(vtor_val + 12)) & 0xFFFFFFFF
+                )
+            except Exception:
+                pass
+            return {
+                'firmware_boot_fault': True,
+                'error_kind': 'unmapped_fetch',
+                'pc': fmt_u32(pc_aligned),
+                'pc_int': pc_aligned,
+                'vtor': vtor_str,
+                'reset_vector': reset_vec_str,
+                'hardfault_vector': hf_vec_str,
+                'peripheral': periph_name,
+                'machine_aborted': bool(getattr(machine_ref, 'IsAborted', False)),
+                'message': 'Unmapped instruction fetch at {}: {}'.format(
+                    fmt_u32(pc_aligned), exc_msg
+                ),
+            }
         return {
             'error_kind': 'runfor_exception',
-            'pc': fmt_u32(as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1),
+            'pc': fmt_u32(pc_aligned),
             'message': 'RunFor failed: {}'.format(runfor_exception),
         }
     if not state['fired']:
@@ -15929,7 +16214,78 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             'console_recent_logs': console_state.get('recent_logs', []),
             'console_fatal_pattern': None,
         }
+    def _resolve_erased_vector_word():
+        _fill_fn = globals().get('_runtime_erase_fill_byte')
+        if callable(_fill_fn):
+            try:
+                _ef_byte = int(_fill_fn()) & 0xFF
+            except Exception:
+                _ef_byte = 0xFF
+        else:
+            _ef_byte = globals().get('memory_erase_fill')
+            if _ef_byte is None:
+                _b_ef = globals().get('backend')
+                if isinstance(_b_ef, dict) and _b_ef.get('data') is not None:
+                    try:
+                        _ef_byte = int(getattr(_b_ef['data'], 'EraseFill', 0xFF)) & 0xFF
+                    except Exception:
+                        _ef_byte = 0xFF
+            _ef_byte = 0xFF if _ef_byte is None else (int(_ef_byte) & 0xFF)
+        return (_ef_byte << 24) | (_ef_byte << 16) | (_ef_byte << 8) | _ef_byte
+
+    _erased_vec_word_run = _resolve_erased_vector_word()
+
+    def _is_erased_vector_word_run(word_val):
+        if word_val is None:
+            return False
+        w32 = int(word_val) & 0xFFFFFFFF
+        if w32 == _erased_vec_word_run:
+            return True
+        if _erased_vec_word_run == 0xFFFFFFFF and (w32 & 0xFFFFFFF0) == 0xFFFFFFF0:
+            return True
+        return False
+
+    def _verify_vtor_erased_vectors(vtor_addr):
+        rv_val = None
+        hf_val = None
+        try:
+            rv_val = as_int(bus.ReadDoubleWord(int(vtor_addr) + 4)) & 0xFFFFFFFF
+        except Exception:
+            rv_val = None
+        try:
+            hf_val = as_int(bus.ReadDoubleWord(int(vtor_addr) + 12)) & 0xFFFFFFFF
+        except Exception:
+            hf_val = None
+        is_erased = bool(
+            _is_erased_vector_word_run(rv_val) or _is_erased_vector_word_run(hf_val)
+        )
+        return is_erased, rv_val, hf_val
+
     _erased_lockup_boot = globals().get('_recovery_erased_vector_lockup')
+    if not (isinstance(_erased_lockup_boot, dict) and _erased_lockup_boot.get('detected')):
+        try:
+            _pc0_chk = as_int(cpu_ref.GetRegisterUnsafe(15)) & 0xFFFFFFFF
+            if _is_erased_vector_word_run(_pc0_chk):
+                _vtor0_chk = as_int(bus.ReadDoubleWord(0xE000ED08)) & 0xFFFFFFFF
+                _rv0_chk = as_int(bus.ReadDoubleWord(_vtor0_chk + 4)) & 0xFFFFFFFF
+                _hf0_chk = as_int(bus.ReadDoubleWord(_vtor0_chk + 12)) & 0xFFFFFFFF
+                if _is_erased_vector_word_run(_rv0_chk) and _is_erased_vector_word_run(_hf0_chk):
+                    _erased_lockup_boot = {
+                        'detected': True,
+                        'erased_vector_lockup': True,
+                        'architectural_lockup': False,
+                        'exception': 3,
+                        'vector': fmt_u32(_hf0_chk),
+                        'reset_vector': fmt_u32(_rv0_chk),
+                        'hardfault_vector': fmt_u32(_hf0_chk),
+                        'vtor': fmt_u32(_vtor0_chk),
+                        'pc': fmt_u32(_pc0_chk),
+                        'ipsr': 3,
+                        'instructions': 0,
+                        'source': 'cortex_m_erased_vector_preflight',
+                    }
+        except Exception:
+            pass
     if isinstance(_erased_lockup_boot, dict) and _erased_lockup_boot.get('detected'):
         _guard_t0 = _time.time()
         try:
@@ -16020,6 +16376,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     emulated_s = 0.0
     reason = 'budget'
     runfor_infrastructure_error = None
+    unmapped_fetch_observation = None
     console_fatal = None
     iters = 0
     trace_limit_hit = False
@@ -16192,6 +16549,16 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 return m_ref[nvic_name]
             except Exception:
                 pass
+        try:
+            for _periph in m_ref.GetRegisteredPeripherals():
+                try:
+                    _pt_name = str(_periph.GetType().Name)
+                except Exception:
+                    _pt_name = ''
+                if _pt_name == 'NVIC' or hasattr(_periph, 'FindPendingInterrupt'):
+                    return _periph
+        except Exception:
+            pass
         return None
 
     nvic_ref = _resolve_nvic(machine_ref)
@@ -16760,15 +17127,15 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 )
             except Exception:
                 target_vec = None
-            if target_vec is not None and (target_vec & 0xFFFFFFF0) == 0xFFFFFFF0:
-                hf_vec = 0
+            if target_vec is not None and _is_erased_vector_word_run(target_vec):
+                hf_vec = None
                 try:
                     hf_vec = as_int(bus.ReadDoubleWord(vtor_irq + 12)) & 0xFFFFFFFF
                 except Exception:
-                    hf_vec = 0
+                    hf_vec = None
                 current_ipsr_irq = _read_cpu_ipsr(cpu_ref)
                 now_insns_irq = _current_instructions_now()
-                hf_erased = (hf_vec & 0xFFFFFFF0) == 0xFFFFFFF0
+                hf_erased = _is_erased_vector_word_run(hf_vec)
                 same_insn_repeat = (
                     lockup_state['last_erased_insns'] is not None
                     and now_insns_irq == lockup_state['last_erased_insns']
@@ -16806,9 +17173,20 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             return
         current_ipsr = _read_cpu_ipsr(cpu_ref)
         if current_ipsr in (3, 4, 5, 6):
+            _allow_pf_df = bool(
+                (effective_criteria or {}).get(
+                    'allow_fault_after_success',
+                    globals().get('success_allow_fault_after_success', False),
+                )
+            )
+            _post_success_suppressed_df = bool(
+                _allow_pf_df
+                and fault_timing_state['checks_first_held'] is not None
+                and not fault_timing_state.get('uncorrectable_read_triggered_fault')
+            )
             if (
-                _fhes_active
-                and not lockup_state['detected']
+                not lockup_state['detected']
+                and not _post_success_suppressed_df
                 and pending in (2, 3)
                 and current_ipsr in (2, 3)
             ):
@@ -16885,11 +17263,43 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         }
         fault_timing_state['uncorrectable_read_triggered_fault'] = uncorr_triggered
         if (
+            not lockup_state['detected']
+            and target_vec is not None
+            and not _is_erased_vector_word_run(target_vec)
+            and (int(target_vec) & 1) == 0
+            and (int(target_vec) != 0 or _fhes_active)
+            and pending == 3
+        ):
+            _allow_pf_irq_inv = bool(
+                (effective_criteria or {}).get(
+                    'allow_fault_after_success',
+                    globals().get('success_allow_fault_after_success', False),
+                )
+            )
+            if not (_allow_pf_irq_inv and checks_held_at_entry and not uncorr_triggered):
+                lockup_state['detected'] = True
+                lockup_state['erased_vector_lockup'] = False
+                lockup_state['architectural_lockup'] = True
+                lockup_state['exception'] = int(pending)
+                lockup_state['vector'] = fmt_u32(target_vec)
+                lockup_state['vtor'] = fmt_u32(
+                    as_int(bus.ReadDoubleWord(0xE000ED08)) & 0xFFFFFFFF
+                )
+                lockup_state['pc'] = fmt_u32(_read_cpu_pc_fast(cpu_ref))
+                lockup_state['ipsr'] = int(current_ipsr)
+                lockup_state['instructions'] = int(now_insns)
+                lockup_state['source'] = 'interrupt_begin_invalid_hardfault_vector'
+                try:
+                    cpu_ref.IsHalted = True
+                except Exception:
+                    pass
+                return
+        if (
             _fhes_active
             and _fhes_mode in ('self_branch', 'any')
             and not fault_early_stop_state['detected']
             and target_vec is not None
-            and (target_vec & 0xFFFFFFF0) != 0xFFFFFFF0
+            and not _is_erased_vector_word_run(target_vec)
         ):
             _allow_pf_irq = bool(
                 (effective_criteria or {}).get(
@@ -16898,45 +17308,27 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 )
             )
             if not (_allow_pf_irq and checks_held_at_entry and not uncorr_triggered):
-                if (int(target_vec) & 1) == 0 and pending == 3 and not lockup_state['detected']:
-                    lockup_state['detected'] = True
-                    lockup_state['erased_vector_lockup'] = False
-                    lockup_state['architectural_lockup'] = True
-                    lockup_state['exception'] = int(pending)
-                    lockup_state['vector'] = fmt_u32(target_vec)
-                    lockup_state['vtor'] = fmt_u32(
-                        as_int(bus.ReadDoubleWord(0xE000ED08)) & 0xFFFFFFFF
+                _handler_addr = int(target_vec) & ~1
+                _sb_fn = globals().get('_resolve_provable_fault_self_branch_target')
+                _sb_res = _sb_fn(_handler_addr) if callable(_sb_fn) else None
+                if _sb_res is not None:
+                    _install_fault_early_stop_hook(
+                        _sb_res[0],
+                        'fault_handler_self_branch',
+                        exc_num=pending,
+                        insn_text=_sb_res[1],
+                        is_sb=True,
+                        require_fault_ipsr=True,
                     )
-                    lockup_state['pc'] = fmt_u32(_read_cpu_pc_fast(cpu_ref))
-                    lockup_state['ipsr'] = int(current_ipsr)
-                    lockup_state['instructions'] = int(now_insns)
-                    lockup_state['source'] = 'interrupt_begin_invalid_hardfault_vector'
-                    try:
-                        cpu_ref.IsHalted = True
-                    except Exception:
-                        pass
-                else:
-                    _handler_addr = int(target_vec) & ~1
-                    _sb_fn = globals().get('_resolve_provable_fault_self_branch_target')
-                    _sb_res = _sb_fn(_handler_addr) if callable(_sb_fn) else None
-                    if _sb_res is not None:
-                        _install_fault_early_stop_hook(
-                            _sb_res[0],
-                            'fault_handler_self_branch',
-                            exc_num=pending,
-                            insn_text=_sb_res[1],
-                            is_sb=True,
-                            require_fault_ipsr=True,
-                        )
-                    elif _fhes_mode == 'any':
-                        _install_fault_early_stop_hook(
-                            _handler_addr,
-                            'fault_handler_entry',
-                            exc_num=pending,
-                            insn_text=None,
-                            is_sb=False,
-                            require_fault_ipsr=True,
-                        )
+                elif _fhes_mode == 'any':
+                    _install_fault_early_stop_hook(
+                        _handler_addr,
+                        'fault_handler_entry',
+                        exc_num=pending,
+                        insn_text=None,
+                        is_sb=False,
+                        require_fault_ipsr=True,
+                    )
 
     def _record_slice_fault_timing(iter_index, sample_emulated_s, vtor_val, pc_val):
         ipsr_now = _read_cpu_ipsr(cpu_ref)
@@ -17388,7 +17780,14 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         stimulus_before_first_read_s += _slice_stim_dt
             run_for_calls += 1
             if runfor_infrastructure_error is not None:
-                reason = 'runfor_infrastructure_error'
+                if runfor_infrastructure_error.get('firmware_boot_fault'):
+                    unmapped_fetch_observation = dict(runfor_infrastructure_error)
+                    runfor_infrastructure_error = None
+                    reason = str(
+                        unmapped_fetch_observation.get('error_kind') or 'unmapped_fetch'
+                    )
+                else:
+                    reason = 'runfor_infrastructure_error'
                 break
             emulated_s += active_slice_s
             timing_counters['emulated_s'] = emulated_s
@@ -17532,14 +17931,24 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 reason = 'cpu_lockup'
                 break
             if (pc_now & 0xFFFFFFF0) == 0xFFFFFFF0 and instruction_delta == 0:
+                _vtor_now_lu = as_int(bus.ReadDoubleWord(0xE000ED08)) & 0xFFFFFFFF
+                _vec_erased_lu, _rv_lu, _hf_lu = _verify_vtor_erased_vectors(_vtor_now_lu)
                 lockup_state['detected'] = True
-                lockup_state['erased_vector_lockup'] = True
-                lockup_state['architectural_lockup'] = False
+                lockup_state['erased_vector_lockup'] = bool(_vec_erased_lu)
+                lockup_state['architectural_lockup'] = not bool(_vec_erased_lu)
                 lockup_state['pc'] = fmt_u32(pc_now)
                 lockup_state['ipsr'] = int(_read_cpu_ipsr(cpu_ref))
-                lockup_state['vtor'] = fmt_u32(as_int(bus.ReadDoubleWord(0xE000ED08)))
+                lockup_state['vtor'] = fmt_u32(_vtor_now_lu)
+                if _rv_lu is not None:
+                    lockup_state['reset_vector'] = fmt_u32(_rv_lu)
+                if _hf_lu is not None:
+                    lockup_state['hardfault_vector'] = fmt_u32(_hf_lu)
                 lockup_state['instructions'] = int(instructions_executed)
-                lockup_state['source'] = 'exc_return_zero_progress_loop'
+                lockup_state['source'] = (
+                    'exc_return_zero_progress_erased_vector'
+                    if _vec_erased_lu
+                    else 'exc_return_zero_progress_cpu_lockup'
+                )
                 if approved_dwell_state is not None and approved_dwell_state.get('started'):
                     approved_dwell_state['end_emulated_s'] = round(emulated_s, 6)
                     approved_dwell_state['end_iter'] = iters + 1
@@ -17558,7 +17967,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     cpu_ref.IsHalted = True
                 except Exception:
                     pass
-                reason = 'lockup_erased_vector'
+                reason = 'lockup_erased_vector' if _vec_erased_lu else 'cpu_lockup'
                 break
             _terminal_self_branch_fn = globals().get(
                 '_provable_terminal_self_branch'
@@ -17955,7 +18364,14 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         settle_run_for_calls += 1
                         stimulus_in_settle_s += _settle_stim_dt
                         if runfor_infrastructure_error is not None:
-                            reason = 'runfor_infrastructure_error'
+                            if runfor_infrastructure_error.get('firmware_boot_fault'):
+                                unmapped_fetch_observation = dict(runfor_infrastructure_error)
+                                runfor_infrastructure_error = None
+                                reason = str(
+                                    unmapped_fetch_observation.get('error_kind') or 'unmapped_fetch'
+                                )
+                            else:
+                                reason = 'runfor_infrastructure_error'
                             break
                         _stimulus_note_triggered(iters, emulated_s)
                         if _post_vtor_fault_active():
@@ -18002,7 +18418,14 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     settle_run_for_calls += 1
                     stimulus_in_settle_s += _settle_stim_dt
                     if runfor_infrastructure_error is not None:
-                        reason = 'runfor_infrastructure_error'
+                        if runfor_infrastructure_error.get('firmware_boot_fault'):
+                            unmapped_fetch_observation = dict(runfor_infrastructure_error)
+                            runfor_infrastructure_error = None
+                            reason = str(
+                                unmapped_fetch_observation.get('error_kind') or 'unmapped_fetch'
+                            )
+                        else:
+                            reason = 'runfor_infrastructure_error'
                         break
                     _stimulus_note_triggered(iters, emulated_s)
                     if _post_vtor_fault_active():
@@ -18263,7 +18686,14 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             settle_run_for_calls += 1
             stimulus_in_settle_s += _settle_stim_dt
             if runfor_infrastructure_error is not None:
-                reason = 'runfor_infrastructure_error'
+                if runfor_infrastructure_error.get('firmware_boot_fault'):
+                    unmapped_fetch_observation = dict(runfor_infrastructure_error)
+                    runfor_infrastructure_error = None
+                    reason = str(
+                        unmapped_fetch_observation.get('error_kind') or 'unmapped_fetch'
+                    )
+                else:
+                    reason = 'runfor_infrastructure_error'
             elif _post_vtor_fault_active():
                 _vtor_expected = False
                 if success_vtor_slot == 'any':
@@ -18285,10 +18715,29 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             reset_observation['budget_exhausted_reason'] = reason
             reason = 'post_reset_checks_unmet'
     finally:
-        if callable(_fpr_snap_fn):
-            _fpr_snapshot = _fpr_snap_fn(
-                _fpr_observer, _fpr_observable, _fpr_unobservable_reason
-            )
+        _aborted_fin = bool(
+            (unmapped_fetch_observation is not None and unmapped_fetch_observation.get('machine_aborted'))
+            or (runfor_infrastructure_error is not None and runfor_infrastructure_error.get('machine_aborted'))
+        )
+        if _aborted_fin:
+            _fpr_snapshot = {
+                'observable': False,
+                'observed': False,
+                'status': 'unobservable',
+                'reason': 'machine_aborted',
+            }
+        elif callable(_fpr_snap_fn):
+            try:
+                _fpr_snapshot = _fpr_snap_fn(
+                    _fpr_observer, _fpr_observable, _fpr_unobservable_reason
+                )
+            except Exception:
+                _fpr_snapshot = {
+                    'observable': False,
+                    'observed': False,
+                    'status': 'unobservable',
+                    'reason': 'snapshot_failed',
+                }
         else:
             _fpr_snapshot = {
                 'observable': False,
@@ -18296,8 +18745,11 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 'status': 'unobservable',
                 'reason': str(_fpr_unobservable_reason or 'observer_unavailable'),
             }
-        if callable(_fpr_stop_fn):
-            _fpr_stop_fn(_fpr_target)
+        if not _aborted_fin and callable(_fpr_stop_fn):
+            try:
+                _fpr_stop_fn(_fpr_target)
+            except Exception:
+                pass
         if _stim_observers_installed:
             try:
                 _stimulus_api_for_stop.set_completion_observer(
@@ -18311,37 +18763,76 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 pass
         if _observer_slot is not None and fault_timing_state.get('interrupt_hook_installed'):
             _observer_slot[0] = _prev_interrupt_observer
-        for _es_addr, _es_cb in list(fault_early_stop_hooks.items()):
+        if not _aborted_fin:
+            for _es_addr, _es_cb in list(fault_early_stop_hooks.items()):
+                try:
+                    cpu_ref.RemoveHook(_es_addr, _es_cb)
+                except Exception:
+                    pass
+            for hook_address in pc_handoff_hook_addresses:
+                try:
+                    cpu_ref.RemoveHook(hook_address, capture_pc_handoff)
+                except Exception:
+                    pass
+            if reset_entry_hook_address is not None and reset_observation.get(
+                'hook_installed'
+            ):
+                try:
+                    cpu_ref.RemoveHook(reset_entry_hook_address, capture_boot_entry)
+                except Exception:
+                    pass
+            if machine_reset_delegate is not None and machine_ref is not None:
+                try:
+                    machine_ref.MachineReset -= machine_reset_delegate
+                except Exception:
+                    pass
+            if peripheral_reset_delegate is not None and machine_ref is not None:
+                try:
+                    machine_ref.PeripheralReset -= peripheral_reset_delegate
+                except Exception:
+                    pass
+    _aborted_machine = bool(
+        (unmapped_fetch_observation is not None and unmapped_fetch_observation.get('machine_aborted'))
+        or (runfor_infrastructure_error is not None and runfor_infrastructure_error.get('machine_aborted'))
+    )
+    if _aborted_machine:
+        _ab_obs = unmapped_fetch_observation or runfor_infrastructure_error or {}
+        writes_now = int(_ab_obs['writes']) if _ab_obs.get('writes') is not None else 0
+        erases_now = int(_ab_obs['erases']) if _ab_obs.get('erases') is not None else 0
+        pc_now = int(_ab_obs['pc_int']) if _ab_obs.get('pc_int') is not None else 0
+        if _ab_obs.get('instructions') is not None:
+            instructions_executed = max(instructions_executed, int(_ab_obs['instructions']))
+        _recreate_fn = globals().get('_recreate_clean_cold_machine')
+        if callable(_recreate_fn):
             try:
-                cpu_ref.RemoveHook(_es_addr, _es_cb)
-            except Exception:
-                pass
-        for hook_address in pc_handoff_hook_addresses:
-            try:
-                cpu_ref.RemoveHook(hook_address, capture_pc_handoff)
-            except Exception:
-                pass
-        if reset_entry_hook_address is not None and reset_observation.get(
-            'hook_installed'
-        ):
-            try:
-                cpu_ref.RemoveHook(reset_entry_hook_address, capture_boot_entry)
-            except Exception:
-                pass
-        if machine_reset_delegate is not None and machine_ref is not None:
-            try:
-                machine_ref.MachineReset -= machine_reset_delegate
-            except Exception:
-                pass
-        if peripheral_reset_delegate is not None and machine_ref is not None:
-            try:
-                machine_ref.PeripheralReset -= peripheral_reset_delegate
-            except Exception:
-                pass
-    writes_now = get_total_writes()
-    erases_now = get_total_erases()
-    pc_now = as_int(cpu_ref.GetRegisterUnsafe(15))
-    console_state = capture_console_state(include_recent=bool(console_fatal))
+                _recreate_fn(reason='unmapped_fetch_machine_aborted')
+                _snap_bytes = _ab_obs.get('flash_snapshot')
+                _b_rec = globals().get('backend')
+                if _snap_bytes is not None and isinstance(_b_rec, dict) and _b_rec.get('data') is not None:
+                    _bk_rec = _b_rec.get('kind')
+                    if _bk_rec == 'mram':
+                        _b_rec['data'].WriteBytes(0, _snap_bytes, 0, len(_snap_bytes))
+                    elif _bk_rec == 'slow' and getattr(_b_rec['data'], 'Nvm', None) is not None:
+                        _b_rec['data'].Nvm.WriteBytes(0, _snap_bytes, 0, len(_snap_bytes))
+                    elif getattr(_b_rec['data'], 'Flash', None) is not None:
+                        _b_rec['data'].Flash.WriteBytes(0, _snap_bytes)
+                _new_cpu = monitor.Machine['sysbus.cpu']
+                _new_cpu.IsHalted = True
+                if _ab_obs.get('pc_int') is not None and 'RegisterValue' in globals():
+                    _new_cpu.PC = RegisterValue.Create(int(_ab_obs['pc_int']), 32)
+                if 'cpu' in globals():
+                    globals()['cpu'] = _new_cpu
+            except Exception as _rec_exc:
+                log('WARNING: machine recovery after unmapped fetch abort failed: {}'.format(_rec_exc))
+        try:
+            console_state = capture_console_state(include_recent=bool(console_fatal))
+        except Exception:
+            console_state = {}
+    else:
+        writes_now = get_total_writes()
+        erases_now = get_total_erases()
+        pc_now = as_int(cpu_ref.GetRegisterUnsafe(15))
+        console_state = capture_console_state(include_recent=bool(console_fatal))
     elapsed = max(0.0, _time.time() - t0)
     outside_run_for_s = max(0.0, elapsed - run_for_wall_s)
     per_slice_overhead_s = max(
@@ -18468,6 +18959,11 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         or int(stimulus_early_stop_state.get('deferred_slices', 0)) > 0
     ):
         status['stimulus_early_stop'] = dict(stimulus_early_stop_state)
+    if unmapped_fetch_observation is not None:
+        status['unmapped_fetch'] = {
+            k: v for k, v in unmapped_fetch_observation.items()
+            if k != 'flash_snapshot'
+        }
     if runfor_infrastructure_error is not None:
         status['infrastructure_error'] = True
         status['error_kind'] = runfor_infrastructure_error.get(
@@ -18912,6 +19408,29 @@ def _attach_result_recovery_coverage(
     return merged
 
 
+def _safe_read_pc(cpu_ref, status=None):
+    """Read PC safely even if an unmapped-fetch abort recreated the Machine."""
+    if isinstance(status, dict):
+        uf = status.get('unmapped_fetch')
+        if isinstance(uf, dict) and uf.get('pc_int') is not None:
+            return int(uf['pc_int'])
+    try:
+        cur_cpu = monitor.Machine['sysbus.cpu']
+        if cur_cpu is not None:
+            return as_int(cur_cpu.GetRegisterUnsafe(15))
+    except Exception:
+        pass
+    try:
+        return as_int(cpu_ref.GetRegisterUnsafe(15))
+    except Exception:
+        if isinstance(status, dict) and status.get('pc'):
+            try:
+                return int(str(status['pc']), 0)
+            except Exception:
+                pass
+        return 0
+
+
 def _run_recovery_boot_until_done(cpu_ref, **kwargs):
     cov_session = _start_recovery_coverage_boot(
         cpu_ref, label=str(kwargs.get('label', '') or '')
@@ -18921,7 +19440,12 @@ def _run_recovery_boot_until_done(cpu_ref, **kwargs):
         status = run_until_done(cpu_ref, **kwargs)
         return status
     finally:
-        _stop_recovery_coverage_boot(cpu_ref, cov_session, stop_status=status)
+        if not (
+            isinstance(status, dict)
+            and isinstance(status.get('unmapped_fetch'), dict)
+            and status['unmapped_fetch'].get('machine_aborted')
+        ):
+            _stop_recovery_coverage_boot(cpu_ref, cov_session, stop_status=status)
 
 def parse_duration_seconds(default=2.0):
     try:
@@ -22195,7 +22719,8 @@ def run_execute_fault(
 
         actual_writes = get_total_writes()
         vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
-        pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
+        _read_pc_fn = globals().get('_safe_read_pc')
+        pc_value = _read_pc_fn(cpu_ref, phase1_status) if callable(_read_pc_fn) else as_int(cpu_ref.GetRegisterUnsafe(15))
         boot_outcome, boot_slot, signals = evaluate_boot_outcome(
             vtor_value,
             pc_value,
@@ -22930,15 +23455,16 @@ def run_execute_fault(
 
     # Read final state of the first boot.
     vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
-    pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
+    initial_observation_status = (
+        phase2_status if phase2_status is not None else phase1_status
+    )
+    _read_pc_fn = globals().get('_safe_read_pc')
+    pc_value = _read_pc_fn(cpu_ref, initial_observation_status) if callable(_read_pc_fn) else as_int(cpu_ref.GetRegisterUnsafe(15))
     # Non-halting fault models can consume the entire phase-1 emulation
     # budget after the fault fires.  When there is no continuation phase,
     # phase 1 is the authoritative initial observation status; otherwise a
     # raw ``no_boot`` result would be reported as a target failure even though
     # no terminal boot state was observed.
-    initial_observation_status = (
-        phase2_status if phase2_status is not None else phase1_status
-    )
     boot_outcome, boot_slot, signals = evaluate_boot_outcome(
         vtor_value, pc_value, fault_injected=fault_injected, effective_criteria=eff_criteria,
         p2_status=initial_observation_status,
@@ -23202,7 +23728,8 @@ def run_cascading_fault(write_fault_at, erase_fault_at):
 
     # Read final state.
     vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
-    pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
+    _read_pc_fn = globals().get('_safe_read_pc')
+    pc_value = _read_pc_fn(cpu_ref, p3_status if p2_injected else p2_status) if callable(_read_pc_fn) else as_int(cpu_ref.GetRegisterUnsafe(15))
     eff_criteria = get_effective_criteria('w')
     boot_outcome, boot_slot, signals = evaluate_boot_outcome(
         vtor_value, pc_value, fault_injected=(p1_injected and p2_injected), effective_criteria=eff_criteria,
@@ -23421,7 +23948,8 @@ def _phase2_chain_evaluated_result(
     )
     evaluation_fault_injected = first_unreached_cut is None
     vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
-    pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
+    _read_pc_fn = globals().get('_safe_read_pc')
+    pc_value = _read_pc_fn(cpu_ref, status) if callable(_read_pc_fn) else as_int(cpu_ref.GetRegisterUnsafe(15))
     boot_outcome, boot_slot, signals = evaluate_boot_outcome(
         vtor_value,
         pc_value,
@@ -24523,7 +25051,8 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
 
     # Read final state.
     vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
-    pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
+    _read_pc_fn = globals().get('_safe_read_pc')
+    pc_value = _read_pc_fn(cpu_ref, p3_status if p2_injected else p2_status) if callable(_read_pc_fn) else as_int(cpu_ref.GetRegisterUnsafe(15))
     boot_outcome, boot_slot, signals = evaluate_boot_outcome(
         vtor_value,
         pc_value,
@@ -25110,7 +25639,8 @@ def run_multi_fault_sequence(fault_sequence, stage_codes=None):
     recovery_ms = int((_time.time() - recovery_t0) * 1000)
 
     vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
-    pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
+    _read_pc_fn = globals().get('_safe_read_pc')
+    pc_value = _read_pc_fn(cpu_ref, final_status) if callable(_read_pc_fn) else as_int(cpu_ref.GetRegisterUnsafe(15))
     eff_criteria = get_effective_criteria('w')
     boot_outcome, boot_slot, signals = evaluate_boot_outcome(
         vtor_value, pc_value, fault_injected=True, effective_criteria=eff_criteria,
@@ -27024,6 +27554,7 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
     setup_ms = int((_time.time() - t_setup) * 1000)
 
     eff_criteria = get_effective_criteria(fault_type)
+    cpu_ref = monitor.Machine['sysbus.cpu']
     cpu_ref.IsHalted = False
     _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
     if callable(_enable_th_fn):
@@ -27071,7 +27602,8 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
     total_ms = int((_time.time() - fp_t0) * 1000)
 
     vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
-    pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
+    _read_pc_fn = globals().get('_safe_read_pc')
+    pc_value = _read_pc_fn(cpu_ref, p2_status) if callable(_read_pc_fn) else as_int(cpu_ref.GetRegisterUnsafe(15))
     boot_outcome, boot_slot, signals = evaluate_boot_outcome(
         vtor_value, pc_value, fault_injected=fault_injected, effective_criteria=eff_criteria,
         p2_status=p2_status,
@@ -27548,6 +28080,7 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
     setup_ms = int((_time.time() - t_setup) * 1000)
 
     eff_criteria = get_effective_criteria(fault_type)
+    cpu_ref = monitor.Machine['sysbus.cpu']
     cpu_ref.IsHalted = False
     _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
     if callable(_enable_th_fn):
@@ -27595,7 +28128,8 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
     total_ms = int((_time.time() - fp_t0) * 1000)
 
     vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
-    pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
+    _read_pc_fn = globals().get('_safe_read_pc')
+    pc_value = _read_pc_fn(cpu_ref, p2_status) if callable(_read_pc_fn) else as_int(cpu_ref.GetRegisterUnsafe(15))
     boot_outcome, boot_slot, signals = evaluate_boot_outcome(
         vtor_value, pc_value, fault_injected=fault_injected, effective_criteria=eff_criteria,
         p2_status=p2_status,
@@ -30196,7 +30730,8 @@ def _state_search_boot_state(
         boot_ms = int((_time.time() - boot_started) * 1000)
 
         vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
-        pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
+        _read_pc_fn = globals().get('_safe_read_pc')
+        pc_value = _read_pc_fn(cpu_ref, p2_status) if callable(_read_pc_fn) else as_int(cpu_ref.GetRegisterUnsafe(15))
         boot_outcome, boot_slot, signals = evaluate_boot_outcome(
             vtor_value,
             pc_value,
