@@ -1158,8 +1158,9 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
             re.compile(
                 r"def prepare_clean_phase1_state\(\):\n"
                 r".*?\s+_machine_reset\(\)\n"
-                r".*?\s+monitor.Parse\('machine Pause'\)\n"
-                r"\s+restore_hw_init\(\)\n"
+                r".*?\s+monitor\.Parse\('machine Pause'\)\n"
+                r".*?_clear_volatile_memory.*?\n"
+                r".*?\s+restore_hw_init\(\)\n"
                 r".*?\s+needs_pre_boot = restore_initial_flash_cache\(\)\n",
                 re.DOTALL,
             ),

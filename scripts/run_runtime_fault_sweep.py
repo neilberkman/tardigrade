@@ -12536,9 +12536,15 @@ def prepare_clean_phase1_state():
     _reset_hist_fn = globals().get('_reset_trial_boot_history')
     if callable(_reset_hist_fn):
         _reset_hist_fn('power_on')
+    globals()['_current_boot_reset_kind'] = 'power_on'
     _machine_reset()
     _reset_s = max(0.0, _time.time() - _reset_started)
     monitor.Parse('machine Pause')
+    _volatile_clear_started = _time.time()
+    _clear_volatile_fn = globals().get('_clear_volatile_memory')
+    if callable(_clear_volatile_fn):
+        _clear_volatile_fn()
+    _volatile_clear_s = max(0.0, _time.time() - _volatile_clear_started)
     restore_hw_init()
     _flash_restore_started = _time.time()
     needs_pre_boot = restore_initial_flash_cache()
@@ -12568,10 +12574,14 @@ def prepare_clean_phase1_state():
     _last_phase1_setup_detail = {
         'mode': 'reset_and_flash_restore',
         'machine_reset_s': round(_reset_s, 6),
+        'volatile_clear_s': round(_volatile_clear_s, 6),
         'flash_restore_s': round(_flash_restore_s, 6),
         'other_setup_s': round(max(
             0.0,
-            (_time.time() - _setup_started) - _reset_s - _flash_restore_s,
+            (_time.time() - _setup_started)
+            - _reset_s
+            - _volatile_clear_s
+            - _flash_restore_s,
         ), 6),
         'total_s': round(max(0.0, _time.time() - _setup_started), 6),
     }
