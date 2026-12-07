@@ -777,6 +777,161 @@ class TestConcurrentStateSearch(unittest.TestCase):
             self.assertFalse(row["fault_injected"])
             self.assertIn("boom", row["error"])
 
+    def test_sharded_concurrent_search_matches_serial_and_skips_foreign_prefetch(self):
+        """Item 113: sharded search with workers=2 matches serial parity with zero foreign prefetch."""
+        from recovery_search_shard import ShardedRecoveryStateExplorer
+
+        initial = PersistentState.from_bytes(
+            bytearray([0xFF] * 256), name="nvm", base_address=0x10000000
+        )
+        cal_ops = _make_calibration_ops(count=6)
+        boot_fn = _make_deterministic_boot_fn()
+        selected = tuple(("write", i) for i in range(6))
+
+        for shard_count in (4,):
+            for shard_index in range(shard_count):
+                serial_exp = ShardedRecoveryStateExplorer(
+                    initial,
+                    cal_ops,
+                    first_cuts=selected,
+                    max_cuts=2,
+                    max_new_states=200,
+                    max_wall_time_s=60.0,
+                    clock=lambda: 0.0,
+                    boot_state=boot_fn,
+                    flash_base=0x10000000,
+                    shard_count=shard_count,
+                    shard_index=shard_index,
+                    shard_partition="state_identity",
+                )
+                serial_rows, serial_summary = serial_exp.run()
+
+                workers = [_ThreadedFakeWorker(i, boot_fn, extra_delay_s=0.005) for i in range(2)]
+                coordinator = ConcurrentBootCoordinator(workers, poll_interval_s=0.001)
+                conc_exp = ShardedRecoveryStateExplorer(
+                    initial,
+                    cal_ops,
+                    first_cuts=selected,
+                    max_cuts=2,
+                    max_new_states=200,
+                    max_wall_time_s=60.0,
+                    clock=lambda: 0.0,
+                    boot_state=lambda st, ch, gen: coordinator.boot_state(st, ch, gen),
+                    flash_base=0x10000000,
+                    prefetch_frontier=coordinator.prefetch,
+                    shard_count=shard_count,
+                    shard_index=shard_index,
+                    shard_partition="state_identity",
+                )
+                coordinator.start_window()
+                conc_rows, conc_summary = conc_exp.run()
+                util = coordinator.drain_and_summarize(wall_time_s=0.1)
+
+                self.assertEqual(
+                    [r["recovery_state_search"]["state_identity"] for r in conc_rows],
+                    [r["recovery_state_search"]["state_identity"] for r in serial_rows],
+                )
+                self.assertEqual(
+                    [r["boot_outcome"] for r in conc_rows],
+                    [r["boot_outcome"] for r in serial_rows],
+                )
+                self.assertEqual(conc_exp.partition, serial_exp.partition)
+                self.assertEqual(
+                    conc_summary["states_booted"], serial_summary["states_booted"]
+                )
+                # Shard-aware prefetch must never speculatively boot foreign states.
+                self.assertEqual(util["speculative_boots_discarded"], 0)
+                if serial_summary["states_booted"] >= 2:
+                    self.assertEqual(util["workers_used"], 2)
+
+    def test_sharded_sweep_dispatches_concurrent_workers_with_audit_session_reuse(self):
+        """Item 113: sharded workers=2 runs concurrent search and forwards audit_session."""
+        from pathlib import Path
+        from sweep import run_runtime_sweep
+
+        fake_search_cfg = RecoveryStateSearchConfig(
+            enabled=True, workers=2, shard_count=4, shard_index=0
+        )
+        fake_profile = mock.MagicMock()
+        fake_profile.name = "test_sharded_concurrent"
+        fake_profile.fault_sweep.phase2_fault.state_search = fake_search_cfg
+        fake_profile.fault_sweep.evaluation_mode = "execute"
+        fake_profile.expect.control_outcome = "success"
+        fake_profile.expect.control_slot = None
+        fake_profile.expect.control_image = None
+        fake_profile.has_update_sequence = False
+        fake_profile.success_criteria.image_hash = False
+        fake_profile.success_criteria.pc_in_slot = ""
+        fake_profile.success_criteria.vtor_in_slot = ""
+        fake_profile.success_criteria.marker = None
+        fake_profile.success_criteria.marker_address = None
+        fake_profile.success_criteria.marker_value = None
+        fake_profile.success_criteria.otadata_expect = None
+        fake_profile.success_criteria.allowed_images = ()
+        fake_profile.success_criteria.approved_image_running = None
+
+        captured = {}
+
+        class _FakeSession:
+            def __init__(self):
+                self.control_calls = 0
+
+            def run_control(self, **_kw):
+                self.control_calls += 1
+                return {
+                    "fault_at": -1,
+                    "fault_type": "control",
+                    "fault_injected": False,
+                    "boot_outcome": "success",
+                    "final_boot_outcome": "success",
+                    "signals": {},
+                }
+
+            def enter_rs_worker(self, **_kw):
+                return 1
+
+            def finish_rs_worker(self, _seq, **_kw):
+                pass
+
+        session = _FakeSession()
+
+        def _fake_concurrent(**kwargs):
+            captured.update(kwargs)
+            return [{
+                "fault_at": 0,
+                "fault_type": "rs",
+                "fault_injected": True,
+                "boot_outcome": "success",
+                "signals": {},
+            }]
+
+        with mock.patch(
+            "concurrent_state_search.run_concurrent_state_search",
+            side_effect=_fake_concurrent,
+        ), mock.patch("sweep.build_control_robot_vars", return_value=[]), mock.patch(
+            "sweep.build_fault_robot_vars", return_value=[]
+        ):
+            rows = run_runtime_sweep(
+                repo_root=Path("/tmp"),
+                renode_test="renode-test",
+                robot_suite="tests/ota_fault_point.robot",
+                profile=fake_profile,
+                fault_points=[0],
+                robot_vars=[],
+                work_dir=Path("/tmp"),
+                renode_remote_server_dir="",
+                include_control=True,
+                num_workers=2,
+                evaluation_mode="execute",
+                fault_types_list=["rs"],
+                audit_session=session,
+            )
+
+        self.assertEqual(session.control_calls, 1)
+        self.assertEqual(captured["num_workers"], 2)
+        self.assertIs(captured["audit_session"], session)
+        self.assertEqual(len(rows), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

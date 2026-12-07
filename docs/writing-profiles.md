@@ -3785,11 +3785,13 @@ fault_sweep:
       workers: 4
 ```
 
-- **Deterministic commit order**: One authoritative `RecoveryStateExplorer` on
-  the host dispatches up to `N` independent frontier states concurrently across
-  `N` persistent Renode worker processes and commits outcomes strictly in
-  canonical serial order. Report rows, exact and read-set reuse decisions, and
-  single-unsharded corpus updates match a `workers: 1` run byte-for-byte.
+- **Deterministic commit order**: One authoritative `RecoveryStateExplorer` (or
+  `ShardedRecoveryStateExplorer` when `shard_count > 1`) on
+  the host dispatches up to `N` independent frontier states owned by the active
+  shard concurrently across `N` persistent Renode worker processes and commits
+  outcomes strictly in canonical serial order. Report rows, exact and read-set
+  reuse decisions, shard partition evidence, and corpus updates match a
+  `workers: 1` run byte-for-byte.
 - **Utilization reporting**: `recovery_state_search` records `workers` and
   `worker_utilization` (`workers`, `workers_used`, `wall_time_s`,
   `total_active_s`, `total_idle_s`, `aggregate_utilization`, `boots_completed`,
@@ -3801,12 +3803,14 @@ fault_sweep:
 - **CLI precedence**: Passing `--workers N` on the CLI overrides
   `state_search.workers` from the profile (including `--workers 1` to force a
   serial run).
-- **Single-worker session reuse**: When `workers: 1` runs an execute-mode state
-  search (`plan_only: false`, `replay_only: false`), Tardigrade reuses one
-  persistent Renode process (and its compiled `extra_peripherals`, platform
+- **Persistent session reuse**: For execute-mode state searches (`plan_only:
+  false`, `replay_only: false`, both unsharded and sharded), Tardigrade reuses
+  one persistent Renode process (and its compiled `extra_peripherals`, platform
   load, and prepared multi-phase baseline) across calibration, clean control
   (with hash bypass disabled and validated fail-closed before fault dispatch),
-  and the state-search batch instead of launching three separate processes. Set
+  and state search — serving the entire search on `workers: 1` or acting as
+  Worker 0 alongside `N - 1` newly launched peers when `workers > 1` (recorded
+  under `recovery_state_search.session_reuse`). Set
   `TARDIGRADE_DISABLE_SESSION_REUSE=1` to force separate processes for
   troubleshooting.
 

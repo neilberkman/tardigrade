@@ -296,6 +296,9 @@ def test_should_reuse_single_worker_audit_session_eligibility(monkeypatch):
     ) is True
     assert audit_bootloader._should_reuse_single_worker_audit_session(
         _dummy_profile(), "execute", args, 2
+    ) is True
+    assert audit_bootloader._should_reuse_single_worker_audit_session(
+        _dummy_profile(), "execute", args, 0
     ) is False
     assert audit_bootloader._should_reuse_single_worker_audit_session(
         _dummy_profile(), "state", args, 1
@@ -320,3 +323,103 @@ def test_should_reuse_single_worker_audit_session_eligibility(monkeypatch):
     assert audit_bootloader._should_reuse_single_worker_audit_session(
         _dummy_profile(), "execute", args, 1
     ) is False
+
+
+def test_persistent_audit_session_enters_and_finishes_rs_worker_mode(tmp_path, monkeypatch):
+    import time
+
+    work_dir = tmp_path / "work_rs_worker"
+    work_dir.mkdir()
+
+    fake_script = tmp_path / "fake_rs_worker_session.py"
+    fake_script.write_text(
+        """
+import json, os, sys, time
+from pathlib import Path
+
+session_dir = None
+for i, arg in enumerate(sys.argv):
+    if arg == "--variable" and i + 1 < len(sys.argv):
+        val = sys.argv[i + 1]
+        if val.startswith("AUDIT_SESSION_DIR:"):
+            session_dir = Path(val.split(":", 1)[1])
+
+assert session_dir is not None
+(session_dir / "ready.json").write_text(json.dumps({"ok": True, "startup_s": 0.05}), encoding="utf-8")
+
+seq = 0
+seen = []
+while True:
+    seq += 1
+    req_path = session_dir / f"req_{seq}.json"
+    resp_path = session_dir / f"resp_{seq}.json"
+    while not req_path.is_file():
+        time.sleep(0.01)
+    req = json.loads(req_path.read_text(encoding="utf-8"))
+    cmd = req["cmd"]
+    seen.append(cmd)
+    req_path.unlink()
+    if cmd == "shutdown":
+        resp_path.write_text(json.dumps({"ok": True, "seq": seq}), encoding="utf-8")
+        break
+    if cmd == "rs_worker":
+        worker_dir = Path(req["worker_dir"])
+        worker_dir.mkdir(parents=True, exist_ok=True)
+        (worker_dir / "ready.json").write_text(
+            json.dumps({"ok": True, "flash_base": 0x10000000, "startup_s": 0.0}),
+            encoding="utf-8",
+        )
+        wreq = worker_dir / "req_1.json"
+        while not wreq.is_file():
+            time.sleep(0.01)
+        wdata = json.loads(wreq.read_text(encoding="utf-8"))
+        wreq.unlink()
+        assert wdata["cmd"] == "shutdown"
+        (worker_dir / "resp_1.json").write_text(
+            json.dumps({"ok": True, "seq": 1, "snapshot_start": None}),
+            encoding="utf-8",
+        )
+        resp_path.write_text(json.dumps({"ok": True, "seq": seq, "cmd": cmd}), encoding="utf-8")
+        continue
+    resp_path.write_text(json.dumps({"ok": True, "seq": seq, "cmd": cmd}), encoding="utf-8")
+(session_dir / "seen_cmds.json").write_text(json.dumps(seen), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+
+    def fake_prepare(_renode_test, cmd, _repo_root, _env):
+        return [sys.executable, str(fake_script)] + cmd[1:]
+
+    monkeypatch.setattr(audit_session_mod, "prepare_renode_command", fake_prepare)
+    profile = _dummy_profile()
+
+    with PersistentAuditSession(
+        repo_root=tmp_path,
+        renode_test="renode-test",
+        robot_suite="tests/ota_fault_point.robot",
+        profile=profile,
+        robot_vars=[],
+        work_dir=work_dir,
+        keep_run_artifacts=True,
+    ) as session:
+        worker_dir = session.session_dir / "rs_worker_0"
+        seq = session.enter_rs_worker(
+            worker_dir=worker_dir,
+            robot_vars=[],
+            hash_bypass=True,
+        )
+        deadline = time.monotonic() + 10.0
+        while not (worker_dir / "ready.json").is_file():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        (worker_dir / "req_1.json").write_text(
+            json.dumps({"cmd": "shutdown", "seq": 1}), encoding="utf-8"
+        )
+        while not (worker_dir / "resp_1.json").is_file():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        session.finish_rs_worker(seq, timeout_s=10.0)
+
+    seen = json.loads((work_dir / "audit_session" / "seen_cmds.json").read_text(encoding="utf-8"))
+    assert seen == ["rs_worker", "shutdown"]
+

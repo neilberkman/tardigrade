@@ -337,6 +337,27 @@ class ShardedRecoveryStateExplorer(RecoveryStateExplorer):
         return (state.identity_hex() not in self._foreign and
                 super(ShardedRecoveryStateExplorer, self)._needs_boot(parent, state))
 
+    def _prefetch_owns_candidate(self, parent, candidate_state, chain, generation):
+        if parent is None:
+            return True
+        identity = candidate_state.identity_hex()
+        if identity in self._foreign:
+            return False
+        if self.order == "write_site":
+            if self._write_site_phase in ("roots", "partition"):
+                return False
+            owner = self._write_site_owner_by_identity.get(identity)
+            return owner is None or owner == self.shard_index
+        if generation == 2:
+            if self.shard_partition == "call_context":
+                _key, owner = self._call_context_partition(
+                    identity, chain, preview=True
+                )
+            else:
+                owner = state_owner(identity, self.shard_count)
+            return owner == self.shard_index
+        return True
+
     def _visit(self, parent, index, state):
         if (
             parent is not None
