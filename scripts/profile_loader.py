@@ -201,7 +201,7 @@ def _is_mram_backend(
             try:
                 if candidate.is_file():
                     repl_text = candidate.read_text(encoding="utf-8", errors="ignore").lower()
-                    if "mram" in repl_text:
+                    if "mram" in repl_text or "custommemoryfaulttracker" in repl_text:
                         return True
             except OSError:
                 continue
@@ -678,6 +678,7 @@ def _validate_distinct_states_strategy(
             "An521NvmInterceptor",
             "CFIFlash",
             "MappedMRAMTracker",
+            "CustomMemoryFaultTracker",
             "Memory.NVMemory",
         )
         for candidate in candidates:

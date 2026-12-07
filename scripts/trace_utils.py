@@ -43,7 +43,7 @@ def _mram_trace_base(profile: Any, repo_root: Optional[Path]) -> Optional[int]:
     repl = strip_repl_comments(_read_repl_with_includes(path))
     definitions = re.findall(
         rf"^{re.escape(backend)}:[ \t]*(?:[\w.]+\.)?"
-        r"(MappedMRAMTracker|MRAMMemory|NVMemory)\b([^\n]*)((?:\n[ \t]+[^\n]*)*)",
+        r"(MappedMRAMTracker|CustomMemoryFaultTracker|MRAMMemory|NVMemory)\b([^\n]*)((?:\n[ \t]+[^\n]*)*)",
         repl,
         re.MULTILINE,
     )
@@ -51,7 +51,7 @@ def _mram_trace_base(profile: Any, repo_root: Optional[Path]) -> Optional[int]:
         return None
     kind, registration, properties = definitions[0]
     address = r"(0[xX][0-9a-fA-F]+|[0-9]+)"
-    if kind == "MappedMRAMTracker":
+    if kind in ("MappedMRAMTracker", "CustomMemoryFaultTracker"):
         # The tracker's own registration is a control aperture.
         bases = re.findall(rf"^[ \t]+FlashBaseAddress:[ \t]*{address}[ \t]*$", properties, re.MULTILINE)
     else:

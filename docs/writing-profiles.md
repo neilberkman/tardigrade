@@ -4525,7 +4525,50 @@ together when tracking starts, before the first tracked operation:
   uncorrectable program units at that same boundary, using the backend's
   uncorrectable-word table format with region-relative byte offsets.
 
-#### Opting custom `extra_peripherals` NVM models into first-read observation and read-set reuse
+#### Standalone-compatible custom memory models with `CustomMemoryFaultTracker`
+
+Custom `extra_peripherals` storage models that must also compile and run in
+non-Tardigrade Renode test suites do **not** need a compile-time dependency on
+`peripherals/ITardigradeFaultInjectable.cs`. Instead, attach Tardigrade's
+built-in `Miscellaneous.CustomMemoryFaultTracker` sidecar (loaded automatically
+by Tardigrade during audits) to your standalone peripheral via
+`TargetPeripheral` in an audit overlay `.repl`:
+
+```text
+using "my_standalone_platform.repl"
+
+mramTracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000
+    TargetPeripheral: customMem
+    FlashBaseAddress: 0x10100000
+    FlashSize: 0x10000
+    ProgramUnitSize: 16
+    EraseFill: 0xFF
+```
+
+The standalone peripheral only needs standard `System` delegate properties or
+CLR events (zero Tardigrade types):
+
+- **Backing bytes**: `RawReadBytes(long, int)` / `RawWriteBytes(long, byte[], int, int)` (or standard `ReadBytes`/`WriteBytes` or `IBytePeripheral` `ReadByte`/`WriteByte`) plus `Size` (`IKnownSize`).
+- **Reads**: `Action<long, int, bool> ReadHook` (or `Action<long, int> ReadHook`, or `event Action<long, int, bool> MemoryRead`). The `bool` flag requests an unmasked read (`PersistentReadSetTracker.RecordUnmaskedRead`) for pre-erase / ECC-check accesses that depend on storage state prior to a same-operation overwrite.
+- **Programs**: `Func<long, byte[], byte[], byte[]> ProgramHook` (`(offset, preBytes, intendedBytes) => effectiveBytes`, returning `null` to suppress writes after a power-loss cut), or `event Action<long, byte[], byte[]> WordProgrammed`.
+- **Erases**: `Func<long, int, byte[], byte[]> EraseHook` (`(offset, length, preEraseBytes) => effectiveBytes`, returning `null` after a power-loss cut), or `event Action<long, int, byte[]> BlockErased`.
+- **Uncorrectable reads (optional)**: `Func<long, int, bool> UncorrectableReadHook` (if omitted, `ReadHook` automatically raises a CPU bus error on uncorrectable words).
+
+`CustomMemoryFaultTracker` provides the full `ITardigradeFaultInjectable`,
+`MramTornWordMode` (`untouched`, `erased`, `half`, `half_retain`, `programmed`,
+`uncorrectable`, `corrupted` using Tardigrade's canonical 32-bit LCG PRNG),
+`PersistentReadObserver`, `PersistentReadSetTracker` (with `blindWriteMask`),
+`RecoveryTraceTimes`, `DrainProgramTraceContexts()`, tracking start/stop
+boundaries, uncorrectable-word maps, and tlib-safe deferred power-loss CPU
+halting (`ExecuteInNearestSyncedState`).
+
+For any storage backend exposing `CutCpu`, `HaltOnCut`, `TraceWrites`, or
+`TraceWritePc` (including `CustomMemoryFaultTracker` and standalone custom
+models), `run_runtime_fault_sweep.py` automatically wires `CutCpu` to the
+target CPU and enables `HaltOnCut`, `TraceWrites`, and `TraceWritePc` across
+calibration, Phase 1, and Phase 2 boots without setup-script glue.
+
+#### Opting custom `extra_peripherals` NVM models directly into first-read observation and read-set reuse
 
 `boot_time_breakdown.first_persistent_read`, `state_search.snapshot_start`, and
 `state_search.read_set_reuse` discover read-observation support on the active

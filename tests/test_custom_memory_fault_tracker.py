@@ -1,0 +1,210 @@
+# Copyright (c) 2026 Neil Berkman
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for Item 130: CustomMemoryFaultTracker and automatic CutCpu/HaltOnCut/TraceWrites/TraceWritePc arming."""
+
+from __future__ import annotations
+
+import ast
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from profile_loader import (  # noqa: E402
+    _is_mram_backend,
+    _validate_distinct_states_strategy,
+    FaultSweepConfig,
+)
+from trace_utils import _mram_trace_base  # noqa: E402
+
+
+def _load_runtime_functions(*names: str) -> dict:
+    src = (ROOT / "scripts" / "run_runtime_fault_sweep.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    wanted = set(names)
+    selected = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert {n.name for n in selected} == wanted
+    mod = ast.Module(body=selected, type_ignores=[])
+    ns: dict = {
+        "log": lambda _msg: None,
+        "get_optional_var": lambda _name, default="": default,
+        "_DISARM_SENTINEL": 0xFFFFFFFFFFFFFFFF,
+    }
+    exec(compile(mod, "run_runtime_fault_sweep.py", "exec"), ns)
+    return ns
+
+
+class CustomMemoryFaultTracker:
+    pass
+
+
+class PlainFlashModel:
+    pass
+
+
+class _FakeMachine(dict):
+    def __init__(self, entries: dict, cpus: list):
+        super().__init__(entries)
+        self.SystemBus = SimpleNamespace(GetCPUs=lambda: list(cpus))
+
+
+def test_minimal_custom_memory_fixture_is_standalone_and_under_150_lines() -> None:
+    fixture = ROOT / "tests" / "fixtures" / "custom_memory_tracker" / "MinimalCustomMemory.cs"
+    text = fixture.read_text(encoding="utf-8")
+    assert len(text.splitlines()) < 150
+    code_only = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("//")
+    )
+    for forbidden in (
+        "ITardigradeFaultInjectable",
+        "PersistentReadObserver",
+        "PersistentReadSetTracker",
+        "CustomMemoryFaultTracker",
+        "FaultTracker",
+    ):
+        assert forbidden not in code_only
+
+
+def test_resolve_backend_classifies_custom_memory_fault_tracker_as_mram() -> None:
+    ns = _load_runtime_functions("resolve_backend")
+    tracker = CustomMemoryFaultTracker()
+    plain = PlainFlashModel()
+    machine = _FakeMachine({"sysbus.storage": tracker, "sysbus.flash0": plain}, [])
+
+    def _run(name: str) -> str:
+        ns["monitor"] = SimpleNamespace(
+            Machine=machine,
+            GetVariable=lambda k: name if k == "flash_backend" else "",
+        )
+        return ns["resolve_backend"]()["kind"]
+
+    # Positive: CustomMemoryFaultTracker resolves to kind == "mram" under any sysbus name.
+    assert _run("storage") == "mram"
+    # Negative: unrelated peripheral under a non-mram name resolves to "fast".
+    assert _run("flash0") == "fast"
+
+
+def test_arm_backend_cut_and_trace_properties_wires_cpu_halt_and_tracing() -> None:
+    ns = _load_runtime_functions(
+        "_resolve_backend_cut_cpu",
+        "_arm_backend_cut_and_trace_properties",
+        "arm_fault",
+        "arm_erase_fault",
+        "_enable_fine_trace",
+    )
+
+    class _CustomCutBackend:
+        def __init__(self) -> None:
+            self.CutCpu = None
+            self.HaltOnCut = False
+            self.TraceWrites = False
+            self.TraceWritePc = False
+            self.WriteTraceEnabled = False
+            self.EraseTraceEnabled = False
+            self.WriteFaultMode = 0
+            self.FaultAtWordWrite = 0
+            self.LastFaultInjected = False
+            self.FaultEverFired = False
+            self.DriverErrorFired = False
+            self.EraseFaultMode = 0
+            self.FaultAtPageErase = 0
+            self.EraseFaultFired = False
+            self.PerWriteAccurate = True
+            self.cleared = 0
+
+        def WriteTraceClear(self) -> None:
+            self.cleared += 1
+
+        def EraseTraceClear(self) -> None:
+            self.cleared += 1
+
+    cpu = object()
+    custom = _CustomCutBackend()
+    ns["monitor"] = SimpleNamespace(
+        Machine=_FakeMachine({"sysbus.cpu": cpu, "sysbus.storage": custom}, [cpu])
+    )
+    ns["backend"] = {"kind": "mram", "data": custom, "controller": None}
+    ns["_require_mram_torn_word_support"] = lambda: None
+    ns["_apply_mram_torn_word_mode"] = lambda: None
+    ns["_require_torn_word_support"] = lambda: None
+    ns["_require_mram_uncorrectable_support"] = lambda: None
+    ns["mram_torn_word"] = "corrupted"
+
+    # Initial automatic wiring sets CutCpu, HaltOnCut, TraceWrites, TraceWritePc.
+    ns["_arm_backend_cut_and_trace_properties"]()
+    assert custom.CutCpu is cpu
+    assert custom.HaltOnCut is True
+    assert custom.TraceWrites is True
+    assert custom.TraceWritePc is True
+
+    # Non-power-loss write_fault_mode (e.g. bit_flip == 1) disables HaltOnCut so execution continues.
+    ns["arm_fault"](5, write_fault_mode=1)
+    assert custom.HaltOnCut is False
+    assert custom.CutCpu is cpu
+
+    # Power-loss write_fault_mode == 0 re-enables HaltOnCut automatically.
+    ns["arm_fault"](5, write_fault_mode=0)
+    assert custom.HaltOnCut is True
+
+    # Erase fault always enables HaltOnCut automatically.
+    custom.HaltOnCut = False
+    ns["arm_erase_fault"](2, erase_fault_mode=0)
+    assert custom.HaltOnCut is True
+
+    # _enable_fine_trace sets TraceWrites and TraceWritePc alongside WriteTraceEnabled.
+    custom.TraceWrites = False
+    custom.TraceWritePc = False
+    ns["_enable_fine_trace"](custom)
+    assert custom.WriteTraceEnabled is True
+    assert custom.TraceWrites is True
+    assert custom.TraceWritePc is True
+
+    # Negative: backend without CutCpu/HaltOnCut/TraceWrites/TraceWritePc is handled cleanly without error.
+    minimal = SimpleNamespace(WriteTraceEnabled=False, WriteTraceClear=lambda: None)
+    ns["backend"] = {"kind": "fast", "data": minimal, "controller": None}
+    ns["_arm_backend_cut_and_trace_properties"]()
+    assert not hasattr(minimal, "CutCpu")
+
+
+def test_profile_loader_and_trace_utils_recognize_custom_memory_fault_tracker(
+    tmp_path: Path,
+) -> None:
+    repl = tmp_path / "custom_board.repl"
+    repl.write_text(
+        "storage: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000\n"
+        "    TargetPeripheral: customMem\n"
+        "    FlashBaseAddress: 0x10200000\n"
+        "    FlashSize: 0x4000\n"
+        "    ProgramUnitSize: 16\n",
+        encoding="utf-8",
+    )
+    assert _is_mram_backend(str(repl), "storage", profile_path=tmp_path / "p.yaml") is True
+
+    fs = FaultSweepConfig(
+        mode="runtime",
+        evaluation_mode="execute",
+        sweep_strategy="distinct_states",
+    )
+    _validate_distinct_states_strategy(
+        fs,
+        platform=str(repl),
+        flash_backend="storage",
+        profile_path=tmp_path / "p.yaml",
+    )
+
+    profile = SimpleNamespace(
+        platform=str(repl),
+        flash_backend="storage",
+        profile_path=tmp_path / "p.yaml",
+        extra_peripherals=[],
+    )
+    assert _mram_trace_base(profile, repo_root=tmp_path) == 0x10200000
