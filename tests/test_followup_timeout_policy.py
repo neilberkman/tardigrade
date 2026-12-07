@@ -16,7 +16,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from audit_report import compute_verdict, summarize_runtime_sweep  # noqa: E402
-from fault_classification import result_is_timeout  # noqa: E402
+from fault_classification import result_is_timeout, result_issue_reasons  # noqa: E402
 from profile_loader import ProfileError, load_profile  # noqa: E402
 from report_security_status import build_security_aggregate  # noqa: E402
 from result_checks import annotate_result_checks  # noqa: E402
@@ -211,3 +211,161 @@ def test_allow_followup_timeout_rejects_non_boolean(tmp_path: Path) -> None:
         load_profile(_write_profile(tmp_path, {"expect": {"allow_followup_timeout": "yes"}}))
     with pytest.raises(ProfileError, match="allow_followup_timeout"):
         load_profile(_write_profile(tmp_path, {"fault_sweep": {"allow_followup_timeout": "yes"}}))
+
+
+def test_exploratory_mode_followup_timeout_fails_verdict_like_cycle0_timeout(
+    tmp_path: Path,
+) -> None:
+    """Round 44 / Item 149 case 1: exploratory mode fails verdict on follow-up timeout just like cycle-0 timeout."""
+    prof = load_profile(
+        _write_profile(
+            tmp_path,
+            {"expect": {"mode": "exploratory", "should_find_issues": False}},
+        )
+    )
+    assert prof.expect.mode == "exploratory"
+
+    # Follow-up cycle timeout after passing cycle 0
+    followup_rows = _two_cycle_hang_results()
+    annotate_result_checks(followup_rows, prof, repo_root=ROOT)
+    followup_summary = summarize_runtime_sweep(
+        followup_rows, total_writes=10, profile=prof
+    )
+    followup_verdict = compute_verdict(followup_summary, prof.expect)
+
+    # Initial cycle-0 timeout
+    cycle0_rows = copy.deepcopy(_two_cycle_hang_results())
+    cycle0_rows[1].update(
+        {
+            "boot_outcome": "timeout",
+            "initial_boot_outcome": "timeout",
+            "final_boot_outcome": "timeout",
+            "boot_slot": None,
+            "boot_cycles": [
+                {
+                    "cycle": 0,
+                    "boot_outcome": "timeout",
+                    "boot_slot": None,
+                    "stop_reason": "wall_timeout(10s)",
+                },
+                {"cycle": 1, "boot_outcome": "skipped", "boot_slot": None},
+            ],
+            "multi_boot_analysis": {
+                "status": "timeout",
+                "initial_outcome": "timeout",
+                "final_outcome": "timeout",
+            },
+        }
+    )
+    annotate_result_checks(cycle0_rows, prof, repo_root=ROOT)
+    cycle0_summary = summarize_runtime_sweep(cycle0_rows, total_writes=10, profile=prof)
+    cycle0_verdict = compute_verdict(cycle0_summary, prof.expect)
+
+    assert followup_summary["timeout_points"] == 1
+    assert cycle0_summary["timeout_points"] == 1
+    assert followup_summary["campaign_complete"] is False
+    assert cycle0_summary["campaign_complete"] is False
+    assert followup_verdict != "PASS"
+    assert followup_verdict.startswith("FAIL")
+    assert cycle0_verdict.startswith("FAIL")
+
+
+def test_bus_fault_cycle0_with_followup_timeout_counts_timeout_and_documents_dos_suppression(
+    tmp_path: Path,
+) -> None:
+    """Round 44 / Item 149 case 2: bus_fault cycle 0 + cycle-1 timeout still counts as timeout.
+
+    Under non-availability models without an unexpected boot slot, ``bus_fault``
+    is classified as safe denial-of-service in ``result_issue_reasons()`` (the
+    target faulted before reaching validation/invariant paths, so ``issue_points``
+    suppresses all issue reasons on the bus_fault outcome). Even so, the
+    unresolved cycle-1 timeout must still be counted (``timeout_points == 1``,
+    ``verified == False``, ``verdict != "PASS"``), and the recorded
+    ``invariant_violations`` stay attached to the row for inspection.
+    """
+    prof = load_profile(
+        _write_profile(
+            tmp_path,
+            {
+                "expect": {"mode": "exploratory", "should_find_issues": False},
+                "stimulus": {"require_completion": True},
+            },
+        )
+    )
+    rows = _two_cycle_hang_results()
+    rows[1].pop("timeout", None)
+    rows[1].update(
+        {
+            "boot_outcome": "bus_fault",
+            "initial_boot_outcome": "bus_fault",
+            "final_boot_outcome": "timeout",
+            "boot_slot": None,
+            "boot_cycles": [
+                {"cycle": 0, "boot_outcome": "bus_fault", "boot_slot": None},
+                {
+                    "cycle": 1,
+                    "boot_outcome": "timeout",
+                    "boot_slot": None,
+                    "stop_reason": "wall_timeout(10s)",
+                    "stimulus_status": {
+                        "has_stimulus": True,
+                        "expected": 1,
+                        "delivered": 1,
+                        "completed": 0,
+                        "pending": 1,
+                        "rejected": 0,
+                        "cancelled": 0,
+                        "all_completed": False,
+                        "failed": True,
+                        "errors": [{"id": 1, "kind": "awaiting_response"}],
+                    },
+                },
+            ],
+            "multi_boot_analysis": {
+                "status": "timeout",
+                "initial_outcome": "bus_fault",
+                "final_outcome": "timeout",
+            },
+        }
+    )
+
+    annotate_result_checks(rows, prof, repo_root=ROOT)
+    fault_row = rows[1]
+
+    # Follow-up timeout is counted and fails the verdict even under exploratory mode.
+    assert fault_row["followup_timeout"] is True
+    assert fault_row["followup_timeout_cycles"] == [1]
+    assert fault_row["verified"] is False
+    assert fault_row["status"] == "infrastructure_failure"
+    assert fault_row["error_kind"] == "followup_timeout"
+    assert fault_row["effective_outcome"] == "bus_fault"
+    assert result_is_timeout(fault_row) is True
+    assert len(fault_row.get("invariant_violations") or []) == 1
+    assert fault_row["invariant_violations"][0]["finding"] == "stimulus_incomplete"
+
+    # Without an unexpected slot or availability model, bus_fault returns early
+    # in result_issue_reasons() as safe DoS; the follow-up timeout still gates verdict.
+    assert result_issue_reasons(fault_row, "success") == []
+
+    summary = summarize_runtime_sweep(rows, total_writes=10, profile=prof)
+    assert summary["timeout_points"] == 1
+    assert summary["campaign_complete"] is False
+    verdict = compute_verdict(summary, prof.expect)
+    assert verdict != "PASS"
+    assert verdict.startswith("FAIL")
+
+    # Under an availability model (rc_injection fault_type='x'), bus_fault does
+    # not return early, so both the invariant violation and follow-up timeout surface.
+    avail_row = copy.deepcopy(fault_row)
+    avail_row["rc_injection_severity_model"] = "availability"
+    avail_row["fault_type"] = "x"
+    reasons = result_issue_reasons(avail_row, "success")
+    assert "invariant" in reasons
+    assert "boot_outcome" in reasons
+    assert result_is_timeout(avail_row) is True
+
+    # Even when the producer also sets the broad top-level timeout=True flag,
+    # the follow-up timeout still counts and fails the verdict.
+    flagged_row = copy.deepcopy(fault_row)
+    flagged_row["timeout"] = True
+    assert result_is_timeout(flagged_row) is True
