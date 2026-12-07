@@ -431,6 +431,7 @@ class StimulusAPI:
         self._uart_sessions = {}
         self._exchanges = []
         self._next_exchange_id = 1
+        self._last_progress_at_s = {}
 
     @staticmethod
     def _validate_response_timeout(value):
@@ -1051,11 +1052,15 @@ class StimulusAPI:
             now_val = float(now_s)
             target_boot = self.boot_index if boot_index is None else int(boot_index)
             expired_ids = []
+            seen_queue_heads = set()
             for item in self._queued:
                 if int(item.get("boot_index", 0)) != target_boot:
                     continue
                 if self._item_complete(item):
                     continue
+                queue_key = (target_boot, item.get("idle_symbol"))
+                is_queue_head = queue_key not in seen_queue_heads
+                seen_queue_heads.add(queue_key)
                 if item.get("delivered") and item.get("response_predicate") is not None:
                     eff_timeout = item.get("response_timeout_s")
                     if eff_timeout is None:
@@ -1097,6 +1102,11 @@ class StimulusAPI:
                     and not force
                     and criteria_held_since_s is not None
                 ):
+                    if not is_queue_head:
+                        # A predecessor in this FIFO queue is still actively
+                        # awaiting delivery or response; do not expire queued
+                        # followers against the boot-wide criteria anchor.
+                        continue
                     eff_timeout = item.get("response_timeout_s")
                     if eff_timeout is None:
                         eff_timeout = self._default_response_timeout_s
@@ -1104,7 +1114,15 @@ class StimulusAPI:
                         eff_timeout = float(default_timeout_s)
                     if eff_timeout is None and not force:
                         continue
-                    elapsed_held = max(0.0, now_val - float(criteria_held_since_s))
+                    anchor_s = float(criteria_held_since_s)
+                    last_prog = self._last_progress_at_s.get(queue_key)
+                    if (
+                        last_prog is not None
+                        and float(last_prog) <= now_val
+                        and float(last_prog) > anchor_s
+                    ):
+                        anchor_s = float(last_prog)
+                    elapsed_held = max(0.0, now_val - anchor_s)
                     if not force and (elapsed_held + 1e-9) < float(eff_timeout):
                         continue
                     item["response_timed_out"] = True
@@ -1367,6 +1385,13 @@ class StimulusAPI:
             self._maybe_notify_boot_complete(current_boot, last_event)
         return int(item["id"])
 
+    def _record_queue_progress(self, item):
+        now_t = self._current_time_s()
+        if now_t is None:
+            return
+        key = (int(item.get("boot_index", 0)), item.get("idle_symbol"))
+        self._last_progress_at_s[key] = float(now_t)
+
     def _deliver(self, item, handoff=None):
         raw_peripheral = item["peripheral"]
         is_uart_session = isinstance(raw_peripheral, UartSession)
@@ -1462,6 +1487,7 @@ class StimulusAPI:
             event["handoff"] = str(handoff)
         item["delivered"] = True
         item["delivered_at_s"] = self._current_time_s()
+        self._record_queue_progress(item)
         event_index = len(self._events)
         self._events.append(event)
         try:
@@ -1535,6 +1561,7 @@ class StimulusAPI:
                 continue
             if bool(predicate(response)):
                 item["response_matched"] = True
+                self._record_queue_progress(item)
                 frame_id = int(item["id"])
                 matched.append(frame_id)
                 self._events.append(
@@ -1667,6 +1694,7 @@ class StimulusAPI:
         self._uart_sessions = {}
         self._exchanges = []
         self._next_exchange_id = 1
+        self._last_progress_at_s = {}
         self._queued = []
         self._events = []
         self._hook_callbacks = {}
