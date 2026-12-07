@@ -234,3 +234,23 @@ def test_custom_memory_fault_tracker_raises_synchronous_bus_access_exception() -
     assert "throw new BusAccessException(BusAccessError.GenericError);" in body
     assert "ResolveNvicForCpu(" in body
     assert "GetPeripheralsOfType<NVIC>().FirstOrDefault()" not in src
+
+
+def test_custom_memory_fault_tracker_interruption_hooks_and_tb_restart() -> None:
+    """Item 166: exposes command-interruption hooks and unwinds TB in ScheduleDeferredPowerLossHalt."""
+    src = (ROOT / "peripherals" / "CustomMemoryFaultTracker.cs").read_text(encoding="utf-8")
+    for token in (
+        "OperationInterruptedHook",
+        "ProgramWithStatusHook",
+        "EraseWithStatusHook",
+        "TryInterceptProgram(",
+        "TryInterceptErase(",
+        "LastOperationInterrupted",
+    ):
+        assert token in src
+    start = src.index("private void ScheduleDeferredPowerLossHalt(")
+    end = src.index("private byte[] ApplyProgramFault(", start)
+    halt_body = src[start:end]
+    assert "OnPossessedThread" in halt_body
+    assert "RequestTranslationBlockRestart(" in halt_body
+    assert "AddHook(" in halt_body
