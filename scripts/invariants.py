@@ -5202,22 +5202,155 @@ _ALL_INVARIANTS: List[InvariantFn] = [
 ]
 
 
+_STIMULUS_SCOPE_PRECEDENCE: Dict[str, Tuple[str, ...]] = {
+    "clean_phases": ("clean_phases", "all"),
+    "control_cycle_0": ("control_cycle_0", "control", "cycle_0", "all"),
+    "control_repeat_cycles": ("control_repeat_cycles", "control", "repeat_cycles", "all"),
+    "faulted_cycle_0": ("faulted_cycle_0", "faulted", "cycle_0", "all"),
+    "faulted_repeat_cycles": ("faulted_repeat_cycles", "faulted", "repeat_cycles", "all"),
+}
+
+
+def _normalize_required_exchange_labels(raw: Any) -> Tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        label = raw.strip()
+        return (label,) if label else ()
+    if not isinstance(raw, (list, tuple, set)):
+        return ()
+    labels: List[str] = []
+    for entry in raw:
+        label = str(entry or "").strip()
+        if label and label not in labels:
+            labels.append(label)
+    return tuple(labels)
+
+
+def _cycle_stimulus_scope_name(is_control: bool, cycle_index: int) -> str:
+    prefix = "control" if is_control else "faulted"
+    return "{}_cycle_0".format(prefix) if int(cycle_index) == 0 else "{}_repeat_cycles".format(prefix)
+
+
+def _resolve_stimulus_scope_policy(
+    cfg: Dict[str, Any],
+    scope_name: str,
+) -> Tuple[bool, Tuple[str, ...]]:
+    """Resolve ``(require_stimulus_present, require_exchanges)`` for a leaf scope.
+
+    Precedence for each setting independently:
+      1. Most-specific scope match across ``scopes.<scope>`` and per-scope mapping
+         form of ``require_stimulus_present`` / ``require_exchanges``:
+         leaf scope -> role group (``control``/``faulted``) ->
+         cycle group (``cycle_0``/``repeat_cycles``) -> ``all``.
+      2. Top-level scalar default (bool for ``require_stimulus_present``,
+         list of labels for ``require_exchanges``).
+      3. Built-in default (``False``, ``()``).
+    """
+    chain = _STIMULUS_SCOPE_PRECEDENCE.get(scope_name, (scope_name, "all"))
+    scopes_cfg = cfg.get("scopes") if isinstance(cfg.get("scopes"), dict) else {}
+    raw_present = cfg.get("require_stimulus_present")
+    raw_exchanges = cfg.get("require_exchanges")
+
+    resolved_present: Optional[bool] = None
+    for candidate in chain:
+        scope_entry = scopes_cfg.get(candidate)
+        if (
+            isinstance(scope_entry, dict)
+            and "require_stimulus_present" in scope_entry
+            and scope_entry["require_stimulus_present"] is not None
+        ):
+            resolved_present = bool(scope_entry["require_stimulus_present"])
+            break
+        if (
+            isinstance(raw_present, dict)
+            and candidate in raw_present
+            and raw_present[candidate] is not None
+        ):
+            resolved_present = bool(raw_present[candidate])
+            break
+    if resolved_present is None:
+        resolved_present = (
+            bool(raw_present)
+            if (raw_present is not None and not isinstance(raw_present, dict))
+            else False
+        )
+
+    resolved_exchanges: Optional[Tuple[str, ...]] = None
+    for candidate in chain:
+        scope_entry = scopes_cfg.get(candidate)
+        if (
+            isinstance(scope_entry, dict)
+            and "require_exchanges" in scope_entry
+            and scope_entry["require_exchanges"] is not None
+        ):
+            resolved_exchanges = _normalize_required_exchange_labels(
+                scope_entry["require_exchanges"]
+            )
+            break
+        if (
+            isinstance(raw_exchanges, dict)
+            and candidate in raw_exchanges
+            and raw_exchanges[candidate] is not None
+        ):
+            resolved_exchanges = _normalize_required_exchange_labels(
+                raw_exchanges[candidate]
+            )
+            break
+    if resolved_exchanges is None:
+        resolved_exchanges = (
+            _normalize_required_exchange_labels(raw_exchanges)
+            if (raw_exchanges is not None and not isinstance(raw_exchanges, dict))
+            else ()
+        )
+
+    return resolved_present, resolved_exchanges
+
+
+def _format_stimulus_issue_summary(issue: Dict[str, Any]) -> str:
+    base = (
+        "{}: completed {}/{}, pending={}, rejected={}, cancelled={}".format(
+            issue["reason"],
+            issue["completed"],
+            issue["expected"],
+            issue["pending"],
+            issue["rejected"],
+            issue["cancelled"],
+        )
+    )
+    missing_exchanges = issue.get("missing_exchanges")
+    if missing_exchanges:
+        base += ", missing_exchanges=[{}]".format(
+            ", ".join(str(label) for label in missing_exchanges)
+        )
+    return base
+
+
 def _stimulus_status_is_incomplete(
     status: Any,
     *,
     require_stimulus_present: bool = False,
+    require_exchanges: Optional[Sequence[str]] = None,
 ) -> Optional[Dict[str, Any]]:
+    required_labels = _normalize_required_exchange_labels(require_exchanges)
     if not isinstance(status, dict):
-        if require_stimulus_present:
-            return {
+        if require_stimulus_present or required_labels:
+            missing_out: Dict[str, Any] = {
                 "reason": "missing_stimulus_status",
                 "expected": 0,
                 "completed": 0,
                 "pending": 0,
                 "rejected": 0,
+                "timed_out": 0,
                 "cancelled": 0,
+                "intentionally_cancelled": 0,
+                "producer_failed": 0,
                 "errors": [],
             }
+            if required_labels:
+                missing_out["required_exchanges"] = list(required_labels)
+                missing_out["missing_exchanges"] = list(required_labels)
+            return missing_out
         return None
     expected = int(status.get("expected", 0) or 0)
     completed = int(status.get("completed", 0) or 0)
@@ -5230,6 +5363,7 @@ def _stimulus_status_is_incomplete(
     failed = bool(status.get("failed", False))
     all_completed = status.get("all_completed")
     errors = list(status.get("errors") or ())
+    exchanges = list(status.get("exchanges") or ())
     explicit_reason = str(status.get("reason") or "").strip()
     if not explicit_reason:
         for err in errors:
@@ -5242,7 +5376,7 @@ def _stimulus_status_is_incomplete(
                 break
     if expected <= 0 and not failed and producer_failed <= 0:
         if require_stimulus_present:
-            return {
+            no_stim_out: Dict[str, Any] = {
                 "reason": "no_stimulus_queued",
                 "expected": 0,
                 "completed": 0,
@@ -5253,6 +5387,27 @@ def _stimulus_status_is_incomplete(
                 "intentionally_cancelled": 0,
                 "producer_failed": 0,
                 "errors": errors,
+                "exchanges": exchanges,
+            }
+            if required_labels:
+                no_stim_out["required_exchanges"] = list(required_labels)
+                no_stim_out["missing_exchanges"] = list(required_labels)
+            return no_stim_out
+        if required_labels:
+            return {
+                "reason": "missing_required_exchange",
+                "expected": 0,
+                "completed": 0,
+                "pending": 0,
+                "rejected": 0,
+                "timed_out": 0,
+                "cancelled": 0,
+                "intentionally_cancelled": 0,
+                "producer_failed": 0,
+                "errors": errors,
+                "exchanges": exchanges,
+                "required_exchanges": list(required_labels),
+                "missing_exchanges": list(required_labels),
             }
         return None
     if (
@@ -5289,11 +5444,38 @@ def _stimulus_status_is_incomplete(
             "intentionally_cancelled": intentionally_cancelled,
             "producer_failed": producer_failed,
             "errors": errors,
-            "exchanges": list(status.get("exchanges") or ()),
+            "exchanges": exchanges,
         }
         if explicit_reason:
             issue_out["failure_reason"] = explicit_reason
         return issue_out
+    if required_labels:
+        completed_labels = {
+            str(ex.get("label") or "").strip()
+            for ex in exchanges
+            if isinstance(ex, dict)
+            and str(ex.get("label") or "").strip()
+            and str(ex.get("status") or "").strip().lower() == "completed"
+        }
+        missing_labels = [
+            label for label in required_labels if label not in completed_labels
+        ]
+        if missing_labels:
+            return {
+                "reason": "missing_required_exchange",
+                "expected": expected,
+                "completed": completed,
+                "pending": pending,
+                "rejected": rejected,
+                "timed_out": timed_out,
+                "cancelled": cancelled,
+                "intentionally_cancelled": intentionally_cancelled,
+                "producer_failed": producer_failed,
+                "errors": errors,
+                "exchanges": exchanges,
+                "required_exchanges": list(required_labels),
+                "missing_exchanges": missing_labels,
+            }
     return None
 
 
@@ -5321,7 +5503,6 @@ def check_stimulus_completion(
     require_on_control = bool(cfg.get("require_on_control", True))
     require_on_clean_phases = bool(cfg.get("require_on_clean_phases", True))
     require_on_faulted = bool(cfg.get("require_on_faulted", True))
-    require_present = bool(cfg.get("require_stimulus_present", False))
     only_on_success_boots = bool(cfg.get("only_on_success_boots", False))
     raw_ignored_outcomes = cfg.get("ignore_boot_outcomes")
     ignore_boot_outcomes = set()
@@ -5350,31 +5531,31 @@ def check_stimulus_completion(
         else []
     )
     if require_on_clean_phases:
+        clean_require_present, clean_require_exchanges = _resolve_stimulus_scope_policy(
+            cfg, "clean_phases"
+        )
         for p_idx, prec in enumerate(phase_records):
             if not isinstance(prec, dict) or prec.get("fault_injection") is not False:
                 continue
             pname = str(prec.get("phase_name") or "phase_{}".format(p_idx))
             phase_status = prec.get("stimulus_status")
             issue = _stimulus_status_is_incomplete(
-                phase_status, require_stimulus_present=require_present
+                phase_status,
+                require_stimulus_present=clean_require_present,
+                require_exchanges=clean_require_exchanges,
             )
             if issue is not None:
                 raise InvariantViolation(
                     "stimulus_completion",
-                    "clean update_sequence phase '{}' failed stimulus completion "
-                    "({}: completed {}/{}, pending={}, rejected={}, cancelled={})".format(
+                    "clean update_sequence phase '{}' failed stimulus completion ({})".format(
                         pname,
-                        issue["reason"],
-                        issue["completed"],
-                        issue["expected"],
-                        issue["pending"],
-                        issue["rejected"],
-                        issue["cancelled"],
+                        _format_stimulus_issue_summary(issue),
                     ),
                     result,
                     details={
                         "finding_code": "stimulus_incomplete_clean_phase",
                         "scope": "clean_phase",
+                        "policy_scope": "clean_phases",
                         "phase_name": pname,
                         **issue,
                     },
@@ -5402,6 +5583,7 @@ def check_stimulus_completion(
         return False
 
     # 2. Check per-cycle stimulus status when boot_cycles are recorded.
+    had_cycle_entries = False
     checked_any_cycle = False
     saw_cycle_status = False
     skipped_any_cycle = False
@@ -5410,6 +5592,7 @@ def check_stimulus_completion(
     for idx, cycle in enumerate(cycles):
         if not isinstance(cycle, dict):
             continue
+        had_cycle_entries = True
         cyc_num = int(cycle.get("cycle", idx))
         outcome = str(cycle.get("boot_outcome") or "").strip().lower()
         cyc_status = cycle.get("stimulus_status")
@@ -5428,32 +5611,42 @@ def check_stimulus_completion(
             if cyc_status is not None:
                 saw_cycle_status = True
             continue
-        if cyc_status is None:
-            continue
-        saw_cycle_status = True
-        checked_any_cycle = True
-        checked_boot_indices.add(boot_idx_for_cycle)
-        issue = _stimulus_status_is_incomplete(
-            cyc_status, require_stimulus_present=require_present
+        cyc_scope = _cycle_stimulus_scope_name(is_control, cyc_num)
+        cyc_require_present, cyc_require_exchanges = _resolve_stimulus_scope_policy(
+            cfg, cyc_scope
         )
+        if cyc_status is None:
+            if not cyc_require_present and not cyc_require_exchanges:
+                continue
+            checked_any_cycle = True
+            checked_boot_indices.add(boot_idx_for_cycle)
+            issue = _stimulus_status_is_incomplete(
+                None,
+                require_stimulus_present=True,
+                require_exchanges=cyc_require_exchanges,
+            )
+        else:
+            saw_cycle_status = True
+            checked_any_cycle = True
+            checked_boot_indices.add(boot_idx_for_cycle)
+            issue = _stimulus_status_is_incomplete(
+                cyc_status,
+                require_stimulus_present=cyc_require_present,
+                require_exchanges=cyc_require_exchanges,
+            )
         if issue is not None:
             raise InvariantViolation(
                 "stimulus_completion",
-                "{} boot cycle {} failed stimulus completion "
-                "({}: completed {}/{}, pending={}, rejected={}, cancelled={})".format(
+                "{} boot cycle {} failed stimulus completion ({})".format(
                     scope,
                     cyc_num,
-                    issue["reason"],
-                    issue["completed"],
-                    issue["expected"],
-                    issue["pending"],
-                    issue["rejected"],
-                    issue["cancelled"],
+                    _format_stimulus_issue_summary(issue),
                 ),
                 result,
                 details={
                     "finding_code": finding_code,
                     "scope": scope,
+                    "policy_scope": cyc_scope,
                     "cycle": cyc_num,
                     "boot_outcome": outcome or str(result.boot_outcome),
                     **issue,
@@ -5477,27 +5670,36 @@ def check_stimulus_completion(
                     continue
                 if b_idx_int in skipped_boot_indices or b_idx_int in checked_boot_indices:
                     continue
+                boot_scope = _cycle_stimulus_scope_name(is_control, b_idx_int)
+                boot_require_present, boot_require_exchanges = (
+                    _resolve_stimulus_scope_policy(cfg, boot_scope)
+                )
+                is_intentional_pre_reset = bool(
+                    isinstance(boot_st, dict)
+                    and int(boot_st.get("intentionally_cancelled", 0) or 0) > 0
+                    and int(boot_st.get("completed", 0) or 0) == 0
+                    and boot_st.get("all_completed") is True
+                )
                 issue = _stimulus_status_is_incomplete(
-                    boot_st, require_stimulus_present=False
+                    boot_st,
+                    require_stimulus_present=boot_require_present,
+                    require_exchanges=(
+                        None if is_intentional_pre_reset else boot_require_exchanges
+                    ),
                 )
                 if issue is not None:
                     raise InvariantViolation(
                         "stimulus_completion",
-                        "{} boot {} failed stimulus completion "
-                        "({}: completed {}/{}, pending={}, rejected={}, cancelled={})".format(
+                        "{} boot {} failed stimulus completion ({})".format(
                             scope,
                             b_idx_int,
-                            issue["reason"],
-                            issue["completed"],
-                            issue["expected"],
-                            issue["pending"],
-                            issue["rejected"],
-                            issue["cancelled"],
+                            _format_stimulus_issue_summary(issue),
                         ),
                         result,
                         details={
                             "finding_code": finding_code,
                             "scope": scope,
+                            "policy_scope": boot_scope,
                             "boot_index": b_idx_int,
                             "boot_outcome": str(result.boot_outcome),
                             **issue,
@@ -5508,31 +5710,57 @@ def check_stimulus_completion(
     top_outcome = str(
         result.boot_outcome or row.get("boot_outcome") or ""
     ).strip().lower()
-    if not saw_cycle_status and _skip_faulted_outcome(top_outcome):
+    if not saw_cycle_status and not had_cycle_entries and _skip_faulted_outcome(top_outcome):
         return
 
-    if top_status is not None or (not checked_any_cycle and require_present):
+    top_scope = _cycle_stimulus_scope_name(is_control, 0)
+    top_require_present, top_require_exchanges = _resolve_stimulus_scope_policy(
+        cfg, top_scope
+    )
+    if had_cycle_entries:
+        # Per-cycle presence and required-exchange checks already ran on every
+        # recorded cycle; check top-level status only for aggregate failures.
+        if top_status is not None:
+            issue = _stimulus_status_is_incomplete(
+                top_status,
+                require_stimulus_present=False,
+                require_exchanges=None,
+            )
+            if issue is not None:
+                raise InvariantViolation(
+                    "stimulus_completion",
+                    "{} boot failed stimulus completion ({})".format(
+                        scope,
+                        _format_stimulus_issue_summary(issue),
+                    ),
+                    result,
+                    details={
+                        "finding_code": finding_code,
+                        "scope": scope,
+                        "boot_outcome": str(result.boot_outcome),
+                        **issue,
+                    },
+                )
+        return
+
+    if top_status is not None or top_require_present or top_require_exchanges:
         issue = _stimulus_status_is_incomplete(
             top_status,
-            require_stimulus_present=(require_present and not checked_any_cycle),
+            require_stimulus_present=top_require_present,
+            require_exchanges=top_require_exchanges,
         )
         if issue is not None:
             raise InvariantViolation(
                 "stimulus_completion",
-                "{} boot failed stimulus completion "
-                "({}: completed {}/{}, pending={}, rejected={}, cancelled={})".format(
+                "{} boot failed stimulus completion ({})".format(
                     scope,
-                    issue["reason"],
-                    issue["completed"],
-                    issue["expected"],
-                    issue["pending"],
-                    issue["rejected"],
-                    issue["cancelled"],
+                    _format_stimulus_issue_summary(issue),
                 ),
                 result,
                 details={
                     "finding_code": finding_code,
                     "scope": scope,
+                    "policy_scope": top_scope,
                     "boot_outcome": str(result.boot_outcome),
                     **issue,
                 },

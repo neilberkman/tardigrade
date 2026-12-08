@@ -1036,3 +1036,458 @@ def test_stimulus_callable_producer_explicit_failure_fails_closed() -> None:
         )
     assert "store_open_failed" in str(standalone_exc.value)
     assert standalone_exc.value.details["reason"] == "store_open_failed"
+
+
+def _zero_stimulus_status(boot_index: int = 0) -> Dict[str, Any]:
+    return {
+        "boot_index": boot_index,
+        "has_stimulus": False,
+        "expected": 0,
+        "delivered": 0,
+        "completed": 0,
+        "pending": 0,
+        "rejected": 0,
+        "timed_out": 0,
+        "cancelled": 0,
+        "intentionally_cancelled": 0,
+        "producer_failed": 0,
+        "skipped": 0,
+        "all_completed": False,
+        "failed": False,
+        "errors": [],
+        "exchanges": [],
+        "sessions": [],
+    }
+
+
+def test_stimulus_completion_missing_per_cycle_status_fails_closed() -> None:
+    """Item 173 AT1: omitted per-cycle stimulus_status fails with missing_stimulus_status."""
+    cycle0_hard_fault = _incomplete_status(0, 1)
+    cycle0_hard_fault["boot_index"] = 0
+    agg_status = {
+        "scope": "all",
+        "has_stimulus": True,
+        "expected": 1,
+        "delivered": 0,
+        "completed": 0,
+        "pending": 1,
+        "rejected": 0,
+        "timed_out": 0,
+        "cancelled": 0,
+        "intentionally_cancelled": 0,
+        "producer_failed": 0,
+        "skipped": 0,
+        "all_completed": False,
+        "failed": True,
+        "errors": [{"id": 1, "kind": "undelivered", "boot_index": 0}],
+        "exchanges": [],
+        "sessions": [],
+        "by_boot": {"0": cycle0_hard_fault},
+    }
+    cycles = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "boot_slot": "exec",
+            "stimulus_status": cycle0_hard_fault,
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            # stimulus_status intentionally omitted (None)
+        },
+    ]
+    res = _make_fault_result(14, is_control=False, boot_outcome="success")
+    with pytest.raises(InvariantViolation) as exc_info:
+        check_stimulus_completion(
+            res,
+            result_dict={"boot_cycles": cycles, "stimulus_status": agg_status},
+            boot_cycles=cycles,
+            invariant_config={
+                "stimulus_completion": {
+                    "only_on_success_boots": True,
+                    "require_stimulus_present": True,
+                }
+            },
+        )
+    assert exc_info.value.invariant_name == "stimulus_completion"
+    assert exc_info.value.details["reason"] == "missing_stimulus_status"
+    assert exc_info.value.details["cycle"] == 1
+    assert exc_info.value.details["policy_scope"] == "faulted_repeat_cycles"
+
+    # Also verify unchecked by_boot entry fails when its scope requires stimulus.
+    agg_with_zero_boot1 = dict(agg_status)
+    agg_with_zero_boot1["by_boot"] = {
+        "0": cycle0_hard_fault,
+        "1": _zero_stimulus_status(boot_index=1),
+    }
+    cycles_only_0 = [cycles[0]]
+    with pytest.raises(InvariantViolation) as by_boot_exc:
+        check_stimulus_completion(
+            res,
+            result_dict={
+                "boot_cycles": cycles_only_0,
+                "stimulus_status": agg_with_zero_boot1,
+            },
+            boot_cycles=cycles_only_0,
+            invariant_config={
+                "stimulus_completion": {
+                    "only_on_success_boots": True,
+                    "require_stimulus_present": True,
+                }
+            },
+        )
+    assert by_boot_exc.value.details["reason"] == "no_stimulus_queued"
+    assert by_boot_exc.value.details["boot_index"] == 1
+
+
+def test_stimulus_completion_scoped_presence_controls(tmp_path: Path) -> None:
+    """Item 173 AT2: scoped presence allows zero-stimulus control cycle 0 while failing faulted recovery."""
+    # Test both per-scope mapping on require_stimulus_present and structured scopes: block.
+    configs = [
+        (
+            "mapping_style",
+            {
+                "stimulus": {
+                    "require_completion": True,
+                    "require_stimulus_present": {
+                        "clean_phases": True,
+                        "control_cycle_0": False,
+                        "control_repeat_cycles": True,
+                        "faulted": True,
+                    },
+                }
+            },
+        ),
+        (
+            "scopes_block_style",
+            {
+                "stimulus": {
+                    "require_completion": True,
+                    "require_stimulus_present": True,
+                    "scopes": {
+                        "control_cycle_0": {"require_stimulus_present": False},
+                    },
+                }
+            },
+        ),
+    ]
+
+    for subname, extra_cfg in configs:
+        subdir = tmp_path / subname
+        subdir.mkdir()
+        prof = load_profile(_write_basic_profile(subdir, extra_cfg))
+        assert "stimulus_completion" in prof.invariants
+
+        # Control row: clean phase has completed stimulus, cycle 0 has expected==0
+        # (and also passes when cycle 0 stimulus_status is omitted), cycle 1 has
+        # a completed exchange -> PASS.
+        clean_ok = _complete_status(1)
+        cycle1_ok = _complete_status(1)
+        cycle1_ok["boot_index"] = 1
+        control_res = _make_fault_result(-1, is_control=True, boot_outcome="success")
+        for cyc0_status in (_zero_stimulus_status(boot_index=0), None):
+            ctrl_cycles = [
+                {
+                    "cycle": 0,
+                    "boot_outcome": "success",
+                    "boot_slot": "exec",
+                    **({"stimulus_status": cyc0_status} if cyc0_status is not None else {}),
+                },
+                {
+                    "cycle": 1,
+                    "boot_outcome": "success",
+                    "boot_slot": "exec",
+                    "stimulus_status": cycle1_ok,
+                },
+            ]
+            check_stimulus_completion(
+                control_res,
+                result_dict={
+                    "is_control": True,
+                    "boot_cycles": ctrl_cycles,
+                    "stimulus_status": cycle1_ok,
+                    "update_sequence": {
+                        "phase_records": [
+                            {
+                                "phase_name": "provision",
+                                "fault_injection": False,
+                                "stimulus_status": clean_ok,
+                            }
+                        ]
+                    },
+                },
+                boot_cycles=ctrl_cycles,
+                invariant_config=prof.invariant_config,
+            )
+
+        # Control repeat cycle 1 with expected==0 -> FAIL.
+        ctrl_bad_repeat = [
+            {
+                "cycle": 0,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "stimulus_status": _zero_stimulus_status(boot_index=0),
+            },
+            {
+                "cycle": 1,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "stimulus_status": _zero_stimulus_status(boot_index=1),
+            },
+        ]
+        with pytest.raises(InvariantViolation) as ctrl_rep_exc:
+            check_stimulus_completion(
+                control_res,
+                result_dict={"is_control": True, "boot_cycles": ctrl_bad_repeat},
+                boot_cycles=ctrl_bad_repeat,
+                invariant_config=prof.invariant_config,
+            )
+        assert ctrl_rep_exc.value.details["finding_code"] == "stimulus_incomplete_control"
+        assert ctrl_rep_exc.value.details["reason"] == "no_stimulus_queued"
+        assert ctrl_rep_exc.value.details["cycle"] == 1
+        assert ctrl_rep_exc.value.details["policy_scope"] == "control_repeat_cycles"
+
+        # Clean phase with expected==0 -> FAIL.
+        with pytest.raises(InvariantViolation) as clean_exc:
+            check_stimulus_completion(
+                control_res,
+                result_dict={
+                    "is_control": True,
+                    "boot_cycles": [
+                        {"cycle": 0, "boot_outcome": "success", "boot_slot": "exec"},
+                        {
+                            "cycle": 1,
+                            "boot_outcome": "success",
+                            "boot_slot": "exec",
+                            "stimulus_status": cycle1_ok,
+                        },
+                    ],
+                    "update_sequence": {
+                        "phase_records": [
+                            {
+                                "phase_name": "provision",
+                                "fault_injection": False,
+                                "stimulus_status": _zero_stimulus_status(boot_index=0),
+                            }
+                        ]
+                    },
+                },
+                invariant_config=prof.invariant_config,
+            )
+        assert clean_exc.value.details["finding_code"] == "stimulus_incomplete_clean_phase"
+        assert clean_exc.value.details["reason"] == "no_stimulus_queued"
+        assert clean_exc.value.details["policy_scope"] == "clean_phases"
+
+        # Faulted "success" cycle 0 with expected==0 -> FAIL.
+        faulted_res = _make_fault_result(22, is_control=False, boot_outcome="success")
+        faulted_cycles = [
+            {
+                "cycle": 0,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "stimulus_status": _zero_stimulus_status(boot_index=0),
+            },
+            {
+                "cycle": 1,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "stimulus_status": cycle1_ok,
+            },
+        ]
+        with pytest.raises(InvariantViolation) as faulted_exc:
+            check_stimulus_completion(
+                faulted_res,
+                result_dict={"boot_cycles": faulted_cycles},
+                boot_cycles=faulted_cycles,
+                invariant_config=prof.invariant_config,
+            )
+        assert faulted_exc.value.invariant_name == "stimulus_completion"
+        assert faulted_exc.value.details["finding_code"] == "stimulus_incomplete"
+        assert faulted_exc.value.details["reason"] == "no_stimulus_queued"
+        assert faulted_exc.value.details["cycle"] == 0
+        assert faulted_exc.value.details["policy_scope"] == "faulted_cycle_0"
+
+
+def test_stimulus_completion_require_exchanges_by_scope(tmp_path: Path) -> None:
+    """Item 173 AT3: named required exchange fails request-only repeat boot and passes when completed."""
+    prof = load_profile(
+        _write_basic_profile(
+            tmp_path,
+            {
+                "stimulus": {
+                    "require_completion": True,
+                    "scopes": {
+                        "repeat_cycles": {
+                            "require_exchanges": ["confirm_exchange"],
+                        }
+                    },
+                }
+            },
+        )
+    )
+    assert prof.invariant_config["stimulus_completion"]["scopes"]["repeat_cycles"] == {
+        "require_exchanges": ["confirm_exchange"]
+    }
+
+    cyc0_ok = _complete_status(1)
+    cyc0_ok["boot_index"] = 0
+    cyc0_ok["exchanges"] = []
+
+    # Repeat boot with expected==2, all_completed==True, exchanges==[] -> FAIL.
+    cyc1_request_only = _complete_status(2)
+    cyc1_request_only["boot_index"] = 1
+    cyc1_request_only["exchanges"] = []
+    cycles_missing_ex = [
+        {"cycle": 0, "boot_outcome": "success", "boot_slot": "exec", "stimulus_status": cyc0_ok},
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "stimulus_status": cyc1_request_only,
+        },
+    ]
+    faulted_res = _make_fault_result(30, is_control=False, boot_outcome="success")
+    with pytest.raises(InvariantViolation) as exc_info:
+        check_stimulus_completion(
+            faulted_res,
+            result_dict={"boot_cycles": cycles_missing_ex},
+            boot_cycles=cycles_missing_ex,
+            invariant_config=prof.invariant_config,
+        )
+    assert exc_info.value.invariant_name == "stimulus_completion"
+    assert exc_info.value.details["reason"] == "missing_required_exchange"
+    assert exc_info.value.details["missing_exchanges"] == ["confirm_exchange"]
+    assert exc_info.value.details["required_exchanges"] == ["confirm_exchange"]
+    assert exc_info.value.details["cycle"] == 1
+    assert "confirm_exchange" in str(exc_info.value)
+
+    # Non-completed exchange status (e.g. reset_cancelled) does NOT satisfy require_exchanges.
+    cyc1_not_completed = _complete_status(2)
+    cyc1_not_completed["boot_index"] = 1
+    cyc1_not_completed["exchanges"] = [
+        {"label": "confirm_exchange", "status": "reset_cancelled"}
+    ]
+    cycles_not_completed = [
+        {"cycle": 0, "boot_outcome": "success", "boot_slot": "exec", "stimulus_status": cyc0_ok},
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "stimulus_status": cyc1_not_completed,
+        },
+    ]
+    with pytest.raises(InvariantViolation) as not_done_exc:
+        check_stimulus_completion(
+            faulted_res,
+            result_dict={"boot_cycles": cycles_not_completed},
+            boot_cycles=cycles_not_completed,
+            invariant_config=prof.invariant_config,
+        )
+    assert not_done_exc.value.details["reason"] == "missing_required_exchange"
+
+    # Repeat boot whose exchanges include {"label": "confirm_exchange", "status": "completed"} -> PASS.
+    cyc1_with_confirm = _complete_status(2)
+    cyc1_with_confirm["boot_index"] = 1
+    cyc1_with_confirm["exchanges"] = [
+        {"label": "confirm_exchange", "status": "completed"}
+    ]
+    cycles_ok = [
+        {"cycle": 0, "boot_outcome": "success", "boot_slot": "exec", "stimulus_status": cyc0_ok},
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "stimulus_status": cyc1_with_confirm,
+        },
+    ]
+    check_stimulus_completion(
+        faulted_res,
+        result_dict={"boot_cycles": cycles_ok},
+        boot_cycles=cycles_ok,
+        invariant_config=prof.invariant_config,
+    )
+
+    # Leaf override (e.g. faulted_repeat_cycles: []) overrides group repeat_cycles.
+    override_dir = tmp_path / "override"
+    override_dir.mkdir()
+    prof_override = load_profile(
+        _write_basic_profile(
+            override_dir,
+            {
+                "stimulus": {
+                    "require_completion": True,
+                    "require_exchanges": {
+                        "repeat_cycles": ["confirm_exchange"],
+                        "faulted_repeat_cycles": [],
+                    },
+                }
+            },
+        )
+    )
+    check_stimulus_completion(
+        faulted_res,
+        result_dict={"boot_cycles": cycles_missing_ex},
+        boot_cycles=cycles_missing_ex,
+        invariant_config=prof_override.invariant_config,
+    )
+    # Control repeat cycle still enforces confirm_exchange.
+    ctrl_res = _make_fault_result(-1, is_control=True, boot_outcome="success")
+    with pytest.raises(InvariantViolation) as ctrl_exc:
+        check_stimulus_completion(
+            ctrl_res,
+            result_dict={"is_control": True, "boot_cycles": cycles_missing_ex},
+            boot_cycles=cycles_missing_ex,
+            invariant_config=prof_override.invariant_config,
+        )
+    assert ctrl_exc.value.details["finding_code"] == "stimulus_incomplete_control"
+    assert ctrl_exc.value.details["reason"] == "missing_required_exchange"
+
+
+def test_stimulus_completion_scoped_config_validation_fails_closed(tmp_path: Path) -> None:
+    """Profile loader rejects unknown scope names, unknown scope fields, and invalid require_exchanges."""
+    from profile_loader import ProfileError
+
+    invalid_cases = [
+        (
+            "bad_present_scope",
+            {"stimulus": {"require_completion": True, "require_stimulus_present": {"bogus_scope": True}}},
+        ),
+        (
+            "bad_exchange_scope",
+            {"stimulus": {"require_completion": True, "require_exchanges": {"bogus_scope": ["ok"]}}},
+        ),
+        (
+            "bad_scopes_key",
+            {"stimulus": {"require_completion": True, "scopes": {"bogus_scope": {"require_stimulus_present": True}}}},
+        ),
+        (
+            "bad_scope_field",
+            {"stimulus": {"require_completion": True, "scopes": {"faulted_cycle_0": {"unknown_key": True}}}},
+        ),
+        (
+            "bare_string_exchanges",
+            {"stimulus": {"require_completion": True, "require_exchanges": "confirm_exchange"}},
+        ),
+        (
+            "empty_exchange_label",
+            {"stimulus": {"require_completion": True, "require_exchanges": ["  "]}},
+        ),
+        (
+            "bad_invariant_config_scope",
+            {
+                "invariants": ["stimulus_completion"],
+                "invariant_config": {
+                    "stimulus_completion": {
+                        "scopes": {"bad_scope": {"require_stimulus_present": True}}
+                    }
+                },
+            },
+        ),
+    ]
+    for name, extra in invalid_cases:
+        subdir = tmp_path / name
+        subdir.mkdir()
+        with pytest.raises(ProfileError):
+            load_profile(_write_basic_profile(subdir, extra))
