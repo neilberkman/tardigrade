@@ -874,13 +874,22 @@ def _resolve_probe_ranges(row, other, comparison, source, elf, root, state_probe
     return normalized, probe_ranges_error
 
 
+def _span_byte_length(span):
+    """Return the true byte length of a state-comparison span, honoring truncation."""
+    raw_len = span.get("length") if isinstance(span, dict) else None
+    if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len > 0:
+        return int(raw_len)
+    return max(1, len(str((span or {}).get("failing_hex") or "")) // 2)
+
+
 def _match_probe_ranges(start, end, probe_ranges):
     """Every range that contains the span, smallest first.
 
     Two ranges can describe the same bytes at different moments, and the two
     states of a comparison can be at different moments, so no single
     containing range is the right name. A span that no range contains keeps
-    the one range covering most of it.
+    the one range covering most of it, or any declared probe ranges fully
+    contained within the span when the differing run spans past individual fields.
     """
     span_size = max(1, end - start)
     containing = [
@@ -901,7 +910,15 @@ def _match_probe_ranges(start, end, probe_ranges):
         if best_key is None or key > best_key:
             best_key = key
             best = item
-    return [best] if best is not None else []
+    if best is not None:
+        return [best]
+    contained = [
+        item for item in probe_ranges
+        if start <= item["start"] and item["end"] <= end
+    ]
+    if contained:
+        return sorted(contained, key=lambda item: (item["start"], item["end"] - item["start"]))
+    return []
 
 
 def _annotate_comparison_probe_fields(comparison, probe_ranges):
@@ -914,7 +931,7 @@ def _annotate_comparison_probe_fields(comparison, probe_ranges):
             start = int(str(span["address"]), 0)
         except Exception:
             continue
-        size = max(1, len(span.get("failing_hex") or "") // 2)
+        size = _span_byte_length(span)
         matched = _match_probe_ranges(start, start + size, probe_ranges)
         if matched:
             span["field"] = matched[0]["name"]
@@ -957,7 +974,7 @@ def _format_recovery_source(location):
 
 def _format_range_label(span):
     addr_str = str(span["address"])
-    size = max(1, len(span.get("failing_hex") or "") // 2)
+    size = _span_byte_length(span)
     try:
         start = int(addr_str, 0)
         if size > 1:
@@ -992,12 +1009,7 @@ def _message(endpoint, comparison, cuts=(), reference_passed=True):
 
     if spans:
         span = spans[0]
-        raw_len = span.get("length")
-        size = (
-            int(raw_len)
-            if (isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len > 0)
-            else (len(span["failing_hex"]) // 2)
-        )
+        size = _span_byte_length(span)
         suffix = "…" if size > 16 else ""
         old_hex = span["failing_hex"][:32] + suffix
         new_hex = span["passing_hex"][:32] + suffix

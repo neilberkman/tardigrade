@@ -797,3 +797,41 @@ def test_state_comparison_bounds_ranges_and_omits_ranges_from_summary_failures(t
         sort_keys=True,
     )
     assert len(stdout_payload) < 1_000_000
+
+
+def test_format_range_label_and_probe_fields_honor_truncated_span_length() -> None:
+    """Item 182 AT1 & AT2: truncated hex spans preserve full length in labels and probe-field matching."""
+    from recovery_explanation import (
+        _annotate_comparison_probe_fields,
+        _format_range_label,
+    )
+
+    span = {
+        "address": "0x00480000",
+        "failing_hex": "aa" * 64,
+        "passing_hex": "bb" * 64,
+        "length": 128,
+        "hex_truncated": True,
+    }
+
+    # AT1: Truncated span formats full length in message label.
+    assert _format_range_label(span) == "0x00480000..0x0048007F (128 bytes)"
+
+    # AT2: Truncated span matches probe fields beyond the 64-byte preview window.
+    comparison = {"ranges": [dict(span)]}
+    _annotate_comparison_probe_fields(
+        comparison,
+        [{"name": "tail_field", "start": 0x00480050, "end": 0x00480060}],
+    )
+    annotated = comparison["ranges"][0]
+    assert annotated["field"] == "tail_field"
+    assert _format_range_label(annotated) == "tail_field 0x00480000..0x0048007F (128 bytes)"
+
+    # Out-of-bounds probe ranges past the full 128-byte span do not match.
+    comparison_miss = {"ranges": [dict(span)]}
+    _annotate_comparison_probe_fields(
+        comparison_miss,
+        [{"name": "after_span", "start": 0x00480080, "end": 0x00480090}],
+    )
+    assert "field" not in comparison_miss["ranges"][0]
+
