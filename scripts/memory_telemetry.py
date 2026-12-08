@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
+import math
 import os
 import threading
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional, Union
+from typing import Any, Dict, Iterator, Optional, Tuple, Union
 
 try:
     import psutil  # type: ignore
@@ -21,6 +23,8 @@ except ImportError:  # pragma: no cover
 CGROUP_DIR_ENV = "TARDIGRADE_CGROUP_DIR"
 DEFAULT_CGROUP_ROOT = Path("/sys/fs/cgroup")
 DEFAULT_SAMPLE_INTERVAL_S = 0.05
+DEFAULT_MEMORY_HEADROOM = 0.85
+MAX_WORKERS = 64
 
 _ACTIVE_TRACKERS = threading.local()
 
@@ -284,6 +288,275 @@ def read_cgroup_memory_peak(
     except ValueError:
         return None
     return value if value >= 0 else None
+
+
+def read_cgroup_memory_max(
+    cgroup_dir: Optional[Union[str, Path]] = None,
+) -> Optional[int]:
+    """Return cgroup v2 ``memory.max`` in bytes when bounded, else None.
+
+    Returns None when the file is unreadable or set to ``max`` (unbounded).
+    """
+    raw = read_cgroup_file("memory.max", cgroup_dir=cgroup_dir)
+    if raw is None:
+        return None
+    text = raw.strip().lower()
+    if not text or text == "max":
+        return None
+    try:
+        value = int(text, 10)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def read_host_available_memory_bytes() -> Optional[int]:
+    """Return currently available host RAM in bytes, or None if unreadable."""
+    if psutil is not None:
+        try:
+            avail = int(psutil.virtual_memory().available)
+            if avail > 0:
+                return avail
+        except Exception:
+            pass
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kib = int(parts[1], 10)
+                        if kib > 0:
+                            return kib * 1024
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def resolve_memory_limit(
+    cgroup_dir: Optional[Union[str, Path]] = None,
+    *,
+    available_memory_bytes: Optional[int] = None,
+) -> Tuple[Optional[int], str]:
+    """Return ``(limit_bytes, source)`` from cgroup ``memory.max`` or available host RAM."""
+    cgroup_max = read_cgroup_memory_max(cgroup_dir=cgroup_dir)
+    if cgroup_max is not None:
+        return cgroup_max, "cgroup_memory_max"
+    if (
+        isinstance(available_memory_bytes, int)
+        and not isinstance(available_memory_bytes, bool)
+        and available_memory_bytes > 0
+    ):
+        return int(available_memory_bytes), "host_available"
+    host_avail = read_host_available_memory_bytes()
+    if host_avail is not None:
+        return host_avail, "host_available"
+    return None, "unavailable"
+
+
+def effective_cpu_count(
+    cgroup_dir: Optional[Union[str, Path]] = None,
+    *,
+    max_workers: int = MAX_WORKERS,
+) -> int:
+    """Return usable CPU count (respecting affinity and cgroup v2 cpu.max)."""
+    host_cpus: Optional[int] = None
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            host_cpus = len(os.sched_getaffinity(0))
+        except OSError:
+            host_cpus = None
+    if not host_cpus or host_cpus < 1:
+        host_cpus = int(os.cpu_count() or 1)
+    cpus = max(1, host_cpus)
+
+    raw_cpu_max = read_cgroup_file("cpu.max", cgroup_dir=cgroup_dir)
+    if raw_cpu_max is not None:
+        parts = raw_cpu_max.strip().split()
+        if len(parts) >= 2 and parts[0].lower() != "max":
+            try:
+                quota = int(parts[0], 10)
+                period = int(parts[1], 10)
+                if quota > 0 and period > 0:
+                    quota_cpus = max(1, int(math.floor(quota / float(period))))
+                    cpus = min(cpus, quota_cpus)
+            except ValueError:
+                pass
+    return max(1, min(int(max_workers), cpus))
+
+
+def format_bytes_gib(num_bytes: int) -> str:
+    """Format a byte count in GiB with two decimal places."""
+    return "{:.2f} GiB".format(float(num_bytes) / float(1024 ** 3))
+
+
+@dataclasses.dataclass(frozen=True)
+class WorkerSizingDecision:
+    mode: str
+    requested_workers: Optional[int]
+    base_workers: int
+    effective_workers: int
+    cpu_count: int
+    headroom: float
+    memory_limit_bytes: Optional[int]
+    memory_limit_source: str
+    per_worker_peak_bytes: Optional[int]
+    memory_cap_workers: Optional[int]
+    capped_by_memory: bool
+    projected_peak_bytes: Optional[int]
+    projected_overrun: bool
+    warning: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "requested_workers": self.requested_workers,
+            "base_workers": self.base_workers,
+            "effective_workers": self.effective_workers,
+            "cpu_count": self.cpu_count,
+            "headroom": self.headroom,
+            "memory_limit_bytes": self.memory_limit_bytes,
+            "memory_limit_source": self.memory_limit_source,
+            "per_worker_peak_bytes": self.per_worker_peak_bytes,
+            "memory_cap_workers": self.memory_cap_workers,
+            "capped_by_memory": self.capped_by_memory,
+            "projected_peak_bytes": self.projected_peak_bytes,
+            "projected_overrun": self.projected_overrun,
+            "warning": self.warning,
+        }
+
+
+def resolve_worker_count(
+    *,
+    mode: str,
+    requested_workers: Optional[int] = None,
+    per_worker_peak_bytes: Optional[int] = None,
+    headroom: float = DEFAULT_MEMORY_HEADROOM,
+    cgroup_dir: Optional[Union[str, Path]] = None,
+    cpu_count: Optional[int] = None,
+    available_memory_bytes: Optional[int] = None,
+    max_workers: int = MAX_WORKERS,
+) -> WorkerSizingDecision:
+    """Resolve effective worker count with memory-aware capping or overrun warning.
+
+    - ``mode="auto"`` runs ``min(base, floor(limit * headroom / per_worker_peak))``
+      clamped to ``>= 1``, where ``base`` is ``requested_workers`` (when given)
+      or the CPU-based count. Emits a warning naming both counts and memory
+      figures whenever the memory cap lowers the count.
+    - ``mode="explicit"`` preserves ``requested_workers`` unchanged, and emits a
+      warning with the projected memory usage when ``N * per_worker_peak``
+      exceeds the memory limit (or usable headroom budget).
+    """
+    norm_mode = str(mode or "explicit").strip().lower()
+    if norm_mode not in ("auto", "explicit"):
+        raise ValueError("worker sizing mode must be 'auto' or 'explicit'")
+    if not math.isfinite(headroom) or not (0.0 < float(headroom) <= 1.0):
+        raise ValueError("headroom must be in (0, 1]")
+
+    detected_cpus = (
+        max(1, min(max_workers, int(cpu_count)))
+        if cpu_count is not None
+        else effective_cpu_count(cgroup_dir=cgroup_dir, max_workers=max_workers)
+    )
+    limit_bytes, limit_source = resolve_memory_limit(
+        cgroup_dir=cgroup_dir,
+        available_memory_bytes=available_memory_bytes,
+    )
+    peak = (
+        int(per_worker_peak_bytes)
+        if (
+            isinstance(per_worker_peak_bytes, int)
+            and not isinstance(per_worker_peak_bytes, bool)
+            and per_worker_peak_bytes > 0
+        )
+        else None
+    )
+    memory_cap: Optional[int] = None
+    if limit_bytes is not None and peak is not None:
+        raw_cap = int(math.floor((float(limit_bytes) * float(headroom)) / float(peak)))
+        memory_cap = max(1, min(max_workers, raw_cap))
+
+    req_int = (
+        max(1, min(max_workers, int(requested_workers)))
+        if requested_workers is not None
+        else None
+    )
+    warning: Optional[str] = None
+    capped_by_memory = False
+    projected_overrun = False
+
+    if norm_mode == "auto":
+        base = req_int if req_int is not None else detected_cpus
+        if memory_cap is not None:
+            effective = max(1, min(base, memory_cap))
+        else:
+            effective = base
+        capped_by_memory = memory_cap is not None and effective < base
+        projected = effective * peak if peak is not None else None
+        if capped_by_memory and limit_bytes is not None and peak is not None:
+            warning = (
+                "WARNING: capping workers from {} to {} based on memory limit {} "
+                "({}) with {:.0%} headroom and calibrated per-worker peak {}."
+            ).format(
+                base,
+                effective,
+                format_bytes_gib(limit_bytes),
+                limit_source,
+                float(headroom),
+                format_bytes_gib(peak),
+            )
+    else:
+        base = req_int if req_int is not None else 1
+        effective = base
+        projected = effective * peak if peak is not None else None
+        if limit_bytes is not None and projected is not None:
+            usable_budget = float(limit_bytes) * float(headroom)
+            if projected > limit_bytes:
+                projected_overrun = True
+                warning = (
+                    "WARNING: keeping explicit workers={}, but projected peak memory {} "
+                    "({} x {}/worker) exceeds memory limit {} ({})."
+                ).format(
+                    effective,
+                    format_bytes_gib(projected),
+                    effective,
+                    format_bytes_gib(peak),
+                    format_bytes_gib(limit_bytes),
+                    limit_source,
+                )
+            elif float(projected) > usable_budget:
+                projected_overrun = True
+                warning = (
+                    "WARNING: keeping explicit workers={}, but projected peak memory {} "
+                    "({} x {}/worker) exceeds {:.0%} headroom budget ({}) of memory limit {} ({})."
+                ).format(
+                    effective,
+                    format_bytes_gib(projected),
+                    effective,
+                    format_bytes_gib(peak),
+                    float(headroom),
+                    format_bytes_gib(int(usable_budget)),
+                    format_bytes_gib(limit_bytes),
+                    limit_source,
+                )
+
+    return WorkerSizingDecision(
+        mode=norm_mode,
+        requested_workers=req_int,
+        base_workers=base,
+        effective_workers=effective,
+        cpu_count=detected_cpus,
+        headroom=float(headroom),
+        memory_limit_bytes=limit_bytes,
+        memory_limit_source=limit_source,
+        per_worker_peak_bytes=peak,
+        memory_cap_workers=memory_cap,
+        capped_by_memory=capped_by_memory,
+        projected_peak_bytes=projected,
+        projected_overrun=projected_overrun,
+        warning=warning,
+    )
 
 
 class ProcessTreeSampler:

@@ -1569,6 +1569,7 @@ class RecoveryStateSearchConfig:
         "snapshot_start_verify_every",
         "snapshot_start_followup_cycles",
         "workers",
+        "workers_explicit",
         "strip_driver_functions",
     )
 
@@ -1603,7 +1604,8 @@ class RecoveryStateSearchConfig:
         snapshot_start_address: Optional[Any] = None,
         snapshot_start_verify_every: int = 10,
         snapshot_start_followup_cycles: bool = True,
-        workers: int = 1,
+        workers: Union[int, str] = 1,
+        workers_explicit: bool = False,
         strip_driver_functions: bool = True,
     ) -> None:
         self.strip_driver_functions = bool(strip_driver_functions)
@@ -1829,7 +1831,14 @@ class RecoveryStateSearchConfig:
             )
         self.snapshot_start_verify_every = int(snapshot_start_verify_every)
         self.snapshot_start_followup_cycles = bool(snapshot_start_followup_cycles)
-        if (
+        if isinstance(workers, str) and workers.strip().lower() == "auto":
+            if not self.enabled:
+                raise ProfileError(
+                    "fault_sweep.phase2_fault.state_search.workers requires state_search.enabled"
+                )
+            self.workers: Union[int, str] = "auto"
+            self.workers_explicit = True
+        elif (
             isinstance(workers, bool)
             or not isinstance(workers, int)
             or workers < 1
@@ -1837,13 +1846,15 @@ class RecoveryStateSearchConfig:
         ):
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.workers: "
-                "expected an integer from 1 through 64"
+                "expected an integer from 1 through 64, or 'auto'"
             )
-        if workers > 1 and not self.enabled:
-            raise ProfileError(
-                "fault_sweep.phase2_fault.state_search.workers requires state_search.enabled"
-            )
-        self.workers = int(workers)
+        else:
+            if workers > 1 and not self.enabled:
+                raise ProfileError(
+                    "fault_sweep.phase2_fault.state_search.workers requires state_search.enabled"
+                )
+            self.workers = int(workers)
+            self.workers_explicit = bool(workers_explicit or self.workers > 1)
         if self.replay_only and self.shard_count != 1:
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.replay_only requires shard_count 1"
@@ -1917,7 +1928,16 @@ class RecoveryStateSearchConfig:
                 if self.snapshot_start_enabled
                 else {}
             ),
-            **({"workers": self.workers} if self.workers > 1 and not self.replay_only and not self.plan_only else {}),
+            **(
+                {"workers": self.workers}
+                if (
+                    self.workers == "auto"
+                    or (isinstance(self.workers, int) and self.workers > 1)
+                )
+                and not self.replay_only
+                and not self.plan_only
+                else {}
+            ),
         }
         return payload
 
@@ -3227,7 +3247,7 @@ class FaultSweepConfig:
         fault_handler_early_stop: Optional[Dict[str, Any]] = None,
         skip_followup_on_terminal_fault: bool = False,
         stimulus_early_stop: Optional[Dict[str, Any]] = None,
-        workers: Optional[int] = None,
+        workers: Optional[Union[int, str]] = None,
     ) -> None:
         self._driver_functions: Tuple[str, ...] = tuple(driver_functions or ())
         self.mode = mode
@@ -3406,10 +3426,14 @@ class FaultSweepConfig:
             else {"mode": "off", "settle_s": 0.0}
         )
         if workers is None:
-            self.workers: Optional[int] = None
+            self.workers: Optional[Union[int, str]] = None
+        elif isinstance(workers, str) and workers.strip().lower() == "auto":
+            self.workers = "auto"
         else:
             if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1 or workers > 64:
-                raise ProfileError("fault_sweep.workers must be an integer between 1 and 64")
+                raise ProfileError(
+                    "fault_sweep.workers must be an integer between 1 and 64, or 'auto'"
+                )
             self.workers = int(workers)
         self._raw_boot_cycle_hook = self.boot_cycle_hook
         self._resolved_boot_cycle_hook = self.boot_cycle_hook
@@ -9202,11 +9226,16 @@ def _parse_recovery_state_search(
         raise ProfileError(
             "fault_sweep.phase2_fault.state_search.snapshot_start: expected boolean or mapping"
         )
+    workers_explicit = "workers" in raw and raw["workers"] is not None
     raw_workers = raw.get("workers", 1)
-    if isinstance(raw_workers, bool) or not isinstance(raw_workers, int):
+    if isinstance(raw_workers, str) and raw_workers.strip().lower() == "auto":
+        parsed_workers: Union[int, str] = "auto"
+    elif isinstance(raw_workers, bool) or not isinstance(raw_workers, int):
         raise ProfileError(
-            "fault_sweep.phase2_fault.state_search.workers: expected integer from 1 through 64"
+            "fault_sweep.phase2_fault.state_search.workers: expected integer from 1 through 64, or 'auto'"
         )
+    else:
+        parsed_workers = int(raw_workers)
     strip_driver_functions = True
     if "strip_driver_functions" in raw and raw["strip_driver_functions"] is not None:
         strip_driver_functions = _parse_bool(
@@ -9275,7 +9304,8 @@ def _parse_recovery_state_search(
         snapshot_start_address=snapshot_start_address,
         snapshot_start_verify_every=snapshot_start_verify_every,
         snapshot_start_followup_cycles=snapshot_start_followup_cycles,
-        workers=int(raw_workers),
+        workers=parsed_workers,
+        workers_explicit=workers_explicit,
         strip_driver_functions=strip_driver_functions,
     )
 
