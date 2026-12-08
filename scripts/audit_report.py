@@ -916,8 +916,67 @@ def categorize_failure(
                       "metadata_inconsistent_after_confirm", "assertion_results")
         }
     if isinstance(result.get("failure_explanation"), dict):
-        payload["failure_explanation"] = result["failure_explanation"]
+        payload["failure_explanation"] = _summarize_failure_explanation(
+            result["failure_explanation"]
+        )
     return payload
+
+
+def _summarize_state_comparison(comparison: Dict[str, Any]) -> Dict[str, Any]:
+    """Return compact state_comparison metadata for summary.failures (no ranges array)."""
+    summary: Dict[str, Any] = {}
+    for key in (
+        "status",
+        "base",
+        "size",
+        "total_ranges",
+        "total_differing_bytes",
+        "truncated",
+        "uncorrectable_only_in_failing",
+        "uncorrectable_only_in_passing",
+        "persistent_values",
+    ):
+        if key in comparison:
+            summary[key] = comparison[key]
+    ranges = comparison.get("ranges")
+    if isinstance(ranges, list):
+        if "total_ranges" not in summary:
+            summary["total_ranges"] = len(ranges)
+        if "total_differing_bytes" not in summary:
+            summary["total_differing_bytes"] = sum(
+                int(span["length"])
+                if (
+                    isinstance(span.get("length"), int)
+                    and not isinstance(span.get("length"), bool)
+                    and span["length"] > 0
+                )
+                else (len(str(span.get("failing_hex") or "")) // 2)
+                for span in ranges
+                if isinstance(span, dict)
+            )
+        if "truncated" not in summary:
+            summary["truncated"] = False
+    return summary
+
+
+def _summarize_failure_explanation(explanation: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy failure_explanation for summary/stdout without duplicating range arrays."""
+    summary: Dict[str, Any] = {}
+    for key in (
+        "message",
+        "cuts",
+        "passing_sibling",
+        "recovery",
+        "failed_checks",
+        "comparison_reference",
+        "probe_ranges_error",
+    ):
+        if key in explanation:
+            summary[key] = explanation[key]
+    comparison = explanation.get("state_comparison")
+    if isinstance(comparison, dict):
+        summary["state_comparison"] = _summarize_state_comparison(comparison)
+    return summary
 
 
 def summarize_known_findings(
