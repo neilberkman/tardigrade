@@ -266,3 +266,20 @@ def test_custom_memory_fault_tracker_record_only_uncorrectable_query_api() -> No
         "raiseBusError: false",
     ):
         assert token in src
+
+
+def test_custom_memory_fault_tracker_preserves_ue_mark_on_untouched_program_cut() -> None:
+    """Item 171: OnTargetProgram preserves existing UE mark on WriteFaultMode==0 untouched cut."""
+    src = (ROOT / "peripherals" / "CustomMemoryFaultTracker.cs").read_text(encoding="utf-8")
+    start = src.index("var faulted = !PassthroughMode && writeIndex == faultAtWordWrite;")
+    end = src.index("LastFaultInjected = true;", start)
+    body = src[start:end]
+    assert 'var untouchedProgramCut = WriteFaultMode == 0 && mramTornWordMode == "untouched";' in body
+    assert "!untouchedProgramCut" in body
+
+    mapped = (ROOT / "peripherals" / "MappedMRAMTracker.cs").read_text(encoding="utf-8")
+    m_start = mapped.index("var faulted = !PassthroughMode && writeIndex == FaultAtWordWrite;")
+    m_end = mapped.index("LastFaultInjected = true;", m_start)
+    m_body = mapped[m_start:m_end]
+    assert 'var untouchedProgramCut = WriteFaultMode == 0 && mramTornWordMode == "untouched";' in m_body
+    assert "!untouchedProgramCut" in m_body

@@ -1709,7 +1709,6 @@ namespace Antmicro.Renode.Peripherals.Memory
                                     {
                                         storage[wordStart + i] = previousWord[i];
                                     }
-                                    ClearUncorrectableWordInternal(wordStart);
                                     break;
                                 case "erased":
                                     for(var i = 0L; i < WordSize; i++)
@@ -1857,7 +1856,6 @@ namespace Antmicro.Renode.Peripherals.Memory
                                     {
                                         storage[wordStart + i] = previousWord[i];
                                     }
-                                    ClearUncorrectableWordInternal(wordStart);
                                     break;
                                 case "erased":
                                     for(var i = 0L; i < WordSize; i++)

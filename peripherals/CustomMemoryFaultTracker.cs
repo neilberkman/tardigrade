@@ -1291,11 +1291,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     var markedBefore = uncorrectableWords.Contains(unitOffset);
                     lastFaultMarkedUncorrectable = false;
                     postUnit = ApplyProgramFault(unitOffset, preUnit, intendedUnit, writeIndex);
+                    var untouchedProgramCut = WriteFaultMode == 0 && mramTornWordMode == "untouched";
                     if(WriteFaultMode == 0 && mramTornWordMode == "uncorrectable")
                     {
                         lastFaultMarkedUncorrectable = true;
                     }
-                    else if(WriteFaultMode != 6 && WriteFaultMode != 3 && markedBefore)
+                    else if(WriteFaultMode != 6 && WriteFaultMode != 3 && !untouchedProgramCut && markedBefore)
                     {
                         if(uncorrectableWords.Remove(unitOffset) && uncorrectableWords.Count == 0)
                         {
