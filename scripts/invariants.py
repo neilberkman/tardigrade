@@ -5589,6 +5589,7 @@ def check_stimulus_completion(
     skipped_any_cycle = False
     skipped_boot_indices = set()
     checked_boot_indices = set()
+    cycle_boot_entries: List[Tuple[int, bool]] = []
     for idx, cycle in enumerate(cycles):
         if not isinstance(cycle, dict):
             continue
@@ -5604,10 +5605,12 @@ def check_stimulus_completion(
         if outcome in ("skipped", "unreached"):
             skipped_any_cycle = True
             skipped_boot_indices.add(boot_idx_for_cycle)
+            cycle_boot_entries.append((boot_idx_for_cycle, False))
             continue
         if _skip_faulted_outcome(outcome):
             skipped_any_cycle = True
             skipped_boot_indices.add(boot_idx_for_cycle)
+            cycle_boot_entries.append((boot_idx_for_cycle, False))
             if cyc_status is not None:
                 saw_cycle_status = True
             continue
@@ -5620,6 +5623,7 @@ def check_stimulus_completion(
                 continue
             checked_any_cycle = True
             checked_boot_indices.add(boot_idx_for_cycle)
+            cycle_boot_entries.append((boot_idx_for_cycle, True))
             issue = _stimulus_status_is_incomplete(
                 None,
                 require_stimulus_present=True,
@@ -5629,6 +5633,7 @@ def check_stimulus_completion(
             saw_cycle_status = True
             checked_any_cycle = True
             checked_boot_indices.add(boot_idx_for_cycle)
+            cycle_boot_entries.append((boot_idx_for_cycle, True))
             issue = _stimulus_status_is_incomplete(
                 cyc_status,
                 require_stimulus_present=cyc_require_present,
@@ -5674,17 +5679,26 @@ def check_stimulus_completion(
                 boot_require_present, boot_require_exchanges = (
                     _resolve_stimulus_scope_policy(cfg, boot_scope)
                 )
+                is_preceding_checked_sub_boot = False
+                for cyc_boot_idx, cyc_was_checked in cycle_boot_entries:
+                    if b_idx_int < cyc_boot_idx:
+                        is_preceding_checked_sub_boot = cyc_was_checked
+                        break
                 is_intentional_pre_reset = bool(
                     isinstance(boot_st, dict)
                     and int(boot_st.get("intentionally_cancelled", 0) or 0) > 0
-                    and int(boot_st.get("completed", 0) or 0) == 0
                     and boot_st.get("all_completed") is True
+                )
+                is_pre_reset_sub_boot = (
+                    is_intentional_pre_reset or is_preceding_checked_sub_boot
                 )
                 issue = _stimulus_status_is_incomplete(
                     boot_st,
-                    require_stimulus_present=boot_require_present,
+                    require_stimulus_present=(
+                        False if is_pre_reset_sub_boot else boot_require_present
+                    ),
                     require_exchanges=(
-                        None if is_intentional_pre_reset else boot_require_exchanges
+                        None if is_pre_reset_sub_boot else boot_require_exchanges
                     ),
                 )
                 if issue is not None:
