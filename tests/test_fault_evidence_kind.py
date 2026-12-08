@@ -610,11 +610,21 @@ def test_erase_cut_evidence_parity_and_backend_contracts() -> None:
     assert ev["word_marked_uncorrectable"] is True
     assert ev["uncorrectable_word_address"] == "0x10100000"
     assert ev["uncorrectable_words"] == ["0x10100000", "0x10100010"]
-    assert len(ev["erase_trace"]) == 1
-    assert ev["erase_trace"][0]["faulted"] is True
-    assert ev["erase_trace"][0]["erase_size"] == 64
+    assert "erase_trace" not in ev
+    assert ev["erase_trace_count"] == 1
     assert observed_snap == bytearray(snapshot)
     assert raw_snap == snapshot
+
+    # Opt-in embeds the full erase_trace list matching erase_trace_count.
+    ns["embed_mram_evidence_write_trace"] = True
+    ns["_embed_mram_evidence_write_trace"] = lambda: True
+    ev_opt, _, _ = collect_mram_erase_fault_evidence(0, 1)
+    assert ev_opt["erase_trace_count"] == 1
+    assert len(ev_opt["erase_trace"]) == 1
+    assert ev_opt["erase_trace"][0]["faulted"] is True
+    assert ev_opt["erase_trace"][0]["erase_size"] == 64
+    ns["embed_mram_evidence_write_trace"] = False
+    ns["_embed_mram_evidence_write_trace"] = lambda: False
 
     # Auto-detection through collect_mram_fault_evidence also returns erase evidence.
     ev_auto, _, _ = collect_mram_fault_evidence(0, 1)
