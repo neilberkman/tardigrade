@@ -4957,18 +4957,23 @@ def _main_single() -> int:
         if isinstance(first_cut_states_summary, dict):
             from first_cut_states import format_first_cut_states_for_report
 
-            executed_cut_keys: set[Tuple[str, int]] = set()
+            planned_single_cut_keys: set[Tuple[str, int]] = set()
             for f_pt, f_type in zip(fault_points, planned_fault_types):
                 ft_base = str(f_type or "w").split(":", 1)[0]
                 if ft_base in ("rs", "p2", "pc"):
                     continue
                 op_kind = "erase" if ft_base in ("e", "a") else "write"
                 try:
-                    executed_cut_keys.add((op_kind, int(f_pt)))
+                    planned_single_cut_keys.add((op_kind, int(f_pt)))
                 except (TypeError, ValueError):
                     continue
+            executed_cut_keys: set[Tuple[str, int]] = set()
             for row in sweep_results:
-                if not isinstance(row, dict) or row.get("is_control"):
+                if (
+                    not isinstance(row, dict)
+                    or row.get("is_control")
+                    or row.get("fault_injected") is not True
+                ):
                     continue
                 ft_base = str(row.get("fault_type") or "w").split(":", 1)[0]
                 if ft_base in ("rs", "p2", "pc"):
@@ -5003,11 +5008,15 @@ def _main_single() -> int:
                     or len(executed_cut_keys) < total_candidates
                 )
             )
+            unexecuted_planned_cuts = bool(
+                planned_single_cut_keys - executed_cut_keys
+            )
             report_first_cut_states = format_first_cut_states_for_report(
                 first_cut_states_summary,
                 executed_cuts=executed_cut_keys,
                 sampled=sampled_first_cuts,
                 include_full_tables=include_full_tables,
+                restrict_to_executed=unexecuted_planned_cuts,
             )
         calibration_point_coverage = _calibration_point_coverage(
             profile=profile,

@@ -687,14 +687,17 @@ def format_first_cut_states_for_report(
     executed_cuts=None,
     sampled=False,
     include_full_tables=False,
+    restrict_to_executed=False,
 ):
     """Format a ``compute_first_cut_states()`` dict for JSON report serialization.
 
     Never duplicates ``representatives`` into ``selected_representatives`` (each
-    representative descriptor already carries ``selected``). When ``sampled`` is
-    True and ``include_full_tables`` is False, restricts per-cut maps and
-    per-representative detail to ``executed_cuts`` while keeping all aggregate
-    counts exact and recording omission flags.
+    representative descriptor already carries ``selected``). When ``sampled`` or
+    ``restrict_to_executed`` is True and ``include_full_tables`` is False,
+    restricts per-cut maps and per-representative detail (including nested
+    ``represented_cuts`` and ``duplicate_cuts``) to ``executed_cuts`` while
+    keeping all candidate-wide aggregate counts exact and recording omission
+    flags.
     """
     if not isinstance(first_cut_states, dict):
         return first_cut_states
@@ -713,7 +716,7 @@ def format_first_cut_states_for_report(
         else:
             out[key] = value
 
-    if include_full_tables or not sampled:
+    if include_full_tables or not (sampled or restrict_to_executed):
         out["sampled"] = bool(sampled)
         out["tables_omitted"] = False
         return out
@@ -732,6 +735,36 @@ def format_first_cut_states_for_report(
         kept_keys.add((norm_op, idx))
         kept_labels.add("{}:{}".format("e" if norm_op == "erase" else "w", idx))
 
+    def _cut_entry_kept(cut_entry, default_op):
+        if isinstance(cut_entry, dict):
+            c_op = (
+                "erase"
+                if str(cut_entry.get("operation") or default_op).strip().lower()
+                in ("erase", "e", "a")
+                else "write"
+            )
+            try:
+                c_idx = int(cut_entry.get("operation_index"))
+            except (TypeError, ValueError):
+                return False
+            return (c_op, c_idx) in kept_keys
+        if isinstance(cut_entry, str):
+            text = cut_entry.strip()
+            if text in kept_labels:
+                return True
+            if ":" in text:
+                prefix, idx_text = text.split(":", 1)
+                c_op = (
+                    "erase"
+                    if prefix.strip().lower() in ("erase", "e", "a")
+                    else "write"
+                )
+                try:
+                    return (c_op, int(idx_text.strip())) in kept_keys
+                except (TypeError, ValueError):
+                    return False
+        return False
+
     full_reps = (
         first_cut_states.get("representatives")
         if isinstance(first_cut_states.get("representatives"), list)
@@ -749,18 +782,24 @@ def format_first_cut_states_for_report(
         matched = (rep_op, rep_idx) in kept_keys
         if not matched:
             for cut in rep.get("represented_cuts") or ():
-                if not isinstance(cut, dict):
-                    continue
-                c_op = "erase" if str(cut.get("operation") or rep_op).strip().lower() == "erase" else "write"
-                try:
-                    c_idx = int(cut.get("operation_index"))
-                except (TypeError, ValueError):
-                    continue
-                if (c_op, c_idx) in kept_keys:
+                if _cut_entry_kept(cut, rep_op):
                     matched = True
                     break
         if matched:
-            filtered_reps.append(rep)
+            rep_copy = dict(rep)
+            if isinstance(rep.get("represented_cuts"), list):
+                rep_copy["represented_cuts"] = [
+                    dict(cut) if isinstance(cut, dict) else cut
+                    for cut in rep["represented_cuts"]
+                    if _cut_entry_kept(cut, rep_op)
+                ]
+            if isinstance(rep.get("duplicate_cuts"), list):
+                rep_copy["duplicate_cuts"] = [
+                    dict(cut) if isinstance(cut, dict) else cut
+                    for cut in rep["duplicate_cuts"]
+                    if _cut_entry_kept(cut, rep_op)
+                ]
+            filtered_reps.append(rep_copy)
 
     out["representatives"] = filtered_reps
 
@@ -785,7 +824,11 @@ def format_first_cut_states_for_report(
         out["program"].get("representative_groups"), dict
     ):
         out["program"]["representative_groups"] = {
-            k: v
+            k: (
+                [idx for idx in v if str(idx) in kept_prog_indices]
+                if isinstance(v, list)
+                else v
+            )
             for k, v in out["program"]["representative_groups"].items()
             if str(k) in kept_prog_indices
         }
@@ -793,7 +836,11 @@ def format_first_cut_states_for_report(
         out["erase"].get("representative_groups"), dict
     ):
         out["erase"]["representative_groups"] = {
-            k: v
+            k: (
+                [idx for idx in v if str(idx) in kept_erase_indices]
+                if isinstance(v, list)
+                else v
+            )
             for k, v in out["erase"]["representative_groups"].items()
             if str(k) in kept_erase_indices
         }
@@ -814,7 +861,7 @@ def format_first_cut_states_for_report(
     )
     omitted_reps = max(0, total_distinct - len(filtered_reps))
     omitted_cuts = max(0, len(full_cut_to_state) - len(filtered_cut_to_state))
-    out["sampled"] = True
+    out["sampled"] = bool(sampled)
     out["tables_omitted"] = bool(omitted_reps > 0 or omitted_cuts > 0)
     out["detail_scope"] = "executed_cuts_only"
     out["omitted_representatives"] = omitted_reps
