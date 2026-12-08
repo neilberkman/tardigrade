@@ -13423,6 +13423,8 @@ def ensure_update_sequence_fault_baseline():
         }
         if isinstance(clean_result.get('semantic_state'), dict):
             phase_record['semantic_state'] = clean_result['semantic_state']
+        if isinstance(clean_result.get('stimulus_status'), dict):
+            phase_record['stimulus_status'] = clean_result['stimulus_status']
         if expected_fault_phase:
             for field in ('boot_outcome', 'final_outcome', 'fault_address'):
                 if clean_result.get(field) is not None:
