@@ -283,3 +283,29 @@ def test_custom_memory_fault_tracker_preserves_ue_mark_on_untouched_program_cut(
     m_body = mapped[m_start:m_end]
     assert 'var untouchedProgramCut = WriteFaultMode == 0 && mramTornWordMode == "untouched";' in m_body
     assert "!untouchedProgramCut" in m_body
+
+
+def test_custom_memory_fault_tracker_binds_per_unit_rewritten_hooks() -> None:
+    """Item 177: CustomMemoryFaultTracker binds 3-tuple (byte[], bool, bool[]) program and erase hooks alongside legacy 2-tuple hooks."""
+    src = (ROOT / "peripherals" / "CustomMemoryFaultTracker.cs").read_text(encoding="utf-8")
+    for token in (
+        "public bool[] LastOperationRewrittenUnits",
+        "ValueTuple<byte[], bool, bool[]>",
+        "Tuple<byte[], bool, bool[]>",
+        "OnTargetProgramWithUnitStatus(",
+        "OnTargetProgramWithUnitStatusTuple(",
+        "OnTargetProgramSpanWithUnitStatus(",
+        "OnTargetProgramSpanWithUnitStatusTuple(",
+        "OnTargetEraseWithUnitStatus(",
+        "OnTargetEraseWithUnitStatusTuple(",
+        "out bool[] rewrittenUnits",
+    ):
+        assert token in src
+
+    fixture = ROOT / "tests" / "fixtures" / "custom_memory_tracker" / "UnitStatusCustomMemory.cs"
+    fixture_code = "\n".join(
+        line for line in fixture.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("//")
+    )
+    for forbidden in ("ITardigradeFaultInjectable", "CustomMemoryFaultTracker", "FaultTracker"):
+        assert forbidden not in fixture_code
