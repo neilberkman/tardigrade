@@ -2529,6 +2529,7 @@ def summarize_runtime_sweep(
     repo_root: Optional[Path] = None,
     not_requested_expected_points: Optional[List[str]] = None,
     require_expected_points: bool = False,
+    trace_replay_cross_check_plan: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Compute summary statistics from runtime sweep results."""
     annotate_point_ids(results)
@@ -3005,8 +3006,38 @@ def summarize_runtime_sweep(
                     confirm_skip_reason_counts.get(cc_reason, 0) + 1
                 )
 
-    from replay_cross_check import summarize_checked_replay_cross_check_indices
+    from replay_cross_check import (
+        evaluate_replay_cross_check_summary,
+        select_replay_cross_check_cuts,
+        summarize_checked_replay_cross_check_indices,
+    )
 
+    effective_cc_plan = trace_replay_cross_check_plan
+    if effective_cc_plan is None and profile is not None:
+        fs_cfg = getattr(profile, "fault_sweep", None)
+        if fs_cfg is not None:
+            derived_pts: List[int] = []
+            derived_fts: List[str] = []
+            for row in non_control:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    derived_pts.append(int(row.get("fault_at")))
+                except (TypeError, ValueError):
+                    continue
+                derived_fts.append(str(row.get("fault_type") or "w"))
+            if derived_pts:
+                effective_cc_plan = select_replay_cross_check_cuts(
+                    fault_points=derived_pts,
+                    fault_types_list=derived_fts,
+                    every=getattr(fs_cfg, "trace_replay_cross_check_every", 100),
+                    config=getattr(fs_cfg, "trace_replay_cross_check", None),
+                )
+    trace_replay_cross_check_eval = evaluate_replay_cross_check_summary(
+        non_control, cross_check_plan=effective_cc_plan
+    )
+    if trace_replay_cross_check_eval.get("error"):
+        campaign_complete = False
     observed_cross_check_indices = summarize_checked_replay_cross_check_indices(
         non_control
     )
@@ -3067,7 +3098,16 @@ def summarize_runtime_sweep(
         "terminal_error_unresolved_points": len(terminal_unresolved_results),
         "dos_crash_points": dos_crash_points,
         "dos_recovery_points": dos_recovery_points,
+        "trace_replay_cross_check": trace_replay_cross_check_eval,
         "trace_replay_cross_check_checked_indices": observed_cross_check_indices["checked"],
+        **(
+            {
+                "trace_replay_cross_check_error": trace_replay_cross_check_eval["error"],
+                "trace_replay_cross_check_error_kind": trace_replay_cross_check_eval["error_kind"],
+            }
+            if trace_replay_cross_check_eval.get("error")
+            else {}
+        ),
         "campaign_integrity": {
             "requested": planned_fault_points,
             "returned": returned_fault_points,
@@ -3940,6 +3980,9 @@ def _campaign_integrity_gate_reason(
         )
     if infra_errors:
         return "campaign incomplete: {} infrastructure error(s)".format(infra_errors)
+    cross_check_error = sweep_summary.get("trace_replay_cross_check_error")
+    if isinstance(cross_check_error, str) and cross_check_error.strip():
+        return cross_check_error.strip()
     if timeouts:
         return "campaign incomplete: {} fault point(s) timed out".format(timeouts)
     if skipped_results:
