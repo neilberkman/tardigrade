@@ -80,10 +80,12 @@ from renode_runner import (
     _run_batches_chunked,
     _split_batch_plan,
     _base_fault_type_code,
+    _synthetic_deadline_exceeded_results,
     _synthetic_failed_batch_results,
     _validate_batch_results,
     merge_robot_vars,
     quick_subset,
+    remaining_deadline_seconds,
     run_calibration,
     run_single_point,
 )
@@ -1090,6 +1092,9 @@ def _run_batch_worker(
     profile_initial_state_name: Optional[str] = None,
     profile_strict: bool = False,
     profile_strict_root: Optional[str] = None,
+    deadline_monotonic: Optional[float] = None,
+    deadline_reserve_s: float = 0.0,
+    min_retry_budget_s: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """Worker function for parallel batch execution.
 
@@ -1169,6 +1174,10 @@ def _run_batch_worker(
     chunk_kwargs: Dict[str, Any] = {}
     if max_batch_points_by_type is not None:
         chunk_kwargs["max_batch_points_by_type"] = max_batch_points_by_type
+    if deadline_monotonic is not None:
+        chunk_kwargs["deadline_monotonic"] = deadline_monotonic
+        chunk_kwargs["deadline_reserve_s"] = deadline_reserve_s
+        chunk_kwargs["min_retry_budget_s"] = min_retry_budget_s
 
     worker_memory = RunMemoryTracker(default_worker_id=str(worker_id))
     with worker_memory.track():
@@ -1602,12 +1611,17 @@ def _run_batches_in_audit_session(
     max_batch_points_by_type: Optional[Dict[str, int]] = None,
     keep_run_artifacts: bool = False,
     no_hash_bypass: bool = False,
+    deadline_monotonic: Optional[float] = None,
+    deadline_reserve_s: float = 0.0,
+    min_retry_budget_s: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """Run ordinary execute-mode fault batches in a persistent audit session.
 
     Splits work with the same chunk plan as ``_run_batches_chunked``.  If a
     chunk fails or times out, falls back to ``_run_batch_with_fallback`` for
     isolated bisection (and for any subsequent chunks if the session exited).
+    When ``deadline_monotonic`` is set, the remaining wall-clock budget before
+    ``deadline_reserve_s`` is shared across all chunks and fallback retries.
     """
     plan = _split_batch_plan(
         fault_points=fault_points,
@@ -1628,9 +1642,53 @@ def _run_batches_in_audit_session(
             )
         )
 
+    def _remaining_plan_entries(start_idx: int) -> Tuple[List[int], Optional[List[str]]]:
+        rem_pts: List[int] = []
+        rem_fts: List[str] = []
+        has_types = any(rt is not None for _rp, rt in plan[start_idx:])
+        for rem_points, rem_types in plan[start_idx:]:
+            rem_pts.extend(rem_points)
+            if has_types:
+                rem_fts.extend(
+                    list(rem_types)
+                    if rem_types is not None
+                    else ["w"] * len(rem_points)
+                )
+        return rem_pts, (rem_fts if has_types else None)
+
+    min_budget = max(0.0, float(min_retry_budget_s))
+    fallback_deadline_kwargs: Dict[str, Any] = {}
+    if deadline_monotonic is not None:
+        fallback_deadline_kwargs["deadline_monotonic"] = deadline_monotonic
+        fallback_deadline_kwargs["deadline_reserve_s"] = deadline_reserve_s
+        fallback_deadline_kwargs["min_retry_budget_s"] = min_retry_budget_s
+
     shared_bundle_dir: Optional[Path] = None
     combined: List[Dict[str, Any]] = []
     for idx, (chunk_points, chunk_types) in enumerate(plan):
+        remaining_chunk_s = remaining_deadline_seconds(
+            deadline_monotonic, reserve_s=deadline_reserve_s
+        )
+        if remaining_chunk_s is not None and remaining_chunk_s <= min_budget:
+            rem_points, rem_types = _remaining_plan_entries(idx)
+            _progress(
+                "Shared sweep deadline reached before session chunk {}/{} "
+                "({} remaining point(s), remaining={:.2f}s); recording incomplete results.".format(
+                    idx + 1,
+                    len(plan),
+                    len(rem_points),
+                    max(0.0, remaining_chunk_s),
+                )
+            )
+            combined.extend(
+                _synthetic_deadline_exceeded_results(
+                    fault_points=rem_points,
+                    fault_types_list=rem_types,
+                    context="persistent session wall-clock deadline",
+                    remaining_s=remaining_chunk_s,
+                )
+            )
+            break
         span = (
             "{}..{}".format(chunk_points[0], chunk_points[-1])
             if chunk_points
@@ -1649,6 +1707,11 @@ def _run_batches_in_audit_session(
                     if chunk_types is not None
                     else ["w"] * len(chunk_points)
                 )
+                session_deadline_kwargs: Dict[str, Any] = {}
+                if deadline_monotonic is not None:
+                    session_deadline_kwargs["deadline_monotonic"] = deadline_monotonic
+                    session_deadline_kwargs["deadline_reserve_s"] = deadline_reserve_s
+                    session_deadline_kwargs["max_timeout_s"] = remaining_chunk_s
                 chunk_results = audit_session.run_batch(
                     fault_points=chunk_points,
                     fault_types=effective_types,
@@ -1659,6 +1722,7 @@ def _run_batches_in_audit_session(
                     trace_file_bin=trace_file_bin,
                     erase_trace_file_bin=erase_trace_file_bin,
                     hash_bypass=not no_hash_bypass,
+                    **session_deadline_kwargs,
                 )
                 chunk_results = _validate_batch_results(
                     chunk_results,
@@ -1680,17 +1744,11 @@ def _run_batches_in_audit_session(
                         idx + 1, len(plan), exc
                     )
                 )
-                remaining_points: List[int] = []
-                remaining_types: List[str] = []
-                has_types = chunk_types is not None
-                for rem_points, rem_types in plan[idx:]:
-                    remaining_points.extend(rem_points)
-                    if has_types and rem_types is not None:
-                        remaining_types.extend(rem_types)
+                remaining_points, remaining_types = _remaining_plan_entries(idx)
                 combined.extend(
                     _synthetic_failed_batch_results(
                         fault_points=remaining_points,
-                        fault_types_list=remaining_types if has_types else None,
+                        fault_types_list=remaining_types,
                         error=_relative_tool_diagnostic(str(exc)),
                         timeout=False,
                         error_kind="worker_oom_kill",
@@ -1699,6 +1757,33 @@ def _run_batches_in_audit_session(
                 )
                 break
             except Exception as exc:
+                remaining_after_session_s = remaining_deadline_seconds(
+                    deadline_monotonic, reserve_s=deadline_reserve_s
+                )
+                if (
+                    remaining_after_session_s is not None
+                    and remaining_after_session_s <= min_budget
+                ):
+                    rem_points, rem_types = _remaining_plan_entries(idx)
+                    _progress(
+                        "Persistent audit session chunk {}/{} failed and shared deadline "
+                        "is exhausted (remaining={:.2f}s); recording {} incomplete result(s). {}".format(
+                            idx + 1,
+                            len(plan),
+                            max(0.0, remaining_after_session_s),
+                            len(rem_points),
+                            exc,
+                        )
+                    )
+                    combined.extend(
+                        _synthetic_deadline_exceeded_results(
+                            fault_points=rem_points,
+                            fault_types_list=rem_types,
+                            context="persistent session wall-clock deadline",
+                            remaining_s=remaining_after_session_s,
+                        )
+                    )
+                    break
                 if len(chunk_points) == 1 and isinstance(exc, RenodeTimeoutError):
                     _progress(
                         "Persistent audit session point {} exceeded the verified "
@@ -1746,9 +1831,13 @@ def _run_batches_in_audit_session(
                 fault_types_list=chunk_types,
                 bundle_dir=shared_bundle_dir,
                 keep_run_artifacts=keep_run_artifacts,
+                **fallback_deadline_kwargs,
             )
         )
     return combined
+
+
+_run_persistent_session_batches = _run_batches_in_audit_session
 
 
 def run_runtime_sweep(
@@ -1781,6 +1870,9 @@ def run_runtime_sweep(
     calibration_elapsed_s: Optional[float] = None,
     calibration_total_writes: Optional[int] = None,
     calibration_total_erases: Optional[int] = None,
+    deadline_monotonic: Optional[float] = None,
+    deadline_reserve_s: float = 0.0,
+    min_retry_budget_s: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """Run the full runtime fault sweep.
 
@@ -1847,6 +1939,9 @@ def run_runtime_sweep(
             calibration_total_writes=calibration_total_writes,
             calibration_total_erases=calibration_total_erases,
             sweep_memory=sweep_memory,
+            deadline_monotonic=deadline_monotonic,
+            deadline_reserve_s=deadline_reserve_s,
+            min_retry_budget_s=min_retry_budget_s,
         )
     finally:
         if audit_session is not None:
@@ -1890,6 +1985,9 @@ def _run_runtime_sweep_body(
     calibration_total_writes: Optional[int],
     calibration_total_erases: Optional[int],
     sweep_memory: RunMemoryTracker,
+    deadline_monotonic: Optional[float] = None,
+    deadline_reserve_s: float = 0.0,
+    min_retry_budget_s: float = 0.0,
 ) -> List[Dict[str, Any]]:
     control_result: Optional[Dict[str, Any]] = None
     if include_control:
@@ -2109,6 +2207,11 @@ def _run_runtime_sweep_body(
         and execute_fault_points
         and num_workers == 1
     ):
+        session_batch_deadline_kwargs: Dict[str, Any] = {}
+        if deadline_monotonic is not None:
+            session_batch_deadline_kwargs["deadline_monotonic"] = deadline_monotonic
+            session_batch_deadline_kwargs["deadline_reserve_s"] = deadline_reserve_s
+            session_batch_deadline_kwargs["min_retry_budget_s"] = min_retry_budget_s
         batch_results = _run_batches_in_audit_session(
             audit_session=audit_session,
             repo_root=repo_root,
@@ -2129,6 +2232,7 @@ def _run_runtime_sweep_body(
             max_batch_points_by_type=max_batch_points_by_type,
             keep_run_artifacts=keep_run_artifacts,
             no_hash_bypass=no_hash_bypass,
+            **session_batch_deadline_kwargs,
         )
     elif execute_fault_points and num_workers > 1:
         if audit_session is not None:
@@ -2187,6 +2291,15 @@ def _run_runtime_sweep_body(
                         str(profile_strict_root)
                         if profile_strict_root is not None
                         else None
+                    ),
+                    **(
+                        {
+                            "deadline_monotonic": deadline_monotonic,
+                            "deadline_reserve_s": deadline_reserve_s,
+                            "min_retry_budget_s": min_retry_budget_s,
+                        }
+                        if deadline_monotonic is not None
+                        else {}
                     ),
                 )
                 futures[f] = wid
@@ -2266,6 +2379,10 @@ def _run_runtime_sweep_body(
         chunk_kwargs: Dict[str, Any] = {}
         if max_batch_points_by_type is not None:
             chunk_kwargs["max_batch_points_by_type"] = max_batch_points_by_type
+        if deadline_monotonic is not None:
+            chunk_kwargs["deadline_monotonic"] = deadline_monotonic
+            chunk_kwargs["deadline_reserve_s"] = deadline_reserve_s
+            chunk_kwargs["min_retry_budget_s"] = min_retry_budget_s
         try:
             batch_results = _run_batches_chunked(
                 repo_root=repo_root,

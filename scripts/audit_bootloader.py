@@ -32,6 +32,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -1460,6 +1461,24 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Wall-clock budget in seconds for each point and all of its boots.",
     )
     parser.add_argument(
+        "--sweep-deadline-s",
+        type=float,
+        default=None,
+        help=(
+            "Optional shared wall-clock budget in seconds across sweep chunks "
+            "and fallback retries (falls back to OTA_SWEEP_DEADLINE_S)."
+        ),
+    )
+    parser.add_argument(
+        "--sweep-deadline-reserve-s",
+        type=float,
+        default=None,
+        help=(
+            "Seconds reserved from --sweep-deadline-s for report assembly and "
+            "serialization (default: 30s; falls back to OTA_SWEEP_DEADLINE_RESERVE_S)."
+        ),
+    )
+    parser.add_argument(
         "--target-revision",
         default=None,
         help="Revision under test, recorded verbatim in the report.",
@@ -1723,6 +1742,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         parser.error("--max-cuts must be positive")
     if args.point_budget_s is not None and args.point_budget_s <= 0:
         parser.error("--point-budget-s must be positive")
+    if args.sweep_deadline_s is not None and args.sweep_deadline_s <= 0:
+        parser.error("--sweep-deadline-s must be positive")
+    if args.sweep_deadline_reserve_s is not None and args.sweep_deadline_reserve_s < 0:
+        parser.error("--sweep-deadline-reserve-s must be non-negative")
     if args.target_revision is not None and not args.target_revision.strip():
         parser.error("--target-revision must not be empty")
     if args.reuse_calibration_sha256:
@@ -3596,6 +3619,7 @@ def _retained_audit_runs_dir(
 
 
 def _main_single() -> int:
+    run_started_monotonic = time.monotonic()
     args = parse_args()
     repo_root = Path(args.repo_root) if args.repo_root else REPO_ROOT
     strict_root = repo_root if args.repo_root else None
@@ -4633,6 +4657,29 @@ def _main_single() -> int:
                     if _mv:
                         _trace_mount_vars.append("{}:{}".format(_mk, _mv))
                 _active_audit_session = _ensure_audit_session(extra_mount_vars=_trace_mount_vars)
+        from renode_runner import (
+            parse_sweep_deadline_reserve_seconds,
+            parse_sweep_deadline_seconds,
+        )
+
+        effective_sweep_deadline_s = (
+            float(args.sweep_deadline_s)
+            if getattr(args, "sweep_deadline_s", None) is not None
+            else parse_sweep_deadline_seconds()
+        )
+        effective_sweep_deadline_reserve_s = (
+            float(args.sweep_deadline_reserve_s)
+            if getattr(args, "sweep_deadline_reserve_s", None) is not None
+            else parse_sweep_deadline_reserve_seconds()
+        )
+        sweep_deadline_kwargs: Dict[str, Any] = {}
+        if effective_sweep_deadline_s is not None:
+            sweep_deadline_kwargs["deadline_monotonic"] = (
+                run_started_monotonic + effective_sweep_deadline_s
+            )
+            sweep_deadline_kwargs["deadline_reserve_s"] = (
+                effective_sweep_deadline_reserve_s
+            )
         try:
             sweep_results = run_runtime_sweep(
                 repo_root=repo_root,
@@ -4678,6 +4725,7 @@ def _main_single() -> int:
                 calibration_total_erases=(
                     int(cal.total_erases) if cal is not None else None
                 ),
+                **sweep_deadline_kwargs,
             )
         finally:
             if audit_session is not None:

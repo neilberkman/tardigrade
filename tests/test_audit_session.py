@@ -1025,4 +1025,291 @@ while True:
     assert report["fault_points_tested"] == 3
 
 
+def test_fallback_bisection_stops_at_shared_deadline_across_opposite_halves(
+    tmp_path, monkeypatch
+):
+    """Item 187 AT1: two stalled cuts in opposite halves stop at the shared deadline."""
+    import renode_runner
+
+    clock = [1000.0]
+    monkeypatch.setattr(renode_runner.time, "monotonic", lambda: clock[0])
+
+    stalled = {2, 7}
+    calls = []
+    start = clock[0]
+    deadline = start + 200.0
+    reserve = 30.0
+    effective_budget = 170.0
+
+    def fake_run_batch(**kwargs):
+        pts = list(kwargs["fault_points"])
+        fts = kwargs.get("fault_types_list") or ["w"] * len(pts)
+        max_timeout_s = kwargs.get("max_timeout_s")
+        rem = (deadline - reserve) - clock[0]
+        assert max_timeout_s is not None
+        assert max_timeout_s <= rem + 1e-6
+        calls.append((pts, max_timeout_s))
+        if any(p in stalled for p in pts):
+            cost = min(60.0, float(max_timeout_s))
+            clock[0] += cost
+            raise renode_runner.RenodeTimeoutError(
+                "simulated timeout after {:.1f}s on {}".format(cost, pts)
+            )
+        clock[0] += min(5.0, float(max_timeout_s))
+        return [
+            {
+                "fault_at": p,
+                "fault_requested": p,
+                "fault_type": ft,
+                "fault_injected": True,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "signals": {},
+            }
+            for p, ft in zip(pts, fts)
+        ]
+
+    monkeypatch.setattr(renode_runner, "run_batch", fake_run_batch)
+
+    points = list(range(10))
+    results = renode_runner._run_batch_with_fallback(
+        repo_root=ROOT,
+        renode_test="renode-test",
+        robot_suite="tests/ota_fault_point.robot",
+        profile=_dummy_profile("success"),
+        fault_points=points,
+        robot_vars=[],
+        work_dir=tmp_path,
+        renode_remote_server_dir="",
+        fault_types_list=["w"] * len(points),
+        deadline_monotonic=deadline,
+        deadline_reserve_s=reserve,
+    )
+
+    elapsed = clock[0] - start
+    assert elapsed <= effective_budget + 1e-6
+    assert [r["fault_at"] for r in results] == points
+    # Right half [5..9] was never bisected after the left branch consumed the budget.
+    assert not any(any(p >= 5 for p in pts) and len(pts) < 10 for pts, _ in calls)
+    skipped = [
+        r for r in results if r.get("error_kind") == "sweep_deadline_exceeded"
+    ]
+    assert len(skipped) >= 5
+    for row in skipped:
+        assert row["fault_injected"] is False
+        assert row["infrastructure_error"] is True
+        assert row["boot_outcome"] == "infra_error"
+
+
+def test_persistent_session_batches_carries_shared_deadline_across_chunks(
+    tmp_path, monkeypatch
+):
+    """Item 187 AT2: shared deadline carries across sequential chunks and clamps retries."""
+    import renode_runner
+
+    real_run_batch = renode_runner.run_batch
+    clock = [2000.0]
+    monkeypatch.setattr(renode_runner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sweep_mod._time_mod, "monotonic", lambda: clock[0])
+
+    start = clock[0]
+    deadline = start + 150.0
+    reserve = 30.0  # effective budget = 120.0s
+
+    session_calls = []
+    fallback_calls = []
+
+    class FakeTimedSession:
+        is_alive = True
+
+        def run_batch(self, **kwargs):
+            pts = list(kwargs["fault_points"])
+            fts = list(kwargs["fault_types"])
+            cap = kwargs.get("max_timeout_s")
+            session_calls.append((pts, cap))
+            if pts == [0, 1, 2]:
+                # Chunk 0 consumes 100s of the 120s effective budget.
+                clock[0] += 100.0
+                return [
+                    {
+                        "fault_at": p,
+                        "fault_requested": p,
+                        "fault_type": ft,
+                        "fault_injected": True,
+                        "boot_outcome": "success",
+                        "boot_slot": "exec",
+                        "signals": {},
+                    }
+                    for p, ft in zip(pts, fts)
+                ]
+            # Chunk 1 observes the remaining 20s budget and times out at that clamped cap.
+            clock[0] += float(cap)
+            raise renode_runner.RenodeTimeoutError("chunk 1 timed out at clamped budget")
+
+    def fake_fallback(**kwargs):
+        fallback_calls.append(kwargs)
+        return []
+
+    monkeypatch.setattr(sweep_mod, "_run_batch_with_fallback", fake_fallback)
+
+    results = sweep_mod._run_persistent_session_batches(
+        audit_session=FakeTimedSession(),
+        repo_root=ROOT,
+        renode_test="renode-test",
+        robot_suite="tests/ota_fault_point.robot",
+        profile=_dummy_profile("success"),
+        fault_points=[0, 1, 2, 3, 4, 5],
+        robot_vars=[],
+        work_dir=tmp_path,
+        renode_remote_server_dir="",
+        fault_types_list=["w"] * 6,
+        max_batch_points=3,
+        deadline_monotonic=deadline,
+        deadline_reserve_s=reserve,
+    )
+
+    assert len(session_calls) == 2
+    assert session_calls[0][0] == [0, 1, 2]
+    assert session_calls[0][1] == pytest.approx(120.0)
+    assert session_calls[1][0] == [3, 4, 5]
+    assert session_calls[1][1] == pytest.approx(20.0)
+    # No unbounded isolated retry tree was launched after chunk 1 exhausted the budget.
+    assert fallback_calls == []
+    assert clock[0] - start <= 120.0 + 1e-6
+    assert [r["fault_at"] for r in results] == [0, 1, 2, 3, 4, 5]
+    assert all(r["fault_injected"] is True for r in results[:3])
+    for row in results[3:]:
+        assert row["fault_injected"] is False
+        assert row["infrastructure_error"] is True
+        assert row["error_kind"] == "sweep_deadline_exceeded"
+
+    # Also verify _run_batches_chunked carries the deadline across chunks and skips chunk 1 when chunk 0 exhausts it.
+    clock[0] = 3000.0
+    chunked_calls = []
+
+    def fake_chunked_run_batch(**kwargs):
+        pts = list(kwargs["fault_points"])
+        fts = kwargs.get("fault_types_list") or ["w"] * len(pts)
+        chunked_calls.append((pts, kwargs.get("max_timeout_s")))
+        clock[0] += 55.0
+        return [
+            {
+                "fault_at": p,
+                "fault_requested": p,
+                "fault_type": ft,
+                "fault_injected": True,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "signals": {},
+            }
+            for p, ft in zip(pts, fts)
+        ]
+
+    monkeypatch.setattr(renode_runner, "run_batch", fake_chunked_run_batch)
+    chunked_results = renode_runner._run_batches_chunked(
+        repo_root=ROOT,
+        renode_test="renode-test",
+        robot_suite="tests/ota_fault_point.robot",
+        profile=_dummy_profile("success"),
+        fault_points=[0, 1, 2, 3],
+        robot_vars=[],
+        work_dir=tmp_path / "chunked",
+        renode_remote_server_dir="",
+        fault_types_list=["w"] * 4,
+        max_batch_points=2,
+        deadline_monotonic=3000.0 + 80.0,
+        deadline_reserve_s=30.0,  # effective budget = 50.0s; chunk 0 takes 55s -> chunk 1 skipped
+    )
+    assert len(chunked_calls) == 1
+    assert chunked_calls[0][0] == [0, 1]
+    assert chunked_calls[0][1] == pytest.approx(50.0)
+    assert [r["fault_at"] for r in chunked_results] == [0, 1, 2, 3]
+    assert all(r["fault_injected"] is True for r in chunked_results[:2])
+    assert all(
+        r["fault_injected"] is False and r["error_kind"] == "sweep_deadline_exceeded"
+        for r in chunked_results[2:]
+    )
+
+    # Verify run_batch clamps subprocess timeout & Robot TEST_TIMEOUT to the remaining deadline.
+    clock[0] = 4000.0
+    captured_timeouts = []
+    captured_cmds = []
+
+    def fake_run_subprocess(cmd, **_kw):
+        captured_cmds.append(list(cmd))
+        captured_timeouts.append(_kw.get("timeout_s"))
+        result_path = next(
+            Path(cmd[idx + 1].split(":", 1)[1])
+            for idx, arg in enumerate(cmd[:-1])
+            if arg == "--variable" and cmd[idx + 1].startswith("RESULT_FILE:")
+        )
+        result_path.write_text(
+            json.dumps([{"fault_at": 0, "fault_type": "w", "fault_injected": True}]),
+            encoding="utf-8",
+        )
+        return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(renode_runner, "run_batch", real_run_batch)
+    monkeypatch.setattr(renode_runner, "run_renode_subprocess", fake_run_subprocess)
+    monkeypatch.setattr(
+        renode_runner, "prepare_renode_command", lambda _rt, cmd, _rr, _env: cmd
+    )
+    renode_runner.run_batch(
+        repo_root=ROOT,
+        renode_test="renode-test",
+        robot_suite="tests/ota_fault_point.robot",
+        profile=_dummy_profile("success"),
+        fault_points=[0],
+        robot_vars=[],
+        work_dir=tmp_path / "clamped_batch",
+        renode_remote_server_dir="",
+        fault_types_list=["w"],
+        deadline_monotonic=4000.0 + 75.0,
+        deadline_reserve_s=30.0,  # 45s remaining
+    )
+    assert captured_timeouts == [pytest.approx(45.0)]
+    assert "TEST_TIMEOUT:45 seconds" in captured_cmds[0]
+
+    # Verify PersistentAuditSession.run_batch clamps timeout_s to the shared deadline
+    # and raises RenodeTimeoutError when exhausted.
+    session_stub = PersistentAuditSession.__new__(PersistentAuditSession)
+    session_stub.session_dir = tmp_path / "stub_session"
+    session_stub.session_dir.mkdir(parents=True, exist_ok=True)
+    session_stub._seq = 0
+    session_stub._env = {}
+    session_stub.commands_run = []
+    session_stub.profile = _dummy_profile("success")
+    session_timeouts = []
+
+    def fake_send_command(req, *, timeout_s, progress_file=None):
+        session_timeouts.append(timeout_s)
+        Path(req["result_file"]).write_text(
+            json.dumps([{"fault_at": 0, "fault_type": "w", "fault_injected": True}]),
+            encoding="utf-8",
+        )
+        return {"ok": True}
+
+    session_stub._send_and_wait = fake_send_command
+    clock[0] = 5000.0
+    session_rows = session_stub.run_batch(
+        fault_points=[0],
+        fault_types=["w"],
+        robot_vars=[],
+        deadline_monotonic=5000.0 + 65.0,
+        deadline_reserve_s=30.0,  # 35s remaining
+    )
+    assert len(session_rows) == 1
+    assert session_timeouts == [pytest.approx(35.0)]
+    clock[0] = 5040.0  # past deadline - reserve (5035.0)
+    with pytest.raises(RenodeTimeoutError, match="shared sweep wall-clock deadline"):
+        session_stub.run_batch(
+            fault_points=[0],
+            fault_types=["w"],
+            robot_vars=[],
+            deadline_monotonic=5000.0 + 65.0,
+            deadline_reserve_s=30.0,
+        )
+
+
+
 

@@ -40,6 +40,7 @@ from renode_runner import (
     prepare_renode_command,
     prepare_run_environment,
     profile_robot_timeout_minutes,
+    remaining_deadline_seconds,
     timed_suite_minutes,
 )
 
@@ -557,6 +558,9 @@ class PersistentAuditSession:
         erase_trace_file_bin: Optional[str] = None,
         hash_bypass: bool = True,
         timeout_s: Optional[float] = None,
+        deadline_monotonic: Optional[float] = None,
+        deadline_reserve_s: float = 0.0,
+        max_timeout_s: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         batch_result_file = self.session_dir / "batch_result_{}.json".format(self._seq + 1)
         for p in (batch_result_file, Path(str(batch_result_file) + ".read_fault_summary.json")):
@@ -609,6 +613,19 @@ class PersistentAuditSession:
                 if override_m is not None:
                     effective_timeout_s = max(effective_timeout_s, float(override_m) * 60.0)
                 timeout_s = effective_timeout_s
+
+        deadline_rem_s = remaining_deadline_seconds(
+            deadline_monotonic, reserve_s=deadline_reserve_s
+        )
+        for cap_s in (max_timeout_s, deadline_rem_s):
+            if cap_s is not None:
+                cap_val = float(cap_s)
+                if cap_val <= 0.0:
+                    raise RenodeTimeoutError(
+                        "shared sweep wall-clock deadline exhausted before starting "
+                        "persistent session batch ({} point(s))".format(len(fault_points))
+                    )
+                timeout_s = min(float(timeout_s), cap_val) if timeout_s is not None else cap_val
 
         if is_state_search:
             prepared_vars = merge_robot_vars(
