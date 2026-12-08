@@ -133,6 +133,7 @@ from finding_validator import validate_runtime_findings
 from authorization_review_analyzer import analyze_authorization_review, load_trace
 from audit_session import PersistentAuditSession
 from memory_telemetry import (
+    DEFAULT_MEMORY_GROWTH_FACTOR,
     DEFAULT_MEMORY_HEADROOM,
     RunMemoryTracker,
     WorkerSizingDecision,
@@ -1776,22 +1777,70 @@ def _resolve_worker_request(
     return "explicit", max(1, int(args.workers))
 
 
+def _resolve_worker_sizing_policy(
+    args: argparse.Namespace,
+    profile: ProfileConfig,
+) -> Tuple[str, Optional[int], Optional[int], float, float]:
+    """Return ``(mode, requested_workers, profile_max_workers, headroom, growth_factor)``."""
+    mode, requested = _resolve_worker_request(args, profile)
+    search_cfg = profile.fault_sweep.phase2_fault.state_search
+    if search_cfg.enabled and (search_cfg.replay_only or search_cfg.plan_only):
+        return (
+            mode,
+            requested,
+            None,
+            DEFAULT_MEMORY_HEADROOM,
+            DEFAULT_MEMORY_GROWTH_FACTOR,
+        )
+
+    active_cfg = search_cfg if search_cfg.enabled else profile.fault_sweep
+    raw_headroom = getattr(active_cfg, "worker_memory_headroom", None)
+    headroom = (
+        float(raw_headroom)
+        if raw_headroom is not None
+        else DEFAULT_MEMORY_HEADROOM
+    )
+    raw_growth = getattr(active_cfg, "worker_memory_growth_factor", None)
+    growth_factor = (
+        float(raw_growth)
+        if raw_growth is not None
+        else DEFAULT_MEMORY_GROWTH_FACTOR
+    )
+    if getattr(args, "_workers_explicit", False) or mode != "auto":
+        return mode, requested, None, headroom, growth_factor
+
+    raw_max = getattr(active_cfg, "max_workers", None)
+    profile_max = (
+        int(raw_max)
+        if (isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max >= 1)
+        else None
+    )
+    return mode, requested, profile_max, headroom, growth_factor
+
+
 def _resolve_effective_workers_decision(
     args: argparse.Namespace,
     profile: ProfileConfig,
     *,
     per_worker_peak_bytes: Optional[int] = None,
-    headroom: float = DEFAULT_MEMORY_HEADROOM,
+    headroom: Optional[float] = None,
+    growth_factor: Optional[float] = None,
     cgroup_dir: Optional[Path] = None,
     cpu_count: Optional[int] = None,
     available_memory_bytes: Optional[int] = None,
 ) -> WorkerSizingDecision:
-    mode, requested = _resolve_worker_request(args, profile)
+    mode, requested, profile_max, profile_headroom, profile_growth = (
+        _resolve_worker_sizing_policy(args, profile)
+    )
+    effective_headroom = profile_headroom if headroom is None else float(headroom)
+    effective_growth = profile_growth if growth_factor is None else float(growth_factor)
     return resolve_worker_count(
         mode=mode,
         requested_workers=requested,
+        profile_max_workers=profile_max,
         per_worker_peak_bytes=per_worker_peak_bytes,
-        headroom=headroom,
+        headroom=effective_headroom,
+        growth_factor=effective_growth,
         cgroup_dir=cgroup_dir,
         cpu_count=cpu_count,
         available_memory_bytes=available_memory_bytes,
@@ -1803,7 +1852,8 @@ def _resolve_effective_workers(
     profile: ProfileConfig,
     *,
     per_worker_peak_bytes: Optional[int] = None,
-    headroom: float = DEFAULT_MEMORY_HEADROOM,
+    headroom: Optional[float] = None,
+    growth_factor: Optional[float] = None,
     cgroup_dir: Optional[Path] = None,
     cpu_count: Optional[int] = None,
     available_memory_bytes: Optional[int] = None,
@@ -1813,6 +1863,7 @@ def _resolve_effective_workers(
         profile,
         per_worker_peak_bytes=per_worker_peak_bytes,
         headroom=headroom,
+        growth_factor=growth_factor,
         cgroup_dir=cgroup_dir,
         cpu_count=cpu_count,
         available_memory_bytes=available_memory_bytes,
@@ -2468,6 +2519,9 @@ def _state_search_shard_inputs(profile, repo_root, robot_overrides=(), no_hash_b
     search.pop("shard_count", None)
     search.pop("shard_index", None)
     search.pop("workers", None)
+    search.pop("max_workers", None)
+    search.pop("worker_memory_headroom", None)
+    search.pop("worker_memory_growth_factor", None)
     # The corpus location is a runner-local input path. Its bytes are bound
     # separately when the shard delta campaign is claimed, so retaining the
     # path here would make equivalent isolated runners disagree merely because

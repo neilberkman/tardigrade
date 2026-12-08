@@ -464,3 +464,246 @@ def test_audit_bootloader_end_to_end_explicit_workers_3_kept_with_overrun_warnin
     assert report_cli["execution"]["workers"] == 3
     assert report_cli["execution"]["worker_sizing"]["projected_overrun"] is True
     assert "keeping explicit workers=3" in stderr_cli
+
+
+def _write_bounded_profile(
+    tmp_path: Path,
+    *,
+    ss_extra: dict | None = None,
+    fs_extra: dict | None = None,
+) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    base = ROOT / "examples/phase2_mram_parity/profile_state_search.yaml"
+    raw = yaml.safe_load(base.read_text(encoding="utf-8"))
+    raw["name"] = "bounded_auto_workers_fixture"
+    raw["platform"] = str(ROOT / raw["platform"])
+    raw["bootloader"]["elf"] = str(ROOT / raw["bootloader"]["elf"])
+    raw["images"]["exec"] = str(ROOT / raw["images"]["exec"])
+    if ss_extra:
+        raw["fault_sweep"]["phase2_fault"]["state_search"].update(ss_extra)
+    if fs_extra:
+        raw["fault_sweep"].update(fs_extra)
+    prof_path = tmp_path / "profile.yaml"
+    prof_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    return prof_path
+
+
+def test_bounded_auto_sizing_honors_profile_max_and_caps_down_on_small_containers(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    """Item 176 AT1: workers: auto + max_workers: 2 (and mapping form) honors ceiling on 12 GiB and caps down to 1 on 3 GiB."""
+    per_worker_peak = int(1.8 * GIB)
+    variants = [
+        ("sibling_max_workers", {"workers": "auto", "max_workers": 2}),
+        ("mapping_form", {"workers": {"mode": "auto", "max": 2}}),
+    ]
+
+    for label, ss_extra in variants:
+        prof = load_profile(_write_bounded_profile(tmp_path / label, ss_extra=ss_extra))
+        assert prof.fault_sweep.phase2_fault.state_search.workers == "auto"
+        assert prof.fault_sweep.phase2_fault.state_search.max_workers == 2
+        rt_dict = prof.fault_sweep.phase2_fault.state_search.to_runtime_dict()
+        assert rt_dict["workers"] == "auto"
+        assert rt_dict["max_workers"] == 2
+
+        fake_cg = tmp_path / f"cg_{label}"
+        fake_cg.mkdir()
+        monkeypatch.setenv(memory_telemetry.CGROUP_DIR_ENV, str(fake_cg))
+        args = audit_bootloader.parse_args(
+            ["--profile", str(prof.profile_path), "--output", str(tmp_path / f"{label}.json")]
+        )
+
+        # Large runner: 12 GiB, 6 CPUs, 1.8 GiB peak -> resolves to 2 (not 5), no warning.
+        (fake_cg / "memory.max").write_text(f"{12 * GIB}\n", encoding="utf-8")
+        dec_large = audit_bootloader._resolve_effective_workers_decision(
+            args,
+            prof,
+            per_worker_peak_bytes=per_worker_peak,
+            cpu_count=6,
+        )
+        assert dec_large.mode == "auto"
+        assert dec_large.cpu_count == 6
+        assert dec_large.profile_max_workers == 2
+        assert dec_large.base_workers == 2
+        assert dec_large.memory_cap_workers == 5  # floor(12 * 0.85 / 1.8) == 5
+        assert dec_large.effective_workers == 2
+        assert dec_large.capped_by_memory is False
+        assert dec_large.warning is None
+
+        # 1-CPU runner: does not exceed detected CPU count even when max_workers == 2.
+        dec_1cpu = audit_bootloader._resolve_effective_workers_decision(
+            args,
+            prof,
+            per_worker_peak_bytes=per_worker_peak,
+            cpu_count=1,
+        )
+        assert dec_1cpu.effective_workers == 1
+        assert dec_1cpu.capped_by_memory is False
+        assert dec_1cpu.warning is None
+
+        # Small container: 3 GiB, 6 CPUs, 1.8 GiB peak -> caps down to 1 and warns.
+        (fake_cg / "memory.max").write_text(f"{3 * GIB}\n", encoding="utf-8")
+        dec_small = audit_bootloader._resolve_effective_workers_decision(
+            args,
+            prof,
+            per_worker_peak_bytes=per_worker_peak,
+            cpu_count=6,
+        )
+        assert dec_small.mode == "auto"
+        assert dec_small.profile_max_workers == 2
+        assert dec_small.base_workers == 2
+        assert dec_small.memory_cap_workers == 1
+        assert dec_small.effective_workers == 1
+        assert dec_small.capped_by_memory is True
+        assert dec_small.warning is not None
+        assert "from 2 to 1" in dec_small.warning
+        assert "3.00 GiB" in dec_small.warning
+        assert "1.80 GiB" in dec_small.warning
+
+    # End-to-end audit check for both 12 GiB (2 workers, no warning) and 3 GiB (1 worker, warning logged).
+    prof_e2e = _write_bounded_profile(
+        tmp_path / "e2e_prof",
+        ss_extra={"workers": "auto", "max_workers": 2},
+    )
+    report_12g, workers_12g, stderr_12g = _run_end_to_end_audit(
+        tmp_path / "e2e_12g",
+        monkeypatch,
+        profile_path=prof_e2e,
+        cli_extra=[],
+        cal_peak_bytes=per_worker_peak,
+        cgroup_memory_max=str(12 * GIB),
+        host_avail_bytes=16 * GIB,
+        fake_cpu_count=6,
+        capsys=capsys,
+    )
+    assert workers_12g == [2]
+    assert report_12g["execution"]["workers"] == 2
+    assert report_12g["execution"]["worker_sizing"]["profile_max_workers"] == 2
+    assert report_12g["execution"]["worker_sizing"]["capped_by_memory"] is False
+    assert report_12g["execution"]["worker_sizing"]["warning"] is None
+    assert "capping workers" not in stderr_12g
+
+    report_3g, workers_3g, stderr_3g = _run_end_to_end_audit(
+        tmp_path / "e2e_3g",
+        monkeypatch,
+        profile_path=prof_e2e,
+        cli_extra=[],
+        cal_peak_bytes=per_worker_peak,
+        cgroup_memory_max=str(3 * GIB),
+        host_avail_bytes=16 * GIB,
+        fake_cpu_count=6,
+        capsys=capsys,
+    )
+    assert workers_3g == [1]
+    assert report_3g["execution"]["workers"] == 1
+    assert report_3g["execution"]["worker_sizing"]["profile_max_workers"] == 2
+    assert report_3g["execution"]["worker_sizing"]["capped_by_memory"] is True
+    assert "capping workers from 2 to 1" in stderr_3g
+
+
+def test_growth_factor_and_headroom_account_for_multiboot_rss_growth(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Item 176 Part 2: growth_factor and headroom adjust calibration RSS for sustained multi-boot growth."""
+    fake_cg = tmp_path / "cg_growth"
+    fake_cg.mkdir()
+    (fake_cg / "memory.max").write_text(f"{12 * GIB}\n", encoding="utf-8")
+    monkeypatch.setenv(memory_telemetry.CGROUP_DIR_ENV, str(fake_cg))
+
+    per_worker_peak = int(1.8 * GIB)
+    prof = load_profile(
+        _write_bounded_profile(
+            tmp_path / "growth_prof",
+            ss_extra={
+                "workers": {
+                    "mode": "auto",
+                    "growth_factor": 1.75,
+                    "headroom": 0.85,
+                }
+            },
+        )
+    )
+    assert prof.fault_sweep.phase2_fault.state_search.worker_memory_growth_factor == pytest.approx(1.75)
+    assert prof.fault_sweep.phase2_fault.state_search.worker_memory_headroom == pytest.approx(0.85)
+
+    args = audit_bootloader.parse_args(
+        ["--profile", str(prof.profile_path), "--output", str(tmp_path / "growth.json")]
+    )
+    dec = audit_bootloader._resolve_effective_workers_decision(
+        args,
+        prof,
+        per_worker_peak_bytes=per_worker_peak,
+        cpu_count=6,
+    )
+    # 1.8 GiB * 1.75 = 3.15 GiB; floor(12 * 0.85 / 3.15) = floor(10.2 / 3.15) = 3 (vs 5 without growth factor).
+    assert dec.growth_factor == pytest.approx(1.75)
+    assert dec.memory_cap_workers == 3
+    assert dec.effective_workers == 3
+    assert dec.capped_by_memory is True
+    assert dec.warning is not None
+    assert "from 6 to 3" in dec.warning
+    assert "1.75x" in dec.warning
+    assert "3.15 GiB" in dec.warning
+
+    # Shard input fingerprint ignores max_workers, headroom, and growth_factor just like workers.
+    prof_base = load_profile(
+        _write_bounded_profile(tmp_path / "shard_base", ss_extra={"workers": "auto"})
+    )
+    prof_tuned = load_profile(
+        _write_bounded_profile(
+            tmp_path / "shard_tuned",
+            ss_extra={
+                "workers": "auto",
+                "max_workers": 2,
+                "worker_memory_headroom": 0.70,
+                "worker_memory_growth_factor": 1.75,
+            },
+        )
+    )
+    fp_base = audit_bootloader._state_search_shard_inputs(prof_base, ROOT)["profile_sha256"]
+    fp_tuned = audit_bootloader._state_search_shard_inputs(prof_tuned, ROOT)["profile_sha256"]
+    assert fp_base == fp_tuned
+
+
+def test_invalid_max_workers_and_sizing_knobs_fail_closed(tmp_path: Path) -> None:
+    """Item 176 AT2: invalid max_workers (0, 65, non-int, conflicts, bad headroom/growth) raise ProfileError."""
+    invalid_ss_cases = [
+        {"enabled": True, "workers": "auto", "max_workers": 0},
+        {"enabled": True, "workers": "auto", "max_workers": 65},
+        {"enabled": True, "workers": "auto", "max_workers": -2},
+        {"enabled": True, "workers": "auto", "max_workers": True},
+        {"enabled": True, "workers": "auto", "max_workers": "2"},
+        {"enabled": True, "workers": {"mode": "auto", "max": 0}},
+        {"enabled": True, "workers": {"mode": "auto", "max": 65}},
+        {"enabled": True, "workers": {"mode": "explicit", "max": 2}},
+        {"enabled": True, "workers": {"mode": "auto", "unknown_key": 2}},
+        {"enabled": True, "workers": {"mode": "auto", "max": 2}, "max_workers": 3},
+        {"enabled": True, "workers": 4, "max_workers": 2},
+        {"enabled": False, "workers": "auto", "max_workers": 2},
+        {"enabled": False, "max_workers": 2},
+        {"enabled": True, "workers": "auto", "worker_memory_headroom": 0.0},
+        {"enabled": True, "workers": "auto", "worker_memory_headroom": 1.5},
+        {"enabled": True, "workers": "auto", "worker_memory_growth_factor": 0.5},
+        {"enabled": True, "workers": "auto", "worker_memory_growth_factor": 20.0},
+    ]
+    for case in invalid_ss_cases:
+        with pytest.raises(ProfileError):
+            _parse_recovery_state_search(case)
+
+    # Verify via full load_profile() for max_workers: 0 and max_workers: 65.
+    for bad_val in (0, 65):
+        with pytest.raises(ProfileError):
+            load_profile(
+                _write_bounded_profile(
+                    tmp_path / f"bad_max_{bad_val}",
+                    ss_extra={"workers": "auto", "max_workers": bad_val},
+                )
+            )
+
+    # fault_sweep.max_workers also fails closed on 0 and 65.
+    for bad_val in (0, 65):
+        with pytest.raises(ProfileError):
+            FaultSweepConfig(workers="auto", max_workers=bad_val)
