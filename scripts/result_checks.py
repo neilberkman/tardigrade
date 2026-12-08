@@ -476,9 +476,34 @@ def _finalize_result_status(
         result["status"] = "not_cut"
 
     # Normalized single-field failure_category for report consumers.
+    row_signals = result.get("signals")
+    recovery_skipped_reason = str(
+        result.get("recovery_skipped_reason")
+        or (
+            row_signals.get("recovery_skipped_reason")
+            if isinstance(row_signals, dict)
+            else ""
+        )
+        or ""
+    ).strip()
+    if recovery_skipped_reason and not result.get("recovery_skipped_reason"):
+        result["recovery_skipped_reason"] = recovery_skipped_reason
     failure_category: Optional[str] = None
     if non_timeout_infrastructure_failure:
         failure_category = "infra_error"
+    elif recovery_skipped_reason and (
+        initial_cycle_timeout
+        or (
+            infrastructure_failure
+            and result.get("effective_outcome") == "timeout"
+            and not followup_timeout_cycles
+        )
+    ):
+        failure_category = (
+            "recovery_skipped_point_budget"
+            if recovery_skipped_reason == "point_budget_exceeded"
+            else "recovery_skipped"
+        )
     elif initial_cycle_timeout or (
         infrastructure_failure
         and result.get("effective_outcome") == "timeout"

@@ -721,6 +721,8 @@ def categorize_failure(
         "effective_failed_checks",
         "failed_checks_detail",
         "failure_category",
+        "recovery_skipped_reason",
+        "point_budget_exceeded",
         "closest_declared_image",
         "differing_bytes",
         "finding_class",
