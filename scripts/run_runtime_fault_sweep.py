@@ -22650,6 +22650,25 @@ def _replay_cross_check_expected_traces():
     return writes, erase_trace_loaded
 
 
+def _replay_cross_check_not_run_status(
+        fault_at, fault_type, replay_mode, reason='point_budget_exceeded',
+        live_fault_injected=False):
+    fault_base = _base_fault_type_code(fault_type)
+    cut_kind = 'erase' if fault_base in ('e', 'a') else 'write'
+    return {
+        'checked': False,
+        'matched': None,
+        'cut': {
+            'kind': cut_kind,
+            'index': int(fault_at),
+            'fault_type': str(fault_type),
+        },
+        'replay_mode': str(replay_mode),
+        'live_fault_injected': bool(live_fault_injected),
+        'skipped_reason': str(reason),
+    }
+
+
 def _evaluate_replay_cross_check_live_cut(
         fault_at, fault_type, expected_state, fault_injected,
         live_snapshot_bytes, live_uncorrectable_offsets, live_trace,
@@ -22787,7 +22806,14 @@ def _run_replay_cross_check_live_cut(
         # verdict.
         reset_verification_probes()
     status['wall_time_ms'] = int((_time.time() - started) * 1000)
-    if status.get('matched'):
+    if status.get('checked') is False:
+        log(
+            'trace replay cross-check: {} cut {} ({}) {} not run ({}) in {}ms'.format(
+                status['cut']['kind'], fault_at, fault_type, replay_mode,
+                status.get('skipped_reason', 'skipped'), status['wall_time_ms'],
+            )
+        )
+    elif status.get('matched'):
         log(
             'trace replay cross-check: {} cut {} ({}) {} matched in {}ms'.format(
                 status['cut']['kind'], fault_at, fault_type, replay_mode,
@@ -23920,7 +23946,34 @@ def run_execute_fault(
     if is_otp_fault:
         disarm_otp_fault()
 
-    if replay_cross_check_expected is not None and not fault_injected:
+    _p1_budget_exceeded = bool(
+        (isinstance(phase1_status, dict) and phase1_status.get('point_budget_exceeded'))
+        or (
+            callable(globals().get('_point_budget_is_exceeded'))
+            and globals()['_point_budget_is_exceeded']()
+        )
+    )
+    if _p1_budget_exceeded and isinstance(phase1_status, dict):
+        phase1_status['point_budget_exceeded'] = True
+        if not str(phase1_status.get('reason') or '').startswith('wall_timeout('):
+            _pb_rsn_p1 = globals().get('_point_budget_timeout_reason')
+            phase1_status['reason'] = (
+                _pb_rsn_p1() if callable(_pb_rsn_p1) else 'wall_timeout(0.0s;point_budget)'
+            )
+
+    if replay_cross_check_expected is not None and _p1_budget_exceeded:
+        replay_cross_check_status = _replay_cross_check_not_run_status(
+            fault_at,
+            fault_type,
+            replay_cross_check_mode,
+            reason='point_budget_exceeded',
+            live_fault_injected=fault_injected,
+        )
+        if backend['kind'] == 'fast':
+            backend['data'].FaultFlashSnapshot = None
+        if replay_cross_check_only:
+            return {'trace_replay_cross_check': replay_cross_check_status}
+    elif replay_cross_check_expected is not None and not fault_injected:
         check_status = _evaluate_replay_cross_check_live_cut(
             fault_at,
             fault_type,
@@ -23936,21 +23989,6 @@ def run_execute_fault(
         return _replay_cross_check_failure_result(
             fault_at, fault_type, check_status
         )
-
-    _p1_budget_exceeded = bool(
-        (isinstance(phase1_status, dict) and phase1_status.get('point_budget_exceeded'))
-        or (
-            callable(globals().get('_point_budget_is_exceeded'))
-            and globals()['_point_budget_is_exceeded']()
-        )
-    )
-    if _p1_budget_exceeded and isinstance(phase1_status, dict):
-        phase1_status['point_budget_exceeded'] = True
-        if not str(phase1_status.get('reason') or '').startswith('wall_timeout('):
-            _pb_rsn_p1 = globals().get('_point_budget_timeout_reason')
-            phase1_status['reason'] = (
-                _pb_rsn_p1() if callable(_pb_rsn_p1) else 'wall_timeout(0.0s;point_budget)'
-            )
 
     if _p1_budget_exceeded:
         pass
@@ -24405,7 +24443,7 @@ def run_execute_fault(
 
     # Build extra fields specific to run_execute_fault.
     extras = {}
-    if not fault_injected and int(fault_at) >= 0:
+    if not fault_injected and int(fault_at) >= 0 and not _p1_budget_exceeded:
         extras['skip_reason'] = 'fault_index_beyond_total'
     if fault_injected:
         if fault_pc > 0:
@@ -28463,116 +28501,150 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
         (),
         'native',
     )
-    if replay_cross_check is not None and not replay_cross_check.get('matched'):
+    if (
+        replay_cross_check is not None
+        and replay_cross_check.get('checked') is not False
+        and not replay_cross_check.get('matched')
+    ):
         return _replay_cross_check_failure_result(
             fault_at, fault_type, replay_cross_check
         )
 
-    # Phase 2: reset machine and restore faulted flash for recovery boot.
-    # machine Reset zeroes MappedMemory, so we must write back the faulted
-    # snapshot captured above, then reload the bootloader ELF.
-    t_reset = _time.time()
-    _begin_tree_fn = globals().get('_begin_boot_tree')
-    if callable(_begin_tree_fn):
-        _begin_tree_fn()
-    _start_ctx_fn = globals().get('_start_boot_timing_context')
-    _load_end_fn = globals().get('_record_boot_machine_load_end')
-    _run_end_fn = globals().get('_record_boot_run_end')
-    _native_boot_ctx = (
-        _start_ctx_fn(
-            started_t=t_reset,
-            pre_boot_fault_generation_s=float(phase1_ms) / 1000.0,
+    _native_pb_exceeded = bool(
+        (
+            isinstance(replay_cross_check, dict)
+            and replay_cross_check.get('skipped_reason') == 'point_budget_exceeded'
         )
-        if callable(_start_ctx_fn)
-        else None
-    )
-    _cal_pc_fn = globals().get('_get_calibration_op_pc')
-    _native_cal_pc = (
-        _cal_pc_fn(fault_type, fault_at)
-        if (fault_injected and callable(_cal_pc_fn))
-        else None
-    )
-    _cal_ctx_fn = globals().get('_get_calibration_op_call_context')
-    _native_cal_ctx = (
-        _cal_ctx_fn(fault_type, fault_at)
-        if (fault_injected and callable(_cal_ctx_fn))
-        else None
-    )
-    _native_cut_info = {
-        'cut': 1,
-        'operation': 'write',
-        'operation_index': int(fault_at),
-        'fault_at': int(fault_at),
-        'fault_type': fault_type,
-        'address': fmt_u32(fault_address),
-        'fault_address': fmt_u32(fault_address),
-    }
-    if _native_cal_pc:
-        _native_cut_info['pc'] = _native_cal_pc
-    if _native_cal_ctx:
-        _native_cut_info['call_context'] = _native_cal_ctx
-    _set_boot_fn = globals().get('_set_boot_role')
-    if callable(_set_boot_fn):
-        _set_boot_fn(
-            phase='recovery',
-            generation=1,
-            source='computed_source',
-            preceding_cut=_native_cut_info if fault_injected else None,
-            preceding_cuts=(_native_cut_info,) if fault_injected else (),
-            reset_kind='warm' if is_non_power_write_fault else 'power_loss',
-            cycle=0,
+        or (
+            callable(globals().get('_point_budget_is_exceeded'))
+            and globals()['_point_budget_is_exceeded']()
         )
-    restore_flash_and_boot(faulted_flash)
-    fault_semantic_state = collect_semantic_state({
-        'cycle': 0,
-        'boot_outcome': 'power_loss_boundary',
-        'boot_slot': None,
-        'fault_injected': bool(fault_injected),
-        'stage': 'fault_snapshot',
-    })
-    if _hash_bypass_active:
-        apply_hash_bypass()
-    reset_ms = int((_time.time() - t_reset) * 1000)
-
-    t_setup = _time.time()
-    reset_nvmc_for_recovery()
-    setup_ms = int((_time.time() - t_setup) * 1000)
-
-    eff_criteria = get_effective_criteria(fault_type)
-    cpu_ref = monitor.Machine['sysbus.cpu']
-    cpu_ref.IsHalted = False
-    _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
-    if callable(_enable_th_fn):
-        _enable_th_fn()
-    arm_vtor_watchpoint()
-    t_emu = _time.time()
-    if callable(_load_end_fn) and _native_boot_ctx is not None:
-        _load_end_fn(_native_boot_ctx, ended_t=t_emu)
-    p2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
-        cpu_ref,
-        label='fp{}_native_replay_p2'.format(fault_at),
-        expect_writes=False,
-        zero_writes_is_brick=False,
-        wall_timeout=phase2_wall_timeout_s,
-        time_slice=phase2_time_slice,
-        reset_already_observed=True,
-        effective_criteria=eff_criteria,
-        fault_injected=fault_injected,
     )
-    if callable(_run_end_fn) and _native_boot_ctx is not None:
-        _run_end_fn(_native_boot_ctx)
-    if isinstance(p2_status, dict):
-        _native_breakdown = p2_status.setdefault('wall_time_breakdown', {})
-        _native_breakdown['boot_setup_s'] = round(
-            max(0.0, t_emu - t_reset), 6
-        )
-        if isinstance(_last_recovery_setup_detail, dict):
-            _native_breakdown['boot_setup_detail'] = dict(
-                _last_recovery_setup_detail
+    if _native_pb_exceeded:
+        _native_boot_ctx = None
+        fault_semantic_state = None
+        reset_ms = 0
+        setup_ms = 0
+        emulation_ms = 0
+        eff_criteria = get_effective_criteria(fault_type)
+        cpu_ref = monitor.Machine['sysbus.cpu']
+        _pb_rsn_native = globals().get('_point_budget_timeout_reason')
+        p2_status = {
+            'reason': (
+                _pb_rsn_native()
+                if callable(_pb_rsn_native)
+                else 'wall_timeout(0.0s;point_budget)'
+            ),
+            'point_budget_exceeded': True,
+            'iters': 0,
+        }
+        recovery_writes = 0
+    else:
+        # Phase 2: reset machine and restore faulted flash for recovery boot.
+        # machine Reset zeroes MappedMemory, so we must write back the faulted
+        # snapshot captured above, then reload the bootloader ELF.
+        t_reset = _time.time()
+        _begin_tree_fn = globals().get('_begin_boot_tree')
+        if callable(_begin_tree_fn):
+            _begin_tree_fn()
+        _start_ctx_fn = globals().get('_start_boot_timing_context')
+        _load_end_fn = globals().get('_record_boot_machine_load_end')
+        _run_end_fn = globals().get('_record_boot_run_end')
+        _native_boot_ctx = (
+            _start_ctx_fn(
+                started_t=t_reset,
+                pre_boot_fault_generation_s=float(phase1_ms) / 1000.0,
             )
-    emulation_ms = int((_time.time() - t_emu) * 1000)
-    disarm_vtor_watchpoint()
-    recovery_writes = get_total_writes()
+            if callable(_start_ctx_fn)
+            else None
+        )
+        _cal_pc_fn = globals().get('_get_calibration_op_pc')
+        _native_cal_pc = (
+            _cal_pc_fn(fault_type, fault_at)
+            if (fault_injected and callable(_cal_pc_fn))
+            else None
+        )
+        _cal_ctx_fn = globals().get('_get_calibration_op_call_context')
+        _native_cal_ctx = (
+            _cal_ctx_fn(fault_type, fault_at)
+            if (fault_injected and callable(_cal_ctx_fn))
+            else None
+        )
+        _native_cut_info = {
+            'cut': 1,
+            'operation': 'write',
+            'operation_index': int(fault_at),
+            'fault_at': int(fault_at),
+            'fault_type': fault_type,
+            'address': fmt_u32(fault_address),
+            'fault_address': fmt_u32(fault_address),
+        }
+        if _native_cal_pc:
+            _native_cut_info['pc'] = _native_cal_pc
+        if _native_cal_ctx:
+            _native_cut_info['call_context'] = _native_cal_ctx
+        _set_boot_fn = globals().get('_set_boot_role')
+        if callable(_set_boot_fn):
+            _set_boot_fn(
+                phase='recovery',
+                generation=1,
+                source='computed_source',
+                preceding_cut=_native_cut_info if fault_injected else None,
+                preceding_cuts=(_native_cut_info,) if fault_injected else (),
+                reset_kind='warm' if is_non_power_write_fault else 'power_loss',
+                cycle=0,
+            )
+        restore_flash_and_boot(faulted_flash)
+        fault_semantic_state = collect_semantic_state({
+            'cycle': 0,
+            'boot_outcome': 'power_loss_boundary',
+            'boot_slot': None,
+            'fault_injected': bool(fault_injected),
+            'stage': 'fault_snapshot',
+        })
+        if _hash_bypass_active:
+            apply_hash_bypass()
+        reset_ms = int((_time.time() - t_reset) * 1000)
+
+        t_setup = _time.time()
+        reset_nvmc_for_recovery()
+        setup_ms = int((_time.time() - t_setup) * 1000)
+
+        eff_criteria = get_effective_criteria(fault_type)
+        cpu_ref = monitor.Machine['sysbus.cpu']
+        cpu_ref.IsHalted = False
+        _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
+        if callable(_enable_th_fn):
+            _enable_th_fn()
+        arm_vtor_watchpoint()
+        t_emu = _time.time()
+        if callable(_load_end_fn) and _native_boot_ctx is not None:
+            _load_end_fn(_native_boot_ctx, ended_t=t_emu)
+        p2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
+            cpu_ref,
+            label='fp{}_native_replay_p2'.format(fault_at),
+            expect_writes=False,
+            zero_writes_is_brick=False,
+            wall_timeout=phase2_wall_timeout_s,
+            time_slice=phase2_time_slice,
+            reset_already_observed=True,
+            effective_criteria=eff_criteria,
+            fault_injected=fault_injected,
+        )
+        if callable(_run_end_fn) and _native_boot_ctx is not None:
+            _run_end_fn(_native_boot_ctx)
+        if isinstance(p2_status, dict):
+            _native_breakdown = p2_status.setdefault('wall_time_breakdown', {})
+            _native_breakdown['boot_setup_s'] = round(
+                max(0.0, t_emu - t_reset), 6
+            )
+            if isinstance(_last_recovery_setup_detail, dict):
+                _native_breakdown['boot_setup_detail'] = dict(
+                    _last_recovery_setup_detail
+                )
+        emulation_ms = int((_time.time() - t_emu) * 1000)
+        disarm_vtor_watchpoint()
+        recovery_writes = get_total_writes()
 
     # Cycle-0 outcome is evaluated below from the sticky VTOR/PC captured
     # during the first boot.  Follow-up boot cycles are owned exclusively by
@@ -28981,134 +29053,168 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
         fault_uncorrectable_offsets,
         'python',
     )
-    if replay_cross_check is not None and not replay_cross_check.get('matched'):
+    if (
+        replay_cross_check is not None
+        and replay_cross_check.get('checked') is not False
+        and not replay_cross_check.get('matched')
+    ):
         return _replay_cross_check_failure_result(
             fault_at, fault_type, replay_cross_check
         )
 
-    # Phase 2: reset machine and restore faulted flash for recovery boot.
-    # machine Reset zeroes MappedMemory, so we must write back the faulted
-    # snapshot captured above, then reload the bootloader ELF.
-    t_reset = _time.time()
-    _begin_tree_fn = globals().get('_begin_boot_tree')
-    if callable(_begin_tree_fn):
-        _begin_tree_fn()
-    _start_ctx_fn = globals().get('_start_boot_timing_context')
-    _load_end_fn = globals().get('_record_boot_machine_load_end')
-    _run_end_fn = globals().get('_record_boot_run_end')
-    _py_replay_boot_ctx = (
-        _start_ctx_fn(
-            started_t=t_reset,
-            pre_boot_fault_generation_s=float(phase1_ms) / 1000.0,
+    _py_pb_exceeded = bool(
+        (
+            isinstance(replay_cross_check, dict)
+            and replay_cross_check.get('skipped_reason') == 'point_budget_exceeded'
         )
-        if callable(_start_ctx_fn)
-        else None
-    )
-    _cal_pc_fn = globals().get('_get_calibration_op_pc')
-    _replay_cal_pc = (
-        mram_fault_evidence.get('fault_pc')
-        if (mram_fault_evidence is not None and mram_fault_evidence.get('fault_pc'))
-        else (
-            _cal_pc_fn(fault_type, fault_at)
-            if (fault_injected and callable(_cal_pc_fn))
-            else None
+        or (
+            callable(globals().get('_point_budget_is_exceeded'))
+            and globals()['_point_budget_is_exceeded']()
         )
     )
-    _cal_ctx_fn = globals().get('_get_calibration_op_call_context')
-    _replay_cal_ctx = (
-        mram_fault_evidence.get('fault_call_context')
-        if (mram_fault_evidence is not None and mram_fault_evidence.get('fault_call_context'))
-        else (
-            _cal_ctx_fn(fault_type, fault_at)
-            if (fault_injected and callable(_cal_ctx_fn))
-            else None
-        )
-    )
-    _replay_cut_info = {
-        'cut': 1,
-        'operation': 'write',
-        'operation_index': int(fault_at),
-        'fault_at': int(fault_at),
-        'fault_type': fault_type,
-        'address': fmt_u32(fault_address),
-        'fault_address': fmt_u32(fault_address),
-    }
-    if _replay_cal_pc:
-        _replay_cut_info['pc'] = _replay_cal_pc
-    if _replay_cal_ctx:
-        _replay_cut_info['call_context'] = _replay_cal_ctx
-    if mram_power_loss_torn:
-        _replay_cut_info['torn_word_mode'] = (
-            mram_torn_word if backend['kind'] == 'mram' else torn_word
-        )
-    _set_boot_fn = globals().get('_set_boot_role')
-    if callable(_set_boot_fn):
-        _set_boot_fn(
-            phase='recovery',
-            generation=1,
-            source='computed_source',
-            preceding_cut=_replay_cut_info if fault_injected else None,
-            preceding_cuts=(_replay_cut_info,) if fault_injected else (),
-            reset_kind='warm' if is_non_power_write_fault else 'power_loss',
-            cycle=0,
-        )
-    globals()['_pending_recovery_uncorrectable_offsets'] = list(fault_uncorrectable_offsets)
-    restore_flash_and_boot(faulted_flash)
-    if fault_uncorrectable_offsets:
-        _restore_mram_uncorrectable_offsets(fault_uncorrectable_offsets)
-    fault_semantic_state = collect_semantic_state({
-        'cycle': 0,
-        'boot_outcome': 'power_loss_boundary',
-        'boot_slot': None,
-        'fault_injected': bool(fault_injected),
-        'stage': 'fault_snapshot',
-    })
-    if _hash_bypass_active:
-        apply_hash_bypass()
-    reset_ms = int((_time.time() - t_reset) * 1000)
-
-    t_setup = _time.time()
-    reset_nvmc_for_recovery()
-    if fault_uncorrectable_offsets:
-        _restore_mram_uncorrectable_offsets(fault_uncorrectable_offsets)
-        _clear_mram_uncorrectable_read_log()
-    setup_ms = int((_time.time() - t_setup) * 1000)
-
-    eff_criteria = get_effective_criteria(fault_type)
-    cpu_ref = monitor.Machine['sysbus.cpu']
-    cpu_ref.IsHalted = False
-    _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
-    if callable(_enable_th_fn):
-        _enable_th_fn()
-    arm_vtor_watchpoint()
-    t_emu = _time.time()
-    if callable(_load_end_fn) and _py_replay_boot_ctx is not None:
-        _load_end_fn(_py_replay_boot_ctx, ended_t=t_emu)
-    p2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
-        cpu_ref,
-        label='fp{}_replay_p2'.format(fault_at),
-        expect_writes=False,
-        zero_writes_is_brick=False,
-        wall_timeout=phase2_wall_timeout_s,
-        time_slice=phase2_time_slice,
-        reset_already_observed=True,
-        effective_criteria=eff_criteria,
-        fault_injected=fault_injected,
-    )
-    if callable(_run_end_fn) and _py_replay_boot_ctx is not None:
-        _run_end_fn(_py_replay_boot_ctx)
-    if isinstance(p2_status, dict):
-        _replay_breakdown = p2_status.setdefault('wall_time_breakdown', {})
-        _replay_breakdown['boot_setup_s'] = round(
-            max(0.0, t_emu - t_reset), 6
-        )
-        if isinstance(_last_recovery_setup_detail, dict):
-            _replay_breakdown['boot_setup_detail'] = dict(
-                _last_recovery_setup_detail
+    if _py_pb_exceeded:
+        _py_replay_boot_ctx = None
+        fault_semantic_state = None
+        reset_ms = 0
+        setup_ms = 0
+        emulation_ms = 0
+        eff_criteria = get_effective_criteria(fault_type)
+        cpu_ref = monitor.Machine['sysbus.cpu']
+        _pb_rsn_py = globals().get('_point_budget_timeout_reason')
+        p2_status = {
+            'reason': (
+                _pb_rsn_py()
+                if callable(_pb_rsn_py)
+                else 'wall_timeout(0.0s;point_budget)'
+            ),
+            'point_budget_exceeded': True,
+            'iters': 0,
+        }
+        recovery_writes = 0
+    else:
+        # Phase 2: reset machine and restore faulted flash for recovery boot.
+        # machine Reset zeroes MappedMemory, so we must write back the faulted
+        # snapshot captured above, then reload the bootloader ELF.
+        t_reset = _time.time()
+        _begin_tree_fn = globals().get('_begin_boot_tree')
+        if callable(_begin_tree_fn):
+            _begin_tree_fn()
+        _start_ctx_fn = globals().get('_start_boot_timing_context')
+        _load_end_fn = globals().get('_record_boot_machine_load_end')
+        _run_end_fn = globals().get('_record_boot_run_end')
+        _py_replay_boot_ctx = (
+            _start_ctx_fn(
+                started_t=t_reset,
+                pre_boot_fault_generation_s=float(phase1_ms) / 1000.0,
             )
-    emulation_ms = int((_time.time() - t_emu) * 1000)
-    disarm_vtor_watchpoint()
-    recovery_writes = get_total_writes()
+            if callable(_start_ctx_fn)
+            else None
+        )
+        _cal_pc_fn = globals().get('_get_calibration_op_pc')
+        _replay_cal_pc = (
+            mram_fault_evidence.get('fault_pc')
+            if (mram_fault_evidence is not None and mram_fault_evidence.get('fault_pc'))
+            else (
+                _cal_pc_fn(fault_type, fault_at)
+                if (fault_injected and callable(_cal_pc_fn))
+                else None
+            )
+        )
+        _cal_ctx_fn = globals().get('_get_calibration_op_call_context')
+        _replay_cal_ctx = (
+            mram_fault_evidence.get('fault_call_context')
+            if (mram_fault_evidence is not None and mram_fault_evidence.get('fault_call_context'))
+            else (
+                _cal_ctx_fn(fault_type, fault_at)
+                if (fault_injected and callable(_cal_ctx_fn))
+                else None
+            )
+        )
+        _replay_cut_info = {
+            'cut': 1,
+            'operation': 'write',
+            'operation_index': int(fault_at),
+            'fault_at': int(fault_at),
+            'fault_type': fault_type,
+            'address': fmt_u32(fault_address),
+            'fault_address': fmt_u32(fault_address),
+        }
+        if _replay_cal_pc:
+            _replay_cut_info['pc'] = _replay_cal_pc
+        if _replay_cal_ctx:
+            _replay_cut_info['call_context'] = _replay_cal_ctx
+        if mram_power_loss_torn:
+            _replay_cut_info['torn_word_mode'] = (
+                mram_torn_word if backend['kind'] == 'mram' else torn_word
+            )
+        _set_boot_fn = globals().get('_set_boot_role')
+        if callable(_set_boot_fn):
+            _set_boot_fn(
+                phase='recovery',
+                generation=1,
+                source='computed_source',
+                preceding_cut=_replay_cut_info if fault_injected else None,
+                preceding_cuts=(_replay_cut_info,) if fault_injected else (),
+                reset_kind='warm' if is_non_power_write_fault else 'power_loss',
+                cycle=0,
+            )
+        globals()['_pending_recovery_uncorrectable_offsets'] = list(fault_uncorrectable_offsets)
+        restore_flash_and_boot(faulted_flash)
+        if fault_uncorrectable_offsets:
+            _restore_mram_uncorrectable_offsets(fault_uncorrectable_offsets)
+        fault_semantic_state = collect_semantic_state({
+            'cycle': 0,
+            'boot_outcome': 'power_loss_boundary',
+            'boot_slot': None,
+            'fault_injected': bool(fault_injected),
+            'stage': 'fault_snapshot',
+        })
+        if _hash_bypass_active:
+            apply_hash_bypass()
+        reset_ms = int((_time.time() - t_reset) * 1000)
+
+        t_setup = _time.time()
+        reset_nvmc_for_recovery()
+        if fault_uncorrectable_offsets:
+            _restore_mram_uncorrectable_offsets(fault_uncorrectable_offsets)
+            _clear_mram_uncorrectable_read_log()
+        setup_ms = int((_time.time() - t_setup) * 1000)
+
+        eff_criteria = get_effective_criteria(fault_type)
+        cpu_ref = monitor.Machine['sysbus.cpu']
+        cpu_ref.IsHalted = False
+        _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
+        if callable(_enable_th_fn):
+            _enable_th_fn()
+        arm_vtor_watchpoint()
+        t_emu = _time.time()
+        if callable(_load_end_fn) and _py_replay_boot_ctx is not None:
+            _load_end_fn(_py_replay_boot_ctx, ended_t=t_emu)
+        p2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
+            cpu_ref,
+            label='fp{}_replay_p2'.format(fault_at),
+            expect_writes=False,
+            zero_writes_is_brick=False,
+            wall_timeout=phase2_wall_timeout_s,
+            time_slice=phase2_time_slice,
+            reset_already_observed=True,
+            effective_criteria=eff_criteria,
+            fault_injected=fault_injected,
+        )
+        if callable(_run_end_fn) and _py_replay_boot_ctx is not None:
+            _run_end_fn(_py_replay_boot_ctx)
+        if isinstance(p2_status, dict):
+            _replay_breakdown = p2_status.setdefault('wall_time_breakdown', {})
+            _replay_breakdown['boot_setup_s'] = round(
+                max(0.0, t_emu - t_reset), 6
+            )
+            if isinstance(_last_recovery_setup_detail, dict):
+                _replay_breakdown['boot_setup_detail'] = dict(
+                    _last_recovery_setup_detail
+                )
+        emulation_ms = int((_time.time() - t_emu) * 1000)
+        disarm_vtor_watchpoint()
+        recovery_writes = get_total_writes()
 
     # Cycle-0 outcome is evaluated below from the sticky VTOR/PC captured
     # during the first boot.  Follow-up boot cycles are owned exclusively by
