@@ -1439,6 +1439,15 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--full-first-cut-states",
+        action="store_true",
+        default=False,
+        help=(
+            "Include full candidate representatives and cut maps in "
+            "report['first_cut_states'] even when --max-cuts samples a subset."
+        ),
+    )
+    parser.add_argument(
         "--results-dir",
         type=Path,
         default=None,
@@ -4912,6 +4921,62 @@ def _main_single() -> int:
                             matched_rep.get("duplicate_cuts") or ()
                         ),
                     }
+        report_first_cut_states = first_cut_states_summary
+        if isinstance(first_cut_states_summary, dict):
+            from first_cut_states import format_first_cut_states_for_report
+
+            executed_cut_keys: set[Tuple[str, int]] = set()
+            for f_pt, f_type in zip(fault_points, planned_fault_types):
+                ft_base = str(f_type or "w").split(":", 1)[0]
+                if ft_base in ("rs", "p2", "pc"):
+                    continue
+                op_kind = "erase" if ft_base in ("e", "a") else "write"
+                try:
+                    executed_cut_keys.add((op_kind, int(f_pt)))
+                except (TypeError, ValueError):
+                    continue
+            for row in sweep_results:
+                if not isinstance(row, dict) or row.get("is_control"):
+                    continue
+                ft_base = str(row.get("fault_type") or "w").split(":", 1)[0]
+                if ft_base in ("rs", "p2", "pc"):
+                    continue
+                op_kind = (
+                    "erase"
+                    if (
+                        str(row.get("operation_kind") or "") == "erase"
+                        or ft_base in ("e", "a")
+                    )
+                    else "write"
+                )
+                try:
+                    executed_cut_keys.add((op_kind, int(row.get("fault_at"))))
+                except (TypeError, ValueError):
+                    continue
+            full_tables_env = (
+                str(os.environ.get("TARDIGRADE_FULL_FIRST_CUT_STATES", "") or "")
+                .strip()
+                .lower()
+                in ("1", "true", "yes")
+            )
+            include_full_tables = bool(
+                getattr(args, "full_first_cut_states", False) or full_tables_env
+            )
+            total_distinct = int(first_cut_states_summary.get("distinct_states", 0) or 0)
+            total_candidates = int(first_cut_states_summary.get("candidate_cuts", 0) or 0)
+            sampled_first_cuts = bool(
+                args.max_cuts is not None
+                and (
+                    len(executed_cut_keys) < total_distinct
+                    or len(executed_cut_keys) < total_candidates
+                )
+            )
+            report_first_cut_states = format_first_cut_states_for_report(
+                first_cut_states_summary,
+                executed_cuts=executed_cut_keys,
+                sampled=sampled_first_cuts,
+                include_full_tables=include_full_tables,
+            )
         calibration_point_coverage = _calibration_point_coverage(
             profile=profile,
             fault_points=fault_points,
@@ -4923,7 +4988,7 @@ def _main_single() -> int:
             fault_end=fault_end,
             quick=bool(args.quick),
             heuristic_used=heuristic_summary is not None,
-            first_cut_states_summary=first_cut_states_summary,
+            first_cut_states_summary=report_first_cut_states,
         )
         sweep_summary = summarize_runtime_sweep(
             sweep_results,
@@ -5231,7 +5296,7 @@ def _main_single() -> int:
             ),
             "quick": bool(args.quick),
             "heuristic": heuristic_summary,
-            "first_cut_states": first_cut_states_summary,
+            "first_cut_states": report_first_cut_states,
             "heuristic_config": (
                 profile.fault_sweep.heuristic_config.to_dict()
                 if profile.fault_sweep.heuristic_config is not None

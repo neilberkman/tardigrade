@@ -682,6 +682,146 @@ def compute_first_cut_states(
     }
 
 
+def format_first_cut_states_for_report(
+    first_cut_states,
+    executed_cuts=None,
+    sampled=False,
+    include_full_tables=False,
+):
+    """Format a ``compute_first_cut_states()`` dict for JSON report serialization.
+
+    Never duplicates ``representatives`` into ``selected_representatives`` (each
+    representative descriptor already carries ``selected``). When ``sampled`` is
+    True and ``include_full_tables`` is False, restricts per-cut maps and
+    per-representative detail to ``executed_cuts`` while keeping all aggregate
+    counts exact and recording omission flags.
+    """
+    if not isinstance(first_cut_states, dict):
+        return first_cut_states
+
+    out = {}
+    for key, value in first_cut_states.items():
+        if key == "selected_representatives":
+            continue
+        if key in ("program", "erase") and isinstance(value, dict):
+            out[key] = dict(value)
+        elif key == "phases" and isinstance(value, list):
+            out[key] = [
+                dict(phase) if isinstance(phase, dict) else phase
+                for phase in value
+            ]
+        else:
+            out[key] = value
+
+    if include_full_tables or not sampled:
+        out["sampled"] = bool(sampled)
+        out["tables_omitted"] = False
+        return out
+
+    kept_keys = set()
+    kept_labels = set()
+    for item in executed_cuts or ():
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            continue
+        raw_op, raw_idx = item
+        norm_op = "erase" if str(raw_op).strip().lower() in ("erase", "e", "a") else "write"
+        try:
+            idx = int(raw_idx)
+        except (TypeError, ValueError):
+            continue
+        kept_keys.add((norm_op, idx))
+        kept_labels.add("{}:{}".format("e" if norm_op == "erase" else "w", idx))
+
+    full_reps = (
+        first_cut_states.get("representatives")
+        if isinstance(first_cut_states.get("representatives"), list)
+        else []
+    )
+    filtered_reps = []
+    for rep in full_reps:
+        if not isinstance(rep, dict):
+            continue
+        rep_op = "erase" if str(rep.get("operation") or "").strip().lower() == "erase" else "write"
+        try:
+            rep_idx = int(rep.get("operation_index"))
+        except (TypeError, ValueError):
+            rep_idx = -1
+        matched = (rep_op, rep_idx) in kept_keys
+        if not matched:
+            for cut in rep.get("represented_cuts") or ():
+                if not isinstance(cut, dict):
+                    continue
+                c_op = "erase" if str(cut.get("operation") or rep_op).strip().lower() == "erase" else "write"
+                try:
+                    c_idx = int(cut.get("operation_index"))
+                except (TypeError, ValueError):
+                    continue
+                if (c_op, c_idx) in kept_keys:
+                    matched = True
+                    break
+        if matched:
+            filtered_reps.append(rep)
+
+    out["representatives"] = filtered_reps
+
+    full_cut_to_state = (
+        first_cut_states.get("cut_to_state")
+        if isinstance(first_cut_states.get("cut_to_state"), dict)
+        else {}
+    )
+    filtered_cut_to_state = {
+        k: v for k, v in full_cut_to_state.items() if k in kept_labels
+    }
+    out["cut_to_state"] = filtered_cut_to_state
+
+    for map_key in ("cut_to_torn_word", "cut_to_representative"):
+        src_map = first_cut_states.get(map_key)
+        if isinstance(src_map, dict):
+            out[map_key] = {k: v for k, v in src_map.items() if k in kept_labels}
+
+    kept_prog_indices = {str(idx) for op, idx in kept_keys if op == "write"}
+    kept_erase_indices = {str(idx) for op, idx in kept_keys if op == "erase"}
+    if isinstance(out.get("program"), dict) and isinstance(
+        out["program"].get("representative_groups"), dict
+    ):
+        out["program"]["representative_groups"] = {
+            k: v
+            for k, v in out["program"]["representative_groups"].items()
+            if str(k) in kept_prog_indices
+        }
+    if isinstance(out.get("erase"), dict) and isinstance(
+        out["erase"].get("representative_groups"), dict
+    ):
+        out["erase"]["representative_groups"] = {
+            k: v
+            for k, v in out["erase"]["representative_groups"].items()
+            if str(k) in kept_erase_indices
+        }
+
+    if isinstance(out.get("phases"), list):
+        for phase in out["phases"]:
+            if isinstance(phase, dict) and isinstance(
+                phase.get("selected_representatives"), list
+            ):
+                phase["selected_representatives"] = [
+                    label
+                    for label in phase["selected_representatives"]
+                    if label in kept_labels
+                ]
+
+    total_distinct = int(
+        first_cut_states.get("distinct_states", len(full_reps)) or 0
+    )
+    omitted_reps = max(0, total_distinct - len(filtered_reps))
+    omitted_cuts = max(0, len(full_cut_to_state) - len(filtered_cut_to_state))
+    out["sampled"] = True
+    out["tables_omitted"] = bool(omitted_reps > 0 or omitted_cuts > 0)
+    out["detail_scope"] = "executed_cuts_only"
+    out["omitted_representatives"] = omitted_reps
+    out["omitted_cut_entries"] = omitted_cuts
+    return out
+
+
 def _resolve_platform_repl_text(profile, repo_root=None):
     platform = getattr(profile, "platform", None)
     if not platform:
