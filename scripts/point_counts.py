@@ -760,10 +760,32 @@ def _populate_first_cut_states(
                 if is_tested:
                     domain_tested[rep_op] += 1
 
+            tables_omitted = bool(supplied.get("tables_omitted"))
             for domain in ("program", "erase"):
                 d_row = block[domain]
-                d_distinct = domain_distinct[domain]
-                d_planned = domain_planned[domain]
+                src_domain = (
+                    supplied.get(domain)
+                    if isinstance(supplied.get(domain), Mapping)
+                    else {}
+                )
+                if tables_omitted and "distinct_states" in src_domain:
+                    d_distinct = max(
+                        domain_distinct[domain],
+                        int(src_domain.get("distinct_states", 0) or 0),
+                    )
+                    d_planned = max(
+                        domain_planned[domain],
+                        int(
+                            src_domain.get(
+                                "planned_states",
+                                src_domain.get("selected_states", d_distinct),
+                            )
+                            or 0
+                        ),
+                    )
+                else:
+                    d_distinct = domain_distinct[domain]
+                    d_planned = domain_planned[domain]
                 d_tested = domain_tested[domain]
                 d_dups = domain_duplicates[domain]
                 d_cands = max(d_distinct + d_dups, domain_candidates[domain])

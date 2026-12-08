@@ -1321,3 +1321,229 @@ fault_sweep:
     assert summary["candidate_cuts"] == 2
     assert summary["distinct_states"] == 2
     assert summary["duplicate_cuts"] == 0
+
+
+def test_first_cut_states_report_compact_when_sampled_and_full_on_request(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Item 180 AT1 & AT2: 10,000 distinct ops sampled with --max-cuts 24 stay compact (<1 MB) with exact counts; --full-first-cut-states writes all N once."""
+    from unittest import mock
+    import audit_bootloader
+    from first_cut_states import format_first_cut_states_for_report
+    from recovery_state import RegionState
+    from renode_runner import CalibrationResult
+
+    n_ops = 10_000
+    base_addr = 0x10100000
+    flash_size = 0x20000  # 128 KiB (> 10,000 * 8 = 80,000 bytes)
+    initial = PersistentState(
+        [RegionState.from_bytes("nvm", base_addr, b"\xff" * flash_size)]
+    )
+    ops = [
+        {
+            "kind": "write",
+            "operation_index": idx,
+            "write_index": idx + 1,
+            "sequence": idx,
+            "offset": idx * 8,
+            "width": 8,
+            "value": 0x1122334455667788 ^ idx,
+            "intended_bytes": (0x1122334455667788 ^ idx).to_bytes(8, "little"),
+        }
+        for idx in range(n_ops)
+    ]
+    full_analysis = compute_first_cut_states(
+        initial,
+        ops,
+        backend_kind="mram",
+        torn_word_mode="programmed",
+        cap=None,
+    )
+    assert full_analysis["candidate_cuts"] == n_ops
+    assert full_analysis["distinct_states"] == n_ops
+    assert full_analysis["duplicate_cuts"] == 0
+
+    # Simulate --max-cuts 24 sampling 24 cuts across the 10,000 distinct ops.
+    sampled_indices = [int(round(i * (n_ops - 1) / 23.0)) for i in range(24)]
+    executed_cuts = [("write", idx) for idx in sampled_indices]
+
+    # AT1: Compact report view when sampled.
+    compact = format_first_cut_states_for_report(
+        full_analysis,
+        executed_cuts=executed_cuts,
+        sampled=True,
+        include_full_tables=False,
+    )
+    assert "selected_representatives" not in compact
+    assert compact["candidate_cuts"] == n_ops
+    assert compact["distinct_states"] == n_ops
+    assert compact["duplicate_cuts"] == 0
+    assert compact["program"]["candidate_cuts"] == n_ops
+    assert compact["program"]["distinct_states"] == n_ops
+    assert compact["program"]["duplicate_cuts"] == 0
+    assert compact["erase"]["candidate_cuts"] == 0
+    assert compact["erase"]["distinct_states"] == 0
+    assert compact["sampled"] is True
+    assert compact["tables_omitted"] is True
+    assert compact["omitted_representatives"] == n_ops - 24
+    assert compact["omitted_cut_entries"] == n_ops - 24
+    assert len(compact["representatives"]) == 24
+    assert len(compact["cut_to_state"]) == 24
+    assert len(compact["cut_to_torn_word"]) == 24
+    assert len(compact["cut_to_representative"]) == 24
+    assert len(compact["program"]["representative_groups"]) == 24
+    compact_json = json.dumps(compact)
+    assert len(compact_json) < 1_000_000
+
+    # Verify offline point_counts on the compacted report still reports exact 24 of 10,000 tested.
+    sampled_rows = [
+        {
+            "fault_at": idx,
+            "fault_requested": idx,
+            "fault_type": "w",
+            "fault_injected": True,
+            "boot_outcome": "success",
+        }
+        for idx in sampled_indices
+    ]
+    rebuilt_counts = build_point_counts(
+        results=sampled_rows,
+        first_cut_states=compact,
+    )
+    fcs_counts = rebuilt_counts["first_cut_states"]
+    assert fcs_counts["candidate_cuts"] == n_ops
+    assert fcs_counts["distinct_states"] == n_ops
+    assert fcs_counts["tested_states"] == 24
+    assert fcs_counts["program"]["distinct_states"] == n_ops
+    assert fcs_counts["program"]["tested_states"] == 24
+    assert fcs_counts["summary"] == f"24 of {n_ops} distinct first-cut states tested"
+
+    # AT2: Full tables on request -> all N descriptors and maps present ONCE (no selected_representatives duplicate).
+    full_report = format_first_cut_states_for_report(
+        full_analysis,
+        executed_cuts=executed_cuts,
+        sampled=True,
+        include_full_tables=True,
+    )
+    assert "selected_representatives" not in full_report
+    assert full_report["tables_omitted"] is False
+    assert len(full_report["representatives"]) == n_ops
+    assert len(full_report["cut_to_state"]) == n_ops
+    assert len(full_report["cut_to_torn_word"]) == n_ops
+    assert len(full_report["cut_to_representative"]) == n_ops
+
+    # End-to-end audit_bootloader.main() check with --max-cuts 24 (compact) vs --full-first-cut-states.
+    import yaml
+
+    base_prof = ROOT / "examples/phase2_mram_parity/profile_state_search.yaml"
+    raw = yaml.safe_load(base_prof.read_text(encoding="utf-8"))
+    raw["name"] = "fcs_compact_e2e"
+    raw["platform"] = str(ROOT / raw["platform"])
+    raw["bootloader"]["elf"] = str(ROOT / raw["bootloader"]["elf"])
+    raw["images"]["exec"] = str(ROOT / raw["images"]["exec"])
+    raw["fault_sweep"]["phase2_fault"] = {"enabled": False}
+    raw["fault_sweep"]["sweep_strategy"] = "distinct_states"
+    raw["fault_sweep"]["max_writes"] = n_ops
+    prof_path = tmp_path / "profile.yaml"
+    prof_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+    trace_csv = tmp_path / "write_trace.csv"
+    trace_csv.write_text(
+        "write_index,flash_offset,value,width,pc\n"
+        + "".join(
+            f"{idx},0x{idx * 8:08X},0x{(0x11223344 ^ idx):08X},8,0x10000100\n"
+            for idx in range(n_ops)
+        ),
+        encoding="utf-8",
+    )
+
+    def _run_e2e(extra_cli: list[str], out_name: str) -> dict:
+        out_path = tmp_path / out_name
+
+        def fake_cal(**_kwargs):
+            return CalibrationResult(
+                total_writes=n_ops,
+                total_erases=0,
+                trace_file=str(trace_csv),
+                erase_trace_file=None,
+                trace_file_bin=None,
+                erase_trace_file_bin=None,
+                stop_reason="vtor_captured",
+                elapsed_s=0.1,
+                emulated_s=0.05,
+            )
+
+        def fake_sweep(**kwargs):
+            fps = kwargs["fault_points"]
+            fts = kwargs.get("fault_types_list") or ["w"] * len(fps)
+            rows_out = [
+                {
+                    "fault_at": int(fp),
+                    "fault_requested": int(fp),
+                    "fault_type": ft,
+                    "fault_injected": True,
+                    "boot_outcome": "success",
+                    "boot_slot": "exec",
+                    "vtor": "0x10100000",
+                    "is_control": False,
+                    "signals": {"marker_ok": True, "marker_actual": "0x50325041"},
+                }
+                for fp, ft in zip(fps, fts)
+            ]
+            rows_out.append({
+                "fault_at": 1_000_000,
+                "fault_requested": 1_000_000,
+                "fault_type": "control",
+                "fault_injected": False,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "vtor": "0x10100000",
+                "is_control": True,
+                "signals": {"marker_ok": True, "marker_actual": "0x50325041"},
+            })
+            return rows_out
+
+        with (
+            mock.patch.object(audit_bootloader, "ensure_tool", return_value="fake-renode-test"),
+            mock.patch.object(audit_bootloader, "run_calibration", side_effect=fake_cal),
+            mock.patch.object(audit_bootloader, "run_runtime_sweep", side_effect=fake_sweep),
+            mock.patch("first_cut_states.analyze_profile_first_cut_states", return_value=full_analysis),
+        ):
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "audit_bootloader.py",
+                    "--profile", str(prof_path),
+                    "--output", str(out_path),
+                    "--max-cuts", "24",
+                    "--no-assert-verdict",
+                    *extra_cli,
+                ],
+            )
+            rc = audit_bootloader.main()
+        assert rc == 0
+        return json.loads(out_path.read_text(encoding="utf-8"))
+
+    rep_compact = _run_e2e([], "compact_report.json")
+    fcs_compact = rep_compact["first_cut_states"]
+    assert "selected_representatives" not in fcs_compact
+    assert fcs_compact["candidate_cuts"] == n_ops
+    assert fcs_compact["distinct_states"] == n_ops
+    assert fcs_compact["duplicate_cuts"] == 0
+    assert fcs_compact["tables_omitted"] is True
+    assert len(fcs_compact["representatives"]) == 24
+    assert len(fcs_compact["cut_to_state"]) == 24
+    assert len(json.dumps(fcs_compact)) < 1_000_000
+    assert rep_compact["summary"]["runtime_sweep"]["point_counts"]["first_cut_states"]["distinct_states"] == n_ops
+    assert rep_compact["summary"]["runtime_sweep"]["point_counts"]["first_cut_states"]["tested_states"] == 24
+
+    rep_full = _run_e2e(["--full-first-cut-states"], "full_report.json")
+    fcs_full = rep_full["first_cut_states"]
+    assert "selected_representatives" not in fcs_full
+    assert fcs_full["tables_omitted"] is False
+    assert len(fcs_full["representatives"]) == n_ops
+    assert len(fcs_full["cut_to_state"]) == n_ops
+    assert len(fcs_full["cut_to_torn_word"]) == n_ops
+    assert len(fcs_full["cut_to_representative"]) == n_ops
