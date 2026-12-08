@@ -12911,6 +12911,13 @@ def _parse_semantic_assertion_scope(
             )
             _merge_allowed_keys_rules(merged_allowed, rules, context)
             continue
+        if context == "semantic_assertions.all_cycles" and path == "min_cycles":
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ProfileError(
+                    "{}.min_cycles: expected positive integer".format(context)
+                )
+            parsed_scope["min_cycles"] = int(value)
+            continue
         parsed_scope[path] = value
     if merged_allowed:
         parsed_scope["allowed_keys_under"] = merged_allowed
