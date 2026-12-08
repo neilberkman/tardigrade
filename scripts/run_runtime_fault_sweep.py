@@ -22704,9 +22704,16 @@ def _evaluate_replay_cross_check_live_cut(
     if difference is not None:
         status['first_difference'] = difference
         status['error_kind'] = (
-            'pre_cut_execution_diverged'
-            if divergence is not None
-            else 'persistent_state_mismatch'
+            difference.get('kind')
+            if divergence is not None and difference.get('kind') in (
+                'pre_cut_execution_diverged',
+                'interrupted_operation_diverged',
+            )
+            else (
+                'pre_cut_execution_diverged'
+                if divergence is not None
+                else 'persistent_state_mismatch'
+            )
         )
         status['error'] = format_replay_cross_check_error(
             cut_kind, fault_at, fault_type, difference

@@ -93,7 +93,7 @@ def _first_sequence_difference(expected, observed, operation):
     return None
 
 
-def first_pre_cut_trace_difference(
+def first_interrupted_operation_difference(
     cut_kind,
     cut_index,
     expected_writes,
@@ -101,7 +101,90 @@ def first_pre_cut_trace_difference(
     expected_erases=(),
     observed_erases=(),
 ):
-    """Return the first operation-prefix difference before a zero-based cut."""
+    """Compare the interrupted cut operation itself (1-based index cut_index + 1)."""
+
+    cut_kind = str(cut_kind).strip().lower()
+    cut_index = int(cut_index)
+    if cut_kind not in ("write", "erase"):
+        raise ReplayCrossCheckError("cut kind must be write or erase")
+    if cut_index < 0:
+        raise ReplayCrossCheckError("cut index must be non-negative")
+
+    target_index = cut_index + 1
+    if cut_kind == "write":
+        wanted_writes = [_normalize_write(item) for item in expected_writes]
+        actual_writes = [_normalize_write(item) for item in observed_writes]
+        expected_matches = [
+            item for item in wanted_writes if item[0] == target_index
+        ]
+        if len(expected_matches) != 1:
+            raise ReplayCrossCheckError(
+                "calibration has no unique write at zero-based index {}".format(
+                    cut_index
+                )
+            )
+        expected_target = expected_matches[0]
+        observed_matches = [
+            item for item in actual_writes if item[0] == target_index
+        ]
+        if len(observed_matches) != 1 or observed_matches[0] != expected_target:
+            return {
+                "kind": "interrupted_operation_diverged",
+                "operation": "write",
+                "cut_index": cut_index,
+                "sequence_position": cut_index,
+                "expected": _event_payload(expected_target, "write"),
+                "observed": _event_payload(
+                    observed_matches[0] if observed_matches else None,
+                    "write",
+                ),
+            }
+        return None
+
+    wanted_erases = [
+        _normalize_erase(item, position)
+        for position, item in enumerate(expected_erases, start=1)
+    ]
+    actual_erases = [
+        _normalize_erase(item, position)
+        for position, item in enumerate(observed_erases, start=1)
+    ]
+    expected_matches = [
+        item for item in wanted_erases if item[0] == target_index
+    ]
+    if len(expected_matches) != 1:
+        raise ReplayCrossCheckError(
+            "calibration has no erase at zero-based index {}".format(cut_index)
+        )
+    expected_target = expected_matches[0]
+    observed_matches = [
+        item for item in actual_erases if item[0] == target_index
+    ]
+    if len(observed_matches) != 1 or observed_matches[0] != expected_target:
+        return {
+            "kind": "interrupted_operation_diverged",
+            "operation": "erase",
+            "cut_index": cut_index,
+            "sequence_position": cut_index,
+            "expected": _event_payload(expected_target, "erase"),
+            "observed": _event_payload(
+                observed_matches[0] if observed_matches else None,
+                "erase",
+            ),
+        }
+    return None
+
+
+def first_pre_cut_trace_difference(
+    cut_kind,
+    cut_index,
+    expected_writes,
+    observed_writes,
+    expected_erases=(),
+    observed_erases=(),
+    include_interrupted=True,
+):
+    """Return the first operation-prefix or interrupted-operation difference for a cut."""
 
     cut_kind = str(cut_kind).strip().lower()
     cut_index = int(cut_index)
@@ -149,8 +232,19 @@ def first_pre_cut_trace_difference(
     else:
         wanted_erase_prefix = [item for item in wanted_erases if item[0] <= cut_index]
         actual_erase_prefix = [item for item in actual_erases if item[0] <= cut_index]
-    return _first_sequence_difference(
+    difference = _first_sequence_difference(
         wanted_erase_prefix, actual_erase_prefix, "erase"
+    )
+    if difference is not None or not include_interrupted:
+        return difference
+
+    return first_interrupted_operation_difference(
+        cut_kind,
+        cut_index,
+        expected_writes,
+        observed_writes,
+        expected_erases,
+        observed_erases,
     )
 
 
@@ -164,6 +258,16 @@ def format_replay_cross_check_error(cut_kind, cut_index, fault_type, difference)
                 cut,
                 difference.get("operation", "operation"),
                 difference.get("sequence_position", "unknown"),
+                difference.get("expected"),
+                difference.get("observed"),
+            )
+        )
+    if difference.get("kind") == "interrupted_operation_diverged":
+        return (
+            "trace replay cross-check failed for {}: live interrupted {} "
+            "diverged from calibration; calibration={} live={}".format(
+                cut,
+                difference.get("operation", "operation"),
                 difference.get("expected"),
                 difference.get("observed"),
             )
