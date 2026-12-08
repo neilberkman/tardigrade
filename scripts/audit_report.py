@@ -2744,6 +2744,21 @@ def summarize_runtime_sweep(
         1 for r in infrastructure_errors
         if str(r.get("error_kind") or "") == "runner_error"
     )
+    oom_kill_results = [
+        r for r in infrastructure_errors
+        if str(r.get("error_kind") or "") == "worker_oom_kill"
+    ]
+    oom_kill_points = len(oom_kill_results)
+    oom_kill_workers = next(
+        (
+            int(r["oom_kill_workers"])
+            for r in oom_kill_results
+            if isinstance(r.get("oom_kill_workers"), int)
+            and not isinstance(r.get("oom_kill_workers"), bool)
+            and int(r["oom_kill_workers"]) > 0
+        ),
+        None,
+    )
     control_signals = control[-1].get("signals") if control else None
     explicit_zero_point_control = bool(
         isinstance(control_signals, dict)
@@ -2956,6 +2971,7 @@ def summarize_runtime_sweep(
         "skipped_fault_points": len(skipped_results),
         "protocol_error_points": protocol_error_points,
         "runner_error_points": runner_error_points,
+        "oom_kill_points": oom_kill_points,
         "control_timeout_points": len(control_timeouts),
         "control_infrastructure_error_points": len(control_infrastructure_errors),
         "control_skipped_points": len(control_skipped_results),
@@ -3001,6 +3017,12 @@ def summarize_runtime_sweep(
             "skipped_results": len(skipped_results),
             "protocol_errors": protocol_error_points,
             "runner_errors": runner_error_points,
+            "oom_kills": oom_kill_points,
+            **(
+                {"oom_kill_workers": oom_kill_workers}
+                if oom_kill_workers is not None
+                else {}
+            ),
             "control_timeouts": len(control_timeouts),
             "control_infrastructure_errors": len(control_infrastructure_errors),
             "control_skipped": len(control_skipped_results),
@@ -3788,6 +3810,8 @@ def _campaign_integrity_gate_reason(
     not_injected = int(integrity.get("not_injected", 0) or 0)
     timeouts = int(integrity.get("timeouts", 0) or 0)
     infra_errors = int(integrity.get("infrastructure_errors", 0) or 0)
+    oom_kills = int(integrity.get("oom_kills", 0) or 0)
+    oom_kill_workers = integrity.get("oom_kill_workers")
     skipped_results = int(integrity.get("skipped_results", 0) or 0)
     protocol_errors = int(integrity.get("protocol_errors", 0) or 0)
     control_points = int(integrity.get("control_points", 0) or 0)
@@ -3830,6 +3854,24 @@ def _campaign_integrity_gate_reason(
     if malformed_results:
         return "campaign incomplete: {} malformed fault result(s)".format(
             malformed_results
+        )
+    if oom_kills:
+        worker_count = (
+            int(oom_kill_workers)
+            if isinstance(oom_kill_workers, int) and oom_kill_workers > 0
+            else (
+                int((sweep_summary.get("recovery_state_search") or {}).get("workers"))
+                if isinstance((sweep_summary.get("recovery_state_search") or {}).get("workers"), int)
+                else None
+            )
+        )
+        worker_clause = (
+            " while running with {} worker(s)".format(worker_count)
+            if worker_count is not None and worker_count > 0
+            else ""
+        )
+        return "campaign incomplete: {} worker OOM kill(s){}".format(
+            oom_kills, worker_clause
         )
     if infra_errors:
         return "campaign incomplete: {} infrastructure error(s)".format(infra_errors)

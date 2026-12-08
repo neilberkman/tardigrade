@@ -20,9 +20,16 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from memory_telemetry import ProcessTreeSampler, get_active_memory_tracker
+from memory_telemetry import (
+    ProcessTreeSampler,
+    detect_cgroup_oom_kill,
+    format_oom_kill_error,
+    get_active_memory_tracker,
+    read_cgroup_oom_kill_count,
+)
 from renode_runner import (
     CalibrationResult,
+    RenodeOomKillError,
     RenodeTimeoutError,
     build_calibration_result,
     configured_renode_point_budget,
@@ -148,6 +155,7 @@ class PersistentAuditSession:
         mount_vars: Optional[Sequence[str]] = None,
         keep_run_artifacts: bool = False,
         startup_timeout_s: float = 180.0,
+        num_workers: int = 1,
     ) -> None:
         self.repo_root = Path(repo_root)
         self.renode_test = str(renode_test)
@@ -219,6 +227,8 @@ class PersistentAuditSession:
         self._closed = False
         self.startup_s: float = 0.0
         self.commands_run: List[str] = []
+        self.num_workers: int = max(1, int(num_workers))
+        self._oom_kill_baseline: Optional[int] = None
         self._memory_sampler: Optional[ProcessTreeSampler] = None
         self._peak_rss_bytes: int = 0
 
@@ -286,10 +296,32 @@ class PersistentAuditSession:
             except Exception:
                 pass
 
+    def _raise_exit_error(self, context: str) -> None:
+        rc = self._proc.returncode if self._proc is not None else -1
+        tail = self._read_tail_logs()
+        oom_killed, oom_delta = detect_cgroup_oom_kill(rc, self._oom_kill_baseline)
+        if oom_killed:
+            raise RenodeOomKillError(
+                format_oom_kill_error(
+                    context=context,
+                    returncode=rc,
+                    oom_kill_delta=oom_delta,
+                    num_workers=self.num_workers,
+                    tail_logs=tail,
+                ),
+                returncode=rc,
+                oom_kill_delta=oom_delta,
+                num_workers=self.num_workers,
+            )
+        raise RuntimeError(
+            "audit session exited {} (rc={})\n{}".format(context, rc, tail)
+        )
+
     def start(self) -> Dict[str, Any]:
         launch_t = time.monotonic()
         self._stdout_fp = open(self.stdout_log, "w", encoding="utf-8")
         self._stderr_fp = open(self.stderr_log, "w", encoding="utf-8")
+        self._oom_kill_baseline = read_cgroup_oom_kill_count()
         self._proc = subprocess.Popen(
             self._cmd,
             cwd=str(self.repo_root),
@@ -326,11 +358,7 @@ class PersistentAuditSession:
                 )
                 return info
             if self._proc.poll() is not None:
-                raise RuntimeError(
-                    "audit session exited prematurely during startup (rc={})\n{}".format(
-                        self._proc.returncode, self._read_tail_logs()
-                    )
-                )
+                self._raise_exit_error("prematurely during startup")
             if time.monotonic() >= deadline:
                 self._terminate_proc()
                 raise RenodeTimeoutError(
@@ -385,12 +413,8 @@ class PersistentAuditSession:
                 return resp
 
             if self._proc.poll() is not None:
-                raise RuntimeError(
-                    "audit session exited while running {} (rc={})\n{}".format(
-                        payload.get("cmd"),
-                        self._proc.returncode,
-                        self._read_tail_logs(),
-                    )
+                self._raise_exit_error(
+                    "while running {}".format(payload.get("cmd"))
                 )
 
             now = time.monotonic()
