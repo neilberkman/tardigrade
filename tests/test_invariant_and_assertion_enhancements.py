@@ -666,3 +666,233 @@ def test_semantic_assertions_allowed_keys_under_control_clean_and_faulted(
 
     f2 = failing_rows[2].get("semantic_assertion_failures") or []
     assert any(item["path"] == "records.leftover" and item.get("phase_name") == "reset_clean" for item in f2)
+
+
+def test_semantic_assertions_all_cycles_requires_complete_distinct_boot_cycles(
+    tmp_path: Path,
+) -> None:
+    """Item 172: all_cycles fails closed on missing, empty, truncated, or duplicate boot_cycles."""
+    from audit_report import summarize_runtime_sweep
+
+    profile_path = _write_profile(
+        tmp_path,
+        textwrap.dedent(
+            """\
+            schema_version: 1
+            name: all_cycles_strict_test
+            platform: platforms/stm32f4_flash.repl
+            bootloader:
+              elf: examples/vulnerable_ota/firmware.elf
+              entry: 0x10000000
+            memory:
+              sram: { start: 0x20000000, end: 0x20020000 }
+              write_granularity: 4
+              slots:
+                exec: { base: 0x10000000, size: 0x1000 }
+                staging: { base: 0x10001000, size: 0x1000 }
+            images:
+              staging: examples/vulnerable_ota/firmware.bin
+            success_criteria:
+              vtor_in_slot: exec
+            fault_sweep:
+              boot_cycles: 2
+            semantic_assertions:
+              all_cycles:
+                state: ready
+            expect:
+              should_find_issues: false
+            """
+        ),
+    )
+    profile = load_profile(profile_path)
+
+    # AT1: Missing repeat cycle (only cycle 0 present) fails closed with observation failure for cycle 1.
+    row_short = {
+        "is_control": False,
+        "fault_at": 1,
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "boot_cycles": [
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": {"state": "ready"}},
+        ],
+    }
+    annotate_result_checks([row_short], profile)
+    obs_short = row_short.get("semantic_observation_failures") or []
+    assert any(
+        item.get("scope") == "all_cycles"
+        and item.get("cycle") == 1
+        and item.get("reason") == "missing_boot_cycle"
+        for item in obs_short
+    )
+    assert row_short["effective_outcome"] == "checks_failed"
+    assert any(
+        fc.get("kind") == "semantic_observation" and fc.get("name") == "boot_cycles"
+        for fc in (row_short.get("effective_failed_checks") or [])
+    )
+    assert (
+        summarize_runtime_sweep([row_short], total_writes=5, profile=profile)[
+            "semantic_observation_points"
+        ]
+        == 1
+    )
+
+    # AT2: Empty or absent boot_cycles fails closed instead of falling back to top-level state.
+    row_empty = {
+        "is_control": False,
+        "fault_at": 2,
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "semantic_state": {"state": "ready"},
+        "boot_cycles": [],
+    }
+    row_absent = {
+        "is_control": False,
+        "fault_at": 3,
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "semantic_state": {"state": "ready"},
+    }
+    annotate_result_checks([row_empty, row_absent], profile)
+    for row_missing in (row_empty, row_absent):
+        obs = row_missing.get("semantic_observation_failures") or []
+        assert {item.get("cycle") for item in obs if item.get("scope") == "all_cycles"} == {0, 1}
+        assert all(item.get("reason") == "missing_boot_cycles" for item in obs)
+        assert row_missing["effective_outcome"] == "checks_failed"
+        assert any(
+            fc.get("kind") == "semantic_observation" and fc.get("name") == "boot_cycles"
+            for fc in (row_missing.get("effective_failed_checks") or [])
+        )
+        assert (
+            summarize_runtime_sweep([row_missing], total_writes=5, profile=profile)[
+                "semantic_observation_points"
+            ]
+            == 1
+        )
+
+    # AT3: Duplicate cycle index [0, 0] (and extra duplicate [0, 1, 0]) fails.
+    row_dup = {
+        "is_control": False,
+        "fault_at": 4,
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "boot_cycles": [
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": {"state": "ready"}},
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": {"state": "ready"}},
+        ],
+    }
+    row_extra_dup = {
+        "is_control": False,
+        "fault_at": 5,
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "boot_cycles": [
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": {"state": "ready"}},
+            {"cycle": 1, "boot_outcome": "success", "semantic_state": {"state": "ready"}},
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": {"state": "ready"}},
+        ],
+    }
+    annotate_result_checks([row_dup, row_extra_dup], profile)
+    obs_dup = row_dup.get("semantic_observation_failures") or []
+    assert any(item.get("reason") == "duplicate_boot_cycle" and item.get("cycle") == 0 for item in obs_dup)
+    assert any(item.get("reason") == "missing_boot_cycle" and item.get("cycle") == 1 for item in obs_dup)
+    assert row_dup["effective_outcome"] == "checks_failed"
+    assert (
+        summarize_runtime_sweep([row_dup], total_writes=5, profile=profile)[
+            "semantic_observation_points"
+        ]
+        == 1
+    )
+    obs_extra = row_extra_dup.get("semantic_observation_failures") or []
+    assert any(item.get("reason") == "duplicate_boot_cycle" and item.get("cycle") == 0 for item in obs_extra)
+    assert row_extra_dup["effective_outcome"] == "checks_failed"
+    assert (
+        summarize_runtime_sweep([row_extra_dup], total_writes=5, profile=profile)[
+            "semantic_observation_points"
+        ]
+        == 1
+    )
+
+    # AT4: Complete distinct cycles 0 and 1 pass with zero assertion or observation failures.
+    row_ok = {
+        "is_control": False,
+        "fault_at": 6,
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "boot_cycles": [
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": {"state": "ready"}},
+            {"cycle": 1, "boot_outcome": "success", "semantic_state": {"state": "ready"}},
+        ],
+    }
+    annotate_result_checks([row_ok], profile)
+    assert not row_ok.get("semantic_assertion_failures")
+    assert not row_ok.get("semantic_observation_failures")
+    assert not row_ok.get("effective_failed_checks")
+    assert row_ok["effective_outcome"] == "success"
+    assert (
+        summarize_runtime_sweep([row_ok], total_writes=5, profile=profile)[
+            "semantic_observation_points"
+        ]
+        == 0
+    )
+
+    # Explicit min_cycles on a single-cycle profile also enforces distinct cycles 0..min_cycles-1.
+    min_dir = tmp_path / "min_cycles"
+    min_dir.mkdir()
+    min_cycles_path = _write_profile(
+        min_dir,
+        textwrap.dedent(
+            """\
+            schema_version: 1
+            name: all_cycles_min_cycles_test
+            platform: platforms/stm32f4_flash.repl
+            bootloader:
+              elf: examples/vulnerable_ota/firmware.elf
+              entry: 0x10000000
+            memory:
+              sram: { start: 0x20000000, end: 0x20020000 }
+              write_granularity: 4
+              slots:
+                exec: { base: 0x10000000, size: 0x1000 }
+                staging: { base: 0x10001000, size: 0x1000 }
+            images:
+              staging: examples/vulnerable_ota/firmware.bin
+            success_criteria:
+              vtor_in_slot: exec
+            semantic_assertions:
+              all_cycles:
+                min_cycles: 2
+                state: ready
+            expect:
+              should_find_issues: false
+            """
+        ),
+    )
+    min_profile = load_profile(min_cycles_path)
+    row_min_short = {
+        "is_control": False,
+        "fault_at": 7,
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "boot_cycles": [
+            {"cycle": 0, "boot_outcome": "success", "semantic_state": {"state": "ready"}},
+        ],
+    }
+    annotate_result_checks([row_min_short], min_profile)
+    assert any(
+        item.get("cycle") == 1 and item.get("reason") == "missing_boot_cycle"
+        for item in (row_min_short.get("semantic_observation_failures") or [])
+    )
+    assert row_min_short["effective_outcome"] == "checks_failed"
+    assert (
+        summarize_runtime_sweep([row_min_short], total_writes=5, profile=min_profile)[
+            "semantic_observation_points"
+        ]
+        == 1
+    )

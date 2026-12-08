@@ -744,7 +744,7 @@ def _evaluate_scope_expectations_on_state(
         failures.extend(ak_fail)
         observation_failures.extend(ak_obs)
     for path, expected in expectations.items():
-        if path in {"allowed_keys_under", "forbidden_prefix_except"}:
+        if path in {"allowed_keys_under", "forbidden_prefix_except", "min_cycles"}:
             continue
         lookup_path = path
         for leading in ("semantic_state.", "nvm_state."):
@@ -833,21 +833,119 @@ def _evaluate_semantic_assertions(
 
     all_cycles_expectations = sa.get("all_cycles")
     if isinstance(all_cycles_expectations, dict) and all_cycles_expectations:
+        configured_boot_cycles = max(
+            1,
+            int(
+                getattr(
+                    getattr(profile, "fault_sweep", None),
+                    "boot_cycles",
+                    1,
+                )
+                or 1
+            ),
+        )
+        raw_min_cycles = all_cycles_expectations.get("min_cycles")
+        explicit_min_cycles = (
+            int(raw_min_cycles)
+            if (
+                isinstance(raw_min_cycles, int)
+                and not isinstance(raw_min_cycles, bool)
+                and raw_min_cycles >= 1
+            )
+            else 0
+        )
+        required_cycles = max(configured_boot_cycles, explicit_min_cycles)
+        cycle_expectations = {
+            key: value
+            for key, value in all_cycles_expectations.items()
+            if key != "min_cycles"
+        }
         boot_cycles = result.get("boot_cycles")
         if isinstance(boot_cycles, list) and boot_cycles:
+            seen_cycles = set()
             for idx, cycle_rec in enumerate(boot_cycles):
                 if not isinstance(cycle_rec, dict):
+                    observation_failures.append(
+                        {
+                            "scope": "all_cycles",
+                            "cycle": idx,
+                            "path": "boot_cycles",
+                            "expected": "boot cycle record object",
+                            "actual": type(cycle_rec).__name__,
+                            "reason": "malformed_boot_cycle",
+                        }
+                    )
                     continue
-                c_idx = cycle_rec.get("cycle", idx)
-                c_state = cycle_rec.get("semantic_state")
-                c_fail, c_obs = _evaluate_scope_expectations_on_state(
-                    c_state, all_cycles_expectations, "all_cycles", cycle=c_idx
+                raw_cycle = cycle_rec.get("cycle", idx)
+                if (
+                    isinstance(raw_cycle, bool)
+                    or not isinstance(raw_cycle, int)
+                    or raw_cycle < 0
+                ):
+                    observation_failures.append(
+                        {
+                            "scope": "all_cycles",
+                            "cycle": idx,
+                            "path": "boot_cycles",
+                            "expected": "non-negative integer cycle index",
+                            "actual": _serialize_value(raw_cycle),
+                            "reason": "malformed_boot_cycle",
+                        }
+                    )
+                    continue
+                c_idx = int(raw_cycle)
+                if c_idx in seen_cycles:
+                    observation_failures.append(
+                        {
+                            "scope": "all_cycles",
+                            "cycle": c_idx,
+                            "path": "boot_cycles",
+                            "expected": "distinct cycle index {}".format(c_idx),
+                            "actual": "duplicate cycle {}".format(c_idx),
+                            "reason": "duplicate_boot_cycle",
+                        }
+                    )
+                    continue
+                seen_cycles.add(c_idx)
+                if cycle_expectations:
+                    c_state = cycle_rec.get("semantic_state")
+                    c_fail, c_obs = _evaluate_scope_expectations_on_state(
+                        c_state, cycle_expectations, "all_cycles", cycle=c_idx
+                    )
+                    failures.extend(c_fail)
+                    observation_failures.extend(c_obs)
+            if required_cycles >= 2:
+                for expected_cycle in range(required_cycles):
+                    if expected_cycle not in seen_cycles:
+                        observation_failures.append(
+                            {
+                                "scope": "all_cycles",
+                                "cycle": expected_cycle,
+                                "path": "boot_cycles",
+                                "expected": "distinct boot_cycles entry for cycle {} of 0..{}".format(
+                                    expected_cycle, required_cycles - 1
+                                ),
+                                "actual": "<missing>",
+                                "reason": "missing_boot_cycle",
+                            }
+                        )
+        elif required_cycles >= 2:
+            for expected_cycle in range(required_cycles):
+                observation_failures.append(
+                    {
+                        "scope": "all_cycles",
+                        "cycle": expected_cycle,
+                        "path": "boot_cycles",
+                        "expected": "distinct boot_cycles entry for cycle {} of 0..{}".format(
+                            expected_cycle, required_cycles - 1
+                        ),
+                        "actual": "<missing>",
+                        "reason": "missing_boot_cycles",
+                    }
                 )
-                failures.extend(c_fail)
-                observation_failures.extend(c_obs)
-        else:
+        elif cycle_expectations:
             c_fail, c_obs = _evaluate_scope_expectations_on_state(
-                _result_state_payload(result), all_cycles_expectations, "all_cycles"
+                _result_state_payload(result), cycle_expectations, "all_cycles"
             )
             failures.extend(c_fail)
             observation_failures.extend(c_obs)
