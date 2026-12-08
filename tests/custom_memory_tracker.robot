@@ -308,3 +308,37 @@ CustomMemoryFaultTracker Record Only Uncorrectable Read Hook Supports Controller
     ${direct_hf}=      Execute Command    python "t=monitor.Machine['sysbus.tracker']; ctrl=monitor.Machine['sysbus.ctrl']; c=monitor.Machine['sysbus.cpu']; print('%d|0x%X|0x%X|0x%X|%s' % (int(t.UncorrectableReadCount), int(t.LastUncorrectableReadPC), int(c.PC.RawValue), int(c.GetRegisterUnsafe(2).RawValue), str(ctrl.UeLatched).lower()))"
     ${direct_hf}=      Strip String    ${direct_hf}
     Should Be Equal As Strings    ${direct_hf}    1|0x42|0x80|0x0|true
+
+CustomMemoryFaultTracker Untouched Power Loss Cut Preserves Existing Uncorrectable Mark
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/CustomMemoryFaultTracker.cs"
+    Execute Command    include "${FIXTURE_MODEL}"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescriptionFromString "cpu: CPU.CortexM @ sysbus { cpuType: \\"cortex-m4\\"; nvic: nvic }; nvic: IRQControllers.NVIC @ sysbus 0xE000E000 { -> cpu@0 }; boot: Memory.MappedMemory @ sysbus 0x00000000 { size: 0x1000 }; customMem: Memory.MinimalCustomMemory @ sysbus 0x10100000 { size: 0x4000; eraseFill: 0xFF }; tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000 { TargetPeripheral: customMem; FlashBaseAddress: 0x10100000; FlashSize: 0x4000; ProgramUnitSize: 4; EraseFill: 0xFF }; ram: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }"
+    # AT1: Untouched program cut at WriteFaultMode=0 preserves pre-existing UE mark at 0x2000.
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.WriteDoubleWord(0x2000, 0xA5A55A5A); t.ClearUncorrectableWords(); t.MarkWordUncorrectable(0x2000); t.WriteFaultMode=0; t.MramTornWordMode='untouched'; t.TotalWordWrites=0; t.FaultEverFired=False; t.EraseFaultFired=False; t.FaultAtWordWrite=1; t.FaultAtPageErase=0xFFFFFFFFFFFFFFFF"
+    Execute Command    sysbus WriteDoubleWord 0x10102000 0x12345678
+    ${at1}=            Execute Command    python "t=monitor.Machine['sysbus.tracker']; print('%08X|%s|%d|%s|%s' % (int(t.ReadDoubleWord(0x2000)), str(t.IsWordUncorrectable(0x2000)).lower(), int(t.UncorrectableWordCount), str(t.LastFaultMarkedUncorrectable).lower(), t.FaultUncorrectableWordsToString()))"
+    ${at1}=            Strip String    ${at1}
+    Should Be Equal As Strings    ${at1}    A5A55A5A|true|1|false|8192:0x10102000
+    # AT2: Modifying program cuts (programmed, erased, corrupted) and uninterrupted program clear pre-existing UE mark.
+    FOR    ${mode}    IN    programmed    erased    corrupted
+        Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.WriteDoubleWord(0x2000, 0xA5A55A5A); t.ClearUncorrectableWords(); t.MarkWordUncorrectable(0x2000); t.WriteFaultMode=0; t.MramTornWordMode='${mode}'; t.TotalWordWrites=0; t.FaultEverFired=False; t.EraseFaultFired=False; t.FaultAtWordWrite=1; t.FaultAtPageErase=0xFFFFFFFFFFFFFFFF"
+        Execute Command    sysbus WriteDoubleWord 0x10102000 0x12345678
+        ${at2}=            Execute Command    python "t=monitor.Machine['sysbus.tracker']; print('%s|%d|%s' % (str(t.IsWordUncorrectable(0x2000)).lower(), int(t.UncorrectableWordCount), t.FaultUncorrectableWordsToString()))"
+        ${at2}=            Strip String    ${at2}
+        Should Be Equal As Strings    ${at2}    false|0|
+    END
+    # Uninterrupted program also clears pre-existing UE mark.
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; t.WriteDoubleWord(0x2000, 0xA5A55A5A); t.ClearUncorrectableWords(); t.MarkWordUncorrectable(0x2000); t.WriteFaultMode=0; t.MramTornWordMode='untouched'; t.TotalWordWrites=0; t.FaultEverFired=False; t.EraseFaultFired=False; t.FaultAtWordWrite=0xFFFFFFFFFFFFFFFF; t.FaultAtPageErase=0xFFFFFFFFFFFFFFFF"
+    Execute Command    sysbus WriteDoubleWord 0x10102000 0x12345678
+    ${at2_clean}=      Execute Command    python "t=monitor.Machine['sysbus.tracker']; print('%08X|%s|%d' % (int(t.ReadDoubleWord(0x2000)), str(t.IsWordUncorrectable(0x2000)).lower(), int(t.UncorrectableWordCount)))"
+    ${at2_clean}=      Strip String    ${at2_clean}
+    Should Be Equal As Strings    ${at2_clean}    12345678|false|0
+    # AT3: Untouched erase cut parity preserves pre-existing UE mark at 0x2000.
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; t.WriteDoubleWord(0x2000, 0xA5A55A5A); t.ClearUncorrectableWords(); t.MarkWordUncorrectable(0x2000); t.WriteFaultMode=0; t.EraseFaultMode=0; t.MramTornWordMode='untouched'; t.TotalPageErases=0; t.FaultEverFired=False; t.EraseFaultFired=False; t.FaultAtWordWrite=0xFFFFFFFFFFFFFFFF; t.FaultAtPageErase=1; m.EraseRange(0x2000, 0x100)"
+    ${at3}=            Execute Command    python "t=monitor.Machine['sysbus.tracker']; print('%08X|%s|%d|%s|%s' % (int(t.ReadDoubleWord(0x2000)), str(t.IsWordUncorrectable(0x2000)).lower(), int(t.UncorrectableWordCount), str(t.LastFaultMarkedUncorrectable).lower(), t.FaultUncorrectableWordsToString()))"
+    ${at3}=            Strip String    ${at3}
+    Should Be Equal As Strings    ${at3}    A5A55A5A|true|1|false|8192:0x10102000
