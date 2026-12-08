@@ -1503,6 +1503,124 @@ while True:
     assert fb_results[2]["error_kind"] == "sweep_deadline_exceeded"
 
 
+def test_sweep_deadline_reserve_must_be_less_than_deadline(
+    tmp_path, monkeypatch, capsys
+):
+    """Item 193 AT1 & AT2: reject reserve >= deadline at startup before calibration; valid 600/60 works."""
+    profile_path = tmp_path / "dummy_profile.yaml"
+    profile_path.write_text("schema_version: 1\n", encoding="utf-8")
+    out_path = tmp_path / "report.json"
+    monkeypatch.delenv("OTA_SWEEP_DEADLINE_S", raising=False)
+    monkeypatch.delenv("OTA_SWEEP_DEADLINE_RESERVE_S", raising=False)
+
+    # AT1: --sweep-deadline-s 60 --sweep-deadline-reserve-s 60 fails before calibration naming both flags and values.
+    calibration_called = []
+    monkeypatch.setattr(
+        audit_bootloader,
+        "run_calibration",
+        lambda **_kw: calibration_called.append(True),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit_bootloader.py",
+            "--profile",
+            str(profile_path),
+            "--output",
+            str(out_path),
+            "--sweep-deadline-s",
+            "60",
+            "--sweep-deadline-reserve-s",
+            "60",
+        ],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        audit_bootloader._main_single()
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "--sweep-deadline-reserve-s" in err
+    assert "--sweep-deadline-s" in err
+    assert "60" in err
+    assert calibration_called == []
+
+    # Reserve strictly larger than deadline is also rejected with both values named.
+    with pytest.raises(SystemExit) as exc_info:
+        audit_bootloader.parse_args(
+            [
+                "--profile",
+                str(profile_path),
+                "--output",
+                str(out_path),
+                "--sweep-deadline-s",
+                "45",
+                "--sweep-deadline-reserve-s",
+                "90",
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "--sweep-deadline-reserve-s" in err
+    assert "--sweep-deadline-s" in err
+    assert "90" in err
+    assert "45" in err
+
+    # Default reserve (30s) with deadline <= 30s is also rejected at startup.
+    with pytest.raises(SystemExit) as exc_info:
+        audit_bootloader.parse_args(
+            [
+                "--profile",
+                str(profile_path),
+                "--output",
+                str(out_path),
+                "--sweep-deadline-s",
+                "30",
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "--sweep-deadline-reserve-s" in err
+    assert "--sweep-deadline-s" in err
+    assert "30" in err
+
+    # Env vars with reserve >= deadline are also rejected at startup.
+    monkeypatch.setenv("OTA_SWEEP_DEADLINE_S", "60")
+    monkeypatch.setenv("OTA_SWEEP_DEADLINE_RESERVE_S", "60")
+    with pytest.raises(SystemExit) as exc_info:
+        audit_bootloader.parse_args(
+            [
+                "--profile",
+                str(profile_path),
+                "--output",
+                str(out_path),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "--sweep-deadline-reserve-s" in err
+    assert "--sweep-deadline-s" in err
+    assert "60" in err
+    monkeypatch.delenv("OTA_SWEEP_DEADLINE_S", raising=False)
+    monkeypatch.delenv("OTA_SWEEP_DEADLINE_RESERVE_S", raising=False)
+
+    # AT2: --sweep-deadline-s 600 --sweep-deadline-reserve-s 60 behaves as before.
+    parsed = audit_bootloader.parse_args(
+        [
+            "--profile",
+            str(profile_path),
+            "--output",
+            str(out_path),
+            "--sweep-deadline-s",
+            "600",
+            "--sweep-deadline-reserve-s",
+            "60",
+        ]
+    )
+    assert parsed.sweep_deadline_s == 600.0
+    assert parsed.sweep_deadline_reserve_s == 60.0
+
+
+
 
 
 
