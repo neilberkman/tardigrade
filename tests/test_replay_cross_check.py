@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import ast
+import json
 import sys
 import textwrap
 
@@ -19,6 +20,7 @@ from replay_cross_check import (  # noqa: E402
     first_pre_cut_trace_difference,
     format_replay_cross_check_error,
     replay_cross_check_selected,
+    select_replay_cross_check_cuts,
 )
 from recovery_search import first_persistent_difference  # noqa: E402
 from recovery_state import (  # noqa: E402
@@ -970,5 +972,290 @@ def test_cross_check_cut_point_budget_exceeded_vs_real_divergence():
     assert missed_row.get("point_budget_exceeded") is not True
     assert missed_row["trace_replay_cross_check"]["checked"] is True
     assert missed_row["trace_replay_cross_check"]["error_kind"] == "live_cut_not_injected"
+
+
+def test_sampled_default_cross_check_includes_later_cuts_and_records_indices_in_report(
+    tmp_path, monkeypatch
+):
+    """Item 189 AT1: 9,000 program + 9,000 erase ops sampled to 12/kind checks >0 cuts and lists checked indices in report."""
+    import audit_bootloader
+    import base64
+    from fault_plan import CalibrationInputs, build_fault_plan
+    from renode_runner import CalibrationResult
+
+    (tmp_path / "platform.repl").write_text("mach create\n", encoding="utf-8")
+    (tmp_path / "boot.elf").write_bytes(b"\x7fELF" + b"\x00" * 60)
+    (tmp_path / "slot.bin").write_bytes(b"\x11" * 256)
+    (tmp_path / "setup.resc").write_text("# setup\n", encoding="utf-8")
+    (tmp_path / "suite.robot").write_text("*** Test Cases ***\n", encoding="utf-8")
+    profile_path = tmp_path / "sampled_cross_check.yaml"
+    profile_path.write_text(
+        """
+schema_version: 1
+name: sampled_cross_check
+platform: platform.repl
+bootloader:
+  elf: boot.elf
+  entry: 0x08000000
+setup_script: setup.resc
+memory:
+  sram: { start: 0x20000000, end: 0x20010000 }
+  write_granularity: 4
+  slots:
+    exec: { base: 0x08000000, size: 0x4000 }
+    staging: { base: 0x08004000, size: 0x4000 }
+images:
+  exec: slot.bin
+  staging: slot.bin
+success_criteria:
+  vtor_in_slot: exec
+fault_sweep:
+  mode: runtime
+  evaluation_mode: trace_replay
+  sweep_strategy: full
+  fault_types: [power_loss, interrupted_erase]
+  include_erase_fault_points: true
+  max_writes: auto
+  max_writes_cap: 10000
+expect:
+  should_find_issues: false
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    profile = load_profile(profile_path, repo_root=tmp_path)
+    plan = build_fault_plan(
+        profile=profile,
+        calibration=CalibrationInputs(max_writes=9000, total_erases=9000),
+        max_cuts=24,
+        repo_root=tmp_path,
+    )
+    prog_cuts = [
+        fp for fp, ft in zip(plan.fault_points, plan.fault_types_list) if ft == "w"
+    ]
+    erase_cuts = [
+        fp for fp, ft in zip(plan.fault_points, plan.fault_types_list) if ft == "e"
+    ]
+    assert len(prog_cuts) == 12
+    assert len(erase_cuts) == 12
+    # Confirm the exact failure mode: no sampled cut > 0 is divisible by default every=100.
+    assert [c for c in prog_cuts if c > 0 and c % 100 == 0] == []
+    assert [c for c in erase_cuts if c > 0 and c % 100 == 0] == []
+
+    cc_plan = plan.trace_replay_cross_check_plan
+    assert cc_plan is not None
+    assert cc_plan["mode"] == "interval_with_later_cut_fallback"
+    assert any(idx > 0 for idx in cc_plan["program"])
+    assert any(idx > 0 for idx in cc_plan["erase"])
+    assert cc_plan["program"][-1] == prog_cuts[-1]
+    assert cc_plan["erase"][-1] == erase_cuts[-1]
+
+    # End-to-end report assembly through audit_bootloader._main_single().
+    cal_trace = tmp_path / "cal_writes.csv"
+    cal_trace.write_text("write_index,flash_offset,value,width\n1,0,1,4\n", encoding="utf-8")
+    cal_erase = tmp_path / "cal_erases.csv"
+    cal_erase.write_text("flash_offset,writes_at_this_point,erase_size\n0,0,4096\n", encoding="utf-8")
+
+    monkeypatch.setattr(audit_bootloader, "ensure_tool", lambda name: name)
+    monkeypatch.setattr(
+        audit_bootloader,
+        "run_calibration",
+        lambda **_kw: CalibrationResult(
+            total_writes=9000,
+            total_erases=9000,
+            trace_file=str(cal_trace),
+            erase_trace_file=str(cal_erase),
+            trace_file_bin=None,
+            erase_trace_file_bin=None,
+            stop_reason="vtor_captured",
+            elapsed_s=0.1,
+            emulated_s=0.1,
+        ),
+    )
+
+    def fake_sweep(**kwargs):
+        robot_vars = list(kwargs.get("robot_vars") or ())
+        selected_cuts = None
+        for var in robot_vars:
+            if isinstance(var, str) and var.startswith("TRACE_REPLAY_CROSS_CHECK_CUTS_B64:"):
+                raw = base64.b64decode(var.split(":", 1)[1]).decode("utf-8")
+                decoded = json.loads(raw)
+                selected_cuts = {
+                    "program": set(decoded.get("program") or ()),
+                    "erase": set(decoded.get("erase") or ()),
+                }
+        assert selected_cuts is not None
+        rows = [
+            {
+                "fault_at": -1,
+                "fault_type": "w",
+                "is_control": True,
+                "fault_injected": False,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "signals": {},
+            }
+        ]
+        for fp, ft in zip(kwargs["fault_points"], kwargs["fault_types_list"]):
+            kind = "erase" if ft in ("e", "a") else "program"
+            row = {
+                "fault_at": int(fp),
+                "fault_requested": int(fp),
+                "fault_type": str(ft),
+                "operation_kind": kind,
+                "fault_injected": True,
+                "fault_class": "recovered",
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "signals": {},
+            }
+            if replay_cross_check_selected(
+                fp, 100, cut_kind=kind, selected_cuts=selected_cuts
+            ):
+                row["trace_replay_cross_check"] = {
+                    "checked": True,
+                    "matched": True,
+                    "cut": {"kind": "erase" if kind == "erase" else "write", "index": int(fp), "fault_type": str(ft)},
+                }
+            rows.append(row)
+        return rows
+
+    monkeypatch.setattr(audit_bootloader, "run_runtime_sweep", fake_sweep)
+    monkeypatch.setenv("TARDIGRADE_DISABLE_SESSION_REUSE", "1")
+    out_report = tmp_path / "report.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit_bootloader.py",
+            "--profile",
+            str(profile_path),
+            "--repo-root",
+            str(tmp_path),
+            "--robot-suite",
+            "suite.robot",
+            "--renode-test",
+            "renode-test",
+            "--max-cuts",
+            "24",
+            "--output",
+            str(out_report),
+            "--results-dir",
+            str(tmp_path / "results"),
+        ],
+    )
+    rc = audit_bootloader._main_single()
+    assert rc == 0
+    report = json.loads(out_report.read_text(encoding="utf-8"))
+    cc_report = report["trace_replay_cross_check"]
+    assert cc_report["planned_indices"]["program"] == cc_plan["program"]
+    assert cc_report["planned_indices"]["erase"] == cc_plan["erase"]
+    assert cc_report["checked_indices"]["program"] == cc_plan["program"]
+    assert cc_report["checked_indices"]["erase"] == cc_plan["erase"]
+    assert any(idx > 0 for idx in cc_report["checked_indices"]["program"])
+    assert any(idx > 0 for idx in cc_report["checked_indices"]["erase"])
+    assert report["summary"]["runtime_sweep"]["trace_replay_cross_check_checked_indices"] == {
+        "program": cc_plan["program"],
+        "erase": cc_plan["erase"],
+    }
+    assert report["summary"]["runtime_sweep"]["point_counts"]["trace_replay_cross_checks"] == {
+        "run": len(cc_plan["program"]) + len(cc_plan["erase"]),
+        "passed": len(cc_plan["program"]) + len(cc_plan["erase"]),
+        "failed": 0,
+    }
+
+
+def test_position_based_cross_check_selection_every_sampled(tmp_path):
+    """Item 189 AT2: every_sampled: 4 over 12 sampled cuts checks positions 0, 4, and 8 regardless of operation indices."""
+    # Deliberately place multiples of 100 at non-multiple-of-4 positions (1, 2, 5, 7)
+    # and non-multiples of 100 at positions 0, 4, 8 to prove absolute indices are ignored.
+    prog_indices = [7, 100, 200, 313, 419, 500, 611, 700, 823, 911, 1009, 1117]
+    erase_indices = [13, 100, 300, 401, 521, 600, 709, 800, 937, 1021, 1103, 1213]
+    fault_points = prog_indices + erase_indices
+    fault_types = ["w"] * 12 + ["e"] * 12
+
+    plan = select_replay_cross_check_cuts(
+        fault_points=fault_points,
+        fault_types_list=fault_types,
+        every=100,
+        config={"every_sampled": 4},
+    )
+    assert plan["mode"] == "position"
+    assert plan["program_positions"] == [0, 4, 8]
+    assert plan["erase_positions"] == [0, 4, 8]
+    assert plan["program"] == [prog_indices[0], prog_indices[4], prog_indices[8]]
+    assert plan["erase"] == [erase_indices[0], erase_indices[4], erase_indices[8]]
+
+    # Verify runtime selection helper honors the selected cuts per kind.
+    selected_map = {"program": set(plan["program"]), "erase": set(plan["erase"])}
+    assert [
+        pos for pos, idx in enumerate(prog_indices)
+        if replay_cross_check_selected(idx, 100, cut_kind="write", selected_cuts=selected_map)
+    ] == [0, 4, 8]
+    assert [
+        pos for pos, idx in enumerate(erase_indices)
+        if replay_cross_check_selected(idx, 100, cut_kind="erase", selected_cuts=selected_map)
+    ] == [0, 4, 8]
+
+    # Also test {first: true, last: true, every_sampled: 4} and profile YAML parsing.
+    plan_fl = select_replay_cross_check_cuts(
+        fault_points=fault_points,
+        fault_types_list=fault_types,
+        every=100,
+        config={"first": True, "last": True, "every_sampled": 4},
+    )
+    assert plan_fl["program_positions"] == [0, 4, 8, 11]
+    assert plan_fl["erase_positions"] == [0, 4, 8, 11]
+
+    # Profile YAML validation for fault_sweep.trace_replay_cross_check.
+    (tmp_path / "platform.repl").write_text("mach create\n", encoding="utf-8")
+    (tmp_path / "boot.elf").write_bytes(b"\x7fELF" + b"\x00" * 60)
+    (tmp_path / "slot.bin").write_bytes(b"\x11" * 256)
+    (tmp_path / "setup.resc").write_text("# setup\n", encoding="utf-8")
+    base_yaml = """
+schema_version: 1
+name: pos_cc_profile
+platform: platform.repl
+bootloader:
+  elf: boot.elf
+  entry: 0x08000000
+setup_script: setup.resc
+memory:
+  sram: { start: 0x20000000, end: 0x20010000 }
+  write_granularity: 4
+  slots:
+    exec: { base: 0x08000000, size: 0x4000 }
+    staging: { base: 0x08004000, size: 0x4000 }
+images:
+  exec: slot.bin
+  staging: slot.bin
+success_criteria:
+  vtor_in_slot: exec
+fault_sweep:
+  mode: runtime
+  evaluation_mode: trace_replay
+  fault_types: [power_loss, interrupted_erase]
+  include_erase_fault_points: true
+  trace_replay_cross_check:
+    every_sampled: 4
+expect:
+  should_find_issues: false
+""".strip() + "\n"
+    prof_path = tmp_path / "profile.yaml"
+    prof_path.write_text(base_yaml, encoding="utf-8")
+    loaded = load_profile(prof_path, repo_root=tmp_path)
+    assert loaded.fault_sweep.trace_replay_cross_check is not None
+    assert loaded.fault_sweep.trace_replay_cross_check.every_sampled == 4
+    assert loaded.fault_sweep.trace_replay_cross_check.first is None
+    assert loaded.fault_sweep.trace_replay_cross_check.last is None
+
+    bad_path = tmp_path / "bad_profile.yaml"
+    bad_path.write_text(
+        base_yaml.replace("every_sampled: 4", "every_sampled: -2"), encoding="utf-8"
+    )
+    with pytest.raises(ProfileError, match="trace_replay_cross_check"):
+        load_profile(bad_path, repo_root=tmp_path)
+
 
 

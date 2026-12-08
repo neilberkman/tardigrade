@@ -1651,6 +1651,38 @@ trace_replay_cross_check_every = get_optional_int_var(
 if trace_replay_cross_check_every < 0:
     raise Exception('trace_replay_cross_check_every must be non-negative')
 
+
+def _parse_trace_replay_cross_check_cuts(raw):
+    text = str(raw or '').strip()
+    if not text:
+        return None
+    try:
+        decoded = json.loads(base64.b64decode(text).decode('utf-8'))
+    except Exception as exc:
+        raise Exception(
+            'trace_replay_cross_check_cuts_b64 is malformed: {}'.format(exc)
+        )
+    if not isinstance(decoded, dict):
+        raise Exception('trace_replay_cross_check_cuts_b64 must be a JSON object')
+    parsed = {'program': set(), 'erase': set()}
+    for key in ('program', 'write', 'erase'):
+        values = decoded.get(key)
+        if values is None:
+            continue
+        if not isinstance(values, list):
+            raise Exception(
+                'trace_replay_cross_check_cuts_b64.{} must be a list'.format(key)
+            )
+        target = 'erase' if key == 'erase' else 'program'
+        for item in values:
+            parsed[target].add(int(item))
+    return parsed
+
+
+trace_replay_cross_check_cuts = _parse_trace_replay_cross_check_cuts(
+    get_optional_var('trace_replay_cross_check_cuts_b64', '')
+)
+
 marginal_operations_config = None
 _marginal_raw = get_optional_var('marginal_operations_b64', '').strip()
 if _marginal_raw:
@@ -22746,8 +22778,13 @@ def _run_replay_cross_check_live_cut(
         fault_at, fault_type, replay_snapshot_bytes,
         replay_uncorrectable_offsets, replay_mode):
     global _writeback_snapshot_reconstruction_status
+    fault_base = _base_fault_type_code(fault_type)
+    cut_kind = 'erase' if fault_base in ('e', 'a') else 'write'
     if not replay_cross_check_selected(
-            fault_at, trace_replay_cross_check_every):
+            fault_at,
+            trace_replay_cross_check_every,
+            cut_kind=cut_kind,
+            selected_cuts=globals().get('trace_replay_cross_check_cuts')):
         return None
     flash_base, _flash_size, _page_size, _erase_fill = _replay_storage_geometry()
     expected_state = PersistentState.from_bytes(
@@ -34147,7 +34184,12 @@ def _dispatch_fault_point(fp, ft, default_run_fn):
     if (
         default_run_fn == run_trace_replay_fault
         and base_ft in ('e', 'a')
-        and replay_cross_check_selected(fp, trace_replay_cross_check_every)
+        and replay_cross_check_selected(
+            fp,
+            trace_replay_cross_check_every,
+            cut_kind='erase',
+            selected_cuts=globals().get('trace_replay_cross_check_cuts'),
+        )
     ):
         return _run_execute_erase_with_replay_cross_check(fp, ft)
 
@@ -37419,6 +37461,7 @@ def _apply_audit_session_request(cmd, req):
     global setup_args, declarative_stimulus_frames, state_probe_config
     global heuristic_trace_required, calibration_trace_required
     global torn_word_point_modes, trace_replay_cross_check_every
+    global trace_replay_cross_check_cuts
     global read_fault_stats, _writeback_preflight_before_machine_writes
     global point_budget_s
 
@@ -37550,6 +37593,10 @@ def _apply_audit_session_request(cmd, req):
     if 'trace_replay_cross_check_every' in _SESSION_VAR_OVERRIDES:
         trace_replay_cross_check_every = get_optional_int_var(
             'trace_replay_cross_check_every', 100
+        )
+    if 'trace_replay_cross_check_cuts_b64' in _SESSION_VAR_OVERRIDES:
+        trace_replay_cross_check_cuts = _parse_trace_replay_cross_check_cuts(
+            get_optional_var('trace_replay_cross_check_cuts_b64', '')
         )
 
     debug_mode = False

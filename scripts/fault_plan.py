@@ -76,6 +76,7 @@ class FaultPlan:
     first_cut_states_summary: Optional[Dict[str, Any]] = None
     zero_point_fault_kinds: Tuple[str, ...] = ()
     torn_word_modes: Optional[List[Optional[str]]] = None
+    trace_replay_cross_check_plan: Optional[Dict[str, Any]] = None
 
 
 @dataclasses.dataclass
@@ -2377,6 +2378,15 @@ def build_fault_plan(
             )
         )
 
+    from replay_cross_check import select_replay_cross_check_cuts
+
+    trace_replay_cross_check_plan = select_replay_cross_check_cuts(
+        fault_points=fault_points,
+        fault_types_list=effective_ft_list,
+        every=getattr(profile.fault_sweep, "trace_replay_cross_check_every", 100),
+        config=getattr(profile.fault_sweep, "trace_replay_cross_check", None),
+    )
+
     return FaultPlan(
         fault_points=fault_points,
         fault_types_list=fault_types_list,
@@ -2387,4 +2397,5 @@ def build_fault_plan(
         first_cut_states_summary=first_cut_states_summary,
         zero_point_fault_kinds=tuple(zero_kinds),
         torn_word_modes=torn_word_modes,
+        trace_replay_cross_check_plan=trace_replay_cross_check_plan,
     )

@@ -10,14 +10,275 @@ class ReplayCrossCheckError(ValueError):
     pass
 
 
-def replay_cross_check_selected(fault_at, every):
+_TRACE_REPLAY_WRITE_BASE_CODES = frozenset(
+    ("w", "b", "s", "r", "d", "l", "g", "x")
+)
+_TRACE_REPLAY_ERASE_BASE_CODES = frozenset(("e", "a"))
+
+
+def _normalize_cut_kind(kind):
+    if kind is None:
+        return None
+    text = str(kind).strip().lower()
+    if text in ("erase", "e", "a"):
+        return "erase"
+    if text in ("program", "write", "w", "b", "s", "r", "d", "l", "g", "x"):
+        return "program"
+    return text or None
+
+
+def replay_cross_check_selected(
+    fault_at, every, cut_kind=None, selected_cuts=None
+):
     """Select cuts independently of batch boundaries and worker ordering."""
 
     fault_at = int(fault_at)
     every = int(every)
     if every < 0:
         raise ReplayCrossCheckError("cross-check interval must be non-negative")
+    if selected_cuts is not None:
+        if fault_at < 0:
+            return False
+        if isinstance(selected_cuts, dict):
+            normalized = _normalize_cut_kind(cut_kind) or "program"
+            if normalized == "erase":
+                candidates = selected_cuts.get("erase")
+            else:
+                candidates = selected_cuts.get("program")
+                if candidates is None:
+                    candidates = selected_cuts.get("write")
+            if candidates is None:
+                return False
+            return fault_at in candidates
+        return fault_at in selected_cuts
     return every > 0 and fault_at >= 0 and fault_at % every == 0
+
+
+def _config_attr(config, key):
+    if config is None:
+        return None
+    if isinstance(config, dict):
+        return config.get(key)
+    return getattr(config, key, None)
+
+
+def _select_kind_cross_checks(
+    cuts, effective_every, cfg_first, cfg_last, cfg_every_sampled, cfg_every
+):
+    position_mode = (
+        cfg_first is not None
+        or cfg_last is not None
+        or cfg_every_sampled is not None
+    )
+    if not cuts:
+        return [], [], False
+
+    if position_mode:
+        positions = set()
+        if cfg_every_sampled is not None and int(cfg_every_sampled) > 0:
+            step = int(cfg_every_sampled)
+            for pos in range(0, len(cuts), step):
+                positions.add(pos)
+        if cfg_first is True:
+            positions.add(0)
+        if cfg_last is True:
+            positions.add(len(cuts) - 1)
+        if cfg_every is not None and int(cfg_every) > 0:
+            every_val = int(cfg_every)
+            for pos, cut_index in enumerate(cuts):
+                if cut_index >= 0 and cut_index % every_val == 0:
+                    positions.add(pos)
+        if cfg_first is False:
+            positions.discard(0)
+        if cfg_last is False:
+            positions.discard(len(cuts) - 1)
+        ordered_positions = sorted(positions)
+        return [cuts[pos] for pos in ordered_positions], ordered_positions, False
+
+    if effective_every <= 0:
+        return [], [], False
+
+    ordered_positions = []
+    for pos, cut_index in enumerate(cuts):
+        if cut_index >= 0 and cut_index % effective_every == 0:
+            ordered_positions.append(pos)
+    ordered_indices = [cuts[pos] for pos in ordered_positions]
+
+    fallback_added = False
+    has_later_candidate = any(cut_index > 0 for cut_index in cuts)
+    has_later_selected = any(cut_index > 0 for cut_index in ordered_indices)
+    if has_later_candidate and not has_later_selected:
+        for pos in range(len(cuts) - 1, -1, -1):
+            if cuts[pos] > 0:
+                ordered_positions.append(pos)
+                ordered_positions = sorted(set(ordered_positions))
+                ordered_indices = [cuts[p] for p in ordered_positions]
+                fallback_added = True
+                break
+    return ordered_indices, ordered_positions, fallback_added
+
+
+def select_replay_cross_check_cuts(
+    fault_points, fault_types_list=None, every=100, config=None
+):
+    """Select trace-replay cross-check cuts per operation kind for a fault plan.
+
+    Supports position-based selection via ``config`` (``first``, ``last``,
+    ``every_sampled``, and optional ``every``) as well as interval-based
+    selection (``every``). Under the default interval rule, whenever a kind
+    contains planned cuts after index 0 and none of those later cuts matches
+    ``index % every == 0`` (as commonly happens under ``--max-cuts`` sampling),
+    the final planned cut with ``index > 0`` is added so live cross-checks
+    always validate trace reconstruction after completed operations.
+    """
+
+    cfg_first = _config_attr(config, "first")
+    cfg_last = _config_attr(config, "last")
+    cfg_every_sampled = _config_attr(config, "every_sampled")
+    cfg_every = _config_attr(config, "every")
+
+    if cfg_first is not None and not isinstance(cfg_first, bool):
+        raise ReplayCrossCheckError("cross-check 'first' must be a boolean")
+    if cfg_last is not None and not isinstance(cfg_last, bool):
+        raise ReplayCrossCheckError("cross-check 'last' must be a boolean")
+    if cfg_every_sampled is not None:
+        if isinstance(cfg_every_sampled, bool):
+            raise ReplayCrossCheckError(
+                "cross-check 'every_sampled' must be a non-negative integer"
+            )
+        cfg_every_sampled = int(cfg_every_sampled)
+        if cfg_every_sampled < 0:
+            raise ReplayCrossCheckError(
+                "cross-check 'every_sampled' must be a non-negative integer"
+            )
+    if cfg_every is not None:
+        if isinstance(cfg_every, bool):
+            raise ReplayCrossCheckError(
+                "cross-check 'every' must be a non-negative integer"
+            )
+        cfg_every = int(cfg_every)
+        if cfg_every < 0:
+            raise ReplayCrossCheckError(
+                "cross-check 'every' must be a non-negative integer"
+            )
+
+    if isinstance(every, bool):
+        raise ReplayCrossCheckError("cross-check interval must be non-negative")
+    effective_every = int(cfg_every) if cfg_every is not None else int(every)
+    if effective_every < 0:
+        raise ReplayCrossCheckError("cross-check interval must be non-negative")
+
+    if fault_types_list is None:
+        effective_types = ["w"] * len(fault_points)
+    else:
+        effective_types = list(fault_types_list)
+
+    program_cuts = []
+    program_seen = set()
+    erase_cuts = []
+    erase_seen = set()
+    for point, fault_type in zip(fault_points, effective_types):
+        try:
+            idx = int(point)
+        except (TypeError, ValueError):
+            continue
+        if idx < 0:
+            continue
+        base_ft = str(fault_type or "w").split(":", 1)[0].strip().lower()
+        if base_ft in _TRACE_REPLAY_ERASE_BASE_CODES:
+            if idx not in erase_seen:
+                erase_seen.add(idx)
+                erase_cuts.append(idx)
+        elif base_ft in _TRACE_REPLAY_WRITE_BASE_CODES:
+            if idx not in program_seen:
+                program_seen.add(idx)
+                program_cuts.append(idx)
+
+    prog_indices, prog_positions, prog_fallback = _select_kind_cross_checks(
+        program_cuts,
+        effective_every,
+        cfg_first,
+        cfg_last,
+        cfg_every_sampled,
+        cfg_every,
+    )
+    erase_indices, erase_positions, erase_fallback = _select_kind_cross_checks(
+        erase_cuts,
+        effective_every,
+        cfg_first,
+        cfg_last,
+        cfg_every_sampled,
+        cfg_every,
+    )
+
+    position_mode = (
+        cfg_first is not None
+        or cfg_last is not None
+        or cfg_every_sampled is not None
+    )
+    if position_mode:
+        mode = "position"
+    elif effective_every <= 0:
+        mode = "disabled"
+    elif prog_fallback or erase_fallback:
+        mode = "interval_with_later_cut_fallback"
+    else:
+        mode = "interval"
+
+    return {
+        "mode": mode,
+        "fallback_added": bool(prog_fallback or erase_fallback),
+        "program": prog_indices,
+        "erase": erase_indices,
+        "program_positions": prog_positions,
+        "erase_positions": erase_positions,
+        "config": {
+            "every": effective_every,
+            "first": cfg_first,
+            "last": cfg_last,
+            "every_sampled": cfg_every_sampled,
+        },
+    }
+
+
+def summarize_checked_replay_cross_check_indices(results):
+    """Return sorted checked and not-run cross-check cut indices per kind."""
+
+    checked = {"program": [], "erase": []}
+    not_run = {"program": [], "erase": []}
+    seen_checked = {"program": set(), "erase": set()}
+    seen_not_run = {"program": set(), "erase": set()}
+    for result in results or ():
+        if not isinstance(result, dict):
+            continue
+        check = result.get("trace_replay_cross_check")
+        if not isinstance(check, dict):
+            continue
+        cut = check.get("cut") if isinstance(check.get("cut"), dict) else {}
+        raw_kind = cut.get("kind") or result.get("operation_kind") or result.get("fault_type")
+        kind = _normalize_cut_kind(raw_kind) or "program"
+        if kind not in ("program", "erase"):
+            kind = "program"
+        raw_index = cut.get("index")
+        if raw_index is None:
+            raw_index = result.get("fault_at")
+        try:
+            idx = int(raw_index)
+        except (TypeError, ValueError):
+            continue
+        if check.get("checked") is True:
+            if idx not in seen_checked[kind]:
+                seen_checked[kind].add(idx)
+                checked[kind].append(idx)
+        elif check.get("checked") is False:
+            if idx not in seen_not_run[kind]:
+                seen_not_run[kind].add(idx)
+                not_run[kind].append(idx)
+    checked["program"].sort()
+    checked["erase"].sort()
+    not_run["program"].sort()
+    not_run["erase"].sort()
+    return {"checked": checked, "not_run": not_run}
 
 
 def _normalize_write(raw):
