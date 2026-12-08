@@ -4882,7 +4882,12 @@ def _main_single() -> int:
             heuristic_summary=heuristic_summary,
         )
         if isinstance(first_cut_states_summary, dict):
-            rep_by_key: Dict[Tuple[str, int], Dict[str, Any]] = {}
+            rep_by_key: Dict[Tuple[str, int], Tuple[Dict[str, Any], Dict[str, Any]]] = {}
+            cut_to_torn_word_map = (
+                first_cut_states_summary.get("cut_to_torn_word")
+                if isinstance(first_cut_states_summary.get("cut_to_torn_word"), dict)
+                else {}
+            )
             for rep in first_cut_states_summary.get("representatives") or ():
                 if isinstance(rep, dict):
                     rep_op = (
@@ -4890,7 +4895,21 @@ def _main_single() -> int:
                         if str(rep.get("operation")) == "erase"
                         else "program"
                     )
-                    rep_by_key[(rep_op, int(rep.get("operation_index", -1)))] = rep
+                    rep_idx = int(rep.get("operation_index", -1))
+                    rep_by_key[(rep_op, rep_idx)] = (rep, rep)
+                    for cut in rep.get("represented_cuts") or ():
+                        if not isinstance(cut, dict):
+                            continue
+                        c_op = (
+                            "erase"
+                            if str(cut.get("operation") or rep_op) == "erase"
+                            else "program"
+                        )
+                        try:
+                            c_idx = int(cut.get("operation_index"))
+                        except (TypeError, ValueError):
+                            continue
+                        rep_by_key.setdefault((c_op, c_idx), (rep, cut))
             for row in sweep_results:
                 if not isinstance(row, dict) or row.get("is_control"):
                     continue
@@ -4909,13 +4928,26 @@ def _main_single() -> int:
                     f_at = int(row.get("fault_at"))
                 except (TypeError, ValueError):
                     continue
-                matched_rep = rep_by_key.get((op_domain, f_at))
-                if matched_rep is not None:
+                matched = rep_by_key.get((op_domain, f_at))
+                if matched is not None:
+                    matched_rep, matched_cut = matched
+                    cut_label = "{}:{}".format(
+                        "e" if op_domain == "erase" else "w", f_at
+                    )
+                    cut_torn_word = (
+                        cut_to_torn_word_map.get(cut_label)
+                        or matched_cut.get("torn_word")
+                        or matched_rep.get("torn_word")
+                    )
                     row["first_cut_state"] = {
                         "state_identity": matched_rep.get("state_identity"),
-                        "torn_word": matched_rep.get("torn_word"),
-                        "phase_index": matched_rep.get("phase_index"),
-                        "region": matched_rep.get("region"),
+                        "torn_word": cut_torn_word,
+                        "phase_index": matched_cut.get(
+                            "phase_index", matched_rep.get("phase_index")
+                        ),
+                        "region": matched_cut.get(
+                            "region", matched_rep.get("region")
+                        ),
                         "duplicate_count": matched_rep.get("duplicate_count", 0),
                         "duplicate_cuts": list(
                             matched_rep.get("duplicate_cuts") or ()
