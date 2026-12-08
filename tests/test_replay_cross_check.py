@@ -684,3 +684,291 @@ def test_live_cross_check_validates_interrupted_operation_fields_in_untouched_mo
     )
     assert status_e_ok["matched"] is True
 
+
+def test_cross_check_cut_point_budget_exceeded_vs_real_divergence():
+    """Item 188 AT1 & AT2: over-budget cross-check cut reports point_budget_exceeded (not cross-check error); real divergence still fails closed."""
+    ns = _runtime_functions(
+        "_start_point_budget",
+        "_clear_point_budget",
+        "_point_budget_remaining_s",
+        "_point_budget_elapsed_s",
+        "_point_budget_is_exceeded",
+        "_point_budget_timeout_reason",
+        "_replay_cross_check_not_run_status",
+        "_evaluate_replay_cross_check_live_cut",
+        "_replay_cross_check_failure_result",
+        "_run_replay_cross_check_live_cut",
+        "run_execute_fault",
+    )
+
+    clock = [100.0]
+
+    class _FakeTime:
+        @staticmethod
+        def time():
+            return clock[0]
+
+    flash_bytes = b"\xFF" * 16
+    cal_writes = [(1, 0x00, 0x11223344, 4)]
+    cal_erases = [(0x00, 0, 16)]
+
+    state = {
+        "injected": False,
+        "p1_status": {},
+        "live_trace": {"writes": [], "erases": []},
+        "live_snapshot": flash_bytes,
+    }
+
+    fake_cpu = type("Cpu", (), {"IsHalted": False, "GetRegisterUnsafe": lambda self, _r: 0x08000000})()
+    fake_bus = type("Bus", (), {"ReadDoubleWord": lambda self, _a: 0x08000000})()
+    fake_monitor = type("Monitor", (), {"Machine": {"sysbus.cpu": fake_cpu}})()
+    fake_flash = type(
+        "Flash",
+        (),
+        {
+            "Flash": type("Mem", (), {"ReadBytes": lambda self, _o, n: state["live_snapshot"][:n]})(),
+            "FlashSize": len(flash_bytes),
+            "FaultFlashSnapshot": None,
+        },
+    )()
+
+    def fake_run_until_done(*_a, **_kw):
+        # Advance simulated wall time if this scenario consumes budget.
+        advance = state.get("advance_s", 0.0)
+        if advance:
+            clock[0] += advance
+        return dict(state["p1_status"])
+
+    def fake_evaluate_boot_outcome(_vtor, _pc, fault_injected=False, effective_criteria=None, p2_status=None):
+        signals = {}
+        if isinstance(p2_status, dict) and p2_status.get("point_budget_exceeded"):
+            signals["point_budget_exceeded"] = True
+            return "timeout", None, signals
+        return "success", "exec", signals
+
+    def fake_build_fault_result(
+        fault_at,
+        fault_type,
+        fault_injected,
+        fault_address,
+        actual_writes,
+        signals,
+        boot_outcome="unknown",
+        boot_slot=None,
+        eff_criteria=None,
+        p2_status=None,
+        extra_fields=None,
+        **_kw,
+    ):
+        row = {
+            "fault_at": int(fault_at),
+            "fault_requested": int(fault_at),
+            "fault_type": str(fault_type),
+            "fault_injected": bool(fault_injected),
+            "fault_address": "0x{:08X}".format(int(fault_address)),
+            "actual_writes": int(actual_writes),
+            "boot_outcome": boot_outcome,
+            "boot_slot": boot_slot,
+            "fault_class": "incomplete" if boot_outcome == "timeout" else "recovered",
+            "signals": dict(signals),
+        }
+        if extra_fields:
+            row.update(extra_fields)
+        if (isinstance(p2_status, dict) and p2_status.get("point_budget_exceeded")) or ns[
+            "_point_budget_is_exceeded"
+        ]():
+            row["timeout"] = True
+            row["point_budget_exceeded"] = True
+            row["signals"]["point_budget_exceeded"] = True
+            row["point_budget_s"] = float(ns["point_budget_s"])
+            row["point_elapsed_s"] = round(ns["_point_budget_elapsed_s"](), 3)
+            row["boot_outcome"] = "timeout"
+            row["fault_class"] = "incomplete"
+        return row
+
+    ns.update(
+        {
+            "_time": _FakeTime(),
+            "point_budget_s": 1.0,
+            "_active_point_start_t": None,
+            "_active_point_deadline": None,
+            "_active_point_budget_exceeded": False,
+            "PersistentState": PersistentState,
+            "_writeback_snapshot_reconstruction_status": None,
+            "trace_replay_cross_check_every": 1,
+            "replay_cross_check_selected": replay_cross_check_selected,
+            "_replay_storage_geometry": lambda: (0x00400000, len(flash_bytes), 16, 0xFF),
+            "_replay_cross_check_expected_traces": lambda: (list(cal_writes), list(cal_erases)),
+            "first_pre_cut_trace_difference": first_pre_cut_trace_difference,
+            "first_persistent_difference": first_persistent_difference,
+            "format_replay_cross_check_error": format_replay_cross_check_error,
+            "reset_verification_probes": lambda: None,
+            "log": lambda _msg: None,
+            "as_int": int,
+            "fmt_u32": lambda v: "0x{:08X}".format(int(v)),
+            "to_py_bytes": bytes,
+            "_base_fault_type_code": lambda v: v,
+            "_I2C_WIRE_CODE_TO_FAULT_TYPE": {},
+            "_OTP_WIRE_CODES": (),
+            "_WRITE_FAULT_MODE": {"w": 0},
+            "backend": {"kind": "fast", "data": fake_flash},
+            "monitor": fake_monitor,
+            "bus": fake_bus,
+            "max_writes_cap": 1000,
+            "mram_torn_word": "half",
+            "include_erase_fault_points": True,
+            "success_marker_addr": 0,
+            "writeback_active": lambda: False,
+            "get_effective_criteria": lambda _ft: {},
+            "restore_phase1_baseline": lambda: None,
+            "capture_metadata_delta_snapshot": lambda: None,
+            "_fault_uses_rc_injection_return_hook": lambda _ft: False,
+            "reset_rc_injection_state": lambda enabled=False: None,
+            "reset_nvmc_for_sweep": lambda: None,
+            "_enable_replay_cross_check_live_trace": lambda: {"token": 1},
+            "_finish_replay_cross_check_live_trace": lambda _ctx: dict(state["live_trace"]),
+            "get_total_erases": lambda: 0,
+            "get_total_writes": lambda: 1 if state["injected"] else 0,
+            "arm_erase_fault": lambda *_a, **_kw: None,
+            "arm_fault": lambda *_a, **_kw: None,
+            "disarm_write_fault": lambda: None,
+            "disarm_erase_fault": lambda: None,
+            "disarm_fault": lambda: None,
+            "arm_vtor_watchpoint": lambda: None,
+            "disarm_vtor_watchpoint": lambda: None,
+            "phase1_wall_timeout": lambda default_s=4.0: default_s,
+            "phase1_max_iters": lambda default_s=4.0: 100,
+            "_copy_on_boot_vtor_settle_iters": lambda: 0,
+            "_last_phase1_setup_detail": None,
+            "run_until_done": fake_run_until_done,
+            "was_fault_injected": lambda: state["injected"],
+            "get_last_write_address": lambda: 0x00400000,
+            "_snapshot_mram_fault_uncorrectable_offsets": lambda: [],
+            "_snapshot_mram_fault_uncorrectable_addresses": lambda: [],
+            "evaluate_boot_outcome": fake_evaluate_boot_outcome,
+            "_attach_uncorrectable_read_signals": lambda *_a, **_kw: None,
+            "merge_stop_status_signals": lambda signals, prefix, st: signals.update(
+                {f"{prefix}_stop_reason": st.get("reason")}
+            ),
+            "_build_fault_result": fake_build_fault_result,
+        }
+    )
+
+    expected_state = PersistentState.from_bytes(flash_bytes, base_address=0x00400000)
+
+    # AT1a: Erase cross-check cut whose Phase 1 runs past 1s point budget before injection.
+    state.update(
+        {
+            "injected": False,
+            "advance_s": 1.25,
+            "p1_status": {
+                "reason": "wall_timeout(1.25s;point_budget)",
+                "point_budget_exceeded": True,
+            },
+            "live_trace": {"writes": [], "erases": []},
+        }
+    )
+    ns["_start_point_budget"](1.0)
+    try:
+        over_budget_row = ns["run_execute_fault"](
+            0,
+            fault_type="e",
+            replay_cross_check_expected=expected_state,
+            replay_cross_check_mode="computed_erase",
+            replay_cross_check_only=False,
+        )
+    finally:
+        ns["_clear_point_budget"]()
+
+    assert over_budget_row["point_budget_exceeded"] is True
+    assert over_budget_row["timeout"] is True
+    assert over_budget_row["boot_outcome"] == "timeout"
+    assert over_budget_row["fault_class"] == "incomplete"
+    assert over_budget_row.get("error_kind") != "trace_replay_cross_check_error"
+    assert over_budget_row.get("infrastructure_error") is not True
+    assert over_budget_row.get("skip_reason") is None
+    assert over_budget_row["trace_replay_cross_check"]["checked"] is False
+    assert over_budget_row["trace_replay_cross_check"]["skipped_reason"] == "point_budget_exceeded"
+
+    summary = summarize_runtime_sweep(
+        [over_budget_row], expected_fault_points=1, expected_control_points=0
+    )
+    assert summary["timeout_points"] == 1
+    assert summary["infrastructure_error_points"] == 0
+    assert summary["point_counts"]["trace_replay_cross_checks"] == {
+        "run": 0,
+        "passed": 0,
+        "failed": 0,
+    }
+
+    # AT1b: Write cross-check cut running via _run_replay_cross_check_live_cut over budget.
+    ns["_start_point_budget"](1.0)
+    try:
+        live_status = ns["_run_replay_cross_check_live_cut"](
+            0, "w", flash_bytes, (), "python"
+        )
+    finally:
+        ns["_clear_point_budget"]()
+    assert live_status["checked"] is False
+    assert live_status["skipped_reason"] == "point_budget_exceeded"
+    assert live_status.get("error_kind") != "live_cut_not_injected"
+
+    # AT2a: Real divergence within budget (fault injected, live trace differs) still fails closed.
+    state.update(
+        {
+            "injected": True,
+            "advance_s": 0.1,
+            "p1_status": {"reason": "fault_fired"},
+            "live_trace": {
+                "writes": [(1, 0x00, 0xDEADBEEF, 4)],
+                "erases": list(cal_erases),
+            },
+            "live_snapshot": flash_bytes,
+        }
+    )
+    fake_flash.FaultFlashSnapshot = flash_bytes
+    ns["_start_point_budget"](1.0)
+    try:
+        diverged_row = ns["run_execute_fault"](
+            0,
+            fault_type="w",
+            replay_cross_check_expected=expected_state,
+            replay_cross_check_mode="python",
+            replay_cross_check_only=False,
+        )
+    finally:
+        ns["_clear_point_budget"]()
+    assert diverged_row["infrastructure_error"] is True
+    assert diverged_row["error_kind"] == "trace_replay_cross_check_mismatch"
+    assert diverged_row.get("point_budget_exceeded") is not True
+    assert diverged_row["trace_replay_cross_check"]["checked"] is True
+    assert diverged_row["trace_replay_cross_check"]["matched"] is False
+    assert diverged_row["trace_replay_cross_check"]["error_kind"] == "interrupted_operation_diverged"
+
+    # AT2b: Non-budget missed injection within budget still reports trace_replay_cross_check_error.
+    state.update(
+        {
+            "injected": False,
+            "advance_s": 0.1,
+            "p1_status": {"reason": "vtor_captured"},
+            "live_trace": {"writes": [], "erases": []},
+        }
+    )
+    ns["_start_point_budget"](1.0)
+    try:
+        missed_row = ns["run_execute_fault"](
+            0,
+            fault_type="e",
+            replay_cross_check_expected=expected_state,
+            replay_cross_check_mode="computed_erase",
+            replay_cross_check_only=False,
+        )
+    finally:
+        ns["_clear_point_budget"]()
+    assert missed_row["infrastructure_error"] is True
+    assert missed_row["error_kind"] == "trace_replay_cross_check_error"
+    assert missed_row.get("point_budget_exceeded") is not True
+    assert missed_row["trace_replay_cross_check"]["checked"] is True
+    assert missed_row["trace_replay_cross_check"]["error_kind"] == "live_cut_not_injected"
+
+
