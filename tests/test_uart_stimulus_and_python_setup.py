@@ -1491,3 +1491,186 @@ def test_stimulus_completion_scoped_config_validation_fails_closed(tmp_path: Pat
         subdir.mkdir()
         with pytest.raises(ProfileError):
             load_profile(_write_basic_profile(subdir, extra))
+
+
+def test_stimulus_completion_pre_reset_sub_boot_exempt_from_require_exchanges() -> None:
+    """Item 175 AT1-AT3: pre-reset sub-boot inside a passing repeat cycle passes require_exchanges while real failures still fail."""
+    inv_cfg = {
+        "stimulus_completion": {
+            "only_on_success_boots": True,
+            "scopes": {
+                "faulted_repeat_cycles": {
+                    "require_stimulus_present": True,
+                    "require_exchanges": ["confirm_exchange"],
+                }
+            },
+        }
+    }
+
+    boot0_hard_fault = _incomplete_status(0, 1)
+    boot0_hard_fault["boot_index"] = 0
+
+    boot1_pre_reset = {
+        "boot_index": 1,
+        "has_stimulus": True,
+        "expected": 2,
+        "delivered": 1,
+        "completed": 1,
+        "pending": 0,
+        "rejected": 0,
+        "timed_out": 0,
+        "cancelled": 0,
+        "intentionally_cancelled": 1,
+        "producer_failed": 0,
+        "skipped": 0,
+        "all_completed": True,
+        "failed": False,
+        "errors": [],
+        "exchanges": [
+            {"label": "confirm_exchange", "status": "reset_cancelled"},
+        ],
+        "sessions": [],
+    }
+
+    boot2_post_reset = _complete_status(1)
+    boot2_post_reset["boot_index"] = 2
+    boot2_post_reset["exchanges"] = [
+        {"label": "confirm_exchange", "status": "completed"},
+    ]
+
+    def _agg(by_boot: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+        return {
+            "scope": "all",
+            "has_stimulus": True,
+            "expected": 4,
+            "delivered": 2,
+            "completed": 2,
+            "pending": 1,
+            "rejected": 0,
+            "timed_out": 0,
+            "cancelled": 0,
+            "intentionally_cancelled": 1,
+            "producer_failed": 0,
+            "skipped": 0,
+            "all_completed": False,
+            "failed": True,
+            "errors": [{"id": 1, "kind": "undelivered", "boot_index": 0}],
+            "exchanges": [],
+            "sessions": [],
+            "by_boot": by_boot,
+        }
+
+    cycles_ok = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "boot_slot": "exec",
+            "stimulus_status": boot0_hard_fault,
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "stimulus_status": boot2_post_reset,
+        },
+    ]
+    res = _make_fault_result(42, is_control=False, boot_outcome="success")
+
+    # AT1: Recovered reset-triggering repeat cycle passes require_exchanges
+    # even though boot 1 delivered a trigger frame (completed == 1) and
+    # intentionally cancelled confirm_exchange before resetting to boot 2.
+    check_stimulus_completion(
+        res,
+        result_dict={
+            "boot_cycles": cycles_ok,
+            "stimulus_status": _agg(
+                {
+                    "0": boot0_hard_fault,
+                    "1": boot1_pre_reset,
+                    "2": boot2_post_reset,
+                }
+            ),
+        },
+        boot_cycles=cycles_ok,
+        invariant_config=inv_cfg,
+    )
+
+    # Variant: pre-reset sub-boot 1 delivered only a trigger frame
+    # (intentionally_cancelled == 0, exchanges == []) before boot 2 completed
+    # confirm_exchange -> still passes as preceding sub-boot of checked cycle 1.
+    boot1_trigger_only = _complete_status(1)
+    boot1_trigger_only["boot_index"] = 1
+    boot1_trigger_only["exchanges"] = []
+    check_stimulus_completion(
+        res,
+        result_dict={
+            "boot_cycles": cycles_ok,
+            "stimulus_status": _agg(
+                {
+                    "0": boot0_hard_fault,
+                    "1": boot1_trigger_only,
+                    "2": boot2_post_reset,
+                }
+            ),
+        },
+        boot_cycles=cycles_ok,
+        invariant_config=inv_cfg,
+    )
+
+    # AT2: Pre-reset sub-boot with an actual failure (rejected == 1) still fails.
+    boot1_rejected = dict(boot1_pre_reset)
+    boot1_rejected["rejected"] = 1
+    boot1_rejected["failed"] = True
+    boot1_rejected["all_completed"] = False
+    with pytest.raises(InvariantViolation) as rej_exc:
+        check_stimulus_completion(
+            res,
+            result_dict={
+                "boot_cycles": cycles_ok,
+                "stimulus_status": _agg(
+                    {
+                        "0": boot0_hard_fault,
+                        "1": boot1_rejected,
+                        "2": boot2_post_reset,
+                    }
+                ),
+            },
+            boot_cycles=cycles_ok,
+            invariant_config=inv_cfg,
+        )
+    assert rej_exc.value.invariant_name == "stimulus_completion"
+    assert rej_exc.value.details["reason"] == "response_rejected"
+    assert rej_exc.value.details["boot_index"] == 1
+
+    # AT3: Post-reset boot 2 missing confirm_exchange still fails on cycle 1.
+    boot2_missing_confirm = _complete_status(1)
+    boot2_missing_confirm["boot_index"] = 2
+    boot2_missing_confirm["exchanges"] = []
+    cycles_missing_confirm = [
+        cycles_ok[0],
+        {
+            "cycle": 1,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "stimulus_status": boot2_missing_confirm,
+        },
+    ]
+    with pytest.raises(InvariantViolation) as miss_exc:
+        check_stimulus_completion(
+            res,
+            result_dict={
+                "boot_cycles": cycles_missing_confirm,
+                "stimulus_status": _agg(
+                    {
+                        "0": boot0_hard_fault,
+                        "1": boot1_pre_reset,
+                        "2": boot2_missing_confirm,
+                    }
+                ),
+            },
+            boot_cycles=cycles_missing_confirm,
+            invariant_config=inv_cfg,
+        )
+    assert miss_exc.value.invariant_name == "stimulus_completion"
+    assert miss_exc.value.details["reason"] == "missing_required_exchange"
+    assert miss_exc.value.details["cycle"] == 1
