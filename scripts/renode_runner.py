@@ -431,6 +431,32 @@ def parse_sweep_deadline_reserve_seconds(
     return value
 
 
+def validate_sweep_deadline_budget(
+    deadline_s: Optional[float],
+    reserve_s: float,
+) -> None:
+    """Reject a sweep deadline reserve that is greater than or equal to the deadline."""
+    if deadline_s is None:
+        return
+    if not math.isfinite(deadline_s) or deadline_s <= 0:
+        raise ValueError(
+            "--sweep-deadline-s ({}) must be a finite positive number".format(
+                deadline_s
+            )
+        )
+    if not math.isfinite(reserve_s) or reserve_s < 0:
+        raise ValueError(
+            "--sweep-deadline-reserve-s ({}) must be a finite non-negative number".format(
+                reserve_s
+            )
+        )
+    if reserve_s >= deadline_s:
+        raise ValueError(
+            "--sweep-deadline-reserve-s ({:g}s) must be less than "
+            "--sweep-deadline-s ({:g}s)".format(reserve_s, deadline_s)
+        )
+
+
 def remaining_deadline_seconds(
     deadline_monotonic: Optional[float],
     *,

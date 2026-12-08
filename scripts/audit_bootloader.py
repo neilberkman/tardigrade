@@ -1754,6 +1754,26 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         or args.sweep_deadline_reserve_s < 0
     ):
         parser.error("--sweep-deadline-reserve-s must be a finite non-negative number")
+    from renode_runner import (
+        parse_sweep_deadline_reserve_seconds,
+        parse_sweep_deadline_seconds,
+        validate_sweep_deadline_budget,
+    )
+
+    try:
+        effective_deadline_s = (
+            float(args.sweep_deadline_s)
+            if args.sweep_deadline_s is not None
+            else parse_sweep_deadline_seconds()
+        )
+        effective_reserve_s = (
+            float(args.sweep_deadline_reserve_s)
+            if args.sweep_deadline_reserve_s is not None
+            else parse_sweep_deadline_reserve_seconds()
+        )
+        validate_sweep_deadline_budget(effective_deadline_s, effective_reserve_s)
+    except (RuntimeError, ValueError) as exc:
+        parser.error(str(exc))
     if not math.isfinite(args.progress_stall_timeout_s):
         parser.error("--progress-stall-timeout-s must be a finite number")
     if args.target_revision is not None and not args.target_revision.strip():
@@ -4712,6 +4732,7 @@ def _main_single() -> int:
         from renode_runner import (
             parse_sweep_deadline_reserve_seconds,
             parse_sweep_deadline_seconds,
+            validate_sweep_deadline_budget,
         )
 
         effective_sweep_deadline_s = (
@@ -4723,6 +4744,9 @@ def _main_single() -> int:
             float(args.sweep_deadline_reserve_s)
             if getattr(args, "sweep_deadline_reserve_s", None) is not None
             else parse_sweep_deadline_reserve_seconds()
+        )
+        validate_sweep_deadline_budget(
+            effective_sweep_deadline_s, effective_sweep_deadline_reserve_s
         )
         sweep_deadline_kwargs: Dict[str, Any] = {}
         if effective_sweep_deadline_s is not None:
