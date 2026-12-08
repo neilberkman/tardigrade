@@ -22269,6 +22269,16 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
             )
         )
     )
+    _recovery_skipped_reason = (
+        p2_status.get('recovery_skipped_reason')
+        if isinstance(p2_status, dict)
+        else None
+    )
+    if not _recovery_skipped_reason and isinstance(extra_fields, dict):
+        _recovery_skipped_reason = extra_fields.get('recovery_skipped_reason')
+    if _recovery_skipped_reason:
+        result['recovery_skipped_reason'] = str(_recovery_skipped_reason)
+        signals['recovery_skipped_reason'] = str(_recovery_skipped_reason)
     if _pb_any_exceeded:
         _pb_cfg_s = globals().get('point_budget_s')
         _pb_el_fn = globals().get('_point_budget_elapsed_s')
@@ -24030,6 +24040,7 @@ def run_execute_fault(
     )
     if _p1_budget_exceeded and isinstance(phase1_status, dict):
         phase1_status['point_budget_exceeded'] = True
+        phase1_status['recovery_skipped_reason'] = 'point_budget_exceeded'
         if not str(phase1_status.get('reason') or '').startswith('wall_timeout('):
             _pb_rsn_p1 = globals().get('_point_budget_timeout_reason')
             phase1_status['reason'] = (
@@ -24190,116 +24201,134 @@ def run_execute_fault(
             replay_cross_check_status = check_status
 
         if phase1_stopped_on_fault and is_power_loss_fault:
-            # Power-loss class: simulate a cold reset and recovery boot.
-            if success_marker_addr != 0:
-                flash_base_addr, _ = flash_geometry()
-                def read_u32_from_snapshot(bus_addr):
-                    offset = bus_addr - flash_base_addr
-                    if 0 <= offset <= len(saved_flash) - 4:
-                        return struct.unpack_from('<I', bytes(saved_flash), offset)[0]
-                    return 0xDEAD
-                pri_end = slot_exec_base + slot_exec_size
-                sec_end = slot_staging_base + slot_staging_size
-                pri_magic = [read_u32_from_snapshot(pri_end - 16 + i*4) for i in range(4)]
-                pri_done  = read_u32_from_snapshot(pri_end - 32)
-                pri_ok    = read_u32_from_snapshot(pri_end - 24)
-                sec_magic = [read_u32_from_snapshot(sec_end - 16 + i*4) for i in range(4)]
-                sec_done  = read_u32_from_snapshot(sec_end - 32)
-                sec_ok    = read_u32_from_snapshot(sec_end - 24)
-                debug_trailer = {
-                    'pri_magic': [fmt_u32(m) for m in pri_magic],
-                    'pri_copy_done': fmt_u32(pri_done),
-                    'pri_image_ok': fmt_u32(pri_ok),
-                    'sec_magic': [fmt_u32(m) for m in sec_magic],
-                    'sec_copy_done': fmt_u32(sec_done),
-                    'sec_image_ok': fmt_u32(sec_ok),
-                }
-
-            phase2_t0 = _time.time()
-            _begin_tree_fn = globals().get('_begin_boot_tree')
-            if callable(_begin_tree_fn):
-                _begin_tree_fn()
-            if callable(_start_ctx_fn):
-                _exec_boot_ctx = _start_ctx_fn(
-                    started_t=phase2_t0,
-                    pre_boot_fault_generation_s=float(phase1_ms) / 1000.0,
-                )
-            _set_role_fn = globals().get('_set_boot_role')
-            if callable(_set_role_fn):
-                _exec_cut = {
-                    'cut': 1,
-                    'fault_at': int(fault_at),
-                    'fault_code': str(fault_type),
-                    'address': int(fault_address),
-                }
-                if fault_pc > 0:
-                    _exec_cut['pc'] = fmt_u32(fault_pc)
-                if fault_call_context:
-                    _exec_cut['call_context'] = fault_call_context
-                _set_role_fn(
-                    phase='recovery',
-                    generation=1,
-                    source='live_injection',
-                    preceding_cut=_exec_cut,
-                    preceding_cuts=[_exec_cut],
-                    reset_kind='power_loss',
-                    cycle=0,
-                )
-            globals()['_pending_recovery_uncorrectable_offsets'] = list(fault_uncorrectable_offsets)
-            restore_flash_and_boot(saved_flash)
-            if fault_uncorrectable_offsets:
-                _restore_mram_uncorrectable_offsets(fault_uncorrectable_offsets)
-            # Probe only after the exact persisted snapshot has been
-            # installed. This matters for writeback durability, where the
-            # snapshot may have had volatile writes stripped above.
-            fault_semantic_state = collect_semantic_state({
-                'cycle': 0,
-                'boot_outcome': 'power_loss_boundary',
-                'boot_slot': None,
-                'fault_injected': bool(fault_injected),
-                'stage': 'fault_snapshot',
-            })
-            if _hash_bypass_active:
-                apply_hash_bypass()
-            reset_nvmc_for_recovery()
-            if fault_uncorrectable_offsets:
-                _restore_mram_uncorrectable_offsets(fault_uncorrectable_offsets)
-                _clear_mram_uncorrectable_read_log()
-
-            log('fp={} phase2_step'.format(fault_at))
-            arm_vtor_watchpoint()
-            phase2_run_started = _time.time()
-            if callable(_load_end_fn) and _exec_boot_ctx is not None:
-                _load_end_fn(_exec_boot_ctx, ended_t=phase2_run_started)
-            phase2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
-                cpu_ref,
-                label='fp{}_p2'.format(fault_at),
-                expect_writes=False,
-                zero_writes_is_brick=False,
-                wall_timeout=phase2_wall_timeout_s,
-                stop_on_fault=False,
-                time_slice=phase2_time_slice,
-                reset_already_observed=True,
-                effective_criteria=eff_criteria,
-                fault_injected=fault_injected,
+            _p2_pb_already_exceeded = bool(
+                callable(globals().get('_point_budget_is_exceeded'))
+                and globals()['_point_budget_is_exceeded']()
             )
-            if callable(_run_end_fn) and _exec_boot_ctx is not None:
-                _run_end_fn(_exec_boot_ctx)
-            if isinstance(phase2_status, dict):
-                _phase2_breakdown = phase2_status.setdefault(
-                    'wall_time_breakdown', {}
-                )
-                _phase2_breakdown['boot_setup_s'] = round(
-                    max(0.0, phase2_run_started - phase2_t0), 6
-                )
-                if isinstance(_last_recovery_setup_detail, dict):
-                    _phase2_breakdown['boot_setup_detail'] = dict(
-                        _last_recovery_setup_detail
+            if _p2_pb_already_exceeded:
+                _pb_rsn_p2 = globals().get('_point_budget_timeout_reason')
+                phase2_status = {
+                    'reason': (
+                        _pb_rsn_p2()
+                        if callable(_pb_rsn_p2)
+                        else 'wall_timeout(0.0s;point_budget)'
+                    ),
+                    'point_budget_exceeded': True,
+                    'recovery_skipped_reason': 'point_budget_exceeded',
+                    'iters': 0,
+                }
+                recovery_writes = 0
+            else:
+                # Power-loss class: simulate a cold reset and recovery boot.
+                if success_marker_addr != 0:
+                    flash_base_addr, _ = flash_geometry()
+                    def read_u32_from_snapshot(bus_addr):
+                        offset = bus_addr - flash_base_addr
+                        if 0 <= offset <= len(saved_flash) - 4:
+                            return struct.unpack_from('<I', bytes(saved_flash), offset)[0]
+                        return 0xDEAD
+                    pri_end = slot_exec_base + slot_exec_size
+                    sec_end = slot_staging_base + slot_staging_size
+                    pri_magic = [read_u32_from_snapshot(pri_end - 16 + i*4) for i in range(4)]
+                    pri_done  = read_u32_from_snapshot(pri_end - 32)
+                    pri_ok    = read_u32_from_snapshot(pri_end - 24)
+                    sec_magic = [read_u32_from_snapshot(sec_end - 16 + i*4) for i in range(4)]
+                    sec_done  = read_u32_from_snapshot(sec_end - 32)
+                    sec_ok    = read_u32_from_snapshot(sec_end - 24)
+                    debug_trailer = {
+                        'pri_magic': [fmt_u32(m) for m in pri_magic],
+                        'pri_copy_done': fmt_u32(pri_done),
+                        'pri_image_ok': fmt_u32(pri_ok),
+                        'sec_magic': [fmt_u32(m) for m in sec_magic],
+                        'sec_copy_done': fmt_u32(sec_done),
+                        'sec_image_ok': fmt_u32(sec_ok),
+                    }
+
+                phase2_t0 = _time.time()
+                _begin_tree_fn = globals().get('_begin_boot_tree')
+                if callable(_begin_tree_fn):
+                    _begin_tree_fn()
+                if callable(_start_ctx_fn):
+                    _exec_boot_ctx = _start_ctx_fn(
+                        started_t=phase2_t0,
+                        pre_boot_fault_generation_s=float(phase1_ms) / 1000.0,
                     )
-            disarm_vtor_watchpoint()
-            recovery_writes = get_total_writes()
-            phase2_ms = int((_time.time() - phase2_t0) * 1000)
-            log('fp={} phase2_done rec_writes={}'.format(fault_at, recovery_writes))
+                _set_role_fn = globals().get('_set_boot_role')
+                if callable(_set_role_fn):
+                    _exec_cut = {
+                        'cut': 1,
+                        'fault_at': int(fault_at),
+                        'fault_code': str(fault_type),
+                        'address': int(fault_address),
+                    }
+                    if fault_pc > 0:
+                        _exec_cut['pc'] = fmt_u32(fault_pc)
+                    if fault_call_context:
+                        _exec_cut['call_context'] = fault_call_context
+                    _set_role_fn(
+                        phase='recovery',
+                        generation=1,
+                        source='live_injection',
+                        preceding_cut=_exec_cut,
+                        preceding_cuts=[_exec_cut],
+                        reset_kind='power_loss',
+                        cycle=0,
+                    )
+                globals()['_pending_recovery_uncorrectable_offsets'] = list(fault_uncorrectable_offsets)
+                restore_flash_and_boot(saved_flash)
+                if fault_uncorrectable_offsets:
+                    _restore_mram_uncorrectable_offsets(fault_uncorrectable_offsets)
+                # Probe only after the exact persisted snapshot has been
+                # installed. This matters for writeback durability, where the
+                # snapshot may have had volatile writes stripped above.
+                fault_semantic_state = collect_semantic_state({
+                    'cycle': 0,
+                    'boot_outcome': 'power_loss_boundary',
+                    'boot_slot': None,
+                    'fault_injected': bool(fault_injected),
+                    'stage': 'fault_snapshot',
+                })
+                if _hash_bypass_active:
+                    apply_hash_bypass()
+                reset_nvmc_for_recovery()
+                if fault_uncorrectable_offsets:
+                    _restore_mram_uncorrectable_offsets(fault_uncorrectable_offsets)
+                    _clear_mram_uncorrectable_read_log()
+
+                log('fp={} phase2_step'.format(fault_at))
+                arm_vtor_watchpoint()
+                phase2_run_started = _time.time()
+                if callable(_load_end_fn) and _exec_boot_ctx is not None:
+                    _load_end_fn(_exec_boot_ctx, ended_t=phase2_run_started)
+                phase2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
+                    cpu_ref,
+                    label='fp{}_p2'.format(fault_at),
+                    expect_writes=False,
+                    zero_writes_is_brick=False,
+                    wall_timeout=phase2_wall_timeout_s,
+                    stop_on_fault=False,
+                    time_slice=phase2_time_slice,
+                    reset_already_observed=True,
+                    effective_criteria=eff_criteria,
+                    fault_injected=fault_injected,
+                )
+                if callable(_run_end_fn) and _exec_boot_ctx is not None:
+                    _run_end_fn(_exec_boot_ctx)
+                if isinstance(phase2_status, dict):
+                    _phase2_breakdown = phase2_status.setdefault(
+                        'wall_time_breakdown', {}
+                    )
+                    _phase2_breakdown['boot_setup_s'] = round(
+                        max(0.0, phase2_run_started - phase2_t0), 6
+                    )
+                    if isinstance(_last_recovery_setup_detail, dict):
+                        _phase2_breakdown['boot_setup_detail'] = dict(
+                            _last_recovery_setup_detail
+                        )
+                disarm_vtor_watchpoint()
+                recovery_writes = get_total_writes()
+                phase2_ms = int((_time.time() - phase2_t0) * 1000)
+                log('fp={} phase2_done rec_writes={}'.format(fault_at, recovery_writes))
         elif phase1_stopped_on_fault and is_non_power_write_fault:
             # Legacy fallback: if a non-power-loss fault still halted phase 1,
             # restore the faulted state and continue the interrupted boot.
@@ -24518,6 +24547,15 @@ def run_execute_fault(
 
     # Build extra fields specific to run_execute_fault.
     extras = {}
+    if _p1_budget_exceeded:
+        extras['recovery_skipped_reason'] = 'point_budget_exceeded'
+    elif (
+        isinstance(phase2_status, dict)
+        and phase2_status.get('recovery_skipped_reason')
+    ):
+        extras['recovery_skipped_reason'] = str(
+            phase2_status['recovery_skipped_reason']
+        )
     if not fault_injected and int(fault_at) >= 0 and not _p1_budget_exceeded:
         extras['skip_reason'] = 'fault_index_beyond_total'
     if fault_injected:
@@ -28611,6 +28649,7 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
                 else 'wall_timeout(0.0s;point_budget)'
             ),
             'point_budget_exceeded': True,
+            'recovery_skipped_reason': 'point_budget_exceeded',
             'iters': 0,
         }
         recovery_writes = 0
@@ -29163,6 +29202,7 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
                 else 'wall_timeout(0.0s;point_budget)'
             ),
             'point_budget_exceeded': True,
+            'recovery_skipped_reason': 'point_budget_exceeded',
             'iters': 0,
         }
         recovery_writes = 0
