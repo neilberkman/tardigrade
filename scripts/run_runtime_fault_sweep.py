@@ -3524,6 +3524,18 @@ def _set_next_reset_kind(kind):
     _next_reset_kind = str(kind or 'power_loss')
 
 
+def _phase1_initial_reset_kind():
+    """Return the reset kind that initiates Phase 1 for the active profile."""
+    if globals().get('update_sequence_enabled', False):
+        fault_phase = globals().get('update_sequence_fault_phase')
+        if isinstance(fault_phase, dict):
+            configured = str(fault_phase.get('reset_kind') or '').strip()
+            if configured:
+                return configured
+        return 'warm'
+    return 'power_on'
+
+
 def _reset_trial_boot_history(initial_next_kind='power_on'):
     global _trial_boot_reset_kinds, _next_reset_kind, _current_boot_reset_kind
     global _reset_domain_boot_count_seen
@@ -12660,6 +12672,12 @@ def restore_phase1_baseline():
         if callable(_begin_tree_fn):
             _begin_tree_fn()
         _apply_phase_context(update_sequence_fault_phase)
+        _p1_reset_kind_fn = globals().get('_phase1_initial_reset_kind')
+        _p1_reset_kind = (
+            _p1_reset_kind_fn()
+            if callable(_p1_reset_kind_fn)
+            else 'warm'
+        )
         if callable(_set_role_fn):
             _set_role_fn(
                 phase='first_operation',
@@ -12667,12 +12685,12 @@ def restore_phase1_baseline():
                 source='live_injection',
                 preceding_cut=None,
                 preceding_cuts=(),
-                reset_kind='warm',
+                reset_kind=_p1_reset_kind,
                 cycle=0,
             )
         _reset_hist_fn = globals().get('_reset_trial_boot_history')
         if callable(_reset_hist_fn):
-            _reset_hist_fn('warm')
+            _reset_hist_fn(_p1_reset_kind)
         restore_flash_and_boot(_cached_update_sequence_fault_flash)
         _apply_update_phase_pre_boot(update_sequence_fault_phase)
         if _hash_bypass_active:
@@ -22715,6 +22733,9 @@ def _run_replay_cross_check_live_cut(
         ),
     )
     previous_reconstruction_status = _writeback_snapshot_reconstruction_status
+    saved_trial_reset_kinds = list(globals().get('_trial_boot_reset_kinds') or ())
+    saved_current_reset_kind = globals().get('_current_boot_reset_kind')
+    saved_next_reset_kind = globals().get('_next_reset_kind')
     started = _time.time()
     try:
         check_result = run_execute_fault(
@@ -22745,6 +22766,15 @@ def _run_replay_cross_check_live_cut(
         }
     finally:
         _writeback_snapshot_reconstruction_status = previous_reconstruction_status
+        globals()['_trial_boot_reset_kinds'] = saved_trial_reset_kinds
+        globals()['_current_boot_reset_kind'] = saved_current_reset_kind
+        globals()['_next_reset_kind'] = saved_next_reset_kind
+        _dom = globals().get('power_domain')
+        if _dom is not None:
+            try:
+                globals()['_reset_domain_boot_count_seen'] = int(_dom.BootCount)
+            except Exception:
+                pass
         # The live Phase 1 is evidence for this check only. Do not let its
         # function-call observations leak into the replayed point's recovery
         # verdict.
@@ -28345,20 +28375,26 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
     # No machine Reset needed — reload_images_cached() overwrites full flash,
     # and trace replay is pure memory writes (no CPU execution).
     t_reload = _time.time()
-    _reset_hist_fn = globals().get('_reset_trial_boot_history')
-    if callable(_reset_hist_fn):
-        _reset_hist_fn('power_on')
-    globals()['_trial_boot_reset_kinds'] = ['power_on']
-    globals()['_current_boot_reset_kind'] = 'power_on'
-    globals()['_next_reset_kind'] = 'warm' if is_non_power_write_fault else 'power_loss'
+    reload_images_cached()
+    if _hash_bypass_active:
+        apply_hash_bypass()
+    _p1_reset_kind_fn = globals().get('_phase1_initial_reset_kind')
+    _p1_reset_kind = (
+        _p1_reset_kind_fn()
+        if callable(_p1_reset_kind_fn)
+        else ('warm' if globals().get('update_sequence_enabled', False) else 'power_on')
+    )
     if globals().get('power_domain') is not None:
         try:
             power_domain.StartTrial()
         except Exception:
             pass
-    reload_images_cached()
-    if _hash_bypass_active:
-        apply_hash_bypass()
+    _reset_hist_fn = globals().get('_reset_trial_boot_history')
+    if callable(_reset_hist_fn):
+        _reset_hist_fn(_p1_reset_kind)
+    globals()['_trial_boot_reset_kinds'] = [_p1_reset_kind]
+    globals()['_current_boot_reset_kind'] = _p1_reset_kind
+    globals()['_next_reset_kind'] = 'warm' if is_non_power_write_fault else 'power_loss'
     reload_ms = int((_time.time() - t_reload) * 1000)
 
     # Capture metadata delta snapshot from clean baseline.
@@ -28686,17 +28722,6 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
     # Phase 1: reconstruct flash state from the clean trace.
     # No machine Reset needed — reload_images_cached() overwrites full flash.
     t_reload = _time.time()
-    _reset_hist_fn = globals().get('_reset_trial_boot_history')
-    if callable(_reset_hist_fn):
-        _reset_hist_fn('power_on')
-    globals()['_trial_boot_reset_kinds'] = ['power_on']
-    globals()['_current_boot_reset_kind'] = 'power_on'
-    globals()['_next_reset_kind'] = 'warm' if is_non_power_write_fault else 'power_loss'
-    if globals().get('power_domain') is not None:
-        try:
-            power_domain.StartTrial()
-        except Exception:
-            pass
     reload_images_cached()
     if (
         backend.get('kind') == 'mram'
@@ -28705,6 +28730,23 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
         _restore_tracking_base_for_replay()
     if _hash_bypass_active:
         apply_hash_bypass()
+    _p1_reset_kind_fn = globals().get('_phase1_initial_reset_kind')
+    _p1_reset_kind = (
+        _p1_reset_kind_fn()
+        if callable(_p1_reset_kind_fn)
+        else ('warm' if globals().get('update_sequence_enabled', False) else 'power_on')
+    )
+    if globals().get('power_domain') is not None:
+        try:
+            power_domain.StartTrial()
+        except Exception:
+            pass
+    _reset_hist_fn = globals().get('_reset_trial_boot_history')
+    if callable(_reset_hist_fn):
+        _reset_hist_fn(_p1_reset_kind)
+    globals()['_trial_boot_reset_kinds'] = [_p1_reset_kind]
+    globals()['_current_boot_reset_kind'] = _p1_reset_kind
+    globals()['_next_reset_kind'] = 'warm' if is_non_power_write_fault else 'power_loss'
     reload_ms = int((_time.time() - t_reload) * 1000)
 
     # Capture metadata delta snapshot from clean baseline.
@@ -30805,10 +30847,16 @@ def _capture_pre_first_read_snapshot(variant_key, sample_state, chain, generatio
         if callable(_begin_tree_fn):
             _begin_tree_fn()
         _gen_int = max(1, int(generation))
-        globals()['_trial_boot_reset_kinds'] = ['power_on'] + (
+        _p1_reset_kind_fn = globals().get('_phase1_initial_reset_kind')
+        _p1_reset_kind = (
+            _p1_reset_kind_fn()
+            if callable(_p1_reset_kind_fn)
+            else ('warm' if globals().get('update_sequence_enabled', False) else 'power_on')
+        )
+        globals()['_trial_boot_reset_kinds'] = [_p1_reset_kind] + (
             ['power_loss'] * max(0, _gen_int - 1)
         )
-        globals()['_current_boot_reset_kind'] = 'power_loss' if _gen_int > 1 else 'power_on'
+        globals()['_current_boot_reset_kind'] = 'power_loss' if _gen_int > 1 else _p1_reset_kind
         globals()['_next_reset_kind'] = 'power_loss'
         if globals().get('power_domain') is not None:
             try:
@@ -31529,10 +31577,16 @@ def _state_search_boot_state(
     snapshot_copy_s = max(0.0, _time.time() - snapshot_copy_started)
     setup_started = _time.time()
     _gen_int = max(1, int(generation))
-    globals()['_trial_boot_reset_kinds'] = ['power_on'] + (
+    _p1_reset_kind_fn = globals().get('_phase1_initial_reset_kind')
+    _p1_reset_kind = (
+        _p1_reset_kind_fn()
+        if callable(_p1_reset_kind_fn)
+        else ('warm' if globals().get('update_sequence_enabled', False) else 'power_on')
+    )
+    globals()['_trial_boot_reset_kinds'] = [_p1_reset_kind] + (
         ['power_loss'] * max(0, _gen_int - 1)
     )
-    globals()['_current_boot_reset_kind'] = 'power_loss' if _gen_int > 1 else 'power_on'
+    globals()['_current_boot_reset_kind'] = 'power_loss' if _gen_int > 1 else _p1_reset_kind
     globals()['_next_reset_kind'] = 'power_loss'
     if globals().get('power_domain') is not None:
         try:
