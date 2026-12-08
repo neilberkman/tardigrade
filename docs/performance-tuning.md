@@ -104,21 +104,25 @@ Both ordinary sweeps and recovery state searches scale across CPU cores via
 
 ```yaml
 fault_sweep:
-  workers: 4 # optional default for ordinary sweeps
+  workers: auto # or an explicit integer 1-64 for ordinary sweeps
   phase2_fault:
     enabled: true
     state_search:
       enabled: true
-      workers: 4 # default worker count for recovery state search
+      workers: auto # memory-aware default, or an explicit integer 1-64
 ```
 
 CLI precedence:
 
-- Omitting `--workers` (or passing `--workers profile` or `--workers auto`)
-  defers to `state_search.workers` (for state searches) or `fault_sweep.workers`
-  (for ordinary sweeps), defaulting to `1`.
+- Omitting `--workers` (or passing `--workers profile`) defers to
+  `state_search.workers` (for state searches) or `fault_sweep.workers` (for
+  ordinary sweeps), defaulting to `1`.
+- Passing `--workers auto` (or configuring `workers: auto` in the profile)
+  enables memory-aware worker sizing after calibration (see
+  [Memory per worker and `workers: auto`](#memory-per-worker-and-workers-auto)).
 - Passing an explicit integer `--workers N` overrides the profile (including
-  `--workers 1` to force serial execution).
+  `--workers 1` to force serial execution). Explicit integers are always kept as
+  requested, with a stderr warning if the projected memory exceeds the limit.
 - For `state_search`, one authoritative host coordinator dispatches frontier
   states across `N` persistent Renode workers (reusing the calibration/control
   session as Worker 0) and commits outcomes strictly in canonical serial order.
@@ -140,6 +144,86 @@ python3 scripts/self_test.py --quick --jobs 2
 
 Each profile runs in its own isolated temporary work directory and reports its
 results deterministically.
+
+---
+
+## Memory per worker and `workers: auto`
+
+### Per-worker memory cost
+
+Each parallel worker runs its own Renode emulator process. For a typical
+mid-size firmware image with a few persistent regions, one worker's process tree
+peaks at roughly **1.9–2.2 GiB** of resident memory (`RSS`). Running `N`
+simultaneous workers multiplies that footprint by roughly `N`, so a 2-worker
+search needs ~4 GiB+ and can hit reclaim stalls or OOM kills inside a 4 GiB
+container.
+
+### Memory-aware `workers: auto`
+
+To size concurrency safely on memory-limited containers and CI runners without
+hard-coding runner sizes per profile, set `state_search.workers: auto` (or
+`fault_sweep.workers: auto`) or pass `--workers auto`:
+
+```yaml
+fault_sweep:
+  phase2_fault:
+    enabled: true
+    state_search:
+      enabled: true
+      workers: auto
+```
+
+After calibration finishes, Tardigrade sizes workers automatically:
+
+1. **Measures one worker's peak during calibration** — Samples the calibration
+   emulator's process-tree peak RSS and stores it in `calibration.peak_rss_bytes`
+   (and preserves it across `--reuse-calibration` cache hits).
+2. **Reads the active memory limit** — Reads cgroup v2 `memory.max` when
+   bounded, falling back to currently available host memory when `memory.max` is
+   `max` or outside cgroup v2.
+3. **Applies a 0.85 headroom cap** — Runs
+   `min(requested or CPU-based count, floor(limit * 0.85 / per-worker peak))`
+   workers, never fewer than `1`.
+4. **Logs a warning when capped** — Whenever the memory cap lowers the worker
+   count, Tardigrade logs a warning to stderr naming both worker counts, the
+   memory limit, the headroom (`85%`), and the calibrated per-worker peak.
+5. **Keeps explicit integer counts** — Setting an explicit integer (`workers: 3`
+   or `--workers 3`) always runs that many workers. When `N * per-worker peak`
+   is projected to exceed the memory limit (or the 85% headroom budget),
+   Tardigrade logs a warning with the projection rather than silently lowering
+   your count.
+
+### OOM-kill reporting
+
+If a worker exits with `SIGKILL` (`-9` or `137`) while cgroup v2
+`memory.events` `oom_kill` increments, Tardigrade classifies the failure as an
+infrastructure error (`error_kind: "worker_oom_kill"`, `oom_kill_points` /
+`campaign_integrity.oom_kills`, `security_aggregate.status: "INCONCLUSIVE"`)
+whose diagnostic and verdict explicitly name the OOM kill and the active worker
+count — never as a security finding or an unclassified crash. A `SIGKILL`
+without a matching `oom_kill` increment retains the standard `runner_error` /
+`worker_crash` classification.
+
+### Reading memory fields in audit reports
+
+Every search and sweep report records sampled peak memory under top-level
+`memory`, `summary.runtime_sweep.memory`, and (for state searches)
+`summary.runtime_sweep.recovery_state_search.memory`:
+
+| Report field | Meaning |
+|---|---|
+| `memory.run_peak_rss_bytes` | Peak resident set size (bytes) sampled across the whole run's process tree (host coordinator plus all active workers). |
+| `memory.worker_peak_rss_bytes` | Map of worker ID (`"0"`, `"1"`, ...) to each worker process tree's peak RSS in bytes. |
+| `memory.max_worker_peak_rss_bytes` | Highest single-worker peak RSS across all workers in the run. |
+| `memory.calibration_peak_rss_bytes` / `calibration.peak_rss_bytes` | Peak RSS measured for one worker during calibration (used by `workers: auto`). |
+| `memory.cgroup_memory_peak_bytes` | Value read from cgroup v2 `memory.peak` in bytes when readable, otherwise `null`. |
+| `memory.memory_limit_bytes` / `memory.memory_limit_source` | Active memory limit (`cgroup_memory_max`, `host_available`, or `unavailable`). |
+| `execution.worker_sizing` | Full sizing record: `mode` (`auto` or `explicit`), `base_workers`, `effective_workers`, `headroom` (`0.85`), `memory_cap_workers`, `capped_by_memory`, `projected_peak_bytes`, `projected_overrun`, and any `warning`. |
+
+Use `memory.max_worker_peak_rss_bytes` and `memory.run_peak_rss_bytes` (or
+`memory.cgroup_memory_peak_bytes` inside Linux containers) to pick CI runner
+memory limits: budget at least `ceil(N * max_worker_peak_rss_bytes / 0.85)` for
+`N` concurrent workers.
 
 ---
 
