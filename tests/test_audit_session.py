@@ -1311,5 +1311,198 @@ def test_persistent_session_batches_carries_shared_deadline_across_chunks(
         )
 
 
+def test_mid_batch_deadline_recovers_checkpointed_rows_and_marks_unreached_cuts(
+    tmp_path, monkeypatch
+):
+    """Item 191 AT1 & AT2: completed rows survive mid-batch deadline expiry; hung cut and later chunks are sweep_deadline_exceeded."""
+    import ast
+    import subprocess
+    import time
+    import renode_runner
+
+    mock_worker = tmp_path / "mock_hang_cut11_worker.py"
+    mock_worker.write_text(
+        """
+import json, os, sys, time
+from pathlib import Path
+
+session_dir = Path(sys.argv[1])
+(session_dir / "ready.json").write_text(json.dumps({"ok": True, "startup_s": 0.05}), encoding="utf-8")
+
+seq = 0
+while True:
+    seq += 1
+    req_path = session_dir / f"req_{seq}.json"
+    resp_path = session_dir / f"resp_{seq}.json"
+    while not req_path.is_file():
+        time.sleep(0.01)
+    req = json.loads(req_path.read_text(encoding="utf-8"))
+    cmd = req["cmd"]
+    req_path.unlink()
+    if cmd == "shutdown":
+        resp_path.write_text(json.dumps({"ok": True, "seq": seq}), encoding="utf-8")
+        break
+    if cmd == "batch":
+        res_file = str(req["result_file"])
+        ck_path = Path(res_file + ".partial.jsonl")
+        for fp, ft in zip(req["fault_points"], req["fault_types"]):
+            if fp == 11:
+                # Simulate a truncated trailing line before hanging until timeout SIGKILL.
+                with ck_path.open("a", encoding="utf-8") as fh:
+                    fh.write('{"fault_at": 11, "fault_type": ')
+                    fh.flush()
+                time.sleep(30.0)
+            row = {
+                "fault_at": int(fp),
+                "fault_requested": int(fp),
+                "fault_type": str(ft),
+                "fault_injected": True,
+                "boot_outcome": "no_boot" if fp == 10 else "success",
+                "boot_slot": None if fp == 10 else "exec",
+                "fault_class": "brick" if fp == 10 else "recovered",
+                "signals": {},
+            }
+            with ck_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, sort_keys=True) + "\\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        resp_path.write_text(json.dumps({"ok": True, "seq": seq}), encoding="utf-8")
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    def fake_prepare(_renode_test, base_cmd, _cwd, _env):
+        session_dir = next(
+            arg.split(":", 1)[1]
+            for arg in base_cmd
+            if arg.startswith("AUDIT_SESSION_DIR:")
+        )
+        return [sys.executable, str(mock_worker), session_dir]
+
+    monkeypatch.setattr(audit_session_mod, "prepare_renode_command", fake_prepare)
+    profile = _dummy_profile("success", state_search_enabled=False)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    # 16 points split into chunk 0 (0..11, 12 cuts) and chunk 1 (12..15, 4 cuts).
+    points = list(range(16))
+    ftypes = ["w"] * len(points)
+    with PersistentAuditSession(
+        repo_root=ROOT,
+        renode_test="renode-test",
+        robot_suite="tests/ota_fault_point.robot",
+        profile=profile,
+        robot_vars=[],
+        work_dir=work_dir,
+    ) as session:
+        deadline = time.monotonic() + 1.2
+        results = sweep_mod._run_batches_in_audit_session(
+            audit_session=session,
+            repo_root=ROOT,
+            renode_test="renode-test",
+            robot_suite="tests/ota_fault_point.robot",
+            profile=profile,
+            fault_points=points,
+            robot_vars=[],
+            work_dir=work_dir,
+            renode_remote_server_dir="",
+            fault_types_list=ftypes,
+            max_batch_points=12,
+            deadline_monotonic=deadline,
+            deadline_reserve_s=0.0,
+        )
+
+    assert [r["fault_at"] for r in results] == points
+    # AT1: cuts 0..10 survive with their real verdicts.
+    for idx in range(11):
+        row = results[idx]
+        assert row["fault_injected"] is True
+        assert row.get("infrastructure_error") is not True
+        assert row.get("error_kind") != "sweep_deadline_exceeded"
+        if idx == 10:
+            assert row["boot_outcome"] == "no_boot"
+            assert row["fault_class"] == "brick"
+        else:
+            assert row["boot_outcome"] == "success"
+            assert row["fault_class"] == "recovered"
+    # Only cut 11 of chunk 0 is marked sweep_deadline_exceeded.
+    assert results[11]["fault_injected"] is False
+    assert results[11]["infrastructure_error"] is True
+    assert results[11]["error_kind"] == "sweep_deadline_exceeded"
+    # AT2: chunk 1 (cuts 12..15, never started) is marked sweep_deadline_exceeded, fault_injected=False.
+    for idx in range(12, 16):
+        row = results[idx]
+        assert row["fault_injected"] is False
+        assert row["infrastructure_error"] is True
+        assert row["error_kind"] == "sweep_deadline_exceeded"
+
+    # Also verify runtime checkpoint helper + standalone run_batch/_run_batch_with_fallback recovery.
+    runtime_path = ROOT / "scripts" / "run_runtime_fault_sweep.py"
+    tree = ast.parse(runtime_path.read_text(encoding="utf-8"), filename=str(runtime_path))
+    wanted = {"_json_safe", "_json_dump_text", "_batch_checkpoint_path", "_append_batch_checkpoint"}
+    ns = {
+        "json": json,
+        "os": __import__("os"),
+        "string_types": (str,),
+        "integer_types": (int,),
+    }
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in wanted:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), str(runtime_path), "exec"), ns)
+
+    fb_work = tmp_path / "fallback_ck"
+    fb_work.mkdir()
+    fb_clock = [1000.0]
+    monkeypatch.setattr(renode_runner.time, "monotonic", lambda: fb_clock[0])
+    monkeypatch.setattr(
+        renode_runner, "prepare_renode_command", lambda _rt, cmd, _rr, _env: cmd
+    )
+
+    def fake_timeout_subproc(cmd, **_kw):
+        result_path = next(
+            Path(cmd[i + 1].split(":", 1)[1])
+            for i, arg in enumerate(cmd[:-1])
+            if arg == "--variable" and cmd[i + 1].startswith("RESULT_FILE:")
+        )
+        ck = ns["_batch_checkpoint_path"](str(result_path))
+        for fp in (0, 1):
+            ns["_append_batch_checkpoint"](
+                ck,
+                {
+                    "fault_at": fp,
+                    "fault_requested": fp,
+                    "fault_type": "w",
+                    "fault_injected": True,
+                    "boot_outcome": "success",
+                    "boot_slot": "exec",
+                    "fault_class": "recovered",
+                    "signals": {},
+                },
+            )
+        fb_clock[0] += 50.0  # exhausts deadline
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=50.0, output="", stderr="")
+
+    monkeypatch.setattr(renode_runner, "run_renode_subprocess", fake_timeout_subproc)
+    fb_results = renode_runner._run_batch_with_fallback(
+        repo_root=ROOT,
+        renode_test="renode-test",
+        robot_suite="tests/ota_fault_point.robot",
+        profile=profile,
+        fault_points=[0, 1, 2],
+        robot_vars=[],
+        work_dir=fb_work,
+        renode_remote_server_dir="",
+        fault_types_list=["w", "w", "w"],
+        deadline_monotonic=1050.0,
+        deadline_reserve_s=0.0,
+    )
+    assert [r["fault_at"] for r in fb_results] == [0, 1, 2]
+    assert fb_results[0]["fault_injected"] is True
+    assert fb_results[1]["fault_injected"] is True
+    assert fb_results[2]["fault_injected"] is False
+    assert fb_results[2]["error_kind"] == "sweep_deadline_exceeded"
+
+
+
 
 

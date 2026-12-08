@@ -1757,6 +1757,41 @@ def _run_batches_in_audit_session(
                 )
                 break
             except Exception as exc:
+                recovered_rows: List[Dict[str, Any]] = []
+                raw_partial = getattr(exc, "partial_results", None)
+                if (
+                    isinstance(raw_partial, list)
+                    and raw_partial
+                    and len(raw_partial) <= len(chunk_points)
+                ):
+                    try:
+                        recovered_rows = _validate_batch_results(
+                            raw_partial,
+                            chunk_points[: len(raw_partial)],
+                            fault_types_list=(
+                                chunk_types[: len(raw_partial)]
+                                if chunk_types is not None
+                                else None
+                            ),
+                        )
+                    except Exception:
+                        recovered_rows = []
+                rem_chunk_points = chunk_points[len(recovered_rows) :]
+                rem_chunk_types = (
+                    chunk_types[len(recovered_rows) :]
+                    if chunk_types is not None
+                    else None
+                )
+                if recovered_rows:
+                    _progress(
+                        "Recovered {} completed checkpointed result(s) from "
+                        "persistent audit session chunk {}/{}.".format(
+                            len(recovered_rows), idx + 1, len(plan)
+                        )
+                    )
+                    combined.extend(recovered_rows)
+                    if not rem_chunk_points:
+                        continue
                 remaining_after_session_s = remaining_deadline_seconds(
                     deadline_monotonic, reserve_s=deadline_reserve_s
                 )
@@ -1764,7 +1799,25 @@ def _run_batches_in_audit_session(
                     remaining_after_session_s is not None
                     and remaining_after_session_s <= min_budget
                 ):
-                    rem_points, rem_types = _remaining_plan_entries(idx)
+                    rem_points = list(rem_chunk_points)
+                    later_points, later_types = _remaining_plan_entries(idx + 1)
+                    rem_points.extend(later_points)
+                    has_types = rem_chunk_types is not None or later_types is not None
+                    rem_types: Optional[List[str]]
+                    if has_types:
+                        rem_types = (
+                            list(rem_chunk_types)
+                            if rem_chunk_types is not None
+                            else ["w"] * len(rem_chunk_points)
+                        )
+                        if later_points:
+                            rem_types.extend(
+                                list(later_types)
+                                if later_types is not None
+                                else ["w"] * len(later_points)
+                            )
+                    else:
+                        rem_types = None
                     _progress(
                         "Persistent audit session chunk {}/{} failed and shared deadline "
                         "is exhausted (remaining={:.2f}s); recording {} incomplete result(s). {}".format(
@@ -1784,17 +1837,17 @@ def _run_batches_in_audit_session(
                         )
                     )
                     break
-                if len(chunk_points) == 1 and isinstance(exc, RenodeTimeoutError):
+                if len(rem_chunk_points) == 1 and isinstance(exc, RenodeTimeoutError):
                     _progress(
                         "Persistent audit session point {} exceeded the verified "
                         "wall timeout; recording an incomplete result. {}".format(
-                            chunk_points[0], exc
+                            rem_chunk_points[0], exc
                         )
                     )
                     combined.extend(
                         _synthetic_failed_batch_results(
-                            fault_points=chunk_points,
-                            fault_types_list=chunk_types,
+                            fault_points=rem_chunk_points,
+                            fault_types_list=rem_chunk_types,
                             error=_relative_tool_diagnostic(str(exc)),
                             timeout=True,
                             error_kind="wall_timeout",
@@ -1802,11 +1855,13 @@ def _run_batches_in_audit_session(
                     )
                     continue
                 _progress(
-                    "Persistent audit session chunk {}/{} failed ({} points); "
+                    "Persistent audit session chunk {}/{} failed ({} remaining points); "
                     "falling back to isolated batch execution. {}".format(
-                        idx + 1, len(plan), len(chunk_points), exc
+                        idx + 1, len(plan), len(rem_chunk_points), exc
                     )
                 )
+                chunk_points = rem_chunk_points
+                chunk_types = rem_chunk_types
 
         if shared_bundle_dir is None:
             shared_bundle_dir = work_dir / ".dotnet_bundle"
