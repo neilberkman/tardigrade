@@ -25,6 +25,7 @@ import copy
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -1740,12 +1741,21 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         parser.error("--fault-end must be non-negative")
     if args.max_cuts is not None and args.max_cuts < 1:
         parser.error("--max-cuts must be positive")
-    if args.point_budget_s is not None and args.point_budget_s <= 0:
-        parser.error("--point-budget-s must be positive")
-    if args.sweep_deadline_s is not None and args.sweep_deadline_s <= 0:
-        parser.error("--sweep-deadline-s must be positive")
-    if args.sweep_deadline_reserve_s is not None and args.sweep_deadline_reserve_s < 0:
-        parser.error("--sweep-deadline-reserve-s must be non-negative")
+    if args.point_budget_s is not None and (
+        not math.isfinite(args.point_budget_s) or args.point_budget_s <= 0
+    ):
+        parser.error("--point-budget-s must be a finite positive number")
+    if args.sweep_deadline_s is not None and (
+        not math.isfinite(args.sweep_deadline_s) or args.sweep_deadline_s <= 0
+    ):
+        parser.error("--sweep-deadline-s must be a finite positive number")
+    if args.sweep_deadline_reserve_s is not None and (
+        not math.isfinite(args.sweep_deadline_reserve_s)
+        or args.sweep_deadline_reserve_s < 0
+    ):
+        parser.error("--sweep-deadline-reserve-s must be a finite non-negative number")
+    if not math.isfinite(args.progress_stall_timeout_s):
+        parser.error("--progress-stall-timeout-s must be a finite number")
     if args.target_revision is not None and not args.target_revision.strip():
         parser.error("--target-revision must not be empty")
     if args.reuse_calibration_sha256:

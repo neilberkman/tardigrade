@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1022,6 +1023,8 @@ def main(argv=None):
         if args.results_dir:
             unknown.extend(["--results-dir", str(args.results_dir.expanduser().resolve())])
         if args.point_budget_s is not None:
+            if not math.isfinite(args.point_budget_s) or args.point_budget_s <= 0:
+                audit.error("--point-budget-s must be a finite positive number")
             unknown.extend(["--point-budget-s", str(args.point_budget_s)])
         if args.max_cuts is not None:
             unknown.extend(["--max-cuts", str(args.max_cuts)])

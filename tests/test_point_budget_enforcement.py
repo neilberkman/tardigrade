@@ -16,6 +16,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 RUNTIME = SCRIPTS / "run_runtime_fault_sweep.py"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
@@ -423,3 +425,117 @@ def test_point_budget_skips_remaining_followup_cycles_when_budget_exhausted() ->
     assert records[1]["boot_outcome"] == "timeout"
     assert records[1]["point_budget_exceeded"] is True
     assert analysis["status"] == "timeout"
+
+
+def test_point_budget_cli_env_and_runtime_reject_non_finite_values(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Item 190 AT1 & AT2: reject nan/inf for --point-budget-s and related settings; finite 15 still works."""
+    import audit_bootloader
+    from tardigrade import cli as tardigrade_cli
+
+    profile_path = _write_minimal_profile(tmp_path)
+    out_path = tmp_path / "out.json"
+
+    # AT1: audit_bootloader.py rejects nan, inf, and -inf with a usage error naming --point-budget-s.
+    for bad in ("nan", "inf", "+inf", "-inf"):
+        with pytest.raises(SystemExit) as exc_info:
+            audit_bootloader.parse_args(
+                [
+                    "--profile",
+                    str(profile_path),
+                    "--output",
+                    str(out_path),
+                    f"--point-budget-s={bad}",
+                ]
+            )
+        assert exc_info.value.code == 2
+        captured = capsys.readouterr()
+        assert "--point-budget-s" in captured.err
+
+    # Also verify tardigrade CLI rejects nan/inf naming --point-budget-s.
+    for bad in ("nan", "inf", "-inf"):
+        with pytest.raises(SystemExit) as exc_info:
+            tardigrade_cli.main(
+                [
+                    "audit",
+                    "--profile",
+                    str(profile_path),
+                    "--output",
+                    str(out_path),
+                    f"--point-budget-s={bad}",
+                ]
+            )
+        assert exc_info.value.code == 2
+        captured = capsys.readouterr()
+        assert "--point-budget-s" in captured.err
+
+    # Also verify sibling CLI deadline flags reject nan/inf.
+    for flag in ("--sweep-deadline-s", "--sweep-deadline-reserve-s"):
+        for bad in ("nan", "inf"):
+            with pytest.raises(SystemExit) as exc_info:
+                audit_bootloader.parse_args(
+                    [
+                        "--profile",
+                        str(profile_path),
+                        "--output",
+                        str(out_path),
+                        f"{flag}={bad}",
+                    ]
+                )
+            assert exc_info.value.code == 2
+            captured = capsys.readouterr()
+            assert flag in captured.err
+
+    # Env vars feeding the same setting reject nan/inf/-inf.
+    for bad in ("nan", "inf", "-inf"):
+        with pytest.raises(RuntimeError, match="OTA_RENODE_POINT_TIMEOUT_S"):
+            renode_runner.parse_renode_point_timeout(
+                {"OTA_RENODE_POINT_TIMEOUT_S": bad}
+            )
+        with pytest.raises(RuntimeError, match="OTA_SWEEP_DEADLINE_S"):
+            renode_runner.parse_sweep_deadline_seconds({"OTA_SWEEP_DEADLINE_S": bad})
+        with pytest.raises(RuntimeError, match="OTA_SWEEP_DEADLINE_RESERVE_S"):
+            renode_runner.parse_sweep_deadline_reserve_seconds(
+                {"OTA_SWEEP_DEADLINE_RESERVE_S": bad}
+            )
+
+    # Runtime parser rejects nan/inf.
+    ns = _extract_runtime_ns({"_parse_point_budget_var", "_start_point_budget"})
+    for bad in ("nan", "inf", "-inf"):
+        with pytest.raises(Exception, match="point_budget_s"):
+            ns["_parse_point_budget_var"](bad)
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(Exception, match="point_budget_s"):
+            ns["_start_point_budget"](bad_float)
+
+    # Profile stall timeout also rejects non-finite YAML floats.
+    bad_profile = tmp_path / "nan_stall.yaml"
+    bad_profile.write_text(
+        profile_path.read_text(encoding="utf-8")
+        + "fault_sweep:\n  progress_stall_timeout_s: .nan\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(profile_loader.ProfileError, match="progress_stall_timeout_s"):
+        profile_loader.load_profile(bad_profile, repo_root=ROOT)
+
+    # AT2: --point-budget-s 15 behaves as before.
+    parsed = audit_bootloader.parse_args(
+        [
+            "--profile",
+            str(profile_path),
+            "--output",
+            str(out_path),
+            "--point-budget-s",
+            "15",
+        ]
+    )
+    assert parsed.point_budget_s == 15.0
+    assert (
+        renode_runner.configured_renode_point_budget(
+            {"OTA_RENODE_POINT_TIMEOUT_S": "15"}
+        )
+        == 15.0
+    )
+    assert ns["_parse_point_budget_var"]("15") == 15.0
+

@@ -355,6 +355,12 @@ def parse_renode_point_timeout(env: Dict[str, str]) -> Optional[float]:
         raise RuntimeError(
             "Invalid OTA_RENODE_POINT_TIMEOUT_S='{}' (must be numeric)".format(raw)
         )
+    if not math.isfinite(value):
+        raise RuntimeError(
+            "Invalid OTA_RENODE_POINT_TIMEOUT_S='{}' (must be a finite number)".format(
+                raw
+            )
+        )
     if value <= 0:
         return None
     return value
@@ -387,6 +393,10 @@ def parse_sweep_deadline_seconds(env: Optional[Dict[str, str]] = None) -> Option
         raise RuntimeError(
             "Invalid OTA_SWEEP_DEADLINE_S='{}' (must be numeric)".format(raw)
         )
+    if not math.isfinite(value):
+        raise RuntimeError(
+            "Invalid OTA_SWEEP_DEADLINE_S='{}' (must be a finite number)".format(raw)
+        )
     if value <= 0:
         return None
     return value
@@ -405,6 +415,12 @@ def parse_sweep_deadline_reserve_seconds(
     except ValueError:
         raise RuntimeError(
             "Invalid OTA_SWEEP_DEADLINE_RESERVE_S='{}' (must be numeric)".format(raw)
+        )
+    if not math.isfinite(value):
+        raise RuntimeError(
+            "Invalid OTA_SWEEP_DEADLINE_RESERVE_S='{}' (must be a finite number)".format(
+                raw
+            )
         )
     if value < 0:
         raise RuntimeError(

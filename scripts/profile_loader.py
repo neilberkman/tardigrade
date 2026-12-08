@@ -8460,7 +8460,20 @@ def _parse_fault_sweep(
         sweep_hash_bypass = [str(sweep_hash_bypass)]
     stall_timeout = raw.get("progress_stall_timeout_s")
     if stall_timeout is not None:
-        stall_timeout = float(stall_timeout)
+        if isinstance(stall_timeout, bool):
+            raise ProfileError(
+                "fault_sweep.progress_stall_timeout_s: expected finite number"
+            )
+        try:
+            stall_timeout = float(stall_timeout)
+        except (TypeError, ValueError) as exc:
+            raise ProfileError(
+                "fault_sweep.progress_stall_timeout_s: expected finite number"
+            ) from exc
+        if not math.isfinite(stall_timeout):
+            raise ProfileError(
+                "fault_sweep.progress_stall_timeout_s: expected finite number"
+            )
     boot_cycles = int(raw.get("boot_cycles", 1))
     if boot_cycles < 1:
         raise ProfileError("fault_sweep.boot_cycles: expected integer >= 1")

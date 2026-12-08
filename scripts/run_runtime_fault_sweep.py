@@ -3014,15 +3014,25 @@ except Exception:
     runfor_watchdog_timeout_s = 300.0
 if not (runfor_watchdog_timeout_s > 0):
     runfor_watchdog_timeout_s = 300.0
-point_budget_raw = get_optional_var('point_budget_s', '').strip()
-point_budget_s = None
-if point_budget_raw:
+def _parse_point_budget_var(raw):
+    text = str(raw or '').strip()
+    if not text:
+        return None
     try:
-        _parsed_point_budget_s = float(point_budget_raw)
-        if _parsed_point_budget_s > 0:
-            point_budget_s = _parsed_point_budget_s
+        parsed = float(text)
     except Exception:
-        point_budget_s = None
+        raise Exception(
+            'Invalid point_budget_s={!r} (must be a finite positive number)'.format(text)
+        )
+    if parsed != parsed or parsed == float('inf') or parsed == float('-inf'):
+        raise Exception(
+            'Invalid point_budget_s={!r} (must be a finite positive number)'.format(text)
+        )
+    return parsed if parsed > 0 else None
+
+
+point_budget_raw = get_optional_var('point_budget_s', '').strip()
+point_budget_s = _parse_point_budget_var(point_budget_raw)
 _active_point_start_t = None
 _active_point_deadline = None
 _active_point_budget_exceeded = False
@@ -4659,6 +4669,12 @@ def _start_point_budget(budget_s=None):
         eff_val = float(effective) if effective is not None else 0.0
     except Exception:
         eff_val = 0.0
+    if eff_val != eff_val or eff_val == float('inf') or eff_val == float('-inf'):
+        raise Exception(
+            'Invalid point_budget_s={!r} (must be a finite positive number)'.format(
+                effective
+            )
+        )
     _active_point_deadline = (now + eff_val) if eff_val > 0.0 else None
 
 
@@ -37472,14 +37488,7 @@ def _apply_audit_session_request(cmd, req):
             _SESSION_VAR_OVERRIDES[str(k).strip().lower()] = v
 
     _req_pb_raw = get_optional_var('point_budget_s', '').strip()
-    point_budget_s = None
-    if _req_pb_raw:
-        try:
-            _parsed_req_pb = float(_req_pb_raw)
-            if _parsed_req_pb > 0:
-                point_budget_s = _parsed_req_pb
-        except Exception:
-            point_budget_s = None
+    point_budget_s = _parse_point_budget_var(_req_pb_raw)
 
     result_file = str(req['result_file'])
     if req.get('expected_exec_sha256'):
