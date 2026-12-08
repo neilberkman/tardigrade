@@ -3306,6 +3306,99 @@ def _parse_marginal_operations(raw: Any) -> MarginalOperationsConfig:
     )
 
 
+class TraceReplayCrossCheckConfig:
+    __slots__ = ("first", "last", "every_sampled", "every")
+
+    def __init__(
+        self,
+        first: Optional[bool] = None,
+        last: Optional[bool] = None,
+        every_sampled: Optional[int] = None,
+        every: Optional[int] = None,
+    ) -> None:
+        if first is not None and not isinstance(first, bool):
+            raise ProfileError(
+                "fault_sweep.trace_replay_cross_check.first must be a boolean"
+            )
+        if last is not None and not isinstance(last, bool):
+            raise ProfileError(
+                "fault_sweep.trace_replay_cross_check.last must be a boolean"
+            )
+        for name, raw_val in (
+            ("every_sampled", every_sampled),
+            ("every", every),
+        ):
+            if raw_val is None:
+                continue
+            if isinstance(raw_val, bool):
+                raise ProfileError(
+                    "fault_sweep.trace_replay_cross_check.{} must be a non-negative integer".format(
+                        name
+                    )
+                )
+            try:
+                parsed = int(raw_val)
+            except (TypeError, ValueError) as exc:
+                raise ProfileError(
+                    "fault_sweep.trace_replay_cross_check.{} must be a non-negative integer".format(
+                        name
+                    )
+                ) from exc
+            if isinstance(raw_val, float) and parsed != raw_val:
+                raise ProfileError(
+                    "fault_sweep.trace_replay_cross_check.{} must be a non-negative integer".format(
+                        name
+                    )
+                )
+            if parsed < 0:
+                raise ProfileError(
+                    "fault_sweep.trace_replay_cross_check.{} must be a non-negative integer".format(
+                        name
+                    )
+                )
+        self.first: Optional[bool] = first
+        self.last: Optional[bool] = last
+        self.every_sampled: Optional[int] = (
+            int(every_sampled) if every_sampled is not None else None
+        )
+        self.every: Optional[int] = int(every) if every is not None else None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "first": self.first,
+            "last": self.last,
+            "every_sampled": self.every_sampled,
+            "every": self.every,
+        }
+
+
+def _parse_trace_replay_cross_check(
+    raw: Any,
+) -> Optional[TraceReplayCrossCheckConfig]:
+    if raw is None:
+        return None
+    if raw is False:
+        return TraceReplayCrossCheckConfig(every=0)
+    if not isinstance(raw, dict):
+        raise ProfileError(
+            "fault_sweep.trace_replay_cross_check must be a mapping or false"
+        )
+    allowed = {"first", "last", "every_sampled", "every"}
+    unknown = sorted(set(raw.keys()) - allowed)
+    if unknown:
+        raise ProfileError(
+            "fault_sweep.trace_replay_cross_check has unknown key(s): {}".format(
+                ", ".join(unknown)
+            )
+        )
+    return TraceReplayCrossCheckConfig(
+        first=raw.get("first"),
+        last=raw.get("last"),
+        every_sampled=raw.get("every_sampled"),
+        every=raw.get("every"),
+    )
+
+
 class FaultSweepConfig:
     __slots__ = (
         "mode",
@@ -3386,6 +3479,7 @@ class FaultSweepConfig:
         "allow_followup_timeout",
         "points",
         "trace_replay_cross_check_every",
+        "trace_replay_cross_check",
         "_driver_functions",
         "recovery_coverage",
         "marginal_operations",
@@ -3472,6 +3566,9 @@ class FaultSweepConfig:
         allow_followup_timeout: bool = False,
         points: Optional[List[Tuple[int, str]]] = None,
         trace_replay_cross_check_every: int = 100,
+        trace_replay_cross_check: Optional[
+            Union[TraceReplayCrossCheckConfig, Dict[str, Any]]
+        ] = None,
         recovery_tracking_start_address: Optional[int] = None,
         recovery_tracking_start_symbol: Optional[str] = None,
         driver_functions: Optional[List[str]] = None,
@@ -3887,6 +3984,21 @@ class FaultSweepConfig:
         if self.trace_replay_cross_check_every < 0:
             raise ProfileError(
                 "fault_sweep.trace_replay_cross_check_every must be a non-negative integer"
+            )
+        if isinstance(trace_replay_cross_check, TraceReplayCrossCheckConfig):
+            self.trace_replay_cross_check: Optional[TraceReplayCrossCheckConfig] = (
+                trace_replay_cross_check
+            )
+        else:
+            self.trace_replay_cross_check = _parse_trace_replay_cross_check(
+                trace_replay_cross_check
+            )
+        if (
+            self.trace_replay_cross_check is not None
+            and self.trace_replay_cross_check.every is not None
+        ):
+            self.trace_replay_cross_check_every = int(
+                self.trace_replay_cross_check.every
             )
         self.recovery_coverage = recovery_coverage or RecoveryCoverageConfig()
         self.marginal_operations = marginal_operations or MarginalOperationsConfig()
@@ -8695,6 +8807,9 @@ def _parse_fault_sweep(
         ),
         trace_replay_cross_check_every=raw.get(
             "trace_replay_cross_check_every", 100
+        ),
+        trace_replay_cross_check=_parse_trace_replay_cross_check(
+            raw.get("trace_replay_cross_check")
         ),
         driver_functions=_parse_driver_functions(
             raw.get("driver_functions"),
@@ -15318,6 +15433,7 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "allow_followup_timeout",
         "points",
         "trace_replay_cross_check_every",
+        "trace_replay_cross_check",
         "driver_functions",
         "recovery_coverage",
         "marginal_operations",

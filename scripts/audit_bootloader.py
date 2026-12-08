@@ -2145,6 +2145,7 @@ _FAULT_PHASE_ONLY_CALIBRATION_ROBOT_VARS = frozenset((
     "TORN_WORD_EXPLICIT",
     "TORN_WORD_POINT_MODES_B64",
     "TORN_WORD_SEED",
+    "TRACE_REPLAY_CROSS_CHECK_CUTS_B64",
     "TRACE_REPLAY_CROSS_CHECK_EVERY",
     "VERIFICATION_PROBES",
 ))
@@ -4589,6 +4590,47 @@ def _main_single() -> int:
             robot_vars.append(
                 "TORN_WORD_POINT_MODES_B64:{}".format(encoded_point_modes)
             )
+        trace_replay_cross_check_plan = getattr(
+            plan, "trace_replay_cross_check_plan", None
+        )
+        if trace_replay_cross_check_plan is None:
+            from replay_cross_check import select_replay_cross_check_cuts
+
+            trace_replay_cross_check_plan = select_replay_cross_check_cuts(
+                fault_points=fault_points,
+                fault_types_list=fault_types_list,
+                every=getattr(
+                    profile.fault_sweep, "trace_replay_cross_check_every", 100
+                ),
+                config=getattr(
+                    profile.fault_sweep, "trace_replay_cross_check", None
+                ),
+            )
+        if isinstance(trace_replay_cross_check_plan, dict):
+            cc_program = list(trace_replay_cross_check_plan.get("program") or ())
+            cc_erase = list(trace_replay_cross_check_plan.get("erase") or ())
+            cc_mode = str(trace_replay_cross_check_plan.get("mode") or "")
+            if (
+                cc_mode in ("position", "interval_with_later_cut_fallback", "disabled")
+                or (len(cc_program) + len(cc_erase) <= 2048)
+            ):
+                encoded_cross_check_cuts = base64.b64encode(
+                    json.dumps(
+                        {"program": cc_program, "erase": cc_erase},
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).decode("ascii")
+                robot_vars = [
+                    item
+                    for item in robot_vars
+                    if not item.startswith("TRACE_REPLAY_CROSS_CHECK_CUTS_B64:")
+                ]
+                robot_vars.append(
+                    "TRACE_REPLAY_CROSS_CHECK_CUTS_B64:{}".format(
+                        encoded_cross_check_cuts
+                    )
+                )
         heuristic_summary = plan.heuristic_summary
         first_cut_states_summary = getattr(plan, "first_cut_states_summary", None)
         swap_progress_summary = getattr(plan, "swap_progress_summary", None)
@@ -5369,6 +5411,32 @@ def _main_single() -> int:
         else:
             command_parts = sys.argv
 
+        from replay_cross_check import summarize_checked_replay_cross_check_indices
+
+        observed_cross_checks = summarize_checked_replay_cross_check_indices(
+            sweep_results
+        )
+        trace_replay_cross_check_report: Optional[Dict[str, Any]] = None
+        if isinstance(trace_replay_cross_check_plan, dict):
+            trace_replay_cross_check_report = {
+                "mode": trace_replay_cross_check_plan.get("mode"),
+                "config": dict(trace_replay_cross_check_plan.get("config") or {}),
+                "planned_indices": {
+                    "program": list(trace_replay_cross_check_plan.get("program") or ()),
+                    "erase": list(trace_replay_cross_check_plan.get("erase") or ()),
+                },
+                "planned_positions": {
+                    "program": list(
+                        trace_replay_cross_check_plan.get("program_positions") or ()
+                    ),
+                    "erase": list(
+                        trace_replay_cross_check_plan.get("erase_positions") or ()
+                    ),
+                },
+                "checked_indices": observed_cross_checks["checked"],
+                "not_run_indices": observed_cross_checks["not_run"],
+            }
+
         payload: Dict[str, Any] = {
             "engine": "renode-test",
             "profile": profile.name,
@@ -5386,6 +5454,7 @@ def _main_single() -> int:
             "quick": bool(args.quick),
             "heuristic": heuristic_summary,
             "first_cut_states": report_first_cut_states,
+            "trace_replay_cross_check": trace_replay_cross_check_report,
             "heuristic_config": (
                 profile.fault_sweep.heuristic_config.to_dict()
                 if profile.fault_sweep.heuristic_config is not None

@@ -3005,6 +3005,11 @@ def summarize_runtime_sweep(
                     confirm_skip_reason_counts.get(cc_reason, 0) + 1
                 )
 
+    from replay_cross_check import summarize_checked_replay_cross_check_indices
+
+    observed_cross_check_indices = summarize_checked_replay_cross_check_indices(
+        non_control
+    )
     summary: Dict[str, Any] = {
         "requested_fault_points": planned_fault_points,
         "returned_fault_points": returned_fault_points,
@@ -3062,6 +3067,7 @@ def summarize_runtime_sweep(
         "terminal_error_unresolved_points": len(terminal_unresolved_results),
         "dos_crash_points": dos_crash_points,
         "dos_recovery_points": dos_recovery_points,
+        "trace_replay_cross_check_checked_indices": observed_cross_check_indices["checked"],
         "campaign_integrity": {
             "requested": planned_fault_points,
             "returned": returned_fault_points,
