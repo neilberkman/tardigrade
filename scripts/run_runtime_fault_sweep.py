@@ -11017,6 +11017,31 @@ def parse_call_context_map(text):
     return dict(_iter_call_context_records(str(text).split('\n')))
 
 
+def _lookup_call_context_for_index(text, target_index):
+    """Return the call context for a single trace index without materializing the full map."""
+    if not text:
+        return None
+    target = int(target_index)
+    prefix_dec = str(target) + ':'
+    found = None
+    for raw_line in str(text).split('\n'):
+        line = raw_line.strip()
+        if not line or ':' not in line:
+            continue
+        if line.startswith(prefix_dec):
+            ctx = line[len(prefix_dec):].strip()
+            if ctx:
+                found = ctx
+            continue
+        idx_text, ctx = line.split(':', 1)
+        try:
+            if int(idx_text.strip(), 0) == target and ctx.strip():
+                found = ctx.strip()
+        except Exception:
+            continue
+    return found
+
+
 def _iter_call_context_records(lines):
     for line in lines:
         line = line.strip()
@@ -11326,17 +11351,25 @@ def collect_mram_fault_evidence(selected_write_index, expected_backend_index, op
                 raise ValueError(
                     'intended bytes length does not equal erase size {}'.format(width)
                 )
+            embed_trace = (
+                _embed_mram_evidence_write_trace()
+                if callable(globals().get('_embed_mram_evidence_write_trace'))
+                else False
+            )
             erase_trace = []
+            erase_trace_count = 0
+            fault_event = {}
             if hasattr(data, 'EraseTraceToString'):
                 raw_erase_trace = str(data.EraseTraceToString() or '')
                 erase_ctx_map = {}
-                if hasattr(data, 'EraseCallContextToString'):
+                if embed_trace and hasattr(data, 'EraseCallContextToString'):
                     try:
                         _ctx_fn = globals().get('parse_call_context_map')
                         if callable(_ctx_fn):
                             erase_ctx_map = _ctx_fn(data.EraseCallContextToString())
                     except Exception:
                         erase_ctx_map = {}
+                fault_matches = 0
                 for line in raw_erase_trace.splitlines():
                     text = line.strip()
                     if not text:
@@ -11344,11 +11377,14 @@ def collect_mram_fault_evidence(selected_write_index, expected_backend_index, op
                     fields = text.split(':')
                     if len(fields) < 4:
                         raise ValueError('erase trace record has fewer than four fields')
+                    erase_trace_count += 1
                     e_idx = int(fields[0])
+                    is_faulted = (e_idx == erase_index)
+                    if not embed_trace and not is_faulted:
+                        continue
                     e_off = int(fields[1])
                     e_writes_at = int(fields[2])
                     e_sz = int(fields[3])
-                    is_faulted = (e_idx == erase_index)
                     item = {
                         'erase_index': e_idx,
                         'erase_address': fmt_u32(bus_base + e_off),
@@ -11367,31 +11403,52 @@ def collect_mram_fault_evidence(selected_write_index, expected_backend_index, op
                         pc_val = int(fields[4].strip(), 0)
                         if pc_val > 0:
                             item['pc'] = fmt_u32(pc_val)
-                    if e_idx in erase_ctx_map:
-                        item['call_context'] = erase_ctx_map[e_idx]
-                    erase_trace.append(item)
-                if hasattr(data, 'EraseTraceCount') and erase_trace:
-                    if len(erase_trace) != int(data.EraseTraceCount):
+                    if embed_trace:
+                        if e_idx in erase_ctx_map:
+                            item['call_context'] = erase_ctx_map[e_idx]
+                        erase_trace.append(item)
+                    if is_faulted:
+                        fault_matches += 1
+                        fault_event = item
+                if hasattr(data, 'EraseTraceCount') and erase_trace_count:
+                    if erase_trace_count != int(data.EraseTraceCount):
                         raise ValueError('erase trace count does not match exported trace')
-                if erase_trace:
-                    fault_events = [ev for ev in erase_trace if ev.get('faulted')]
-                    if len(fault_events) != 1:
+                if erase_trace_count:
+                    if fault_matches != 1:
                         raise ValueError(
                             'erase trace contains {} faulted events; expected exactly one'.format(
-                                len(fault_events)
+                                fault_matches
                             )
                         )
-                    fault_event = fault_events[0]
                     if (
                         int(fault_event['erase_index']) != erase_index
                         or int(fault_event['offset']) != offset
                         or int(fault_event['erase_size']) != width
                     ):
                         raise ValueError('faulted erase trace event disagrees with fault evidence')
-                else:
-                    fault_event = {}
-            else:
-                fault_event = {}
+                if (
+                    not embed_trace
+                    and not fault_event.get('call_context')
+                    and hasattr(data, 'EraseCallContextToString')
+                ):
+                    try:
+                        raw_ctx_text = str(data.EraseCallContextToString() or '')
+                        _lookup_fn = globals().get('_lookup_call_context_for_index')
+                        if callable(_lookup_fn):
+                            fault_ctx = _lookup_fn(raw_ctx_text, erase_index)
+                        else:
+                            _ctx_fn = globals().get('parse_call_context_map')
+                            fault_ctx = (
+                                _ctx_fn(raw_ctx_text).get(erase_index)
+                                if callable(_ctx_fn)
+                                else None
+                            )
+                        if fault_ctx:
+                            fault_event['call_context'] = fault_ctx
+                    except Exception:
+                        pass
+            elif hasattr(data, 'EraseTraceCount'):
+                erase_trace_count = int(getattr(data, 'EraseTraceCount', 0) or 0)
             evidence.update({
                 'backend_erase_index': erase_index,
                 'erase_address': fmt_u32(erase_address),
@@ -11404,9 +11461,11 @@ def collect_mram_fault_evidence(selected_write_index, expected_backend_index, op
                 'pre_program_bytes': _program_bytes_hex(pre_erase),
                 'post_fault_bytes': _program_bytes_hex(post_fault),
                 'post_erase_bytes': _program_bytes_hex(post_fault),
-                'erase_trace': erase_trace,
+                'erase_trace_count': erase_trace_count,
                 'exact': True,
             })
+            if embed_trace:
+                evidence['erase_trace'] = erase_trace
             fault_pc_val = int(getattr(data, 'LastFaultPC', 0) or 0)
             if fault_event.get('pc'):
                 evidence['fault_pc'] = fault_event['pc']

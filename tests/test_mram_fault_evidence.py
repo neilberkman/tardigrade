@@ -1314,4 +1314,136 @@ def test_mram_fault_evidence_bounded_size_and_no_prefix_duplication() -> None:
     assert not _contains_write_trace_list(report["runtime_sweep_results"])
 
 
+def test_erase_fault_evidence_omits_erase_trace_by_default_and_honors_opt_in() -> None:
+    """Item 178 AT1 & AT2: erase-cut evidence omits erase_trace by default, records erase_trace_count, and honors opt-in."""
+    import json
+    from types import SimpleNamespace
+    from profile_loader import load_profile
+
+    total_erases = 5000
+    cut_indices = [int(round(1 + i * (total_erases - 1) / 11.0)) for i in range(12)]
+    erase_lines = [
+        f"{idx}:{(idx * 16) & 0x3FFF0}:{idx * 2}:16:0x08002200"
+        for idx in range(1, total_erases + 1)
+    ]
+    ctx_lines = [
+        f"{idx}:0x08002200@0x08002000@0x20001000@0x0@0x0@" + ("cd" * 32)
+        for idx in range(1, total_erases + 1)
+    ]
+    pre_bytes = bytes([0xA5] * 16)
+    intended_bytes = bytes([0xFF] * 16)
+    post_bytes = bytes([0xFF] * 8 + [0xA5] * 8)
+    snapshot = bytes([0xFF] * 0x40000)
+
+    def _make_backend_for_cut(e_idx: int):
+        off = (e_idx * 16) & 0x3FFF0
+        prefix_trace = "\n".join(erase_lines[:e_idx])
+        prefix_ctx = "\n".join(ctx_lines[:e_idx])
+        data = SimpleNamespace(
+            EraseFaultFired=True,
+            EraseFaultEvidenceExact=True,
+            LastFaultWriteIndex=0,
+            LastFaultEraseIndex=e_idx,
+            LastFaultProgramAddress=0x10100000 + off,
+            LastFaultOffset=off,
+            LastFaultEraseSize=16,
+            LastFaultProgramWidth=16,
+            LastFaultIntendedBytes=intended_bytes,
+            LastFaultPreEraseBytes=pre_bytes,
+            LastFaultPreProgramBytes=pre_bytes,
+            LastFaultPostEraseBytes=post_bytes,
+            LastFaultPostFaultBytes=post_bytes,
+            LastFaultPC=0x08002200,
+            LastFaultCallContext=None,
+            LastFaultWordMarkedUncorrectable=False,
+            FaultMemorySnapshot=snapshot,
+            EraseTraceCount=e_idx,
+            EraseTraceToString=lambda _t=prefix_trace: _t,
+            EraseCallContextToString=lambda _c=prefix_ctx: _c,
+            Size=len(snapshot),
+        )
+        return {"data": data, "bus_base": 0x10100000}
+
+    parse_ctx_calls = []
+
+    def _counting_parse_ctx(text: str) -> dict:
+        parse_ctx_calls.append(len(text))
+        out = {}
+        for line in text.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                out[int(k.strip())] = v.strip()
+        return out
+
+    ns = _runtime_functions(
+        "_program_bytes_hex",
+        "_iter_call_context_records",
+        "_lookup_call_context_for_index",
+        "_embed_mram_evidence_write_trace",
+        "collect_mram_fault_evidence",
+        "collect_mram_erase_fault_evidence",
+        globals_dict={
+            "backend": _make_backend_for_cut(1),
+            "fmt_u32": lambda value: "0x{:08X}".format(int(value) & 0xFFFFFFFF),
+            "to_py_bytes": lambda value: bytearray(value) if value is not None else None,
+            "parse_call_context_map": _counting_parse_ctx,
+            "os": __import__("os"),
+        },
+    )
+
+    # AT1: Default (opt-in off) omits erase_trace, records erase_trace_count and faulted erase fields,
+    # never materializes full call-context map, and reports erase_trace_events in summary.runtime_sweep.
+    rows = []
+    for e_idx in cut_indices:
+        ns["backend"] = _make_backend_for_cut(e_idx)
+        ev, _, _ = ns["collect_mram_erase_fault_evidence"](e_idx - 1, e_idx)
+        assert ev["exact"] is True
+        assert ev["operation_kind"] == "erase"
+        assert "erase_trace" not in ev
+        assert ev["erase_trace_count"] == e_idx
+        assert ev["fault_pc"] == "0x08002200"
+        assert ev["fault_call_context"] == ctx_lines[e_idx - 1].split(":", 1)[1]
+        assert ev["pre_erase_bytes"] == "a5" * 16
+        assert ev["intended_bytes"] == "ff" * 16
+        assert ev["post_fault_bytes"] == ("ff" * 8) + ("a5" * 8)
+        rows.append({
+            "fault_at": e_idx - 1,
+            "fault_requested": e_idx - 1,
+            "fault_type": "e",
+            "fault_injected": True,
+            "fault_address": ev["erase_address"],
+            "boot_outcome": "hardfault",
+            "fault_class": "unrecoverable",
+            "mram_fault_evidence": ev,
+            "signals": {},
+        })
+    assert parse_ctx_calls == []
+
+    minimal_profile = load_profile(
+        str(ROOT / "examples" / "phase2_mram_parity" / "profile_deferred_state_search_16_uncorrectable.yaml"),
+        repo_root=ROOT,
+    )
+    summary = summarize_runtime_sweep(rows, total_writes=total_erases, profile=minimal_profile)
+    failure_rows = summary.get("failures") or []
+    assert len(failure_rows) == 12
+    for row_in, f_row in zip(rows, failure_rows):
+        f_ev = f_row.get("mram_fault_evidence") or {}
+        assert "erase_trace" not in f_ev
+        assert f_ev.get("erase_trace_events") == row_in["mram_fault_evidence"]["erase_trace_count"]
+    assert len(json.dumps({"runtime_sweep_results": rows, "summary": summary})) < 100_000
+
+    # AT2: With opt-in enabled, erase_trace is embedded with per-entry call_context and length == erase_trace_count.
+    ns["embed_mram_evidence_write_trace"] = True
+    ns["backend"] = _make_backend_for_cut(120)
+    ev_opt, _, _ = ns["collect_mram_erase_fault_evidence"](119, 120)
+    assert ev_opt["exact"] is True
+    assert ev_opt["erase_trace_count"] == 120
+    assert isinstance(ev_opt.get("erase_trace"), list)
+    assert len(ev_opt["erase_trace"]) == 120
+    assert ev_opt["erase_trace"][0]["call_context"] == ctx_lines[0].split(":", 1)[1]
+    assert ev_opt["erase_trace"][-1]["faulted"] is True
+    assert ev_opt["erase_trace"][-1]["call_context"] == ctx_lines[119].split(":", 1)[1]
+    assert len(parse_ctx_calls) == 1
+
+
 
