@@ -176,6 +176,9 @@ def test_cached_state_comparison_covers_regions_ecc_and_backend_values():
         "ranges": [
             {"region": "store", "address": "0x00001FFF", "failing_hex": "616263", "passing_hex": "000000"},
             {"region": "store", "address": "0x00003007", "failing_hex": "7a", "passing_hex": "00"}],
+        "total_ranges": 2,
+        "total_differing_bytes": 4,
+        "truncated": False,
         "uncorrectable_only_in_failing": ["0x00001008"], "uncorrectable_only_in_passing": [],
         "persistent_values": [{"name": "counter", "failing_hex": "01", "passing_hex": "00"}],
     }
@@ -640,3 +643,157 @@ def test_call_chain_driver_skip_and_probe_field_names_in_explanation(tmp_path):
     )
     assert failed["failure_explanation"]["cuts"][1]["source"]["function"] == "fixup_revert"
     assert "cut during fixup_revert at 0x00001376 (symbol table only)" in failed["failure_explanation"]["message"]
+
+
+def test_state_comparison_bounds_ranges_and_omits_ranges_from_summary_failures(tmp_path):
+    """Item 179 AT1 & AT2: cap ranges/hex previews before attribution and omit ranges from summary.failures & stdout."""
+    import base64
+    import json
+    import zlib
+    from audit_report import summarize_runtime_sweep
+    from recovery_explanation import explain_recovery_failures
+    from recovery_search import compare_persistent_states
+    from recovery_state import PersistentState, RegionState
+
+    # AT1: Two 128 KiB states differing in 3,000 disjoint runs.
+    size = 128 * 1024
+    passing_buf = bytearray(size)
+    failing_buf = bytearray(size)
+    # 3,000 disjoint 16-byte runs separated by 16 matching bytes (stride 32, total 96,000 bytes < 128 KiB).
+    for run_idx in range(3000):
+        off = run_idx * 32
+        for j in range(16):
+            failing_buf[off + j] = (run_idx + j + 1) & 0xFF
+            if failing_buf[off + j] == 0:
+                failing_buf[off + j] = 0x5A
+
+    passing_state = PersistentState([RegionState.from_bytes("nvm", 0x10100000, bytes(passing_buf))])
+    failing_state = PersistentState([RegionState.from_bytes("nvm", 0x10100000, bytes(failing_buf))])
+
+    comp = compare_persistent_states(failing_state, passing_state)
+    assert comp["status"] == "compared_persistent_state"
+    assert len(comp["ranges"]) <= 64
+    assert len(comp["ranges"]) == 64
+    assert comp["truncated"] is True
+    assert comp["total_ranges"] == 3000
+    assert comp["total_differing_bytes"] == 3000 * 16
+
+    # Also verify hex preview bounding on a single large 16 KiB differing run.
+    big_fail_buf = bytearray(size)
+    big_fail_buf[0:16384] = bytes([0xAA] * 16384)
+    big_comp = compare_persistent_states(
+        PersistentState([RegionState.from_bytes("nvm", 0x10100000, bytes(big_fail_buf))]),
+        passing_state,
+    )
+    assert len(big_comp["ranges"]) == 1
+    assert big_comp["total_ranges"] == 1
+    assert big_comp["total_differing_bytes"] == 16384
+    assert big_comp["truncated"] is True
+    assert big_comp["ranges"][0]["hex_truncated"] is True
+    assert big_comp["ranges"][0]["length"] == 16384
+    assert len(big_comp["ranges"][0]["failing_hex"]) == 128
+    assert len(big_comp["ranges"][0]["passing_hex"]) == 128
+
+    # AT1 & AT2 end-to-end: 10 failing cuts over such 128 KiB / 3,000-run states + 1 passing sibling.
+    def _encode_state(buf: bytearray) -> dict:
+        return {
+            "base_address": "0x10100000",
+            "size": len(buf),
+            "zlib_b64": base64.b64encode(zlib.compress(bytes(buf), 1)).decode("ascii"),
+        }
+
+    encoded_pass = _encode_state(passing_buf)
+    encoded_fail = _encode_state(failing_buf)
+    cal_ops = [
+        {
+            "kind": "write",
+            "operation_index": i,
+            "write_index": i + 1,
+            "offset": i * 32,
+            "address": f"0x{0x10100000 + i * 32:08X}",
+            "width": 16,
+            "pc": "0x08001000",
+            "call_context": "0x08001000@0x08000F00@0x20001000@0x0@0x0@00",
+        }
+        for i in range(64)
+    ]
+
+    passing_row = row(
+        0,
+        "success",
+        fault_at=0,
+        fault_type="w",
+        _pre_recovery_state=encoded_pass,
+    )
+    failing_rows = [
+        row(
+            i + 1,
+            "hard_fault",
+            fault_at=i + 1,
+            fault_type="w",
+            fault_class="unrecoverable",
+            _pre_recovery_state=encoded_fail,
+        )
+        for i in range(10)
+    ]
+    all_rows = [passing_row] + failing_rows
+    explain_recovery_failures(
+        all_rows,
+        "success",
+        None,
+        ROOT,
+        flash_base=0x10100000,
+        calibration_operations=cal_ops,
+    )
+
+    for f_row in failing_rows:
+        exp = f_row["failure_explanation"]
+        sc = exp["state_comparison"]
+        assert len(sc["ranges"]) <= 64
+        assert sc["truncated"] is True
+        assert sc["total_ranges"] == 3000
+        assert sc["total_differing_bytes"] == 3000 * 16
+        assert len(json.dumps(exp)) < 100_000
+
+    # AT2: summary.runtime_sweep.failures keeps message, cuts, passing_sibling, and totals,
+    # with NO ranges arrays anywhere under summary.runtime_sweep.failures, and stdout JSON < 1 MB.
+    from profile_loader import load_profile
+    minimal_profile = load_profile(
+        str(ROOT / "examples" / "phase2_mram_parity" / "profile_state_search.yaml"),
+        repo_root=ROOT,
+    )
+    summary = summarize_runtime_sweep(all_rows, total_writes=3000, profile=minimal_profile)
+    summary_failures = summary.get("failures") or []
+    assert len(summary_failures) == 10
+    for sf in summary_failures:
+        f_exp = sf["failure_explanation"]
+        assert f_exp.get("message")
+        assert isinstance(f_exp.get("cuts"), list)
+        assert f_exp.get("passing_sibling") is not None
+        sc_sum = f_exp["state_comparison"]
+        assert "ranges" not in sc_sum
+        assert sc_sum["total_ranges"] == 3000
+        assert sc_sum["total_differing_bytes"] == 3000 * 16
+        assert sc_sum["truncated"] is True
+
+    def _contains_ranges_list(obj) -> bool:
+        if isinstance(obj, dict):
+            if "ranges" in obj and isinstance(obj["ranges"], list):
+                return True
+            return any(_contains_ranges_list(v) for v in obj.values())
+        if isinstance(obj, list):
+            return any(_contains_ranges_list(v) for v in obj)
+        return False
+
+    assert not _contains_ranges_list(summary["failures"])
+    stdout_payload = json.dumps(
+        {
+            "profile": "bounded_diff_test",
+            "verdict": "FAIL",
+            "point_counts": summary.get("point_counts"),
+            "summary": {"runtime_sweep": summary},
+        },
+        indent=2,
+        sort_keys=True,
+    )
+    assert len(stdout_payload) < 1_000_000

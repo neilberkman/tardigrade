@@ -17,7 +17,12 @@ from fault_classification import (
     result_recovered_after_failure,
 )
 from recovery_search import (
-    attribute_ranges_to_operations, compare_persistent_states, passing_siblings,
+    DEFAULT_STATE_COMPARISON_MAX_PREVIEW_BYTES,
+    DEFAULT_STATE_COMPARISON_MAX_RANGES,
+    attribute_ranges_to_operations,
+    bound_state_comparison,
+    compare_persistent_states,
+    passing_siblings,
 )
 from recovery_state import PersistentState, merge_operation_traces
 from report_points import point_cuts, point_findings, point_status
@@ -109,7 +114,13 @@ def _snapshot_bytes(snapshot):
     return (image["sha256"], base, extent), values
 
 
-def compare_snapshots(failing, passing):
+def compare_snapshots(
+    failing,
+    passing,
+    *,
+    max_ranges=DEFAULT_STATE_COMPARISON_MAX_RANGES,
+    max_preview_bytes=DEFAULT_STATE_COMPARISON_MAX_PREVIEW_BYTES,
+):
     """Compare at the cut, before recovery mutates either state."""
     if not failing or not passing:
         return {"status": "snapshots_unavailable"}
@@ -120,15 +131,29 @@ def compare_snapshots(failing, passing):
         "uncorrectable_only_in_passing": sorted(good_marks - bad_marks),
     }
     if failing.get("sha256") and failing["sha256"] == passing.get("sha256"):
-        return dict(result, status="identical_snapshot_bytes", ranges=[])
+        return dict(
+            result,
+            status="identical_snapshot_bytes",
+            ranges=[],
+            total_ranges=0,
+            total_differing_bytes=0,
+            truncated=False,
+        )
     bad = _snapshot_bytes(failing)
     good = _snapshot_bytes(passing)
     if bad is None or good is None or bad[0] != good[0]:
         return dict(result, status="no_complete_common_extent")
     (_, base, extent), left = bad
     _, right = good
+    max_r = max(1, int(max_ranges))
+    max_preview = max(1, int(max_preview_bytes))
     ranges = []
+    total_ranges = 0
+    total_differing_bytes = 0
+    any_hex_truncated = False
     last = None
+    active_span = None
+    active_len = 0
     for address in sorted(left.keys() | right.keys()):
         # Both records use the same reference image. An omitted byte equals
         # the reference value recorded by the side that differs there.
@@ -139,12 +164,36 @@ def compare_snapshots(failing, passing):
             return dict(result, status="inconsistent_reference")
         if f == p:
             continue
+        total_differing_bytes += 1
         if address != last:
-            ranges.append({"address": f"0x{address:08X}", "failing_hex": "", "passing_hex": ""})
-        ranges[-1]["failing_hex"] += f"{f:02x}"
-        ranges[-1]["passing_hex"] += f"{p:02x}"
+            total_ranges += 1
+            active_len = 0
+            if len(ranges) < max_r:
+                active_span = {"address": f"0x{address:08X}", "failing_hex": "", "passing_hex": ""}
+                ranges.append(active_span)
+            else:
+                active_span = None
+        active_len += 1
+        if active_span is not None:
+            if active_len <= max_preview:
+                active_span["failing_hex"] += f"{f:02x}"
+                active_span["passing_hex"] += f"{p:02x}"
+            else:
+                active_span["length"] = active_len
+                active_span["hex_truncated"] = True
+                any_hex_truncated = True
         last = address + 1
-    return dict(result, status="compared_identity_slot", base=f"0x{base:08X}", size=extent, ranges=ranges)
+    truncated = (total_ranges > len(ranges)) or any_hex_truncated
+    return dict(
+        result,
+        status="compared_identity_slot",
+        base=f"0x{base:08X}",
+        size=extent,
+        ranges=ranges,
+        total_ranges=total_ranges,
+        total_differing_bytes=total_differing_bytes,
+        truncated=truncated,
+    )
 
 
 def _endpoint(row, expected, source):
@@ -454,6 +503,7 @@ def _resolve_cuts(row, source, calibration_ops=(), flash_base=0, driver_function
 
 
 def _attribute_comparison_ranges(row, other, comparison, source, calibration_ops=(), flash_base=0, driver_functions=()):
+    bound_state_comparison(comparison)
     ranges = comparison.get("ranges") or []
     if not ranges:
         return
@@ -942,7 +992,12 @@ def _message(endpoint, comparison, cuts=(), reference_passed=True):
 
     if spans:
         span = spans[0]
-        size = len(span["failing_hex"]) // 2
+        raw_len = span.get("length")
+        size = (
+            int(raw_len)
+            if (isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len > 0)
+            else (len(span["failing_hex"]) // 2)
+        )
         suffix = "…" if size > 16 else ""
         old_hex = span["failing_hex"][:32] + suffix
         new_hex = span["passing_hex"][:32] + suffix

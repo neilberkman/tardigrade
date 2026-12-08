@@ -209,9 +209,97 @@ def passing_siblings(records):
         yield row, None, None
 
 
-def compare_persistent_states(failing, passing):
+DEFAULT_STATE_COMPARISON_MAX_RANGES = 64
+DEFAULT_STATE_COMPARISON_MAX_PREVIEW_BYTES = 64
+
+
+def bound_state_comparison(
+    comparison,
+    max_ranges=DEFAULT_STATE_COMPARISON_MAX_RANGES,
+    max_preview_bytes=DEFAULT_STATE_COMPARISON_MAX_PREVIEW_BYTES,
+):
+    """Cap ``comparison['ranges']`` and hex previews in-place before attribution."""
+    if not isinstance(comparison, dict):
+        return comparison
+    ranges = comparison.get("ranges")
+    if not isinstance(ranges, list) or not ranges:
+        return comparison
+    max_r = max(1, int(max_ranges))
+    max_hex_chars = max(2, int(max_preview_bytes) * 2)
+    existing_total_ranges = comparison.get("total_ranges")
+    existing_total_bytes = comparison.get("total_differing_bytes")
+    existing_truncated = bool(comparison.get("truncated", False))
+
+    computed_total_ranges = len(ranges)
+    computed_total_bytes = 0
+    for span in ranges:
+        if not isinstance(span, dict):
+            continue
+        raw_len = span.get("length")
+        if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len > 0:
+            computed_total_bytes += raw_len
+        else:
+            computed_total_bytes += len(str(span.get("failing_hex") or "")) // 2
+
+    truncated = existing_truncated
+    if len(ranges) > max_r:
+        ranges = ranges[:max_r]
+        comparison["ranges"] = ranges
+        truncated = True
+
+    for span in ranges:
+        if not isinstance(span, dict):
+            continue
+        f_hex = str(span.get("failing_hex") or "")
+        p_hex = str(span.get("passing_hex") or "")
+        if len(f_hex) > max_hex_chars or len(p_hex) > max_hex_chars:
+            full_len = max(len(f_hex), len(p_hex)) // 2
+            span.setdefault("length", full_len)
+            span["failing_hex"] = f_hex[:max_hex_chars]
+            span["passing_hex"] = p_hex[:max_hex_chars]
+            span["hex_truncated"] = True
+            truncated = True
+
+    if existing_total_ranges is None or truncated:
+        comparison["total_ranges"] = (
+            max(int(existing_total_ranges), computed_total_ranges)
+            if isinstance(existing_total_ranges, int)
+            and not isinstance(existing_total_ranges, bool)
+            else computed_total_ranges
+        )
+    if existing_total_bytes is None or truncated:
+        comparison["total_differing_bytes"] = (
+            max(int(existing_total_bytes), computed_total_bytes)
+            if isinstance(existing_total_bytes, int)
+            and not isinstance(existing_total_bytes, bool)
+            else computed_total_bytes
+        )
+    if "truncated" not in comparison or truncated:
+        comparison["truncated"] = bool(truncated)
+    return comparison
+
+
+def compare_persistent_states(
+    failing,
+    passing,
+    max_ranges=DEFAULT_STATE_COMPARISON_MAX_RANGES,
+    max_preview_bytes=DEFAULT_STATE_COMPARISON_MAX_PREVIEW_BYTES,
+):
     """Compare the actual pre-recovery states retained by the explorer."""
-    ranges = []
+    max_r = max(1, int(max_ranges))
+    max_preview = max(1, int(max_preview_bytes))
+    kept_ranges = []
+    totals = [0, 0]
+
+    def _record_run(left_region, right_region, run_start, run_end):
+        run_len = run_end - run_start
+        if run_len <= 0:
+            return
+        totals[0] += 1
+        totals[1] += run_len
+        if len(kept_ranges) < max_r:
+            kept_ranges.append((left_region, right_region, run_start, run_end))
+
     for left in failing.regions:
         right = passing.region(left.name)
         if (left.base_address, left.length) != (right.base_address, right.length):
@@ -221,7 +309,7 @@ def compare_persistent_states(failing, passing):
             offset = index * left.chunk_size
             if bad == good:
                 if start is not None:
-                    ranges.append((left, right, start, offset))
+                    _record_run(left, right, start, offset)
                     start = None
                 continue
             for i in range(len(bad)):
@@ -229,25 +317,41 @@ def compare_persistent_states(failing, passing):
                     if start is None:
                         start = offset + i
                 elif start is not None:
-                    end = offset + i
-                    ranges.append((left, right, start, end))
+                    _record_run(left, right, start, offset + i)
                     start = None
         if start is not None:
-            ranges.append((left, right, start, left.length))
+            _record_run(left, right, start, left.length)
 
     def addresses(state, marks):
         return ["0x{:08X}".format(state.region(name).base_address + offset)
                 for name, offset in sorted(marks)]
 
+    any_hex_truncated = False
+    serialized_ranges = []
+    for left, right, start, end in kept_ranges:
+        byte_len = end - start
+        preview_len = min(byte_len, max_preview)
+        span = {
+            "region": left.name,
+            "address": "0x{:08X}".format(left.base_address + start),
+            "failing_hex": binascii.hexlify(left.read(start, preview_len)).decode("ascii"),
+            "passing_hex": binascii.hexlify(right.read(start, preview_len)).decode("ascii"),
+        }
+        if preview_len < byte_len:
+            span["length"] = byte_len
+            span["hex_truncated"] = True
+            any_hex_truncated = True
+        serialized_ranges.append(span)
+
+    total_ranges, total_differing_bytes = totals[0], totals[1]
+    truncated = (total_ranges > len(kept_ranges)) or any_hex_truncated
     bad_values, good_values = dict(failing.persistent_values), dict(passing.persistent_values)
     return {
         "status": "compared_persistent_state",
-        "ranges": [
-            {"region": left.name, "address": "0x{:08X}".format(left.base_address + start),
-             "failing_hex": binascii.hexlify(left.read(start, end - start)).decode("ascii"),
-             "passing_hex": binascii.hexlify(right.read(start, end - start)).decode("ascii")}
-            for left, right, start, end in ranges
-        ],
+        "ranges": serialized_ranges,
+        "total_ranges": total_ranges,
+        "total_differing_bytes": total_differing_bytes,
+        "truncated": truncated,
         "uncorrectable_only_in_failing": addresses(failing, failing.uncorrectable_words - passing.uncorrectable_words),
         "uncorrectable_only_in_passing": addresses(passing, passing.uncorrectable_words - failing.uncorrectable_words),
         "persistent_values": [
@@ -599,7 +703,13 @@ def attribute_ranges_to_operations(
             start = int(str(span["address"]), 0)
         except Exception:
             continue
-        span_len = max(1, len(str(span.get("failing_hex") or "")) // 2)
+        raw_span_len = span.get("length")
+        span_len = max(
+            1,
+            int(raw_span_len)
+            if (isinstance(raw_span_len, int) and not isinstance(raw_span_len, bool) and raw_span_len > 0)
+            else (len(str(span.get("failing_hex") or "")) // 2),
+        )
         end = start + span_len
         overlapping = [
             item
