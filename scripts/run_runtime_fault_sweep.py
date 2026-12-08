@@ -26628,6 +26628,8 @@ trace_file_bin_path = str(monitor.GetVariable('trace_file_bin')).strip()
 erase_trace_file_bin_path = str(monitor.GetVariable('erase_trace_file_bin')).strip()
 trace_data_loaded = None
 _validated_trace_data_loaded = None
+_mram_program_trace_loaded = None
+_mram_program_trace_loaded_path = None
 erase_trace_loaded = None
 trace_replay_engine = None
 trace_replay_engine_attempted = False
@@ -27329,7 +27331,26 @@ def _little_endian_trace_value(values):
     return value
 
 
+def _cached_mram_program_trace_data(path):
+    global _mram_program_trace_loaded, _mram_program_trace_loaded_path
+    if (
+        _mram_program_trace_loaded is not None
+        and _mram_program_trace_loaded_path == path
+    ):
+        return _mram_program_trace_loaded
+    events = load_mram_program_trace_data(path)
+    _mram_program_trace_loaded = events
+    _mram_program_trace_loaded_path = path
+    return events
+
+
 def _mram_program_trace_events_for_replay(path):
+    loader = globals().get('_cached_mram_program_trace_data')
+    events = (
+        loader(path)
+        if callable(loader)
+        else load_mram_program_trace_data(path)
+    )
     return [
         (
             int(event['write_index']),
@@ -27337,7 +27358,7 @@ def _mram_program_trace_events_for_replay(path):
             int(event['value']),
             int(event['width']),
         )
-        for event in load_mram_program_trace_data(path)
+        for event in events
     ]
 
 
@@ -27347,14 +27368,18 @@ def _deferred_mram_replay_fault_evidence(
     post_fault_value,
     marked_uncorrectable=False,
 ):
-    """Build exact evidence from an authenticated deferred replay trace."""
+    """Build exact evidence from an authenticated MRAM calibration program trace."""
     if (
         backend.get('kind') != 'mram'
-        or not int(tracking_start_address_config or 0)
         or not program_trace_file_path
     ):
         return None
-    events = load_mram_program_trace_data(program_trace_file_path)
+    loader = globals().get('_cached_mram_program_trace_data')
+    events = (
+        loader(program_trace_file_path)
+        if callable(loader)
+        else load_mram_program_trace_data(program_trace_file_path)
+    )
     backend_index = int(selected_write_index) + 1
     matching = [
         event for event in events
@@ -27362,7 +27387,7 @@ def _deferred_mram_replay_fault_evidence(
     ]
     if len(matching) != 1:
         raise RuntimeError(
-            'deferred exact MRAM replay has no unique program record for cut {}'.format(
+            'exact MRAM replay has no unique program record for cut {}'.format(
                 selected_write_index
             )
         )
@@ -27373,7 +27398,7 @@ def _deferred_mram_replay_fault_evidence(
         event['pre_program_value']
     ) & mask:
         raise RuntimeError(
-            'deferred exact MRAM replay pre-program bytes disagree at cut {}'.format(
+            'exact MRAM replay pre-program bytes disagree at cut {}'.format(
                 selected_write_index
             )
         )
@@ -28867,7 +28892,6 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
             if (
                 fault_injected
                 and backend.get('kind') == 'mram'
-                and int(tracking_start_address_config or 0)
             )
             else writes_applied
         )
@@ -28890,7 +28914,6 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
         fault_injected
         and mram_power_loss_torn
         and backend.get('kind') == 'mram'
-        and int(tracking_start_address_config or 0)
     ):
         mram_fault_evidence = _deferred_mram_replay_fault_evidence(
             fault_at,
@@ -37221,6 +37244,7 @@ def _apply_audit_session_request(cmd, req):
     global trace_file_path, program_trace_file_path, erase_trace_file_path
     global trace_file_bin_path, erase_trace_file_bin_path
     global trace_data_loaded, _validated_trace_data_loaded, erase_trace_loaded
+    global _mram_program_trace_loaded, _mram_program_trace_loaded_path
     global trace_replay_engine, trace_replay_engine_attempted
     global _native_writeback_replay_eligibility, tracking_base_state_loaded
     global phase2_state_search, chain_corpus_file, chain_corpus
@@ -37261,6 +37285,8 @@ def _apply_audit_session_request(cmd, req):
     erase_trace_file_bin_path = str(req.get('erase_trace_file_bin') or '').strip()
     trace_data_loaded = None
     _validated_trace_data_loaded = None
+    _mram_program_trace_loaded = None
+    _mram_program_trace_loaded_path = None
     erase_trace_loaded = None
     trace_replay_engine = None
     trace_replay_engine_attempted = False

@@ -23,6 +23,7 @@ IRONPYTHON_HELPERS = (
     ROOT / "scripts" / "writeback_reconstruction.py",
     ROOT / "scripts" / "recovery_coverage.py",
     ROOT / "scripts" / "recovery_search.py",
+    ROOT / "scripts" / "first_cut_states.py",
 )
 
 
@@ -640,6 +641,23 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
                 0xAABB3344,
             )
 
+        # Item 181: tracking from reset (tracking_start_address_config == 0)
+        # emits the same exact fault evidence from the calibration program trace.
+        namespace["tracking_start_address_config"] = 0
+        reset_evidence = namespace["_deferred_mram_replay_fault_evidence"](
+            0,
+            0xAABBCCDD,
+            0xAABB3344,
+            marked_uncorrectable=True,
+        )
+        self.assertEqual(reset_evidence, evidence)
+
+        # Still returns None without a program trace file or on non-MRAM backends.
+        namespace["program_trace_file_path"] = ""
+        self.assertIsNone(
+            namespace["_deferred_mram_replay_fault_evidence"](0, 0xAABBCCDD, 0xAABB3344)
+        )
+
     def test_terminal_self_branch_requires_fault_context_or_known_halt(self) -> None:
         tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))
         function = next(
@@ -862,6 +880,17 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
                 self.assertFalse(
                     any(isinstance(node, ast.Nonlocal) for node in ast.walk(tree)),
                     "Python 3-only closure rebinding in {}".format(path.name),
+                )
+                self.assertFalse(
+                    any(
+                        isinstance(node, ast.FunctionDef) and node.args.kwonlyargs
+                        for node in ast.walk(tree)
+                    ),
+                    "Python 3-only keyword-only args in {}".format(path.name),
+                )
+                self.assertFalse(
+                    any(isinstance(node, ast.JoinedStr) for node in ast.walk(tree)),
+                    "Python 3-only f-string in {}".format(path.name),
                 )
                 self.assertNotIn("bytes([", text)
 
