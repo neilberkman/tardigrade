@@ -253,6 +253,10 @@ def test_flash_list_program_cross_check_keeps_the_selected_partial_bits_state(tm
     )
     peripheral = type("Flash", (), {"TornWordMode": "partial_bits"})()
 
+    expected_writes = [
+        (idx, 0, 0x1180C000, 4) for idx in range(1, cut + 2)
+    ]
+
     def run_execute_fault(fault_at, fault_type, **kwargs):
         assert fault_at == cut
         assert fault_type == "w"
@@ -265,7 +269,7 @@ def test_flash_list_program_cross_check_keeps_the_selected_partial_bits_state(tm
             True,
             replay_snapshot,
             (),
-            {"writes": [], "erases": []},
+            {"writes": list(expected_writes), "erases": []},
             kwargs["replay_cross_check_mode"],
         )
         return {"trace_replay_cross_check": status}
@@ -278,7 +282,7 @@ def test_flash_list_program_cross_check_keeps_the_selected_partial_bits_state(tm
             "replay_cross_check_selected": replay_cross_check_selected,
             "_replay_storage_geometry": lambda: (0x1000, 4, 4, 0xFF),
             "run_execute_fault": run_execute_fault,
-            "_replay_cross_check_expected_traces": lambda: ([], []),
+            "_replay_cross_check_expected_traces": lambda: (list(expected_writes), []),
             "_base_fault_type_code": lambda value: value,
             "first_pre_cut_trace_difference": first_pre_cut_trace_difference,
             "first_persistent_difference": first_persistent_difference,
@@ -585,3 +589,98 @@ def test_runtime_wires_checks_into_native_python_erase_and_writeback_paths():
     assert calls("run_trace_replay_fault", "_run_replay_cross_check_live_cut")
     assert calls("_dispatch_fault_point", "_run_execute_erase_with_replay_cross_check")
     assert calls("run_execute_fault", "writeback_strip_uncommitted_from_snapshot")
+
+
+def test_live_cross_check_validates_interrupted_operation_fields_in_untouched_mode():
+    """Item 186 AT1, AT2, AT3: live cross-check rejects mismatched or missing interrupted op even when retained bytes match."""
+    ns = _runtime_functions("_evaluate_replay_cross_check_live_cut")
+    cal_writes = [
+        (1, 0x00, 0x1122334455667788, 8),
+        (2, 0x08, 0xAABBCCDDEEFF0011, 8),
+    ]
+    cal_erases = [
+        {"erase_index": 1, "flash_offset": 0x100, "writes_at_this_point": 2, "erase_size": 0x1000},
+    ]
+    ns.update({
+        "_base_fault_type_code": lambda value: value,
+        "_replay_cross_check_expected_traces": lambda: (list(cal_writes), list(cal_erases)),
+        "first_pre_cut_trace_difference": first_pre_cut_trace_difference,
+        "first_persistent_difference": first_persistent_difference,
+        "format_replay_cross_check_error": format_replay_cross_check_error,
+    })
+
+    retained = b"\xFF" * 16
+    expected_state = PersistentState.from_bytes(retained, base_address=0x00400000)
+
+    # AT1: w[0] in untouched mode rejects mismatched payload, offset, width, or missing live entry.
+    for bad_live_writes in (
+        [(1, 0x00, 0x99AABBCCDDEEFF00, 8)],  # different intended payload
+        [(1, 0x08, 0x1122334455667788, 8)],  # different offset/address
+        [(1, 0x00, 0x11223344, 4)],          # different width
+        [],                                  # omitted interrupted write
+    ):
+        status = ns["_evaluate_replay_cross_check_live_cut"](
+            0, "w", expected_state, True, retained, (),
+            {"writes": bad_live_writes, "erases": []},
+            "python",
+        )
+        assert status["matched"] is False
+        assert status["error_kind"] == "interrupted_operation_diverged"
+        assert status["first_difference"]["kind"] == "interrupted_operation_diverged"
+        assert status["first_difference"]["operation"] == "write"
+
+    # AT2: w[1] in untouched mode where write 1 matches and only write 2's intended bytes differ.
+    status_w1 = ns["_evaluate_replay_cross_check_live_cut"](
+        1, "w", expected_state, True, retained, (),
+        {
+            "writes": [
+                (1, 0x00, 0x1122334455667788, 8),
+                (2, 0x08, 0x0102030405060708, 8),
+            ],
+            "erases": [],
+        },
+        "python",
+    )
+    assert status_w1["matched"] is False
+    assert status_w1["error_kind"] == "interrupted_operation_diverged"
+    assert status_w1["first_difference"]["expected"]["write_index"] == 2
+    assert status_w1["first_difference"]["observed"]["write_index"] == 2
+
+    # AT3: Matching interrupted operation passes for both w[0] and w[1].
+    status_ok0 = ns["_evaluate_replay_cross_check_live_cut"](
+        0, "w", expected_state, True, retained, (),
+        {"writes": [(1, 0x00, 0x1122334455667788, 8)], "erases": []},
+        "python",
+    )
+    assert status_ok0["matched"] is True
+
+    status_ok1 = ns["_evaluate_replay_cross_check_live_cut"](
+        1, "w", expected_state, True, retained, (),
+        {"writes": list(cal_writes), "erases": []},
+        "python",
+    )
+    assert status_ok1["matched"] is True
+
+    # Erase cut e[0] also validates interrupted erase fields (offset, writes_at_this_point, erase_size).
+    for bad_live_erases in (
+        [{"erase_index": 1, "flash_offset": 0x200, "writes_at_this_point": 2, "erase_size": 0x1000}],
+        [{"erase_index": 1, "flash_offset": 0x100, "writes_at_this_point": 1, "erase_size": 0x1000}],
+        [{"erase_index": 1, "flash_offset": 0x100, "writes_at_this_point": 2, "erase_size": 0x2000}],
+        [],
+    ):
+        status_e_bad = ns["_evaluate_replay_cross_check_live_cut"](
+            0, "e", expected_state, True, retained, (),
+            {"writes": list(cal_writes), "erases": bad_live_erases},
+            "computed_erase",
+        )
+        assert status_e_bad["matched"] is False
+        assert status_e_bad["error_kind"] == "interrupted_operation_diverged"
+        assert status_e_bad["first_difference"]["operation"] == "erase"
+
+    status_e_ok = ns["_evaluate_replay_cross_check_live_cut"](
+        0, "e", expected_state, True, retained, (),
+        {"writes": list(cal_writes), "erases": list(cal_erases)},
+        "computed_erase",
+    )
+    assert status_e_ok["matched"] is True
+
