@@ -132,7 +132,14 @@ from security_state_layout import analyze_persistent_state_layout
 from finding_validator import validate_runtime_findings
 from authorization_review_analyzer import analyze_authorization_review, load_trace
 from audit_session import PersistentAuditSession
-from memory_telemetry import RunMemoryTracker, merge_memory_snapshots
+from memory_telemetry import (
+    DEFAULT_MEMORY_HEADROOM,
+    RunMemoryTracker,
+    WorkerSizingDecision,
+    merge_memory_snapshots,
+    resolve_memory_limit,
+    resolve_worker_count,
+)
 import renode_runner as _renode_runner_mod
 import sweep as _sweep_mod
 from sweep import (
@@ -1511,7 +1518,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
     parser.add_argument(
         "--workers", default=1, action=_ExplicitWorkersAction,
-        help="Number of parallel Renode instances (1-64), or 'profile'/'auto' to defer to the profile (default: 1).",
+        help=(
+            "Number of parallel Renode instances (1-64), 'auto' for memory-aware sizing "
+            "(caps to floor(limit * 0.85 / per-worker calibration peak)), or 'profile' to "
+            "defer to the profile setting (default: 1)."
+        ),
     )
     parser.add_argument(
         "--torn-word-mode",
@@ -1725,21 +1736,87 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return args
 
 
+def _resolve_worker_request(
+    args: argparse.Namespace,
+    profile: ProfileConfig,
+) -> Tuple[str, Optional[int]]:
+    """Return ``(mode, requested_workers)`` before memory-limit capping."""
+    if getattr(args, "_workers_explicit", False):
+        return "explicit", max(1, int(args.workers))
+    search_cfg = profile.fault_sweep.phase2_fault.state_search
+    if search_cfg.enabled and (search_cfg.replay_only or search_cfg.plan_only):
+        return "explicit", 1
+
+    sentinel = getattr(args, "_workers_sentinel", None)
+    if sentinel == "auto":
+        if search_cfg.enabled:
+            raw_ss = getattr(search_cfg, "workers", 1)
+            if isinstance(raw_ss, str) and raw_ss.strip().lower() == "auto":
+                return "auto", None
+            ss_int = max(1, int(raw_ss or 1))
+            return "auto", (ss_int if ss_int > 1 else None)
+        fs_workers = getattr(profile.fault_sweep, "workers", None)
+        if isinstance(fs_workers, str) and fs_workers.strip().lower() == "auto":
+            return "auto", None
+        if fs_workers is not None:
+            fs_int = max(1, int(fs_workers))
+            return "auto", (fs_int if fs_int > 1 else None)
+        return "auto", None
+
+    if search_cfg.enabled:
+        raw_ss = getattr(search_cfg, "workers", 1)
+        if isinstance(raw_ss, str) and raw_ss.strip().lower() == "auto":
+            return "auto", None
+        return "explicit", max(1, int(raw_ss or 1))
+    fs_workers = getattr(profile.fault_sweep, "workers", None)
+    if isinstance(fs_workers, str) and fs_workers.strip().lower() == "auto":
+        return "auto", None
+    if fs_workers is not None:
+        return "explicit", max(1, int(fs_workers))
+    return "explicit", max(1, int(args.workers))
+
+
+def _resolve_effective_workers_decision(
+    args: argparse.Namespace,
+    profile: ProfileConfig,
+    *,
+    per_worker_peak_bytes: Optional[int] = None,
+    headroom: float = DEFAULT_MEMORY_HEADROOM,
+    cgroup_dir: Optional[Path] = None,
+    cpu_count: Optional[int] = None,
+    available_memory_bytes: Optional[int] = None,
+) -> WorkerSizingDecision:
+    mode, requested = _resolve_worker_request(args, profile)
+    return resolve_worker_count(
+        mode=mode,
+        requested_workers=requested,
+        per_worker_peak_bytes=per_worker_peak_bytes,
+        headroom=headroom,
+        cgroup_dir=cgroup_dir,
+        cpu_count=cpu_count,
+        available_memory_bytes=available_memory_bytes,
+    )
+
+
 def _resolve_effective_workers(
     args: argparse.Namespace,
     profile: ProfileConfig,
+    *,
+    per_worker_peak_bytes: Optional[int] = None,
+    headroom: float = DEFAULT_MEMORY_HEADROOM,
+    cgroup_dir: Optional[Path] = None,
+    cpu_count: Optional[int] = None,
+    available_memory_bytes: Optional[int] = None,
 ) -> int:
-    if getattr(args, "_workers_explicit", False):
-        return max(1, int(args.workers))
-    search_cfg = profile.fault_sweep.phase2_fault.state_search
-    if search_cfg.enabled:
-        if search_cfg.replay_only or search_cfg.plan_only:
-            return 1
-        return max(1, int(getattr(search_cfg, "workers", 1) or 1))
-    fs_workers = getattr(profile.fault_sweep, "workers", None)
-    if fs_workers is not None:
-        return max(1, int(fs_workers))
-    return max(1, int(args.workers))
+    return _resolve_effective_workers_decision(
+        args,
+        profile,
+        per_worker_peak_bytes=per_worker_peak_bytes,
+        headroom=headroom,
+        cgroup_dir=cgroup_dir,
+        cpu_count=cpu_count,
+        available_memory_bytes=available_memory_bytes,
+    ).effective_workers
 
 
 def _parse_cli_torn_word_modes(raw_values: Iterable[str]) -> List[Any]:
@@ -4453,7 +4530,24 @@ def _main_single() -> int:
                 chain_corpus_context=chain_corpus_context,
             )
         use_calibration_traces = search_config.enabled or not args.no_trace_replay
-        effective_workers = _resolve_effective_workers(args, profile)
+        cal_peak_rss_for_workers = (
+            int(cal.peak_rss_bytes)
+            if (
+                cal is not None
+                and isinstance(getattr(cal, "peak_rss_bytes", None), int)
+                and not isinstance(getattr(cal, "peak_rss_bytes", None), bool)
+                and int(cal.peak_rss_bytes) > 0
+            )
+            else None
+        )
+        worker_sizing_decision = _resolve_effective_workers_decision(
+            args,
+            profile,
+            per_worker_peak_bytes=cal_peak_rss_for_workers,
+        )
+        effective_workers = worker_sizing_decision.effective_workers
+        if worker_sizing_decision.warning:
+            print(worker_sizing_decision.warning, file=sys.stderr)
         _active_audit_session = None
         if _use_persistent_session and not zero_point_execute_request:
             _should_start_session_for_sweep = bool(
@@ -4622,7 +4716,7 @@ def _main_single() -> int:
                     work_dir=work_dir / "terminal_error_escape",
                     renode_remote_server_dir=args.renode_remote_server_dir,
                     include_control=True,
-                    num_workers=_resolve_effective_workers(args, profile),
+                    num_workers=effective_workers,
                     evaluation_mode="execute",
                     max_batch_points=args.max_batch_points,
                     trace_file=None,
@@ -4807,6 +4901,8 @@ def _main_single() -> int:
             run_memory.snapshot(calibration_peak_rss_bytes=cal_peak_rss),
             calibration_peak_rss_bytes=cal_peak_rss,
         )
+        sweep_memory_snapshot["memory_limit_bytes"] = worker_sizing_decision.memory_limit_bytes
+        sweep_memory_snapshot["memory_limit_source"] = worker_sizing_decision.memory_limit_source
         sweep_summary["memory"] = sweep_memory_snapshot
         if isinstance(sweep_summary.get("recovery_state_search"), dict):
             rs_mem = sweep_summary["recovery_state_search"].get("memory")
@@ -4832,7 +4928,7 @@ def _main_single() -> int:
             robot_vars=robot_vars,
             work_dir=work_dir,
             renode_remote_server_dir=args.renode_remote_server_dir,
-            num_workers=_resolve_effective_workers(args, profile),
+            num_workers=effective_workers,
             max_batch_points=args.max_batch_points,
             max_writes=max_writes,
             no_hash_bypass=effective_no_hash_bypass,
@@ -4930,7 +5026,7 @@ def _main_single() -> int:
                             robot_vars=robot_vars,
                             work_dir=work_dir,
                             renode_remote_server_dir=args.renode_remote_server_dir,
-                            num_workers=_resolve_effective_workers(args, profile),
+                            num_workers=effective_workers,
                             keep_run_artifacts=args.keep_run_artifacts,
                             profile_initial_state_name=args.initial_state or None,
                             profile_strict=args.strict_profile,
@@ -5146,6 +5242,7 @@ def _main_single() -> int:
                 "campaign_command": " ".join(shlex.quote(a) for a in command_parts),
                 "artifacts_dir": report_artifacts_dir,
                 "workers": effective_workers,
+                "worker_sizing": worker_sizing_decision.to_dict(),
                 "not_requested_expected_points": list(
                     not_requested_expected_points
                 ),
@@ -5170,11 +5267,15 @@ def _main_single() -> int:
                     ),
                 },
             },
-            "memory": merge_memory_snapshots(
-                sweep_summary.get("memory"),
-                run_memory.snapshot(calibration_peak_rss_bytes=cal_peak_rss),
-                calibration_peak_rss_bytes=cal_peak_rss,
-            ),
+            "memory": {
+                **merge_memory_snapshots(
+                    sweep_summary.get("memory"),
+                    run_memory.snapshot(calibration_peak_rss_bytes=cal_peak_rss),
+                    calibration_peak_rss_bytes=cal_peak_rss,
+                ),
+                "memory_limit_bytes": worker_sizing_decision.memory_limit_bytes,
+                "memory_limit_source": worker_sizing_decision.memory_limit_source,
+            },
             **_report_provenance(profile, repo_root),
         }
         if shard_inputs:
