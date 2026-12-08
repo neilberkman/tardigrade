@@ -1461,6 +1461,244 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
                 ["confirm_state"],
             )
 
+    def test_trace_replay_preserves_update_sequence_phase1_warm_reset_kind(self) -> None:
+        """Item 183 AT1: trace replay emits initial_reset_kind='warm' and ['warm', 'power_loss', 'warm'] on update_sequence profiles."""
+        import os
+        import time as _time
+        import types
+
+        sweep_py = ROOT / "scripts" / "run_runtime_fault_sweep.py"
+        tree = ast.parse(sweep_py.read_text(encoding="utf-8"), filename=str(sweep_py))
+        wanted = {
+            "_phase1_initial_reset_kind",
+            "_set_next_reset_kind",
+            "_reset_trial_boot_history",
+            "_sync_boot_reset_kinds_from_domain",
+            "_before_machine_reset",
+            "_after_machine_reset",
+            "annotate_boot_span_result",
+            "run_trace_replay_fault_native",
+            "run_trace_replay_fault",
+        }
+        selected = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in wanted
+        ]
+        self.assertEqual({n.name for n in selected}, wanted)
+
+        class _FakeArray:
+            @staticmethod
+            def CreateInstance(_elem_type, length: int):
+                return bytearray(length)
+
+        fake_system = types.ModuleType("System")
+        fake_system.Byte = int
+        fake_system.Array = _FakeArray
+        prev_system = sys.modules.get("System")
+        sys.modules["System"] = fake_system
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                trace_bin = td_path / "trace.bin"
+                trace_bin.write_bytes(b"\x00" * 12)
+
+                bus_base = 0x10100000
+                flash_size = 0x200
+                storage = bytearray([0xFF] * flash_size)
+                clean_phase_ran = [False]
+
+                class _FakePowerDomain:
+                    def __init__(self) -> None:
+                        self.BootCount = 0
+
+                    def StartTrial(self) -> None:
+                        self.BootCount = 0
+
+                    def PreparePowerOn(self) -> None:
+                        pass
+
+                    def BeginPowerLoss(self) -> None:
+                        pass
+
+                    def EndPowerLoss(self) -> None:
+                        pass
+
+                class _FakeNativeEngine:
+                    LastFaultEncountered = True
+                    LastFaultAddress = bus_base + 0x10
+                    LastFaultWordValue = 0x12345678
+
+                    def Replay(self, _path, stop_at):
+                        return int(stop_at) - 1
+
+                power_domain = _FakePowerDomain()
+                ns: dict = {}
+
+                def _sim_machine_reset() -> None:
+                    ns["_before_machine_reset"]()
+                    power_domain.BootCount += 1
+                    ns["_after_machine_reset"]()
+
+                def _reload_images_cached() -> None:
+                    storage[:] = bytearray([0xFF] * flash_size)
+                    # Simulate cut-0 update_sequence baseline build running a
+                    # clean phase whose own boots mutate _trial_boot_reset_kinds.
+                    if ns.get("update_sequence_enabled") and not clean_phase_ran[0]:
+                        clean_phase_ran[0] = True
+                        ns["_reset_trial_boot_history"]("power_on")
+                        _sim_machine_reset()
+                        ns["_set_next_reset_kind"]("warm")
+                        _sim_machine_reset()
+
+                def _build_fault_result(
+                    fault_at, fault_type, fault_injected, fault_address,
+                    actual_writes, signals, **kw
+                ):
+                    # Simulate boot_cycles=2: cycle 0 already ran via
+                    # restore_flash_and_boot (power_loss), now run follow-up cycle 1 (warm).
+                    ns["_set_next_reset_kind"]("warm")
+                    _sim_machine_reset()
+                    res = {
+                        "fault_at": fault_at,
+                        "fault_type": fault_type,
+                        "fault_injected": fault_injected,
+                        "fault_address": "0x{:08X}".format(int(fault_address)),
+                        "actual_writes": actual_writes,
+                        "signals": dict(signals),
+                        "boot_cycles": [
+                            {"cycle": 0, "reset_kind": "power_loss"},
+                            {"cycle": 1, "reset_kind": "warm"},
+                        ],
+                    }
+                    return ns["annotate_boot_span_result"](res)
+
+                ns.update({
+                    "os": os,
+                    "_time": _time,
+                    "power_domain": power_domain,
+                    "_next_reset_kind": "power_on",
+                    "_current_boot_reset_kind": "power_on",
+                    "_trial_boot_reset_kinds": [],
+                    "_reset_domain_boot_count_seen": 0,
+                    "update_sequence_enabled": True,
+                    "update_sequence_fault_phase": {"name": "faulted_second", "fault_injection": True},
+                    "backend": {
+                        "kind": "mram",
+                        "bus_base": bus_base,
+                        "data": SimpleNamespace(
+                            Size=flash_size,
+                            FlashSize=flash_size,
+                            PageSize=0x100,
+                            EraseFill=0xFF,
+                            Flash=SimpleNamespace(ReadBytes=lambda _o, n: bytes(storage[:n])),
+                        ),
+                    },
+                    "tracking_start_address_config": 0,
+                    "program_trace_file_path": "",
+                    "trace_file_path": "",
+                    "erase_trace_file_path": "",
+                    "trace_file_bin_path": str(trace_bin),
+                    "erase_trace_file_bin_path": "",
+                    "trace_data_loaded": [
+                        (1, 0x10, 0x11111111, 4),
+                        (2, 0x14, 0x22222222, 4),
+                        (3, 0x18, 0x33333333, 4),
+                    ],
+                    "erase_trace_loaded": [],
+                    "_writeback_snapshot_reconstruction_status": None,
+                    "_TRACE_REPLAY_SUPPORTED_FAULT_TYPES": frozenset(("w", "c", "p")),
+                    "_TRACE_REPLAY_WRITE_FAULT_TYPES": frozenset(("c", "p")),
+                    "_WRITE_FAULT_MODE": {},
+                    "_base_fault_type_code": lambda ft: str(ft),
+                    "writeback_active": lambda: False,
+                    "_native_write_trace_is_safe": lambda: True,
+                    "_native_erase_trace_is_safe": lambda: True,
+                    "ensure_trace_replay_engine": lambda: _FakeNativeEngine(),
+                    "_validated_writeback_trace": lambda rows: list(rows),
+                    "log": lambda _msg: None,
+                    "monitor": SimpleNamespace(
+                        Machine={"sysbus.cpu": SimpleNamespace(IsHalted=False, GetRegisterUnsafe=lambda _r: 0x10100010)}
+                    ),
+                    "bus": SimpleNamespace(ReadDoubleWord=lambda _addr: 0x10100000),
+                    "reload_images_cached": _reload_images_cached,
+                    "_hash_bypass_active": False,
+                    "capture_metadata_delta_snapshot": lambda: {},
+                    "_replay_storage_geometry": lambda: (bus_base, flash_size, 0x100, 0xFF),
+                    "_replay_storage_read_bytes": lambda off, length: bytes(storage[off : off + length]),
+                    "_replay_storage_write_bytes": lambda off, data: storage.__setitem__(
+                        slice(off, off + len(data)), bytearray(data)
+                    ),
+                    "to_py_bytes": lambda value: bytearray(value) if value is not None else None,
+                    "mram_torn_word": "half",
+                    "mram_torn_word_seed": 0,
+                    "torn_word_explicit": False,
+                    "_trace_replay_mram_torn_value": lambda value, *_a, **_kw: value,
+                    "_mram_uncorrectable_target": lambda: None,
+                    "_snapshot_mram_uncorrectable_offsets": lambda: [],
+                    "_restore_mram_uncorrectable_offsets": lambda _offs: None,
+                    "_clear_mram_uncorrectable_read_log": lambda: None,
+                    "_deferred_mram_replay_fault_evidence": lambda *a, **kw: None,
+                    "_run_replay_cross_check_live_cut": lambda *a, **kw: None,
+                    "restore_flash_and_boot": lambda _data: _sim_machine_reset(),
+                    "collect_semantic_state": lambda _ctx: {},
+                    "reset_nvmc_for_recovery": lambda: None,
+                    "get_effective_criteria": lambda _ft: {},
+                    "arm_vtor_watchpoint": lambda: None,
+                    "disarm_vtor_watchpoint": lambda: None,
+                    "run_until_done": lambda *a, **kw: {"reason": "vtor_captured", "iters": 1},
+                    "phase2_wall_timeout_s": 5.0,
+                    "phase2_time_slice": 0.01,
+                    "_last_recovery_setup_detail": None,
+                    "get_total_writes": lambda: 0,
+                    "as_int": int,
+                    "evaluate_boot_outcome": lambda *a, **kw: ("success", "exec", {}),
+                    "_attach_uncorrectable_read_signals": lambda *a, **kw: None,
+                    "merge_stop_status_signals": lambda *a, **kw: None,
+                    "fmt_u32": lambda value: "0x{:08X}".format(int(value) & 0xFFFFFFFF),
+                    "_build_fault_result": _build_fault_result,
+                })
+                exec(compile(ast.Module(body=selected, type_ignores=[]), str(sweep_py), "exec"), ns, ns)
+
+                # 1. Python trace replay across 3 write cuts (w[0], w[1], w[2]) on update_sequence.
+                for fp in (0, 1, 2):
+                    row = ns["run_trace_replay_fault"](fp, "w")
+                    self.assertEqual(row["signals"]["trace_replay_mode"], "python")
+                    self.assertEqual(row["initial_reset_kind"], "warm")
+                    self.assertEqual(row["boot_reset_kinds"], ["warm", "power_loss", "warm"])
+                    self.assertEqual(row["final_reset_kind"], "warm")
+
+                # 2. Native trace replay across 3 write cuts on fast backend with update_sequence.
+                ns["backend"]["kind"] = "fast"
+                clean_phase_ran[0] = False
+                for fp in (0, 1, 2):
+                    row = ns["run_trace_replay_fault_native"](fp, "w")
+                    self.assertIsNotNone(row)
+                    self.assertEqual(row["signals"]["trace_replay_mode"], "native")
+                    self.assertEqual(row["initial_reset_kind"], "warm")
+                    self.assertEqual(row["boot_reset_kinds"], ["warm", "power_loss", "warm"])
+                    self.assertEqual(row["final_reset_kind"], "warm")
+
+                # 3. Non-update_sequence profiles keep power_on.
+                ns["update_sequence_enabled"] = False
+                ns["backend"]["kind"] = "mram"
+                row_plain = ns["run_trace_replay_fault"](0, "w")
+                self.assertEqual(row_plain["initial_reset_kind"], "power_on")
+                self.assertEqual(row_plain["boot_reset_kinds"], ["power_on", "power_loss", "warm"])
+
+                # 4. Explicit reset_kind override on update_sequence_fault_phase is honored.
+                ns["update_sequence_enabled"] = True
+                ns["update_sequence_fault_phase"] = {
+                    "name": "faulted_cold",
+                    "fault_injection": True,
+                    "reset_kind": "power_on",
+                }
+                self.assertEqual(ns["_phase1_initial_reset_kind"](), "power_on")
+        finally:
+            if prev_system is None:
+                sys.modules.pop("System", None)
+            else:
+                sys.modules["System"] = prev_system
+
 
 if __name__ == "__main__":
     unittest.main()
