@@ -3091,6 +3091,8 @@ def summarize_runtime_sweep(
         summary["unclassified_findings"] = len(failures)
     if recovery_state_search_batch:
         summary["recovery_state_search"] = dict(recovery_state_search_summary)
+        if isinstance(recovery_state_search_summary.get("memory"), dict):
+            summary["memory"] = dict(recovery_state_search_summary["memory"])
         summary["campaign_integrity"]["batch_requests"] = (
             planned_state_search_requests
         )

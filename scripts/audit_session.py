@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from memory_telemetry import ProcessTreeSampler, get_active_memory_tracker
 from renode_runner import (
     CalibrationResult,
     RenodeTimeoutError,
@@ -218,6 +219,28 @@ class PersistentAuditSession:
         self._closed = False
         self.startup_s: float = 0.0
         self.commands_run: List[str] = []
+        self._memory_sampler: Optional[ProcessTreeSampler] = None
+        self._peak_rss_bytes: int = 0
+
+    @property
+    def peak_rss_bytes(self) -> int:
+        sampler = self._memory_sampler
+        sampled = sampler.peak_rss_bytes if sampler is not None else 0
+        return max(int(self._peak_rss_bytes), int(sampled))
+
+    def _stop_memory_sampler(self) -> int:
+        sampler = self._memory_sampler
+        self._memory_sampler = None
+        if sampler is not None:
+            sampled = sampler.stop()
+            if sampled > self._peak_rss_bytes:
+                self._peak_rss_bytes = sampled
+        active_tracker = get_active_memory_tracker()
+        if active_tracker is not None:
+            active_tracker.unregister_worker("0")
+            if self._peak_rss_bytes > 0:
+                active_tracker.record_worker_peak("0", self._peak_rss_bytes)
+        return self._peak_rss_bytes
 
     @property
     def is_alive(self) -> bool:
@@ -246,6 +269,7 @@ class PersistentAuditSession:
         return "\n".join(snippets)
 
     def _terminate_proc(self) -> None:
+        self._stop_memory_sampler()
         proc = self._proc
         if proc is None:
             return
@@ -274,6 +298,10 @@ class PersistentAuditSession:
             stderr=self._stderr_fp,
             start_new_session=True,
         )
+        self._memory_sampler = ProcessTreeSampler(self._proc.pid).start()
+        active_tracker = get_active_memory_tracker()
+        if active_tracker is not None:
+            active_tracker.register_worker("0", self._proc.pid)
         ready_path = self.session_dir / "ready.json"
         deadline = launch_t + self.startup_timeout_s
         while True:
@@ -416,17 +444,30 @@ class PersistentAuditSession:
             if override_m is not None:
                 effective_timeout_s = max(effective_timeout_s, float(override_m) * 60.0)
             timeout_s = effective_timeout_s
-        self._send_and_wait(
-            {
-                "cmd": "calibrate",
-                "result_file": str(cal_result_file),
-                "var_overrides": overrides,
-            },
-            timeout_s=float(timeout_s),
+        cal_sampler = (
+            ProcessTreeSampler(self._proc.pid).start()
+            if self._proc is not None
+            else None
         )
+        try:
+            self._send_and_wait(
+                {
+                    "cmd": "calibrate",
+                    "result_file": str(cal_result_file),
+                    "var_overrides": overrides,
+                },
+                timeout_s=float(timeout_s),
+            )
+        finally:
+            cal_scoped_peak = cal_sampler.stop() if cal_sampler is not None else 0
         self.commands_run.append("calibrate")
         data = json.loads(cal_result_file.read_text(encoding="utf-8"))
-        return build_calibration_result(profile, data)
+        cal_peak = max(int(cal_scoped_peak), self.peak_rss_bytes)
+        return build_calibration_result(
+            profile,
+            data,
+            peak_rss_bytes=cal_peak if cal_peak > 0 else None,
+        )
 
     def run_control(
         self,
@@ -663,6 +704,7 @@ class PersistentAuditSession:
             return
         self._closed = True
         try:
+            self._stop_memory_sampler()
             if self._proc is not None and self._proc.poll() is None:
                 try:
                     self._seq += 1

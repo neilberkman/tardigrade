@@ -33,6 +33,7 @@ from boot_time_breakdown import (
     BOOT_TIME_COMPONENT_KEYS,
     summarize_boot_time_breakdowns,
 )
+from memory_telemetry import tree_rss_bytes as _shared_tree_rss_bytes
 
 try:
     import psutil
@@ -766,22 +767,7 @@ def _rusage_snapshot() -> tuple[float, float] | None:
 def _tree_rss_bytes(process: Any) -> int:
     if psutil is None:
         return 0
-    total = 0
-    processes = [process]
-    try:
-        processes.extend(process.children(recursive=True))
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
-        pass
-    seen = set()
-    for item in processes:
-        if item.pid in seen:
-            continue
-        seen.add(item.pid)
-        try:
-            total += int(item.memory_info().rss)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-    return total
+    return _shared_tree_rss_bytes(process)
 
 
 def record_command(command: Sequence[str], sample_interval_s: float) -> Dict[str, Any]:

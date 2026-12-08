@@ -132,6 +132,7 @@ from security_state_layout import analyze_persistent_state_layout
 from finding_validator import validate_runtime_findings
 from authorization_review_analyzer import analyze_authorization_review, load_trace
 from audit_session import PersistentAuditSession
+from memory_telemetry import RunMemoryTracker, merge_memory_snapshots
 import renode_runner as _renode_runner_mod
 import sweep as _sweep_mod
 from sweep import (
@@ -3613,6 +3614,9 @@ def _main_single() -> int:
                 )
                 break
 
+        run_memory = RunMemoryTracker()
+        run_memory_ctx = run_memory.track()
+        run_memory_ctx.__enter__()
         # -------------------------------------------------------------------
         # Multi-component dispatch
         # -------------------------------------------------------------------
@@ -3770,6 +3774,14 @@ def _main_single() -> int:
                     "require_expected_points": bool(args.require_expected_points),
                     "assert_expected_points": bool(args.assert_expected_points),
                 },
+                "memory": merge_memory_snapshots(
+                    run_memory.snapshot(),
+                    *(
+                        data["summary"].get("memory")
+                        for data in mc_result["per_component"].values()
+                        if isinstance(data, dict) and isinstance(data.get("summary"), dict)
+                    ),
+                ),
                 **_report_provenance(profile, repo_root),
             }
             resolved_runtime_profile = _resolved_runtime_profile(profile)
@@ -4780,6 +4792,31 @@ def _main_single() -> int:
             require_expected_points=bool(args.require_expected_points),
         )
         sweep_summary["wall_time_s"] = round(sweep_wall_s, 3)
+        cal_peak_rss = (
+            int(cal.peak_rss_bytes)
+            if (
+                cal is not None
+                and isinstance(getattr(cal, "peak_rss_bytes", None), int)
+                and not isinstance(getattr(cal, "peak_rss_bytes", None), bool)
+                and int(cal.peak_rss_bytes) > 0
+            )
+            else None
+        )
+        sweep_memory_snapshot = merge_memory_snapshots(
+            sweep_summary.get("memory"),
+            run_memory.snapshot(calibration_peak_rss_bytes=cal_peak_rss),
+            calibration_peak_rss_bytes=cal_peak_rss,
+        )
+        sweep_summary["memory"] = sweep_memory_snapshot
+        if isinstance(sweep_summary.get("recovery_state_search"), dict):
+            rs_mem = sweep_summary["recovery_state_search"].get("memory")
+            if isinstance(rs_mem, dict):
+                sweep_summary["recovery_state_search"]["memory"] = merge_memory_snapshots(
+                    rs_mem,
+                    calibration_peak_rss_bytes=cal_peak_rss,
+                )
+            else:
+                sweep_summary["recovery_state_search"]["memory"] = dict(sweep_memory_snapshot)
 
         report_skip_reasons(sweep_summary, _progress)
 
@@ -5133,6 +5170,11 @@ def _main_single() -> int:
                     ),
                 },
             },
+            "memory": merge_memory_snapshots(
+                sweep_summary.get("memory"),
+                run_memory.snapshot(calibration_peak_rss_bytes=cal_peak_rss),
+                calibration_peak_rss_bytes=cal_peak_rss,
+            ),
             **_report_provenance(profile, repo_root),
         }
         if shard_inputs:
@@ -5290,6 +5332,7 @@ def _main_single() -> int:
             "boot_time_breakdown": (
                 cal.boot_time_breakdown if cal is not None else None
             ),
+            "peak_rss_bytes": cal_peak_rss,
             "program_trace_file": program_trace_file,
             "barrier_audit": cal.barrier_audit if cal is not None else None,
         }
@@ -5432,6 +5475,12 @@ def _main_single() -> int:
         if active_session is not None:
             try:
                 active_session.close()
+            except Exception:
+                pass
+        active_memory_ctx = locals().get("run_memory_ctx")
+        if active_memory_ctx is not None:
+            try:
+                active_memory_ctx.__exit__(None, None, None)
             except Exception:
                 pass
         active_work_dir = locals().get("work_dir")

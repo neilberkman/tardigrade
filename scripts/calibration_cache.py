@@ -58,6 +58,7 @@ CACHE_FIELDS = {
     "executed_instructions",
     "wall_time_breakdown",
     "boot_time_breakdown",
+    "peak_rss_bytes",
     "setup_writes",
     "total_i2c_transactions",
     "total_otp_blows",
@@ -85,6 +86,7 @@ OPTIONAL_CACHE_FIELDS = {
     "executed_instructions",
     "wall_time_breakdown",
     "boot_time_breakdown",
+    "peak_rss_bytes",
 }
 
 
@@ -494,6 +496,16 @@ def _validate_cache_payload(payload: Any) -> Dict[str, Any]:
     ):
         raise ValueError("boot_time_breakdown must be an object or null")
     _validate_runtime_telemetry(boot_time_breakdown, "boot_time_breakdown")
+    peak_rss_bytes = payload.get("peak_rss_bytes")
+    if peak_rss_bytes is not None and (
+        not isinstance(peak_rss_bytes, int)
+        or isinstance(peak_rss_bytes, bool)
+        or peak_rss_bytes <= 0
+        or peak_rss_bytes > 1_000_000_000_000_000
+    ):
+        raise ValueError(
+            "peak_rss_bytes must be a bounded positive integer or null"
+        )
     validate_barrier_audit(payload["barrier_audit"])
 
     trace_csv = _decode_artifact(payload, "trace_file_b64")
@@ -894,6 +906,7 @@ def save_calibration(
         "executed_instructions": cal.executed_instructions,
         "wall_time_breakdown": cal.wall_time_breakdown,
         "boot_time_breakdown": cal.boot_time_breakdown,
+        "peak_rss_bytes": cal.peak_rss_bytes,
         "setup_writes": cal.setup_writes,
         "total_i2c_transactions": cal.total_i2c_transactions,
         "total_otp_blows": cal.total_otp_blows,
@@ -1108,6 +1121,7 @@ def load_calibration(
         executed_instructions=payload.get("executed_instructions"),
         wall_time_breakdown=payload.get("wall_time_breakdown"),
         boot_time_breakdown=payload.get("boot_time_breakdown"),
+        peak_rss_bytes=payload.get("peak_rss_bytes"),
         setup_writes=payload.get("setup_writes", 0),
         total_i2c_transactions=payload.get("total_i2c_transactions", 0),
         total_otp_blows=payload.get("total_otp_blows", 0),
