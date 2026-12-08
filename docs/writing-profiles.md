@@ -3878,7 +3878,8 @@ fault_sweep:
 By default, a single recovery state search boots one candidate state at a time
 in one emulator process. To scale across cores on one machine without sharding
 the search or running an offline delta merge, configure `state_search.workers`
-(from `1` through `64`) or pass `--workers N` on the CLI:
+as an integer (`1` through `64`) or `auto`, or pass `--workers N` /
+`--workers auto` on the CLI:
 
 ```yaml
 fault_sweep:
@@ -3886,9 +3887,17 @@ fault_sweep:
     enabled: true
     state_search:
       enabled: true
-      workers: 4
+      workers: auto # or an explicit integer 1-64
 ```
 
+- **Memory-aware `auto` sizing**: Setting `state_search.workers: auto` (or
+  passing `--workers auto`) measures one worker's peak process-tree RSS during
+  calibration, reads cgroup v2 `memory.max` (falling back to host available RAM
+  when `max` or unavailable), and runs
+  `min(requested or CPU-based count, floor(limit * 0.85 / per-worker peak))`
+  workers (minimum `1`), logging a warning whenever the memory cap lowers the
+  count. Explicit integer counts keep their exact value and log a warning when
+  projected memory exceeds the limit.
 - **Deterministic commit order**: One authoritative `RecoveryStateExplorer` (or
   `ShardedRecoveryStateExplorer` when `shard_count > 1`) on
   the host dispatches up to `N` independent frontier states owned by the active
@@ -3896,19 +3905,26 @@ fault_sweep:
   outcomes strictly in canonical serial order. Report rows, exact and read-set
   reuse decisions, shard partition evidence, and corpus updates match a
   `workers: 1` run byte-for-byte.
-- **Utilization reporting**: `recovery_state_search` records `workers` and
-  `worker_utilization` (`workers`, `workers_used`, `wall_time_s`,
+- **Utilization and memory reporting**: `recovery_state_search` records
+  `workers`, `worker_utilization` (`workers`, `workers_used`, `wall_time_s`,
   `total_active_s`, `total_idle_s`, `aggregate_utilization`, `boots_completed`,
-  `speculative_boots_discarded`, and `per_worker` breakdowns).
-- **Fail-closed crash handling**: If any emulator worker crashes, times out, or
-  encounters an IPC/protocol error, all peer workers are terminated immediately
-  and the infrastructure failure is reported identically to a serial boot
-  failure without dropping or duplicating any state.
+  `speculative_boots_discarded`, and `per_worker` breakdowns), and `memory`
+  (`run_peak_rss_bytes`, `worker_peak_rss_bytes`, `max_worker_peak_rss_bytes`,
+  and `cgroup_memory_peak_bytes` when readable).
+- **Fail-closed crash and OOM handling**: If any emulator worker crashes, times
+  out, or encounters an IPC/protocol error, all peer workers are terminated
+  immediately and the infrastructure failure is reported identically to a serial
+  boot failure without dropping or duplicating any state. If a worker dies from
+  `SIGKILL` while cgroup v2 `memory.events` `oom_kill` increments, the failure
+  is classified explicitly as `worker_oom_kill` naming the OOM kill and worker
+  count.
 - **CLI precedence**: Passing an explicit integer `--workers N` on the CLI
   overrides `state_search.workers` from the profile (including `--workers 1` to
-  force a serial run). Omitting `--workers`, or passing `--workers=profile` /
-  `--workers=auto`, defers to `state_search.workers` (or `fault_sweep.workers`
-  on ordinary sweeps).
+  force a serial run). Omitting `--workers` or passing `--workers=profile`
+  defers to `state_search.workers` (or `fault_sweep.workers` on ordinary
+  sweeps). Passing `--workers=auto` enables memory-aware capping using the
+  profile's requested count (if `> 1`) or the CPU-based count. See
+  [Memory per worker and `workers: auto`](performance-tuning.md#memory-per-worker-and-workers-auto).
 - **Persistent session reuse**: For execute-mode sweeps (both ordinary sweeps
   and `state_search` sweeps with `plan_only: false`, `replay_only: false`,
   unsharded or sharded), Tardigrade automatically reuses one persistent Renode
@@ -5751,8 +5767,10 @@ guide to speeding up sweeps and recovery state searches, and
 
 `--workers N` distributes fault points across N Renode instances (round-robin
 interleaved on ordinary sweeps, or concurrent frontier workers with serial
-commit order on `state_search`). Pass `--workers=profile` or `--workers=auto`
-(or omit `--workers`) to defer to `state_search.workers` / `fault_sweep.workers`.
+commit order on `state_search`). Pass `--workers=profile` (or omit `--workers`)
+to defer to `state_search.workers` / `fault_sweep.workers`, or pass
+`--workers=auto` for memory-aware worker sizing (see
+[Memory per worker and `workers: auto`](performance-tuning.md#memory-per-worker-and-workers-auto)).
 Common CLI overrides for scripted and CI runs include:
 
 - `--point-budget-s <seconds>` — enforces a per-point wall-clock budget inside
