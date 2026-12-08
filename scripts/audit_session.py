@@ -31,9 +31,11 @@ from renode_runner import (
     CalibrationResult,
     RenodeOomKillError,
     RenodeTimeoutError,
+    batch_checkpoint_path,
     build_calibration_result,
     configured_renode_point_budget,
     externalize_large_runtime_payloads,
+    load_partial_batch_checkpoint,
     merge_robot_vars,
     parse_renode_point_timeout,
     parse_renode_robot_timeout_minutes,
@@ -564,7 +566,11 @@ class PersistentAuditSession:
         max_timeout_s: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         batch_result_file = self.session_dir / "batch_result_{}.json".format(self._seq + 1)
-        for p in (batch_result_file, Path(str(batch_result_file) + ".read_fault_summary.json")):
+        for p in (
+            batch_result_file,
+            batch_checkpoint_path(batch_result_file),
+            Path(str(batch_result_file) + ".read_fault_summary.json"),
+        ):
             if p.exists():
                 try:
                     p.unlink()
@@ -658,7 +664,19 @@ class PersistentAuditSession:
         if expected_hash:
             req["expected_exec_sha256"] = expected_hash
 
-        self._send_and_wait(req, timeout_s=float(timeout_s), progress_file=progress_file)
+        try:
+            self._send_and_wait(
+                req, timeout_s=float(timeout_s), progress_file=progress_file
+            )
+        except RenodeTimeoutError as exc:
+            partial_rows = load_partial_batch_checkpoint(
+                batch_result_file,
+                [int(x) for x in fault_points],
+                expected_fault_types=normalized_fault_types,
+            )
+            if partial_rows:
+                exc.partial_results = partial_rows
+            raise
         self.commands_run.append("batch")
         rows = json.loads(batch_result_file.read_text(encoding="utf-8"))
         if isinstance(rows, list) and rows and isinstance(rows[0], dict):

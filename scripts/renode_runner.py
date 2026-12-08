@@ -763,6 +763,17 @@ class RenodeRunnerError(RuntimeError):
 class RenodeTimeoutError(RenodeRunnerError):
     """The Renode process exceeded a wall-clock deadline enforced here."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_results: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.partial_results: Optional[List[Dict[str, Any]]] = (
+            list(partial_results) if partial_results else None
+        )
+
 
 class RenodeProtocolError(RenodeRunnerError):
     """Renode returned a malformed or incomplete result payload."""
@@ -829,6 +840,61 @@ def _synthetic_failed_batch_results(
             payload["fault_type"] = fault_types_list[idx]
         results.append(payload)
     return results
+
+
+def batch_checkpoint_path(result_file: Path) -> Path:
+    """Return the per-batch JSON-lines partial checkpoint path for ``result_file``."""
+    return Path(str(result_file) + ".partial.jsonl")
+
+
+def load_partial_batch_checkpoint(
+    result_file: Path,
+    expected_fault_points: List[int],
+    expected_fault_types: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Recover the longest validated prefix of completed rows from a partial JSONL checkpoint."""
+    ck_path = batch_checkpoint_path(result_file)
+    if not ck_path.is_file():
+        return []
+    parsed: List[Dict[str, Any]] = []
+    try:
+        raw_text = ck_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, TypeError):
+            # Stop at a truncated/corrupt trailing line written during SIGKILL.
+            break
+        if not isinstance(row, dict):
+            break
+        parsed.append(row)
+        if len(parsed) >= len(expected_fault_points):
+            break
+    if not parsed:
+        return []
+    # Validate the longest matching prefix against the expected batch plan.
+    for count in range(min(len(parsed), len(expected_fault_points)), 0, -1):
+        candidate = parsed[:count]
+        prefix_points = expected_fault_points[:count]
+        prefix_types = (
+            expected_fault_types[:count]
+            if expected_fault_types is not None
+            else None
+        )
+        try:
+            return _validate_batch_results(
+                candidate,
+                prefix_points,
+                fault_types_list=prefix_types,
+            )
+        except Exception:
+            continue
+    return []
 
 
 def _synthetic_deadline_exceeded_results(
@@ -1929,6 +1995,13 @@ def run_batch(
         process_timeout_s = search_guard_s
         guard_options["progress_file"] = search_progress
 
+    batch_ck_file = batch_checkpoint_path(result_file)
+    if batch_ck_file.exists():
+        try:
+            batch_ck_file.unlink()
+        except OSError:
+            pass
+
     try:
         try:
             proc = run_renode_subprocess(
@@ -1941,12 +2014,18 @@ def run_batch(
         except subprocess.TimeoutExpired as exc:
             out = _relative_tool_diagnostic(exc.stdout or "")
             err = _relative_tool_diagnostic(exc.stderr or "")
+            partial_rows = load_partial_batch_checkpoint(
+                result_file,
+                fault_points,
+                expected_fault_types=fault_types_list,
+            )
             raise RenodeTimeoutError(
                 "renode-test batch timed out after {}s "
                 "({} requested runtime plan entries)\nSTDOUT:\n{}\nSTDERR:\n{}\n"
                 "Adjust with OTA_RENODE_POINT_TIMEOUT_S (seconds; <=0 disables timeout).".format(
                     exc.timeout, len(fault_points), out, err
-                )
+                ),
+                partial_results=partial_rows or None,
             )
 
         if proc.returncode != 0:
@@ -2183,6 +2262,34 @@ def _run_batch_with_fallback(
     except RenodeOomKillError:
         raise
     except Exception as exc:
+        recovered_rows: List[Dict[str, Any]] = []
+        raw_partial = getattr(exc, "partial_results", None)
+        if (
+            isinstance(raw_partial, list)
+            and raw_partial
+            and len(raw_partial) <= len(fault_points)
+        ):
+            try:
+                recovered_rows = _validate_batch_results(
+                    raw_partial,
+                    fault_points[: len(raw_partial)],
+                    fault_types_list=(
+                        fault_types_list[: len(raw_partial)]
+                        if fault_types_list is not None
+                        else None
+                    ),
+                )
+            except Exception:
+                recovered_rows = []
+        rem_fault_points = fault_points[len(recovered_rows) :]
+        rem_fault_types = (
+            fault_types_list[len(recovered_rows) :]
+            if fault_types_list is not None
+            else None
+        )
+        if recovered_rows and not rem_fault_points:
+            return recovered_rows
+
         remaining_after_exc = remaining_deadline_seconds(
             deadline_monotonic, reserve_s=deadline_reserve_s
         )
@@ -2190,26 +2297,28 @@ def _run_batch_with_fallback(
             remaining_after_exc is not None
             and remaining_after_exc <= min_budget
             and (
-                len(fault_points) > 1
+                len(rem_fault_points) > 1
                 or isinstance(exc, RenodeTimeoutError)
+                or bool(recovered_rows)
             )
         ):
             _progress(
                 "Shared sweep/retry deadline reached after failed attempt on {} point(s) "
-                "(fp {}..{}, remaining={:.2f}s); recording incomplete results.".format(
-                    len(fault_points),
-                    fault_points[0] if fault_points else 0,
-                    fault_points[-1] if fault_points else 0,
+                "(recovered {}, remaining fp {}..{}, remaining={:.2f}s); recording incomplete results.".format(
+                    len(rem_fault_points),
+                    len(recovered_rows),
+                    rem_fault_points[0] if rem_fault_points else 0,
+                    rem_fault_points[-1] if rem_fault_points else 0,
                     max(0.0, remaining_after_exc),
                 )
             )
-            return _synthetic_deadline_exceeded_results(
-                fault_points=fault_points,
-                fault_types_list=fault_types_list,
+            return recovered_rows + _synthetic_deadline_exceeded_results(
+                fault_points=rem_fault_points,
+                fault_types_list=rem_fault_types,
                 context="retry wall-clock deadline",
                 remaining_s=remaining_after_exc,
             )
-        if len(fault_points) <= 1 or _depth >= _MAX_FALLBACK_DEPTH:
+        if len(rem_fault_points) <= 1 or _depth >= _MAX_FALLBACK_DEPTH:
             error_text = str(exc)
             verified_timeout = isinstance(exc, RenodeTimeoutError)
             error_kind = (
@@ -2219,45 +2328,45 @@ def _run_batch_with_fallback(
                 if isinstance(exc, RenodeProtocolError)
                 else "runner_error"
             )
-            if len(fault_points) <= 1:
+            if len(rem_fault_points) <= 1:
                 if verified_timeout:
                     _progress(
                         "Fallback point {} exceeded the verified wall timeout; recording an incomplete result. {}".format(
-                            fault_points[0], error_text
+                            rem_fault_points[0], error_text
                         )
                     )
                 else:
                     _progress(
                         "Fallback point {} failed after isolation; recording an infrastructure error. {}".format(
-                            fault_points[0], error_text
+                            rem_fault_points[0], error_text
                         )
                     )
             if _depth >= _MAX_FALLBACK_DEPTH:
                 _progress(
                     "Fallback depth limit ({}) reached for {} points (fp {}..{}); recording incomplete results. {}".format(
-                        _MAX_FALLBACK_DEPTH, len(fault_points),
-                        fault_points[0], fault_points[-1],
+                        _MAX_FALLBACK_DEPTH, len(rem_fault_points),
+                        rem_fault_points[0], rem_fault_points[-1],
                         error_text,
                     )
                 )
-            return _synthetic_failed_batch_results(
-                fault_points=fault_points,
-                fault_types_list=fault_types_list,
+            return recovered_rows + _synthetic_failed_batch_results(
+                fault_points=rem_fault_points,
+                fault_types_list=rem_fault_types,
                 error=_relative_tool_diagnostic(error_text),
                 timeout=verified_timeout,
                 error_kind=error_kind,
             )
-        mid = max(1, len(fault_points) // 2)
-        left_points = fault_points[:mid]
-        right_points = fault_points[mid:]
-        left_types = fault_types_list[:mid] if fault_types_list else None
-        right_types = fault_types_list[mid:] if fault_types_list else None
+        mid = max(1, len(rem_fault_points) // 2)
+        left_points = rem_fault_points[:mid]
+        right_points = rem_fault_points[mid:]
+        left_types = rem_fault_types[:mid] if rem_fault_types else None
+        right_types = rem_fault_types[mid:] if rem_fault_types else None
         _progress(
             "Batch run failed (depth {}); retrying sub-batches ({} -> {} + {}). {}".format(
-                _depth, len(fault_points), len(left_points), len(right_points), exc
+                _depth, len(rem_fault_points), len(left_points), len(right_points), exc
             )
         )
-        results: List[Dict[str, Any]] = []
+        results: List[Dict[str, Any]] = list(recovered_rows)
         # Use a FLAT fallback directory to avoid deeply nested paths.
         # All sub-batches at all depths share the same fallback_root.
         if _fallback_root is None:

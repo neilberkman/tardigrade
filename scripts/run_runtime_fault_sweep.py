@@ -872,6 +872,28 @@ def _json_safe(value):
 def _json_dump_text(value):
     return json.dumps(_json_safe(value), sort_keys=True)
 
+
+def _batch_checkpoint_path(path):
+    if not path:
+        return None
+    return str(path) + '.partial.jsonl'
+
+
+def _append_batch_checkpoint(checkpoint_path, row):
+    if not checkpoint_path or not isinstance(row, dict):
+        return
+    try:
+        line = _json_dump_text(row).replace('\r', ' ').replace('\n', ' ')
+        with open(checkpoint_path, 'a') as _ckf:
+            _ckf.write(line + '\n')
+            _ckf.flush()
+            try:
+                os.fsync(_ckf.fileno())
+            except Exception:
+                pass
+    except Exception:
+        pass
+
 bus = monitor.Machine.SystemBus
 # The Robot scenario records successful initial loads in this monitor session.
 # A direct monitor invocation starts collecting at its first runtime reload.
@@ -37269,6 +37291,13 @@ def _execute_main_dispatch():
         # Fault sweep (batch or single)
         # -------------------------------------------------------------------
         results = []
+        _batch_ck_path = _batch_checkpoint_path(result_file) if batch_mode else None
+        if _batch_ck_path:
+            try:
+                if os.path.exists(_batch_ck_path):
+                    os.remove(_batch_ck_path)
+            except Exception:
+                pass
 
         # Select run function: trace replay eliminates Phase 1 emulation.
         import os as _os
@@ -37320,7 +37349,12 @@ def _execute_main_dispatch():
                 point_flash_torn_word = _select_point_torn_word(fp, ft)
                 dispatched = _dispatch_fault_point(fp, ft, run_fn)
                 if isinstance(dispatched, list):
-                    results.extend(dispatched)
+                    for _disp_row in dispatched:
+                        if not results and isinstance(_disp_row, dict):
+                            _disp_row.setdefault('image_loads', image_load_provenance())
+                        results.append(_disp_row)
+                        if _batch_ck_path:
+                            _append_batch_checkpoint(_batch_ck_path, _disp_row)
                     continue
                 result = annotate_boot_span_result(
                     annotate_update_sequence_result(
@@ -37329,7 +37363,11 @@ def _execute_main_dispatch():
                 )
                 _record_point_mram_torn_word(result, point_torn_word)
                 _record_point_torn_word(result, point_flash_torn_word)
+                if not results and isinstance(result, dict):
+                    result.setdefault('image_loads', image_load_provenance())
                 results.append(result)
+                if _batch_ck_path:
+                    _append_batch_checkpoint(_batch_ck_path, result)
             finally:
                 if _point_budget_is_exceeded():
                     try:
@@ -37433,6 +37471,12 @@ def _execute_main_dispatch():
         if batch_mode:
             with open(result_file, 'w') as f:
                 f.write(_json_dump_text(results))
+            if _batch_ck_path:
+                try:
+                    if os.path.exists(_batch_ck_path):
+                        os.remove(_batch_ck_path)
+                except Exception:
+                    pass
         else:
             with open(result_file, 'w') as f:
                 f.write(_json_dump_text(results[0]))
