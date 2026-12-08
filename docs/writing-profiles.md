@@ -2140,7 +2140,17 @@ For request/response protocols over UART, `stimulus.uart_session(...)` and
 Add the built-in `stimulus_completion` invariant or set
 `stimulus: {require_completion: true}` to fail closed on clean setup phases and
 control boots when exchanges do not complete, while emitting structured
-`stimulus_incomplete` findings on judged faulted recovery boots.
+`stimulus_incomplete` findings on judged faulted recovery boots. Both
+`stimulus:` (or `fault_sweep.stimulus:`) and
+`invariant_config.stimulus_completion:` support `require_stimulus_present` and
+`require_exchanges` either globally or scoped via `scopes:` (or per-scope
+mappings) across `clean_phases`, `control_cycle_0`, `control_repeat_cycles`,
+`faulted_cycle_0`, and `faulted_repeat_cycles` (plus group shorthands
+`control`, `faulted`, `cycle_0`, `repeat_cycles`, and `all`). When
+`require_stimulus_present` or `require_exchanges` applies to a non-skipped boot
+cycle, an omitted `stimulus_status` fails with `missing_stimulus_status` and a
+missing or non-`"completed"` required exchange label fails with
+`missing_required_exchange`.
 
 `setup_script` accepts native Python `.py` modules in addition to `.resc`
 scripts, with optional `setup_phases` and `setup_on_recovery` filters (either

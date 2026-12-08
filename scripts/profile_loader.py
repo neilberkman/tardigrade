@@ -12554,37 +12554,188 @@ def _parse_setup_script_spec(
     return script_path, tuple(phases_out), on_recovery
 
 
-def _parse_stimulus_config(raw: Any, ctx: str) -> Dict[str, Any]:
-    """Parse top-level ``stimulus:`` or ``fault_sweep.stimulus:`` configuration."""
+_STIMULUS_COMPLETION_SCOPES = frozenset((
+    "clean_phases",
+    "control_cycle_0",
+    "control_repeat_cycles",
+    "faulted_cycle_0",
+    "faulted_repeat_cycles",
+    "control",
+    "faulted",
+    "cycle_0",
+    "repeat_cycles",
+    "all",
+))
+
+
+def _parse_stimulus_exchange_list(raw: Any, ctx: str) -> List[str]:
+    if not isinstance(raw, list):
+        raise ProfileError("{}: expected list of exchange label strings".format(ctx))
+    labels: List[str] = []
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, str) or not entry.strip():
+            raise ProfileError(
+                "{}[{}]: expected non-empty string".format(ctx, idx)
+            )
+        norm = entry.strip()
+        if norm not in labels:
+            labels.append(norm)
+    return labels
+
+
+def _parse_stimulus_config(
+    raw: Any,
+    ctx: str,
+    *,
+    allow_require_completion: bool = True,
+) -> Dict[str, Any]:
+    """Parse ``stimulus:``, ``fault_sweep.stimulus:``, or ``invariant_config.stimulus_completion:``."""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
         raise ProfileError("{}: expected mapping".format(ctx))
-    allowed = frozenset((
-        "require_completion",
+    allowed_fields = {
         "require_on_control",
         "require_on_clean_phases",
         "require_on_faulted",
         "require_stimulus_present",
+        "require_exchanges",
+        "scopes",
         "only_on_success_boots",
         "ignore_boot_outcomes",
-    ))
+    }
+    if allow_require_completion:
+        allowed_fields.add("require_completion")
+    allowed = frozenset(allowed_fields)
     unknown = sorted(str(k) for k in set(raw) - allowed)
     if unknown:
         raise ProfileError(
             "{}: unknown field(s): {}".format(ctx, ", ".join(unknown))
         )
     out: Dict[str, Any] = {}
-    for key in (
-        "require_completion",
-        "require_on_control",
-        "require_on_clean_phases",
-        "require_on_faulted",
-        "require_stimulus_present",
-        "only_on_success_boots",
-    ):
+    bool_keys = (
+        (
+            "require_completion",
+            "require_on_control",
+            "require_on_clean_phases",
+            "require_on_faulted",
+            "only_on_success_boots",
+        )
+        if allow_require_completion
+        else (
+            "require_on_control",
+            "require_on_clean_phases",
+            "require_on_faulted",
+            "only_on_success_boots",
+        )
+    )
+    for key in bool_keys:
         if key in raw and raw[key] is not None:
             out[key] = _parse_bool(raw[key], "{}.{}".format(ctx, key))
+
+    if "require_stimulus_present" in raw and raw["require_stimulus_present"] is not None:
+        raw_present = raw["require_stimulus_present"]
+        if isinstance(raw_present, dict):
+            unknown_scopes = sorted(
+                str(k) for k in set(raw_present) - _STIMULUS_COMPLETION_SCOPES
+            )
+            if unknown_scopes:
+                raise ProfileError(
+                    "{}.require_stimulus_present: unknown scope(s): {}".format(
+                        ctx, ", ".join(unknown_scopes)
+                    )
+                )
+            parsed_present: Dict[str, bool] = {}
+            for scope_name, scope_val in raw_present.items():
+                if scope_val is None:
+                    continue
+                parsed_present[str(scope_name)] = _parse_bool(
+                    scope_val,
+                    "{}.require_stimulus_present.{}".format(ctx, scope_name),
+                )
+            out["require_stimulus_present"] = parsed_present
+        else:
+            out["require_stimulus_present"] = _parse_bool(
+                raw_present, "{}.require_stimulus_present".format(ctx)
+            )
+
+    if "require_exchanges" in raw and raw["require_exchanges"] is not None:
+        raw_exchanges = raw["require_exchanges"]
+        if isinstance(raw_exchanges, dict):
+            unknown_scopes = sorted(
+                str(k) for k in set(raw_exchanges) - _STIMULUS_COMPLETION_SCOPES
+            )
+            if unknown_scopes:
+                raise ProfileError(
+                    "{}.require_exchanges: unknown scope(s): {}".format(
+                        ctx, ", ".join(unknown_scopes)
+                    )
+                )
+            parsed_exchanges: Dict[str, List[str]] = {}
+            for scope_name, scope_val in raw_exchanges.items():
+                if scope_val is None:
+                    continue
+                parsed_exchanges[str(scope_name)] = _parse_stimulus_exchange_list(
+                    scope_val,
+                    "{}.require_exchanges.{}".format(ctx, scope_name),
+                )
+            out["require_exchanges"] = parsed_exchanges
+        else:
+            out["require_exchanges"] = _parse_stimulus_exchange_list(
+                raw_exchanges, "{}.require_exchanges".format(ctx)
+            )
+
+    if "scopes" in raw and raw["scopes"] is not None:
+        raw_scopes = raw["scopes"]
+        if not isinstance(raw_scopes, dict):
+            raise ProfileError("{}.scopes: expected mapping".format(ctx))
+        unknown_scopes = sorted(
+            str(k) for k in set(raw_scopes) - _STIMULUS_COMPLETION_SCOPES
+        )
+        if unknown_scopes:
+            raise ProfileError(
+                "{}.scopes: unknown scope(s): {}".format(
+                    ctx, ", ".join(unknown_scopes)
+                )
+            )
+        scope_allowed = frozenset(("require_stimulus_present", "require_exchanges"))
+        parsed_scopes: Dict[str, Dict[str, Any]] = {}
+        for scope_name, scope_cfg in raw_scopes.items():
+            scope_ctx = "{}.scopes.{}".format(ctx, scope_name)
+            if scope_cfg is None:
+                continue
+            if not isinstance(scope_cfg, dict):
+                raise ProfileError("{}: expected mapping".format(scope_ctx))
+            unknown_scope_fields = sorted(
+                str(k) for k in set(scope_cfg) - scope_allowed
+            )
+            if unknown_scope_fields:
+                raise ProfileError(
+                    "{}: unknown field(s): {}".format(
+                        scope_ctx, ", ".join(unknown_scope_fields)
+                    )
+                )
+            parsed_entry: Dict[str, Any] = {}
+            if (
+                "require_stimulus_present" in scope_cfg
+                and scope_cfg["require_stimulus_present"] is not None
+            ):
+                parsed_entry["require_stimulus_present"] = _parse_bool(
+                    scope_cfg["require_stimulus_present"],
+                    "{}.require_stimulus_present".format(scope_ctx),
+                )
+            if (
+                "require_exchanges" in scope_cfg
+                and scope_cfg["require_exchanges"] is not None
+            ):
+                parsed_entry["require_exchanges"] = _parse_stimulus_exchange_list(
+                    scope_cfg["require_exchanges"],
+                    "{}.require_exchanges".format(scope_ctx),
+                )
+            if parsed_entry:
+                parsed_scopes[str(scope_name)] = parsed_entry
+        out["scopes"] = parsed_scopes
+
     if "ignore_boot_outcomes" in raw and raw["ignore_boot_outcomes"] is not None:
         raw_ignored = raw["ignore_boot_outcomes"]
         if not isinstance(raw_ignored, list):
@@ -13301,6 +13452,12 @@ def _parse_invariant_config(raw: Optional[Any]) -> Dict[str, Any]:
     if "persistent_state_fail_closed" in parsed:
         _validate_persistent_state_fail_closed_config(
             parsed["persistent_state_fail_closed"]
+        )
+    if "stimulus_completion" in parsed and parsed["stimulus_completion"] is not None:
+        parsed["stimulus_completion"] = _parse_stimulus_config(
+            parsed["stimulus_completion"],
+            "invariant_config.stimulus_completion",
+            allow_require_completion=False,
         )
     return parsed
 
@@ -16644,8 +16801,13 @@ def _load_profile(
             "vector table alone, so the digest contract has no effect."
         )
 
-    if stimulus_config.get("require_completion"):
-        if "stimulus_completion" not in invariants:
+    if stimulus_config.get("require_completion") or (
+        "stimulus_completion" in invariants and stimulus_config
+    ):
+        if (
+            stimulus_config.get("require_completion")
+            and "stimulus_completion" not in invariants
+        ):
             invariants = list(invariants) + ["stimulus_completion"]
         existing_sc = invariant_config.get("stimulus_completion")
         merged_sc = dict(existing_sc) if isinstance(existing_sc, dict) else {}
@@ -16653,12 +16815,49 @@ def _load_profile(
             "require_on_control",
             "require_on_clean_phases",
             "require_on_faulted",
-            "require_stimulus_present",
             "only_on_success_boots",
             "ignore_boot_outcomes",
         ):
             if sc_key in stimulus_config and sc_key not in merged_sc:
                 merged_sc[sc_key] = stimulus_config[sc_key]
+        for map_or_scalar_key in ("require_stimulus_present", "require_exchanges"):
+            if map_or_scalar_key not in stimulus_config:
+                continue
+            src_val = stimulus_config[map_or_scalar_key]
+            if map_or_scalar_key not in merged_sc:
+                merged_sc[map_or_scalar_key] = (
+                    dict(src_val)
+                    if isinstance(src_val, dict)
+                    else list(src_val)
+                    if isinstance(src_val, list)
+                    else src_val
+                )
+            elif isinstance(src_val, dict) and isinstance(
+                merged_sc[map_or_scalar_key], dict
+            ):
+                merged_map = dict(src_val)
+                merged_map.update(merged_sc[map_or_scalar_key])
+                merged_sc[map_or_scalar_key] = merged_map
+        if "scopes" in stimulus_config:
+            src_scopes = stimulus_config["scopes"]
+            if "scopes" not in merged_sc:
+                merged_sc["scopes"] = {
+                    scope_k: dict(scope_v)
+                    for scope_k, scope_v in src_scopes.items()
+                }
+            elif isinstance(merged_sc["scopes"], dict):
+                merged_scopes = {
+                    scope_k: dict(scope_v)
+                    for scope_k, scope_v in src_scopes.items()
+                }
+                for scope_k, scope_v in merged_sc["scopes"].items():
+                    if scope_k in merged_scopes and isinstance(scope_v, dict):
+                        merged_scopes[scope_k].update(scope_v)
+                    else:
+                        merged_scopes[scope_k] = (
+                            dict(scope_v) if isinstance(scope_v, dict) else scope_v
+                        )
+                merged_sc["scopes"] = merged_scopes
         invariant_config = dict(invariant_config)
         invariant_config["stimulus_completion"] = merged_sc
 
