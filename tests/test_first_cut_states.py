@@ -1752,3 +1752,179 @@ def test_sampled_multi_mode_first_cut_states_matches_execution_modes(
         key = f"{op_prefix}:{int(row['fault_at'])}"
         assert report_fcs["cut_to_torn_word"][key] == row["mram_torn_word"]
 
+
+def test_executed_cuts_only_excludes_synthetic_oom_rows_and_filters_nested_duplicates(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Item 185 AT1 & AT2: OOM synthetic rows are excluded from executed_cuts_only and nested duplicate lists are filtered."""
+    import copy
+    import json
+    from unittest import mock
+    import yaml
+
+    import audit_bootloader
+    from first_cut_states import (
+        compute_first_cut_states,
+        format_first_cut_states_for_report,
+    )
+    from recovery_state import PersistentState, RegionState
+    from renode_runner import CalibrationResult, _synthetic_failed_batch_results
+
+    # AT2: Two candidate cuts (w:0 and w:1) producing the same state identity;
+    # executed_cuts={("write", 0)} filters represented_cuts to only w:0, empties duplicate_cuts,
+    # keeps aggregate counts intact, and does not mutate the input dictionary.
+    initial = PersistentState((RegionState.from_bytes("nvm", 0x10100000, bytearray(b"\xFF" * 64)),))
+    dup_ops = [
+        {"kind": "write", "write_index": 1, "operation_index": 0, "sequence": 0, "offset": 0, "width": 4, "value": 0xFFFFFFFF},
+        {"kind": "write", "write_index": 2, "operation_index": 1, "sequence": 1, "offset": 4, "width": 4, "value": 0xFFFFFFFF},
+    ]
+    raw_analysis = compute_first_cut_states(
+        initial,
+        dup_ops,
+        include_writes=True,
+        include_erases=False,
+        backend_kind="mram",
+        torn_word_mode="untouched",
+        flash_base=0x10100000,
+    )
+    assert raw_analysis["candidate_cuts"] == 2
+    assert raw_analysis["distinct_states"] == 1
+    assert raw_analysis["duplicate_cuts"] == 1
+    assert len(raw_analysis["representatives"][0]["represented_cuts"]) == 2
+    assert len(raw_analysis["representatives"][0]["duplicate_cuts"]) == 1
+
+    snapshot_before = copy.deepcopy(raw_analysis)
+    formatted = format_first_cut_states_for_report(
+        raw_analysis,
+        executed_cuts={("write", 0)},
+        sampled=True,
+    )
+    assert raw_analysis == snapshot_before
+    assert formatted["detail_scope"] == "executed_cuts_only"
+    assert formatted["candidate_cuts"] == 2
+    assert formatted["distinct_states"] == 1
+    assert formatted["duplicate_cuts"] == 1
+    assert len(formatted["representatives"]) == 1
+    rep0 = formatted["representatives"][0]
+    assert rep0["duplicate_count"] == 1
+    assert [int(c["operation_index"]) for c in rep0["represented_cuts"]] == [0]
+    assert rep0["duplicate_cuts"] == []
+    assert list(formatted["cut_to_state"].keys()) == ["w:0"]
+
+    # AT1: 6-cut plan where cuts 0-1 complete with fault_injected=True and cuts 2-5 are
+    # synthetic worker_oom_kill rows (fault_injected=False).
+    base_prof = ROOT / "examples/phase2_mram_parity/profile_trace_replay_16_half.yaml"
+    raw = yaml.safe_load(base_prof.read_text(encoding="utf-8"))
+    raw["name"] = "oom_executed_cuts_only"
+    raw["platform"] = str(ROOT / raw["platform"])
+    raw["bootloader"]["elf"] = str(ROOT / raw["bootloader"]["elf"])
+    raw["images"]["exec"] = str(ROOT / raw["images"]["exec"])
+    raw["fault_sweep"]["sweep_strategy"] = "exhaustive"
+    raw["fault_sweep"]["fault_types"] = ["power_loss"]
+    raw["fault_sweep"]["mram_torn_word"] = "half"
+    raw["fault_sweep"]["max_writes"] = "auto"
+    raw["fault_sweep"]["max_writes_cap"] = 6
+    prof_path = tmp_path / "profile_oom.yaml"
+    prof_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+    bus_base = 0x10100000
+    prog_csv = tmp_path / "oom_program_trace.csv"
+    prog_lines = [
+        "write_index,program_address,offset,width,intended_hex,pre_program_hex,post_program_hex,faulted,pc"
+    ]
+    for i in range(6):
+        off = 0x200 + i * 16
+        intended = bytes([(0x20 + i) & 0xFF] * 16).hex()
+        pre = "00" * 16
+        prog_lines.append(
+            f"{i + 1},0x{bus_base + off:08X},{off},16,{intended},{pre},{intended},false,0x10000100"
+        )
+    prog_csv.write_text("\n".join(prog_lines) + "\n", encoding="utf-8")
+
+    cal = CalibrationResult(
+        total_writes=6,
+        total_erases=0,
+        trace_file=None,
+        program_trace_file=str(prog_csv),
+        erase_trace_file=None,
+        trace_file_bin=None,
+        erase_trace_file_bin=None,
+        stop_reason="vtor_captured",
+        elapsed_s=0.1,
+        emulated_s=0.05,
+    )
+
+    def fake_oom_sweep(**kwargs):
+        fps = list(kwargs["fault_points"])
+        fts = list(kwargs.get("fault_types_list") or ["w"] * len(fps))
+        assert fps == [0, 1, 2, 3, 4, 5]
+        rows_out = [
+            {
+                "fault_at": int(fp),
+                "fault_requested": int(fp),
+                "fault_type": ft,
+                "operation_kind": "program",
+                "fault_injected": True,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "vtor": "0x10100000",
+                "is_control": False,
+                "signals": {"marker_ok": True, "marker_actual": "0x50325041"},
+            }
+            for fp, ft in zip(fps[:2], fts[:2])
+        ]
+        rows_out.extend(
+            _synthetic_failed_batch_results(
+                fault_points=fps[2:],
+                fault_types_list=fts[2:],
+                error="worker killed by OOM",
+                timeout=False,
+                error_kind="worker_oom_kill",
+                oom_kill_workers=2,
+            )
+        )
+        rows_out.append({
+            "fault_at": 1_000_000,
+            "fault_requested": 1_000_000,
+            "fault_type": "control",
+            "fault_injected": False,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "vtor": "0x10100000",
+            "is_control": True,
+            "signals": {"marker_ok": True, "marker_actual": "0x50325041"},
+        })
+        return rows_out
+
+    out_path = tmp_path / "oom_report.json"
+    with (
+        mock.patch.object(audit_bootloader, "ensure_tool", return_value="fake-renode-test"),
+        mock.patch.object(audit_bootloader, "run_calibration", return_value=cal),
+        mock.patch.object(audit_bootloader, "run_runtime_sweep", side_effect=fake_oom_sweep),
+    ):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "audit_bootloader.py",
+                "--profile", str(prof_path),
+                "--output", str(out_path),
+                "--no-assert-verdict",
+            ],
+        )
+        audit_bootloader.main()
+
+    report = json.loads(out_path.read_text(encoding="utf-8"))
+    fcs = report["first_cut_states"]
+    assert fcs["detail_scope"] == "executed_cuts_only"
+    assert fcs["tables_omitted"] is True
+    assert fcs["candidate_cuts"] == 6
+    assert fcs["distinct_states"] == 6
+    assert sorted(fcs["cut_to_state"].keys()) == ["w:0", "w:1"]
+    assert sorted(fcs["cut_to_torn_word"].keys()) == ["w:0", "w:1"]
+    assert sorted(fcs["cut_to_representative"].keys()) == ["w:0", "w:1"]
+    assert [int(r["operation_index"]) for r in fcs["representatives"]] == [0, 1]
+    assert fcs["omitted_representatives"] == 4
+    assert fcs["omitted_cut_entries"] == 4
+
+
