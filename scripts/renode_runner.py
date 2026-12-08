@@ -367,6 +367,67 @@ def configured_renode_point_budget(env: Dict[str, str]) -> Optional[float]:
     return parse_renode_point_timeout(env)
 
 
+DEFAULT_SWEEP_DEADLINE_RESERVE_S = 30.0
+
+
+def parse_sweep_deadline_seconds(env: Optional[Dict[str, str]] = None) -> Optional[float]:
+    """Read optional shared sweep/retry wall-clock budget from environment.
+
+    OTA_SWEEP_DEADLINE_S:
+      - >0 seconds: enforce shared deadline across chunks and fallback retries
+      - unset or <=0: unbounded (legacy behavior)
+    """
+    source = os.environ if env is None else env
+    raw = str(source.get("OTA_SWEEP_DEADLINE_S", "") or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RuntimeError(
+            "Invalid OTA_SWEEP_DEADLINE_S='{}' (must be numeric)".format(raw)
+        )
+    if value <= 0:
+        return None
+    return value
+
+
+def parse_sweep_deadline_reserve_seconds(
+    env: Optional[Dict[str, str]] = None,
+) -> float:
+    """Read optional report-serialization reserve (seconds) for the shared deadline."""
+    source = os.environ if env is None else env
+    raw = str(source.get("OTA_SWEEP_DEADLINE_RESERVE_S", "") or "").strip()
+    if not raw:
+        return DEFAULT_SWEEP_DEADLINE_RESERVE_S
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RuntimeError(
+            "Invalid OTA_SWEEP_DEADLINE_RESERVE_S='{}' (must be numeric)".format(raw)
+        )
+    if value < 0:
+        raise RuntimeError(
+            "Invalid OTA_SWEEP_DEADLINE_RESERVE_S='{}' (must be non-negative)".format(
+                raw
+            )
+        )
+    return value
+
+
+def remaining_deadline_seconds(
+    deadline_monotonic: Optional[float],
+    *,
+    reserve_s: float = 0.0,
+    now: Optional[float] = None,
+) -> Optional[float]:
+    """Return seconds remaining before ``deadline_monotonic - reserve_s``."""
+    if deadline_monotonic is None:
+        return None
+    current = time.monotonic() if now is None else float(now)
+    return float(deadline_monotonic) - max(0.0, float(reserve_s)) - current
+
+
 def parse_renode_robot_timeout_minutes(env: Dict[str, str]) -> Optional[int]:
     """Read optional Robot per-suite timeout override from environment."""
     raw = str(env.get("OTA_RENODE_ROBOT_TIMEOUT_MINUTES", "") or "").strip()
@@ -752,6 +813,32 @@ def _synthetic_failed_batch_results(
             payload["fault_type"] = fault_types_list[idx]
         results.append(payload)
     return results
+
+
+def _synthetic_deadline_exceeded_results(
+    fault_points: List[int],
+    fault_types_list: Optional[List[str]],
+    *,
+    context: str = "sweep wall-clock deadline",
+    remaining_s: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Return synthetic incomplete rows for points skipped at the shared deadline."""
+    detail = (
+        "Skipped {} point(s) because the shared {} was reached"
+        " (remaining={:.2f}s); stopping retries so report.json can be written cleanly."
+        .format(
+            len(fault_points),
+            context,
+            max(0.0, float(remaining_s or 0.0)),
+        )
+    )
+    return _synthetic_failed_batch_results(
+        fault_points=fault_points,
+        fault_types_list=fault_types_list,
+        error=detail,
+        timeout=False,
+        error_kind="sweep_deadline_exceeded",
+    )
 
 
 def _wire_int(value: Any) -> Optional[int]:
@@ -1608,6 +1695,9 @@ def run_batch(
     fault_types_list: Optional[List[str]] = None,
     bundle_dir: Optional[Path] = None,
     keep_run_artifacts: bool = False,
+    deadline_monotonic: Optional[float] = None,
+    deadline_reserve_s: float = 0.0,
+    max_timeout_s: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Run multiple fault points in a single Renode session (batch mode).
 
@@ -1707,11 +1797,32 @@ def run_batch(
         )
 
     test_timeout = "{} minutes".format(robot_test_timeout_m)
+    deadline_cap_s: Optional[float] = None
+    rem_s = remaining_deadline_seconds(
+        deadline_monotonic, reserve_s=deadline_reserve_s
+    )
+    for candidate_cap in (max_timeout_s, rem_s):
+        if candidate_cap is not None:
+            val = float(candidate_cap)
+            deadline_cap_s = val if deadline_cap_s is None else min(deadline_cap_s, val)
+    if deadline_cap_s is not None:
+        if deadline_cap_s <= 0.0:
+            raise RenodeTimeoutError(
+                "shared sweep wall-clock deadline exhausted before starting batch "
+                "({} requested runtime plan entries)".format(len(fault_points))
+            )
+        clamped_robot_s = min(float(robot_test_timeout_m) * 60.0, deadline_cap_s)
+        if clamped_robot_s < 60.0:
+            test_timeout = "{} seconds".format(max(1, int(math.ceil(clamped_robot_s))))
+        else:
+            test_timeout = "{} minutes".format(max(1, int(math.ceil(clamped_robot_s / 60.0))))
     checkpoint = partial = None
     if state_search_batch:
         # The worker renews this separate guard around operations. Robot's
         # blocking remote keyword cannot change its own timeout mid-search.
         search_guard_s = robot_test_timeout_m * 60.0
+        if deadline_cap_s is not None:
+            search_guard_s = min(search_guard_s, deadline_cap_s)
         test_timeout = "NONE"
         robot_vars = merge_robot_vars(
             [var for var in robot_vars if not var.startswith("TEST_TIMEOUT:")],
@@ -1791,6 +1902,12 @@ def run_batch(
     else:
         timeout_s = None
     process_timeout_s = _renode_process_timeout(timeout_s)
+    if deadline_cap_s is not None:
+        process_timeout_s = (
+            min(float(process_timeout_s), deadline_cap_s)
+            if process_timeout_s is not None
+            else deadline_cap_s
+        )
     guard_options = {}
     if state_search_batch:
         process_timeout_s = search_guard_s
@@ -1966,14 +2083,40 @@ def _run_batch_with_fallback(
     keep_run_artifacts: bool = False,
     _depth: int = 0,
     _fallback_root: Optional[Path] = None,
+    deadline_monotonic: Optional[float] = None,
+    deadline_reserve_s: float = 0.0,
+    min_retry_budget_s: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """Run one batch; on failure recursively retry smaller sub-batches.
 
     Fallback directories are FLAT (all at _fallback_root level) to avoid
     deeply nested paths that exceed OS path length limits on macOS.
-    Max recursion depth is 10 to prevent infinite spirals.
+    Max recursion depth is 10 to prevent infinite spirals.  When
+    ``deadline_monotonic`` is set, retry attempts are clamped to the remaining
+    budget before ``deadline_reserve_s`` and bisection halts once insufficient
+    budget remains.
     """
     _MAX_FALLBACK_DEPTH = 10
+    min_budget = max(0.0, float(min_retry_budget_s))
+    remaining_before_attempt = remaining_deadline_seconds(
+        deadline_monotonic, reserve_s=deadline_reserve_s
+    )
+    if remaining_before_attempt is not None and remaining_before_attempt <= min_budget:
+        _progress(
+            "Shared sweep/retry deadline reached before retrying {} point(s) "
+            "(fp {}..{}, remaining={:.2f}s); recording incomplete results.".format(
+                len(fault_points),
+                fault_points[0] if fault_points else 0,
+                fault_points[-1] if fault_points else 0,
+                max(0.0, remaining_before_attempt),
+            )
+        )
+        return _synthetic_deadline_exceeded_results(
+            fault_points=fault_points,
+            fault_types_list=fault_types_list,
+            context="retry wall-clock deadline",
+            remaining_s=remaining_before_attempt,
+        )
     try:
         if (
             fault_types_list is not None
@@ -1984,6 +2127,11 @@ def _run_batch_with_fallback(
                     len(fault_points), len(fault_types_list)
                 )
             )
+        deadline_call_kwargs: Dict[str, Any] = {}
+        if deadline_monotonic is not None:
+            deadline_call_kwargs["deadline_monotonic"] = deadline_monotonic
+            deadline_call_kwargs["deadline_reserve_s"] = deadline_reserve_s
+            deadline_call_kwargs["max_timeout_s"] = remaining_before_attempt
         results = run_batch(
             repo_root=repo_root,
             renode_test=renode_test,
@@ -2001,6 +2149,7 @@ def _run_batch_with_fallback(
             fault_types_list=fault_types_list,
             bundle_dir=bundle_dir,
             keep_run_artifacts=keep_run_artifacts,
+            **deadline_call_kwargs,
         )
         results = _validate_batch_results(
             results,
@@ -2018,6 +2167,32 @@ def _run_batch_with_fallback(
     except RenodeOomKillError:
         raise
     except Exception as exc:
+        remaining_after_exc = remaining_deadline_seconds(
+            deadline_monotonic, reserve_s=deadline_reserve_s
+        )
+        if (
+            remaining_after_exc is not None
+            and remaining_after_exc <= min_budget
+            and (
+                len(fault_points) > 1
+                or isinstance(exc, RenodeTimeoutError)
+            )
+        ):
+            _progress(
+                "Shared sweep/retry deadline reached after failed attempt on {} point(s) "
+                "(fp {}..{}, remaining={:.2f}s); recording incomplete results.".format(
+                    len(fault_points),
+                    fault_points[0] if fault_points else 0,
+                    fault_points[-1] if fault_points else 0,
+                    max(0.0, remaining_after_exc),
+                )
+            )
+            return _synthetic_deadline_exceeded_results(
+                fault_points=fault_points,
+                fault_types_list=fault_types_list,
+                context="retry wall-clock deadline",
+                remaining_s=remaining_after_exc,
+            )
         if len(fault_points) <= 1 or _depth >= _MAX_FALLBACK_DEPTH:
             error_text = str(exc)
             verified_timeout = isinstance(exc, RenodeTimeoutError)
@@ -2072,6 +2247,11 @@ def _run_batch_with_fallback(
         if _fallback_root is None:
             _fallback_root = work_dir / "batch_fallback"
         _fallback_root.mkdir(parents=True, exist_ok=True)
+        child_deadline_kwargs: Dict[str, Any] = {}
+        if deadline_monotonic is not None:
+            child_deadline_kwargs["deadline_monotonic"] = deadline_monotonic
+            child_deadline_kwargs["deadline_reserve_s"] = deadline_reserve_s
+            child_deadline_kwargs["min_retry_budget_s"] = min_retry_budget_s
         if left_points:
             results.extend(
                 _run_batch_with_fallback(
@@ -2095,33 +2275,60 @@ def _run_batch_with_fallback(
                     keep_run_artifacts=keep_run_artifacts,
                     _depth=_depth + 1,
                     _fallback_root=_fallback_root,
+                    **child_deadline_kwargs,
                 )
             )
         if right_points:
-            results.extend(
-                _run_batch_with_fallback(
-                    repo_root=repo_root,
-                    renode_test=renode_test,
-                    robot_suite=robot_suite,
-                    profile=profile,
-                    fault_points=right_points,
-                    robot_vars=robot_vars,
-                    work_dir=_fallback_root / "d{}_fp{:07d}_{:07d}".format(
-                        _depth + 1, right_points[0], right_points[-1]
-                    ),
-                    renode_remote_server_dir=renode_remote_server_dir,
-                    trace_file=trace_file,
-                    program_trace_file=program_trace_file,
-                    erase_trace_file=erase_trace_file,
-                    trace_file_bin=trace_file_bin,
-                    erase_trace_file_bin=erase_trace_file_bin,
-                    fault_types_list=right_types,
-                    bundle_dir=bundle_dir,
-                    keep_run_artifacts=keep_run_artifacts,
-                    _depth=_depth + 1,
-                    _fallback_root=_fallback_root,
-                )
+            remaining_before_right = remaining_deadline_seconds(
+                deadline_monotonic, reserve_s=deadline_reserve_s
             )
+            if (
+                remaining_before_right is not None
+                and remaining_before_right <= min_budget
+            ):
+                _progress(
+                    "Shared sweep/retry deadline reached before right sub-batch "
+                    "({} point(s), fp {}..{}, remaining={:.2f}s); recording incomplete results.".format(
+                        len(right_points),
+                        right_points[0],
+                        right_points[-1],
+                        max(0.0, remaining_before_right),
+                    )
+                )
+                results.extend(
+                    _synthetic_deadline_exceeded_results(
+                        fault_points=right_points,
+                        fault_types_list=right_types,
+                        context="retry wall-clock deadline",
+                        remaining_s=remaining_before_right,
+                    )
+                )
+            else:
+                results.extend(
+                    _run_batch_with_fallback(
+                        repo_root=repo_root,
+                        renode_test=renode_test,
+                        robot_suite=robot_suite,
+                        profile=profile,
+                        fault_points=right_points,
+                        robot_vars=robot_vars,
+                        work_dir=_fallback_root / "d{}_fp{:07d}_{:07d}".format(
+                            _depth + 1, right_points[0], right_points[-1]
+                        ),
+                        renode_remote_server_dir=renode_remote_server_dir,
+                        trace_file=trace_file,
+                        program_trace_file=program_trace_file,
+                        erase_trace_file=erase_trace_file,
+                        trace_file_bin=trace_file_bin,
+                        erase_trace_file_bin=erase_trace_file_bin,
+                        fault_types_list=right_types,
+                        bundle_dir=bundle_dir,
+                        keep_run_artifacts=keep_run_artifacts,
+                        _depth=_depth + 1,
+                        _fallback_root=_fallback_root,
+                        **child_deadline_kwargs,
+                    )
+                )
         return results
 
 
@@ -2145,6 +2352,9 @@ def _run_batches_chunked(
     keep_run_artifacts: bool = False,
     progress_label: str = "",
     shared_bundle_dir: Optional[Path] = None,
+    deadline_monotonic: Optional[float] = None,
+    deadline_reserve_s: float = 0.0,
+    min_retry_budget_s: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """Run one or more fault batches with optional fixed-size chunking."""
     if (
@@ -2179,8 +2389,45 @@ def _run_batches_chunked(
             )
         )
 
+    min_budget = max(0.0, float(min_retry_budget_s))
+    chunk_deadline_kwargs: Dict[str, Any] = {}
+    if deadline_monotonic is not None:
+        chunk_deadline_kwargs["deadline_monotonic"] = deadline_monotonic
+        chunk_deadline_kwargs["deadline_reserve_s"] = deadline_reserve_s
+        chunk_deadline_kwargs["min_retry_budget_s"] = min_retry_budget_s
+
     combined: List[Dict[str, Any]] = []
     for i, (chunk_points, chunk_types) in enumerate(plan):
+        remaining_chunk_s = remaining_deadline_seconds(
+            deadline_monotonic, reserve_s=deadline_reserve_s
+        )
+        if remaining_chunk_s is not None and remaining_chunk_s <= min_budget:
+            remaining_points: List[int] = []
+            remaining_types: List[str] = []
+            has_types = chunk_types is not None
+            for rem_points, rem_types in plan[i:]:
+                remaining_points.extend(rem_points)
+                if has_types and rem_types is not None:
+                    remaining_types.extend(rem_types)
+            _progress(
+                "{}shared sweep deadline reached before chunk {}/{} "
+                "({} remaining point(s), remaining={:.2f}s); recording incomplete results.".format(
+                    label_prefix,
+                    i + 1,
+                    len(plan),
+                    len(remaining_points),
+                    max(0.0, remaining_chunk_s),
+                )
+            )
+            combined.extend(
+                _synthetic_deadline_exceeded_results(
+                    fault_points=remaining_points,
+                    fault_types_list=remaining_types if has_types else None,
+                    context="chunked sweep wall-clock deadline",
+                    remaining_s=remaining_chunk_s,
+                )
+            )
+            break
         chunk_dir = work_dir / "chunk_{:04d}".format(i)
         chunk_dir.mkdir(parents=True, exist_ok=True)
         chunk_start = time.monotonic()
@@ -2208,6 +2455,7 @@ def _run_batches_chunked(
             fault_types_list=chunk_types,
             bundle_dir=shared_bundle_dir,
             keep_run_artifacts=keep_run_artifacts,
+            **chunk_deadline_kwargs,
         )
         combined.extend(chunk_results)
         _progress(
