@@ -1258,4 +1258,210 @@ expect:
         load_profile(bad_path, repo_root=tmp_path)
 
 
+def test_configured_replay_cross_checks_enforce_execution_report_counts_and_handle_all_live(
+    tmp_path,
+):
+    """Item 192 AT1, AT2, AT3: enforce selected cross-checks when replayed, pass as not_applicable when all live, and report counts."""
+    from audit_report import compute_verdict
+
+    (tmp_path / "platform.repl").write_text("mach create\n", encoding="utf-8")
+    (tmp_path / "boot.elf").write_bytes(b"\x7fELF" + b"\x00" * 60)
+    (tmp_path / "slot.bin").write_bytes(b"\x11" * 256)
+    (tmp_path / "setup.resc").write_text("# setup\n", encoding="utf-8")
+    profile_path = tmp_path / "first_last_cc.yaml"
+    profile_path.write_text(
+        """
+schema_version: 1
+name: first_last_cc
+platform: platform.repl
+bootloader:
+  elf: boot.elf
+  entry: 0x08000000
+setup_script: setup.resc
+memory:
+  sram: { start: 0x20000000, end: 0x20010000 }
+  write_granularity: 4
+  slots:
+    exec: { base: 0x08000000, size: 0x4000 }
+    staging: { base: 0x08004000, size: 0x4000 }
+images:
+  exec: slot.bin
+  staging: slot.bin
+success_criteria:
+  vtor_in_slot: exec
+fault_sweep:
+  mode: runtime
+  evaluation_mode: trace_replay
+  fault_types: [power_loss, interrupted_erase]
+  include_erase_fault_points: true
+  trace_replay_cross_check:
+    first: true
+    last: true
+expect:
+  should_find_issues: false
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    profile = load_profile(profile_path, repo_root=tmp_path)
+    prog_cuts = [0, 5, 11]
+    erase_cuts = [0, 3, 7]
+    fault_points = prog_cuts + erase_cuts
+    fault_types = ["w"] * len(prog_cuts) + ["e"] * len(erase_cuts)
+    cc_plan = select_replay_cross_check_cuts(
+        fault_points=fault_points,
+        fault_types_list=fault_types,
+        every=profile.fault_sweep.trace_replay_cross_check_every,
+        config=profile.fault_sweep.trace_replay_cross_check,
+    )
+    assert cc_plan["program"] == [0, 11]
+    assert cc_plan["erase"] == [0, 7]
+
+    def _build_rows(*, replayed: bool, suppress=(), budget_skip=()):
+        rows = [
+            {
+                "fault_at": -1,
+                "fault_type": "w",
+                "is_control": True,
+                "fault_injected": False,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "signals": {},
+            }
+        ]
+        selected_set = {("program", i) for i in cc_plan["program"]} | {
+            ("erase", i) for i in cc_plan["erase"]
+        }
+        for fp, ft in zip(fault_points, fault_types):
+            kind = "erase" if ft == "e" else "program"
+            replay_mode = (
+                "python" if (replayed and kind == "program") else "execute"
+            )
+            row = {
+                "fault_at": fp,
+                "fault_requested": fp,
+                "fault_type": ft,
+                "operation_kind": kind,
+                "fault_injected": True,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "fault_class": "recovered",
+                "signals": {"trace_replay_mode": replay_mode},
+            }
+            if replayed and (kind, fp) in selected_set:
+                if (kind, fp) in suppress:
+                    pass
+                elif (kind, fp) in budget_skip:
+                    row["timeout"] = True
+                    row["point_budget_exceeded"] = True
+                    row["boot_outcome"] = "timeout"
+                    row["fault_class"] = "incomplete"
+                    row["trace_replay_cross_check"] = {
+                        "checked": False,
+                        "matched": None,
+                        "skipped_reason": "point_budget_exceeded",
+                        "cut": {
+                            "kind": "erase" if kind == "erase" else "write",
+                            "index": fp,
+                            "fault_type": ft,
+                        },
+                    }
+                else:
+                    row["trace_replay_cross_check"] = {
+                        "checked": True,
+                        "matched": True,
+                        "cut": {
+                            "kind": "erase" if kind == "erase" else "write",
+                            "index": fp,
+                            "fault_type": ft,
+                        },
+                    }
+            rows.append(row)
+        return rows
+
+    # AT3: Normal replayed run reports 4 selected, 4 checked, 4 matched and passes.
+    normal_summary = summarize_runtime_sweep(
+        _build_rows(replayed=True),
+        profile=profile,
+        expected_fault_points=len(fault_points),
+        expected_control_points=1,
+        planned_fault_types=fault_types,
+        trace_replay_cross_check_plan=cc_plan,
+    )
+    normal_cc = normal_summary["trace_replay_cross_check"]
+    assert normal_cc["applicable"] is True
+    assert normal_cc["status"] == "passed"
+    assert normal_cc["selected"] == 4
+    assert normal_cc["checked"] == 4
+    assert normal_cc["matched"] == 4
+    assert normal_cc["failed"] == 0
+    assert normal_cc["error"] is None
+    assert compute_verdict(normal_summary, profile.expect) == "PASS"
+
+    # AT1: Selected but not run (last program cut 11 suppressed) fails verdict naming missing cross-check.
+    missing_summary = summarize_runtime_sweep(
+        _build_rows(replayed=True, suppress={("program", 11)}),
+        profile=profile,
+        expected_fault_points=len(fault_points),
+        expected_control_points=1,
+        planned_fault_types=fault_types,
+        trace_replay_cross_check_plan=cc_plan,
+    )
+    missing_cc = missing_summary["trace_replay_cross_check"]
+    assert missing_cc["applicable"] is True
+    assert missing_cc["status"] == "missing"
+    assert missing_cc["selected"] == 4
+    assert missing_cc["checked"] == 3
+    assert missing_cc["matched"] == 3
+    assert missing_cc["missing_cuts"] == [{"kind": "program", "index": 11}]
+    assert missing_cc["error_kind"] == "trace_replay_cross_check_missing"
+    assert missing_summary["campaign_complete"] is False
+    missing_verdict = compute_verdict(missing_summary, profile.expect)
+    assert missing_verdict.startswith("FAIL")
+    assert "trace_replay_cross_check_missing" in missing_verdict
+    assert "program:11" in missing_verdict
+
+    # Point-budget skip counts as its own named reason distinct from missing.
+    budget_summary = summarize_runtime_sweep(
+        _build_rows(replayed=True, budget_skip={("program", 11)}),
+        profile=profile,
+        expected_fault_points=len(fault_points),
+        expected_control_points=1,
+        planned_fault_types=fault_types,
+        trace_replay_cross_check_plan=cc_plan,
+    )
+    budget_cc = budget_summary["trace_replay_cross_check"]
+    assert budget_cc["status"] == "point_budget_exceeded"
+    assert budget_cc["error_kind"] == "trace_replay_cross_check_point_budget_exceeded"
+    assert budget_cc["missing_cuts"] == []
+    assert budget_cc["point_budget_skipped_cuts"] == [
+        {"kind": "program", "index": 11, "reason": "point_budget_exceeded"}
+    ]
+    budget_verdict = compute_verdict(budget_summary, profile.expect)
+    assert budget_verdict.startswith("FAIL")
+    assert "trace_replay_cross_check_point_budget_exceeded" in budget_verdict
+    assert "program:11" in budget_verdict
+
+    # AT2: All live (no replayed cuts) passes and reports cross-checks as not applicable.
+    live_summary = summarize_runtime_sweep(
+        _build_rows(replayed=False),
+        profile=profile,
+        expected_fault_points=len(fault_points),
+        expected_control_points=1,
+        planned_fault_types=fault_types,
+        trace_replay_cross_check_plan=cc_plan,
+    )
+    live_cc = live_summary["trace_replay_cross_check"]
+    assert live_cc["applicable"] is False
+    assert live_cc["status"] == "not_applicable"
+    assert live_cc["reason"] == "no_replayed_cuts"
+    assert live_cc["selected"] == 0
+    assert live_cc["checked"] == 0
+    assert live_cc["matched"] == 0
+    assert live_cc["error"] is None
+    assert live_summary["campaign_complete"] is True
+    assert compute_verdict(live_summary, profile.expect) == "PASS"
+
+
+
 

@@ -5144,6 +5144,7 @@ def _main_single() -> int:
             repo_root=repo_root,
             not_requested_expected_points=not_requested_expected_points,
             require_expected_points=bool(args.require_expected_points),
+            trace_replay_cross_check_plan=trace_replay_cross_check_plan,
         )
         sweep_summary["wall_time_s"] = round(sweep_wall_s, 3)
         cal_peak_rss = (
@@ -5428,9 +5429,22 @@ def _main_single() -> int:
         )
         trace_replay_cross_check_report: Optional[Dict[str, Any]] = None
         if isinstance(trace_replay_cross_check_plan, dict):
+            cc_eval_summary = sweep_summary.get("trace_replay_cross_check") or {}
             trace_replay_cross_check_report = {
+                "applicable": bool(cc_eval_summary.get("applicable", False)),
+                "status": cc_eval_summary.get("status"),
+                **(
+                    {"reason": cc_eval_summary["reason"]}
+                    if cc_eval_summary.get("reason")
+                    else {}
+                ),
                 "mode": trace_replay_cross_check_plan.get("mode"),
                 "config": dict(trace_replay_cross_check_plan.get("config") or {}),
+                "replayed_cuts": int(cc_eval_summary.get("replayed_cuts", 0) or 0),
+                "selected": int(cc_eval_summary.get("selected", 0) or 0),
+                "checked": int(cc_eval_summary.get("checked", 0) or 0),
+                "matched": int(cc_eval_summary.get("matched", 0) or 0),
+                "failed": int(cc_eval_summary.get("failed", 0) or 0),
                 "planned_indices": {
                     "program": list(trace_replay_cross_check_plan.get("program") or ()),
                     "erase": list(trace_replay_cross_check_plan.get("erase") or ()),
@@ -5445,6 +5459,12 @@ def _main_single() -> int:
                 },
                 "checked_indices": observed_cross_checks["checked"],
                 "not_run_indices": observed_cross_checks["not_run"],
+                "missing_cuts": list(cc_eval_summary.get("missing_cuts") or ()),
+                "point_budget_skipped_cuts": list(
+                    cc_eval_summary.get("point_budget_skipped_cuts") or ()
+                ),
+                "error_kind": cc_eval_summary.get("error_kind"),
+                "error": cc_eval_summary.get("error"),
             }
 
         payload: Dict[str, Any] = {
