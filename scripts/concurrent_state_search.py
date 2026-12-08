@@ -26,7 +26,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from boot_time_breakdown import add_emulator_start_to_breakdown
 from first_cut_states import compute_first_cut_states
-from memory_telemetry import RunMemoryTracker
+from memory_telemetry import (
+    RunMemoryTracker,
+    detect_cgroup_oom_kill,
+    format_oom_kill_error,
+    read_cgroup_oom_kill_count,
+)
 from read_set_reuse import _deserialize_delta, compute_immutable_region_digest
 from compact_trace import compact_trace
 from compact_trace import configure_spill as configure_trace_spill
@@ -881,8 +886,11 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         boot_timeout_s: float = 300.0,
         audit_session: Optional[Any] = None,
         hash_bypass: bool = True,
+        num_workers: int = 1,
     ) -> None:
         self.worker_id = int(worker_id)
+        self.num_workers = max(1, int(num_workers))
+        self._oom_kill_baseline: Optional[int] = None
         self.repo_root = Path(repo_root)
         self.boot_timeout_s = max(30.0, float(boot_timeout_s))
         self._audit_session = audit_session
@@ -992,7 +1000,13 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
 
     def start(self) -> None:
         self._launch_t = time.monotonic()
+        self._oom_kill_baseline = read_cgroup_oom_kill_count()
         if self._audit_session is not None:
+            session_baseline = getattr(self._audit_session, "_oom_kill_baseline", None)
+            if isinstance(session_baseline, int) and self._oom_kill_baseline is not None:
+                self._oom_kill_baseline = min(self._oom_kill_baseline, session_baseline)
+            elif isinstance(session_baseline, int):
+                self._oom_kill_baseline = session_baseline
             ready_path = self.ipc_dir / "ready.json"
             if ready_path.exists():
                 try:
@@ -1033,6 +1047,29 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                 pass
         return "\n".join(snippets)
 
+    def _process_exit_error(self, phase: str) -> WorkerInfrastructureError:
+        rc = self._proc.returncode if self._proc is not None else -1
+        tail = self._read_tail_logs()
+        oom_killed, oom_delta = detect_cgroup_oom_kill(rc, self._oom_kill_baseline)
+        if oom_killed:
+            return WorkerInfrastructureError(
+                format_oom_kill_error(
+                    context=phase,
+                    returncode=rc,
+                    oom_kill_delta=oom_delta,
+                    num_workers=self.num_workers,
+                    worker_id=self.worker_id,
+                    tail_logs=tail,
+                ),
+                worker_id=self.worker_id,
+                error_kind="worker_oom_kill",
+            )
+        return WorkerInfrastructureError(
+            "worker {} {} (rc={})\n{}".format(self.worker_id, phase, rc, tail),
+            worker_id=self.worker_id,
+            error_kind="worker_crash",
+        )
+
     def wait_ready(self, timeout_s: float = 180.0) -> Dict[str, Any]:
         ready_path = self.ipc_dir / "ready.json"
         deadline = time.monotonic() + float(timeout_s)
@@ -1067,13 +1104,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                     )
                 return info
             if self._proc is not None and self._proc.poll() is not None:
-                raise WorkerInfrastructureError(
-                    "worker {} exited prematurely during startup (rc={})\n{}".format(
-                        self.worker_id, self._proc.returncode, self._read_tail_logs()
-                    ),
-                    worker_id=self.worker_id,
-                    error_kind="worker_crash",
-                )
+                raise self._process_exit_error("exited prematurely during startup")
             if time.monotonic() >= deadline:
                 raise WorkerInfrastructureError(
                     "worker {} timed out waiting for startup after {:.1f}s\n{}".format(
@@ -1213,13 +1244,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
 
         if self._proc is not None and self._proc.poll() is not None:
             self._pending_seq = None
-            raise WorkerInfrastructureError(
-                "worker {} crashed while executing boot seq {} (rc={})\n{}".format(
-                    self.worker_id, seq, self._proc.returncode, self._read_tail_logs()
-                ),
-                worker_id=self.worker_id,
-                error_kind="worker_crash",
-            )
+            raise self._process_exit_error("crashed while executing boot seq {}".format(seq))
         if time.monotonic() - self._pending_started_t >= self.boot_timeout_s:
             self._pending_seq = None
             raise WorkerInfrastructureError(
@@ -1291,13 +1316,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                 self._coverage_mechanism = mech
                 return applied
             if self._proc is not None and self._proc.poll() is not None:
-                raise WorkerInfrastructureError(
-                    "worker {} crashed during configure_coverage (rc={})\n{}".format(
-                        self.worker_id, self._proc.returncode, self._read_tail_logs()
-                    ),
-                    worker_id=self.worker_id,
-                    error_kind="worker_crash",
-                )
+                raise self._process_exit_error("crashed during configure_coverage")
             if time.monotonic() >= deadline:
                 raise WorkerInfrastructureError(
                     "worker {} timed out during configure_coverage".format(self.worker_id),
@@ -1355,13 +1374,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                     )
                 return resp
             if self._proc is not None and self._proc.poll() is not None:
-                raise WorkerInfrastructureError(
-                    "worker {} crashed during determinism preflight (rc={})\n{}".format(
-                        self.worker_id, self._proc.returncode, self._read_tail_logs()
-                    ),
-                    worker_id=self.worker_id,
-                    error_kind="worker_crash",
-                )
+                raise self._process_exit_error("crashed during determinism preflight")
             if time.monotonic() >= deadline:
                 raise WorkerInfrastructureError(
                     "worker {} timed out during determinism preflight".format(self.worker_id),
@@ -1494,13 +1507,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
             )
         if self._proc is not None and self._proc.poll() is not None:
             self._pending_cc_seq = None
-            raise WorkerInfrastructureError(
-                "worker {} crashed during cross-check (rc={})\n{}".format(
-                    self.worker_id, self._proc.returncode, self._read_tail_logs()
-                ),
-                worker_id=self.worker_id,
-                error_kind="worker_crash",
-            )
+            raise self._process_exit_error("crashed during cross-check")
         if time.monotonic() >= self._pending_cc_deadline:
             self._pending_cc_seq = None
             raise WorkerInfrastructureError(
@@ -1730,6 +1737,7 @@ def run_concurrent_state_search(
             boot_timeout_s=boot_timeout_s,
             audit_session=reusable_session if wid == 0 else None,
             hash_bypass=not bool(no_hash_bypass),
+            num_workers=n_workers,
         )
         workers.append(w)
 

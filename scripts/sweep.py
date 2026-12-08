@@ -12,6 +12,7 @@ import os
 import sys
 import importlib.util
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -23,7 +24,9 @@ from audit_report import summarize_runtime_sweep
 from fault_plan import CalibrationInputs, build_fault_plan
 from memory_telemetry import (
     RunMemoryTracker,
+    format_oom_kill_error,
     merge_memory_snapshots,
+    read_cgroup_oom_kill_count,
     read_worker_memory_peak,
     write_worker_memory_peak,
 )
@@ -67,6 +70,7 @@ from profile_loader import ProfileConfig, load_profile
 from renode_runner import (
     calibrate_flash_timing,
     cleanup_transient_runtime_dirs,
+    RenodeOomKillError,
     RenodeProtocolError,
     RenodeTimeoutError,
     _group_fault_plan_by_type,
@@ -1669,6 +1673,31 @@ def _run_batches_in_audit_session(
                 )
                 combined.extend(chunk_results)
                 continue
+            except RenodeOomKillError as exc:
+                _progress(
+                    "Persistent audit session chunk {}/{} killed by OOM; "
+                    "recording infrastructure errors. {}".format(
+                        idx + 1, len(plan), exc
+                    )
+                )
+                remaining_points: List[int] = []
+                remaining_types: List[str] = []
+                has_types = chunk_types is not None
+                for rem_points, rem_types in plan[idx:]:
+                    remaining_points.extend(rem_points)
+                    if has_types and rem_types is not None:
+                        remaining_types.extend(rem_types)
+                combined.extend(
+                    _synthetic_failed_batch_results(
+                        fault_points=remaining_points,
+                        fault_types_list=remaining_types if has_types else None,
+                        error=_relative_tool_diagnostic(str(exc)),
+                        timeout=False,
+                        error_kind="worker_oom_kill",
+                        oom_kill_workers=exc.num_workers or 1,
+                    )
+                )
+                break
             except Exception as exc:
                 if len(chunk_points) == 1 and isinstance(exc, RenodeTimeoutError):
                     _progress(
@@ -1998,12 +2027,18 @@ def _run_runtime_sweep_body(
                 no_hash_bypass=no_hash_bypass,
             )
         except Exception as exc:
+            is_oom_kill = (
+                isinstance(exc, RenodeOomKillError)
+                or getattr(exc, "error_kind", None) == "worker_oom_kill"
+            )
             verified_timeout = (
                 isinstance(exc, RenodeTimeoutError)
                 or getattr(exc, "error_kind", None) == "worker_timeout"
             )
             error_kind = (
-                "wall_timeout"
+                "worker_oom_kill"
+                if is_oom_kill
+                else "wall_timeout"
                 if verified_timeout
                 else "protocol_error"
                 if getattr(exc, "error_kind", None) == "worker_protocol_error"
@@ -2020,6 +2055,7 @@ def _run_runtime_sweep_body(
                 error=_relative_tool_diagnostic(str(exc)),
                 timeout=verified_timeout,
                 error_kind=error_kind,
+                oom_kill_workers=num_workers if is_oom_kill else None,
             )
     elif (
         audit_session is not None
@@ -2044,6 +2080,10 @@ def _run_runtime_sweep_body(
                 hash_bypass=not no_hash_bypass,
             )
         except Exception as exc:
+            is_oom_kill = (
+                isinstance(exc, RenodeOomKillError)
+                or getattr(exc, "error_kind", None) == "worker_oom_kill"
+            )
             verified_timeout = isinstance(exc, RenodeTimeoutError)
             _progress(
                 "Persistent audit session batch failed; recording an infrastructure error. {}".format(
@@ -2055,7 +2095,14 @@ def _run_runtime_sweep_body(
                 fault_types_list=execute_fault_types_list,
                 error=_relative_tool_diagnostic(str(exc)),
                 timeout=verified_timeout,
-                error_kind="wall_timeout" if verified_timeout else "runner_error",
+                error_kind=(
+                    "worker_oom_kill"
+                    if is_oom_kill
+                    else "wall_timeout"
+                    if verified_timeout
+                    else "runner_error"
+                ),
+                oom_kill_workers=num_workers if is_oom_kill else None,
             )
     elif (
         audit_session is not None
@@ -2109,6 +2156,7 @@ def _run_runtime_sweep_body(
         )
 
         batch_results: List[Dict[str, Any]] = []
+        pool_oom_before = read_cgroup_oom_kill_count()
         with ProcessPoolExecutor(max_workers=len(chunks)) as pool:
             futures = {}
             for wid, chunk in enumerate(chunks):
@@ -2153,6 +2201,54 @@ def _run_runtime_sweep_body(
                             wid, len(worker_results)
                         )
                     )
+                except RenodeOomKillError as exc:
+                    msg = format_oom_kill_error(
+                        context="during parallel sweep",
+                        returncode=exc.returncode,
+                        oom_kill_delta=exc.oom_kill_delta,
+                        num_workers=len(chunks),
+                        worker_id=wid,
+                    )
+                    _progress("Worker {} OOM-killed: {}".format(wid, msg))
+                    batch_results.extend(
+                        _synthetic_failed_batch_results(
+                            fault_points=chunks[wid],
+                            fault_types_list=ft_chunks[wid] if wid < len(ft_chunks) else None,
+                            error=_relative_tool_diagnostic(msg),
+                            timeout=False,
+                            error_kind="worker_oom_kill",
+                            oom_kill_workers=len(chunks),
+                        )
+                    )
+                except BrokenProcessPool as exc:
+                    oom_after = read_cgroup_oom_kill_count()
+                    if (
+                        pool_oom_before is not None
+                        and oom_after is not None
+                        and oom_after > pool_oom_before
+                    ):
+                        delta = int(oom_after - pool_oom_before)
+                        msg = format_oom_kill_error(
+                            context="during parallel sweep",
+                            returncode=-9,
+                            oom_kill_delta=delta,
+                            num_workers=len(chunks),
+                            worker_id=wid,
+                        )
+                        _progress("Worker {} OOM-killed: {}".format(wid, msg))
+                        batch_results.extend(
+                            _synthetic_failed_batch_results(
+                                fault_points=chunks[wid],
+                                fault_types_list=ft_chunks[wid] if wid < len(ft_chunks) else None,
+                                error=_relative_tool_diagnostic(msg),
+                                timeout=False,
+                                error_kind="worker_oom_kill",
+                                oom_kill_workers=len(chunks),
+                            )
+                        )
+                    else:
+                        _progress("Worker {} FAILED: {}".format(wid, exc))
+                        raise
                 except Exception as exc:
                     _progress("Worker {} FAILED: {}".format(wid, exc))
                     raise
@@ -2170,25 +2266,42 @@ def _run_runtime_sweep_body(
         chunk_kwargs: Dict[str, Any] = {}
         if max_batch_points_by_type is not None:
             chunk_kwargs["max_batch_points_by_type"] = max_batch_points_by_type
-        batch_results = _run_batches_chunked(
-            repo_root=repo_root,
-            renode_test=renode_test,
-            robot_suite=robot_suite,
-            profile=profile,
-            fault_points=execute_fault_points,
-            robot_vars=fault_robot_vars,
-            work_dir=work_dir,
-            renode_remote_server_dir=renode_remote_server_dir,
-            trace_file=trace_file,
-            program_trace_file=program_trace_file,
-            erase_trace_file=erase_trace_file,
-            trace_file_bin=trace_file_bin,
-            erase_trace_file_bin=erase_trace_file_bin,
-            fault_types_list=execute_fault_types_list,
-            max_batch_points=max_batch_points,
-            keep_run_artifacts=keep_run_artifacts,
-            **chunk_kwargs,
-        )
+        try:
+            batch_results = _run_batches_chunked(
+                repo_root=repo_root,
+                renode_test=renode_test,
+                robot_suite=robot_suite,
+                profile=profile,
+                fault_points=execute_fault_points,
+                robot_vars=fault_robot_vars,
+                work_dir=work_dir,
+                renode_remote_server_dir=renode_remote_server_dir,
+                trace_file=trace_file,
+                program_trace_file=program_trace_file,
+                erase_trace_file=erase_trace_file,
+                trace_file_bin=trace_file_bin,
+                erase_trace_file_bin=erase_trace_file_bin,
+                fault_types_list=execute_fault_types_list,
+                max_batch_points=max_batch_points,
+                keep_run_artifacts=keep_run_artifacts,
+                **chunk_kwargs,
+            )
+        except RenodeOomKillError as exc:
+            msg = format_oom_kill_error(
+                context="during batch sweep",
+                returncode=exc.returncode,
+                oom_kill_delta=exc.oom_kill_delta,
+                num_workers=num_workers,
+            )
+            _progress("Batch worker OOM-killed: {}".format(msg))
+            batch_results = _synthetic_failed_batch_results(
+                fault_points=execute_fault_points,
+                fault_types_list=execute_fault_types_list,
+                error=_relative_tool_diagnostic(msg),
+                timeout=False,
+                error_kind="worker_oom_kill",
+                oom_kill_workers=num_workers,
+            )
     else:
         batch_results = []
 

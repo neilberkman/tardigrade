@@ -10,6 +10,7 @@ import dataclasses
 import json
 import math
 import os
+import signal
 import threading
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional, Tuple, Union
@@ -308,6 +309,76 @@ def read_cgroup_memory_max(
     except ValueError:
         return None
     return value if value > 0 else None
+
+
+def read_cgroup_oom_kill_count(
+    cgroup_dir: Optional[Union[str, Path]] = None,
+) -> Optional[int]:
+    """Return the cgroup v2 ``memory.events`` ``oom_kill`` counter when readable."""
+    raw = read_cgroup_file("memory.events", cgroup_dir=cgroup_dir)
+    if raw is None:
+        return None
+    for raw_line in raw.splitlines():
+        parts = raw_line.strip().split()
+        if len(parts) == 2 and parts[0] == "oom_kill":
+            try:
+                value = int(parts[1], 10)
+            except ValueError:
+                return None
+            return value if value >= 0 else None
+    return None
+
+
+def is_sigkill_returncode(returncode: Optional[int]) -> bool:
+    """Return whether a process exit code represents SIGKILL (-9 or 137)."""
+    if not isinstance(returncode, int) or isinstance(returncode, bool):
+        return False
+    sigkill = int(getattr(signal, "SIGKILL", 9))
+    return returncode in (-sigkill, 128 + sigkill)
+
+
+def detect_cgroup_oom_kill(
+    returncode: Optional[int],
+    oom_kill_before: Optional[int],
+    *,
+    cgroup_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[bool, int]:
+    """Return ``(detected, delta)`` for a SIGKILL accompanied by a cgroup ``oom_kill`` rise."""
+    if not is_sigkill_returncode(returncode):
+        return False, 0
+    if not isinstance(oom_kill_before, int) or isinstance(oom_kill_before, bool):
+        return False, 0
+    oom_after = read_cgroup_oom_kill_count(cgroup_dir=cgroup_dir)
+    if oom_after is None or oom_after <= oom_kill_before:
+        return False, 0
+    return True, int(oom_after - oom_kill_before)
+
+
+def format_oom_kill_error(
+    *,
+    context: str,
+    returncode: int,
+    oom_kill_delta: int,
+    num_workers: Optional[int] = None,
+    worker_id: Optional[int] = None,
+    tail_logs: str = "",
+) -> str:
+    """Build an infrastructure-failure diagnostic naming the OOM kill and worker count."""
+    subject = (
+        "worker {}".format(worker_id) if worker_id is not None else "worker process"
+    )
+    worker_clause = (
+        " while running with {} worker(s)".format(int(num_workers))
+        if isinstance(num_workers, int) and num_workers > 0
+        else ""
+    )
+    message = (
+        "{} was killed by an OOM kill (SIGKILL, rc={}, cgroup memory.events "
+        "oom_kill +{}) {}{}"
+    ).format(subject, returncode, int(oom_kill_delta), context, worker_clause)
+    if tail_logs:
+        return "{}\n{}".format(message, tail_logs)
+    return message
 
 
 def read_host_available_memory_bytes() -> Optional[int]:

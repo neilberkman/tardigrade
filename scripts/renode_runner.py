@@ -25,7 +25,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from boot_outcomes import SUPPORTED_BOOT_OUTCOMES, is_canonical_boot_outcome
 from fault_types import TRACE_REPLAY_WIRE_CODES
-from memory_telemetry import ProcessTreeSampler, get_active_memory_tracker
+from memory_telemetry import (
+    ProcessTreeSampler,
+    detect_cgroup_oom_kill,
+    format_oom_kill_error,
+    get_active_memory_tracker,
+    read_cgroup_oom_kill_count,
+)
 from profile_loader import HeuristicConfig, ProfileConfig, load_profile
 from renode_test import renode_test_command
 
@@ -602,6 +608,7 @@ def run_renode_subprocess(
     leave descendants alive, so launch a fresh session and SIGKILL the process
     group on timeout.
     """
+    oom_before = read_cgroup_oom_kill_count()
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -640,6 +647,9 @@ def run_renode_subprocess(
     )
     if peak_rss_bytes > 0:
         setattr(completed, "peak_rss_bytes", int(peak_rss_bytes))
+    oom_killed, oom_delta = detect_cgroup_oom_kill(completed.returncode, oom_before)
+    setattr(completed, "oom_kill_detected", bool(oom_killed))
+    setattr(completed, "oom_kill_delta", int(oom_delta))
     return completed
 
 
@@ -681,6 +691,25 @@ class RenodeProtocolError(RenodeRunnerError):
     """Renode returned a malformed or incomplete result payload."""
 
 
+class RenodeOomKillError(RenodeRunnerError):
+    """A Renode worker process was terminated by a cgroup OOM kill."""
+
+    error_kind = "worker_oom_kill"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        returncode: int = -9,
+        oom_kill_delta: int = 1,
+        num_workers: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.returncode = int(returncode)
+        self.oom_kill_delta = int(oom_kill_delta)
+        self.num_workers = int(num_workers) if isinstance(num_workers, int) and num_workers > 0 else None
+
+
 def quick_subset(points: List[int]) -> List[int]:
     if len(points) <= 3:
         return points
@@ -695,6 +724,7 @@ def _synthetic_failed_batch_results(
     *,
     timeout: bool,
     error_kind: str,
+    oom_kill_workers: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Return explicit incomplete results when fallback cannot recover.
 
@@ -716,6 +746,8 @@ def _synthetic_failed_batch_results(
             "error_kind": error_kind,
             "error": error,
         }
+        if error_kind == "worker_oom_kill" and isinstance(oom_kill_workers, int) and oom_kill_workers > 0:
+            payload["oom_kill_workers"] = int(oom_kill_workers)
         if fault_types_list and idx < len(fault_types_list):
             payload["fault_type"] = fault_types_list[idx]
         results.append(payload)
@@ -1195,6 +1227,23 @@ def run_single_point(
             )
 
         if proc.returncode != 0:
+            if getattr(proc, "oom_kill_detected", False):
+                delta = int(getattr(proc, "oom_kill_delta", 1) or 1)
+                raise RenodeOomKillError(
+                    format_oom_kill_error(
+                        context="during {} fault_at={}".format(label, fault_at),
+                        returncode=proc.returncode,
+                        oom_kill_delta=delta,
+                        num_workers=1,
+                        tail_logs="STDOUT:\n{}\nSTDERR:\n{}".format(
+                            _relative_tool_diagnostic(proc.stdout),
+                            _relative_tool_diagnostic(proc.stderr),
+                        ),
+                    ),
+                    returncode=proc.returncode,
+                    oom_kill_delta=delta,
+                    num_workers=1,
+                )
             raise RuntimeError(
                 "renode-test failed for {} fault_at={}\nSTDOUT:\n{}\nSTDERR:\n{}".format(
                     label, fault_at, _relative_tool_diagnostic(proc.stdout),
@@ -1768,6 +1817,21 @@ def run_batch(
             )
 
         if proc.returncode != 0:
+            if getattr(proc, "oom_kill_detected", False):
+                delta = int(getattr(proc, "oom_kill_delta", 1) or 1)
+                raise RenodeOomKillError(
+                    format_oom_kill_error(
+                        context="during batch ({} point(s))".format(len(fault_points)),
+                        returncode=proc.returncode,
+                        oom_kill_delta=delta,
+                        tail_logs="STDOUT:\n{}\nSTDERR:\n{}".format(
+                            _relative_tool_diagnostic(proc.stdout),
+                            _relative_tool_diagnostic(proc.stderr),
+                        ),
+                    ),
+                    returncode=proc.returncode,
+                    oom_kill_delta=delta,
+                )
             raise RuntimeError(
                 "renode-test batch failed\nSTDOUT:\n{}\nSTDERR:\n{}".format(
                     _relative_tool_diagnostic(proc.stdout),
@@ -1951,6 +2015,8 @@ def _run_batch_with_fallback(
                     "Single-point batch {} complete.".format(fault_points[0])
                 )
         return results
+    except RenodeOomKillError:
+        raise
     except Exception as exc:
         if len(fault_points) <= 1 or _depth >= _MAX_FALLBACK_DEPTH:
             error_text = str(exc)
