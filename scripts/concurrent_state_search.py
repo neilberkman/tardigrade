@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from boot_time_breakdown import add_emulator_start_to_breakdown
 from first_cut_states import compute_first_cut_states
+from memory_telemetry import RunMemoryTracker
 from read_set_reuse import _deserialize_delta, compute_immutable_region_digest
 from compact_trace import compact_trace
 from compact_trace import configure_spill as configure_trace_spill
@@ -1736,12 +1737,23 @@ def run_concurrent_state_search(
     configure_trace_spill(spill_dir)
     snapshot_summaries: List[Optional[Dict[str, Any]]] = []
     started_workers: List[RenodeStateSearchWorker] = []
+    search_memory = RunMemoryTracker()
+    search_memory_ctx = search_memory.track()
+    search_memory_ctx.__enter__()
     try:
         # Start all N workers concurrently so startup costs overlap; track each
         # worker immediately so partial launch failures still clean up earlier ones.
         for w in workers:
             w.start()
             started_workers.append(w)
+            w_proc = getattr(w, "_proc", None)
+            w_pid = getattr(w_proc, "pid", None) if w_proc is not None else None
+            if isinstance(w_pid, int) and w_pid > 0:
+                search_memory.register_worker(w.worker_id, w_pid)
+        if reusable_session is not None:
+            prior_peak = getattr(reusable_session, "peak_rss_bytes", None)
+            if isinstance(prior_peak, int) and not isinstance(prior_peak, bool) and prior_peak > 0:
+                search_memory.record_worker_peak("0", prior_peak)
         ready_infos = [w.wait_ready(timeout_s=max(180.0, boot_timeout_s)) for w in workers]
         r0 = ready_infos[0]
         for wid, info in enumerate(ready_infos[1:], start=1):
@@ -2214,7 +2226,12 @@ def run_concurrent_state_search(
             summary["recovery_coverage_mechanism_selection"] = coverage_selection
 
         # Shut down workers cleanly and collect snapshot_start summaries before report finalize.
+        search_memory.sample_once()
         for w in workers:
+            search_memory.unregister_worker(w.worker_id)
+            stub_peak = getattr(w, "peak_rss_bytes", None)
+            if isinstance(stub_peak, int) and not isinstance(stub_peak, bool) and stub_peak > 0:
+                search_memory.record_worker_peak(w.worker_id, stub_peak)
             snapshot_summaries.append(w.shutdown())
             if w in started_workers:
                 started_workers.remove(w)
@@ -2348,6 +2365,7 @@ def run_concurrent_state_search(
 
         summary["workers"] = n_workers
         summary["worker_utilization"] = worker_util
+        summary["memory"] = search_memory.snapshot()
         summary["session_reuse"] = {
             "enabled": bool(reusable_session is not None),
             "reused_worker_id": 0 if reusable_session is not None else None,
@@ -2374,9 +2392,17 @@ def run_concurrent_state_search(
     finally:
         for w in started_workers:
             try:
+                search_memory.unregister_worker(w.worker_id)
+            except Exception:
+                pass
+            try:
                 w.terminate()
             except Exception:
                 pass
+        try:
+            search_memory_ctx.__exit__(None, None, None)
+        except Exception:
+            pass
         discard_trace_spill()
         if os.path.isdir(spill_dir):
             shutil.rmtree(spill_dir, ignore_errors=True)

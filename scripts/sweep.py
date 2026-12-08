@@ -21,6 +21,12 @@ import time as _time_mod
 
 from audit_report import summarize_runtime_sweep
 from fault_plan import CalibrationInputs, build_fault_plan
+from memory_telemetry import (
+    RunMemoryTracker,
+    merge_memory_snapshots,
+    read_worker_memory_peak,
+    write_worker_memory_peak,
+)
 from fault_classification import (
     _effective_boot_result,
     _interesting_multi_fault_points,
@@ -1160,27 +1166,39 @@ def _run_batch_worker(
     if max_batch_points_by_type is not None:
         chunk_kwargs["max_batch_points_by_type"] = max_batch_points_by_type
 
-    results = _run_batches_chunked(
-        repo_root=repo_root,
-        renode_test=renode_test,
-        robot_suite=robot_suite,
-        profile=profile,
-        fault_points=fault_points,
-        robot_vars=robot_vars,
-        work_dir=worker_dir,
-        renode_remote_server_dir=renode_remote_server_dir,
-        trace_file=trace_file,
-        program_trace_file=program_trace_file,
-        erase_trace_file=erase_trace_file,
-        trace_file_bin=trace_file_bin,
-        erase_trace_file_bin=erase_trace_file_bin,
-        fault_types_list=fault_types_list,
-        max_batch_points=max_batch_points,
-        keep_run_artifacts=keep_run_artifacts,
-        progress_label="worker {}".format(worker_id),
-        shared_bundle_dir=shared_bundle,
-        **chunk_kwargs,
-    )
+    worker_memory = RunMemoryTracker(default_worker_id=str(worker_id))
+    with worker_memory.track():
+        try:
+            results = _run_batches_chunked(
+                repo_root=repo_root,
+                renode_test=renode_test,
+                robot_suite=robot_suite,
+                profile=profile,
+                fault_points=fault_points,
+                robot_vars=robot_vars,
+                work_dir=worker_dir,
+                renode_remote_server_dir=renode_remote_server_dir,
+                trace_file=trace_file,
+                program_trace_file=program_trace_file,
+                erase_trace_file=erase_trace_file,
+                trace_file_bin=trace_file_bin,
+                erase_trace_file_bin=erase_trace_file_bin,
+                fault_types_list=fault_types_list,
+                max_batch_points=max_batch_points,
+                keep_run_artifacts=keep_run_artifacts,
+                progress_label="worker {}".format(worker_id),
+                shared_bundle_dir=shared_bundle,
+                **chunk_kwargs,
+            )
+        finally:
+            try:
+                write_worker_memory_peak(
+                    worker_dir,
+                    worker_id,
+                    worker_memory.run_peak_rss_bytes,
+                )
+            except OSError:
+                pass
     _progress("worker {} complete: {} results.".format(worker_id, len(results)))
     return results
 
@@ -1761,6 +1779,89 @@ def run_runtime_sweep(
         no_hash_bypass=no_hash_bypass,
     )
 
+    sweep_memory = RunMemoryTracker(
+        default_worker_id=("0" if int(num_workers) <= 1 else None)
+    )
+    sweep_memory_ctx = sweep_memory.track()
+    sweep_memory_ctx.__enter__()
+    try:
+        return _run_runtime_sweep_body(
+            repo_root=repo_root,
+            renode_test=renode_test,
+            robot_suite=robot_suite,
+            profile=profile,
+            fault_points=fault_points,
+            robot_vars=robot_vars,
+            control_robot_vars=control_robot_vars,
+            fault_robot_vars=fault_robot_vars,
+            work_dir=work_dir,
+            renode_remote_server_dir=renode_remote_server_dir,
+            include_control=include_control,
+            num_workers=num_workers,
+            evaluation_mode=evaluation_mode,
+            max_batch_points=max_batch_points,
+            trace_file=trace_file,
+            program_trace_file=program_trace_file,
+            erase_trace_file=erase_trace_file,
+            trace_file_bin=trace_file_bin,
+            erase_trace_file_bin=erase_trace_file_bin,
+            fault_types_list=fault_types_list,
+            keep_run_artifacts=keep_run_artifacts,
+            no_hash_bypass=no_hash_bypass,
+            allow_state_evaluator=allow_state_evaluator,
+            profile_component_name=profile_component_name,
+            profile_initial_state_name=profile_initial_state_name,
+            profile_strict=profile_strict,
+            profile_strict_root=profile_strict_root,
+            audit_session=audit_session,
+            calibration_elapsed_s=calibration_elapsed_s,
+            calibration_total_writes=calibration_total_writes,
+            calibration_total_erases=calibration_total_erases,
+            sweep_memory=sweep_memory,
+        )
+    finally:
+        if audit_session is not None:
+            session_peak = getattr(audit_session, "peak_rss_bytes", None)
+            if isinstance(session_peak, int) and not isinstance(session_peak, bool) and session_peak > 0:
+                sweep_memory.record_worker_peak("0", session_peak)
+        sweep_memory_ctx.__exit__(None, None, None)
+
+
+def _run_runtime_sweep_body(
+    *,
+    repo_root: Path,
+    renode_test: str,
+    robot_suite: str,
+    profile: ProfileConfig,
+    fault_points: List[int],
+    robot_vars: List[str],
+    control_robot_vars: List[str],
+    fault_robot_vars: List[str],
+    work_dir: Path,
+    renode_remote_server_dir: str,
+    include_control: bool,
+    num_workers: int,
+    evaluation_mode: str,
+    max_batch_points: int,
+    trace_file: Optional[str],
+    program_trace_file: Optional[str],
+    erase_trace_file: Optional[str],
+    trace_file_bin: Optional[str],
+    erase_trace_file_bin: Optional[str],
+    fault_types_list: Optional[List[str]],
+    keep_run_artifacts: bool,
+    no_hash_bypass: bool,
+    allow_state_evaluator: bool,
+    profile_component_name: Optional[str],
+    profile_initial_state_name: Optional[str],
+    profile_strict: bool,
+    profile_strict_root: Optional[Path],
+    audit_session: Optional[Any],
+    calibration_elapsed_s: Optional[float],
+    calibration_total_writes: Optional[int],
+    calibration_total_erases: Optional[int],
+    sweep_memory: RunMemoryTracker,
+) -> List[Dict[str, Any]]:
     control_result: Optional[Dict[str, Any]] = None
     if include_control:
         max_fp = max(fault_points) if fault_points else 999999
@@ -2055,6 +2156,16 @@ def run_runtime_sweep(
                 except Exception as exc:
                     _progress("Worker {} FAILED: {}".format(wid, exc))
                     raise
+        for wid in range(len(chunks)):
+            worker_dir = work_dir / "worker_{}".format(wid)
+            worker_peak = read_worker_memory_peak(worker_dir)
+            if worker_peak is not None:
+                sweep_memory.record_worker_peak(wid, worker_peak)
+            if not keep_run_artifacts:
+                try:
+                    (worker_dir / "memory_peak.json").unlink()
+                except OSError:
+                    pass
     elif execute_fault_points:
         chunk_kwargs: Dict[str, Any] = {}
         if max_batch_points_by_type is not None:
@@ -2080,6 +2191,22 @@ def run_runtime_sweep(
         )
     else:
         batch_results = []
+
+    if (
+        batch_results
+        and isinstance(batch_results[0], dict)
+        and isinstance(batch_results[0].get("recovery_state_search_summary"), dict)
+        and not isinstance(
+            batch_results[0]["recovery_state_search_summary"].get("memory"), dict
+        )
+    ):
+        if audit_session is not None:
+            session_peak = getattr(audit_session, "peak_rss_bytes", None)
+            if isinstance(session_peak, int) and not isinstance(session_peak, bool) and session_peak > 0:
+                sweep_memory.record_worker_peak("0", session_peak)
+        batch_results[0]["recovery_state_search_summary"]["memory"] = (
+            sweep_memory.snapshot()
+        )
 
     results: List[Dict[str, Any]] = []
     results.extend(hybrid_eval_results)
@@ -2807,32 +2934,34 @@ def run_multi_component_sweep(
             comp_profile.fault_sweep.phase2_fault.state_search.enabled or not no_trace_replay
         )
         # Sweep this component.
-        comp_results = run_runtime_sweep(
-            repo_root=repo_root,
-            renode_test=renode_test,
-            robot_suite=robot_suite,
-            profile=comp_profile,
-            fault_points=fault_points,
-            robot_vars=comp_robot_vars,
-            work_dir=comp_dir,
-            renode_remote_server_dir=renode_remote_server_dir,
-            include_control=not no_control,
-            num_workers=num_workers,
-            evaluation_mode=comp_eval_mode,
-            max_batch_points=max_batch_points,
-            trace_file=trace_file if use_calibration_traces else None,
-            program_trace_file=program_trace_file if use_calibration_traces else None,
-            erase_trace_file=erase_trace_file if use_calibration_traces else None,
-            trace_file_bin=trace_file_bin if use_calibration_traces else None,
-            erase_trace_file_bin=erase_trace_file_bin if use_calibration_traces else None,
-            fault_types_list=fault_types_list,
-            keep_run_artifacts=keep_run_artifacts,
-            no_hash_bypass=no_hash_bypass,
-            allow_state_evaluator=allow_state_evaluator,
-            profile_component_name=comp_name,
-            profile_strict=profile_strict,
-            profile_strict_root=profile_strict_root,
-        )
+        comp_memory = RunMemoryTracker()
+        with comp_memory.track():
+            comp_results = run_runtime_sweep(
+                repo_root=repo_root,
+                renode_test=renode_test,
+                robot_suite=robot_suite,
+                profile=comp_profile,
+                fault_points=fault_points,
+                robot_vars=comp_robot_vars,
+                work_dir=comp_dir,
+                renode_remote_server_dir=renode_remote_server_dir,
+                include_control=not no_control,
+                num_workers=num_workers,
+                evaluation_mode=comp_eval_mode,
+                max_batch_points=max_batch_points,
+                trace_file=trace_file if use_calibration_traces else None,
+                program_trace_file=program_trace_file if use_calibration_traces else None,
+                erase_trace_file=erase_trace_file if use_calibration_traces else None,
+                trace_file_bin=trace_file_bin if use_calibration_traces else None,
+                erase_trace_file_bin=erase_trace_file_bin if use_calibration_traces else None,
+                fault_types_list=fault_types_list,
+                keep_run_artifacts=keep_run_artifacts,
+                no_hash_bypass=no_hash_bypass,
+                allow_state_evaluator=allow_state_evaluator,
+                profile_component_name=comp_name,
+                profile_strict=profile_strict,
+                profile_strict_root=profile_strict_root,
+            )
         if point_mode_map:
             mode_field = (
                 "torn_word"
@@ -2916,6 +3045,10 @@ def run_multi_component_sweep(
             planned_torn_word_modes=component_plan.torn_word_modes,
             not_requested_expected_points=component_not_requested_expected_points,
             require_expected_points=require_expected_points,
+        )
+        comp_summary["memory"] = merge_memory_snapshots(
+            comp_summary.get("memory"),
+            comp_memory.snapshot(),
         )
         per_component_data[comp_name] = {
             "calibrated_writes": comp_max_writes,

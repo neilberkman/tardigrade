@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from boot_outcomes import SUPPORTED_BOOT_OUTCOMES, is_canonical_boot_outcome
 from fault_types import TRACE_REPLAY_WIRE_CODES
+from memory_telemetry import ProcessTreeSampler, get_active_memory_tracker
 from profile_loader import HeuristicConfig, ProfileConfig, load_profile
 from renode_test import renode_test_command
 
@@ -610,6 +611,8 @@ def run_renode_subprocess(
         env=env,
         start_new_session=True,
     )
+    sampler = ProcessTreeSampler(proc.pid)
+    sampler.start()
     try:
         if progress_file is None:
             stdout, stderr = proc.communicate(timeout=timeout_s)
@@ -624,12 +627,20 @@ def run_renode_subprocess(
             output=stdout,
             stderr=stderr,
         )
-    return subprocess.CompletedProcess(
+    finally:
+        peak_rss_bytes = sampler.stop()
+        active_tracker = get_active_memory_tracker()
+        if active_tracker is not None and peak_rss_bytes > 0:
+            active_tracker.record_subprocess_peak(peak_rss_bytes)
+    completed = subprocess.CompletedProcess(
         args=cmd,
         returncode=int(proc.returncode or 0),
         stdout=stdout or "",
         stderr=stderr or "",
     )
+    if peak_rss_bytes > 0:
+        setattr(completed, "peak_rss_bytes", int(peak_rss_bytes))
+    return completed
 
 
 def _communicate_with_search_guard(
@@ -1202,6 +1213,13 @@ def run_single_point(
                         type(result).__name__
                     )
                 )
+            proc_peak_rss = getattr(proc, "peak_rss_bytes", None)
+            if (
+                isinstance(proc_peak_rss, int)
+                and not isinstance(proc_peak_rss, bool)
+                and proc_peak_rss > 0
+            ):
+                result["calibration_peak_rss_bytes"] = int(proc_peak_rss)
         else:
             result = _validate_result_identity(
                 result,
@@ -1253,6 +1271,7 @@ class CalibrationResult:
     total_i2c_transactions: int = 0
     total_otp_blows: int = 0
     barrier_audit: Optional[Dict[str, Any]] = None
+    peak_rss_bytes: Optional[int] = None
 
 
 def validate_barrier_audit(value: Any) -> Optional[Dict[str, Any]]:
@@ -1401,6 +1420,8 @@ def describe_zero_op_calibration(
 def build_calibration_result(
     profile: ProfileConfig,
     data: Dict[str, Any],
+    *,
+    peak_rss_bytes: Optional[int] = None,
 ) -> CalibrationResult:
     """Validate raw calibration JSON output and construct a CalibrationResult."""
     total_writes = int(data.get("total_writes", 0))
@@ -1475,6 +1496,23 @@ def build_calibration_result(
         total_i2c_transactions=int(data.get("total_i2c_transactions", 0)),
         total_otp_blows=int(data.get("total_otp_blows", 0)),
         barrier_audit=validate_barrier_audit(data.get("barrier_audit")),
+        peak_rss_bytes=(
+            int(peak_rss_bytes)
+            if (
+                isinstance(peak_rss_bytes, int)
+                and not isinstance(peak_rss_bytes, bool)
+                and peak_rss_bytes > 0
+            )
+            else (
+                int(data["calibration_peak_rss_bytes"])
+                if (
+                    isinstance(data.get("calibration_peak_rss_bytes"), int)
+                    and not isinstance(data.get("calibration_peak_rss_bytes"), bool)
+                    and int(data["calibration_peak_rss_bytes"]) > 0
+                )
+                else None
+            )
+        ),
     )
 
 
