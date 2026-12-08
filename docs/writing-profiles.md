@@ -3902,17 +3902,24 @@ fault_sweep:
     enabled: true
     state_search:
       enabled: true
-      workers: auto # or an explicit integer 1-64
+      workers: auto # or {mode: auto, max: 2, growth_factor: 1.75, headroom: 0.85}, or integer 1-64
+      max_workers: 2 # optional ceiling (1-64) when using workers: auto
+      worker_memory_growth_factor: 1.75 # optional multiplier (>= 1.0) for sustained multi-boot RSS
+      worker_memory_headroom: 0.85 # optional usable memory fraction in (0, 1]
 ```
 
 - **Memory-aware `auto` sizing**: Setting `state_search.workers: auto` (or
   passing `--workers auto`) measures one worker's peak process-tree RSS during
-  calibration, reads cgroup v2 `memory.max` (falling back to host available RAM
-  when `max` or unavailable), and runs
-  `min(requested or CPU-based count, floor(limit * 0.85 / per-worker peak))`
+  calibration, scales it by `worker_memory_growth_factor` (default `1.0`, to
+  account for sustained multi-boot RSS growth above single-boot calibration),
+  reads cgroup v2 `memory.max` (falling back to host available RAM when `max`
+  or unavailable), and runs
+  `min(requested or CPU count, max_workers, floor(limit * headroom / adjusted_peak))`
   workers (minimum `1`), logging a warning whenever the memory cap lowers the
-  count. Explicit integer counts keep their exact value and log a warning when
-  projected memory exceeds the limit.
+  count. Use `max_workers` (or `workers: {mode: auto, max: K}`) to bound
+  concurrency on large runners while still scaling down automatically on smaller
+  containers. Explicit integer counts keep their exact value and log a warning
+  when projected memory exceeds the limit.
 - **Deterministic commit order**: One authoritative `RecoveryStateExplorer` (or
   `ShardedRecoveryStateExplorer` when `shard_count > 1`) on
   the host dispatches up to `N` independent frontier states owned by the active

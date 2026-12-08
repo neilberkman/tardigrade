@@ -1535,6 +1535,200 @@ def _parse_first_cut_keys(raw: Any, context: str) -> List[Dict[str, Any]]:
     return keys
 
 
+def _validate_worker_sizing_spec(
+    raw_workers: Any,
+    *,
+    max_workers: Any = None,
+    worker_memory_headroom: Any = None,
+    worker_memory_growth_factor: Any = None,
+    context: str,
+    default_workers: Optional[int],
+) -> Tuple[Optional[Union[int, str]], Optional[int], Optional[float], Optional[float]]:
+    """Validate ``workers``, ``max_workers``, ``worker_memory_headroom``, and ``worker_memory_growth_factor``.
+
+    Supports:
+      - ``workers: 1..64`` (explicit integer)
+      - ``workers: auto`` (memory-aware auto sizing)
+      - ``workers: {mode: auto, max: 1..64, headroom: (0, 1], growth_factor: [1, 16]}``
+      - Sibling ``max_workers``, ``worker_memory_headroom``, and ``worker_memory_growth_factor``
+    """
+
+    def _parse_bound_int(value: Any, field_ctx: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > 64:
+            raise ProfileError(
+                "{}: expected an integer from 1 through 64".format(field_ctx)
+            )
+        return int(value)
+
+    def _parse_headroom_float(value: Any, field_ctx: str) -> float:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or not (0.0 < float(value) <= 1.0)
+        ):
+            raise ProfileError(
+                "{}: expected a finite number in (0, 1]".format(field_ctx)
+            )
+        return float(value)
+
+    def _parse_growth_float(value: Any, field_ctx: str) -> float:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or not (1.0 <= float(value) <= 16.0)
+        ):
+            raise ProfileError(
+                "{}: expected a finite number in [1.0, 16.0]".format(field_ctx)
+            )
+        return float(value)
+
+    map_max: Optional[int] = None
+    map_headroom: Optional[float] = None
+    map_growth: Optional[float] = None
+
+    if raw_workers is None:
+        parsed_workers: Optional[Union[int, str]] = default_workers
+    elif isinstance(raw_workers, str) and raw_workers.strip().lower() == "auto":
+        parsed_workers = "auto"
+    elif isinstance(raw_workers, dict):
+        workers_ctx = "{}.workers".format(context)
+        allowed_map_keys = frozenset(
+            {
+                "mode",
+                "max",
+                "max_workers",
+                "headroom",
+                "memory_headroom",
+                "growth_factor",
+                "memory_growth_factor",
+            }
+        )
+        unknown_keys = sorted(str(k) for k in set(raw_workers) - allowed_map_keys)
+        if unknown_keys:
+            raise ProfileError(
+                "{}: unknown field(s): {}".format(workers_ctx, ", ".join(unknown_keys))
+            )
+        raw_mode = raw_workers.get("mode", "auto")
+        if not isinstance(raw_mode, str) or raw_mode.strip().lower() != "auto":
+            raise ProfileError(
+                "{}.mode: expected 'auto' (use an integer 1..64 for explicit worker counts)".format(
+                    workers_ctx
+                )
+            )
+        parsed_workers = "auto"
+        raw_max_a = raw_workers.get("max")
+        raw_max_b = raw_workers.get("max_workers")
+        if raw_max_a is not None:
+            map_max = _parse_bound_int(raw_max_a, "{}.max".format(workers_ctx))
+        if raw_max_b is not None:
+            parsed_b = _parse_bound_int(raw_max_b, "{}.max_workers".format(workers_ctx))
+            if map_max is not None and map_max != parsed_b:
+                raise ProfileError(
+                    "{}: conflicting 'max' ({}) and 'max_workers' ({})".format(
+                        workers_ctx, map_max, parsed_b
+                    )
+                )
+            map_max = parsed_b
+        raw_hr_a = raw_workers.get("headroom")
+        raw_hr_b = raw_workers.get("memory_headroom")
+        if raw_hr_a is not None:
+            map_headroom = _parse_headroom_float(
+                raw_hr_a, "{}.headroom".format(workers_ctx)
+            )
+        if raw_hr_b is not None:
+            parsed_hr_b = _parse_headroom_float(
+                raw_hr_b, "{}.memory_headroom".format(workers_ctx)
+            )
+            if map_headroom is not None and not math.isclose(map_headroom, parsed_hr_b):
+                raise ProfileError(
+                    "{}: conflicting 'headroom' and 'memory_headroom'".format(workers_ctx)
+                )
+            map_headroom = parsed_hr_b
+        raw_gf_a = raw_workers.get("growth_factor")
+        raw_gf_b = raw_workers.get("memory_growth_factor")
+        if raw_gf_a is not None:
+            map_growth = _parse_growth_float(
+                raw_gf_a, "{}.growth_factor".format(workers_ctx)
+            )
+        if raw_gf_b is not None:
+            parsed_gf_b = _parse_growth_float(
+                raw_gf_b, "{}.memory_growth_factor".format(workers_ctx)
+            )
+            if map_growth is not None and not math.isclose(map_growth, parsed_gf_b):
+                raise ProfileError(
+                    "{}: conflicting 'growth_factor' and 'memory_growth_factor'".format(
+                        workers_ctx
+                    )
+                )
+            map_growth = parsed_gf_b
+    elif (
+        isinstance(raw_workers, bool)
+        or not isinstance(raw_workers, int)
+        or raw_workers < 1
+        or raw_workers > 64
+    ):
+        raise ProfileError(
+            "{}.workers: expected an integer from 1 through 64, 'auto', or a mapping".format(
+                context
+            )
+        )
+    else:
+        parsed_workers = int(raw_workers)
+
+    parsed_max_workers: Optional[int] = map_max
+    if max_workers is not None:
+        sibling_max = _parse_bound_int(max_workers, "{}.max_workers".format(context))
+        if parsed_max_workers is not None and parsed_max_workers != sibling_max:
+            raise ProfileError(
+                "{}: conflicting workers.max ({}) and max_workers ({})".format(
+                    context, parsed_max_workers, sibling_max
+                )
+            )
+        parsed_max_workers = sibling_max
+
+    parsed_headroom: Optional[float] = map_headroom
+    if worker_memory_headroom is not None:
+        sibling_hr = _parse_headroom_float(
+            worker_memory_headroom, "{}.worker_memory_headroom".format(context)
+        )
+        if parsed_headroom is not None and not math.isclose(parsed_headroom, sibling_hr):
+            raise ProfileError(
+                "{}: conflicting workers.headroom and worker_memory_headroom".format(
+                    context
+                )
+            )
+        parsed_headroom = sibling_hr
+
+    parsed_growth: Optional[float] = map_growth
+    if worker_memory_growth_factor is not None:
+        sibling_gf = _parse_growth_float(
+            worker_memory_growth_factor,
+            "{}.worker_memory_growth_factor".format(context),
+        )
+        if parsed_growth is not None and not math.isclose(parsed_growth, sibling_gf):
+            raise ProfileError(
+                "{}: conflicting workers.growth_factor and worker_memory_growth_factor".format(
+                    context
+                )
+            )
+        parsed_growth = sibling_gf
+
+    if (
+        isinstance(parsed_workers, int)
+        and parsed_max_workers is not None
+        and parsed_workers > parsed_max_workers
+    ):
+        raise ProfileError(
+            "{}: explicit workers ({}) exceeds max_workers ({})".format(
+                context, parsed_workers, parsed_max_workers
+            )
+        )
+
+    return parsed_workers, parsed_max_workers, parsed_headroom, parsed_growth
+
+
 class RecoveryStateSearchConfig:
     """Trace-derived recovery-state exploration limits and selection."""
 
@@ -1570,6 +1764,9 @@ class RecoveryStateSearchConfig:
         "snapshot_start_followup_cycles",
         "workers",
         "workers_explicit",
+        "max_workers",
+        "worker_memory_headroom",
+        "worker_memory_growth_factor",
         "strip_driver_functions",
     )
 
@@ -1604,8 +1801,11 @@ class RecoveryStateSearchConfig:
         snapshot_start_address: Optional[Any] = None,
         snapshot_start_verify_every: int = 10,
         snapshot_start_followup_cycles: bool = True,
-        workers: Union[int, str] = 1,
+        workers: Union[int, str, Dict[str, Any]] = 1,
         workers_explicit: bool = False,
+        max_workers: Optional[int] = None,
+        worker_memory_headroom: Optional[float] = None,
+        worker_memory_growth_factor: Optional[float] = None,
         strip_driver_functions: bool = True,
     ) -> None:
         self.strip_driver_functions = bool(strip_driver_functions)
@@ -1831,30 +2031,39 @@ class RecoveryStateSearchConfig:
             )
         self.snapshot_start_verify_every = int(snapshot_start_verify_every)
         self.snapshot_start_followup_cycles = bool(snapshot_start_followup_cycles)
-        if isinstance(workers, str) and workers.strip().lower() == "auto":
-            if not self.enabled:
-                raise ProfileError(
-                    "fault_sweep.phase2_fault.state_search.workers requires state_search.enabled"
-                )
-            self.workers: Union[int, str] = "auto"
-            self.workers_explicit = True
-        elif (
-            isinstance(workers, bool)
-            or not isinstance(workers, int)
-            or workers < 1
-            or workers > 64
-        ):
+        (
+            parsed_workers,
+            parsed_max_workers,
+            parsed_headroom,
+            parsed_growth_factor,
+        ) = _validate_worker_sizing_spec(
+            workers,
+            max_workers=max_workers,
+            worker_memory_headroom=worker_memory_headroom,
+            worker_memory_growth_factor=worker_memory_growth_factor,
+            context="fault_sweep.phase2_fault.state_search",
+            default_workers=1,
+        )
+        if (
+            parsed_workers == "auto"
+            or (isinstance(parsed_workers, int) and parsed_workers > 1)
+            or parsed_max_workers is not None
+            or parsed_headroom is not None
+            or parsed_growth_factor is not None
+        ) and not self.enabled:
             raise ProfileError(
-                "fault_sweep.phase2_fault.state_search.workers: "
-                "expected an integer from 1 through 64, or 'auto'"
+                "fault_sweep.phase2_fault.state_search.workers requires state_search.enabled"
             )
-        else:
-            if workers > 1 and not self.enabled:
-                raise ProfileError(
-                    "fault_sweep.phase2_fault.state_search.workers requires state_search.enabled"
-                )
-            self.workers = int(workers)
-            self.workers_explicit = bool(workers_explicit or self.workers > 1)
+        assert parsed_workers is not None
+        self.workers: Union[int, str] = parsed_workers
+        self.workers_explicit = bool(
+            workers_explicit
+            or self.workers == "auto"
+            or (isinstance(self.workers, int) and self.workers > 1)
+        )
+        self.max_workers: Optional[int] = parsed_max_workers
+        self.worker_memory_headroom: Optional[float] = parsed_headroom
+        self.worker_memory_growth_factor: Optional[float] = parsed_growth_factor
         if self.replay_only and self.shard_count != 1:
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.replay_only requires shard_count 1"
@@ -1934,6 +2143,27 @@ class RecoveryStateSearchConfig:
                     self.workers == "auto"
                     or (isinstance(self.workers, int) and self.workers > 1)
                 )
+                and not self.replay_only
+                and not self.plan_only
+                else {}
+            ),
+            **(
+                {"max_workers": self.max_workers}
+                if self.max_workers is not None
+                and not self.replay_only
+                and not self.plan_only
+                else {}
+            ),
+            **(
+                {"worker_memory_headroom": self.worker_memory_headroom}
+                if self.worker_memory_headroom is not None
+                and not self.replay_only
+                and not self.plan_only
+                else {}
+            ),
+            **(
+                {"worker_memory_growth_factor": self.worker_memory_growth_factor}
+                if self.worker_memory_growth_factor is not None
                 and not self.replay_only
                 and not self.plan_only
                 else {}
@@ -3163,6 +3393,9 @@ class FaultSweepConfig:
         "skip_followup_on_terminal_fault",
         "stimulus_early_stop",
         "workers",
+        "max_workers",
+        "worker_memory_headroom",
+        "worker_memory_growth_factor",
     )
 
     def __init__(
@@ -3247,7 +3480,10 @@ class FaultSweepConfig:
         fault_handler_early_stop: Optional[Dict[str, Any]] = None,
         skip_followup_on_terminal_fault: bool = False,
         stimulus_early_stop: Optional[Dict[str, Any]] = None,
-        workers: Optional[Union[int, str]] = None,
+        workers: Optional[Union[int, str, Dict[str, Any]]] = None,
+        max_workers: Optional[int] = None,
+        worker_memory_headroom: Optional[float] = None,
+        worker_memory_growth_factor: Optional[float] = None,
     ) -> None:
         self._driver_functions: Tuple[str, ...] = tuple(driver_functions or ())
         self.mode = mode
@@ -3425,16 +3661,23 @@ class FaultSweepConfig:
             if isinstance(stimulus_early_stop, dict)
             else {"mode": "off", "settle_s": 0.0}
         )
-        if workers is None:
-            self.workers: Optional[Union[int, str]] = None
-        elif isinstance(workers, str) and workers.strip().lower() == "auto":
-            self.workers = "auto"
-        else:
-            if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1 or workers > 64:
-                raise ProfileError(
-                    "fault_sweep.workers must be an integer between 1 and 64, or 'auto'"
-                )
-            self.workers = int(workers)
+        (
+            fs_workers,
+            fs_max_workers,
+            fs_headroom,
+            fs_growth_factor,
+        ) = _validate_worker_sizing_spec(
+            workers,
+            max_workers=max_workers,
+            worker_memory_headroom=worker_memory_headroom,
+            worker_memory_growth_factor=worker_memory_growth_factor,
+            context="fault_sweep",
+            default_workers=None,
+        )
+        self.workers: Optional[Union[int, str]] = fs_workers
+        self.max_workers: Optional[int] = fs_max_workers
+        self.worker_memory_headroom: Optional[float] = fs_headroom
+        self.worker_memory_growth_factor: Optional[float] = fs_growth_factor
         self._raw_boot_cycle_hook = self.boot_cycle_hook
         self._resolved_boot_cycle_hook = self.boot_cycle_hook
         self.expected_rollback_at_cycle = (
@@ -8476,6 +8719,9 @@ def _parse_fault_sweep(
             raw.get("stimulus_early_stop")
         ),
         workers=raw.get("workers"),
+        max_workers=raw.get("max_workers"),
+        worker_memory_headroom=raw.get("worker_memory_headroom"),
+        worker_memory_growth_factor=raw.get("worker_memory_growth_factor"),
     )
     fs_cfg._raw_boot_cycle_hook = raw_boot_cycle_hook
     fs_cfg._resolved_boot_cycle_hook = resolved_boot_cycle_hook
@@ -9228,14 +9474,6 @@ def _parse_recovery_state_search(
         )
     workers_explicit = "workers" in raw and raw["workers"] is not None
     raw_workers = raw.get("workers", 1)
-    if isinstance(raw_workers, str) and raw_workers.strip().lower() == "auto":
-        parsed_workers: Union[int, str] = "auto"
-    elif isinstance(raw_workers, bool) or not isinstance(raw_workers, int):
-        raise ProfileError(
-            "fault_sweep.phase2_fault.state_search.workers: expected integer from 1 through 64, or 'auto'"
-        )
-    else:
-        parsed_workers = int(raw_workers)
     strip_driver_functions = True
     if "strip_driver_functions" in raw and raw["strip_driver_functions"] is not None:
         strip_driver_functions = _parse_bool(
@@ -9304,8 +9542,11 @@ def _parse_recovery_state_search(
         snapshot_start_address=snapshot_start_address,
         snapshot_start_verify_every=snapshot_start_verify_every,
         snapshot_start_followup_cycles=snapshot_start_followup_cycles,
-        workers=parsed_workers,
+        workers=raw_workers,
         workers_explicit=workers_explicit,
+        max_workers=raw.get("max_workers"),
+        worker_memory_headroom=raw.get("worker_memory_headroom"),
+        worker_memory_growth_factor=raw.get("worker_memory_growth_factor"),
         strip_driver_functions=strip_driver_functions,
     )
 
@@ -15085,6 +15326,9 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "stimulus_early_stop",
         "stimulus",
         "workers",
+        "max_workers",
+        "worker_memory_headroom",
+        "worker_memory_growth_factor",
     }
 )
 
@@ -15488,6 +15732,8 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                         "order", "max_boots_without_new_coverage",
                         "plateau_boots", "recovery_coverage", "corpus",
                         "read_set_reuse", "snapshot_start", "workers",
+                        "max_workers", "worker_memory_headroom",
+                        "worker_memory_growth_factor",
                         "strip_driver_functions", "chain_keys",
                     }
                 ),

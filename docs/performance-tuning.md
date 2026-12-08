@@ -149,20 +149,26 @@ results deterministically.
 
 ## Memory per worker and `workers: auto`
 
-### Per-worker memory cost
+### Per-worker memory cost and multi-boot RSS growth
 
-Each parallel worker runs its own Renode emulator process. For a typical
-mid-size firmware image with a few persistent regions, one worker's process tree
-peaks at roughly **1.9–2.2 GiB** of resident memory (`RSS`). Running `N`
-simultaneous workers multiplies that footprint by roughly `N`, so a 2-worker
-search needs ~4 GiB+ and can hit reclaim stalls or OOM kills inside a 4 GiB
-container.
+Each parallel worker runs its own Renode emulator process. During a single-boot
+calibration run, one worker's process tree typically peaks around **1.8–2.2 GiB**
+of resident memory (`RSS`). During a sustained multi-boot state search, each
+persistent worker's resident set commonly grows **45–90% above its single-boot
+calibration peak** (roughly **2.6–3.4 GiB** per worker) as translated code
+blocks, snapshots, and managed heaps accumulate across dozens or hundreds of
+boots. Running `N` simultaneous workers multiplies that sustained footprint by
+roughly `N`, so budgeting from single-boot calibration RSS alone without a
+ceiling or growth factor can oversubscribe multi-core containers on long
+searches.
 
-### Memory-aware `workers: auto`
+### Memory-aware `workers: auto` and bounded ceilings
 
 To size concurrency safely on memory-limited containers and CI runners without
 hard-coding runner sizes per profile, set `state_search.workers: auto` (or
-`fault_sweep.workers: auto`) or pass `--workers auto`:
+`fault_sweep.workers: auto`) or pass `--workers auto`, optionally paired with a
+profile ceiling (`max_workers`) and sustained-RSS margin
+(`worker_memory_growth_factor` / `worker_memory_headroom`):
 
 ```yaml
 fault_sweep:
@@ -171,6 +177,19 @@ fault_sweep:
     state_search:
       enabled: true
       workers: auto
+      max_workers: 2 # ceiling on large runners; still scales down on small containers
+      worker_memory_growth_factor: 1.75 # optional multiplier for sustained multi-boot RSS
+      worker_memory_headroom: 0.85 # optional usable fraction of memory limit (default 0.85)
+```
+
+You can also express the same bounded auto policy inline as a mapping:
+
+```yaml
+      workers:
+        mode: auto
+        max: 2
+        growth_factor: 1.75
+        headroom: 0.85
 ```
 
 After calibration finishes, Tardigrade sizes workers automatically:
@@ -178,20 +197,28 @@ After calibration finishes, Tardigrade sizes workers automatically:
 1. **Measures one worker's peak during calibration** — Samples the calibration
    emulator's process-tree peak RSS and stores it in `calibration.peak_rss_bytes`
    (and preserves it across `--reuse-calibration` cache hits).
-2. **Reads the active memory limit** — Reads cgroup v2 `memory.max` when
+2. **Applies any configured growth factor** — Multiplies the calibrated peak by
+   `worker_memory_growth_factor` (default `1.0`) to produce
+   `adjusted_per_worker_peak_bytes`. For sustained multi-boot searches where
+   `memory.max_worker_peak_rss_bytes` exceeds `calibration.peak_rss_bytes`,
+   setting `worker_memory_growth_factor` (for example `1.5`–`1.9`) or bounding
+   `max_workers` prevents oversubscription on high-vCPU containers.
+3. **Reads the active memory limit** — Reads cgroup v2 `memory.max` when
    bounded, falling back to currently available host memory when `memory.max` is
    `max` or outside cgroup v2.
-3. **Applies a 0.85 headroom cap** — Runs
-   `min(requested or CPU-based count, floor(limit * 0.85 / per-worker peak))`
-   workers, never fewer than `1`.
-4. **Logs a warning when capped** — Whenever the memory cap lowers the worker
-   count, Tardigrade logs a warning to stderr naming both worker counts, the
-   memory limit, the headroom (`85%`), and the calibrated per-worker peak.
-5. **Keeps explicit integer counts** — Setting an explicit integer (`workers: 3`
-   or `--workers 3`) always runs that many workers. When `N * per-worker peak`
-   is projected to exceed the memory limit (or the 85% headroom budget),
-   Tardigrade logs a warning with the projection rather than silently lowering
-   your count.
+4. **Applies the ceiling and headroom cap** — Computes
+   `base = min(requested or CPU count, max_workers)` and runs
+   `min(base, floor(limit * headroom / adjusted_per_worker_peak))` workers,
+   never fewer than `1`.
+5. **Logs a warning when capped** — Whenever the memory cap lowers the worker
+   count below `base`, Tardigrade logs a warning to stderr naming both worker
+   counts, the memory limit, the headroom, and the calibrated (and adjusted,
+   when `growth_factor > 1.0`) per-worker peak.
+6. **Keeps explicit integer counts** — Setting an explicit integer (`workers: 3`
+   or `--workers 3`) always runs that many workers. When
+   `N * adjusted_per_worker_peak` is projected to exceed the memory limit (or
+   headroom budget), Tardigrade logs a warning with the projection rather than
+   silently lowering your count.
 
 ### OOM-kill reporting
 
