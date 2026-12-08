@@ -129,6 +129,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public bool DeferredHaltPending => deferredHaltPending;
         public bool LastOperationInterrupted => lastOperationInterrupted;
         public bool IsOperationInterrupted => lastOperationInterrupted || (!PassthroughMode && FaultRequiresImmediateStop);
+        public bool[] LastOperationRewrittenUnits => CloneBools(lastOperationRewrittenUnits);
 
         public ulong TotalWordWrites { get; set; }
         public ulong FaultAtWordWrite
@@ -700,6 +701,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             deferredHaltPending = false;
             ClearPendingCutHook();
             lastOperationInterrupted = false;
+            lastOperationRewrittenUnits = new bool[0];
             var count = checked((int)Math.Min((long)data.Length, Size));
             WriteBackingRaw(0, data, 0, count);
             ClearUncorrectableWords();
@@ -831,6 +833,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             cutGeneration++;
             deferredHaltPending = false;
             lastOperationInterrupted = false;
+            lastOperationRewrittenUnits = new bool[0];
             cachedSystemBus = null;
             EnsureBackingDelegates();
             SyncReadHookBinding();
@@ -891,6 +894,16 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             return completed;
         }
 
+        public bool TryInterceptProgram(long offset, byte[] preBytes, byte[] intendedBytes,
+                                        out byte[] effectiveBytes, out bool completed,
+                                        out bool[] rewrittenUnits)
+        {
+            effectiveBytes = OnTargetProgram(offset, preBytes, intendedBytes);
+            completed = effectiveBytes != null && !lastOperationInterrupted;
+            rewrittenUnits = CloneBools(lastOperationRewrittenUnits);
+            return completed;
+        }
+
         public byte[] InterceptErase(long offset, int length, byte[] preEraseBytes)
         {
             return OnTargetErase(offset, length, preEraseBytes);
@@ -901,6 +914,16 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         {
             effectiveBytes = OnTargetErase(offset, length, preEraseBytes);
             completed = effectiveBytes != null && !lastOperationInterrupted;
+            return completed;
+        }
+
+        public bool TryInterceptErase(long offset, int length, byte[] preEraseBytes,
+                                      out byte[] effectiveBytes, out bool completed,
+                                      out bool[] rewrittenUnits)
+        {
+            effectiveBytes = OnTargetErase(offset, length, preEraseBytes);
+            completed = effectiveBytes != null && !lastOperationInterrupted;
+            rewrittenUnits = CloneBools(lastOperationRewrittenUnits);
             return completed;
         }
 
@@ -1116,6 +1139,24 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             return Tuple.Create(effective, effective != null && !lastOperationInterrupted);
         }
 
+        private ValueTuple<byte[], bool, bool[]> OnTargetProgramWithUnitStatus(long offset, byte[] preBytes, byte[] intendedBytes)
+        {
+            var effective = OnTargetProgram(offset, preBytes, intendedBytes);
+            return ValueTuple.Create(
+                effective,
+                effective != null && !lastOperationInterrupted,
+                CloneBools(lastOperationRewrittenUnits));
+        }
+
+        private Tuple<byte[], bool, bool[]> OnTargetProgramWithUnitStatusTuple(long offset, byte[] preBytes, byte[] intendedBytes)
+        {
+            var effective = OnTargetProgram(offset, preBytes, intendedBytes);
+            return Tuple.Create(
+                effective,
+                effective != null && !lastOperationInterrupted,
+                CloneBools(lastOperationRewrittenUnits));
+        }
+
         private ValueTuple<byte[], bool> OnTargetProgramSpanWithStatus(long offset, int width, byte[] preBytes, byte[] intendedBytes)
         {
             var effective = OnTargetProgramSpan(offset, width, preBytes, intendedBytes);
@@ -1126,6 +1167,24 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         {
             var effective = OnTargetProgramSpan(offset, width, preBytes, intendedBytes);
             return Tuple.Create(effective, effective != null && !lastOperationInterrupted);
+        }
+
+        private ValueTuple<byte[], bool, bool[]> OnTargetProgramSpanWithUnitStatus(long offset, int width, byte[] preBytes, byte[] intendedBytes)
+        {
+            var effective = OnTargetProgramSpan(offset, width, preBytes, intendedBytes);
+            return ValueTuple.Create(
+                effective,
+                effective != null && !lastOperationInterrupted,
+                CloneBools(lastOperationRewrittenUnits));
+        }
+
+        private Tuple<byte[], bool, bool[]> OnTargetProgramSpanWithUnitStatusTuple(long offset, int width, byte[] preBytes, byte[] intendedBytes)
+        {
+            var effective = OnTargetProgramSpan(offset, width, preBytes, intendedBytes);
+            return Tuple.Create(
+                effective,
+                effective != null && !lastOperationInterrupted,
+                CloneBools(lastOperationRewrittenUnits));
         }
 
         private ValueTuple<byte[], bool> OnTargetEraseWithStatus(long offset, int spanSize, byte[] preErase)
@@ -1140,10 +1199,30 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             return Tuple.Create(effective, effective != null && !lastOperationInterrupted);
         }
 
+        private ValueTuple<byte[], bool, bool[]> OnTargetEraseWithUnitStatus(long offset, int spanSize, byte[] preErase)
+        {
+            var effective = OnTargetErase(offset, spanSize, preErase);
+            return ValueTuple.Create(
+                effective,
+                effective != null && !lastOperationInterrupted,
+                CloneBools(lastOperationRewrittenUnits));
+        }
+
+        private Tuple<byte[], bool, bool[]> OnTargetEraseWithUnitStatusTuple(long offset, int spanSize, byte[] preErase)
+        {
+            var effective = OnTargetErase(offset, spanSize, preErase);
+            return Tuple.Create(
+                effective,
+                effective != null && !lastOperationInterrupted,
+                CloneBools(lastOperationRewrittenUnits));
+        }
+
         private byte[] OnTargetProgramSpan(long offset, int width, byte[] preBytes, byte[] intendedBytes)
         {
             if(intendedBytes == null || width <= 0)
             {
+                lastOperationInterrupted = false;
+                lastOperationRewrittenUnits = new bool[0];
                 return intendedBytes;
             }
             if(intendedBytes.Length != width)
@@ -1184,26 +1263,33 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private byte[] OnTargetProgram(long offset, byte[] preBytes, byte[] intendedBytes)
         {
-            if(inHostBackingAccess || intendedBytes == null || intendedBytes.Length == 0)
-            {
-                return intendedBytes;
-            }
             lastOperationInterrupted = false;
-            if(!ValidRange(offset, intendedBytes.Length))
+            if(intendedBytes == null || intendedBytes.Length == 0 || !ValidRange(offset, intendedBytes.Length))
             {
+                lastOperationRewrittenUnits = new bool[0];
                 return intendedBytes;
             }
             var writeLen = intendedBytes.Length;
+            var firstUnit = AlignDown(offset, ProgramUnitSize);
+            var lastUnit = AlignDown(offset + writeLen - 1, ProgramUnitSize);
+            var unitCount = checked((int)(((lastUnit - firstUnit) / ProgramUnitSize) + 1));
+            if(inHostBackingAccess)
+            {
+                lastOperationRewrittenUnits = MakeUnitFlags(unitCount, true);
+                return intendedBytes;
+            }
             var writePc = CurrentCpuPc();
 
             if(Wear.Enabled && !FaultEverFired && Wear.RejectProgram(offset, writeLen, writePc))
             {
+                lastOperationRewrittenUnits = new bool[unitCount];
                 return null;
             }
 
             if(!trackingStarted)
             {
                 ClearUncorrectableRange(offset, writeLen);
+                lastOperationRewrittenUnits = MakeUnitFlags(unitCount, true);
                 return intendedBytes;
             }
 
@@ -1211,18 +1297,19 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 // Power has already been cut; drop all subsequent writes cleanly.
                 lastOperationInterrupted = true;
+                lastOperationRewrittenUnits = new bool[unitCount];
                 return null;
             }
 
             // Expand sub-unit or multi-unit writes to ProgramUnitSize boundaries
             // so fault evidence and ProgramTrace remain exact.
-            var firstUnit = AlignDown(offset, ProgramUnitSize);
-            var lastUnit = AlignDown(offset + writeLen - 1, ProgramUnitSize);
+            var rewrittenUnits = new bool[unitCount];
             var resultBytes = CloneBytes(intendedBytes);
             var writeEnd = offset + writeLen;
 
-            for(var unitOffset = firstUnit; unitOffset <= lastUnit; unitOffset += ProgramUnitSize)
+            for(var unitIdx = 0; unitIdx < unitCount; unitIdx++)
             {
+                var unitOffset = firstUnit + (long)unitIdx * ProgramUnitSize;
                 if(!ValidRange(unitOffset, ProgramUnitSize))
                 {
                     continue;
@@ -1292,11 +1379,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     lastFaultMarkedUncorrectable = false;
                     postUnit = ApplyProgramFault(unitOffset, preUnit, intendedUnit, writeIndex);
                     var untouchedProgramCut = WriteFaultMode == 0 && mramTornWordMode == "untouched";
+                    var unitRewritten = WriteFaultMode != 6 && WriteFaultMode != 3 && !untouchedProgramCut;
+                    rewrittenUnits[unitIdx] = unitRewritten;
                     if(WriteFaultMode == 0 && mramTornWordMode == "uncorrectable")
                     {
                         lastFaultMarkedUncorrectable = true;
                     }
-                    else if(WriteFaultMode != 6 && WriteFaultMode != 3 && !untouchedProgramCut && markedBefore)
+                    else if(unitRewritten && markedBefore)
                     {
                         if(uncorrectableWords.Remove(unitOffset) && uncorrectableWords.Count == 0)
                         {
@@ -1328,6 +1417,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 else
                 {
                     postUnit = intendedUnit;
+                    rewrittenUnits[unitIdx] = true;
                     if(uncorrectableWords.Remove(unitOffset) && uncorrectableWords.Count == 0)
                     {
                         SyncUncorrectableHookBinding();
@@ -1342,6 +1432,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     CloneBytes(postUnit), faulted, writePc));
             }
 
+            lastOperationRewrittenUnits = rewrittenUnits;
             return resultBytes;
         }
 
@@ -1369,11 +1460,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private byte[] OnTargetErase(long offset, int spanSize, byte[] preErase)
         {
-            if(inHostBackingAccess || spanSize <= 0 || !ValidRange(offset, spanSize))
+            lastOperationInterrupted = false;
+            if(spanSize <= 0 || !ValidRange(offset, spanSize))
             {
+                lastOperationRewrittenUnits = new bool[0];
                 return MakeErasedBuffer(Math.Max(0, spanSize));
             }
-            lastOperationInterrupted = false;
+            var unitCount = ComputeUnitCount(offset, spanSize);
+            if(inHostBackingAccess)
+            {
+                lastOperationRewrittenUnits = MakeUnitFlags(unitCount, true);
+                return MakeErasedBuffer(spanSize);
+            }
             var erasePc = CurrentCpuPc();
 
             if(Wear.Enabled && !EraseFaultFired)
@@ -1384,12 +1482,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(!trackingStarted)
             {
                 ClearUncorrectableRange(offset, spanSize);
+                lastOperationRewrittenUnits = MakeUnitFlags(unitCount, true);
                 return MakeErasedBuffer(spanSize);
             }
 
             if(!PassthroughMode && AnyFaultFired)
             {
                 lastOperationInterrupted = true;
+                lastOperationRewrittenUnits = new bool[unitCount];
                 return null;
             }
 
@@ -1414,7 +1514,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(!PassthroughMode && eraseIndex == faultAtPageErase)
             {
                 lastFaultMarkedUncorrectable = false;
-                var postErase = ApplyTornEraseSpan(offset, spanSize, preBuf, eraseIndex);
+                bool[] rewrittenUnits;
+                var postErase = ApplyTornEraseSpan(offset, spanSize, preBuf, eraseIndex, out rewrittenUnits);
+                lastOperationRewrittenUnits = rewrittenUnits;
                 var intendedErase = MakeErasedBuffer(spanSize);
                 EraseFaultFired = true;
                 LastFaultInjected = true;
@@ -1442,6 +1544,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 readSetTracker.RecordErase(offset, spanSize);
             }
+            lastOperationRewrittenUnits = MakeUnitFlags(unitCount, true);
             return MakeErasedBuffer(spanSize);
         }
 
@@ -1654,8 +1757,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             return result;
         }
 
-        private byte[] ApplyTornEraseSpan(long offset, int spanSize, byte[] preErase, ulong eraseIndex)
+        private byte[] ApplyTornEraseSpan(long offset, int spanSize, byte[] preErase, ulong eraseIndex,
+                                          out bool[] rewrittenUnits)
         {
+            var firstUnit = AlignDown(offset, ProgramUnitSize);
+            var unitCount = ComputeUnitCount(offset, spanSize);
+            rewrittenUnits = new bool[unitCount];
+
             if(EraseFaultMode == 1)
             {
                 var multiResult = CloneBytes(preErase);
@@ -1665,6 +1773,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     multiResult[i] = EraseFill;
                 }
                 ClearUncorrectableRange(offset, halfSpan);
+                MarkUnitsInByteRange(rewrittenUnits, firstUnit, offset, halfSpan);
                 var quarterSpan = Math.Max(1, spanSize / 4);
                 var neighbor = offset + spanSize;
                 if(ValidRange(neighbor, quarterSpan))
@@ -1685,23 +1794,24 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 case "programmed":
                     result = MakeErasedBuffer(spanSize);
                     ClearUncorrectableRange(offset, spanSize);
+                    rewrittenUnits = MakeUnitFlags(unitCount, true);
                     break;
                 case "uncorrectable":
                     result = CloneBytes(preErase);
-                    var firstUnit = AlignDown(offset, ProgramUnitSize);
                     var lastUnit = AlignDown(offset + spanSize - 1, ProgramUnitSize);
                     for(var unit = firstUnit; unit <= lastUnit; unit += ProgramUnitSize)
                     {
                         MarkWordUncorrectableInternal(unit);
                     }
                     lastFaultMarkedUncorrectable = true;
+                    rewrittenUnits = MakeUnitFlags(unitCount, true);
                     break;
                 case "corrupted":
                     result = MakeErasedBuffer(spanSize);
                     ClearUncorrectableRange(offset, spanSize);
-                    var cFirst = AlignDown(offset, ProgramUnitSize);
+                    rewrittenUnits = MakeUnitFlags(unitCount, true);
                     var cLast = AlignDown(offset + spanSize - 1, ProgramUnitSize);
-                    for(var unit = cFirst; unit <= cLast; unit += ProgramUnitSize)
+                    for(var unit = firstUnit; unit <= cLast; unit += ProgramUnitSize)
                     {
                         var segStart = Math.Max(offset, unit);
                         var segEnd = Math.Min(offset + spanSize, unit + ProgramUnitSize);
@@ -1726,6 +1836,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     if(half > 0)
                     {
                         ClearUncorrectableRange(offset, half);
+                        MarkUnitsInByteRange(rewrittenUnits, firstUnit, offset, half);
                     }
                     break;
             }
@@ -2064,6 +2175,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 {
                     progProp.SetValue(target, (Func<long, byte[], byte[], Tuple<byte[], bool>>)OnTargetProgramWithStatusTuple, null);
                 }
+                else if(progProp.PropertyType == typeof(Func<long, byte[], byte[], ValueTuple<byte[], bool, bool[]>>))
+                {
+                    progProp.SetValue(target, (Func<long, byte[], byte[], ValueTuple<byte[], bool, bool[]>>)OnTargetProgramWithUnitStatus, null);
+                }
+                else if(progProp.PropertyType == typeof(Func<long, byte[], byte[], Tuple<byte[], bool, bool[]>>))
+                {
+                    progProp.SetValue(target, (Func<long, byte[], byte[], Tuple<byte[], bool, bool[]>>)OnTargetProgramWithUnitStatusTuple, null);
+                }
                 else if(progProp.PropertyType == typeof(Func<long, int, byte[], byte[], ValueTuple<byte[], bool>>))
                 {
                     progProp.SetValue(target, (Func<long, int, byte[], byte[], ValueTuple<byte[], bool>>)OnTargetProgramSpanWithStatus, null);
@@ -2071,6 +2190,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 else if(progProp.PropertyType == typeof(Func<long, int, byte[], byte[], Tuple<byte[], bool>>))
                 {
                     progProp.SetValue(target, (Func<long, int, byte[], byte[], Tuple<byte[], bool>>)OnTargetProgramSpanWithStatusTuple, null);
+                }
+                else if(progProp.PropertyType == typeof(Func<long, int, byte[], byte[], ValueTuple<byte[], bool, bool[]>>))
+                {
+                    progProp.SetValue(target, (Func<long, int, byte[], byte[], ValueTuple<byte[], bool, bool[]>>)OnTargetProgramSpanWithUnitStatus, null);
+                }
+                else if(progProp.PropertyType == typeof(Func<long, int, byte[], byte[], Tuple<byte[], bool, bool[]>>))
+                {
+                    progProp.SetValue(target, (Func<long, int, byte[], byte[], Tuple<byte[], bool, bool[]>>)OnTargetProgramSpanWithUnitStatusTuple, null);
                 }
             }
             var progStatusProp = t.GetProperty("ProgramWithStatusHook", flags);
@@ -2084,6 +2211,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 {
                     progStatusProp.SetValue(target, (Func<long, byte[], byte[], Tuple<byte[], bool>>)OnTargetProgramWithStatusTuple, null);
                 }
+                else if(progStatusProp.PropertyType == typeof(Func<long, byte[], byte[], ValueTuple<byte[], bool, bool[]>>))
+                {
+                    progStatusProp.SetValue(target, (Func<long, byte[], byte[], ValueTuple<byte[], bool, bool[]>>)OnTargetProgramWithUnitStatus, null);
+                }
+                else if(progStatusProp.PropertyType == typeof(Func<long, byte[], byte[], Tuple<byte[], bool, bool[]>>))
+                {
+                    progStatusProp.SetValue(target, (Func<long, byte[], byte[], Tuple<byte[], bool, bool[]>>)OnTargetProgramWithUnitStatusTuple, null);
+                }
                 else if(progStatusProp.PropertyType == typeof(Func<long, int, byte[], byte[], ValueTuple<byte[], bool>>))
                 {
                     progStatusProp.SetValue(target, (Func<long, int, byte[], byte[], ValueTuple<byte[], bool>>)OnTargetProgramSpanWithStatus, null);
@@ -2091,6 +2226,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 else if(progStatusProp.PropertyType == typeof(Func<long, int, byte[], byte[], Tuple<byte[], bool>>))
                 {
                     progStatusProp.SetValue(target, (Func<long, int, byte[], byte[], Tuple<byte[], bool>>)OnTargetProgramSpanWithStatusTuple, null);
+                }
+                else if(progStatusProp.PropertyType == typeof(Func<long, int, byte[], byte[], ValueTuple<byte[], bool, bool[]>>))
+                {
+                    progStatusProp.SetValue(target, (Func<long, int, byte[], byte[], ValueTuple<byte[], bool, bool[]>>)OnTargetProgramSpanWithUnitStatus, null);
+                }
+                else if(progStatusProp.PropertyType == typeof(Func<long, int, byte[], byte[], Tuple<byte[], bool, bool[]>>))
+                {
+                    progStatusProp.SetValue(target, (Func<long, int, byte[], byte[], Tuple<byte[], bool, bool[]>>)OnTargetProgramSpanWithUnitStatusTuple, null);
                 }
             }
             var progSpanProp = t.GetProperty("ProgramSpanHook", flags);
@@ -2107,6 +2250,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 else if(progSpanProp.PropertyType == typeof(Func<long, int, byte[], byte[], Tuple<byte[], bool>>))
                 {
                     progSpanProp.SetValue(target, (Func<long, int, byte[], byte[], Tuple<byte[], bool>>)OnTargetProgramSpanWithStatusTuple, null);
+                }
+                else if(progSpanProp.PropertyType == typeof(Func<long, int, byte[], byte[], ValueTuple<byte[], bool, bool[]>>))
+                {
+                    progSpanProp.SetValue(target, (Func<long, int, byte[], byte[], ValueTuple<byte[], bool, bool[]>>)OnTargetProgramSpanWithUnitStatus, null);
+                }
+                else if(progSpanProp.PropertyType == typeof(Func<long, int, byte[], byte[], Tuple<byte[], bool, bool[]>>))
+                {
+                    progSpanProp.SetValue(target, (Func<long, int, byte[], byte[], Tuple<byte[], bool, bool[]>>)OnTargetProgramSpanWithUnitStatusTuple, null);
                 }
             }
             var progEvt = t.GetEvent("WordProgrammed", flags);
@@ -2131,6 +2282,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 {
                     eraseProp.SetValue(target, (Func<long, int, byte[], Tuple<byte[], bool>>)OnTargetEraseWithStatusTuple, null);
                 }
+                else if(eraseProp.PropertyType == typeof(Func<long, int, byte[], ValueTuple<byte[], bool, bool[]>>))
+                {
+                    eraseProp.SetValue(target, (Func<long, int, byte[], ValueTuple<byte[], bool, bool[]>>)OnTargetEraseWithUnitStatus, null);
+                }
+                else if(eraseProp.PropertyType == typeof(Func<long, int, byte[], Tuple<byte[], bool, bool[]>>))
+                {
+                    eraseProp.SetValue(target, (Func<long, int, byte[], Tuple<byte[], bool, bool[]>>)OnTargetEraseWithUnitStatusTuple, null);
+                }
             }
             var eraseStatusProp = t.GetProperty("EraseWithStatusHook", flags);
             if(eraseStatusProp != null && eraseStatusProp.CanWrite)
@@ -2142,6 +2301,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 else if(eraseStatusProp.PropertyType == typeof(Func<long, int, byte[], Tuple<byte[], bool>>))
                 {
                     eraseStatusProp.SetValue(target, (Func<long, int, byte[], Tuple<byte[], bool>>)OnTargetEraseWithStatusTuple, null);
+                }
+                else if(eraseStatusProp.PropertyType == typeof(Func<long, int, byte[], ValueTuple<byte[], bool, bool[]>>))
+                {
+                    eraseStatusProp.SetValue(target, (Func<long, int, byte[], ValueTuple<byte[], bool, bool[]>>)OnTargetEraseWithUnitStatus, null);
+                }
+                else if(eraseStatusProp.PropertyType == typeof(Func<long, int, byte[], Tuple<byte[], bool, bool[]>>))
+                {
+                    eraseStatusProp.SetValue(target, (Func<long, int, byte[], Tuple<byte[], bool, bool[]>>)OnTargetEraseWithUnitStatusTuple, null);
                 }
             }
             var eraseEvt = t.GetEvent("BlockErased", flags);
@@ -2455,6 +2622,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             cutGeneration++;
             deferredHaltPending = false;
             lastOperationInterrupted = false;
+            lastOperationRewrittenUnits = new bool[0];
             TotalWordWrites = 0;
             TotalPageErases = 0;
             FaultFired = false;
@@ -2709,6 +2877,63 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             return result;
         }
 
+        private static bool[] CloneBools(bool[] source)
+        {
+            if(source == null || source.Length == 0)
+            {
+                return new bool[0];
+            }
+            var result = new bool[source.Length];
+            Array.Copy(source, result, source.Length);
+            return result;
+        }
+
+        private static bool[] MakeUnitFlags(int count, bool value)
+        {
+            if(count <= 0)
+            {
+                return new bool[0];
+            }
+            var flags = new bool[count];
+            if(value)
+            {
+                for(var index = 0; index < count; index++)
+                {
+                    flags[index] = true;
+                }
+            }
+            return flags;
+        }
+
+        private int ComputeUnitCount(long offset, int length)
+        {
+            if(length <= 0)
+            {
+                return 0;
+            }
+            var firstUnit = AlignDown(offset, ProgramUnitSize);
+            var lastUnit = AlignDown(offset + length - 1, ProgramUnitSize);
+            return checked((int)(((lastUnit - firstUnit) / ProgramUnitSize) + 1));
+        }
+
+        private void MarkUnitsInByteRange(bool[] unitFlags, long firstUnit, long rangeStart, int rangeLength)
+        {
+            if(unitFlags == null || unitFlags.Length == 0 || rangeLength <= 0)
+            {
+                return;
+            }
+            var startUnit = AlignDown(rangeStart, ProgramUnitSize);
+            var endUnit = AlignDown(rangeStart + rangeLength - 1, ProgramUnitSize);
+            for(var unit = startUnit; unit <= endUnit; unit += ProgramUnitSize)
+            {
+                var index = (unit - firstUnit) / ProgramUnitSize;
+                if(index >= 0 && index < unitFlags.Length)
+                {
+                    unitFlags[index] = true;
+                }
+            }
+        }
+
         private static bool BytesEqual(byte[] a, byte[] b)
         {
             if(ReferenceEquals(a, b))
@@ -2776,6 +3001,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private ulong deferredHaltCount;
         private bool deferredHaltPending;
         private bool lastOperationInterrupted;
+        private bool[] lastOperationRewrittenUnits = new bool[0];
         [Transient]
         private TranslationCPU pendingCutHookCpu;
         [Transient]

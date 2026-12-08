@@ -7,6 +7,7 @@ Resource          ${RENODEKEYWORDS}
 *** Variables ***
 ${FIXTURE_MODEL}    ${CURDIR}/fixtures/custom_memory_tracker/MinimalCustomMemory.cs
 ${CTRL_FIXTURE}     ${CURDIR}/fixtures/custom_memory_tracker/ControlledCustomMemory.cs
+${UNIT_FIXTURE}     ${CURDIR}/fixtures/custom_memory_tracker/UnitStatusCustomMemory.cs
 
 *** Test Cases ***
 Standalone Custom Memory Model Compiles And Runs Without Tardigrade Sources
@@ -342,3 +343,62 @@ CustomMemoryFaultTracker Untouched Power Loss Cut Preserves Existing Uncorrectab
     ${at3}=            Execute Command    python "t=monitor.Machine['sysbus.tracker']; print('%08X|%s|%d|%s|%s' % (int(t.ReadDoubleWord(0x2000)), str(t.IsWordUncorrectable(0x2000)).lower(), int(t.UncorrectableWordCount), str(t.LastFaultMarkedUncorrectable).lower(), t.FaultUncorrectableWordsToString()))"
     ${at3}=            Strip String    ${at3}
     Should Be Equal As Strings    ${at3}    A5A55A5A|true|1|false|8192:0x10102000
+
+CustomMemoryFaultTracker Reports Per Unit Rewrite Flags On Program And Erase Hooks
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/CustomMemoryFaultTracker.cs"
+    Execute Command    include "${UNIT_FIXTURE}"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescriptionFromString "cpu: CPU.CortexM @ sysbus { cpuType: \\"cortex-m4\\"; nvic: nvic }; nvic: IRQControllers.NVIC @ sysbus 0xE000E000 { -> cpu@0 }; boot: Memory.MappedMemory @ sysbus 0x00000000 { size: 0x1000 }; customMem: Memory.UnitStatusCustomMemory @ sysbus 0x10100000 { size: 0x4000; unitSize: 16; eraseFill: 0xFF }; tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000 { TargetPeripheral: customMem; FlashBaseAddress: 0x10100000; FlashSize: 0x4000; ProgramUnitSize: 16; EraseFill: 0xFF }; legacyMem: Memory.LegacyTupleCustomMemory @ sysbus 0x10200000 { size: 0x4000; eraseFill: 0xFF }; legacyTracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40010000 { TargetPeripheral: legacyMem; FlashBaseAddress: 0x10200000; FlashSize: 0x4000; ProgramUnitSize: 16; EraseFill: 0xFF }; ram: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }"
+    # Verify both ValueTuple and Tuple 3-tuple hooks bound cleanly on UnitStatusCustomMemory.
+    ${bound}=          Execute Command    python "m=monitor.Machine['sysbus.customMem']; lm=monitor.Machine['sysbus.legacyMem']; print('%s|%s|%s|%s|%s|%s' % (str(m.ProgramHook is not None).lower(), str(m.ProgramWithStatusHook is not None).lower(), str(m.EraseHook is not None).lower(), str(m.EraseWithStatusHook is not None).lower(), str(lm.ProgramHook is not None).lower(), str(lm.EraseHook is not None).lower()))"
+    ${bound}=          Strip String    ${bound}
+    Should Be Equal As Strings    ${bound}    true|true|true|true|true|true
+    # AT1: Identical-byte "programmed" cut on 16-byte unit at 0x2000 reports effectiveBytes==preBytes, completed==false, rewrittenUnits==[true], clearing local ECC mark (both ValueTuple and Tuple hooks).
+    FOR    ${use_tuple}    IN    False    True
+        Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; m.FillRaw(0x2000, 16, 0xA5); m.ClearLocalEccMarks(); m.MarkLocalEcc(0x2000); t.WriteFaultMode=0; t.MramTornWordMode='programmed'; t.TotalWordWrites=0; t.FaultEverFired=False; t.EraseFaultFired=False; t.FaultAtWordWrite=1; t.FaultAtPageErase=0xFFFFFFFFFFFFFFFF; m.ProgramRepeatedByte(0x2000, 16, 0xA5, ${use_tuple})"
+        ${at1}=            Execute Command    python "m=monitor.Machine['sysbus.customMem']; eff=list(m.LastEffectiveBytes); print('%s|%s|%s|%s' % (str(eff == [0xA5]*16).lower(), str(m.LastCompleted).lower(), m.FormatLastRewrittenUnits(), str(m.HasLocalEcc(0x2000)).lower()))"
+        ${at1}=            Strip String    ${at1}
+        Should Be Equal As Strings    ${at1}    true|false|true|false
+    END
+    # AT2: "untouched" program cut (both identical and distinct bytes) reports effectiveBytes==preBytes, completed==false, rewrittenUnits==[false], preserving local ECC mark.
+    FOR    ${write_byte}    IN    0xA5    0x3C
+        Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; m.FillRaw(0x2000, 16, 0xA5); m.ClearLocalEccMarks(); m.MarkLocalEcc(0x2000); t.WriteFaultMode=0; t.MramTornWordMode='untouched'; t.TotalWordWrites=0; t.FaultEverFired=False; t.EraseFaultFired=False; t.FaultAtWordWrite=1; t.FaultAtPageErase=0xFFFFFFFFFFFFFFFF; m.ProgramRepeatedByte(0x2000, 16, ${write_byte}, False)"
+        ${at2}=            Execute Command    python "m=monitor.Machine['sysbus.customMem']; eff=list(m.LastEffectiveBytes); print('%s|%s|%s|%s' % (str(eff == [0xA5]*16).lower(), str(m.LastCompleted).lower(), m.FormatLastRewrittenUnits(), str(m.HasLocalEcc(0x2000)).lower()))"
+        ${at2}=            Strip String    ${at2}
+        Should Be Equal As Strings    ${at2}    true|false|false|true
+    END
+    # AT2b: Multi-unit program cut on unit 0 ("programmed") leaves trailing unit 1 untouched -> rewrittenUnits==[true, false].
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; m.FillRaw(0x2000, 32, 0xA5); m.ClearLocalEccMarks(); m.MarkLocalEcc(0x2000); m.MarkLocalEcc(0x2010); t.WriteFaultMode=0; t.MramTornWordMode='programmed'; t.TotalWordWrites=0; t.FaultEverFired=False; t.EraseFaultFired=False; t.FaultAtWordWrite=1; t.FaultAtPageErase=0xFFFFFFFFFFFFFFFF; m.ProgramRepeatedByte(0x2000, 32, 0xA5, False)"
+    ${at2_multi}=      Execute Command    python "m=monitor.Machine['sysbus.customMem']; print('%s|%s|%s|%s' % (str(m.LastCompleted).lower(), m.FormatLastRewrittenUnits(), str(m.HasLocalEcc(0x2000)).lower(), str(m.HasLocalEcc(0x2010)).lower()))"
+    ${at2_multi}=      Strip String    ${at2_multi}
+    Should Be Equal As Strings    ${at2_multi}    false|true,false|false|true
+    # AT3: Already-erased two-unit span [0x2000, 0x2020) filled with EraseFill (0xFF).
+    # AT3a: torn-word mode "erased" -> completed==false, rewrittenUnits==[true, true], both local ECC marks cleared.
+    FOR    ${use_tuple}    IN    False    True
+        Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; m.FillRaw(0x2000, 32, 0xFF); m.ClearLocalEccMarks(); m.MarkLocalEcc(0x2000); m.MarkLocalEcc(0x2010); t.WriteFaultMode=0; t.EraseFaultMode=0; t.MramTornWordMode='erased'; t.TotalPageErases=0; t.FaultEverFired=False; t.EraseFaultFired=False; t.FaultAtWordWrite=0xFFFFFFFFFFFFFFFF; t.FaultAtPageErase=1; m.EraseSpan(0x2000, 32, ${use_tuple})"
+        ${at3a}=           Execute Command    python "m=monitor.Machine['sysbus.customMem']; print('%s|%s|%s|%s' % (str(m.LastCompleted).lower(), m.FormatLastRewrittenUnits(), str(m.HasLocalEcc(0x2000)).lower(), str(m.HasLocalEcc(0x2010)).lower()))"
+        ${at3a}=           Strip String    ${at3a}
+        Should Be Equal As Strings    ${at3a}    false|true,true|false|false
+    END
+    # AT3b: torn-word mode "untouched" -> completed==false, rewrittenUnits==[false, false], both local ECC marks preserved.
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; m.FillRaw(0x2000, 32, 0xFF); m.ClearLocalEccMarks(); m.MarkLocalEcc(0x2000); m.MarkLocalEcc(0x2010); t.WriteFaultMode=0; t.EraseFaultMode=0; t.MramTornWordMode='untouched'; t.TotalPageErases=0; t.FaultEverFired=False; t.EraseFaultFired=False; t.FaultAtWordWrite=0xFFFFFFFFFFFFFFFF; t.FaultAtPageErase=1; m.EraseSpan(0x2000, 32, False)"
+    ${at3b}=           Execute Command    python "m=monitor.Machine['sysbus.customMem']; print('%s|%s|%s|%s' % (str(m.LastCompleted).lower(), m.FormatLastRewrittenUnits(), str(m.HasLocalEcc(0x2000)).lower(), str(m.HasLocalEcc(0x2010)).lower()))"
+    ${at3b}=           Strip String    ${at3b}
+    Should Be Equal As Strings    ${at3b}    false|false,false|true|true
+    # AT3c: default half-span erase cut -> completed==false, rewrittenUnits==[true, false], unit 0x2000 cleared and 0x2010 preserved.
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; m.FillRaw(0x2000, 32, 0xFF); m.ClearLocalEccMarks(); m.MarkLocalEcc(0x2000); m.MarkLocalEcc(0x2010); t.WriteFaultMode=0; t.EraseFaultMode=0; t.MramTornWordMode='half'; t.TotalPageErases=0; t.FaultEverFired=False; t.EraseFaultFired=False; t.FaultAtWordWrite=0xFFFFFFFFFFFFFFFF; t.FaultAtPageErase=1; m.EraseSpan(0x2000, 32, False)"
+    ${at3c}=           Execute Command    python "m=monitor.Machine['sysbus.customMem']; print('%s|%s|%s|%s' % (str(m.LastCompleted).lower(), m.FormatLastRewrittenUnits(), str(m.HasLocalEcc(0x2000)).lower(), str(m.HasLocalEcc(0x2010)).lower()))"
+    ${at3c}=           Strip String    ${at3c}
+    Should Be Equal As Strings    ${at3c}    false|true,false|false|true
+    # AT4: Backward compatibility — LegacyTupleCustomMemory exposing Tuple<byte[], bool> ProgramHook and EraseHook operates unchanged.
+    Execute Command    python "lt=monitor.Machine['sysbus.legacyTracker']; lm=monitor.Machine['sysbus.legacyMem']; lt.WriteDoubleWord(0x2000, 0x11223344); lt.WriteFaultMode=0; lt.MramTornWordMode='programmed'; lt.TotalWordWrites=0; lt.FaultEverFired=False; lt.EraseFaultFired=False; lt.FaultAtWordWrite=1; lt.FaultAtPageErase=0xFFFFFFFFFFFFFFFF; lm.WriteDoubleWord(0x2000, 0x55667788)"
+    ${at4_prog}=       Execute Command    python "lt=monitor.Machine['sysbus.legacyTracker']; lm=monitor.Machine['sysbus.legacyMem']; print('%08X|%s|%s' % (int(lt.ReadDoubleWord(0x2000)), str(lm.LastCompleted).lower(), str(lt.LastOperationInterrupted).lower()))"
+    ${at4_prog}=       Strip String    ${at4_prog}
+    Should Be Equal As Strings    ${at4_prog}    55667788|false|true
+    Execute Command    python "lt=monitor.Machine['sysbus.legacyTracker']; lm=monitor.Machine['sysbus.legacyMem']; lt.TotalPageErases=0; lt.FaultEverFired=False; lt.EraseFaultFired=False; lt.FaultAtWordWrite=0xFFFFFFFFFFFFFFFF; lt.FaultAtPageErase=1; lt.MramTornWordMode='erased'; lm.EraseSpan(0x2000, 32)"
+    ${at4_erase}=      Execute Command    python "lt=monitor.Machine['sysbus.legacyTracker']; lm=monitor.Machine['sysbus.legacyMem']; print('%08X|%s|%s' % (int(lt.ReadDoubleWord(0x2000)), str(lm.LastCompleted).lower(), str(lt.LastOperationInterrupted).lower()))"
+    ${at4_erase}=      Strip String    ${at4_erase}
+    Should Be Equal As Strings    ${at4_erase}    FFFFFFFF|false|true
