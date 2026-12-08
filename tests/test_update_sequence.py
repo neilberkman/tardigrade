@@ -1204,6 +1204,263 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
         self.assertEqual(namespace["_update_sequence_phase_results"], [])
         self.assertEqual(fault_phase_prepared, [])
 
+    def test_clean_phase_record_preserves_stimulus_status_for_clean_phases_policy(
+        self,
+    ) -> None:
+        """Item 174 AT1 & AT2: clean update_sequence phase_records carry stimulus_status."""
+        from fault_inject import FaultResult
+        from invariants import InvariantViolation, check_stimulus_completion
+        from stimulus import StimulusAPI
+
+        source = (ROOT / "scripts" / "run_runtime_fault_sweep.py").read_text(
+            encoding="utf-8"
+        )
+        tree = ast.parse(source)
+        wanted = {
+            "build_cycle_record",
+            "_continue_followup_boot_cycles",
+            "run_followup_boot_cycles",
+            "_run_clean_update_phase",
+            "ensure_update_sequence_fault_baseline",
+            "_update_sequence_summary",
+            "annotate_update_sequence_result",
+        }
+        functions = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in wanted
+        ]
+
+        def _execute_two_phase_sequence(include_confirm_exchange: bool):
+            idle_hooks: dict = {}
+            delivered: list = []
+            stim_api = StimulusAPI(
+                peripheral_resolver=lambda _name: delivered.append,
+                hook_installer=lambda sym, cb: idle_hooks.__setitem__(sym, cb) or sym,
+                hook_remover=lambda sym: idle_hooks.pop(sym, None),
+                boot_index_provider=lambda: 0,
+                reset_kind_provider=lambda: "power_on",
+            )
+
+            def _run_until_done(*_args, **_kwargs):
+                if include_confirm_exchange:
+                    stim_api.queue_exchange(
+                        "uart",
+                        [
+                            {
+                                "frame": b"PING\n",
+                                "match_response": lambda resp: resp == "OK",
+                            }
+                        ],
+                        paced=False,
+                        boot_index=0,
+                        idle_symbol="idle",
+                        quiet_gap=0,
+                        label="confirm_state",
+                    )
+                else:
+                    stim_api.queue_frame(
+                        "uart",
+                        b"PING\n",
+                        boot_index=0,
+                        idle_symbol="idle",
+                        quiet_gap=0,
+                        response_predicate=lambda resp: resp == "OK",
+                    )
+                idle_hooks["idle"]()
+                stim_api.observe_response("OK")
+                return {
+                    "reason": "vtor_captured",
+                    "iters": 1,
+                    "emulated_s": 0.5,
+                    "elapsed_s": 0.5,
+                }
+
+            phases = [
+                {"name": "setup_phase", "fault_injection": False},
+                {"name": "fault_phase", "fault_injection": True},
+            ]
+            namespace = {
+                "update_sequence_enabled": True,
+                "update_sequence_phases": phases,
+                "update_sequence_fault_phase_index": 1,
+                "update_sequence_fault_phase": phases[1],
+                "_cached_update_sequence_fault_flash": None,
+                "_update_sequence_phase_results": [],
+                "_apply_phase_context": lambda _phase: None,
+                "_prepare_update_phase_start_state": lambda _phase, _idx: None,
+                "_snapshot_current_flash": lambda: b"\xff" * 64,
+                "restore_flash_and_boot": lambda _flash: None,
+                "_apply_update_phase_pre_boot": lambda _phase: None,
+                "_validate_update_sequence_control_fault_site": (
+                    lambda _name, _res: False
+                ),
+                "_hash_bypass_active": False,
+                "apply_hash_bypass": lambda: None,
+                "monitor": SimpleNamespace(
+                    Machine={
+                        "sysbus.cpu": SimpleNamespace(
+                            IsHalted=False,
+                            GetRegisterUnsafe=lambda _reg: 0x000103E8,
+                        )
+                    }
+                ),
+                "reset_nvmc_for_recovery": lambda: None,
+                "disarm_fault": lambda: None,
+                "arm_vtor_watchpoint": lambda: None,
+                "phase1_wall_timeout": lambda default_s=4.0: default_s,
+                "phase1_max_iters": lambda default_s=4.0: 10,
+                "run_until_done": _run_until_done,
+                "_copy_on_boot_vtor_settle_iters": lambda: 0,
+                "disarm_vtor_watchpoint": lambda: None,
+                "as_int": int,
+                "bus": SimpleNamespace(ReadDoubleWord=lambda _addr: 0x0000C000),
+                "evaluate_boot_outcome": lambda *_args, **_kwargs: (
+                    "success",
+                    "exec",
+                    {"expectations_met": True},
+                ),
+                "_time": SimpleNamespace(time=lambda: 0.0),
+                "boot_cycles": 1,
+                "backend": {"kind": "fast"},
+                "phase2_wall_timeout_s": 4.0,
+                "success_image_hash": False,
+                "expected_exec_sha256": "",
+                "success_image_hash_slot": "exec",
+                "compute_slot_hash": lambda _slot: "",
+                "log": lambda _msg: None,
+                "collect_semantic_state": lambda _context: {"phase_ok": True},
+                "stimulus": stim_api,
+                "stimulus_require_completion": True,
+            }
+            exec(
+                compile(ast.Module(body=functions, type_ignores=[]), str(ROOT), "exec"),
+                namespace,
+            )
+
+            self.assertTrue(namespace["ensure_update_sequence_fault_baseline"]())
+
+            control_row = namespace["annotate_update_sequence_result"](
+                {
+                    "is_control": True,
+                    "fault_at": -1,
+                    "boot_outcome": "success",
+                    "boot_slot": "exec",
+                    "semantic_state": {"phase_ok": True},
+                    "stimulus_status": {
+                        "expected": 1,
+                        "completed": 1,
+                        "pending": 0,
+                        "rejected": 0,
+                        "timed_out": 0,
+                        "cancelled": 0,
+                        "intentionally_cancelled": 0,
+                        "producer_failed": 0,
+                        "all_completed": True,
+                        "failed": False,
+                        "errors": [],
+                        "exchanges": [],
+                    },
+                }
+            )
+            faulted_row = namespace["annotate_update_sequence_result"](
+                {
+                    "is_control": False,
+                    "fault_at": 1,
+                    "boot_outcome": "success",
+                    "boot_slot": "exec",
+                    "semantic_state": {"phase_ok": True},
+                    "stimulus_status": {
+                        "expected": 1,
+                        "completed": 1,
+                        "pending": 0,
+                        "rejected": 0,
+                        "timed_out": 0,
+                        "cancelled": 0,
+                        "intentionally_cancelled": 0,
+                        "producer_failed": 0,
+                        "all_completed": True,
+                        "failed": False,
+                        "errors": [],
+                        "exchanges": [],
+                    },
+                }
+            )
+            return control_row, faulted_row
+
+        invariant_cfg = {
+            "stimulus_completion": {
+                "scopes": {
+                    "clean_phases": {
+                        "require_stimulus_present": True,
+                        "require_exchanges": ["confirm_state"],
+                    }
+                }
+            }
+        }
+
+        # AT1 & AT2 (pass): clean phase completed labeled exchange "confirm_state".
+        ctrl_ok, fault_ok = _execute_two_phase_sequence(include_confirm_exchange=True)
+        for row in (ctrl_ok, fault_ok):
+            phase0 = row["update_sequence"]["phase_records"][0]
+            self.assertEqual(phase0["phase_name"], "setup_phase")
+            self.assertIs(phase0["fault_injection"], False)
+            st = phase0.get("stimulus_status")
+            self.assertIsInstance(st, dict)
+            self.assertIs(st["all_completed"], True)
+            self.assertTrue(
+                any(
+                    ex.get("label") == "confirm_state"
+                    and ex.get("status") == "completed"
+                    for ex in st.get("exchanges", [])
+                )
+            )
+            fr = FaultResult(
+                fault_at=row["fault_at"],
+                boot_outcome=row["boot_outcome"],
+                boot_slot=row["boot_slot"],
+                nvm_state=row["semantic_state"],
+                raw_log="",
+                is_control=row["is_control"],
+            )
+            check_stimulus_completion(
+                fr,
+                result_dict=row,
+                invariant_config=invariant_cfg,
+            )
+
+        # AT2 (fail): removing "confirm_state" from setup_phase fails closed.
+        ctrl_missing, fault_missing = _execute_two_phase_sequence(
+            include_confirm_exchange=False
+        )
+        for row in (ctrl_missing, fault_missing):
+            fr = FaultResult(
+                fault_at=row["fault_at"],
+                boot_outcome=row["boot_outcome"],
+                boot_slot=row["boot_slot"],
+                nvm_state=row["semantic_state"],
+                raw_log="",
+                is_control=row["is_control"],
+            )
+            with self.assertRaises(InvariantViolation) as ctx:
+                check_stimulus_completion(
+                    fr,
+                    result_dict=row,
+                    invariant_config=invariant_cfg,
+                )
+            self.assertEqual(
+                ctx.exception.details["finding_code"],
+                "stimulus_incomplete_clean_phase",
+            )
+            self.assertEqual(
+                ctx.exception.details["reason"],
+                "missing_required_exchange",
+            )
+            self.assertEqual(
+                ctx.exception.details["missing_exchanges"],
+                ["confirm_state"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
