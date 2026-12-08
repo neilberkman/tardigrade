@@ -1547,3 +1547,208 @@ def test_first_cut_states_report_compact_when_sampled_and_full_on_request(
     assert len(fcs_full["cut_to_state"]) == n_ops
     assert len(fcs_full["cut_to_torn_word"]) == n_ops
     assert len(fcs_full["cut_to_representative"]) == n_ops
+
+
+def test_sampled_multi_mode_first_cut_states_matches_execution_modes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Item 184 AT1 & AT2: sampled --max-cuts multi-mode first_cut_states and row annotations agree with execution modes."""
+    import base64
+    import json
+    from unittest import mock
+    import yaml
+
+    import audit_bootloader
+    from fault_plan import CalibrationInputs, build_fault_plan
+    from profile_loader import load_profile
+    from renode_runner import CalibrationResult
+
+    base_prof = ROOT / "examples/phase2_mram_parity/profile_trace_replay_16_half.yaml"
+    raw = yaml.safe_load(base_prof.read_text(encoding="utf-8"))
+    raw["name"] = "sampled_multi_mode_parity"
+    raw["platform"] = str(ROOT / raw["platform"])
+    raw["bootloader"]["elf"] = str(ROOT / raw["bootloader"]["elf"])
+    raw["images"]["exec"] = str(ROOT / raw["images"]["exec"])
+    raw["fault_sweep"]["sweep_strategy"] = "exhaustive"
+    raw["fault_sweep"]["fault_types"] = ["power_loss", "interrupted_erase"]
+    raw["fault_sweep"]["include_erase_fault_points"] = True
+    raw["fault_sweep"]["mram_torn_word"] = [
+        "untouched",
+        "programmed",
+        "uncorrectable",
+        "corrupted",
+    ]
+    raw["fault_sweep"]["max_writes"] = "auto"
+    raw["fault_sweep"]["max_writes_cap"] = 10
+    # Pre-populate 0x400..0x49F with non-0xFF words so each erase mutates state distinctly from w:0..w:9.
+    raw["pre_boot_state"] = list(raw.get("pre_boot_state") or []) + [
+        {"address": 0x10100400 + i * 16, "u32": 0xA0A0A0A0 + i}
+        for i in range(10)
+    ]
+    prof_path = tmp_path / "profile.yaml"
+    prof_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    profile = load_profile(prof_path, repo_root=ROOT)
+
+    # Build 10 program operations (distinct 16-byte words at distinct offsets)
+    # and 10 erase operations (distinct 16-byte words at distinct offsets).
+    bus_base = 0x10100000
+    prog_csv = tmp_path / "cal_program_trace.csv"
+    prog_lines = [
+        "write_index,program_address,offset,width,intended_hex,pre_program_hex,post_program_hex,faulted,pc"
+    ]
+    for i in range(10):
+        off = 0x200 + i * 16
+        intended = bytes([(0x10 + i) & 0xFF] * 16).hex()
+        pre = ("00" * 16)
+        prog_lines.append(
+            f"{i + 1},0x{bus_base + off:08X},{off},16,{intended},{pre},{intended},false,0x10000100"
+        )
+    prog_csv.write_text("\n".join(prog_lines) + "\n", encoding="utf-8")
+
+    erase_csv = tmp_path / "cal_erase_trace.csv"
+    erase_lines = ["erase_index,flash_offset,writes_at_this_point,erase_size,pc"]
+    for i in range(10):
+        # Erase the distinct pre-populated non-0xFF words at 0x400 + i*16.
+        off = 0x400 + i * 16
+        erase_lines.append(f"{i + 1},0x{off:X},10,16,0x10000200")
+    erase_csv.write_text("\n".join(erase_lines) + "\n", encoding="utf-8")
+
+    cal = CalibrationResult(
+        total_writes=10,
+        total_erases=10,
+        trace_file=None,
+        program_trace_file=str(prog_csv),
+        erase_trace_file=str(erase_csv),
+        trace_file_bin=None,
+        erase_trace_file_bin=None,
+        stop_reason="vtor_captured",
+        elapsed_s=0.1,
+        emulated_s=0.05,
+    )
+
+    cal_inputs = CalibrationInputs(
+        max_writes=10,
+        total_erases=10,
+        trace_file=None,
+        program_trace_file=str(prog_csv),
+        erase_trace_file=str(erase_csv),
+        backend_name="mramTracker",
+    )
+
+    # AT1: build_fault_plan() with --max-cuts 10 keeps first_cut_states_summary aligned with plan.torn_word_modes.
+    plan = build_fault_plan(
+        profile=profile,
+        calibration=cal_inputs,
+        max_cuts=10,
+        repo_root=ROOT,
+    )
+    assert len(plan.fault_points) == 10
+    assert plan.fault_types_list is not None
+    assert plan.torn_word_modes is not None
+    assert len(plan.torn_word_modes) == 10
+    fcs = plan.first_cut_states_summary
+    assert isinstance(fcs, dict)
+
+    rep_by_label = {}
+    for rep in fcs["representatives"]:
+        op_prefix = "e" if rep["operation"] == "erase" else "w"
+        rep_by_label[f"{op_prefix}:{int(rep['operation_index'])}"] = rep
+
+    for point, fault_type, exec_mode in zip(
+        plan.fault_points, plan.fault_types_list, plan.torn_word_modes
+    ):
+        op_prefix = "e" if str(fault_type).startswith(("e", "a")) else "w"
+        key = f"{op_prefix}:{int(point)}"
+        assert fcs["cut_to_torn_word"][key] == exec_mode, (
+            f"cut_to_torn_word[{key}]={fcs['cut_to_torn_word'][key]!r} != exec_mode={exec_mode!r}"
+        )
+        rep_label = fcs["cut_to_representative"][key]
+        rep = rep_by_label[rep_label]
+        assert rep["torn_word"] == exec_mode, (
+            f"rep[{rep_label}]['torn_word']={rep['torn_word']!r} != exec_mode={exec_mode!r}"
+        )
+        expected_uncorr = 1 if exec_mode == "uncorrectable" else 0
+        assert rep["uncorrectable_words"] == expected_uncorr, (
+            f"rep[{rep_label}]['uncorrectable_words']={rep['uncorrectable_words']} != {expected_uncorr}"
+        )
+
+    # AT2: End-to-end report assembly annotates every non-control row's first_cut_state.torn_word
+    # with the exact executed torn-word mode passed via TORN_WORD_POINT_MODES_B64.
+    out_path = tmp_path / "report.json"
+
+    def fake_sweep(**kwargs):
+        fps = kwargs["fault_points"]
+        fts = kwargs.get("fault_types_list") or ["w"] * len(fps)
+        rvars = kwargs.get("robot_vars") or []
+        modes_by_op = {}
+        for var in rvars:
+            if isinstance(var, str) and var.startswith("TORN_WORD_POINT_MODES_B64:"):
+                raw_b64 = var.split(":", 1)[1]
+                decoded = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+                for key_str, mode_val in decoded.items():
+                    kind_s, idx_s = str(key_str).split(":", 1)
+                    modes_by_op[(kind_s, int(idx_s))] = str(mode_val)
+        rows_out = []
+        for fp, ft in zip(fps, fts):
+            op_kind = "erase" if str(ft).startswith(("e", "a")) else "program"
+            exec_mode = modes_by_op[(op_kind, int(fp))]
+            rows_out.append({
+                "fault_at": int(fp),
+                "fault_requested": int(fp),
+                "fault_type": ft,
+                "operation_kind": op_kind,
+                "fault_injected": True,
+                "mram_torn_word": exec_mode,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "vtor": "0x10100000",
+                "is_control": False,
+                "signals": {
+                    "marker_ok": True,
+                    "marker_actual": "0x50325041",
+                    "mram_torn_word_mode": exec_mode,
+                },
+            })
+        rows_out.append({
+            "fault_at": 1_000_000,
+            "fault_requested": 1_000_000,
+            "fault_type": "control",
+            "fault_injected": False,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "vtor": "0x10100000",
+            "is_control": True,
+            "signals": {"marker_ok": True, "marker_actual": "0x50325041"},
+        })
+        return rows_out
+
+    with (
+        mock.patch.object(audit_bootloader, "ensure_tool", return_value="fake-renode-test"),
+        mock.patch.object(audit_bootloader, "run_calibration", return_value=cal),
+        mock.patch.object(audit_bootloader, "run_runtime_sweep", side_effect=fake_sweep),
+    ):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "audit_bootloader.py",
+                "--profile", str(prof_path),
+                "--output", str(out_path),
+                "--max-cuts", "10",
+                "--no-assert-verdict",
+            ],
+        )
+        rc = audit_bootloader.main()
+    assert rc == 0
+    report = json.loads(out_path.read_text(encoding="utf-8"))
+    non_control = [r for r in report["runtime_sweep_results"] if not r.get("is_control")]
+    assert len(non_control) == 10
+    for row in non_control:
+        assert row.get("first_cut_state") is not None
+        assert row["first_cut_state"]["torn_word"] == row["mram_torn_word"]
+    report_fcs = report["first_cut_states"]
+    for row in non_control:
+        op_prefix = "e" if row["operation_kind"] == "erase" else "w"
+        key = f"{op_prefix}:{int(row['fault_at'])}"
+        assert report_fcs["cut_to_torn_word"][key] == row["mram_torn_word"]
+

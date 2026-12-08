@@ -2188,6 +2188,30 @@ def build_fault_plan(
             file=sys.stderr,
         )
 
+    effective_ft_list = (
+        list(fault_types_list)
+        if fault_types_list is not None
+        else ["w"] * len(fault_points)
+    )
+
+    torn_word_modes = None
+    if mode_choices:
+        torn_word_modes = assign_operation_cut_modes(
+            list(zip(fault_points, effective_ft_list)),
+            choices=mode_choices,
+            seed=mode_seed,
+            overrides=mode_overrides,
+        )
+        if planned_distinct_modes:
+            for index, (point, fault_type) in enumerate(
+                zip(fault_points, effective_ft_list)
+            ):
+                planned_mode = planned_distinct_modes.get(
+                    (str(operation_kind_for_fault_type(fault_type)), int(point))
+                )
+                if planned_mode is not None:
+                    torn_word_modes[index] = planned_mode
+
     if first_cut_states_summary is None and (
         (trace_file and os.path.isfile(str(trace_file)))
         or (program_trace_file and os.path.isfile(str(program_trace_file)))
@@ -2279,6 +2303,20 @@ def build_fault_plan(
                     include_candidate_writes=cand_writes,
                     include_candidate_erases=cand_erases,
                 )
+                if torn_word_modes:
+                    executed_mode_overlay = dict(summary_planned_modes or {})
+                    for point, fault_type, exec_mode in zip(
+                        fault_points, effective_ft_list, torn_word_modes
+                    ):
+                        if exec_mode is None:
+                            continue
+                        op_kind = operation_kind_for_fault_type(fault_type)
+                        if op_kind is None:
+                            continue
+                        executed_mode_overlay[(str(op_kind), int(point))] = str(
+                            exec_mode
+                        )
+                    summary_planned_modes = executed_mode_overlay
                 first_cut_states_summary = analyze_profile_first_cut_states(
                     profile,
                     trace_file=trace_file,
@@ -2302,11 +2340,6 @@ def build_fault_plan(
     from fault_types import _fault_type_label
     from point_counts import build_point_counts, requested_point_kinds_for_profile
 
-    effective_ft_list = (
-        list(fault_types_list)
-        if fault_types_list is not None
-        else ["w"] * len(fault_points)
-    )
     req_info = requested_point_kinds_for_profile(profile)
     zero_kinds: List[str] = []
     if p2_config.enabled and p2_config.state_search.enabled:
@@ -2343,24 +2376,6 @@ def build_fault_plan(
                 ", ".join(zero_kinds)
             )
         )
-
-    torn_word_modes = None
-    if mode_choices:
-        torn_word_modes = assign_operation_cut_modes(
-            list(zip(fault_points, effective_ft_list)),
-            choices=mode_choices,
-            seed=mode_seed,
-            overrides=mode_overrides,
-        )
-        if planned_distinct_modes:
-            for index, (point, fault_type) in enumerate(
-                zip(fault_points, effective_ft_list)
-            ):
-                planned_mode = planned_distinct_modes.get(
-                    (str(operation_kind_for_fault_type(fault_type)), int(point))
-                )
-                if planned_mode is not None:
-                    torn_word_modes[index] = planned_mode
 
     return FaultPlan(
         fault_points=fault_points,
