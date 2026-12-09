@@ -1436,7 +1436,7 @@ def extract_report_limit_status(
 
 # Verdict prefix written by the shard merge when a shard stopped on a search
 # limit.  The limit is scored (limit_hit / stopped_reason), not refused.
-STATE_SEARCH_LIMIT_VERDICT_PREFIX = "INCONCLUSIVE -- state search stopped on "
+STATE_SEARCH_LIMIT_VERDICT_PREFIX = "INCONCLUSIVE \u2014 state search stopped on "
 
 
 def _validate_report_campaign_health(

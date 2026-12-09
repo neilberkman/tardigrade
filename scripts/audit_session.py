@@ -349,9 +349,11 @@ class PersistentAuditSession:
                 oom_kill_delta=oom_delta,
                 num_workers=self.num_workers,
             )
-        raise RuntimeError(
+        err_exc = RuntimeError(
             "audit session exited {} (rc={})\n{}".format(context, rc, detail)
         )
+        setattr(err_exc, "returncode", rc)
+        raise err_exc
 
     def start(self) -> Dict[str, Any]:
         launch_t = time.monotonic()

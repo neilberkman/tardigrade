@@ -609,6 +609,8 @@ def _finalize_result_status(
         )
         result["effective_outcome"] = "timeout" if timed_out else "infra_error"
         result["status"] = "infrastructure_failure"
+        if not result.get("fault_class"):
+            result["fault_class"] = "incomplete" if timed_out else "infrastructure_error"
         if timed_out:
             if result.get("error_kind") in (None, "", "runner_error"):
                 result["error_kind"] = "timeout"

@@ -1059,7 +1059,7 @@ def test_state_search_modes_score_search_states_and_merged_limit_stops():
             "runtime_sweep_results": rows + [copy.deepcopy(control)],
         }
 
-    merged_verdict = "INCONCLUSIVE -- state search stopped on max_wall_time_s"
+    merged_verdict = "INCONCLUSIVE \u2014 state search stopped on max_wall_time_s"
     for mode in pb.STATE_SEARCH_MODE_ORDERS:
         # Merged shard reports put search states first and the standalone
         # erase points an audit runs beside the search after them.

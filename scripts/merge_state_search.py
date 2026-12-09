@@ -1335,7 +1335,7 @@ def merge_reports(reports):
         and not sweep.get("expected_points_error")
     ):
         sweep["campaign_complete"] = sweep["campaign_integrity"]["complete"] = False
-        verdict = f"INCONCLUSIVE -- state search stopped on {summary['stopped_reason']}"
+        verdict = f"INCONCLUSIVE \u2014 state search stopped on {summary['stopped_reason']}"
     elif summary["stopped_reason"] != "complete":
         sweep["campaign_complete"] = sweep["campaign_integrity"]["complete"] = False
     if corpus_error:

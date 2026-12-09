@@ -254,8 +254,8 @@ def test_audit_cli_rejects_trace_without_authorization_review(tmp_path, monkeypa
     ("trace_kwargs", "expected_analysis", "expected_exit", "expected_verdict"),
     [
         ({}, "PASS", 0, "PASS — whole-device layout not assessed"),
-        ({"review_digest": "f"}, "FAIL", 1, "FAIL -- authorization review analysis found a mismatch"),
-        ({"include_signature": False}, "INCONCLUSIVE", 1, "INCONCLUSIVE -- authorization review evidence incomplete"),
+        ({"review_digest": "f"}, "FAIL", 1, "FAIL \u2014 authorization review analysis found a mismatch"),
+        ({"include_signature": False}, "INCONCLUSIVE", 1, "INCONCLUSIVE \u2014 authorization review evidence incomplete"),
     ],
 )
 def test_audit_cli_propagates_authorization_verdict_to_exit_and_json(

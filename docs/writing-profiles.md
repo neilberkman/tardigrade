@@ -621,7 +621,7 @@ Discovery normally requires evidence of slot data movement. When bounded
 trace evidence is unavailable, it can use the exact target-content evidence
 described in [Fault injection model](how-it-works.md#fault-injection-model).
 If every strategy fails, the audit reports
-`INCONCLUSIVE -- could not trigger firmware update`. See
+`INCONCLUSIVE — could not trigger firmware update`. See
 [Replay of discovered triggers](installed-command.md#profiles-with-update_trigger-auto)
 for the evidence needed to reconstruct the chosen setup.
 
@@ -4189,7 +4189,9 @@ When `recovery_coverage` is enabled on a `state_search` campaign:
     in `states_excluded_by_coverage_plateau`. The counter
     `unexpanded_states_at_coverage_plateau` records the remaining frame count
     when the search stopped. The search summary sets `complete: false`, and the
-    report verdict is `INCONCLUSIVE -- state search stopped on coverage_plateau`.
+    report verdict is `INCONCLUSIVE — state search stopped on coverage_plateau`
+    (for a merged sharded search via `tardigrade merge-state-search`; an
+    unsharded run emits `FAIL — campaign result coverage is incomplete (stopped_reason=coverage_plateau; raise fault_sweep.phase2_fault.state_search.max_boots_without_new_coverage)`).
 
 ##### How `best_first` ordering works
 
@@ -5326,14 +5328,21 @@ The fuzzer generates a mix of fully valid states, single-field boundary violatio
 
 ### Verdicts
 
-The top-level verdict begins with `PASS`, `FAIL`, or `INCONCLUSIVE`. CI must
-treat only `PASS` as passing.
+Every top-level `verdict` string uses ` — ` (U+2014 em dash flanked by single spaces) between its prefix and reason, and begins with one of four prefixes (`PASS`, `FAIL`, `INCONCLUSIVE`, or `ERROR`). CI must treat only `PASS` as passing.
 
-- **PASS + `should_find_issues: false`**: No issue points: no bricks, no wrong-image boots, no previous-image boots that the profile does not allow, no invariant violations.
-- **PASS + `should_find_issues: true`**: Issues were found (expected for known-vulnerable code).
-- **PASS + `mode: exploratory`**: The campaign completed; zero findings are allowed because this is a hunt rather than a finding-required regression.
-- **FAIL**: Unexpected result — either issues found when none expected, or no issues found when expected.
-- **INCONCLUSIVE**: Required coverage, runtime, trace, or infrastructure evidence was unavailable or incomplete.
+| Prefix | Meaning |
+| --- | --- |
+| `PASS` | Profile expectation held: with `should_find_issues: false`, no issue points occurred; with `should_find_issues: true`, expected issues were found (or `allow_control_only_issues: true` matched the expected control outcome); with `mode: exploratory`, the hunt completed cleanly. |
+| `FAIL` | Unexpected result — issues found when none expected, no issues found when expected, policy gate failed (unclassified findings, complete state-search policy, chain-corpus policy/merge refusal), or incomplete single-profile runtime evidence (`campaign incomplete: ...`, `campaign executed no fault points`, `campaign result coverage is incomplete (stopped_reason=...)`, `control checks failed`). |
+| `INCONCLUSIVE` | Auxiliary, merged-shard, or preflight evidence was unavailable or incomplete (for example trigger discovery failed, geometry preflight mismatch, multi-component or state-fuzz/fuzz-crash/authorization-review incompleteness, or a merged state search stopped on a limit: `INCONCLUSIVE — state search stopped on <stopped_reason>`). |
+| `ERROR` | Clean control failed before fault dispatch (`ERROR — Clean control failed: ...`), runner failed before the first record (`ERROR — <runner error>`), or a saved report could not be read (`ERROR — failed to read report: ...`). |
+
+Structured status fields derived from `verdict` and campaign summaries:
+
+| Field | Values | Mapping |
+| --- | --- | --- |
+| `summary.verdict_status` | `pass`, `fail`, `error` | `pass` when `verdict` begins with `PASS`; `error` when `verdict` begins with `ERROR`, `INCONCLUSIVE`, or `INFRASTRUCTURE`, mentions infrastructure/runner/protocol errors, or the sweep recorded any `infrastructure_error_points` / `runner_error_points` / `protocol_error_points`; `fail` otherwise. (Incomplete runtime campaigns emit a `FAIL — ...` verdict paired with `summary.verdict_status: "error"` when infrastructure errors occurred.) |
+| `security_aggregate.status` | `CLEAN`, `FINDINGS`, `INCONCLUSIVE` | `FINDINGS` whenever `issue_points > 0` or `security_bypass_points > 0` (even if auxiliary scope diagnostics exist); otherwise `INCONCLUSIVE` when `inconclusive_reasons` is non-empty (for example unassessed whole-device ownership or incomplete coverage); otherwise `CLEAN`. When `expect.should_find_issues: true` and `expect.allow_control_only_issues: true` produces a `PASS` on a matching control outcome, `security_aggregate` stays consistent with `PASS` instead of reporting missing findings. |
 
 An unavailable calibration trace or `swap_progress` inference is reported as a
 coverage diagnostic. It makes `security_aggregate.status` `INCONCLUSIVE` only
@@ -5619,18 +5628,25 @@ says nothing about boots that were not observed or about physical hardware.
 
 ### Boot outcomes
 
-Each fault point produces one of:
+Each finalized result row sets `boot_outcome` to one of the canonical values in `scripts/report_enums.py` (`BOOT_OUTCOMES`):
 
 | Outcome               | Meaning                                                                             |
 | --------------------- | ----------------------------------------------------------------------------------- |
-| `success`             | Device booted to the correct slot and satisfied all configured checks               |
+| `success`             | Device booted to the correct slot and satisfied all configured boot criteria        |
 | `previous_image`      | The CPU ran inside the intact pre-update image excluded by the image expectation    |
 | `wrong_image`         | Device booted to the wrong slot or with mismatched image/content criteria           |
 | `memory_checks_unmet` | Device booted valid image content, but one or more `memory_checks` never all held before the budget ended |
+| `criteria_unmet`      | Rejudged report only: a re-evaluated `success_criteria` check (`marker_value`, `vtor_in_slot`, `pc_in_slot`) failed against recorded signals |
 | `no_boot`             | Device did not reach any valid vector table                                         |
 | `wrong_pc`            | PC ended up outside all known slots                                                 |
 | `hard_fault`          | Recovery fault evidence or an invalid reset vector was observed                     |
+| `bus_fault`           | Recovery triggered a BusFault exception                                             |
+| `misaligned_vtor`     | VTOR pointed to an unaligned vector table address                                   |
 | `timeout`             | An emulation, instruction, or wall-clock limit expired; evidence is incomplete      |
+| `infra_error`         | Runner, emulator, or protocol failure prevented a valid observation                 |
+| `skipped`             | Point was intentionally skipped without injecting a fault                           |
+
+`effective_outcome` (`EFFECTIVE_OUTCOMES` in `scripts/report_enums.py`) starts from the effective boot outcome (`initial_boot_outcome`, or a promoted final-cycle outcome on multi-boot rows), returns `checks_failed` when that boot outcome is `success` and invariant, semantic, metadata-delta, or effective-boot memory checks fail, and otherwise returns the effective boot outcome (or `unknown` / `inconclusive` if absent).
 
 `previous_image` requires a matching digest from the booted slot and a PC
 inside the verified image extent. The digest normally comes from `images.exec`.
@@ -5700,18 +5716,35 @@ differing ranges. For single-cut rows where a raw snapshot is captured,
 contradictory address/width data is an infrastructure error and cannot
 contribute valid campaign evidence.
 
-### Failure classes
+### Failure classes and row status fields
 
-Outcomes are grouped into classes:
+`fault_class` (`FAULT_CLASSES` in `scripts/report_enums.py`) classifies the **boot-level outcome** (and host-side disposition/security-policy categories). Because it describes the boot outcome rather than post-boot semantic/invariant checks, a boot that reaches `boot_outcome: success` and then fails a profile check keeps `fault_class: recoverable` while `effective_outcome` is `checks_failed` and `failure_category` is `invariant_violation`.
 
-| Class                 | Meaning                                                                         |
-| --------------------- | ------------------------------------------------------------------------------- |
-| `recoverable`         | Device booted successfully to the expected slot                                 |
-| `previous_image`      | Device booted the intact previous image outside the profile's allowed images    |
-| `wrong_image`         | Booted but with wrong firmware or content mismatch — state-correctness bug      |
-| `memory_checks_unmet` | Booted valid firmware content, but required runtime `memory_checks` never held  |
-| `silent_corruption`   | Booted successfully but invariant/assertion violated                            |
-| `unrecoverable`       | Device did not boot — brick                                                     |
+| Class | Meaning |
+| --- | --- |
+| `recoverable` | Boot reached the expected image/slot (`boot_outcome: success`; check `effective_outcome` for post-boot check failures) |
+| `previous_image` | Booted the intact previous image outside `success_criteria.allowed_images` |
+| `resilient_rollback` | Booted the previous image cleanly under an accepted rollback policy |
+| `wrong_image` | Booted with wrong slot/image or content mismatch |
+| `silent_corruption` | `wrong_image` boot whose `image_hash_match` is `"unknown"` at the expected slot |
+| `memory_checks_unmet` | Booted valid firmware content, but required runtime `memory_checks` never held |
+| `unrecoverable` | Device did not boot (`no_boot`, `hard_fault`, `wrong_pc`, `misaligned_vtor`, `criteria_unmet`) — brick |
+| `safe_dos` | Benign denial-of-service / BusFault / instruction-skip crash under the security severity model |
+| `incomplete` | Emulation or wall-clock timeout (`boot_outcome: timeout`) |
+| `infrastructure_error` | Runner, emulator, or protocol failure (`boot_outcome: infra_error`) |
+| `skipped` | Point was skipped without fault injection |
+| `writeback_buffer_loss` | Writeback cache loss classification |
+| `config_lost`, `config_crash` | NVS/configuration loss or crash |
+| `rollback_accepted`, `toctou_corruption` | Security-policy anti-rollback or TOCTOU violation |
+| `boot_count_exhausted`, `boot_count_suppressed`, `rollback_floor_decreased`, `metadata_delta_violation` | Metadata-delta policy violation |
+| `candidate`, `harness_artifact`, `self_healed`, `defense_in_depth`, `low_confidence` | Finding-validator disposition/stage classes |
+
+Per-row status and classification fields (`scripts/report_enums.py`):
+
+- `status` (`ROW_STATUSES`): `cut_and_judged` (fault injected and evaluated), `not_cut` (control or unfired fault), `infrastructure_failure` (runner/emulator error or unresolved timeout), `skipped` (intentionally skipped).
+- `failure_category` (`FAILURE_CATEGORIES`, omitted on passing/skipped rows): `fault_finding`, `invariant_violation` (for `effective_outcome: checks_failed`), `infra_error`, `initial_timeout`, `followup_timeout`, `recovery_skipped`, `recovery_skipped_point_budget`.
+- `operation_kind` (`OPERATION_KINDS`): `program`, `erase`, `control` (for clean controls), or `other` (for non-write/erase fault types such as `rs`, timed resets, or instruction skips).
+- `error_kind` (`ROW_ERROR_KINDS`, present on `infrastructure_failure` rows): specific failure code such as `runner_error`, `timeout`, `wall_timeout`, `followup_timeout`, `point_budget_timeout`, `sweep_deadline_exceeded`, `protocol_error`, `worker_oom_kill`, `invariant_evaluation_error`, etc.
 
 ### Report JSON structure
 
@@ -5738,10 +5771,13 @@ summary.runtime_sweep.recovery_coverage -- aggregated recovery code coverage rep
 recovery_coverage                       -- top-level recovery code coverage summary, per-function/per-line attribution, and uncovered basic blocks
 runtime_sweep_results[]                 -- per-point detail
   .fault_at                             -- which write or erase was faulted
-  .fault_type                           -- wire code ("w", "e", "b", "p2:...", etc.)
-  .operation_kind                       -- "program" or "erase" (carried on every per-point structure with fault_at)
-  .point_id                             -- point label used by the reports, such as "w[0]" or "e[0]"
-  .boot_outcome                         -- success/previous_image/wrong_image/no_boot/...
+  .fault_type                           -- wire code ("w", "e", "b", "rs", "p2:...", "control", etc.)
+  .operation_kind                       -- "program", "erase", "control", or "other"
+  .point_id                             -- point label used by reports: "clean control", "w[0]", "e[0]", "power_loss[0] → power_loss[1]", or "power_loss[6] → power_loss[2] (state <sha256>, generation 2)"
+  .status                               -- "cut_and_judged", "not_cut", "infrastructure_failure", or "skipped"
+  .failure_category                     -- (omitted on passing/skipped rows) "fault_finding", "invariant_violation", "infra_error", "initial_timeout", "followup_timeout", "recovery_skipped", or "recovery_skipped_point_budget"
+  .error_kind                           -- (infrastructure_failure rows) machine-readable error code (e.g. "runner_error", "sweep_deadline_exceeded", "timeout", "worker_oom_kill")
+  .boot_outcome                         -- canonical boot outcome (see Boot outcomes table)
   .effective_outcome                    -- (string, always present on finalized rows) final per-row verdict outcome; "checks_failed" when the effective boot outcome (the final boot on promoted multi-boot rows, or cycle 0 otherwise) is "success" and checks for that boot/row fail, otherwise the effective boot outcome
   .effective_failed_checks              -- (list[{kind: string, name: string}], present when effective checks fail) failed invariant, semantic assertion, semantic observation, metadata delta, or effective-boot memory checks; omitted when all effective checks pass
   .failed_checks_detail                 -- (list[{check: string, finding_code: string | null, kind: string, cycle?: int}], present when checks fail) deduplicated per-check failure records pairing check names with finding codes (or null); multi-boot rows tag memory check failures with their integer cycle index (retaining earlier cycles such as cycle 0 after a follow-up recovery); omitted when all checks pass
