@@ -200,7 +200,10 @@ find a change in a repeated point verdict.
 | `--build` | required string | — | `value` | shell command exporting build outputs to $BISECT_OUT |
 | `--trial` | path | `<checkout>/scripts/record_recovery_trial.py` | `input_path` | point test executable (default: built-in profile point runner) |
 | `--profile` | required path | — | `input_path` | profile YAML path |
-| `--point` | required string | — | `value` | one write or erase, e.g. w0, or an ordered tuple, e.g. w0,e1 |
+| `--point` | string | — | `value` | one raw write or erase index, e.g. w0, or an ordered tuple, e.g. w0,e1 (optional when --keys is given) |
+| `--keys` | string | — | `value` | chain key JSON/YAML (inline or file path) resolving the target cut by function, call chain, and target across revisions |
+| `--torn-word-mode` | string | — | `value` | pin a torn-word mode (or comma-separated per-cut modes) on the selected point |
+| `--report` | path | — | `input_path` | campaign audit report JSON used to copy the recorded torn-word mode and cut identity of --point |
 | `--repeat` | int | `3` | `count` | repeated trials per revision (default: 3) |
 | `--timeout` | float | `300.0` | `count` | seconds per build or trial (default: 300) |
 | `--state-dir` | required path | — | `output_path` | persistent session and report directory |
@@ -490,6 +493,8 @@ Boolean variables accept `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`
 | `REPRO_CONTAINER_PREFIX` | `string` | `tardigrade-repro` | `export-repro` | Docker container name prefix for exported reproducer bundle runs. |
 | `BISECT_OUT` | `path` | `unset` | `bisect` | Output path handed to a verdict-bisect trial command by tardigrade bisect. |
 | `BISECT_RESULT` | `path` | `unset` | `bisect` | Result JSON path handed to a verdict-bisect trial script (record_recovery_trial.py). |
+| `BISECT_TORN_WORD_MODE` | `string` | `unset` | `bisect` | Optional torn-word mode (or comma-separated per-cut modes) pinned by tardigrade bisect for record_recovery_trial.py. |
+| `BISECT_POINT_KEYS` | `string` | `unset` | `bisect` | Optional JSON list of chain keys handed to record_recovery_trial.py by tardigrade bisect --keys. |
 
 ### Internal hand-off and helper variables
 

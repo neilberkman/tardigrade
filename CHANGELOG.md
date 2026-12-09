@@ -13,6 +13,13 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `tardigrade bisect` (`tardigrade/verdict_bisect.py` and
+  `scripts/record_recovery_trial.py`) now accepts `--torn-word-mode`,
+  `--report`, and `--keys` (`BISECT_TORN_WORD_MODE`, `BISECT_POINT_KEYS`) to
+  pin recorded torn-word modes into trial override maps, resolve a target cut
+  by chain key across revisions whose earlier write counts changed, and emit
+  `point_moved` / `point_moved_commits` / `warnings` when a key resolves to a
+  shifted index or a raw index lands on a different cut identity.
 - Per-boot emulation rate and wall-to-emulated ratio fields
   (`executed_instructions`, `emulated_s`, `emulation_host_s`,
   `instructions_per_host_s`, and `host_to_emulated_ratio`) on
@@ -1294,6 +1301,15 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Clarified `fault_sweep.reset_mode` in `docs/writing-profiles.md` and
+  `scripts/profile_schema.py` (both `warm` and `cold` run `machine Reset` and
+  clear `volatile_regions` without recreating peripherals; `cold` also saves
+  and restores NVM around the reset) and fixed `prepare_cold_reset` reading
+  `slow` flash backends via `.Nvm`.
+- Clarified in `docs/how-it-works.md` and `docs/writing-profiles.md` that
+  multi-mode `torn_word` / `mram_torn_word` lists assign modes by interleaved
+  weight across each concrete plan (with SplitMix64 fallback only for
+  standalone single-point replay).
 - `CustomMemoryFaultTracker` now captures multi-unit program fault snapshots
   after all units in the write have been resolved, so trailing units reverted
   to their pre-write bytes after an earlier unit cut are not recorded with

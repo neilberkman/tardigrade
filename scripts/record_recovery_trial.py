@@ -3,6 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Built-in explicit-point trial runner for verdict bisection."""
 
+import base64
+import csv
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +15,7 @@ import sys
 
 import yaml
 
+from chain_keys import TraceKeys, cut_keys
 from fault_classification import (
     result_has_issues,
     result_is_infrastructure_error,
@@ -257,18 +261,258 @@ def _observation_matches_point(row, cuts):
     )
 
 
-def measure(profile_path, point, *, torn_word_mode=None):
-    cuts = _parse_point(point)
+def _parse_point_keys(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        keys = raw
+    elif isinstance(raw, dict):
+        keys = [raw]
+    else:
+        text = str(raw).strip()
+        if not text:
+            return None
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            keys = [parsed]
+        elif isinstance(parsed, list):
+            keys = parsed
+        else:
+            raise ValueError("BISECT_POINT_KEYS must be a JSON cut key or list of cut keys")
+    if len(keys) != 1 or not isinstance(keys[0], dict):
+        raise ValueError("built-in bisect trial supports a single cut key")
+    return keys
+
+
+def _profile_flash_base_and_ranges(config):
+    memory = config.get("memory") if isinstance(config.get("memory"), dict) else {}
+    slots = memory.get("slots") if isinstance(memory.get("slots"), dict) else {}
+    ranges = []
+    min_base = None
+    for name, spec in slots.items():
+        if not isinstance(spec, dict) or spec.get("base") is None or spec.get("size") is None:
+            continue
+        start = int(spec["base"])
+        size = int(spec["size"])
+        if size > 0:
+            ranges.append((str(name), start, start + size))
+            if min_base is None or start < min_base:
+                min_base = start
+    if memory.get("flash_base") is not None:
+        flash_base = int(memory["flash_base"])
+    elif min_base is not None:
+        flash_base = min_base
+    else:
+        flash_base = 0
+    return flash_base, ranges
+
+
+def _load_call_context_map(raw_b64):
+    if not raw_b64:
+        return {}
+    text = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
+    result = {}
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#") or ":" not in line:
+            continue
+        idx_part, ctx_part = line.split(":", 1)
+        try:
+            result[int(idx_part.strip(), 0)] = ctx_part.strip()
+        except ValueError:
+            continue
+    return result
+
+
+def _load_operations_from_calibration_cache(cache_path, kind):
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    if kind == "erase":
+        csv_b64 = payload.get("erase_trace_file_b64")
+        ctx_b64 = payload.get("erase_trace_call_context_file_b64")
+    else:
+        csv_b64 = payload.get("trace_file_b64")
+        ctx_b64 = payload.get("trace_call_context_file_b64")
+    if not csv_b64:
+        return []
+    contexts = _load_call_context_map(ctx_b64)
+    text = base64.b64decode(csv_b64).decode("utf-8")
+    reader = csv.DictReader(io.StringIO(text))
+    operations = []
+    for row in reader:
+        raw_idx = row.get("index") or row.get("write_index") or row.get("erase_index")
+        raw_off = row.get("offset")
+        if raw_idx is None or raw_off is None:
+            continue
+        idx = int(str(raw_idx).strip(), 0)
+        offset = int(str(raw_off).strip(), 0)
+        pc_raw = (row.get("pc") or "").strip()
+        operations.append({
+            "kind": kind,
+            "operation_index": idx,
+            "offset": offset,
+            "pc": int(pc_raw, 0) if pc_raw else None,
+            "call_context": contexts.get(idx),
+        })
+    return operations
+
+
+def _resolve_operation_frames(operations, elf_path):
+    if all(isinstance(op.get("frames"), list) for op in operations) and operations:
+        return [list(op["frames"]) for op in operations]
+    if all(op.get("function") for op in operations) and operations:
+        return [
+            [str(op["function"]), *(str(f) for f in (op.get("call_chain") or ()))]
+            for op in operations
+        ]
+    from chain_corpus_symbols import OperationNames
+
+    resolver = OperationNames(Path(elf_path))
+    return [list(resolver.resolve(op.get("pc"), op.get("call_context"))) for op in operations]
+
+
+def _resolve_single_cut_key(config, key, scratch):
+    kind = "erase" if str(key.get("kind") or "") == "erase" else "write"
+    cal_config = json.loads(json.dumps(config))
+    cal_fs = dict(cal_config.get("fault_sweep") or {})
+    cal_config["fault_sweep"] = cal_fs
+    cal_fs["mode"] = "runtime"
+    cal_fs["evaluation_mode"] = "execute"
+    cal_fs.pop("phase2_fault", None)
+    cal_fs["fault_types"] = ["interrupted_erase" if kind == "erase" else "power_loss"]
+    if kind == "erase":
+        cal_fs["include_erase_fault_points"] = True
+
+    cal_profile = scratch / "calibrate-profile.yaml"
+    cal_report = scratch / "calibrate-audit.json"
+    cal_cache = scratch / "calibration-cache.json"
+    cal_profile.write_text(yaml.safe_dump(cal_config))
+    subprocess.run([
+        sys.executable, str(ROOT / "scripts/audit_bootloader.py"),
+        "--profile", str(cal_profile),
+        "--output", str(cal_report),
+        "--reuse-calibration", str(cal_cache),
+        "--renode-test", os.environ.get("RENODE_TEST", "renode-test"),
+        "--workers", "1",
+        "--fault-start", str(MAX_PROFILE_FAULT_POINTS),
+        "--fault-end", str(MAX_PROFILE_FAULT_POINTS),
+        "--no-assert-verdict",
+    ], check=True)
+
+    cal_data = json.loads(cal_report.read_text()) if cal_report.is_file() else {}
+    operations = cal_data.get("calibration_operations")
+    if not isinstance(operations, list):
+        if cal_cache.is_file():
+            operations = _load_operations_from_calibration_cache(cal_cache, kind)
+        else:
+            operations = []
+    if not operations:
+        raise ValueError(f"calibration produced no {kind} operations to resolve point key")
+
+    flash_base, ranges = _profile_flash_base_and_ranges(config)
+    elf_path = (config.get("bootloader") or {}).get("elf")
+    frames = _resolve_operation_frames(operations, elf_path)
+    driver_functions = tuple(
+        ((config.get("fault_sweep") or {}).get("phase2_fault") or {})
+        .get("state_search", {})
+        .get("corpus", {})
+        .get("driver_functions")
+        or ()
+    )
+    trace_keys = TraceKeys(cut_keys(operations, frames, flash_base, ranges, driver_functions))
+    resolution = trace_keys.resolve(key)
+    if resolution.get("status") not in ("exact", "approximate") or not isinstance(
+        resolution.get("observed"), dict
+    ):
+        raise ValueError(
+            f"point key not found in revision: {resolution.get('reason') or 'unresolved'}"
+        )
+    observed = resolution["observed"]
+    op_code = "e" if observed.get("kind") == "erase" else "w"
+    resolved_index = int(observed["index_hint"])
+    return (
+        op_code,
+        resolved_index,
+        resolution["status"],
+        observed,
+        cal_cache if cal_cache.is_file() else None,
+    )
+
+
+def _extract_cut_identity(row, elf_path=None):
+    if not isinstance(row, dict):
+        return None
+    mfe = row.get("mram_fault_evidence") if isinstance(row.get("mram_fault_evidence"), dict) else {}
+    sigs = row.get("signals") if isinstance(row.get("signals"), dict) else {}
+    identity = {}
+    addr = row.get("fault_address") or mfe.get("fault_address")
+    if addr is not None:
+        identity["fault_address"] = str(addr)
+    pc = row.get("fault_pc") or mfe.get("fault_pc")
+    if pc is not None:
+        identity["fault_pc"] = str(pc)
+    ctx = row.get("fault_call_context") or mfe.get("fault_call_context") or sigs.get("fault_call_context")
+    if ctx is not None:
+        identity["fault_call_context"] = str(ctx)
+    if row.get("function"):
+        identity["function"] = str(row["function"])
+    if isinstance(row.get("call_chain"), list):
+        identity["call_chain"] = [str(f) for f in row["call_chain"]]
+    if "function" not in identity and pc is not None and elf_path:
+        try:
+            from chain_corpus_symbols import OperationNames
+
+            names = list(OperationNames(Path(elf_path)).resolve(int(str(pc), 0), ctx))
+            if names:
+                identity["function"] = names[0]
+                identity["call_chain"] = names[1:]
+        except Exception:
+            pass
+    return identity or None
+
+
+def measure(profile_path, point, *, torn_word_mode=None, point_keys=None):
+    effective_keys = _parse_point_keys(
+        point_keys if point_keys is not None else os.environ.get("BISECT_POINT_KEYS")
+    )
+    config = load_profile_raw(profile_path)
+    _bind_artifacts(config, profile_path)
+    scratch = Path(os.environ["BISECT_RESULT"]).parent
+
+    resolved_point = None
+    recorded_point = None
+    key_resolution = None
+    point_moved = False
+    point_moved_reason = None
+    cal_cache_path = None
+    observed_key = None
+
+    if effective_keys is not None:
+        key = effective_keys[0]
+        rec_idx = key.get("index_hint")
+        rec_op = "e" if str(key.get("kind") or "") == "erase" else "w"
+        if isinstance(rec_idx, int) and not isinstance(rec_idx, bool) and rec_idx >= 0:
+            recorded_point = f"{rec_op}{rec_idx}"
+        elif isinstance(point, str) and POINT_RE.fullmatch(point):
+            recorded_point = point
+        op_code, resolved_index, key_resolution, observed_key, cal_cache_path = (
+            _resolve_single_cut_key(config, key, scratch)
+        )
+        cuts = [(op_code, resolved_index)]
+        resolved_point = f"{op_code}{resolved_index}"
+        if recorded_point is not None and resolved_point != recorded_point:
+            point_moved = True
+            point_moved_reason = f"resolved to {resolved_point} instead of {recorded_point}"
+    else:
+        cuts = _parse_point(point)
+
     effective_torn_word_mode = (
         torn_word_mode if torn_word_mode is not None else os.environ.get("BISECT_TORN_WORD_MODE")
     )
     pinned_modes = _parse_torn_word_modes(effective_torn_word_mode, len(cuts))
-    config = load_profile_raw(profile_path)
-    _bind_artifacts(config, profile_path)
     slice_args = _configure_point_sweep(config, cuts, torn_word_mode=effective_torn_word_mode)
+    if cal_cache_path is not None:
+        slice_args = [*slice_args, "--reuse-calibration", str(cal_cache_path)]
     # Keep generated inputs outside the copied build, even if an exported
     # artifact happens to have the same name.
-    scratch = Path(os.environ["BISECT_RESULT"]).parent
     profile = scratch / "record-profile.yaml"
     report = scratch / "audit.json"
     profile.write_text(yaml.safe_dump(config))
@@ -303,7 +547,27 @@ def measure(profile_path, point, *, torn_word_mode=None):
     if not row.get("boot_outcome"):
         raise ValueError("missing recovery outcome")
     expected_outcome = str((config.get("expect") or {}).get("control_outcome") or "success")
-    return {"verdict": "fail" if result_has_issues(row, expected_outcome) else "pass", "reason": row["boot_outcome"]}
+    result = {
+        "verdict": "fail" if result_has_issues(row, expected_outcome) else "pass",
+        "reason": row["boot_outcome"],
+    }
+    if resolved_point is not None:
+        result["resolved_point"] = resolved_point
+    if recorded_point is not None:
+        result["recorded_point"] = recorded_point
+    if key_resolution is not None:
+        result["key_resolution"] = key_resolution
+    if point_moved:
+        result["point_moved"] = True
+        result["point_moved_reason"] = point_moved_reason
+    cut_identity = _extract_cut_identity(row, elf_path=(config.get("bootloader") or {}).get("elf"))
+    if observed_key is not None:
+        cut_identity = dict(cut_identity or {})
+        cut_identity.setdefault("function", observed_key.get("function"))
+        cut_identity.setdefault("call_chain", list(observed_key.get("call_chain") or ()))
+    if cut_identity:
+        result["cut_identity"] = cut_identity
+    return result
 
 
 if __name__ == "__main__":

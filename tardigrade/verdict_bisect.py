@@ -35,7 +35,10 @@ def add_arguments(parser):
     parser.add_argument("--trial", type=Path, default=RECORD_TRIAL,
                         help="point test executable (default: built-in profile point runner)")
     parser.add_argument("--profile", type=Path, required=True, help="profile YAML path")
-    parser.add_argument("--point", required=True, help="one write or erase, e.g. w0, or an ordered tuple, e.g. w0,e1")
+    parser.add_argument("--point", default=None,
+                        help="one raw write or erase index, e.g. w0, or an ordered tuple, e.g. w0,e1 (optional when --keys is given)")
+    parser.add_argument("--keys", default=None,
+                        help="chain key JSON/YAML (inline or file path) resolving the target cut by function, call chain, and target across revisions")
     parser.add_argument("--torn-word-mode", default=None,
                         help="pin a torn-word mode (or comma-separated per-cut modes) on the selected point")
     parser.add_argument("--report", type=Path, default=None,
@@ -193,7 +196,69 @@ def _row_matches_point(row, cuts):
     )
 
 
-def _extract_report_torn_word_mode(report_path, point):
+def _load_bisect_keys(raw_keys):
+    scripts_dir = str(RUNTIME / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import yaml
+    from chain_corpus import ChainCorpusError, _validate_key, load_keys_spec
+
+    try:
+        keys = load_keys_spec(raw_keys)
+    except ChainCorpusError:
+        # Also accept a single inline key mapping {"kind": ...} for convenience.
+        try:
+            parsed = yaml.safe_load(str(raw_keys))
+        except Exception as exc:
+            raise ValueError(f"invalid --keys specification: {exc}") from exc
+        if isinstance(parsed, dict) and "kind" in parsed:
+            try:
+                keys = [_validate_key(parsed, "keys[0]", require_index_hint=False)]
+            except ChainCorpusError as exc:
+                raise ValueError(str(exc)) from exc
+        else:
+            raise ValueError(
+                "--keys must be a file path or YAML/JSON cut key (or non-empty list of cut keys)"
+            )
+    if not keys or len(keys) > 8:
+        raise ValueError("--keys expects 1 to 8 cut keys")
+    return keys
+
+
+def _default_point_for_keys(keys):
+    tokens = []
+    for key in keys:
+        idx = key.get("index_hint")
+        if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0:
+            return "key"
+        op = "e" if str(key.get("kind") or "") == "erase" else "w"
+        tokens.append(f"{op}{idx}")
+    return ",".join(tokens)
+
+
+def _extract_row_cut_identity(row):
+    if not isinstance(row, dict):
+        return None
+    mfe = row.get("mram_fault_evidence") if isinstance(row.get("mram_fault_evidence"), dict) else {}
+    sigs = row.get("signals") if isinstance(row.get("signals"), dict) else {}
+    identity = {}
+    addr = row.get("fault_address") or mfe.get("fault_address")
+    if addr is not None:
+        identity["fault_address"] = str(addr)
+    pc = row.get("fault_pc") or mfe.get("fault_pc")
+    if pc is not None:
+        identity["fault_pc"] = str(pc)
+    ctx = row.get("fault_call_context") or mfe.get("fault_call_context") or sigs.get("fault_call_context")
+    if ctx is not None:
+        identity["fault_call_context"] = str(ctx)
+    if row.get("function"):
+        identity["function"] = str(row["function"])
+    if isinstance(row.get("call_chain"), list):
+        identity["call_chain"] = [str(f) for f in row["call_chain"]]
+    return identity or None
+
+
+def _extract_report_point_metadata(report_path, point):
     cuts = [(tok[0], int(tok[1:])) for tok in point.split(",")]
     data = read_json(report_path)
     rows = data.get("runtime_sweep_results")
@@ -203,31 +268,137 @@ def _extract_report_torn_word_mode(report_path, point):
     if not matches:
         raise ValueError(f"--report {report_path} contains no row matching point {point}")
     row = matches[0]
+    mode = None
     if len(cuts) == 1:
         sigs = row.get("signals") if isinstance(row.get("signals"), dict) else {}
-        mode = (
+        raw_mode = (
             row.get("mram_torn_word")
             or row.get("torn_word")
             or sigs.get("mram_torn_word_mode")
             or sigs.get("torn_word_mode")
         )
-        return str(mode).strip().lower() if mode else None
-    if len(cuts) == 2:
+        mode = str(raw_mode).strip().lower() if raw_mode else None
+    elif len(cuts) == 2:
         p2 = row.get("phase2_fault") or {}
         m1 = p2.get("p1_mram_torn_word") or p2.get("p1_torn_word")
         m2 = p2.get("p2_mram_torn_word") or p2.get("p2_torn_word")
         if m1 and m2:
-            return f"{str(m1).strip().lower()},{str(m2).strip().lower()}"
+            mode = f"{str(m1).strip().lower()},{str(m2).strip().lower()}"
+    else:
+        chain_cuts = (row.get("phase2_fault_chain") or {}).get("cuts") or []
+        modes = [
+            str(c.get("mram_torn_word") or c.get("torn_word")).strip().lower()
+            for c in chain_cuts
+            if isinstance(c, dict) and (c.get("mram_torn_word") or c.get("torn_word"))
+        ]
+        if len(modes) == len(cuts):
+            mode = ",".join(modes)
+    return mode, _extract_row_cut_identity(row)
+
+
+def _cut_identities_differ(reference, observed):
+    if not isinstance(reference, dict) or not isinstance(observed, dict):
         return None
-    chain_cuts = (row.get("phase2_fault_chain") or {}).get("cuts") or []
-    modes = [
-        str(c.get("mram_torn_word") or c.get("torn_word")).strip().lower()
-        for c in chain_cuts
-        if isinstance(c, dict) and (c.get("mram_torn_word") or c.get("torn_word"))
-    ]
-    if len(modes) == len(cuts):
-        return ",".join(modes)
-    return None
+    reasons = []
+    if (
+        reference.get("fault_address") is not None
+        and observed.get("fault_address") is not None
+        and str(reference["fault_address"]).lower() != str(observed["fault_address"]).lower()
+    ):
+        reasons.append(
+            f"fault_address changed from {reference['fault_address']} to {observed['fault_address']}"
+        )
+    if (
+        reference.get("function") is not None
+        and observed.get("function") is not None
+        and str(reference["function"]) != str(observed["function"])
+    ):
+        reasons.append(
+            f"function changed from {reference['function']} to {observed['function']}"
+        )
+    if (
+        isinstance(reference.get("call_chain"), list)
+        and isinstance(observed.get("call_chain"), list)
+        and reference["call_chain"] != observed["call_chain"]
+    ):
+        reasons.append(
+            f"call_chain changed from {reference['call_chain']} to {observed['call_chain']}"
+        )
+    if (
+        not reasons
+        and reference.get("fault_call_context") is not None
+        and observed.get("fault_call_context") is not None
+        and str(reference["fault_call_context"]) != str(observed["fault_call_context"])
+    ):
+        reasons.append("fault_call_context changed")
+    if (
+        not reasons
+        and reference.get("function") is None
+        and reference.get("fault_call_context") is None
+        and reference.get("fault_pc") is not None
+        and observed.get("fault_pc") is not None
+        and str(reference["fault_pc"]).lower() != str(observed["fault_pc"]).lower()
+    ):
+        reasons.append(
+            f"fault_pc changed from {reference['fault_pc']} to {observed['fault_pc']}"
+        )
+    return "; ".join(reasons) if reasons else None
+
+
+def _annotate_moved_points(report):
+    config = report.get("config") or {}
+    steps = report.get("steps") or []
+    is_key_based = bool(config.get("keys"))
+    reference_identity = config.get("recorded_cut_identity")
+    if not is_key_based and reference_identity is None:
+        for row in steps:
+            if isinstance(row.get("cut_identity"), dict):
+                reference_identity = row["cut_identity"]
+                break
+    reference_point = config.get("point") if config.get("point") != "key" else None
+    if is_key_based and reference_point is None:
+        for row in steps:
+            if row.get("resolved_point"):
+                reference_point = row["resolved_point"]
+                break
+
+    moved_commits = []
+    warnings = []
+    for row in steps:
+        moved = bool(row.get("point_moved"))
+        reason = row.get("point_moved_reason")
+        if is_key_based:
+            rp = row.get("resolved_point")
+            if rp and reference_point and rp != reference_point:
+                moved = True
+                if not reason:
+                    reason = f"resolved to {rp} instead of {reference_point}"
+        elif reference_identity is not None and isinstance(row.get("cut_identity"), dict):
+            diff = _cut_identities_differ(reference_identity, row["cut_identity"])
+            if diff:
+                moved = True
+                reason = diff
+        if moved:
+            row["point_moved"] = True
+            if reason:
+                row["point_moved_reason"] = reason
+            entry = {
+                "commit": row["commit"],
+                "resolved_point": row.get("resolved_point") or config.get("point"),
+                "reason": reason or "point moved across revisions",
+            }
+            moved_commits.append(entry)
+            warnings.append(
+                f"point_moved at {row['commit'][:12]}: {entry['reason']}"
+            )
+    if moved_commits:
+        report["point_moved"] = True
+        report["point_moved_commits"] = moved_commits
+        report["warnings"] = warnings
+    else:
+        report.pop("point_moved", None)
+        report.pop("point_moved_commits", None)
+        report.pop("warnings", None)
 
 
 def trial(config, artifacts, logs, number):
@@ -242,12 +413,15 @@ def trial(config, artifacts, logs, number):
         trial_env = {**os.environ, "BISECT_RESULT": str(result)}
         if config.get("torn_word_mode"):
             trial_env["BISECT_TORN_WORD_MODE"] = str(config["torn_word_mode"])
+        if config.get("keys"):
+            trial_env["BISECT_POINT_KEYS"] = json.dumps(config["keys"], sort_keys=True)
         run = execute(
             command + [config["profile"], config["point"]], cwd,
             trial_env, config["timeout"], logs / f"trial-{number}.log",
         )
         verdict = "skip"
         reason = run["error"]
+        extra = {}
         if run["exit_code"] == 0:
             try:
                 record = read_json(result)
@@ -255,11 +429,21 @@ def trial(config, artifacts, logs, number):
                     raise ValueError("expected a pass, fail or skip verdict")
                 verdict = record["verdict"]
                 reason = record.get("reason") or ("trial skipped" if verdict == "skip" else None)
+                for field in (
+                    "resolved_point",
+                    "recorded_point",
+                    "key_resolution",
+                    "point_moved",
+                    "point_moved_reason",
+                    "cut_identity",
+                ):
+                    if field in record and record[field] is not None:
+                        extra[field] = record[field]
             except (ValueError, OSError) as exc:
                 reason = f"invalid trial result: {exc}"
         elif reason is None:
             reason = f"trial exited {run['exit_code']}"
-        return {**run, "verdict": verdict, "reason": reason}
+        return {**run, "verdict": verdict, "reason": reason, **extra}
 
 
 def verify_inputs(config):
@@ -295,12 +479,27 @@ def step(state, commit):
                 save_json(report_path, report)
             runs = row["runs"]
             skipped = next((run for run in runs if run["verdict"] == "skip"), None)
+            resolved_points = {run["resolved_point"] for run in runs if run.get("resolved_point")}
             if skipped:
                 row.update(verdict="skip", reason=skipped["reason"])
             elif len({run["verdict"] for run in runs}) != 1:
                 row.update(verdict="skip", reason="trial verdicts disagree")
+            elif len(resolved_points) > 1:
+                row.update(verdict="skip", reason="resolved point disagreed across trials")
             else:
                 row.update(verdict=runs[0]["verdict"], reason=None)
+                if resolved_points:
+                    row["resolved_point"] = next(iter(resolved_points))
+                if runs[0].get("key_resolution"):
+                    row["key_resolution"] = runs[0]["key_resolution"]
+                if isinstance(runs[0].get("cut_identity"), dict):
+                    row["cut_identity"] = runs[0]["cut_identity"]
+                if any(run.get("point_moved") is True for run in runs):
+                    row["point_moved"] = True
+                    moved_run = next(run for run in runs if run.get("point_moved") is True)
+                    if moved_run.get("point_moved_reason"):
+                        row["point_moved_reason"] = moved_run["point_moved_reason"]
+        _annotate_moved_points(report)
         save_json(report_path, report)
     return row["verdict"]
 
@@ -318,8 +517,16 @@ def configuration(args, state):
         raise ValueError("--timeout must be positive")
     if args.repeat < 1:
         raise ValueError("--repeat must be positive")
-    if not re.fullmatch(r"[we](?:0|[1-9][0-9]*)(?:,[we](?:0|[1-9][0-9]*)){0,7}", args.point):
-        raise ValueError("--point requires 1 to 8 explicit write/erase indices, such as w0, w3,w6 or w1,e2,w0")
+    keys_arg = getattr(args, "keys", None)
+    parsed_keys = _load_bisect_keys(keys_arg) if keys_arg else None
+    raw_point = args.point
+    if raw_point is None and parsed_keys is None:
+        raise ValueError("specify --point (raw write/erase index) or --keys (chain key)")
+    if raw_point is not None:
+        if not re.fullmatch(r"[we](?:0|[1-9][0-9]*)(?:,[we](?:0|[1-9][0-9]*)){0,7}", raw_point):
+            raise ValueError("--point requires 1 to 8 explicit write/erase indices, such as w0, w3,w6 or w1,e2,w0")
+    else:
+        raw_point = _default_point_for_keys(parsed_keys)
     source = args.repo.resolve()
     bare = git(source, "rev-parse", "--is-bare-repository").stdout.strip() == "true"
     location = "--absolute-git-dir" if bare else "--show-toplevel"
@@ -330,18 +537,26 @@ def configuration(args, state):
     trial_path = args.trial.resolve(strict=True)
     if not trial_path.is_file() or (trial_path != RECORD_TRIAL and not os.access(trial_path, os.X_OK)):
         raise ValueError("--trial must name an executable file")
+    if parsed_keys is not None and trial_path == RECORD_TRIAL and len(parsed_keys) != 1:
+        raise ValueError("built-in bisect trial supports single-cut --keys; use a custom --trial for multi-cut keys")
     profile = args.profile.resolve(strict=True)
-    config = dict(repo=str(repo), build=args.build, point=args.point, find=args.find,
+    config = dict(repo=str(repo), build=args.build, point=raw_point, find=args.find,
                   profile=str(profile), profile_sha256=digest(profile.read_bytes()),
                   trial=str(trial_path), trial_sha256=digest(trial_path.read_bytes()),
                   repeat=args.repeat, timeout=args.timeout, cache=str(cache))
+    if parsed_keys is not None:
+        config["keys"] = parsed_keys
     torn_word_mode = getattr(args, "torn_word_mode", None)
     report_path = getattr(args, "report", None)
     if report_path is not None:
+        if raw_point == "key":
+            raise ValueError("--report requires --point or a key with index_hint to locate the recorded row")
         resolved_report = report_path.resolve(strict=True)
-        extracted_mode = _extract_report_torn_word_mode(resolved_report, args.point)
+        extracted_mode, recorded_identity = _extract_report_point_metadata(resolved_report, raw_point)
         if not torn_word_mode and extracted_mode:
             torn_word_mode = extracted_mode
+        if recorded_identity:
+            config["recorded_cut_identity"] = recorded_identity
     if torn_word_mode:
         config["torn_word_mode"] = str(torn_word_mode).strip().lower()
     for term in ("good", "bad"):
@@ -420,6 +635,7 @@ def run_session(args):
             outcome = search(state, config, old, new, old_verdict, session_lock)
             report = read_json(path)
             report.update(outcome)
+            _annotate_moved_points(report)
             save_json(path, report)
     print(report.get("first_changed_commit", report["status"]), path)
     return 0 if report["status"] == "found" else 2
