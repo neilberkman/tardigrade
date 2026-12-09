@@ -287,6 +287,8 @@ def _not_run_infrastructure_reason(row):
     error_kind = str(row.get("error_kind") or "").strip()
     if error_kind == "sweep_deadline_exceeded":
         return "sweep_deadline_exceeded"
+    signals = row.get("signals")
+    has_exec_signals = isinstance(signals, dict) and bool(signals)
     if (
         row.get("fault_injected") is False
         and (
@@ -295,7 +297,7 @@ def _not_run_infrastructure_reason(row):
             or str(row.get("boot_outcome") or "").strip().lower()
             in ("infra_error", "timeout")
         )
-        and not isinstance(row.get("signals"), dict)
+        and not has_exec_signals
     ):
         return error_kind or str(row.get("boot_outcome") or "infra_error").strip()
     return None
@@ -317,6 +319,7 @@ def evaluate_replay_cross_check_summary(results, cross_check_plan=None):
         if isinstance(row, dict) and not row.get("is_control")
     ]
     replayed_cuts = 0
+    cross_check_results_present = False
     observed_by_key = {}
     checked_total = 0
     matched_total = 0
@@ -343,6 +346,7 @@ def evaluate_replay_cross_check_summary(results, cross_check_plan=None):
 
         check = row.get("trace_replay_cross_check")
         if isinstance(check, dict):
+            cross_check_results_present = True
             cut = check.get("cut") if isinstance(check.get("cut"), dict) else {}
             check_kind = _normalize_cut_kind(cut.get("kind")) or row_kind
             if check_kind not in ("program", "erase"):
@@ -436,7 +440,11 @@ def evaluate_replay_cross_check_summary(results, cross_check_plan=None):
         )
     )
 
-    if replayed_cuts == 0 and checked_total == 0 and not has_not_run_selected:
+    if (
+        replayed_cuts == 0
+        and not cross_check_results_present
+        and not has_not_run_selected
+    ):
         return {
             "applicable": False,
             "status": "not_applicable",
@@ -459,7 +467,7 @@ def evaluate_replay_cross_check_summary(results, cross_check_plan=None):
 
     if isinstance(cross_check_plan, dict):
         selected_count = len(selected_pairs)
-        if replayed_cuts > 0 or has_not_run_selected:
+        if replayed_cuts > 0 or cross_check_results_present or has_not_run_selected:
             if selected_count == 0:
                 status = "disabled"
             else:
