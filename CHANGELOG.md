@@ -460,6 +460,22 @@ or a `Changelog: none` line in the PR description or commit message).
   point missing-Renode errors at `docs/getting-started.md#install-renode`,
   which now documents the pinned Renode 1.17.1 URL, SHA-256, and venv
   installation.
+- Installed `tardigrade` subcommands (`audit`, `corpus`, `export-repro`,
+  `debug`, and `report --rejudge`) now share one project-root rule
+  (`--repo-root` if given, else project root inferred from `--profile`, else
+  the current working directory) and never write user state (such as new
+  `corpus.path` files or `--keep-run-artifacts`) inside `site-packages`,
+  while falling back to packaged read-only assets when resolving existing
+  built-in platforms/targets. `pyproject.toml` now bundles `LICENSE` and
+  `THIRD_PARTY_NOTICES.md` in `tardigrade.runtime` so installed
+  `tardigrade export-repro` includes them, and `working_base` corpus
+  refusals print once naming both the working corpus and delta path(s).
+- `tardigrade audit --help` now lists all forwarded `audit_bootloader.py`
+  options with descriptions, `--workers` help text accurately states
+  `(default: the profile's workers, else 1)`, `--keep-run-artifacts` has
+  help text, and `tardigrade audit --timeout` no longer sets
+  `OTA_RENODE_POINT_TIMEOUT_S` (leaving per-point timeouts decoupled from
+  the overall audit wall-clock timeout).
 - **Refusal — abbreviated CLI flags (`allow_abbrev=False`):** `tardigrade`
   (`tardigrade/cli.py`) and `scripts/audit_bootloader.py` disable `argparse`
   prefix abbreviation and refuse abbreviated flags cleanly instead of matching

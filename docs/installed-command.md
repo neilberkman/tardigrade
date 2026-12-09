@@ -89,7 +89,14 @@ timeout in seconds, `<= 0` to disable), `--fault-start` / `--fault-end`,
 `--plan-only`, `--explain-multi-fault-plan`, `--no-control`,
 `--no-assert-control-boots`, `--corpus`, `--corpus-output`, `--robot-suite`,
 `--renode-remote-server-dir`, and `--repo-root` — plus an
-optional `--timeout` wall-clock budget in seconds. Flag parsers set
+optional `--timeout` total audit wall-clock timeout in seconds (separate from
+`--point-budget-s`, which bounds each individual fault point). Run
+`tardigrade audit --help` to see all forwarded options with descriptions.
+`--repo-root` is supported across `audit`, `corpus merge`, `corpus publish-shard`,
+`debug`, `export-repro`, and `report --rejudge`; when omitted, every subcommand
+resolves relative user paths against the project root inferred from `--profile`
+(or the current working directory) and never writes user files under the
+installed package directory. Flag parsers set
 `allow_abbrev=False` so misspelled or abbreviated flags fail cleanly instead of
 matching unrelated options. `init --control` runs the same clean-control path on
 the generated starter profile and writes `<output>.control.json`.

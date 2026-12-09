@@ -1027,21 +1027,28 @@ def _validate_profile_asset_containment(
     profile: ProfileConfig,
     repo_root: Path,
 ) -> None:
-    """Require every strict-profile runtime asset to stay under repo_root."""
+    """Require every strict-profile runtime asset to stay under repo_root (or built-in runtime)."""
     root = repo_root.resolve(strict=True)
+    builtin_root = REPO_ROOT.resolve()
 
     def validate(raw_path: Optional[str], label: str) -> None:
         if not raw_path:
             return
         candidate = Path(profile.resolve_path(root, raw_path)).resolve(strict=True)
-        try:
-            candidate.relative_to(root)
-        except ValueError as exc:
+        in_allowed_root = False
+        for allowed_root in (root, builtin_root):
+            try:
+                candidate.relative_to(allowed_root)
+                in_allowed_root = True
+                break
+            except ValueError:
+                continue
+        if not in_allowed_root:
             raise RuntimeError(
                 "strict profile asset escapes repository root: {}={}".format(
                     label, raw_path
                 )
-            ) from exc
+            )
         if not candidate.is_file():
             raise RuntimeError(
                 "strict profile asset is not a file: {}={}".format(label, raw_path)
@@ -1380,7 +1387,7 @@ def _write_geometry_preflight_failure(
     )
 
 
-def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Profile-driven bootloader fault-injection audit.",
         allow_abbrev=False,
@@ -1537,7 +1544,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
             "--no-assert-verdict."
         ),
     )
-    parser.add_argument("--keep-run-artifacts", action="store_true")
+    parser.add_argument(
+        "--keep-run-artifacts",
+        action="store_true",
+        help="Retain per-run Renode logs and Robot artifacts under results/audit_runs/.",
+    )
     parser.add_argument(
         "--no-control", action="store_true",
         help="Skip automatic unfaulted control run.",
@@ -1573,7 +1584,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help=(
             "Number of parallel Renode instances (1-64), 'auto' for memory-aware sizing "
             "(caps to floor(limit * 0.85 / per-worker calibration peak)), or 'profile' to "
-            "defer to the profile setting (default: 1)."
+            "defer to the profile setting (default: the profile's workers, else 1)."
         ),
     )
     parser.add_argument(
@@ -1722,6 +1733,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default="",
         help=argparse.SUPPRESS,
     )
+    return parser
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = build_arg_parser()
+    from clause_mapping import load_mapping
     args = parser.parse_args(argv)
     validate_report_paths(
         parser,

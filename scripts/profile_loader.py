@@ -10171,6 +10171,11 @@ def _resolve_profile_input_path(
     for path_candidate in candidates:
         if path_candidate.exists():
             return path_candidate
+    candidate = Path(value)
+    if not candidate.is_absolute():
+        builtin_candidate = Path(__file__).resolve().parent.parent / candidate
+        if builtin_candidate.exists():
+            return builtin_candidate
     return candidates[0]
 
 
@@ -10186,6 +10191,11 @@ def _resolve_existing_profile_path(
         repo_root=repo_root,
         profile_path=profile_path,
     )
+    candidate = Path(value)
+    if not candidate.is_absolute():
+        builtin_candidate = Path(__file__).resolve().parent.parent / candidate
+        if builtin_candidate not in candidates and builtin_candidate.is_file():
+            candidates.append(builtin_candidate)
     tried: List[str] = []
     for path_candidate in candidates:
         tried.append(str(path_candidate))

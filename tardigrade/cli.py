@@ -149,12 +149,18 @@ def _resolve_runner_arg(value: str) -> str:
     return value
 
 
+def _is_packaged_runtime() -> bool:
+    return (PACKAGE / "runtime").is_dir()
+
+
 def _looks_like_project_root(candidate: Path) -> bool:
     try:
         resolved = candidate.resolve()
     except OSError:
         return False
-    if resolved == RUNTIME.resolve():
+    if _is_packaged_runtime() and resolved == RUNTIME.resolve():
+        return False
+    if not _is_packaged_runtime() and resolved == RUNTIME.resolve():
         return True
     return (
         (resolved / "scripts" / "audit_bootloader.py").is_file()
@@ -163,17 +169,26 @@ def _looks_like_project_root(candidate: Path) -> bool:
     )
 
 
-def _audit_workdir(profile_path: Path, repo_root: Path | None = None) -> Path:
+def _project_root(
+    profile_path: Path | None = None,
+    repo_root: Path | None = None,
+) -> Path:
     if repo_root is not None:
         return repo_root.expanduser().resolve()
-    parent = profile_path.parent
-    if (
-        parent.name == "profiles"
-        and (parent.parent / "profiles").is_dir()
-        and _looks_like_project_root(parent.parent)
-    ):
-        return parent.parent
-    return Path.cwd()
+    if profile_path is not None:
+        resolved_profile = profile_path.expanduser().resolve()
+        parent = resolved_profile.parent
+        if (
+            parent.name == "profiles"
+            and (parent.parent / "profiles").is_dir()
+            and _looks_like_project_root(parent.parent)
+        ):
+            return parent.parent.resolve()
+    return Path.cwd().resolve()
+
+
+def _audit_workdir(profile_path: Path, repo_root: Path | None = None) -> Path:
+    return _project_root(profile_path, repo_root=repo_root)
 
 
 def _corpus_refusal_identifiers(item):
@@ -193,7 +208,42 @@ def _corpus_refusal_identifiers(item):
 
 def _print_corpus_refusal(report):
     """Print one actionable line for every corpus publication rule."""
+    working_base_items = []
+    other_items = []
     for item in report.get("refused") or ():
+        if isinstance(item, dict) and str(item.get("rule") or "") == "working_base":
+            working_base_items.append(item)
+        else:
+            other_items.append(item)
+
+    if working_base_items:
+        reason = str(
+            working_base_items[0].get("reason")
+            or "delta base does not match the complete working corpus"
+        )
+        working_paths = list(
+            dict.fromkeys(
+                str(i["working_path"])
+                for i in working_base_items
+                if i.get("working_path")
+            )
+        )
+        delta_paths = list(
+            dict.fromkeys(
+                str(i["delta_path"])
+                for i in working_base_items
+                if i.get("delta_path")
+            )
+        )
+        details = []
+        if working_paths:
+            details.append("working: {}".format(", ".join(working_paths)))
+        if delta_paths:
+            details.append("delta(s): {}".format(", ".join(delta_paths)))
+        suffix = " ({})".format("; ".join(details)) if details else ""
+        print("refused working_base: {}{}".format(reason, suffix), file=sys.stderr)
+
+    for item in other_items:
         if not isinstance(item, dict):
             print("refused: {}".format(item), file=sys.stderr)
             continue
@@ -290,7 +340,10 @@ def run_audit(
     runner = _resolve_runner_arg(renode_test)
     extra_list = list(extra_args)
     resolved_repo_root = repo_root.expanduser().resolve() if repo_root is not None else None
-    if resolved_repo_root is None:
+    has_repo_root_flag = any(
+        t == "--repo-root" or t.startswith("--repo-root=") for t in extra_list
+    )
+    if resolved_repo_root is None and has_repo_root_flag:
         for idx, token in enumerate(extra_list):
             if token == "--repo-root" and idx + 1 < len(extra_list):
                 resolved_repo_root = Path(extra_list[idx + 1]).expanduser().resolve()
@@ -298,8 +351,9 @@ def run_audit(
             if token.startswith("--repo-root="):
                 resolved_repo_root = Path(token.split("=", 1)[1]).expanduser().resolve()
                 break
-    elif not any(t == "--repo-root" or t.startswith("--repo-root=") for t in extra_list):
-        extra_list.extend(["--repo-root", str(resolved_repo_root)])
+    workdir = _audit_workdir(resolved_profile, repo_root=resolved_repo_root)
+    if not has_repo_root_flag:
+        extra_list.extend(["--repo-root", str(workdir)])
     command = [
         sys.executable,
         str(RUNTIME / "scripts/audit_bootloader.py"),
@@ -313,9 +367,6 @@ def run_audit(
     ]
     env = os.environ.copy()
     env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
-    if timeout is not None:
-        env.setdefault("OTA_RENODE_POINT_TIMEOUT_S", str(timeout))
-    workdir = _audit_workdir(resolved_profile, repo_root=resolved_repo_root)
     process = subprocess.Popen(command, cwd=str(workdir), env=env, start_new_session=True)
     try:
         return process.wait(timeout=timeout)
@@ -352,7 +403,12 @@ def main(argv=None):
     init.add_argument("--control", action="store_true", help="boot the completed profile once")
     init.add_argument("--renode-test", default=runner)
     init.add_argument("--timeout", type=int, default=300, help="control wall-clock budget in seconds")
-    audit = commands.add_parser("audit", help="run the profile-driven bootloader audit", allow_abbrev=False)
+    audit = commands.add_parser(
+        "audit",
+        help="run the profile-driven bootloader audit",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     audit.add_argument("--profile", required=True, type=Path)
     audit.add_argument("--output", required=True, type=Path)
     audit.add_argument("--repo-root", type=Path, help="target checkout used by profile paths")
@@ -416,7 +472,57 @@ def main(argv=None):
         action="store_true",
         help="assert expect.points failures even when verdict assertion is disabled",
     )
-    audit.add_argument("--timeout", type=int, default=None, help="optional wall-clock budget in seconds")
+    audit.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="optional total audit wall-clock timeout in seconds (does not alter --point-budget-s)",
+    )
+    _orig_audit_format_help = audit.format_help
+
+    def _audit_format_help_with_forwarded() -> str:
+        existing_flags = {
+            opt
+            for action in audit._actions
+            for opt in (action.option_strings or ())
+        }
+        lines = ["Forwarded audit options (passed to audit_bootloader.py):"]
+        try:
+            scripts_path = str(RUNTIME / "scripts")
+            if scripts_path not in sys.path:
+                sys.path.insert(0, scripts_path)
+            import audit_bootloader as _ab
+
+            ab_parser = _ab.build_arg_parser()
+            for action in ab_parser._actions:
+                if action.help == argparse.SUPPRESS:
+                    continue
+                opts = [
+                    opt
+                    for opt in (action.option_strings or ())
+                    if opt not in ("-h", "--help") and opt not in existing_flags
+                ]
+                if not opts:
+                    continue
+                if action.nargs == 0:
+                    opt_spec = ", ".join(opts)
+                else:
+                    metavar = (
+                        action.metavar
+                        if isinstance(action.metavar, str)
+                        else str(action.dest or "VALUE").upper()
+                    )
+                    opt_spec = ", ".join(f"{opt} {metavar}" for opt in opts)
+                help_text = (action.help or "").strip()
+                if help_text:
+                    help_text = help_text.replace("%%", "%")
+                lines.append(f"  {opt_spec:<36} {help_text}".rstrip())
+        except Exception:
+            lines.append("  (run scripts/audit_bootloader.py --help for forwarded options)")
+        audit.epilog = "\n".join(lines)
+        return _orig_audit_format_help()
+
+    audit.format_help = _audit_format_help_with_forwarded  # type: ignore[method-assign]
     demo = commands.add_parser("demo", help="run the two-profile power-loss demo", allow_abbrev=False)
     demo.add_argument("--renode-test", default=runner)
     demo.add_argument("--timeout", type=int, default=600)
@@ -673,7 +779,7 @@ def main(argv=None):
         if pos and args.output is None:
             args.output = Path(pos.pop(0))
 
-        target_root = (args.repo_root or RUNTIME).expanduser().resolve()
+        target_root = _project_root(args.profile, repo_root=args.repo_root)
         export_argv = [
             "--renode-test",
             _resolve_runner_arg(args.renode_test),
@@ -709,7 +815,7 @@ def main(argv=None):
         sys.path.insert(0, str(RUNTIME / "scripts"))
         import debug_point
 
-        target_root = (args.repo_root or RUNTIME).expanduser().resolve()
+        target_root = _project_root(args.profile, repo_root=args.repo_root)
         debug_argv = [
             "--stop-at",
             str(args.stop_at),
@@ -758,11 +864,7 @@ def main(argv=None):
             from profile_loader import ProfileError
             from rejudge_report import rejudge_report_file
 
-            target_root = (
-                args.repo_root.expanduser().resolve()
-                if args.repo_root is not None
-                else RUNTIME
-            )
+            target_root = _project_root(args.profile, repo_root=args.repo_root)
             try:
                 rejudged = rejudge_report_file(
                     candidates[0],
@@ -1024,6 +1126,7 @@ def main(argv=None):
                             seeds=seeds,
                             expected_shard_count=expected_shard_count,
                             delta_paths=delta_paths,
+                            working_path=working_path,
                         )
                         if skipped_siblings is not None:
                             summary["skipped_siblings"] = skipped_siblings
@@ -1041,6 +1144,7 @@ def main(argv=None):
                         expected_shard_count=expected_shard_count,
                         expected_replay_shard=expected_replay_shard,
                         delta_paths=delta_paths,
+                        working_path=working_path,
                     )
                     if skipped_siblings is not None:
                         summary["skipped_siblings"] = skipped_siblings
@@ -1199,6 +1303,7 @@ def main(argv=None):
                                     else None
                                 )
                             ),
+                            working_path=args.working,
                             **provenance_options,
                         )
                     else:

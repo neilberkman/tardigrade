@@ -6441,10 +6441,14 @@ def _export_resolved_reproducer(
         )
         (bundle_dir / "README.md").write_text(readme_text, encoding="utf-8")
 
-        repo_license = repo_root / "LICENSE"
+        repo_license = REPO_ROOT / "LICENSE"
+        if not repo_license.is_file():
+            repo_license = repo_root / "LICENSE"
         if repo_license.is_file():
             shutil.copy2(repo_license, bundle_dir / "LICENSE")
-        notices = repo_root / "THIRD_PARTY_NOTICES.md"
+        notices = REPO_ROOT / "THIRD_PARTY_NOTICES.md"
+        if not notices.is_file():
+            notices = repo_root / "THIRD_PARTY_NOTICES.md"
         if license_decision.redistributable and notices.is_file():
             shutil.copy2(notices, bundle_dir / "THIRD_PARTY_NOTICES.md")
 
