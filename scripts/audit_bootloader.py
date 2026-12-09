@@ -82,6 +82,7 @@ from recovery_checkpoint import (
     validate_checkpoint,
 )
 from chain_corpus import (
+    ChainCorpusError,
     CorpusSizeLimitError,
     corpus_history_refusals,
     corpus_policy_failure,
@@ -2700,13 +2701,15 @@ def _state_search_shard_inputs(profile, repo_root, robot_overrides=(), no_hash_b
     search.pop("max_workers", None)
     search.pop("worker_memory_headroom", None)
     search.pop("worker_memory_growth_factor", None)
-    # The corpus location is a runner-local input path. Its bytes are bound
-    # separately when the shard delta campaign is claimed, so retaining the
-    # path here would make equivalent isolated runners disagree merely because
-    # they staged the same corpus in different directories.
+    # The corpus input and output locations are runner-local paths. Input
+    # corpus bytes are bound separately when the shard delta campaign is
+    # claimed, and where a shard publishes does not affect what it searched or
+    # found, so retaining either path here would make equivalent isolated
+    # runners disagree merely because they used different directories.
     corpus = search.get("corpus")
     if isinstance(corpus, dict):
         corpus.pop("path", None)
+        corpus.pop("output_path", None)
     config = profile.fault_sweep.phase2_fault.state_search
     for key in ("max_new_states", "max_wall_time_s"):
         search[key] = getattr(config, key) + (previous["limits"][key] if previous else 0)
@@ -6907,14 +6910,17 @@ def check_profile(
     strict: bool = False,
     strict_root: Optional[Union[str, Path]] = None,
     allow_unknown_keys: bool = False,
+    require_complete_state_search: bool = False,
+    allow_empty_corpus: bool = False,
 ) -> ProfileConfig:
     """Run the audit's pre-Renode profile load and runtime-input checks without booting Renode.
 
     Validates profile YAML, optional strict rules and asset containment,
     resolved initial states, evaluation-mode compatibility, flash wear mode,
     runtime input paths, platform .repl backend and slot bounds, fault-type
-    compatibility, and multi-component / replay-only constraints. Writes no
-    files and never checks for or launches Renode.
+    compatibility, multi-component / replay-only constraints, and audit-start
+    chain-corpus preflight refusals. Writes no files and never checks for or
+    launches Renode.
     """
     resolved_repo_root = Path(repo_root) if repo_root else REPO_ROOT
     resolved_strict_root = Path(strict_root) if strict_root is not None else None
@@ -6930,6 +6936,13 @@ def check_profile(
         [profile.resolve_initial_state(state) for state in profile.initial_states]
         if getattr(profile, "initial_states", None)
         else [profile]
+    )
+    from types import SimpleNamespace
+
+    corpus_args = SimpleNamespace(
+        corpus=None,
+        require_complete_state_search=bool(require_complete_state_search),
+        allow_empty_corpus=bool(allow_empty_corpus),
     )
     for candidate in candidates:
         if strict:
@@ -6950,6 +6963,14 @@ def check_profile(
         ss_cfg = candidate.fault_sweep.phase2_fault.state_search
         if ss_cfg.replay_only and not ss_cfg.corpus.path:
             raise ProfileError("state_search.replay_only requires corpus.path or --corpus")
+        try:
+            _preflight_nonempty_chain_corpus(
+                corpus_args,
+                candidate,
+                resolved_repo_root,
+            )
+        except (ValueError, ChainCorpusError) as exc:
+            raise ProfileError(str(exc)) from exc
     return profile
 
 

@@ -496,6 +496,32 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Sharded corpus identity, undecodable delta handling, owner-scoped stimulus cancellation, `tardigrade check` corpus preflight, and ancestor cgroup memory limits:**
+  - Excluded `corpus.output_path` from `_state_search_shard_inputs()` campaign
+    digests alongside `corpus.path` and `base_profile` so shards written for
+    different output directories share one `campaign_sha256` and publish
+    together under `tardigrade corpus publish-shard --siblings`, and documented
+    the campaign identity inputs in `docs/chain-corpus.md`.
+  - Added optional hashable `owner=` to `StimulusAPI.queue_frame()`,
+    `queue_exchange()`, and `cancel_pending()` (recorded on frames,
+    cancellation events, and `status()` exchange entries, and preserved across
+    snapshot save/restore) so helpers can withdraw only their own pending
+    exchanges across boots without cancelling other scripts' frames.
+  - Converted `UnicodeDecodeError` to `ChainCorpusError` in `load_delta()` (and
+    `load_key_chain_spec()`) so undecodable sibling deltas are recorded in
+    `skipped_siblings` with `reason: invalid_delta` instead of aborting
+    `publish-shard --siblings`, and undecodable primary deltas emit a refused
+    `--summary` with rule `invalid_delta` in `publish-shard` and `merge`.
+  - Added `--require-complete-state-search` and `--allow-empty-corpus` to
+    `tardigrade check` and `audit_bootloader.check_profile()` so callers can
+    catch audit-start empty-corpus refusals before deleting prior shard deltas
+    or launching Renode.
+  - Updated `scripts/memory_telemetry.py` to walk visible cgroup v2 ancestors
+    to the cgroup root and apply the tightest bounded `memory.max` (recording
+    `cgroup_memory_max_ancestor:<path>` when a strict ancestor supplies the
+    limit while preserving single-directory behavior for explicit
+    `TARDIGRADE_CGROUP_DIR`), and documented cgroup namespace behavior in
+    `docs/performance-tuning.md`.
 - **Profile schema single source of truth, generated key reference, and docs YAML verification:**
   - Added `scripts/profile_schema.py` holding canonical key, type, default,
     condition, alias, and raw-reader metadata for every profile section;

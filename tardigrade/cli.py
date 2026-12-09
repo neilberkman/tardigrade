@@ -499,6 +499,16 @@ def main(argv=None):
         type=Path,
         help="target checkout used by profile paths",
     )
+    check_cmd.add_argument(
+        "--require-complete-state-search",
+        action="store_true",
+        help="enforce complete state-search corpus preflight (refuse an empty configured corpus unless --allow-empty-corpus is set)",
+    )
+    check_cmd.add_argument(
+        "--allow-empty-corpus",
+        action="store_true",
+        help="allow a configured chain corpus with zero active entries under --require-complete-state-search or replay_only",
+    )
     init = commands.add_parser("init", help="derive a starter profile from build artifacts", allow_abbrev=False)
     init.add_argument("--bootloader", required=True, type=Path)
     init.add_argument("--primary", required=True, type=Path)
@@ -898,6 +908,8 @@ def main(argv=None):
                     strict=bool(args.strict_profile),
                     strict_root=workdir,
                     allow_unknown_keys=bool(args.allow_unknown_keys),
+                    require_complete_state_search=bool(args.require_complete_state_search),
+                    allow_empty_corpus=bool(args.allow_empty_corpus),
                 )
             except ProfileError as exc:
                 print(

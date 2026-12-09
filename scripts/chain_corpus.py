@@ -2738,7 +2738,7 @@ def validate_exploration_deltas(
 def load_delta(path: Path | str) -> Dict[str, Any]:
     try:
         value = _yaml_safe_load(Path(path).read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise ChainCorpusError("cannot read chain corpus delta {}: {}".format(path, exc)) from exc
     if not isinstance(value, dict):
         raise ChainCorpusError("chain corpus delta must be a mapping")
@@ -2760,7 +2760,7 @@ def load_key_chain_spec(value: str | Path) -> List[Dict[str, Any]]:
         is_file = False
     try:
         raw = _yaml_safe_load(candidate.read_text(encoding="utf-8") if is_file else text)
-    except (OSError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise ChainCorpusError("cannot read successor keys: {}".format(exc)) from exc
     if isinstance(raw, Mapping) and "keys" in raw:
         raw = raw["keys"]
