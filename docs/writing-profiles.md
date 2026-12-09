@@ -2421,16 +2421,22 @@ semantic_assertions:
       semantic_state.records: ["header", "entries", "crc"]
 ```
 
-A point fails if any assertion doesn't match, even if the device booted. In
-addition to exact dotted-path equality, `allowed_keys_under` (and its
-`forbidden_prefix_except` alias) enforces prefix-scoped key whitelists across
-`control`, `faulted`, `all_cycles`, `clean_phases`, and named phases so
-unexpected keys appearing beneath a semantic subtree fail closed. When
-`all_cycles` is configured with `fault_sweep.boot_cycles >= 2` (or an explicit
-`all_cycles.min_cycles >= 2`), `boot_cycles` must contain distinct records
-covering every cycle `0..N-1`; missing, empty, truncated, malformed, or
-duplicate cycle records fail closed with `semantic_observation_failures` rather
-than falling back to top-level state.
+A point fails if any assertion doesn't match, even if the device booted. An
+absent path (including an out-of-range list index or missing `state_probe`
+output) fails closed with `semantic_observation_failures`: on a non-timed-out
+faulted row this records the `semantic_observation` issue reason and counts as
+an issue point in `issue_points` and `security_aggregate` (causing a clean
+audit to `FAIL`); in `control` scope it sets `effective_outcome: checks_failed`
+and fails control checks. In addition to exact dotted-path equality,
+`allowed_keys_under` (and its `forbidden_prefix_except` alias) enforces
+prefix-scoped key whitelists across `control`, `faulted`, `all_cycles`,
+`clean_phases`, and named phases so unexpected keys appearing beneath a
+semantic subtree fail closed. When `all_cycles` is configured with
+`fault_sweep.boot_cycles >= 2` (or an explicit `all_cycles.min_cycles >= 2`),
+`boot_cycles` must contain distinct records covering every cycle `0..N-1`;
+missing, empty, truncated, malformed, or duplicate cycle records fail closed
+with `semantic_observation_failures` rather than falling back to top-level
+state.
 
 ## Invariants
 

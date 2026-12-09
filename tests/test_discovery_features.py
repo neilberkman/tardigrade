@@ -951,7 +951,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
             self.assertNotIn("semantic_assertion_failures", result)
             self.assertNotIn("semantic_observation_failures", result)
 
-    def test_missing_semantic_path_records_observation_gap_not_issue(self) -> None:
+    def test_missing_semantic_path_records_observation_issue(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tempdir = Path(td)
             profile_path = self._write_profile(
@@ -998,8 +998,9 @@ class DiscoveryFeaturesTest(unittest.TestCase):
             self.assertEqual(len(result.get("semantic_observation_failures", [])), 1)
 
             summary = summarize_runtime_sweep(results, total_writes=10, profile=profile)
-            self.assertEqual(summary["issue_points"], 0)
+            self.assertEqual(summary["issue_points"], 1)
             self.assertEqual(summary["semantic_observation_points"], 1)
+            self.assertEqual(summary["issue_reasons"].get("semantic_observation"), 1)
 
     def test_wrong_image_is_issue_but_not_brick(self) -> None:
         with tempfile.TemporaryDirectory() as td:
