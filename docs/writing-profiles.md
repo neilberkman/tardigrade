@@ -6032,8 +6032,12 @@ steps:
 ```bash
 python3 scripts/run_scenario.py \
   --scenario scenarios/mcuboot_upgrade_then_revert.yaml \
+  --quick \
+  --workers 2 \
   --output /tmp/mcuboot_scenario.json
 ```
+
+Pass `--quick` (typically under 1 minute) or bound each step with `--fault-start` / `--fault-end` during development; dropping `--quick` runs full sweeps across every step (30+ minutes for two-step power-loss + bit-corruption campaigns).
 
 ## Running sweeps
 

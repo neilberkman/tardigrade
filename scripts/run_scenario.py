@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -40,6 +42,34 @@ def _progress(message: str) -> None:
     print("[scenario] {}".format(message), flush=True)
 
 
+def _terminate_child_process_group(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _run_command_streamed(cmd: List[str], cwd: Path) -> Tuple[int, str, str]:
     proc = subprocess.Popen(
         cmd,
@@ -48,14 +78,23 @@ def _run_command_streamed(cmd: List[str], cwd: Path) -> Tuple[int, str, str]:
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
+        start_new_session=True,
     )
     lines: List[str] = []
     assert proc.stdout is not None
-    for line in proc.stdout:
-        lines.append(line)
-        print(line, end="", flush=True)
-    proc.stdout.close()
-    return_code = proc.wait()
+    try:
+        for line in proc.stdout:
+            lines.append(line)
+            print(line, end="", flush=True)
+        proc.stdout.close()
+        return_code = proc.wait()
+    except BaseException:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        _terminate_child_process_group(proc)
+        raise
     combined = "".join(lines)
     return return_code, combined, ""
 
@@ -208,6 +247,23 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--keep-run-artifacts",
         action="store_true",
         help="Preserve per-step audit artifacts under results/scenario_runs.",
+    )
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Run a smoke subset (first, middle, last fault points) for every audit step.",
+    )
+    parser.add_argument(
+        "--fault-start",
+        type=int,
+        default=None,
+        help="Override inclusive start fault point index for all audit steps.",
+    )
+    parser.add_argument(
+        "--fault-end",
+        type=int,
+        default=None,
+        help="Override exclusive end fault point index for all audit steps.",
     )
     parser.add_argument(
         "--workers",
@@ -407,7 +463,7 @@ def build_audit_command(
         cmd.extend(["--renode-remote-server-dir", args.renode_remote_server_dir])
     for robot_var in args.robot_var:
         cmd.extend(["--robot-var", robot_var])
-    if step_audit.get("quick"):
+    if getattr(args, "quick", False) or step_audit.get("quick"):
         cmd.append("--quick")
     if step_audit.get("no_control"):
         cmd.append("--no-control")
@@ -420,6 +476,10 @@ def build_audit_command(
     for key in ("fault_start", "fault_end", "fault_step", "workers", "max_batch_points"):
         if key == "workers" and args.workers not in (None, "", 0, "0", "profile"):
             value = args.workers
+        elif key == "fault_start" and getattr(args, "fault_start", None) is not None:
+            value = args.fault_start
+        elif key == "fault_end" and getattr(args, "fault_end", None) is not None:
+            value = args.fault_end
         else:
             value = step_audit.get(key)
         if value is not None:
@@ -598,59 +658,83 @@ def main() -> int:
         "status": "PASS",
     }
 
-    with tempfile.TemporaryDirectory(prefix="tardigrade_scenario_") as td:
-        tempdir = Path(td)
-        _progress("running scenario {}".format(scenario.get("name") or scenario_path.name))
-        for step in scenario["steps"]:
-            step_id = str(step["id"])
-            kind = str(step.get("kind", "audit")).strip().lower()
-            if kind in {"audit", "replay"}:
-                step_result = run_audit_step(
-                    repo_root=repo_root,
-                    scenario_dir=scenario_dir,
-                    default_base_profile_path=base_profile_path,
-                    step=step,
-                    tempdir=tempdir,
-                    args=args,
-                    defer_verdict_to_assertion=_scenario_asserts_step_verdict(
-                        scenario["steps"], step_id
-                    ),
+    received_signal: List[int] = []
+    prev_sigterm = None
+    installed_sigterm = False
+
+    def _handle_sigterm(signum: int, _frame: Any) -> None:
+        received_signal.append(signum)
+        raise KeyboardInterrupt()
+
+    try:
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+        except (ValueError, OSError):
+            installed_sigterm = False
+
+        with tempfile.TemporaryDirectory(prefix="tardigrade_scenario_") as td:
+            tempdir = Path(td)
+            _progress("running scenario {}".format(scenario.get("name") or scenario_path.name))
+            for step in scenario["steps"]:
+                step_id = str(step["id"])
+                kind = str(step.get("kind", "audit")).strip().lower()
+                if kind in {"audit", "replay"}:
+                    step_result = run_audit_step(
+                        repo_root=repo_root,
+                        scenario_dir=scenario_dir,
+                        default_base_profile_path=base_profile_path,
+                        step=step,
+                        tempdir=tempdir,
+                        args=args,
+                        defer_verdict_to_assertion=_scenario_asserts_step_verdict(
+                            scenario["steps"], step_id
+                        ),
+                    )
+                    if step_result["status"] != "PASS":
+                        results["status"] = "FAIL"
+                    results["steps"][step_id] = step_result
+                    continue
+
+                assertions = _parse_step_assertions(step.get("assertions", []))
+                failures = evaluate_assertions(results, assertions)
+                step_result = {
+                    "id": step_id,
+                    "kind": kind,
+                    "assertions": assertions,
+                    "failures": failures,
+                    "status": "PASS" if not failures else "FAIL",
+                }
+                _progress(
+                    "completed step {} status={} failures={}".format(
+                        step_id,
+                        step_result["status"],
+                        len(failures),
+                    )
                 )
-                if step_result["status"] != "PASS":
+                if failures:
                     results["status"] = "FAIL"
                 results["steps"][step_id] = step_result
-                continue
 
-            assertions = _parse_step_assertions(step.get("assertions", []))
-            failures = evaluate_assertions(results, assertions)
-            step_result = {
-                "id": step_id,
-                "kind": kind,
-                "assertions": assertions,
-                "failures": failures,
-                "status": "PASS" if not failures else "FAIL",
-            }
-            _progress(
-                "completed step {} status={} failures={}".format(
-                    step_id,
-                    step_result["status"],
-                    len(failures),
-                )
-            )
-            if failures:
-                results["status"] = "FAIL"
-            results["steps"][step_id] = step_result
-
-        audit_steps = [step for step in results["steps"].values() if step.get("kind") in {"audit", "replay"}]
-        if args.junit or args.sarif:
-            collect_child_reports(args, [
-                (step["id"], tempdir / (step["id"] + "_report.json"), Path(step["base_profile"]),
-                 f"Scenario step {step['id']} produced no report") for step in audit_steps
-            ], root=repo_root)
-        if args.html:
-            from render_results_html import write_html
-            write_html([(Path(step["base_profile"]), {**(step["report"] or {}), "profile": step["id"]})
-                        for step in audit_steps], args.html)
+            audit_steps = [step for step in results["steps"].values() if step.get("kind") in {"audit", "replay"}]
+            if args.junit or args.sarif:
+                collect_child_reports(args, [
+                    (step["id"], tempdir / (step["id"] + "_report.json"), Path(step["base_profile"]),
+                     f"Scenario step {step['id']} produced no report") for step in audit_steps
+                ], root=repo_root)
+            if args.html:
+                from render_results_html import write_html
+                write_html([(Path(step["base_profile"]), {**(step["report"] or {}), "profile": step["id"]})
+                            for step in audit_steps], args.html)
+    except KeyboardInterrupt:
+        sig = received_signal[0] if received_signal else signal.SIGINT
+        return 128 + int(sig)
+    finally:
+        if installed_sigterm:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
 
     target_source = _consistent_target_source(results)
     if target_source is not None:

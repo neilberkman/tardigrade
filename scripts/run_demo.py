@@ -38,6 +38,7 @@ class DemoResult:
     first_address: Optional[str] = None
     first_boot_outcome: Optional[str] = None
     first_boot_slot: Optional[str] = None
+    first_evaluation_mode: Optional[str] = None
     html_path: Optional[Path] = None
 
 
@@ -85,6 +86,10 @@ def result_from_report(
     address: Optional[str] = None
     boot_outcome: Optional[str] = None
     boot_slot: Optional[str] = None
+    evaluation_mode: Optional[str] = None
+    top_eval_mode = runtime.get("evaluation_mode") or payload.get("evaluation_mode")
+    if isinstance(top_eval_mode, str) and top_eval_mode.strip():
+        evaluation_mode = top_eval_mode.strip().lower()
     if findings and failures:
         first = failures[0]
         if isinstance(first, Mapping):
@@ -112,6 +117,12 @@ def result_from_report(
                 )
                 slot = row.get("initial_boot_slot") or row.get("boot_slot")
                 boot_slot = str(slot) if slot is not None else None
+                row_signals = row.get("signals") if isinstance(row.get("signals"), Mapping) else {}
+                row_eval_mode = row_signals.get("evaluation_mode") or row.get("evaluation_mode")
+                if isinstance(row_eval_mode, str) and row_eval_mode.strip():
+                    evaluation_mode = row_eval_mode.strip().lower()
+                elif evaluation_mode is None and "copy_completed" in row_signals:
+                    evaluation_mode = "state"
                 break
             if boot_outcome is None:
                 boot_outcome = str(first.get("outcome") or "unknown")
@@ -126,6 +137,7 @@ def result_from_report(
         first_address=address,
         first_boot_outcome=boot_outcome,
         first_boot_slot=boot_slot,
+        first_evaluation_mode=evaluation_mode,
         html_path=html_path,
     )
 
@@ -240,15 +252,27 @@ def format_summary(
                 else "unknown"
             )
             address = result.first_address or "unknown"
-            lines.append(
-                "  first finding: cut operation {} at {}; next boot {}".format(
-                    operation,
-                    address,
-                    _boot_description(
-                        result.first_boot_outcome, result.first_boot_slot
-                    ),
+            if (result.first_evaluation_mode or "").strip().lower() == "state":
+                outcome_token = str(result.first_boot_outcome or "unknown").strip().lower()
+                if result.first_boot_slot:
+                    outcome_token += " (slot {})".format(result.first_boot_slot)
+                lines.append(
+                    "  first finding: cut operation {} at {}; modelled copy state judged {}".format(
+                        operation,
+                        address,
+                        outcome_token,
+                    )
                 )
-            )
+            else:
+                lines.append(
+                    "  first finding: cut operation {} at {}; next boot {}".format(
+                        operation,
+                        address,
+                        _boot_description(
+                            result.first_boot_outcome, result.first_boot_slot
+                        ),
+                    )
+                )
         else:
             lines.append("  first finding: none")
 

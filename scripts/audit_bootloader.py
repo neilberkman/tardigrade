@@ -1489,11 +1489,12 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
     parser.add_argument(
         "--evaluation-mode",
         choices=("state", "execute"),
-        default="state",
+        default=None,
         help=(
             "Fault evaluation mode: state (fast Python simulation) or execute (CPU boot). "
-            "Overrides profile fault_sweep.evaluation_mode (when omitted, the profile's mode applies — "
-            "defaulting to execute on executable platforms and state on non-executable platforms)."
+            "Overrides profile fault_sweep.evaluation_mode. Default: the profile's "
+            "evaluation_mode, else execute on executable platforms and state on pure "
+            "NVMemory platforms."
         ),
     )
     parser.add_argument(
@@ -3292,8 +3293,7 @@ def _build_fuzz_audit_command(
         str(generated_profile_path),
         "--output",
         str(output_path),
-        "--evaluation-mode",
-        args.evaluation_mode,
+        *(["--evaluation-mode", args.evaluation_mode] if args.evaluation_mode else []),
         "--renode-test",
         args.renode_test,
         "--fault-step",
@@ -4315,12 +4315,8 @@ def _main_single(
             raise ProfileError("authorization-review traces were provided but profile has no authorization_review block")
         robot_suite = args.robot_suite or DEFAULT_ROBOT_SUITE
 
-        # Resolve evaluation mode: profile default, then CLI override.
-        eval_mode = args.evaluation_mode
-        if profile.fault_sweep.evaluation_mode and not any(
-            a.startswith("--evaluation-mode") for a in sys.argv
-        ):
-            eval_mode = profile.fault_sweep.evaluation_mode
+        # Resolve evaluation mode: CLI override, else profile default.
+        eval_mode = args.evaluation_mode or profile.fault_sweep.evaluation_mode or "state"
         _validate_pre_calibration_profile(
             profile,
             repo_root,
@@ -6735,13 +6731,17 @@ def _main_single(
             traceback.print_exc(file=sys.stderr)
         return EXIT_USAGE_OR_PROFILE_ERROR
     except KeyboardInterrupt:
+        session_stopped = 0
         active_session = locals().get("audit_session")
         if active_session is not None:
             try:
-                active_session.close(force=True)
+                if active_session.close(force=True):
+                    session_stopped = 1
             except Exception:
                 pass
-        stopped = terminate_registered_process_groups(pgid_registry_dir, grace_s=2.0)
+        stopped = session_stopped + terminate_registered_process_groups(
+            pgid_registry_dir, grace_s=2.0
+        )
         timeout_marker = (
             pgid_registry_dir is not None and (pgid_registry_dir / ".timeout").exists()
         )

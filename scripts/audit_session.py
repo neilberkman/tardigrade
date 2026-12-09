@@ -812,13 +812,15 @@ class PersistentAuditSession:
                 return
             time.sleep(0.02)
 
-    def close(self, *, force: bool = False) -> None:
+    def close(self, *, force: bool = False) -> bool:
         if self._closed:
-            return
+            return False
         self._closed = True
+        stopped_live = False
         try:
             self._stop_memory_sampler()
             if self._proc is not None and self._proc.poll() is None:
+                stopped_live = True
                 if force:
                     self._terminate_proc(graceful=True)
                 else:
@@ -842,3 +844,4 @@ class PersistentAuditSession:
             self._stderr_fp = None
             shutil.rmtree(self.bundle_dir, ignore_errors=True)
             shutil.rmtree(self.temp_root, ignore_errors=True)
+        return stopped_live

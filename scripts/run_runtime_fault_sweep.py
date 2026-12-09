@@ -16140,6 +16140,7 @@ def run_state_fault(fault_at):
             boot_outcome = 'hard_fault'
             boot_slot = None
     signals = {
+        'evaluation_mode': 'state',
         'vector_sp': fmt_u32(sp),
         'vector_reset': fmt_u32(reset_vector),
         'vector_valid': vector_valid,

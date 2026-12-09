@@ -152,7 +152,7 @@ Because `naive_bare_copy` has `expect.should_find_issues: true`, tardigrade expe
 
 ### Full sweep
 
-`profiles/naive_bare_copy.yaml` runs in `state` mode, which has no write trace to classify with the heuristic (dropping `--quick` without bounds would test all 28,672 writes). To sweep a bounded range of writes in a couple of minutes across two workers:
+`profiles/naive_bare_copy.yaml` runs in `state` mode, which has no write trace to classify with the heuristic (dropping `--quick` without bounds would test all 28,672 writes). To sweep a bounded range of writes in about 15 s across two workers:
 
 ```bash
 python3 scripts/audit_bootloader.py \
@@ -164,7 +164,7 @@ python3 scripts/audit_bootloader.py \
   --output /tmp/bounded_sweep.json
 ```
 
-This tests 19 power-loss points (`fault_at` 1 through 19, since `--fault-end` is exclusive) plus the clean control (typically under a minute on 2 workers). Execute-mode profiles that record a write trace (such as `profiles/demo_mcuboot_offset_upgrade.yaml`) apply the heuristic sweep automatically when you drop `--quick`. Add `--workers N` to parallelize across N Renode instances.
+This tests 19 power-loss points (`fault_at` 1 through 19, since `--fault-end` is exclusive) plus the clean control (about 15 s on 2 workers). Execute-mode profiles that record a write trace (such as `profiles/demo_mcuboot_offset_upgrade.yaml`) apply the heuristic sweep automatically when you drop `--quick`. Add `--workers N` to parallelize across N Renode instances.
 
 ## Understanding results
 

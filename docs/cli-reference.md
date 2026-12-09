@@ -121,7 +121,7 @@ option against the caller's working directory):
 | `--junit` | path | — | `output_path` | Also write a JUNIT report to FILE. |
 | `--sarif` | path | — | `output_path` | Also write a SARIF report to FILE. |
 | `--html` | path | — | `output_path` | Also write a HTML report to FILE. |
-| `--evaluation-mode` | {state, execute} | `state` | `value` | Fault evaluation mode: state (fast Python simulation) or execute (CPU boot). Overrides profile fault_sweep.evaluation_mode (when omitted, the profile's mode applies — defaulting to execute on executable platforms and state on non-executable platforms). |
+| `--evaluation-mode` | {state, execute} | — | `value` | Fault evaluation mode: state (fast Python simulation) or execute (CPU boot). Overrides profile fault_sweep.evaluation_mode. Default: the profile's evaluation_mode, else execute on executable platforms and state on pure NVMemory platforms. |
 | `--renode-remote-server-dir` | path | — | `input_path` | Optional directory containing the renode remote-server binary (default from RENODE_REMOTE_SERVER_DIR if set). |
 | `--robot-suite` | path | — | `input_path` | Robot suite path. Defaults to the bundled OTA suite. |
 | `--robot-var` | string repeatable | `[]` | `value` | Extra Robot variable (repeatable). |
@@ -219,9 +219,9 @@ render or rejudge saved audit JSON reports.
 | `paths` (positional) | path nargs=* | — | `positional` | Report JSON files or directories (accepted in every mode). |
 | `--input` | string repeatable | `[]` | `input_path` | Input report JSON file (repeatable; accepted in every mode). |
 | `--output` | string | — | `output_path` | Output path (HTML in default mode, JSON with --rejudge, or Markdown with --markdown-summary). |
-| `--junit` | path | — | `output_path` | Write a JUnit XML report to FILE. |
-| `--sarif` | path | — | `output_path` | Write a SARIF 2.1.0 report to FILE. |
-| `--html` | path | — | `output_path` | Write an HTML report to FILE. |
+| `--junit` | path | — | `output_path` | Write a JUnit XML report to FILE (not with --rejudge or --markdown-summary). |
+| `--sarif` | path | — | `output_path` | Write a SARIF 2.1.0 report to FILE (not with --rejudge or --markdown-summary). |
+| `--html` | path | — | `output_path` | Write an HTML report to FILE (not with --rejudge or --markdown-summary). |
 | `--elf` | path | — | `input_path` | ELF with debug line information (applies only with --junit, --sarif, or --html). |
 | `--clause-map` | path | — | `input_path` | Replace the saved clause mapping (applies with --output or --junit/--sarif/--html). |
 | `--markdown-summary` | flag | `false` | `flag` | Render a Markdown summary table across one or more reports or directories. |

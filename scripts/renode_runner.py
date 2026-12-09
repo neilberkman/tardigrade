@@ -2880,6 +2880,10 @@ def _run_batches_chunked(
         chunk_deadline_kwargs["min_retry_budget_s"] = min_retry_budget_s
 
     combined: List[Dict[str, Any]] = []
+    sweep_start = time.monotonic()
+    completed_points = 0
+    total_points = len(fault_points)
+    warned_long_sweep = False
     for i, (chunk_points, chunk_types) in enumerate(plan):
         remaining_chunk_s = remaining_deadline_seconds(
             deadline_monotonic, reserve_s=deadline_reserve_s
@@ -2941,15 +2945,44 @@ def _run_batches_chunked(
             **chunk_deadline_kwargs,
         )
         combined.extend(chunk_results)
+        completed_points += len(chunk_points)
+        chunk_elapsed_s = time.monotonic() - chunk_start
         _progress(
             "{}chunk {}/{} complete: {} returned runtime result records in {:.1f}s.".format(
                 label_prefix,
                 i + 1,
                 len(plan),
                 len(chunk_results),
-                time.monotonic() - chunk_start,
+                chunk_elapsed_s,
             )
         )
+        remaining_points = max(0, total_points - completed_points)
+        if len(plan) > 1 and completed_points > 0 and remaining_points > 0:
+            from sweep import format_duration_estimate
+
+            elapsed_total_s = max(0.001, time.monotonic() - sweep_start)
+            rate_s_per_point = elapsed_total_s / float(completed_points)
+            remaining_est_s = rate_s_per_point * float(remaining_points)
+            eta_text = format_duration_estimate(remaining_est_s)
+            _progress(
+                "{}{:.1f} s/point, about {} remaining ({}/{} points).".format(
+                    label_prefix,
+                    rate_s_per_point,
+                    eta_text,
+                    completed_points,
+                    total_points,
+                )
+            )
+            if not warned_long_sweep and remaining_est_s > 3600.0:
+                warned_long_sweep = True
+                print(
+                    "WARNING: Estimated remaining sweep runtime (about {} at {:.1f} s/point) "
+                    "exceeds 1 hour; consider --workers N, --fault-start/--fault-end, "
+                    "--quick, or a heuristic profile.".format(
+                        eta_text, rate_s_per_point
+                    ),
+                    file=sys.stderr,
+                )
     return combined
 
 
