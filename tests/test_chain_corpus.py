@@ -3249,10 +3249,19 @@ def test_corpus_merge_command_retires_rediscovered_chains_once(tmp_path, capsys)
     assert load_corpus(output) == base
     retired = first_summary["retired"]
     assert len(retired) == 2
-    assert json.loads(summary_path.read_text())["retired"] == retired
+    written_summary = json.loads(summary_path.read_text())
+    assert written_summary["retired"] == retired
     assert capsys.readouterr().out.splitlines() == [
-        "retired {} (boundary): corpus_size_limit".format(item["entry_id"])
-        for item in retired
+        *(
+            "retired {} (boundary): corpus_size_limit".format(item["entry_id"])
+            for item in retired
+        ),
+        "published {}: added {}, kept {}, retired {}".format(
+            output,
+            len(written_summary["added"]),
+            len(written_summary["kept"]),
+            len(retired),
+        ),
     ]
 
 
@@ -3280,7 +3289,8 @@ def test_corpus_publish_command_prints_retirement_details(tmp_path, capsys):
     ]) == 0
 
     assert capsys.readouterr().out.splitlines() == [
-        "retired {} (failure): not_found_for_1_runs".format(entry["id"])
+        "retired {} (failure): not_found_for_1_runs".format(entry["id"]),
+        "published {}: added 0, kept 0, retired 1".format(output),
     ]
     published_summary = json.loads(summary_path.read_text())
     assert published_summary["retired"] == [{
@@ -4093,14 +4103,22 @@ def test_corpus_merge_command_reports_retired_entries_and_refusal(tmp_path, caps
 
     assert cli.main([*command, "--max-entries", "4"]) == 0
     printed = capsys.readouterr().out.splitlines()
-    assert len(printed) == 6
+    assert len(printed) == 7
     assert cli.main([*command, "--max-entries", "4", "--summary", str(summary_path)]) == 0
     assert capsys.readouterr().out.splitlines() == printed
     summary = json.loads(summary_path.read_text())
     assert len(summary["retired"]) == 6
     assert printed == [
-        "retired {} ({}): corpus_size_limit".format(item["entry_id"], ", ".join(item["purposes"]))
-        for item in summary["retired"]
+        *(
+            "retired {} ({}): corpus_size_limit".format(item["entry_id"], ", ".join(item["purposes"]))
+            for item in summary["retired"]
+        ),
+        "published {}: added {}, kept {}, retired {}".format(
+            output,
+            len(summary["added"]),
+            len(summary["kept"]),
+            len(summary["retired"]),
+        ),
     ]
     written = yaml.safe_load(output.read_text())
     assert {entry["id"] for entry in base["entries"]} <= {
@@ -4139,8 +4157,12 @@ def test_corpus_merge_command_reports_retired_entries_and_refusal(tmp_path, caps
     assert "must use different paths" in capsys.readouterr().err
     assert yaml.safe_load(output.read_text()) == written
     assert cli.main([*command, "--summary", str(summary_path)]) == 0
-    assert capsys.readouterr().out == ""
     clean_summary = json.loads(summary_path.read_text())
+    assert capsys.readouterr().out == "published {}: added {}, kept {}, retired 0\n".format(
+        output,
+        len(clean_summary["added"]),
+        len(clean_summary["kept"]),
+    )
     assert clean_summary["status"] == "published"
     assert clean_summary["retired"] == []
     assert clean_summary["retired_ids"] == []

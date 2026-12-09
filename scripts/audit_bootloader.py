@@ -90,6 +90,7 @@ from chain_corpus import (
     corpus_summary,
     corpus_text,
     count_approximate_records,
+    create_umask_temp_file,
     delta_payload_sha256,
     discovery_candidates_with_stats,
     load_corpus,
@@ -3422,29 +3423,44 @@ def _check_nonempty_required_corpus(
         and not bool(getattr(args, "allow_empty_corpus", False))
         and not (corpus.get("entries") or ())
     ):
-        raise ValueError(
+        raise ProfileError(
             "recovery_state_search.corpus.entries_available must be nonzero "
             "when corpus.configured is true (corpus: {})".format(path)
         )
 
 
 def _preflight_nonempty_chain_corpus(args, profile, repo_root, previous=None) -> None:
-    """Fail fast before calibration when a required-complete or replay-only audit has an empty corpus."""
-    if profile.is_multi_component or bool(getattr(args, "allow_empty_corpus", False)):
+    """Fail fast before calibration on chain-corpus configuration or emptiness refusals."""
+    if profile.is_multi_component:
+        if (
+            getattr(args, "corpus", None) is not None
+            or any(
+                component.to_profile_config(profile).fault_sweep.phase2_fault.state_search.corpus.enabled
+                for component in profile.multi_component.components
+            )
+        ):
+            raise ProfileError(
+                "chain corpus does not support multi-component state searches"
+            )
         return
     search = profile.fault_sweep.phase2_fault.state_search
-    require_nonempty = bool(
-        getattr(args, "require_complete_state_search", False)
-    ) or bool(getattr(search, "replay_only", False))
-    if not require_nonempty:
-        return
     configured = search.corpus
-    raw_path = args.corpus if args.corpus is not None else configured.path
-    if raw_path is None or not search.enabled:
+    raw_path = (
+        getattr(args, "corpus", None)
+        if getattr(args, "corpus", None) is not None
+        else configured.path
+    )
+    if raw_path is None:
+        if bool(getattr(search, "replay_only", False)):
+            raise ProfileError(
+                "state_search.replay_only requires corpus.path or --corpus"
+            )
         return
+    if not search.enabled:
+        raise ProfileError("--corpus requires an enabled phase2_fault.state_search")
     path = (
         Path(raw_path).expanduser().resolve()
-        if args.corpus is not None
+        if getattr(args, "corpus", None) is not None
         else Path(profile.resolve_path(repo_root, str(raw_path))).resolve()
     )
     checkpoint_write = (
@@ -3453,10 +3469,39 @@ def _preflight_nonempty_chain_corpus(args, profile, repo_root, previous=None) ->
     if checkpoint_write is not None:
         corpus = checkpoint_write["base"]
     else:
-        corpus = load_corpus(path, seeds=configured.seed_chains)
+        try:
+            corpus = load_corpus(path, seeds=configured.seed_chains)
+        except ChainCorpusError as exc:
+            raise ProfileError(str(exc)) from exc
     _check_nonempty_required_corpus(
         args, path, corpus, replay_only=bool(getattr(search, "replay_only", False))
     )
+
+
+def _validate_pre_calibration_profile(
+    profile: ProfileConfig,
+    repo_root: Path,
+    *,
+    eval_mode: str,
+    strict: bool,
+    no_control: bool = False,
+    args: Any = None,
+    previous: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Run every host-side refusal that the audit enforces before calibration."""
+    if strict:
+        _validate_profile_asset_containment(profile, repo_root)
+    try:
+        validate_runtime_fault_mode_compat(profile, eval_mode)
+    except RuntimeError as exc:
+        raise ProfileError(str(exc)) from exc
+    if profile.memory.flash_wear and (eval_mode != "execute" or no_control):
+        raise ProfileError("flash wear requires an execute control")
+    try:
+        _preflight_nonempty_chain_corpus(args, profile, repo_root, previous)
+    except (ValueError, ChainCorpusError) as exc:
+        raise ProfileError(str(exc)) from exc
+    validate_profile_runtime_inputs(profile, repo_root)
 
 
 def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
@@ -3722,17 +3767,20 @@ def _write_chain_corpus(context, corpus, saved_checkpoint):
         }
         # Publish the checkpoint before the corpus. A resume can recognize the
         # file on either side of the atomic corpus replacement.
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=checkpoint_path.parent,
-                                         prefix="." + checkpoint_path.name + ".", delete=False) as stream:
-            temporary = Path(stream.name)
-            try:
+        descriptor, temporary_name = create_umask_temp_file(
+            checkpoint_path.parent,
+            prefix="." + checkpoint_path.name + ".",
+            suffix=".tmp",
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                 json.dump(checkpoint, stream, separators=(",", ":"))
                 stream.flush()
                 os.fsync(stream.fileno())
-                stream.close()
-                temporary.replace(checkpoint_path)
-            finally:
-                temporary.unlink(missing_ok=True)
+            temporary.replace(checkpoint_path)
+        finally:
+            temporary.unlink(missing_ok=True)
         if _chain_corpus_file_sha256(path) != before:
             raise ValueError("chain corpus contents changed during the state search ({})".format(path))
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -4242,6 +4290,21 @@ def _main_single(
             raise ProfileError("authorization-review traces were provided but profile has no authorization_review block")
         robot_suite = args.robot_suite or DEFAULT_ROBOT_SUITE
 
+        # Resolve evaluation mode: profile default, then CLI override.
+        eval_mode = args.evaluation_mode
+        if profile.fault_sweep.evaluation_mode and not any(
+            a.startswith("--evaluation-mode") for a in sys.argv
+        ):
+            eval_mode = profile.fault_sweep.evaluation_mode
+        _validate_pre_calibration_profile(
+            profile,
+            repo_root,
+            eval_mode=eval_mode,
+            strict=bool(args.strict_profile),
+            no_control=bool(args.no_control),
+            args=args,
+            previous=previous,
+        )
         if profile.success_criteria.image_hash:
             print("Discovery mode: image hash validation enabled.", file=sys.stderr)
         if profile.update_trigger:
@@ -4253,24 +4316,6 @@ def _main_single(
                 ),
                 file=sys.stderr,
             )
-
-        # Resolve evaluation mode: profile default, then CLI override.
-        eval_mode = args.evaluation_mode
-        if profile.fault_sweep.evaluation_mode and not any(
-            a.startswith("--evaluation-mode") for a in sys.argv
-        ):
-            eval_mode = profile.fault_sweep.evaluation_mode
-        try:
-            validate_runtime_fault_mode_compat(profile, eval_mode)
-        except RuntimeError as exc:
-            raise ProfileError(str(exc)) from exc
-        if profile.memory.flash_wear and (eval_mode != "execute" or args.no_control):
-            raise ProfileError("flash wear requires an execute control")
-        try:
-            _preflight_nonempty_chain_corpus(args, profile, repo_root, previous)
-        except (ValueError, ChainCorpusError) as exc:
-            raise ProfileError(str(exc)) from exc
-        validate_profile_runtime_inputs(profile, repo_root)
         if eval_mode == "state":
             print(
                 "Evaluation mode: state (models a direct staging-to-exec copy; "
@@ -4309,11 +4354,14 @@ def _main_single(
             )
         ):
             raise ProfileError("chain corpus does not support multi-component state searches")
-        chain_corpus_context = (
-            None
-            if profile.is_multi_component
-            else _chain_corpus_context(args, profile, repo_root, robot_vars, previous)
-        )
+        try:
+            chain_corpus_context = (
+                None
+                if profile.is_multi_component
+                else _chain_corpus_context(args, profile, repo_root, robot_vars, previous)
+            )
+        except (ValueError, ChainCorpusError) as exc:
+            raise ProfileError(str(exc)) from exc
         if (
             profile.fault_sweep.phase2_fault.state_search.replay_only
             and chain_corpus_context is None
@@ -7263,32 +7311,15 @@ def check_profile(
         allow_empty_corpus=bool(allow_empty_corpus),
     )
     for candidate in candidates:
-        if strict:
-            _validate_profile_asset_containment(candidate, resolved_repo_root)
         eval_mode = candidate.fault_sweep.evaluation_mode or "execute"
-        try:
-            validate_runtime_fault_mode_compat(candidate, eval_mode)
-        except RuntimeError as exc:
-            raise ProfileError(str(exc)) from exc
-        if candidate.memory.flash_wear and eval_mode != "execute":
-            raise ProfileError("flash wear requires an execute control")
-        validate_profile_runtime_inputs(candidate, resolved_repo_root)
-        if candidate.is_multi_component and any(
-            component.to_profile_config(candidate).fault_sweep.phase2_fault.state_search.corpus.enabled
-            for component in candidate.multi_component.components
-        ):
-            raise ProfileError("chain corpus does not support multi-component state searches")
-        ss_cfg = candidate.fault_sweep.phase2_fault.state_search
-        if ss_cfg.replay_only and not ss_cfg.corpus.path:
-            raise ProfileError("state_search.replay_only requires corpus.path or --corpus")
-        try:
-            _preflight_nonempty_chain_corpus(
-                corpus_args,
-                candidate,
-                resolved_repo_root,
-            )
-        except (ValueError, ChainCorpusError) as exc:
-            raise ProfileError(str(exc)) from exc
+        _validate_pre_calibration_profile(
+            candidate,
+            resolved_repo_root,
+            eval_mode=eval_mode,
+            strict=bool(strict),
+            no_control=False,
+            args=corpus_args,
+        )
     return profile
 
 

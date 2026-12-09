@@ -87,10 +87,18 @@ tardigrade demo --output-dir results/demo
 optional `--strict-profile`, `--allow-unknown-keys`, `--repo-root`,
 `--require-complete-state-search`, and `--allow-empty-corpus`) using
 the exact loader, pre-Renode runtime-input, `.repl`, slot, evaluation-mode,
-and audit-start chain-corpus preflight checks that `tardigrade audit` runs at
-startup, without requiring Renode or modifying any files. It prints
-`OK <profile.name>` for each valid profile and exits `0` when all pass or `2`
-with the refusal message on stderr when any profile fails.
+and audit-start chain-corpus preflight checks that `tardigrade audit` runs before
+calibration, without requiring Renode or modifying any files. In particular,
+`check` enforces every audit-start corpus refusal with the same message as
+`tardigrade audit`: an empty corpus (no active entries and no `seed_chains`)
+when `state_search.replay_only: true`, an empty corpus when
+`--require-complete-state-search` is passed (pass `--allow-empty-corpus` to
+waive either empty-corpus refusal), an unreadable or malformed `corpus.path`
+file, `corpus.path` set while `state_search.enabled: false`,
+`state_search.replay_only: true` without `corpus.path`, and chain corpora on
+multi-component profiles. It prints `OK <profile.name>` for each valid profile
+and exits `0` when all pass or `2` with the refusal message on stderr when any
+profile fails.
 
 `audit` runs the profile-driven audit runtime (`scripts/audit_bootloader.py`,
 `scripts/run_runtime_fault_sweep.py`, `tests/ota_fault_point.robot` and the
@@ -179,7 +187,7 @@ usage/profile refusals and infrastructure or incomplete-evidence errors:
 | `tardigrade report --markdown-summary` | `0` / `1` / `2` | `0` on success; `1` with `--fail-on-error` when any report failed/errored; `2` on usage or missing input |
 | `tardigrade report --junit` / `--sarif` / `--html` / `--output` | `0` / `2` | `0` on success; `2` on usage error, incompatible mode flag, bad `--output` suffix, or missing/malformed input |
 | `tardigrade merge-state-search` | `0` / `1` / `2` | `0` when merged without corpus policy failure; `1` on corpus policy failure; `2` on refusal or missing input |
-| `tardigrade corpus merge` / `publish-shard` / `supersede` | `0` / `1` / `2` | `0` published/validated; `1` on policy/provenance/write/`invalid_delta` refusal (writes refused `--summary` when requested, including missing/unreadable delta files on `merge` and `publish-shard`); `2` on usage or invalid CLI/profile arguments |
+| `tardigrade corpus merge` / `publish-shard` / `supersede` | `0` / `1` / `2` | `0` published/validated; `1` on policy/provenance/write/`invalid_delta`/`invalid_output` refusal (writes refused `--summary` when requested, including missing/unreadable delta files or unreadable `--output` corpora); `2` on usage or invalid CLI/profile arguments |
 | `tardigrade corpus ids` | `0` / `2` | `0` on success; `2` on usage or missing/invalid input |
 | `tardigrade demo`, `./demo` | `0` / `1` / `2` | `0` when both profiles match expectations; `1` when a smoke check fails; `2` on usage/setup/Renode error |
 | `tardigrade bisect` | `0` / `2` / `130` | `0` when a unique first-changed commit is found; `2` on usage, invalid input, or inconclusive result; `130` on interrupt |

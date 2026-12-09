@@ -1199,6 +1199,28 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Unified audit-start chain-corpus preflight checks between `check_profile()`
+  (`tardigrade check`) and `scripts/audit_bootloader.py`, raising `ProfileError`
+  (`PROFILE ERROR:` single-line stderr, exit `2`, without `--keep-run-artifacts`)
+  for every pre-calibration corpus refusal (empty replay-only or
+  `--require-complete-state-search` corpus, unreadable/malformed corpus file,
+  corpus configured while `state_search.enabled: false`, `replay_only` without
+  `corpus.path`, or multi-component corpus) and documenting the refusals in
+  `docs/installed-command.md`.
+- Classified unreadable or malformed `--output` / `corpus.output_path` corpora
+  in `tardigrade corpus publish-shard` under the dedicated `invalid_output`
+  refusal rule (naming the failing output path and loader error without writing
+  to `--output`) instead of `invalid_delta`, and added `invalid_output` to
+  `CORPUS_REFUSAL_RULES`, generated schemas, and `docs/chain-corpus.md`.
+- Replaced `tempfile.NamedTemporaryFile` (`0600`) with umask-honoring atomic
+  writes for merged state-search reports (`scripts/merge_state_search.py`) and
+  kept checkpoints rewritten by `_write_chain_corpus()`
+  (`scripts/audit_bootloader.py`), and moved corpus publication `flock` files
+  out of corpus directories into a per-user temp lock directory so corpora and
+  deltas leave no hidden `.<name>.lock` sidecars behind.
+- Printed the one-line publication summary (`published <path>: added N, kept N,
+  retired N`) on stdout for both forms of `tardigrade corpus merge` (matching
+  `publish-shard`).
 - Skipped redundant per-row `.read_fault_summary.json` sidecar `fsync` writes
   in `scripts/run_runtime_fault_sweep.py` when read faults are inactive or
   unchanged (while preserving per-row checkpoint read-fault summaries and the

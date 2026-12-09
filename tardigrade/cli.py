@@ -1741,15 +1741,36 @@ def main(argv=None):
                             delta_paths[0], deltas[0]
                         )
                     working_corpus, working_snapshot = load_corpus_snapshot(working_path)
-                    output_before_ids = (
-                        [
+                    if output_path.is_file():
+                        try:
+                            output_before_corpus = load_corpus(output_path)
+                        except ChainCorpusError as exc:
+                            reason = str(exc)
+                            if str(output_path) not in reason:
+                                reason = "{}: {}".format(output_path, reason)
+                            report = {
+                                "status": "refused",
+                                "added": [],
+                                "discoveries": [],
+                                "rekeyed": [],
+                                "retired": [],
+                                "retired_ids": [],
+                                "kept": [],
+                                "refused": [{"rule": "invalid_output", "reason": reason}],
+                            }
+                            if skipped_siblings is not None:
+                                report["skipped_siblings"] = skipped_siblings
+                            if args.summary:
+                                _write_json_atomic(args.summary, report)
+                            _print_corpus_refusal(report)
+                            return 1
+                        output_before_ids = [
                             entry["id"]
-                            for entry in load_corpus(output_path).get("entries") or ()
+                            for entry in output_before_corpus.get("entries") or ()
                             if entry.get("id")
                         ]
-                        if output_path.is_file()
-                        else []
-                    )
+                    else:
+                        output_before_ids = []
                     delta_shards = {
                         (delta.get("provenance") or {}).get("shard_index")
                         for delta in deltas
@@ -2065,6 +2086,14 @@ def main(argv=None):
                         item["entry_id"], ", ".join(item["purposes"]) or "no purpose",
                         item["reason"],
                     ))
+                print(
+                    "published {}: added {}, kept {}, retired {}".format(
+                        args.output,
+                        len(summary.get("added") or ()),
+                        len(summary.get("kept") or ()),
+                        len(retired),
+                    )
+                )
                 return 0
         if args.command == "init":
             if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):

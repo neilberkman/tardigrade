@@ -294,7 +294,7 @@ The update summary lists each entry newly retired and still retired at the end o
 ]
 ```
 
-The list appears in `summary.chain_corpus.summary.retired` in an unsharded audit report. A shard report's summary covers its replay evidence only, so its list shows what that replay alone would retire; the merge output is authoritative for a sharded run. `tardigrade corpus merge` prints one line per retired entry, such as `retired chain-... (boundary, new_coverage): corpus_size_limit`. It prints nothing when no entry is retired. `--summary PATH` writes the complete merge summary as JSON.
+The list appears in `summary.chain_corpus.summary.retired` in an unsharded audit report. A shard report's summary covers its replay evidence only, so its list shows what that replay alone would retire; the merge output is authoritative for a sharded run. `tardigrade corpus merge` prints one line per retired entry, such as `retired chain-... (boundary, new_coverage): corpus_size_limit`, followed by the one-line publication summary `published <path>: added N, kept N, retired N` (matching `publish-shard`). `--summary PATH` writes the complete merge summary as JSON.
 
 ## Importing an existing fixed list
 
@@ -405,7 +405,7 @@ and unsharded audits: `audit_delta_identity_missing`, `audit_failed`,
 `ever_passed_history`, `filename_shard_mismatch`, `firmware_identity_missing`,
 `incompatible_campaign`, `incompatible_firmware`, `incompatible_shard_count`,
 `incomplete_replay_evidence`, `incomplete_replay_status`, `invalid_delta`,
-`invalid_supersession`, `missing_final_replay_row`, `missing_replay_record`,
+`invalid_output`, `invalid_supersession`, `missing_final_replay_row`, `missing_replay_record`,
 `missing_replay_shard`, `plan_requires_recovery_trace`,
 `protected_entries_exceed_max_entries`, `protected_purpose_history`,
 `recorded_key_history`, `resolved_seed_identity`, `shard_count_mismatch`,
