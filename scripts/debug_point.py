@@ -59,6 +59,7 @@ from recovery_explanation import explain_profile_recovery_failures  # noqa: E402
 from recovery_state import PersistentState  # noqa: E402
 from renode_runner import (  # noqa: E402
     DEFAULT_ROBOT_SUITE,
+    attach_peripheral_compile_vars,
     ensure_tool,
     externalize_large_runtime_payloads,
     merge_robot_vars,
@@ -2479,8 +2480,11 @@ def run_debug(
             timeout_s=timeout_s,
             repo_root=repo_root,
         )
-        robot_vars = externalize_large_runtime_payloads(robot_vars, work_dir)
         env = prepare_run_environment(os.environ.copy(), bundle_dir, temp_root)
+        robot_vars = attach_peripheral_compile_vars(
+            robot_vars, target.profile, repo_root, work_dir, env=env
+        )
+        robot_vars = externalize_large_runtime_payloads(robot_vars, work_dir)
 
         cmd = [
             runner,

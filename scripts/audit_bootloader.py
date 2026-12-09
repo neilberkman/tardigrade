@@ -107,6 +107,8 @@ from fuzz_corpus import convert_corpus
 from renode_runner import (
     BUNDLED_ROBOT_SUITE,
     DEFAULT_ROBOT_SUITE,
+    PERIPHERAL_COMPILE_ROBOT_VARS,
+    attach_peripheral_compile_vars,
     calibrate_flash_timing,
     cleanup_transient_runtime_dirs,
     CalibrationResult,
@@ -2157,6 +2159,10 @@ _FAULT_PHASE_ONLY_CALIBRATION_ROBOT_VARS = frozenset((
     "NVS_CORRUPTION_MODES",
     "NVS_CORRUPTION_SEED",
     "NVS_CORRUPTION_VARIANTS_B64",
+    "PERIPHERAL_CACHE_DIR",
+    "PERIPHERAL_CACHE_ENABLED",
+    "PERIPHERAL_COMPILER_OPTIONS",
+    "PERIPHERAL_SOURCES",
     "PHASE2_FAULT_ENABLED",
     "PHASE2_FAULT_MAX_POINTS",
     "PHASE2_STATE_SEARCH_B64",
@@ -2736,6 +2742,11 @@ def _cache_robot_var_material(
         if not separator:
             entry["raw"] = str(raw)
             material.append(entry)
+            continue
+        if key in PERIPHERAL_COMPILE_ROBOT_VARS:
+            # Peripheral compilation lists and per-work-dir cache directories
+            # are derived from platform/extra_peripherals (already hashed
+            # separately) and must not perturb calibration or campaign digests.
             continue
         if checkout_root is not None and key == "CHAIN_CORPUS_SYMBOL_COMMAND_B64":
             # The command only resolves write sites during the recovery search.
@@ -4115,6 +4126,10 @@ def _main_single() -> int:
             work_dir = Path(temp_ctx.name)
             report_artifacts_dir = "temporary"
 
+        robot_vars = attach_peripheral_compile_vars(
+            robot_vars, profile, repo_root, work_dir
+        )
+
         timing_budget = None
         discovery: Optional[TriggerDiscoveryResult] = None
         geometry_preflight: Optional[Dict[str, Any]] = None
@@ -4159,6 +4174,16 @@ def _main_single() -> int:
                 return EXIT_ASSERTION_FAILURE
             profile = discovery.selected_profile or profile
             robot_vars = discovery.selected_robot_vars or robot_vars
+            robot_vars = attach_peripheral_compile_vars(
+                [
+                    v
+                    for v in robot_vars
+                    if not v.startswith(("PERIPHERAL_SOURCES:",))
+                ],
+                profile,
+                repo_root,
+                work_dir,
+            )
             print(
                 "Trigger discovery selected '{}' for '{}'.".format(
                     discovery.selected_strategy,

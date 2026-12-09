@@ -142,6 +142,10 @@ ${RESUME_TRACE_MAX_OPS}        1024
 ${RESUME_TRACE_TIME_SLICE}     0.02
 ${RESUME_TRACE_WALL_TIMEOUT_S}    30
 ${EXTRA_PERIPHERALS}           ${EMPTY}
+${PERIPHERAL_SOURCES}          ${EMPTY}
+${PERIPHERAL_CACHE_DIR}        ${EMPTY}
+${PERIPHERAL_CACHE_ENABLED}    true
+${PERIPHERAL_COMPILER_OPTIONS}    ${EMPTY}
 ${WATCHDOG_FREQUENCY}          ${EMPTY}
 ${FLASH_BACKEND}               ${EMPTY}
 ${FLASH_TIMING}                ${EMPTY}
@@ -217,6 +221,34 @@ ${TEST_TIMEOUT}                2 minutes
 Load Runtime Scenario
     [Documentation]    Profile-driven runtime scenario: load peripheral, platform, ELF, and seed images.
     Should Not Be Empty    ${BOOTLOADER_ELF}    BOOTLOADER_ELF is required
+    IF    '${PERIPHERAL_SOURCES}' != ''
+        Load Resolved Peripherals
+    ELSE
+        Load Default Bundled Peripherals
+        Run Keyword If    '${EXTRA_PERIPHERALS}' != ''    Load Extra Peripherals
+    END
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${PLATFORM_REPL}
+    Run Keyword If    '${WATCHDOG_FREQUENCY}' != ''    Execute Command    watchdogNs ClockFrequency ${WATCHDOG_FREQUENCY}
+    Execute Command    python "bus=monitor.Machine.SystemBus; observed_image_loads=set()"
+    Load Slot Image    exec       ${IMAGE_EXEC}        ${IMAGE_EXEC_LOAD_ADDR}
+    Load Slot Image    staging    ${IMAGE_STAGING}     ${IMAGE_STAGING_LOAD_ADDR}
+    Load Slot Image    tertiary   ${IMAGE_TERTIARY}    ${IMAGE_TERTIARY_LOAD_ADDR}
+    Load Slot Image    recovery   ${IMAGE_RECOVERY}    ${IMAGE_RECOVERY_LOAD_ADDR}
+    Execute Command    python "bus.LoadELF(r'${BOOTLOADER_ELF}'); observed_image_loads.add(('bootloader', r'${BOOTLOADER_ELF}', None))"
+
+Load Resolved Peripherals
+    [Documentation]    Compile or load a cached assembly for only the resolved peripheral sources.
+    Execute Command    $peripheral_sources_csv="${PERIPHERAL_SOURCES}"
+    Execute Command    $peripheral_cache_dir="${PERIPHERAL_CACHE_DIR}"
+    Execute Command    $peripheral_cache_enabled="${PERIPHERAL_CACHE_ENABLED}"
+    Execute Command    $peripheral_compiler_options="${PERIPHERAL_COMPILER_OPTIONS}"
+    ${peripheral_status}=    Execute Command    include "${ROOT}/scripts/load_peripherals.py"
+    Log    ${peripheral_status}    console=True
+    Should Contain    ${peripheral_status}    [tardigrade-peripherals]
+
+Load Default Bundled Peripherals
+    [Documentation]    Fallback path for standalone Robot invocations without resolved PERIPHERAL_SOURCES.
     Execute Command    include "${ROOT}/peripherals/ITardigradeFaultInjectable.cs"
     Execute Command    include "${ROOT}/peripherals/FlashTiming.cs"
     Execute Command    include "${ROOT}/peripherals/NVMemoryController.cs"
@@ -248,16 +280,6 @@ Load Runtime Scenario
     Execute Command    include "${ROOT}/peripherals/SPINORFlash.cs"
     Execute Command    include "${ROOT}/peripherals/I2CEEPROM.cs"
     Execute Command    include "${ROOT}/peripherals/PowerResetDomain.cs"
-    Run Keyword If    '${EXTRA_PERIPHERALS}' != ''    Load Extra Peripherals
-    Execute Command    mach create
-    Execute Command    machine LoadPlatformDescription @${PLATFORM_REPL}
-    Run Keyword If    '${WATCHDOG_FREQUENCY}' != ''    Execute Command    watchdogNs ClockFrequency ${WATCHDOG_FREQUENCY}
-    Execute Command    python "bus=monitor.Machine.SystemBus; observed_image_loads=set()"
-    Load Slot Image    exec       ${IMAGE_EXEC}        ${IMAGE_EXEC_LOAD_ADDR}
-    Load Slot Image    staging    ${IMAGE_STAGING}     ${IMAGE_STAGING_LOAD_ADDR}
-    Load Slot Image    tertiary   ${IMAGE_TERTIARY}    ${IMAGE_TERTIARY_LOAD_ADDR}
-    Load Slot Image    recovery   ${IMAGE_RECOVERY}    ${IMAGE_RECOVERY_LOAD_ADDR}
-    Execute Command    python "bus.LoadELF(r'${BOOTLOADER_ELF}'); observed_image_loads.add(('bootloader', r'${BOOTLOADER_ELF}', None))"
 
 Load Slot Image
     [Arguments]    ${slot}    ${path}    ${address}

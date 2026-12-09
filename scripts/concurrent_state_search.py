@@ -56,6 +56,7 @@ from recovery_state import PersistentState
 from recovery_trace_comparison import RecoveryTraceMismatch, compare_recovery_traces
 from renode_runner import (
     RenodeTimeoutError,
+    attach_peripheral_compile_vars,
     externalize_large_runtime_payloads,
     merge_robot_vars,
     parse_renode_point_timeout,
@@ -947,9 +948,11 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                 filtered_vars,
                 ["STATE_SEARCH_WORKER_DIR:{}".format(self.ipc_dir)],
             )
-            filtered_vars = externalize_large_runtime_payloads(filtered_vars, self.worker_dir)
-
             env = prepare_run_environment(os.environ.copy(), self.bundle_dir, self.temp_root)
+            filtered_vars = attach_peripheral_compile_vars(
+                filtered_vars, profile, self.repo_root, work_dir, env=env
+            )
+            filtered_vars = externalize_large_runtime_payloads(filtered_vars, self.worker_dir)
             cmd = [
                 renode_test,
                 "--renode-config", str(self.renode_config),

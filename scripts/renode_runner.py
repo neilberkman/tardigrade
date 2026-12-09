@@ -32,6 +32,10 @@ from memory_telemetry import (
     get_active_memory_tracker,
     read_cgroup_oom_kill_count,
 )
+from peripheral_sources import (
+    PeripheralSourceError,
+    resolve_runtime_peripheral_sources,
+)
 from profile_loader import HeuristicConfig, ProfileConfig, load_profile
 from renode_test import renode_test_command
 
@@ -57,6 +61,119 @@ _FILE_TRANSPORT_PAYLOADS = {
     "STIMULUS_FRAMES_B64": "STIMULUS_FRAMES_FILE",
     "STATE_PROBE_CONFIG_B64": "STATE_PROBE_CONFIG_FILE",
 }
+PERIPHERAL_CACHE_DISABLE_ENV = "TARDIGRADE_DISABLE_PERIPHERAL_CACHE"
+PERIPHERAL_CACHE_DIRNAME = ".peripheral_cache"
+PERIPHERAL_COMPILE_ROBOT_VARS = frozenset((
+    "PERIPHERAL_SOURCES",
+    "PERIPHERAL_CACHE_DIR",
+    "PERIPHERAL_CACHE_ENABLED",
+    "PERIPHERAL_COMPILER_OPTIONS",
+))
+
+
+def peripheral_cache_disabled(env: Optional[Dict[str, str]] = None) -> bool:
+    """Return True when peripheral assembly caching is explicitly disabled."""
+    source = env if env is not None else os.environ
+    raw = str(source.get(PERIPHERAL_CACHE_DISABLE_ENV, "")).strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def attach_peripheral_compile_vars(
+    robot_vars: List[str],
+    profile: Any,
+    repo_root: Path,
+    work_dir: Optional[Path],
+    env: Optional[Dict[str, str]] = None,
+) -> List[str]:
+    """Attach selective peripheral source list and per-work-dir assembly cache vars.
+
+    Preserves any existing ``PERIPHERAL_*`` variables so a run can anchor
+    ``PERIPHERAL_CACHE_DIR`` to its root work directory once and share the
+    compiled assembly across calibration, sessions, workers, and batches.
+    """
+    var_map: Dict[str, str] = {}
+    for entry in robot_vars:
+        key, sep, val = str(entry).partition(":")
+        if sep:
+            var_map[key] = val
+
+    additions: List[str] = []
+    if "PERIPHERAL_SOURCES" not in var_map:
+        platform_repl = var_map.get("PLATFORM_REPL", "").strip()
+        if not platform_repl and profile is not None:
+            raw_platform = getattr(profile, "platform", None)
+            resolve_fn = getattr(profile, "resolve_path", None)
+            if raw_platform and callable(resolve_fn):
+                try:
+                    platform_repl = str(resolve_fn(repo_root, raw_platform))
+                except Exception:
+                    platform_repl = ""
+        if platform_repl and Path(platform_repl).is_file():
+            extra_peripherals: List[str] = []
+            raw_extras = var_map.get("EXTRA_PERIPHERALS", "").strip()
+            if raw_extras:
+                extra_peripherals = [
+                    p.strip() for p in raw_extras.split(",") if p.strip()
+                ]
+            elif profile is not None:
+                profile_extras = getattr(profile, "extra_peripherals", None) or ()
+                resolve_fn = getattr(profile, "resolve_path", None)
+                if callable(resolve_fn):
+                    extra_peripherals = [
+                        str(resolve_fn(repo_root, p)) for p in profile_extras
+                    ]
+            extra_types: List[str] = []
+            if var_map.get("OTP_PERIPHERAL", "").strip() or getattr(
+                profile, "otp_peripheral", None
+            ):
+                extra_types.append("OTPMemory")
+            if var_map.get("NVM_CONTROLLER", "").strip() or getattr(
+                profile, "nvm_controller", None
+            ):
+                extra_types.append("GenericNvmController")
+            if var_map.get("I2C_FAULT_PERIPHERAL", "").strip() or getattr(
+                profile, "i2c_fault_peripheral", None
+            ):
+                extra_types.append("I2CFaultProxy")
+            try:
+                resolved_sources = resolve_runtime_peripheral_sources(
+                    platform_repl,
+                    repo_root,
+                    extra_peripherals=extra_peripherals,
+                    extra_types=extra_types,
+                    include_power_reset_domain=True,
+                )
+            except PeripheralSourceError:
+                resolved_sources = ()
+            if resolved_sources:
+                additions.append(
+                    "PERIPHERAL_SOURCES:{}".format(
+                        ",".join(str(p) for p in resolved_sources)
+                    )
+                )
+
+    cache_disabled = peripheral_cache_disabled(env)
+    if "PERIPHERAL_CACHE_ENABLED" not in var_map:
+        additions.append(
+            "PERIPHERAL_CACHE_ENABLED:{}".format(
+                "false" if cache_disabled else "true"
+            )
+        )
+    if (
+        not cache_disabled
+        and "PERIPHERAL_CACHE_DIR" not in var_map
+        and work_dir is not None
+    ):
+        cache_dir = Path(work_dir).resolve() / PERIPHERAL_CACHE_DIRNAME
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        additions.append("PERIPHERAL_CACHE_DIR:{}".format(cache_dir))
+
+    if not additions:
+        return list(robot_vars)
+    return merge_robot_vars(robot_vars, additions)
 
 
 def externalize_large_runtime_payloads(
@@ -1475,6 +1592,9 @@ def run_single_point(
         robot_vars = merge_robot_vars(
             robot_vars, ["POINT_BUDGET_S:{}".format(explicit_point_budget)]
         )
+    robot_vars = attach_peripheral_compile_vars(
+        robot_vars, profile, repo_root, work_dir, env=env
+    )
     robot_vars = externalize_large_runtime_payloads(robot_vars, point_dir)
 
     cmd = [
@@ -2071,6 +2191,9 @@ def run_batch(
         robot_vars = merge_robot_vars(
             robot_vars, ["POINT_BUDGET_S:{}".format(explicit_point_budget)]
         )
+    robot_vars = attach_peripheral_compile_vars(
+        robot_vars, profile, repo_root, work_dir, env=env
+    )
     robot_vars = externalize_large_runtime_payloads(robot_vars, batch_dir)
     cmd = [
         renode_test,
