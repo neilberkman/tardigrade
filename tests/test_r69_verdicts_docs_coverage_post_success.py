@@ -352,3 +352,45 @@ def test_item438_unclassified_counts_distinct_states_and_excludes_dismissed_cand
         "finding_without_result_row",
     ):
         assert f"`{reason}`" in writing
+
+
+# ---------------------------------------------------------------------------
+# Item 441: allow_fault_after_success suppresses active-handler CFSR/HFSR
+# ---------------------------------------------------------------------------
+
+
+def test_item441_allow_fault_after_success_suppresses_nonzero_cfsr_hfsr() -> None:
+    """Item 441: checks held + allow_fault_after_success + active fault + nonzero CFSR/HFSR => success."""
+    from tests.test_deliberate_fault_after_success import CHECKS, _build_harness
+
+    def step(state, _machine, cpu, mem, fire_fault):
+        hook = state["hooks"].get(0x10100020)
+        if hook is not None:
+            hook(cpu, 0x10100020)
+        state["pc"] = 0x10100060
+        mem[0x20000200] = 1
+        mem[0x20000204] = 5
+        state["instructions"] = 500
+        state["virtual_time"].seconds = 0.005
+        fire_fault(3, set_cfsr=0x00020000, set_hfsr=0x40000000)
+        state["pc"] = 0x10100080
+        state["virtual_time"].seconds = 0.020
+
+    ns, state, _m, cpu = _build_harness(
+        step_fn=step,
+        memory_specs=CHECKS,
+        mem_values={0x20000200: 0, 0x20000204: 0},
+        initial_vtor=0x10100000,
+        allow_fault_after_success=True,
+        cpu_model="cortex-m4",
+    )
+    p2_status = ns["run_until_done"](cpu, time_slice="0.02", max_iters=4)
+    outcome, _cls, sigs = ns["evaluate_boot_outcome"](
+        state["vtor"], state["pc"], fault_injected=False, p2_status=p2_status
+    )
+    assert outcome == "success"
+    rec = sigs["recovery_execution"]
+    assert rec["post_success_fault_suppressed"] is True
+    assert rec["hardfault_observed"] is False
+    assert rec["cfsr"] == "0x00020000"
+    assert rec["hfsr"] == "0x40000000"

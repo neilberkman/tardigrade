@@ -1286,6 +1286,26 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Finding-bearing `FAIL` verdicts are now preserved (appending the auxiliary
+  incompleteness note without flipping `verdict_status` to `error`) when
+  geometry preflight, state-fuzz, fuzz-crash, terminal-error, or
+  authorization-review checks are incomplete; `PASS` and zero-finding
+  missing-expected-issues `FAIL` verdicts still downgrade to `INCONCLUSIVE`.
+- `known_findings` now excludes dismissed and timed-out rows from raw
+  candidate-state discovery, counts distinct failure states (not raw points)
+  for `summary.runtime_sweep.unclassified_findings` when no classes are
+  configured, and documents legacy cross-list OR semantics and all five
+  `unclassified_states[].reason` values in `docs/writing-profiles.md`.
+- `success_criteria.allow_fault_after_success: true` now suppresses nonzero
+  `CFSR`/`HFSR` on ARMv7-M/v8-M cores while the CPU remains in the deliberate
+  post-success fault exception (`IPSR` 3-6) and all success checks held before
+  and at run end (recovered thread-mode faults and uncorrectable MRAM reads
+  remain classified as faults).
+- Aligned `docs/how-it-works.md`, `docs/writing-profiles.md`, and generated
+  profile/report field references with code for timeout campaign-incomplete
+  `FAIL` verdicts, `expect.control_outcome` fault-point comparison, explicitly
+  declared `metadata_fault_regions` (`named_metadata_only`) coverage, and
+  `update_trigger: auto`-only discovery.
 - Parallel sweep `ProcessPoolExecutor` pools (`scripts/sweep.py`) now install
   an `_inherit_environment` initializer so workers under Python 3.14+
   `forkserver` receive the caller's current `os.environ` instead of a stale

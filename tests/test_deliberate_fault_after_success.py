@@ -1545,8 +1545,11 @@ def test_armv6m_ignores_renode_cfsr_hfsr_for_post_success_spin_and_recovered_fau
     assert sig_m0_no["recovery_execution"]["ipsr"] == 3
     assert sig_m0_no["recovery_execution"]["hardfault_observed"] is True
 
-    # 2. Same sticky CFSR/HFSR on ARMv7-M (cortex-m4) and ARMv8-M (cortex-m33)
-    #    MUST preserve existing behavior and classify as hard_fault!
+    # 2. On ARMv7-M (cortex-m4) and ARMv8-M (cortex-m33), spinning inside an
+    #    active post-success fault handler (IPSR=3) with allow_fault_after_success=True
+    #    suppresses nonzero CFSR/HFSR too (crash handlers may preserve fault status
+    #    registers for the next boot), while allow_fault_after_success=False still
+    #    classifies as hard_fault.
     for model in ("cortex-m4", "cortex-m33"):
         ns_v7, state_v7, _m7, cpu_v7 = _build_harness(
             step_fn=spin_step,
@@ -1560,12 +1563,28 @@ def test_armv6m_ignores_renode_cfsr_hfsr_for_post_success_spin_and_recovered_fau
         out_v7, _s7, sig_v7 = ns_v7["evaluate_boot_outcome"](
             state_v7["vtor"], state_v7["pc"], fault_injected=False, p2_status=st_v7
         )
-        assert out_v7 == "hard_fault", model
+        assert out_v7 == "success", model
         rec_v7 = sig_v7["recovery_execution"]
         assert rec_v7["fault_status_registers_supported"] is True
         assert rec_v7["cfsr"] == "0x00010000"
         assert rec_v7["hfsr"] == "0x40000000"
-        assert rec_v7["hardfault_observed"] is True
+        assert rec_v7["post_success_fault_suppressed"] is True
+        assert rec_v7["hardfault_observed"] is False
+
+        ns_v7_no, state_v7_no, _m7n, cpu_v7_no = _build_harness(
+            step_fn=spin_step,
+            memory_specs=CHECKS,
+            mem_values={0x20000200: 0, 0x20000204: 0},
+            initial_vtor=0x10100000,
+            allow_fault_after_success=False,
+            cpu_model=model,
+        )
+        st_v7_no = ns_v7_no["run_until_done"](cpu_v7_no, time_slice="0.02", max_iters=5)
+        out_v7_no, _s7n, sig_v7_no = ns_v7_no["evaluate_boot_outcome"](
+            state_v7_no["vtor"], state_v7_no["pc"], fault_injected=False, p2_status=st_v7_no
+        )
+        assert out_v7_no == "hard_fault", model
+        assert sig_v7_no["recovery_execution"]["hardfault_observed"] is True
 
     # 3. Recovered fault (handler returns to thread mode IPSR=0) with Renode
     #    leaving sticky CFSR/HFSR: ARMv6-M sees success, ARMv7-M sees hard_fault.
