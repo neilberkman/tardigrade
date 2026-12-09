@@ -1130,43 +1130,135 @@ def _evaluate_semantic_assertions(
         or (isinstance(phase_map, dict) and phase_map)
     ):
         seq = result.get("update_sequence")
-        records = seq.get("phase_records") if isinstance(seq, dict) else None
-        if isinstance(records, list):
-            for rec in records:
-                if not isinstance(rec, dict):
-                    continue
-                p_name = str(rec.get("phase_name") or "")
-                p_state = rec.get("semantic_state")
-                if not isinstance(p_state, dict):
-                    signals = rec.get("signals")
-                    if isinstance(signals, dict) and isinstance(
-                        signals.get("semantic_state"), dict
-                    ):
-                        p_state = signals.get("semantic_state")
-                if (
-                    isinstance(clean_phase_expectations, dict)
-                    and clean_phase_expectations
-                    and rec.get("fault_injection") is False
+        records = (
+            seq.get("phase_records")
+            if isinstance(seq, dict) and isinstance(seq.get("phase_records"), list)
+            else []
+        )
+        seen_phase_names: set[str] = set()
+        seen_clean_phase_names: set[str] = set()
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            p_name = str(rec.get("phase_name") or "").strip()
+            if p_name:
+                seen_phase_names.add(p_name)
+                if rec.get("fault_injection") is False:
+                    seen_clean_phase_names.add(p_name)
+            p_state = rec.get("semantic_state")
+            if not isinstance(p_state, dict):
+                signals = rec.get("signals")
+                if isinstance(signals, dict) and isinstance(
+                    signals.get("semantic_state"), dict
                 ):
+                    p_state = signals.get("semantic_state")
+            if (
+                isinstance(clean_phase_expectations, dict)
+                and clean_phase_expectations
+                and rec.get("fault_injection") is False
+            ):
+                p_fail, p_obs = _evaluate_scope_expectations_on_state(
+                    p_state,
+                    clean_phase_expectations,
+                    "clean_phases",
+                    phase_name=p_name or None,
+                )
+                failures.extend(p_fail)
+                observation_failures.extend(p_obs)
+            if isinstance(phase_map, dict) and p_name in phase_map:
+                p_exp = phase_map[p_name]
+                if isinstance(p_exp, dict) and p_exp:
                     p_fail, p_obs = _evaluate_scope_expectations_on_state(
                         p_state,
-                        clean_phase_expectations,
-                        "clean_phases",
-                        phase_name=p_name or None,
+                        p_exp,
+                        "phases.{}".format(p_name),
+                        phase_name=p_name,
                     )
                     failures.extend(p_fail)
                     observation_failures.extend(p_obs)
-                if isinstance(phase_map, dict) and p_name in phase_map:
-                    p_exp = phase_map[p_name]
-                    if isinstance(p_exp, dict) and p_exp:
-                        p_fail, p_obs = _evaluate_scope_expectations_on_state(
-                            p_state,
-                            p_exp,
-                            "phases.{}".format(p_name),
-                            phase_name=p_name,
-                        )
-                        failures.extend(p_fail)
-                        observation_failures.extend(p_obs)
+
+        is_control_row = bool(
+            result.get("is_control")
+            or str(result.get("fault_type") or "").strip().lower() == "control"
+        )
+        seq_executed_phases: set[str] = set()
+        seq_clean_phases: List[str] = []
+        if isinstance(seq, dict):
+            raw_seq_phases = seq.get("phases")
+            if isinstance(raw_seq_phases, list):
+                for item in raw_seq_phases:
+                    token = str(item or "").strip()
+                    if token:
+                        seq_executed_phases.add(token)
+            raw_seq_clean = seq.get("clean_phases")
+            if isinstance(raw_seq_clean, list):
+                for item in raw_seq_clean:
+                    token = str(item or "").strip()
+                    if token:
+                        seq_executed_phases.add(token)
+                        if token not in seq_clean_phases:
+                            seq_clean_phases.append(token)
+            raw_fault_phase = str(seq.get("fault_phase") or "").strip()
+            if raw_fault_phase:
+                seq_executed_phases.add(raw_fault_phase)
+        profile_phases: List[str] = []
+        profile_clean_phases: List[str] = []
+        for phase_cfg in getattr(profile, "update_sequence", None) or ():
+            pname_cfg = str(getattr(phase_cfg, "name", "") or "").strip()
+            if not pname_cfg:
+                continue
+            if pname_cfg not in profile_phases:
+                profile_phases.append(pname_cfg)
+            if not bool(getattr(phase_cfg, "fault_injection", False)):
+                if pname_cfg not in profile_clean_phases:
+                    profile_clean_phases.append(pname_cfg)
+
+        if isinstance(phase_map, dict):
+            for raw_expected_phase, p_exp in phase_map.items():
+                if not (isinstance(p_exp, dict) and p_exp):
+                    continue
+                expected_phase = str(raw_expected_phase or "").strip()
+                if not expected_phase or expected_phase in seen_phase_names:
+                    continue
+                phase_required = bool(
+                    is_control_row
+                    or expected_phase in seq_executed_phases
+                    or (isinstance(seq, dict) and expected_phase in profile_phases)
+                )
+                if phase_required:
+                    observation_failures.append(
+                        {
+                            "scope": "phases.{}".format(expected_phase),
+                            "phase_name": expected_phase,
+                            "path": "phases.{}".format(expected_phase),
+                            "expected": "phase record for '{}'".format(expected_phase),
+                            "actual": "<missing phase record>",
+                            "reason": "missing_phase_record",
+                        }
+                    )
+
+        if isinstance(clean_phase_expectations, dict) and clean_phase_expectations:
+            required_clean_phases = (
+                seq_clean_phases
+                if seq_clean_phases
+                else (
+                    profile_clean_phases
+                    if (is_control_row or isinstance(seq, dict))
+                    else []
+                )
+            )
+            for clean_phase_name in required_clean_phases:
+                if clean_phase_name not in seen_clean_phase_names:
+                    observation_failures.append(
+                        {
+                            "scope": "clean_phases",
+                            "phase_name": clean_phase_name,
+                            "path": "clean_phases.{}".format(clean_phase_name),
+                            "expected": "clean phase record for '{}'".format(clean_phase_name),
+                            "actual": "<missing phase record>",
+                            "reason": "missing_phase_record",
+                        }
+                    )
 
     return failures, observation_failures
 
@@ -1400,6 +1492,17 @@ def _evaluate_invariants(
     boot_register_values = getattr(
         profile.success_criteria, "boot_register_values", None
     ) or None
+    extra_invariant_kwargs: Dict[str, Any] = {}
+    profile_update_seq = getattr(profile, "update_sequence", None) or ()
+    if profile_update_seq:
+        extra_invariant_kwargs["update_sequence_phases"] = [
+            {
+                "name": str(getattr(p, "name", "") or "").strip(),
+                "fault_injection": bool(getattr(p, "fault_injection", False)),
+            }
+            for p in profile_update_seq
+            if str(getattr(p, "name", "") or "").strip()
+        ]
     violations = run_invariants(
         fault_result,
         invariant_fns,
@@ -1415,6 +1518,7 @@ def _evaluate_invariants(
         boot_register_values=boot_register_values,
         result_signals=invariant_signals,
         result_dict=result,
+        **extra_invariant_kwargs,
     )
     violation_dicts = []
     for v in violations:

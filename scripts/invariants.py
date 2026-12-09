@@ -5485,6 +5485,7 @@ def check_stimulus_completion(
     result_dict: Optional[Dict[str, Any]] = None,
     boot_cycles: Optional[List[Dict[str, Any]]] = None,
     invariant_config: Optional[Dict[str, Any]] = None,
+    update_sequence_phases: Optional[Sequence[Dict[str, Any]]] = None,
     **_kwargs: Any,
 ) -> None:
     """Verify expected host stimulus exchanges completed cleanly.
@@ -5524,6 +5525,7 @@ def check_stimulus_completion(
     )
 
     # 1. Check preceding clean update_sequence phases first (fail closed).
+    is_control = bool(result.is_control or row.get("is_control", False))
     sequence = row.get("update_sequence")
     phase_records = (
         sequence.get("phase_records")
@@ -5534,10 +5536,13 @@ def check_stimulus_completion(
         clean_require_present, clean_require_exchanges = _resolve_stimulus_scope_policy(
             cfg, "clean_phases"
         )
+        seen_clean_phase_names: List[str] = []
         for p_idx, prec in enumerate(phase_records):
             if not isinstance(prec, dict) or prec.get("fault_injection") is not False:
                 continue
-            pname = str(prec.get("phase_name") or "phase_{}".format(p_idx))
+            pname = str(prec.get("phase_name") or "phase_{}".format(p_idx)).strip()
+            if pname:
+                seen_clean_phase_names.append(pname)
             phase_status = prec.get("stimulus_status")
             issue = _stimulus_status_is_incomplete(
                 phase_status,
@@ -5561,7 +5566,88 @@ def check_stimulus_completion(
                     },
                 )
 
-    is_control = bool(result.is_control or row.get("is_control", False))
+        expected_clean_phases: List[str] = []
+        if isinstance(sequence, dict):
+            raw_seq_clean = sequence.get("clean_phases")
+            if isinstance(raw_seq_clean, list):
+                for item in raw_seq_clean:
+                    token = str(item or "").strip()
+                    if token and token not in expected_clean_phases:
+                        expected_clean_phases.append(token)
+        if not expected_clean_phases and update_sequence_phases:
+            for item in update_sequence_phases:
+                if isinstance(item, dict) and not bool(item.get("fault_injection", False)):
+                    token = str(item.get("name") or "").strip()
+                    if token and token not in expected_clean_phases:
+                        expected_clean_phases.append(token)
+        if not expected_clean_phases and isinstance(sequence, dict):
+            raw_seq_phases = sequence.get("phases")
+            fault_phase_name = str(sequence.get("fault_phase") or "").strip()
+            if isinstance(raw_seq_phases, list) and fault_phase_name:
+                for item in raw_seq_phases:
+                    token = str(item or "").strip()
+                    if token and token != fault_phase_name and token not in expected_clean_phases:
+                        expected_clean_phases.append(token)
+
+        require_clean_records = bool(
+            is_control
+            or isinstance(sequence, dict)
+            or clean_require_present
+            or clean_require_exchanges
+        )
+        if require_clean_records:
+            for expected_clean in expected_clean_phases:
+                if expected_clean not in seen_clean_phase_names:
+                    raise InvariantViolation(
+                        "stimulus_completion",
+                        "clean update_sequence phase '{}' is missing from update_sequence.phase_records".format(
+                            expected_clean
+                        ),
+                        result,
+                        details={
+                            "finding_code": "stimulus_incomplete_clean_phase",
+                            "scope": "clean_phase",
+                            "policy_scope": "clean_phases",
+                            "phase_name": expected_clean,
+                            "reason": "missing_phase_record",
+                            "expected": 0,
+                            "completed": 0,
+                            "pending": 0,
+                            "rejected": 0,
+                            "timed_out": 0,
+                            "cancelled": 0,
+                            "intentionally_cancelled": 0,
+                            "producer_failed": 0,
+                            "errors": [],
+                        },
+                    )
+            if (
+                not expected_clean_phases
+                and not seen_clean_phase_names
+                and isinstance(sequence, dict)
+                and (clean_require_present or clean_require_exchanges)
+            ):
+                raise InvariantViolation(
+                    "stimulus_completion",
+                    "clean update_sequence phase record is missing from update_sequence.phase_records",
+                    result,
+                    details={
+                        "finding_code": "stimulus_incomplete_clean_phase",
+                        "scope": "clean_phase",
+                        "policy_scope": "clean_phases",
+                        "reason": "missing_phase_record",
+                        "expected": 0,
+                        "completed": 0,
+                        "pending": 0,
+                        "rejected": 0,
+                        "timed_out": 0,
+                        "cancelled": 0,
+                        "intentionally_cancelled": 0,
+                        "producer_failed": 0,
+                        "errors": [],
+                    },
+                )
+
     if is_control and not require_on_control:
         return
     if not is_control and not require_on_faulted:

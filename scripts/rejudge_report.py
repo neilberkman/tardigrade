@@ -961,8 +961,8 @@ def rejudge_report(
         rejudged["profile_path"] = str(profile.profile_path)
     if repo_root is not None:
         rejudged["project_root"] = str(Path(repo_root).expanduser().resolve())
-    elif isinstance(report.get("project_root"), str) and report["project_root"].strip():
-        rejudged["project_root"] = report["project_root"]
+    elif isinstance(report_data.get("project_root"), str) and report_data["project_root"].strip():
+        rejudged["project_root"] = report_data["project_root"]
     rejudged["verdict"] = verdict
     rejudged["expect"] = {
         "should_find_issues": profile.expect.should_find_issues,
