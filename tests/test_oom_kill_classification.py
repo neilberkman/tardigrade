@@ -138,6 +138,12 @@ def run_rs_worker_loop(ipc_dir: Path, *, die_on_boot: bool):
         }}),
         encoding="utf-8",
     )
+    if not die_on_boot and PEER_READY_MARKER is not None:
+        # Ensure worker 1 has written ready.json before worker 0 signals ready,
+        # so the coordinator admits worker 1 before dispatching the 2-state frontier.
+        wait_deadline = time.monotonic() + 10.0
+        while not PEER_READY_MARKER.is_file() and time.monotonic() < wait_deadline:
+            time.sleep(0.01)
     (ipc_dir / "ready.json").write_text(
         json.dumps({{
             "ok": True,
@@ -185,9 +191,6 @@ def run_rs_worker_loop(ipc_dir: Path, *, die_on_boot: bool):
             if die_on_boot:
                 simulate_sigkill()
             if PEER_READY_MARKER is not None:
-                wait_deadline = time.monotonic() + 5.0
-                while not PEER_READY_MARKER.is_file() and time.monotonic() < wait_deadline:
-                    time.sleep(0.01)
                 time.sleep(0.08)
             else:
                 time.sleep(0.05)
