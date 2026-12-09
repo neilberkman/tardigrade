@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from boot_time_breakdown import add_emulator_start_to_breakdown
+from chain_keys import entry_id as chain_entry_id
 from first_cut_states import compute_first_cut_states
 from memory_telemetry import (
     RunMemoryTracker,
@@ -51,9 +52,11 @@ from recovery_checkpoint import (
 from recovery_search import (
     RecoveryStateExplorer,
     SearchWallTimeReached,
+    _PrefixWalker,
+    format_cut,
     select_first_cut_operations,
 )
-from recovery_state import PersistentState
+from recovery_state import PersistentState, apply_interrupted_operation
 from recovery_trace_comparison import RecoveryTraceMismatch, compare_recovery_traces
 from renode_runner import (
     RenodeTimeoutError,
@@ -464,12 +467,14 @@ class ConcurrentBootCoordinator:
             Tuple[Any, ...],
             Tuple[int, Dict[str, Any], List[Dict[str, Any]], PersistentState],
         ] = {}
+        self._completed_boot_s: Dict[Tuple[Any, ...], float] = {}
         self._per_worker: Dict[int, Dict[str, Any]] = {
             w.worker_id: {
                 "worker_id": int(w.worker_id),
                 "startup_s": round(float(getattr(w, "startup_s", 0.0) or 0.0), 6),
                 "boots_completed": 0,
                 "boots_committed": 0,
+                "replay_boots_completed": 0,
                 "speculative_boots_discarded": 0,
                 "active_s": 0.0,
             }
@@ -488,6 +493,7 @@ class ConcurrentBootCoordinator:
                 "startup_s": round(float(getattr(worker, "startup_s", 0.0) or 0.0), 6),
                 "boots_completed": 0,
                 "boots_committed": 0,
+                "replay_boots_completed": 0,
                 "speculative_boots_discarded": 0,
                 "active_s": 0.0,
             }
@@ -549,8 +555,12 @@ class ConcurrentBootCoordinator:
             measured_active = float(boot_s) if boot_s and boot_s > 0 else elapsed_wall
             stats = self._per_worker[wid]
             stats["boots_completed"] += 1
-            stats["active_s"] += min(elapsed_wall, measured_active) if elapsed_wall > 0 else measured_active
+            if isinstance(key, tuple) and key and key[0] == "corpus_replay":
+                stats["replay_boots_completed"] += 1
+            active_add = min(elapsed_wall, measured_active) if elapsed_wall > 0 else measured_active
+            stats["active_s"] += active_add
             self._completed[key] = (wid, result, ops, trace_base)
+            self._completed_boot_s[key] = active_add
         for worker in self.workers:
             wid = worker.worker_id
             if wid not in self._in_flight_cc:
@@ -673,6 +683,477 @@ class ConcurrentBootCoordinator:
                 record_read_set=record_rs,
                 allow_snapshot_start=True,
             )
+
+    def run_parallel_corpus_replay(
+        self,
+        explorer: RecoveryStateExplorer,
+        started: float,
+        prefix_dedup_enabled: bool,
+        deeper_key_prefixes: Any,
+        deeper_point_prefixes: Any,
+        defer_entries: Callable[[Sequence[Any], str], None],
+    ) -> int:
+        """Replay independent corpus chains across all ready workers with serial commit order.
+
+        Each chain's cuts always run in strict sequence (cut k+1 waits for cut k's
+        recovery trace), shared non-final prefixes are coalesced when determinism
+        is verified, newly admitted peer workers join replay as soon as ready, and
+        all rows, traces, frames, coverage, and records commit in canonical serial
+        order.
+        """
+        if self._started_at is None:
+            self._started_at = self.clock()
+        max_entries = int(explorer.corpus_replay_max_entries)
+        all_entries = list(explorer.corpus_entries)
+        window = all_entries[:max_entries]
+        overflow = all_entries[max_entries:]
+        records = explorer.summary["corpus"]["records"]
+
+        entry_states: List[Dict[str, Any]] = []
+        for ordinal, entry in enumerate(window):
+            expected_cuts = len(entry.get("keys") or entry.get("point_ids") or ())
+            entry_states.append({
+                "ordinal": ordinal,
+                "entry": entry,
+                "expected_cuts": expected_cuts,
+                "record": {
+                    "entry_id": str(entry.get("id") or ""),
+                    "status": "replayed",
+                    "previous_outcome": entry.get("last_outcome"),
+                    "resolutions": [],
+                    "resolved_keys": [],
+                },
+                "operations": explorer.calibration_operations,
+                "trace_base": explorer.initial_state,
+                "chain": (),
+                "next_cut": 0,
+                "status": "ready_to_resolve" if expected_cuts > 0 else "finished",
+                "pending_step": None,
+                "steps": [],
+                "commit_cut": 0,
+                "final_result": None,
+            })
+
+        prefix_cache: Dict[Any, Dict[str, Any]] = {}
+        claimed_prefixes: Dict[Any, Dict[str, Any]] = {}
+        waiting_on_prefix: Dict[Any, List[Dict[str, Any]]] = {}
+        in_flight_entries: Dict[Tuple[str, int, int], Tuple[Dict[str, Any], Dict[str, Any]]] = {}
+
+        def _prepare_entry(est: Dict[str, Any]) -> None:
+            while est["status"] == "ready_to_resolve":
+                cut_index = est["next_cut"]
+                if cut_index >= est["expected_cuts"]:
+                    est["status"] = "finished"
+                    return
+                entry = est["entry"]
+                position, resolution, requested_key = explorer._resolve_corpus_cut(
+                    entry, cut_index, est["operations"]
+                )
+                public_resolution = dict(resolution)
+                observed = public_resolution.pop("observed", None)
+                if observed is not None:
+                    public_resolution["observed_key"] = observed
+                if position is None:
+                    est["steps"].append({
+                        "kind": "not_found",
+                        "cut_index": cut_index,
+                        "public_resolution": public_resolution,
+                        "requested_key": requested_key,
+                    })
+                    est["next_cut"] = est["expected_cuts"]
+                    est["status"] = "finished"
+                    return
+                observed_key = resolution["observed"]
+                operation = est["operations"][position]
+                walker = _PrefixWalker(
+                    est["trace_base"], est["operations"], explorer.erase_fill
+                )
+                prefix, erases = walker.state_at(position)
+                candidate = apply_interrupted_operation(
+                    prefix,
+                    operation,
+                    backend_kind=explorer.backend_kind,
+                    torn_word_mode=explorer._mode_for_cut(
+                        operation, cut_index + 1, est["chain"]
+                    ),
+                    erase_fill=explorer.erase_fill,
+                    corruption_seed=explorer.corruption_seed,
+                    total_erases=erases,
+                    page_size=explorer.page_size,
+                    program_unit=explorer.program_unit,
+                )
+                next_chain = est["chain"] + (format_cut(operation, explorer.flash_base),)
+                is_final_cut = (cut_index + 1 == est["expected_cuts"])
+                generation = cut_index + 1
+                configured_prefix = (entry.get("keys") or ())[:cut_index + 1]
+                resolved_so_far = [
+                    s["observed"] for s in est["steps"] if "observed" in s
+                ] + [observed_key]
+                prefix_id = chain_entry_id(configured_prefix or resolved_so_far)
+                point_prefix = tuple((entry.get("point_ids") or ())[:cut_index + 1])
+                shared_deeper = bool(
+                    prefix_dedup_enabled
+                    and (
+                        prefix_id in deeper_key_prefixes
+                        or (point_prefix and point_prefix in deeper_point_prefixes)
+                    )
+                )
+                if not is_final_cut or shared_deeper:
+                    needs_trace = True
+                elif explorer.replay_only or not explorer._reuse_corpus_states:
+                    needs_trace = False
+                elif explorer.order == "best_first":
+                    needs_trace = True
+                else:
+                    needs_trace = generation < explorer.max_cuts
+                prefix_key = None
+                if prefix_dedup_enabled:
+                    prefix_key = (
+                        candidate.identity_hex(),
+                        tuple(
+                            (
+                                str(c.get("operation", "")),
+                                int(c.get("operation_index", 0)),
+                                int(c.get("trace_sequence", 0)),
+                                str(c.get("address", "")),
+                            )
+                            for c in next_chain
+                        ),
+                    )
+                step_info = {
+                    "cut_index": cut_index,
+                    "candidate": candidate,
+                    "chain": next_chain,
+                    "operation": operation,
+                    "is_final_cut": is_final_cut,
+                    "generation": generation,
+                    "configured_prefix": configured_prefix,
+                    "prefix_id": prefix_id,
+                    "needs_trace": needs_trace,
+                    "prefix_key": prefix_key,
+                    "public_resolution": public_resolution,
+                    "observed": observed_key,
+                }
+                if prefix_dedup_enabled and not is_final_cut:
+                    cached = prefix_cache.get(prefix_key)
+                    if cached is not None and (not needs_trace or cached["has_trace"]):
+                        est["steps"].append({
+                            "kind": "reused",
+                            **step_info,
+                            "cached": cached,
+                        })
+                        est["operations"] = cached["operations"]
+                        est["trace_base"] = cached["trace_base"]
+                        est["chain"] = next_chain
+                        est["next_cut"] = cut_index + 1
+                        continue
+                    claimed = claimed_prefixes.get(prefix_key)
+                    if claimed is not None and (not needs_trace or claimed["has_trace"]):
+                        est["pending_step"] = step_info
+                        est["status"] = "waiting_prefix"
+                        waiting_on_prefix.setdefault(prefix_key, []).append(est)
+                        return
+                if prefix_dedup_enabled and prefix_key is not None:
+                    cached = prefix_cache.get(prefix_key)
+                    claimed = claimed_prefixes.get(prefix_key)
+                    if (
+                        (cached is None or (needs_trace and not cached["has_trace"]))
+                        and (
+                            claimed is None
+                            or (needs_trace and not claimed["has_trace"])
+                        )
+                    ):
+                        claimed_prefixes[prefix_key] = {
+                            "owner": (est["ordinal"], cut_index),
+                            "has_trace": bool(needs_trace),
+                        }
+                est["pending_step"] = step_info
+                est["status"] = "ready_to_dispatch"
+                return
+
+        def _harvest_completions() -> bool:
+            harvested = False
+            for dispatch_key, (est, step_info) in list(in_flight_entries.items()):
+                if dispatch_key not in self._completed:
+                    continue
+                harvested = True
+                in_flight_entries.pop(dispatch_key)
+                wid, result, raw_ops, trace_base = self._completed.pop(dispatch_key)
+                boot_elapsed_s = self._completed_boot_s.pop(dispatch_key, 0.0)
+                normalized_ops = explorer._normalize_trace(raw_ops)
+                est["steps"].append({
+                    "kind": "booted",
+                    **step_info,
+                    "worker_id": wid,
+                    "result": result,
+                    "operations": normalized_ops,
+                    "trace_base": trace_base,
+                    "boot_elapsed_s": boot_elapsed_s,
+                })
+                est["operations"] = normalized_ops
+                est["trace_base"] = trace_base
+                est["chain"] = step_info["chain"]
+                est["next_cut"] = step_info["cut_index"] + 1
+                est["pending_step"] = None
+                est["status"] = (
+                    "finished"
+                    if est["next_cut"] >= est["expected_cuts"]
+                    else "ready_to_resolve"
+                )
+                pk = step_info["prefix_key"]
+                if prefix_dedup_enabled and pk is not None:
+                    prev_cached = prefix_cache.get(pk)
+                    if prev_cached is None or (
+                        step_info["needs_trace"] and not prev_cached["has_trace"]
+                    ):
+                        prefix_cache[pk] = {
+                            "result": result,
+                            "operations": normalized_ops,
+                            "trace_base": trace_base,
+                            "has_trace": bool(step_info["needs_trace"]),
+                        }
+                    claimed = claimed_prefixes.get(pk)
+                    if claimed is not None and claimed["owner"] == (
+                        est["ordinal"],
+                        step_info["cut_index"],
+                    ):
+                        claimed_prefixes.pop(pk, None)
+                    waiters = waiting_on_prefix.get(pk)
+                    if waiters:
+                        still_waiting: List[Dict[str, Any]] = []
+                        cached_now = prefix_cache.get(pk)
+                        for w_est in waiters:
+                            w_step = w_est["pending_step"]
+                            if cached_now is not None and (
+                                not w_step["needs_trace"] or cached_now["has_trace"]
+                            ):
+                                w_est["steps"].append({
+                                    "kind": "reused",
+                                    **w_step,
+                                    "cached": cached_now,
+                                })
+                                w_est["operations"] = cached_now["operations"]
+                                w_est["trace_base"] = cached_now["trace_base"]
+                                w_est["chain"] = w_step["chain"]
+                                w_est["next_cut"] = w_step["cut_index"] + 1
+                                w_est["pending_step"] = None
+                                w_est["status"] = (
+                                    "finished"
+                                    if w_est["next_cut"] >= w_est["expected_cuts"]
+                                    else "ready_to_resolve"
+                                )
+                            else:
+                                still_waiting.append(w_est)
+                        if still_waiting:
+                            waiting_on_prefix[pk] = still_waiting
+                        else:
+                            waiting_on_prefix.pop(pk, None)
+            return harvested
+
+        commit_ordinal = 0
+        prefix_boots_reused = 0
+        wall_stopped = False
+        max_wall = explorer.corpus_replay_max_wall_time_s
+
+        while commit_ordinal < len(entry_states):
+            self._poll_all()
+            made_progress = _harvest_completions()
+
+            # Commit completed steps strictly in canonical (entry_ordinal, cut_index) order.
+            while commit_ordinal < len(entry_states):
+                est = entry_states[commit_ordinal]
+                record = est["record"]
+                entry = est["entry"]
+                if (
+                    est["commit_cut"] == 0
+                    and max_wall is not None
+                    and explorer.budget.clock() - started >= max_wall
+                ):
+                    defer_entries(
+                        all_entries[commit_ordinal:], "replay_wall_time_limit"
+                    )
+                    wall_stopped = True
+                    break
+
+                if est["status"] == "ready_to_resolve":
+                    _prepare_entry(est)
+                    made_progress = True
+
+                while est["commit_cut"] < len(est["steps"]):
+                    step = est["steps"][est["commit_cut"]]
+                    record["resolutions"].append(step["public_resolution"])
+                    if step["kind"] == "not_found":
+                        record["status"] = "not_found"
+                        record["key"] = step["requested_key"]
+                        explorer.summary["corpus"]["entries_not_found"] += 1
+                        est["commit_cut"] = len(est["steps"])
+                        made_progress = True
+                        break
+                    record["resolved_keys"].append(step["observed"])
+                    if step["kind"] == "reused":
+                        est["final_result"] = step["cached"]["result"]
+                        prefix_boots_reused += 1
+                        est["commit_cut"] += 1
+                        made_progress = True
+                        continue
+                    if max_wall is not None:
+                        elapsed_s = explorer.budget.clock() - started
+                        if not explorer.budget.work_fits("boot", max_wall - elapsed_s):
+                            record["status"] = "budget_exhausted"
+                            explorer.summary["corpus"]["entries_deferred"] += 1
+                            self._per_worker[step["worker_id"]][
+                                "speculative_boots_discarded"
+                            ] += 1
+                            step["discarded"] = True
+                            est["commit_cut"] = len(est["steps"])
+                            made_progress = True
+                            break
+                    committed_result, _, _ = explorer._commit_corpus_boot(
+                        step["candidate"],
+                        step["chain"],
+                        (step["result"], step["operations"], step["trace_base"]),
+                        elapsed_s=step["boot_elapsed_s"],
+                    )
+                    self._per_worker[step["worker_id"]]["boots_committed"] += 1
+                    prefix_resolutions = copy.deepcopy(record["resolutions"])
+                    committed_result["corpus_replay"] = {
+                        "entry_id": record["entry_id"],
+                        "prefix_entry_id": step["prefix_id"],
+                        "final": False,
+                        "previous_outcome": entry.get("last_outcome"),
+                        "previous_signature": copy.deepcopy(entry.get("signature")),
+                        "resolutions": prefix_resolutions,
+                    }
+                    if entry.get("keys"):
+                        committed_result["corpus_replay"]["recorded_keys"] = (
+                            copy.deepcopy(list(step["configured_prefix"]))
+                        )
+                    elif entry.get("point_ids"):
+                        committed_result["corpus_replay"]["recorded_point_ids"] = (
+                            copy.deepcopy(list(entry["point_ids"]))
+                        )
+                    est["final_result"] = committed_result
+                    est["commit_cut"] += 1
+                    made_progress = True
+
+                entry_done = (
+                    record["status"] in ("not_found", "budget_exhausted")
+                    or (
+                        est["status"] == "finished"
+                        and est["commit_cut"] == len(est["steps"])
+                    )
+                )
+                if not entry_done:
+                    break
+
+                if record["status"] == "replayed" and est["final_result"] is not None:
+                    est["final_result"]["corpus_replay"] = {
+                        "entry_id": record["entry_id"],
+                        "prefix_entry_id": chain_entry_id(
+                            (entry.get("keys") or record["resolved_keys"])
+                        ),
+                        "final": True,
+                        "previous_outcome": entry.get("last_outcome"),
+                        "previous_signature": copy.deepcopy(entry.get("signature")),
+                        "resolutions": copy.deepcopy(record["resolutions"]),
+                    }
+                    if entry.get("keys"):
+                        est["final_result"]["corpus_replay"]["recorded_keys"] = (
+                            copy.deepcopy(list(entry["keys"]))
+                        )
+                    elif entry.get("point_ids"):
+                        est["final_result"]["corpus_replay"]["recorded_point_ids"] = (
+                            copy.deepcopy(list(entry["point_ids"]))
+                        )
+                    explorer.summary["corpus"]["entries_replayed"] += 1
+                    if any(
+                        isinstance(res, dict) and res.get("status") == "approximate"
+                        for res in (record.get("resolutions") or ())
+                    ):
+                        explorer.summary["corpus"]["entries_approximate"] += 1
+                records.append(record)
+                if record["status"] == "budget_exhausted":
+                    defer_entries(
+                        all_entries[commit_ordinal + 1:], "replay_wall_time_limit"
+                    )
+                    wall_stopped = True
+                    break
+                commit_ordinal += 1
+                made_progress = True
+
+            if wall_stopped or commit_ordinal >= len(entry_states):
+                break
+
+            # Prepare all ready entries in ascending ordinal order so shared prefixes
+            # are claimed deterministically by the earliest entry.
+            for idx in range(commit_ordinal, len(entry_states)):
+                est = entry_states[idx]
+                if est["status"] == "ready_to_resolve":
+                    _prepare_entry(est)
+                    made_progress = True
+
+            # Dispatch ready replay cuts onto all idle workers in ascending ordinal order.
+            wall_ok_for_dispatch = (
+                max_wall is None or (explorer.budget.clock() - started) < max_wall
+            )
+            if wall_ok_for_dispatch:
+                idle = self._idle_workers()
+                if idle:
+                    for idx in range(commit_ordinal, len(entry_states)):
+                        if not idle:
+                            break
+                        est = entry_states[idx]
+                        if est["status"] != "ready_to_dispatch":
+                            continue
+                        step_info = est["pending_step"]
+                        worker = idle.pop(0)
+                        dispatch_key = (
+                            "corpus_replay",
+                            est["ordinal"],
+                            step_info["cut_index"],
+                        )
+                        self._submit_to_worker(
+                            worker,
+                            dispatch_key,
+                            state=step_info["candidate"],
+                            chain=step_info["chain"],
+                            generation=step_info["generation"],
+                            corpus_replay=True,
+                            corpus_replay_needs_trace=step_info["needs_trace"],
+                            record_read_set=False,
+                            allow_snapshot_start=True,
+                        )
+                        in_flight_entries[dispatch_key] = (est, step_info)
+                        est["status"] = "in_flight"
+                        made_progress = True
+
+            if not made_progress:
+                time.sleep(self.poll_interval_s)
+
+        if not wall_stopped and overflow:
+            defer_entries(overflow, "replay_entry_limit")
+
+        # Drain any speculative replay boots left running if wall-time cap stopped replay early.
+        if in_flight_entries:
+            self.wait_all_idle()
+            for dispatch_key in list(in_flight_entries.keys()):
+                in_flight_entries.pop(dispatch_key, None)
+                if dispatch_key in self._completed:
+                    wid, _, _, _ = self._completed.pop(dispatch_key)
+                    self._completed_boot_s.pop(dispatch_key, None)
+                    self._per_worker[wid]["speculative_boots_discarded"] += 1
+        if wall_stopped:
+            for idx in range(commit_ordinal, len(entry_states)):
+                est = entry_states[idx]
+                for step_idx in range(est["commit_cut"], len(est["steps"])):
+                    step = est["steps"][step_idx]
+                    if step.get("kind") == "booted" and not step.get("discarded"):
+                        self._per_worker[step["worker_id"]][
+                            "speculative_boots_discarded"
+                        ] += 1
+                        step["discarded"] = True
+
+        return prefix_boots_reused
 
     def boot_state(
         self,
@@ -885,6 +1366,7 @@ class ConcurrentBootCoordinator:
                 "startup_s": round(float(st["startup_s"]), 6),
                 "boots_completed": int(st["boots_completed"]),
                 "boots_committed": int(st["boots_committed"]),
+                "replay_boots_completed": int(st["replay_boots_completed"]),
                 "speculative_boots_discarded": int(st["speculative_boots_discarded"]),
                 "active_s": round(active_s, 6),
                 "idle_s": round(idle_s, 6),
@@ -2152,6 +2634,9 @@ def run_concurrent_state_search(
             stimulus_setup_key=stimulus_setup_key if read_set_requested else None,
             verify_read_set_reuse=verify_read_set_reuse if read_set_requested else None,
             prefetch_frontier=coordinator.prefetch,
+            replay_corpus_parallel=(
+                coordinator.run_parallel_corpus_replay if n_workers > 1 else None
+            ),
             driver_functions=(
                 (chain_corpus or {}).get("driver_functions")
                 or phase2_state_search.get("driver_functions")

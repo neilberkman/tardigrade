@@ -1,0 +1,576 @@
+# Copyright (c) 2026 Neil Berkman
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
+import base64
+import json
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from unittest import mock
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from chain_corpus import corpus_text, entry_id, update_corpus  # noqa: E402
+from concurrent_state_search import run_concurrent_state_search  # noqa: E402
+from profile_loader import RecoveryStateSearchConfig  # noqa: E402
+from recovery_state import PersistentState, apply_completed_operation  # noqa: E402
+
+
+FLASH_BASE = 0x10100000
+
+
+def _initial_state(size: int = 512) -> PersistentState:
+    return PersistentState.from_bytes(
+        bytearray([0x00] * size), name="nvm", base_address=FLASH_BASE
+    )
+
+
+def _key(fn: str, offset: int, index_hint: int, occurrence: int = 1) -> dict:
+    return {
+        "kind": "write",
+        "function": fn,
+        "call_chain": ["main", fn],
+        "target": {"range": "exec", "offset": offset},
+        "occurrence": occurrence,
+        "index_hint": index_hint,
+    }
+
+
+def _op(index: int, fn: str, offset: int, value: int) -> dict:
+    return {
+        "kind": "write",
+        "operation": "write",
+        "write_index": index + 1,
+        "operation_index": index,
+        "trace_sequence": index,
+        "region": "nvm",
+        "offset": offset,
+        "width": 4,
+        "value": value,
+        "completed_value": value,
+        "pc": "0x10000{:03X}".format(0x10 + index * 4),
+        "call_context": "0x10000010@0x1000{:04X}".format(index),
+        "corpus_key": _key(fn, offset, index),
+    }
+
+
+def _make_calibration_ops():
+    return [
+        _op(i, f"cal_write_{i}", i * 16, 0x33000000 + i)
+        for i in range(6)
+    ]
+
+
+def _make_entry(keys: list[dict], *, last_outcome: str = "fail") -> dict:
+    return {
+        "id": entry_id(keys),
+        "keys": list(keys),
+        "purposes": ["failure"],
+        "last_outcome": last_outcome,
+        "signature": {"outcome": "no_boot", "issue_reasons": ["boot_outcome"]},
+    }
+
+
+def _deterministic_corpus_boot(state: PersistentState, chain, generation: int):
+    """Deterministic multi-cut model whose cut k+1 operations depend on cut k."""
+    cut0_idx = int(chain[0]["operation_index"])
+    gen = int(generation)
+    # Recovery writes depend on the exact cut chain prefix so cut 2 can only be
+    # resolved from cut 1's recovery trace (and cut 3 from cut 2's trace).
+    ops = []
+    if gen == 1:
+        ops = [
+            _op(0, f"rec1_{cut0_idx}_a", 128 + cut0_idx * 16, 0xA100 + cut0_idx),
+            _op(1, f"rec1_{cut0_idx}_b", 256 + cut0_idx * 16, 0xB100 + cut0_idx),
+        ]
+    elif gen == 2:
+        cut1_idx = int(chain[1]["operation_index"])
+        ops = [
+            _op(0, f"rec2_{cut0_idx}_{cut1_idx}_a", 384 + cut0_idx * 8, 0xC200 + cut1_idx),
+            _op(1, f"rec2_{cut0_idx}_{cut1_idx}_b", 448 + cut0_idx * 8, 0xD200 + cut1_idx),
+        ]
+    outcome = "no_boot" if (gen >= 2 or cut0_idx % 2 == 1) else "success"
+    fault_class = "brick" if outcome == "no_boot" else "clean"
+    result = {
+        "boot_outcome": outcome,
+        "fault_class": fault_class,
+        "fault_injected": True,
+        "fault_at": cut0_idx,
+        "fault_type": "rs",
+        "signals": {},
+        "recovery_coverage": [0x10000000 + cut0_idx * 4 + gen],
+    }
+    return result, ops, state
+
+
+class _ParallelReplayWorker:
+    """Async stub worker recording per-boot timestamps and supporting variable delays."""
+
+    def __init__(
+        self,
+        *,
+        worker_id: int,
+        td_path: Path,
+        init_bin: Path,
+        cal_json: Path,
+        initial_identity: str,
+        cal_ops: list,
+        delay_fn,
+        events: list,
+        events_lock: threading.Lock,
+        startup_delay_s: float = 0.0,
+    ) -> None:
+        self.worker_id = int(worker_id)
+        self.worker_dir = td_path / f"w_{worker_id}"
+        self.worker_dir.mkdir(exist_ok=True)
+        self.bundle_dir = None
+        self._audit_session = None
+        self._init_bin = init_bin
+        self._cal_json = cal_json
+        self._initial_identity = initial_identity
+        self._cal_ops = cal_ops
+        self._delay_fn = delay_fn
+        self._events = events
+        self._events_lock = events_lock
+        self._startup_delay_s = float(startup_delay_s)
+
+        self.launch_t = 0.0
+        self.ready_t = 0.0
+        self.startup_s = 0.0
+        self.ready_info = None
+        self.flash_base = FLASH_BASE
+
+        self._seq = 0
+        self._lock = threading.Lock()
+        self._pending_result = None
+        self._pending_error = None
+        self._busy = False
+
+    def _ready_payload(self):
+        return {
+            "ok": True,
+            "initial_state_file": str(self._init_bin),
+            "initial_state_identity": self._initial_identity,
+            "initial_state_uncorrectable_words": [],
+            "calibration_operations_file": str(self._cal_json),
+            "total_writes": len(self._cal_ops),
+            "total_erases": 0,
+            "flash_base": FLASH_BASE,
+            "flash_size": 512,
+            "page_size": 256,
+            "erase_fill": 0xFF,
+            "effective_backend_kind": "mram",
+            "effective_program_unit": 4,
+            "torn_word_mode": "corrupted",
+            "torn_word_choices": [],
+            "torn_word_seed": 3,
+            "torn_word_point_modes": [],
+            "slot_ranges": {"exec": [FLASH_BASE, FLASH_BASE + 512]},
+            "metadata_regions": [],
+            "bootloader_region": None,
+            "initial_coverage": [],
+            "deferred_tracking_base": False,
+            "recovery_tracking_start_address": None,
+            "recovery_tracking_start_effective": 0,
+            "backend_kind": "mram",
+            "write_site_status": {},
+            "read_set_observability": {"complete": True},
+            "stimulus_setup_static_parts": [],
+            "stimulus_setup_gen_sensitive": False,
+            "renode_version": "1.17.1",
+            "image_loads": [],
+            "resolved_volatile_regions": None,
+            "startup_s": self._startup_delay_s,
+            "recovery_coverage_enabled": False,
+            "phase2_wall_timeout_s": 60.0,
+        }
+
+    def start(self) -> None:
+        self.launch_t = time.monotonic()
+
+    def poll_ready(self, *, deadline=None, timeout_s=None):
+        if self.ready_info is not None:
+            return self.ready_info
+        now = time.monotonic()
+        if now - self.launch_t >= self._startup_delay_s:
+            self.ready_t = now
+            self.startup_s = max(self._startup_delay_s, now - self.launch_t)
+            self.ready_info = self._ready_payload()
+            return self.ready_info
+        return None
+
+    def wait_ready(self, timeout_s: float = 180.0):
+        while True:
+            info = self.poll_ready()
+            if info is not None:
+                return info
+            time.sleep(0.005)
+
+    def run_preflight(self, samples, remaining_wall_s, *, on_wait=None):
+        if on_wait is not None:
+            on_wait()
+        return {
+            "ok": True,
+            "preflight": [{"parity": True}],
+            "coverage_selection": None,
+            "failure": None,
+            "preflight_exhausted": False,
+            "elapsed_s": 0.001,
+        }
+
+    def is_busy(self) -> bool:
+        return self._busy
+
+    def submit_boot(self, *, state, chain, generation, corpus_replay=False, **_kw) -> int:
+        self._seq += 1
+        seq = self._seq
+        self._busy = True
+        chain_copy = [dict(c) for c in chain]
+
+        def _work():
+            try:
+                start_t = time.monotonic()
+                delay = float(self._delay_fn(self.worker_id, chain_copy, generation, corpus_replay))
+                if delay > 0:
+                    time.sleep(delay)
+                res, ops, base = _deterministic_corpus_boot(state, chain_copy, generation)
+                end_t = time.monotonic()
+                with self._events_lock:
+                    self._events.append({
+                        "worker_id": self.worker_id,
+                        "corpus_replay": bool(corpus_replay),
+                        "generation": int(generation),
+                        "chain_sig": tuple(
+                            (int(c["operation_index"]), str(c.get("address", "")))
+                            for c in chain_copy
+                        ),
+                        "start_t": start_t,
+                        "end_t": end_t,
+                    })
+                with self._lock:
+                    self._pending_result = (seq, res, ops, base, max(0.001, end_t - start_t))
+            except BaseException as exc:
+                with self._lock:
+                    self._pending_error = exc
+
+        threading.Thread(target=_work, daemon=True).start()
+        return seq
+
+    def poll_boot(self):
+        with self._lock:
+            if self._pending_error is not None:
+                err = self._pending_error
+                self._pending_error = None
+                self._busy = False
+                raise err
+            payload = self._pending_result
+            if payload is not None:
+                self._pending_result = None
+                self._busy = False
+                return payload
+        return None
+
+    def shutdown(self):
+        return None
+
+    def terminate(self):
+        pass
+
+
+def _run_corpus_search(
+    *,
+    num_workers: int,
+    corpus_entries: list[dict],
+    delay_fn,
+    max_new_states: int = 4,
+    max_cuts: int = 3,
+    replay_max_entries: int = 50,
+    replay_max_wall_time_s: float | None = None,
+    peer_startup_delay_s: float = 0.0,
+    determinism_preflight: int = 1,
+):
+    initial = _initial_state()
+    cal_ops = _make_calibration_ops()
+    events: list[dict] = []
+    events_lock = threading.Lock()
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        init_bin = td_path / "initial_state.bin"
+        init_bin.write_bytes(bytes(initial.materialize()["nvm"]))
+        cal_json = td_path / "calibration_operations.json"
+        cal_json.write_text(json.dumps({"operations": cal_ops}), encoding="utf-8")
+
+        corpus_payload = {
+            "entries": list(corpus_entries),
+            "config": {
+                "replay_max_entries": replay_max_entries,
+                "replay_max_wall_time_s": replay_max_wall_time_s,
+            },
+        }
+        corpus_file = td_path / "corpus_envelope.json"
+        corpus_file.write_text(json.dumps(corpus_payload), encoding="utf-8")
+
+        ss_cfg = {
+            "enabled": True,
+            "first_cuts": {"mode": "all"},
+            "max_cuts": max_cuts,
+            "max_new_states": max_new_states,
+            "max_wall_time_s": 60.0,
+            "cross_check_every": 0,
+            "determinism_preflight": determinism_preflight,
+            "workers": num_workers,
+        }
+        ss_b64 = base64.b64encode(json.dumps(ss_cfg).encode("utf-8")).decode("ascii")
+        fake_profile = mock.MagicMock()
+        fake_profile.name = "parallel_replay_test"
+        fake_profile.fault_sweep.phase2_fault.state_search = RecoveryStateSearchConfig(
+            enabled=True, workers=num_workers
+        )
+
+        def _factory(**kw):
+            wid = int(kw["worker_id"])
+            return _ParallelReplayWorker(
+                worker_id=wid,
+                td_path=td_path,
+                init_bin=init_bin,
+                cal_json=cal_json,
+                initial_identity=initial.identity_hex(),
+                cal_ops=cal_ops,
+                delay_fn=delay_fn,
+                events=events,
+                events_lock=events_lock,
+                startup_delay_s=0.0 if wid == 0 else peer_startup_delay_s,
+            )
+
+        with mock.patch(
+            "concurrent_state_search.RenodeStateSearchWorker",
+            side_effect=_factory,
+        ):
+            rows = run_concurrent_state_search(
+                repo_root=td_path,
+                renode_test="renode-test",
+                robot_suite="tests/ota_fault_point.robot",
+                profile=fake_profile,
+                robot_vars=[
+                    "PHASE2_STATE_SEARCH_B64:" + ss_b64,
+                    "CHAIN_CORPUS_FILE:" + str(corpus_file),
+                ],
+                work_dir=td_path,
+                renode_remote_server_dir="",
+                num_workers=num_workers,
+            )
+    return rows, events
+
+
+def test_parallel_corpus_replay_uses_both_workers_and_cuts_elapsed_time() -> None:
+    """Acceptance test 1: two workers both execute replay boots and replay_elapsed_s scales down."""
+    # Four independent 2-cut chains (8 replay boots total at 0.08s each -> ~0.64s serial, ~0.32s with 2 workers).
+    entries = [
+        _make_entry([
+            _key(f"cal_write_{i}", i * 16, i),
+            _key(f"rec1_{i}_a", 128 + i * 16, 0),
+        ])
+        for i in range(4)
+    ]
+
+    def _delay(_wid, _chain, _gen, is_replay):
+        return 0.08 if is_replay else 0.005
+
+    rows_1, events_1 = _run_corpus_search(
+        num_workers=1, corpus_entries=entries, delay_fn=_delay, max_new_states=2
+    )
+    rows_2, events_2 = _run_corpus_search(
+        num_workers=2, corpus_entries=entries, delay_fn=_delay, max_new_states=2
+    )
+
+    sum_1 = rows_1[0]["recovery_state_search_summary"]
+    sum_2 = rows_2[0]["recovery_state_search_summary"]
+    replay_1_s = sum_1["corpus"]["replay_elapsed_s"]
+    replay_2_s = sum_2["corpus"]["replay_elapsed_s"]
+
+    replay_events_2 = [e for e in events_2 if e["corpus_replay"]]
+    workers_seen = {e["worker_id"] for e in replay_events_2}
+    assert workers_seen == {0, 1}
+    assert len(replay_events_2) == 8
+
+    per_worker = sum_2["worker_utilization"]["per_worker"]
+    assert per_worker[0]["replay_boots_completed"] > 0
+    assert per_worker[1]["replay_boots_completed"] > 0
+    assert (
+        per_worker[0]["replay_boots_completed"]
+        + per_worker[1]["replay_boots_completed"]
+        == 8
+    )
+
+    # Parallel replay wall time drops well below serial (roughly halved for 4 balanced chains on 2 workers).
+    assert replay_2_s < replay_1_s * 0.72
+    assert len([e for e in events_1 if e["corpus_replay"]]) == 8
+
+
+def test_parallel_corpus_replay_matches_serial_resolutions_reuse_and_corpus_bytes() -> None:
+    """Acceptance test 2: resolutions, entries_replayed, prefix_boots_reused, and published corpus are byte-identical."""
+    # Mix of shared prefixes (depth 1 & depth 2 fan-out), standalone 1-cut final on shared prefix,
+    # independent multi-cut chains, and a not_found entry.
+    k0 = _key("cal_write_0", 0, 0)
+    k0_a = _key("rec1_0_a", 128, 0)
+    k0_b = _key("rec1_0_b", 256, 1)
+    k0_a_1 = _key("rec2_0_0_a", 384, 0)
+    k0_a_2 = _key("rec2_0_0_b", 448, 1)
+    k1 = _key("cal_write_1", 16, 1)
+    k1_a = _key("rec1_1_a", 144, 0)
+    k2 = _key("cal_write_2", 32, 2)
+    k2_b = _key("rec1_2_b", 288, 1)
+    k_missing = _key("nonexistent_fn", 999, 99)
+
+    entries = [
+        _make_entry([k0, k0_a, k0_a_1]),   # boots k0, k0->k0_a, k0->k0_a->k0_a_1
+        _make_entry([k0, k0_a, k0_a_2]),   # reuses k0 AND k0->k0_a!
+        _make_entry([k0, k0_b]),           # reuses k0, boots k0->k0_b
+        _make_entry([k0]),                 # final cut on k0 -> must still physically boot!
+        _make_entry([k1, k1_a]),           # independent chain
+        _make_entry([k_missing]),          # not_found
+        _make_entry([k2, k2_b]),           # independent chain
+    ]
+    base_corpus = {"schema_version": 1, "entries": list(entries), "retired": []}
+
+    # Deliberately skew boot delays so later entries finish BEFORE earlier entries!
+    def _skewed_delay(_wid, chain, gen, is_replay):
+        if not is_replay:
+            return 0.003
+        first_idx = int(chain[0]["operation_index"])
+        return 0.05 if first_idx == 0 else 0.008
+
+    rows_1, _ = _run_corpus_search(
+        num_workers=1, corpus_entries=entries, delay_fn=_skewed_delay, max_new_states=4
+    )
+    rows_2, _ = _run_corpus_search(
+        num_workers=2, corpus_entries=entries, delay_fn=_skewed_delay, max_new_states=4
+    )
+    rows_3, _ = _run_corpus_search(
+        num_workers=3, corpus_entries=entries, delay_fn=_skewed_delay, max_new_states=4
+    )
+
+    def _snapshot(rows):
+        summary = rows[0]["recovery_state_search_summary"]
+        corp = summary["corpus"]
+        updated, _ = update_corpus(base_corpus, rows, corp["records"])
+        state_rows = [
+            (
+                r["recovery_state_search"]["state_identity"],
+                r["boot_outcome"],
+                r.get("corpus_replay"),
+            )
+            for r in rows
+            if isinstance(r.get("recovery_state_search"), dict)
+        ]
+        return {
+            "entries_replayed": corp["entries_replayed"],
+            "entries_not_found": corp["entries_not_found"],
+            "entries_deferred": corp["entries_deferred"],
+            "replay_boots": corp["replay_boots"],
+            "prefix_boots_reused": corp["prefix_boots_reused"],
+            "records": corp["records"],
+            "state_rows": state_rows,
+            "corpus_yaml": corpus_text(updated),
+        }
+
+    snap_1 = _snapshot(rows_1)
+    snap_2 = _snapshot(rows_2)
+    snap_3 = _snapshot(rows_3)
+
+    # Confirm prefix dedup actually fired (k0 reused twice + k0->k0_a reused once = 3).
+    assert snap_1["prefix_boots_reused"] == 3
+    assert snap_1["entries_replayed"] == 6
+    assert snap_1["entries_not_found"] == 1
+    assert snap_2 == snap_1
+    assert snap_3 == snap_1
+
+
+def test_parallel_corpus_replay_preserves_per_chain_boot_order() -> None:
+    """Acceptance test 3: cut k+1 of any chain never starts before cut k completes."""
+    entries = [
+        _make_entry([
+            _key(f"cal_write_{i}", i * 16, i),
+            _key(f"rec1_{i}_a", 128 + i * 16, 0),
+            _key(f"rec2_{i}_0_a", 384 + i * 8, 0),
+        ])
+        for i in range(4)
+    ]
+
+    def _varied_delay(wid, chain, gen, is_replay):
+        if not is_replay:
+            return 0.002
+        return 0.015 + 0.01 * ((int(chain[0]["operation_index"]) + int(gen) + wid) % 3)
+
+    rows, events = _run_corpus_search(
+        num_workers=3, corpus_entries=entries, delay_fn=_varied_delay, max_new_states=2
+    )
+    replay_events = [e for e in events if e["corpus_replay"]]
+    assert len(replay_events) == 12  # 4 independent chains * 3 cuts each
+
+    # Group by chain root (cut 0's operation_index) and verify strict temporal order gen 1 -> 2 -> 3.
+    by_root: dict[int, dict[int, dict]] = {}
+    for ev in replay_events:
+        root_idx = ev["chain_sig"][0][0]
+        by_root.setdefault(root_idx, {})[ev["generation"]] = ev
+
+    assert set(by_root.keys()) == {0, 1, 2, 3}
+    for root_idx, gen_map in by_root.items():
+        assert set(gen_map.keys()) == {1, 2, 3}
+        assert gen_map[2]["start_t"] >= gen_map[1]["end_t"], (
+            f"chain {root_idx}: cut 2 started before cut 1 completed"
+        )
+        assert gen_map[3]["start_t"] >= gen_map[2]["end_t"], (
+            f"chain {root_idx}: cut 3 started before cut 2 completed"
+        )
+    assert rows[0]["recovery_state_search_summary"]["corpus"]["entries_replayed"] == 4
+
+
+def test_peer_admitted_mid_replay_joins_parallel_corpus_replay_and_wall_cap_defers() -> None:
+    """Peer admitted mid-replay takes replay boots; replay wall-time cap defers cleanly."""
+    entries = [
+        _make_entry([
+            _key(f"cal_write_{i}", i * 16, i),
+            _key(f"rec1_{i}_a", 128 + i * 16, 0),
+        ])
+        for i in range(5)
+    ]
+
+    def _delay(_wid, _chain, _gen, is_replay):
+        return 0.05 if is_replay else 0.005
+
+    # Peer 1 becomes ready 0.04s after launch (during worker 0's first replay boot) and joins replay!
+    rows_admit, _ = _run_corpus_search(
+        num_workers=2,
+        corpus_entries=entries,
+        delay_fn=_delay,
+        max_new_states=2,
+        peer_startup_delay_s=0.04,
+    )
+    pw = rows_admit[0]["recovery_state_search_summary"]["worker_utilization"]["per_worker"]
+    assert pw[0]["replay_boots_completed"] > 0
+    assert pw[1]["replay_boots_completed"] > 0
+
+    # Tight replay wall-time cap defers remaining entries cleanly without losing invariants.
+    rows_cap, _ = _run_corpus_search(
+        num_workers=2,
+        corpus_entries=entries,
+        delay_fn=_delay,
+        max_new_states=2,
+        replay_max_wall_time_s=0.09,
+    )
+    corp_cap = rows_cap[0]["recovery_state_search_summary"]["corpus"]
+    assert corp_cap["entries_deferred"] > 0
+    assert len(corp_cap["records"]) == len(entries)
+    assert any(
+        r["status"] in ("deferred", "budget_exhausted") for r in corp_cap["records"]
+    )
