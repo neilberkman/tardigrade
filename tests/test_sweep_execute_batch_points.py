@@ -211,7 +211,7 @@ def test_mcuboot_full_fault_coverage_nohashbypass_profile_chunking(
         assert by_type[ft] == single_type_limit
 
     assert by_type["w"] == 16
-    assert by_type["e"] == 42
+    assert by_type["e"] == 16
     assert by_type["a"] == 42
     for ft in ("b", "s", "g", "x", "d", "l", "r"):
         assert by_type[ft] == 1

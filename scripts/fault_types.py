@@ -41,17 +41,19 @@ EXECUTE_ONLY_FAULT_TYPES = {
 
 # Fault types that can use trace replay in execute mode by default.
 #
-# Only power-loss remains enabled here. Mutated non-halting write faults
-# (bit_corruption, silent_write_failure, write_rejection, write_disturb,
-# wear_leveling_corruption) can change Phase-1 control flow after the faulted
-# write, so persisted-flash replay is not faithful enough for CI-default use.
-# The runtime keeps the specialized replay code paths for future explicit
-# opt-in experiments, but the default planner now stays on full execute mode
-# for those fault types.
+# Power-loss write cuts and interrupted erase cuts halt Phase 1 at the cut, so
+# persisted-storage replay reproduces the exact pre-recovery image.  Mutated
+# non-halting write faults (bit_corruption, silent_write_failure,
+# write_rejection, write_disturb, wear_leveling_corruption) can change Phase-1
+# control flow after the faulted write, so persisted-flash replay is not
+# faithful enough for CI-default use.  The runtime keeps the specialized replay
+# code paths for future explicit opt-in experiments, but the default planner
+# now stays on full execute mode for those fault types.
 TRACE_REPLAY_FAULT_TYPES = {
     "power_loss",
     "swap_progress",
     "security_state_erase",
+    "interrupted_erase",
 }
 
 # Selectors whose completeness depends on calibration write/erase provenance.
