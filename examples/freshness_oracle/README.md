@@ -32,13 +32,14 @@ JSON scenario and must return the decision plus a freshness envelope:
 
 The oracle reports `EXPIRED_AUTHENTICATED_METADATA_USE` only when the harness
 states that expired metadata was used by an accepted or committed decision and
-the result differs from the fresh baseline. A rejection because metadata is
-expired, or an identical accepted result, is expected behavior and is not a
-finding. Independently, an accepted result that selects older state after an
-`update_installed` event reports `INSTALLED_STATE_REGRESSION` even while the
-metadata remains fresh. If the same expired scenario also consumes expired
-metadata, the expired-metadata finding includes the installed-state evidence
-instead of producing a duplicate finding.
+the result differs from the scenario's fresh twin (the same post-event state
+with non-expired metadata). Top-level `expiry_comparison` (`ge` default for
+`now >= expires_at`, or `gt` for `now > expires_at`) selects the expiry
+boundary. A rejection because metadata is expired, or an accepted result
+identical to the fresh twin, is expected behavior and is not a finding.
+Independently, an accepted result that selects older state after an
+`update_installed` event always reports `INSTALLED_STATE_REGRESSION` under its
+own ID regardless of metadata expiry.
 
 Run the campaign with:
 

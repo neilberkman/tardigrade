@@ -37,6 +37,8 @@ except ImportError:  # pragma: no cover - JSON remains available
 
 SCHEMA_VERSION = 1
 DEFAULT_TIMEOUT_SECONDS = 10.0
+EXPIRY_COMPARISONS = ("ge", "gt")
+DEFAULT_EXPIRY_COMPARISON = "ge"
 ALLOWED_PLACEHOLDERS = ("{scenario}", "{scenario_id}", "{scenario_index}", "{mode}")
 OUTCOME_FIELDS = (
     "accepted",
@@ -169,11 +171,32 @@ def _parse_event(raw: Any, index: int) -> Mapping[str, Any]:
 
 def _parse_config(raw: Mapping[str, Any]) -> dict[str, Any]:
     root = _mapping(raw, "config")
-    _reject_unknown(root, {"schema_version", "name", "initial_state", "scenarios", "harness", "mode", "_config_dir"}, "config")
+    _reject_unknown(
+        root,
+        {
+            "schema_version",
+            "name",
+            "initial_state",
+            "scenarios",
+            "harness",
+            "mode",
+            "expiry_comparison",
+            "_config_dir",
+        },
+        "config",
+    )
     version = _integer(root.get("schema_version", SCHEMA_VERSION), "schema_version", minimum=1)
     if version != SCHEMA_VERSION:
         raise FreshnessOracleError("unsupported schema_version {}".format(version))
     name = _text(root.get("name"), "name")
+    expiry_comparison = _text(
+        root.get("expiry_comparison", DEFAULT_EXPIRY_COMPARISON),
+        "expiry_comparison",
+    )
+    if expiry_comparison not in EXPIRY_COMPARISONS:
+        raise FreshnessOracleError(
+            "expiry_comparison must be one of {}".format(", ".join(EXPIRY_COMPARISONS))
+        )
     initial = _mapping(root.get("initial_state"), "initial_state")
     _reject_unknown(initial, {"now", "installed", "metadata"}, "initial_state")
     state = State(
@@ -225,6 +248,7 @@ def _parse_config(raw: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "schema_version": version,
         "name": name,
+        "expiry_comparison": expiry_comparison,
         "initial_state": state,
         "scenarios": tuple(scenarios),
         "harness": {"command": list(command), "timeout_seconds": float(timeout), "cwd": cwd},
@@ -261,7 +285,24 @@ def apply_events(initial: State, events: Sequence[Mapping[str, Any]]) -> State:
     return state
 
 
-def _metadata_view(state: State) -> dict[str, Any]:
+def _is_expired(
+    now: int,
+    expires_at: int,
+    expiry_comparison: str = DEFAULT_EXPIRY_COMPARISON,
+) -> bool:
+    if expiry_comparison == "gt":
+        return now > expires_at
+    if expiry_comparison == "ge":
+        return now >= expires_at
+    raise FreshnessOracleError(
+        "expiry_comparison must be one of {}".format(", ".join(EXPIRY_COMPARISONS))
+    )
+
+
+def _metadata_view(
+    state: State,
+    expiry_comparison: str = DEFAULT_EXPIRY_COMPARISON,
+) -> dict[str, Any]:
     return {
         "authenticated_digest": state.metadata.authenticated_digest,
         "version": state.metadata.version,
@@ -269,7 +310,7 @@ def _metadata_view(state: State) -> dict[str, Any]:
         "payload_digest": state.metadata.payload_digest,
         "expires_at": state.metadata.expires_at,
         "now": state.now,
-        "expired": state.now >= state.metadata.expires_at,
+        "expired": _is_expired(state.now, state.metadata.expires_at, expiry_comparison),
         "refresh_failed": state.refresh_failed,
     }
 
@@ -314,7 +355,13 @@ def _run_harness(config: Mapping[str, Any], scenario_path: Path, scenario_id: st
     return output
 
 
-def _validate_output(output: Mapping[str, Any], state: State, context: str) -> dict[str, Any]:
+def _validate_output(
+    output: Mapping[str, Any],
+    state: State,
+    context: str,
+    *,
+    expiry_comparison: str = DEFAULT_EXPIRY_COMPARISON,
+) -> dict[str, Any]:
     required = (*OUTCOME_FIELDS, "metadata", "metadata_used", "security_state")
     for field in required:
         if field not in output:
@@ -327,7 +374,7 @@ def _validate_output(output: Mapping[str, Any], state: State, context: str) -> d
     if not isinstance(output["rollback_outcome"], str) or not output["rollback_outcome"].strip():
         raise FreshnessOracleError("{}.rollback_outcome must be a non-empty string".format(context))
     metadata = _mapping(output["metadata"], context + ".metadata")
-    expected_metadata = _metadata_view(state)
+    expected_metadata = _metadata_view(state, expiry_comparison)
     for field in expected_metadata:
         if field not in metadata or metadata[field] != expected_metadata[field]:
             raise FreshnessOracleError("{}.metadata.{} disagrees with the model".format(context, field))
@@ -358,7 +405,12 @@ def _validate_output(output: Mapping[str, Any], state: State, context: str) -> d
     return {field: output[field] for field in required}
 
 
-def _scenario_payload(state: State, scenario: Scenario) -> dict[str, Any]:
+def _scenario_payload(
+    state: State,
+    scenario: Scenario,
+    *,
+    expiry_comparison: str = DEFAULT_EXPIRY_COMPARISON,
+) -> dict[str, Any]:
     serial_events = []
     for event in scenario.events:
         kind, value = next(iter(event.items()))
@@ -376,6 +428,7 @@ def _scenario_payload(state: State, scenario: Scenario) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "scenario_id": scenario.scenario_id,
+        "expiry_comparison": expiry_comparison,
         "events": serial_events,
         "state": {
             "now": state.now,
@@ -432,7 +485,14 @@ def run_campaign(config: Mapping[str, Any]) -> dict[str, Any]:
     normalized["_config_dir"] = config.get("_config_dir", Path.cwd())
     initial: State = normalized["initial_state"]
     scenarios: tuple[Scenario, ...] = tuple(normalized["scenarios"])
-    if initial.now >= initial.metadata.expires_at:
+    expiry_comparison = str(
+        normalized.get("expiry_comparison", DEFAULT_EXPIRY_COMPARISON)
+    )
+    if expiry_comparison not in EXPIRY_COMPARISONS:
+        raise FreshnessOracleError(
+            "expiry_comparison must be one of {}".format(", ".join(EXPIRY_COMPARISONS))
+        )
+    if _is_expired(initial.now, initial.metadata.expires_at, expiry_comparison):
         raise FreshnessOracleError("initial_state metadata must be fresh for the baseline")
     baseline = [scenario for scenario in scenarios if scenario.scenario_id == "baseline"]
     empty_scenarios = [scenario for scenario in scenarios if not scenario.events]
@@ -442,6 +502,7 @@ def run_campaign(config: Mapping[str, Any]) -> dict[str, Any]:
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "campaign": normalized["name"],
+        "expiry_comparison": expiry_comparison,
         "status": "PASS",
         "base": None,
         "scenarios": [],
@@ -450,24 +511,58 @@ def run_campaign(config: Mapping[str, Any]) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="tardigrade-freshness-") as directory:
         temp = Path(directory)
         outputs: dict[str, dict[str, Any]] = {}
+        fresh_twin_outputs: dict[str, dict[str, Any]] = {}
         states: dict[str, State] = {}
         for index, scenario in enumerate(scenarios):
             state = apply_events(initial, scenario.events)
             states[scenario.scenario_id] = state
+            payload = _scenario_payload(
+                state, scenario, expiry_comparison=expiry_comparison
+            )
             path = temp / "scenario-{:04d}.json".format(index)
-            path.write_text(json.dumps(_scenario_payload(state, scenario), sort_keys=True) + "\n", encoding="utf-8")
-            output = _validate_output(_run_harness(normalized, path, scenario.scenario_id, index), state, scenario.scenario_id)
+            path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+            output = _validate_output(
+                _run_harness(normalized, path, scenario.scenario_id, index),
+                state,
+                scenario.scenario_id,
+                expiry_comparison=expiry_comparison,
+            )
             if scenario.scenario_id == "baseline" and not output["accepted"]:
                 raise FreshnessOracleError("baseline must be accepted by the harness")
             if scenario.scenario_id == "baseline" and _installed_state_regression(state, output):
                 raise FreshnessOracleError("baseline reports an installed-state regression")
             outputs[scenario.scenario_id] = output
-            item = {
+            item: dict[str, Any] = {
                 "scenario_id": scenario.scenario_id,
-                "events": _scenario_payload(state, scenario)["events"],
-                "state": _scenario_payload(state, scenario)["state"],
+                "events": payload["events"],
+                "state": payload["state"],
                 "outcome": output,
             }
+            if _is_expired(state.now, state.metadata.expires_at, expiry_comparison):
+                twin_state = replace(
+                    state,
+                    metadata=replace(state.metadata, expires_at=state.now + 1),
+                )
+                twin_scenario = Scenario(
+                    scenario.scenario_id + "__fresh_twin", scenario.events
+                )
+                twin_payload = _scenario_payload(
+                    twin_state, twin_scenario, expiry_comparison=expiry_comparison
+                )
+                twin_path = temp / "scenario-{:04d}-fresh-twin.json".format(index)
+                twin_path.write_text(
+                    json.dumps(twin_payload, sort_keys=True) + "\n", encoding="utf-8"
+                )
+                twin_output = _validate_output(
+                    _run_harness(
+                        normalized, twin_path, twin_scenario.scenario_id, index
+                    ),
+                    twin_state,
+                    twin_scenario.scenario_id,
+                    expiry_comparison=expiry_comparison,
+                )
+                fresh_twin_outputs[scenario.scenario_id] = twin_output
+                item["fresh_twin_outcome"] = twin_output
             report["scenarios"].append(item)
 
         base_id = "baseline"
@@ -478,40 +573,51 @@ def run_campaign(config: Mapping[str, Any]) -> dict[str, Any]:
             state = states[scenario_id]
             outcome = outputs[scenario_id]
             installed_regression = _installed_state_regression(state, outcome)
-            expired = state.now >= state.metadata.expires_at
+            expired = _is_expired(
+                state.now, state.metadata.expires_at, expiry_comparison
+            )
+            reference_output = (
+                fresh_twin_outputs[scenario_id]
+                if expired and scenario_id in fresh_twin_outputs
+                else base_output
+            )
+            comparison_basis = (
+                "fresh_twin"
+                if expired and scenario_id in fresh_twin_outputs
+                else "baseline"
+            )
             differing = {
-                field: {"base": base_output[field], "scenario": outcome[field]}
+                field: {"base": reference_output[field], "scenario": outcome[field]}
                 for field in DIFF_FIELDS
-                if outcome[field] != base_output[field]
+                if outcome[field] != reference_output[field]
             }
             # metadata_used is the authoritative signal from the target
-            # harness for expired-metadata findings. A changed security
-            # outcome is retained as supporting evidence, but does not become
-            # an expired-metadata finding unless expired metadata was actually
-            # consumed by the decision. Installed-channel regressions are
-            # independent of metadata expiry and are reported separately.
-            # Reading an expired record in order to reject it is safe. The
-            # expired-metadata finding requires the harness to both report
-            # that metadata participated in the decision and accept/commit
-            # the result.
+            # harness for expired-metadata findings. For expired scenarios,
+            # outcomes are compared against the scenario's fresh twin (same
+            # events applied to non-expired metadata) so changes caused by
+            # other events (such as installing a newer image) are not
+            # misreported as expired-metadata divergence. Installed-state
+            # regressions are always reported under their own finding ID.
             expired_finding = (
                 expired
                 and outcome["metadata_used"]
                 and (outcome["accepted"] or outcome["committed"])
-                and (differing or installed_regression)
+                and bool(differing)
             )
             if expired_finding:
                 report["findings"].append({
                     "id": "EXPIRED_AUTHENTICATED_METADATA_USE",
                     "scenario_id": scenario_id,
+                    "comparison_basis": comparison_basis,
                     "differing_outcomes": differing,
                     "installed_state_regression": installed_regression,
                     "metadata": item["outcome"]["metadata"],
                 })
-            elif installed_regression:
+            if installed_regression:
                 report["findings"].append({
                     "id": "INSTALLED_STATE_REGRESSION",
                     "scenario_id": scenario_id,
+                    "comparison_basis": comparison_basis,
                     "differing_outcomes": differing,
                     "installed_state_regression": installed_regression,
                     "metadata": item["outcome"]["metadata"],
