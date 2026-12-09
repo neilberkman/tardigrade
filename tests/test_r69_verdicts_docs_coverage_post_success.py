@@ -239,3 +239,116 @@ def test_item440_omitted_update_trigger_does_not_enable_discovery_and_docs_match
     assert "treats `update_trigger: auto` and a missing `update_trigger` the same way" not in writing
     assert "an omitted `update_trigger` does not enable discovery" in how_it_works
     assert "an omitted `update_trigger` does not enable discovery" in writing
+
+
+# ---------------------------------------------------------------------------
+# Items 437 & 438: Legacy known_findings OR semantics & unclassified state count
+# ---------------------------------------------------------------------------
+
+
+def test_item437_legacy_lists_any_overlap_documented_and_verified() -> None:
+    """Item 437: legacy finding_codes/failed_checks/failed_memory_checks form one OR test."""
+    row = {
+        "point_id": "w[1]",
+        "state_identity": "state-1",
+        "effective_failed_checks": [{"name": "header_ok"}],
+    }
+    classes = [
+        {
+            "name": "legacy_combo",
+            "finding_codes": ["RECORD_LOSS"],
+            "failed_checks": ["header_ok"],
+        }
+    ]
+    summary = audit_report.summarize_known_findings([row], [row], classes)
+    assert summary["counts"] == {"legacy_combo": 1}
+    assert summary["unclassified"] == 0
+
+    # exact matchers enforce independent AND requirements.
+    exact_classes = [
+        {
+            "name": "exact_combo",
+            "exactly_finding_codes": ["RECORD_LOSS"],
+            "exactly_failed_checks": ["header_ok"],
+        }
+    ]
+    exact_summary = audit_report.summarize_known_findings([row], [row], exact_classes)
+    assert exact_summary["counts"] == {"exact_combo": 0}
+    assert exact_summary["unclassified"] == 1
+
+    writing = (ROOT / "docs" / "writing-profiles.md").read_text(encoding="utf-8")
+    assert "form one any-overlap test" in writing
+
+
+def test_item438_unclassified_counts_distinct_states_and_excludes_dismissed_candidates() -> None:
+    """Item 438: without known_findings, two rows of one state count as 1; dismissed rows are excluded."""
+    control = {
+        "is_control": True,
+        "fault_at": 0,
+        "fault_type": "none",
+        "fault_injected": False,
+        "boot_outcome": "success",
+        "fault_class": "clean",
+    }
+    row_a = {
+        "fault_at": 1,
+        "fault_type": "rs",
+        "fault_injected": True,
+        "boot_outcome": "no_boot",
+        "fault_class": "unrecoverable",
+        "state_identity": "shared-state-deadbeef",
+    }
+    row_b = {
+        "fault_at": 2,
+        "fault_type": "rs",
+        "fault_injected": True,
+        "boot_outcome": "no_boot",
+        "fault_class": "unrecoverable",
+        "state_identity": "shared-state-deadbeef",
+    }
+    sweep = audit_report.summarize_runtime_sweep([control, row_a, row_b])
+    assert sweep["issue_points"] == 2
+    assert sweep["unclassified_findings"] == 1
+
+    # Dismissed row carrying invariant violations does not trigger finding_without_failure.
+    dismissed_row = {
+        "point_id": "i[1]",
+        "state_identity": "dismissed-state",
+        "invariant_violations": [{"name": "inv1", "finding_code": "INV_FAIL"}],
+        "validation": {"stage": "dismissed", "disposition": "dos_not_security_bypass"},
+    }
+    known_with_dismissed = audit_report.summarize_known_findings(
+        [dismissed_row], [], [{"name": "catchall", "finding_codes": ["INV_FAIL"]}]
+    )
+    assert known_with_dismissed["unclassified"] == 0
+
+    # Semantic-observation-only row IS classified as a failure (item 420) and matched by a class.
+    obs_row = {
+        "point_id": "w[5]",
+        "fault_at": 5,
+        "fault_type": "p",
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "fault_class": "clean",
+        "state_identity": "obs-state",
+        "semantic_observation_failures": [{"path": "phase.missing", "reason": "missing"}],
+    }
+    assert fault_classification.result_has_issues(obs_row, expected_outcome="success")
+    known_obs = audit_report.summarize_known_findings(
+        [obs_row],
+        [obs_row],
+        [{"name": "obs_class", "failed_checks": ["phase.missing"]}],
+    )
+    assert known_obs["counts"] == {"obs_class": 1}
+    assert known_obs["unclassified"] == 0
+
+    # All five unclassified_states reasons are documented.
+    writing = (ROOT / "docs" / "writing-profiles.md").read_text(encoding="utf-8")
+    for reason in (
+        "no_matching_class",
+        "multiple_matching_classes",
+        "ambiguous_point_state",
+        "finding_without_failure",
+        "finding_without_result_row",
+    ):
+        assert f"`{reason}`" in writing

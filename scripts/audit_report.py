@@ -1303,24 +1303,38 @@ def summarize_known_findings(
         else:
             failure_states.add(state_id(row))
 
+    def _row_is_non_reportable_candidate(row: Dict[str, Any]) -> bool:
+        if result_has_initial_timeout(row):
+            return True
+        validation = row.get("validation")
+        if (
+            isinstance(validation, dict)
+            and str(validation.get("stage") or "").strip().lower() == "dismissed"
+        ):
+            return True
+        return False
+
     candidate_states = set(failure_states).union(ambiguous_point_states)
     for identity, rows in rows_by_state.items():
         if any(
-            row.get("finding_codes")
-            or row.get("finding_class")
-            or row.get("effective_failed_checks")
-            or row.get("invariant_violations")
-            or row.get("semantic_assertion_failures")
-            or row.get("semantic_observation_failures")
-            or row.get("metadata_delta_violations")
-            or any(
-                isinstance(evidence, dict)
-                and (
-                    evidence.get("finding_code")
-                    or evidence.get("finding")
-                    or evidence.get("code")
+            not _row_is_non_reportable_candidate(row)
+            and (
+                row.get("finding_codes")
+                or row.get("finding_class")
+                or row.get("effective_failed_checks")
+                or row.get("invariant_violations")
+                or row.get("semantic_assertion_failures")
+                or row.get("semantic_observation_failures")
+                or row.get("metadata_delta_violations")
+                or any(
+                    isinstance(evidence, dict)
+                    and (
+                        evidence.get("finding_code")
+                        or evidence.get("finding")
+                        or evidence.get("code")
+                    )
+                    for evidence in (row.get("fault_evidence") or ())
                 )
-                for evidence in (row.get("fault_evidence") or ())
             )
             for row in rows
         ):
@@ -3544,7 +3558,16 @@ def summarize_runtime_sweep(
         summary["known_finding_counts"] = known_summary["counts"]
         summary["unclassified_findings"] = known_summary["unclassified"]
     else:
-        summary["unclassified_findings"] = len(failures)
+        failure_state_ids = set()
+        for row in failures:
+            search = row.get("recovery_state_search") or {}
+            sid = row.get("state_identity") or (
+                search.get("state_identity") if isinstance(search, dict) else None
+            )
+            failure_state_ids.add(
+                str(sid) if sid else str(row.get("point_id") or point_label(row))
+            )
+        summary["unclassified_findings"] = len(failure_state_ids)
     if recovery_state_search_batch:
         summary["recovery_state_search"] = dict(recovery_state_search_summary)
         if isinstance(recovery_state_search_summary.get("memory"), dict):
