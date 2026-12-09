@@ -5352,7 +5352,7 @@ The fuzzer generates a mix of fully valid states, single-field boundary violatio
 
 ### Verdicts
 
-Every top-level `verdict` string uses ` — ` (U+2014 em dash flanked by single spaces) between its prefix and reason, and begins with one of four prefixes (`PASS`, `FAIL`, `INCONCLUSIVE`, or `ERROR`). CI must treat only `PASS` as passing.
+Every top-level `verdict` string uses ` — ` (U+2014 em dash flanked by single spaces) between its prefix and reason, and begins with one of four prefixes (`PASS`, `FAIL`, `INCONCLUSIVE`, or `ERROR`). CI must treat only `PASS` as passing. When combining a runtime sweep verdict with auxiliary, preflight, terminal-error, or authorization-review checks, precedence is `FAIL` with findings, then `INCONCLUSIVE`, then `PASS`: an auxiliary or preflight incompleteness downgrades `PASS` (or a zero-finding `FAIL — expected to find issues but found none`) to `INCONCLUSIVE`, whereas an existing `FAIL` that already reports issues keeps `FAIL` and appends the auxiliary incompleteness reason.
 
 | Prefix | Meaning |
 | --- | --- |
