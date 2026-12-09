@@ -4600,6 +4600,8 @@ def _include_phase_setup(path, phase_key):
                 'bus': globals().get('bus'),
                 'stimulus': globals().get('stimulus'),
                 'stimulus_api': globals().get('stimulus'),
+                'resolve_symbol': globals().get('resolve_symbol'),
+                'resolve_symbols': globals().get('resolve_symbols'),
                 'setup_args': dict(globals().get('setup_args') or {}),
                 'repo_root': (
                     str(globals().get('profile_repo_root') or '').strip()
@@ -5572,6 +5574,38 @@ def _resolve_elf_symbol_addresses(sym_name):
             if not found_addrs:
                 log('elf_symbols: GetSymbolAddress({}) failed: {}'.format(sym_name, _sym_err))
     return sorted(found_addrs)
+
+
+def resolve_symbols(pattern):
+    """Resolve a symbol name or glob pattern to sorted unique addresses."""
+    _str_types = globals().get('string_types', (str,))
+    if not isinstance(pattern, _str_types):
+        raise ValueError('resolve_symbols: pattern must be a non-empty string')
+    query = str(pattern).strip()
+    if not query:
+        raise ValueError('resolve_symbols: pattern must not be empty')
+    return [int(addr) for addr in _resolve_elf_symbol_addresses(query)]
+
+
+def resolve_symbol(name):
+    """Resolve a symbol name to its single address, refusing missing or ambiguous names."""
+    _str_types = globals().get('string_types', (str,))
+    if not isinstance(name, _str_types):
+        raise ValueError('resolve_symbol: symbol name must be a non-empty string')
+    query = str(name).strip()
+    if not query:
+        raise ValueError('resolve_symbol: symbol name must not be empty')
+    addresses = [int(addr) for addr in _resolve_elf_symbol_addresses(query)]
+    if not addresses:
+        raise ValueError('symbol {!r} was not found'.format(query))
+    if len(addresses) > 1:
+        formatted = ', '.join('0x{:08X}'.format(int(addr)) for addr in addresses)
+        raise ValueError(
+            'symbol {!r} is ambiguous; matched {} addresses: {}'.format(
+                query, len(addresses), formatted
+            )
+        )
+    return int(addresses[0])
 
 
 def _stimulus_peripheral(value):
@@ -8462,6 +8496,8 @@ def run_boot_cycle_hook(next_cycle_index, cycle_records):
             'success_vtor_slot': success_vtor_slot,
             'stimulus': _stimulus_api,
             'stimulus_api': _stimulus_api,
+            'resolve_symbol': resolve_symbol,
+            'resolve_symbols': resolve_symbols,
             'boot_index': _stimulus_boot_index,
             'boot_previous_reset_kind': previous_record.get('reset_kind'),
             'setup_args': dict(globals().get('setup_args') or {}),
@@ -8609,6 +8645,8 @@ def run_boot_cycle_hook_fault(next_cycle_index, cycle_records, hook_fault_at, ho
         'success_vtor_slot': success_vtor_slot,
         'stimulus': globals().get('stimulus'),
         'stimulus_api': globals().get('stimulus'),
+        'resolve_symbol': resolve_symbol,
+        'resolve_symbols': resolve_symbols,
         'boot_index': int(next_cycle_index),
         'boot_previous_reset_kind': previous_record.get('reset_kind'),
         'setup_args': dict(globals().get('setup_args') or {}),
@@ -10000,6 +10038,8 @@ def run_confirm_cycle_fault(cc_fault_at, cc_fault_type='w'):
                 'success_vtor_slot': success_vtor_slot,
                 'confirm_function_address': confirm_addr,
                 'confirm_function_name': _confirm_cycle_function,
+                'resolve_symbol': resolve_symbol,
+                'resolve_symbols': resolve_symbols,
                 'setup_args': dict(globals().get('setup_args') or {}),
             }
             if isinstance(active_role, dict):
