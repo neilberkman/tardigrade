@@ -944,6 +944,16 @@ def load_partial_batch_checkpoint(
     expected_fault_types: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Recover the longest validated prefix of completed rows from a partial JSONL checkpoint."""
+    if (
+        len(expected_fault_points) == 1
+        and expected_fault_points == [0]
+        and expected_fault_types == ["rs"]
+    ):
+        # A recovery state search ('rs') returns a variable number of state rows
+        # for one request entry, with the search-wide summary on row 0. Never
+        # accept a partial checkpoint prefix as a completed state search; a
+        # complete result file is recovered via load_complete_batch_result_file().
+        return []
     ck_path = batch_checkpoint_path(result_file)
     if not ck_path.is_file():
         return []
