@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from report_formats import add_report_options, child_report_args, collect_child_reports, validate_report_paths
 from profile_loader import load_profile_raw
-from audit_report import control_exhibits_finding
+from audit_report import control_exhibits_finding, normalize_expect_fault_type
 from fault_types import TRACE_COVERAGE_FAULT_TYPES, _fault_type_label
 from verdicts import expectation_requires_findings, is_exploratory_expectation
 
@@ -52,13 +52,7 @@ def _normalized_fault_types(profile_raw: Dict[str, Any]) -> set[str]:
 
 
 def _normalize_expect_fault_type(name: str) -> str:
-    value = str(name or "").strip().lower()
-    aliases = {
-        "phase2_fault": "phase2",
-        "phase2": "phase2",
-        "power_loss": "power_loss",
-    }
-    return aliases.get(value, value)
+    return normalize_expect_fault_type(name)
 
 
 def _report_integrity_failure_reason(report: Dict[str, Any]) -> Optional[str]:
@@ -739,7 +733,7 @@ def check_verdict(
     effective_issue_points = max(0, issue_points - ignored_issue_points)
 
     if expectation_requires_findings(expect):
-        if issue_points == 0:
+        if effective_issue_points == 0:
             if control_only_issue:
                 return accepted(
                     "Control exhibits expected {}, as intended".format(

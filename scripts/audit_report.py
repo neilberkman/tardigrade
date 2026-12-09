@@ -3394,6 +3394,27 @@ def summarize_runtime_sweep(
             ),
         },
     }
+    if profile is not None and getattr(profile, "expect", None) is not None:
+        raw_ignored_fts = getattr(profile.expect, "ignored_issue_fault_types", None) or ()
+        ignored_fts = sorted(
+            {
+                normalize_expect_fault_type(ft)
+                for ft in raw_ignored_fts
+                if str(ft or "").strip()
+            }
+        )
+        if ignored_fts:
+            ignored_by_type: Dict[str, int] = {}
+            for ft, cnt in fault_type_issue_counts.items():
+                norm_ft = normalize_expect_fault_type(ft)
+                if norm_ft in ignored_fts and int(cnt or 0) > 0:
+                    ignored_by_type[norm_ft] = (
+                        ignored_by_type.get(norm_ft, 0) + int(cnt or 0)
+                    )
+            summary["ignored_issue_fault_types"] = ignored_fts
+            summary["ignored_issue_points"] = sum(ignored_by_type.values())
+            if ignored_by_type:
+                summary["ignored_issue_points_by_type"] = ignored_by_type
     resolved_volatile_regions = next(
         (
             result.get("resolved_volatile_regions")
@@ -4356,6 +4377,73 @@ def git_metadata(repo_root: Path) -> Dict[str, str]:
     }
 
 
+def normalize_expect_fault_type(name: Any) -> str:
+    """Normalize a fault type name for ``expect.ignored_issue_fault_types``."""
+    value = _fault_type_label(name).strip().lower()
+    aliases = {
+        "phase2_fault": "phase2",
+        "phase2": "phase2",
+        "power_loss": "power_loss",
+    }
+    return aliases.get(value, value)
+
+
+def _ignored_issue_stats(
+    sweep_summary: Dict[str, Any],
+    profile_expect: Any,
+) -> Tuple[int, Dict[str, int]]:
+    """Return ``(ignored_count, ignored_by_type)`` for ``ignored_issue_fault_types``."""
+    raw_ignored = getattr(profile_expect, "ignored_issue_fault_types", None)
+    if not raw_ignored:
+        raw_ignored = sweep_summary.get("ignored_issue_fault_types")
+    ignored_set = {
+        normalize_expect_fault_type(ft)
+        for ft in (raw_ignored or ())
+        if str(ft or "").strip()
+    }
+    if not ignored_set:
+        return 0, {}
+    ft_issues = sweep_summary.get("fault_type_issue_points")
+    if isinstance(ft_issues, dict):
+        by_type: Dict[str, int] = {}
+        for ft, count in ft_issues.items():
+            norm = normalize_expect_fault_type(ft)
+            cnt = int(count or 0)
+            if norm in ignored_set and cnt > 0:
+                by_type[norm] = by_type.get(norm, 0) + cnt
+        return sum(by_type.values()), by_type
+    stored_by_type = sweep_summary.get("ignored_issue_points_by_type")
+    if isinstance(stored_by_type, dict):
+        by_type = {
+            normalize_expect_fault_type(ft): int(cnt or 0)
+            for ft, cnt in stored_by_type.items()
+            if int(cnt or 0) > 0
+        }
+        return sum(by_type.values()), by_type
+    return int(sweep_summary.get("ignored_issue_points", 0) or 0), {}
+
+
+def _required_issue_reasons_missing(
+    sweep_summary: Dict[str, Any],
+    profile_expect: Any,
+) -> List[str]:
+    """Return sorted exact ``issue_reasons`` keys required by ``profile_expect`` but absent."""
+    raw_required = getattr(profile_expect, "required_issue_reasons", None) or ()
+    required = {
+        str(reason).strip()
+        for reason in raw_required
+        if str(reason or "").strip()
+    }
+    if not required:
+        return []
+    issue_reasons = sweep_summary.get("issue_reasons")
+    if not isinstance(issue_reasons, dict):
+        issue_reasons = {}
+    return sorted(
+        reason for reason in required if int(issue_reasons.get(reason, 0) or 0) <= 0
+    )
+
+
 def control_exhibits_finding(
     control_summary: Dict[str, Any],
     expected_control_outcome: str,
@@ -4437,7 +4525,17 @@ def compute_verdict(
     )
     total_issues = sweep_issues + mf_issues + ps_issues
     total_bricks = sweep_bricks + mf_bricks
-    found_issues = total_issues > 0
+    ignored_issue_points, ignored_by_type = _ignored_issue_stats(
+        sweep_summary, profile_expect
+    )
+    effective_sweep_issues = max(0, sweep_issues - ignored_issue_points)
+    effective_total_issues = effective_sweep_issues + mf_issues + ps_issues
+    found_issues = effective_total_issues > 0
+    missing_required_reasons = (
+        _required_issue_reasons_missing(sweep_summary, profile_expect)
+        if expectation_requires_findings(profile_expect) and found_issues
+        else []
+    )
     control_issue_count = int(
         control_summary.get("issue_count", 0)
     )
@@ -4564,12 +4662,21 @@ def compute_verdict(
             verdict = "FAIL \u2014 control checks failed"
     elif expectation_requires_findings(profile_expect) and not found_issues:
         verdict = "FAIL \u2014 expected to find issues but found none"
+    elif missing_required_reasons:
+        if len(missing_required_reasons) == 1:
+            verdict = "FAIL \u2014 required issue reason {} not found".format(
+                missing_required_reasons[0]
+            )
+        else:
+            verdict = "FAIL \u2014 required issue reasons not found: {}".format(
+                ", ".join(missing_required_reasons)
+            )
     elif (
         not is_exploratory_expectation(profile_expect)
         and not profile_expect.should_find_issues
         and found_issues
     ):
-        non_instruction_issues = max(0, int(total_issues) - int(security_bypass_points))
+        non_instruction_issues = max(0, int(effective_total_issues) - int(security_bypass_points))
         if security_bypass_points > 0 and non_instruction_issues == 0:
             verdict = "FAIL \u2014 found {} security bypass points".format(
                 security_bypass_points
@@ -4591,7 +4698,7 @@ def compute_verdict(
             if dos_recovery_points > 0:
                 parts.append("{} recovering DoS".format(dos_recovery_points))
             verdict = "FAIL \u2014 found {} issue points ({})".format(
-                total_issues,
+                effective_total_issues,
                 ", ".join(parts),
             )
             return _append_warnings(verdict)
@@ -4664,19 +4771,32 @@ def compute_verdict(
             parts_fmt.append("{} other".format(other_count))
         verdict = (
             "FAIL \u2014 found {} issue points ({})"
-        ).format(total_issues, ", ".join(parts_fmt))
+        ).format(effective_total_issues, ", ".join(parts_fmt))
     elif found_issues:
         if is_exploratory_expectation(profile_expect):
             verdict = "PASS \u2014 exploratory: {} issue points ({} bricks)".format(
-                total_issues, total_bricks
+                effective_total_issues, total_bricks
             )
         elif total_bricks > 0:
             verdict = "PASS \u2014 found {} issue points ({} bricks, expected)".format(
-                total_issues, total_bricks
+                effective_total_issues, total_bricks
             )
         else:
             verdict = "PASS \u2014 found {} issue points (expected)".format(
-                total_issues
+                effective_total_issues
+            )
+    elif not found_issues and ignored_issue_points > 0:
+        if ignored_by_type:
+            ignored_desc = ", ".join(
+                "{} {}".format(cnt, ft)
+                for ft, cnt in sorted(ignored_by_type.items())
+            )
+            verdict = "PASS \u2014 0 non-ignored issue points ({} ignored)".format(
+                ignored_desc
+            )
+        else:
+            verdict = "PASS \u2014 0 non-ignored issue points ({} ignored)".format(
+                ignored_issue_points
             )
     elif not found_issues and resilient_rollbacks > 0:
         # All fault points recovered or rolled back correctly — no real issues.

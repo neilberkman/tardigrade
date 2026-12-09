@@ -969,6 +969,8 @@ def rejudge_report(
         "mode": profile.expect.mode,
         "control_outcome": profile.expect.control_outcome,
         "allow_control_only_issues": bool(profile.expect.allow_control_only_issues),
+        "required_issue_reasons": list(profile.expect.required_issue_reasons),
+        "ignored_issue_fault_types": list(profile.expect.ignored_issue_fault_types),
         "findings_per_mode": profile.expect.findings_per_mode,
         "points": profile.expect.points,
     }

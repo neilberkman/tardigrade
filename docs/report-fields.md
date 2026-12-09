@@ -105,6 +105,8 @@ Profile expectation settings serialized into the report for rejudging and securi
 | `mode` | string \\| null | `stable` | no | `regression`, `exploratory`, `hunt`, `null` | Expectation mode. |
 | `control_outcome` | string \\| null | `stable` | no | — | Expected clean-control boot outcome (default: 'success'). |
 | `allow_control_only_issues` | boolean | `stable` | no | — | Whether control-only issues satisfy should_find_issues without fault cuts. |
+| `required_issue_reasons` | array | `stable` | no | — | Exact issue_reasons keys required to appear when should_find_issues is true. |
+| `ignored_issue_fault_types` | array | `stable` | no | — | Fault types whose issue points are excluded from verdict gating. |
 | `findings_per_mode` | boolean \\| array \\| null | `diagnostic` | no | — | Per-torn-word-mode finding expectations (boolean or list of mode names). |
 | `points` | array \\| object \\| null | `stable` | no | — | Configured expect.points cut assertions. |
 
@@ -225,6 +227,9 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `full_bypass_points` | integer | `diagnostic` | no | — | Points achieving full security bypass. |
 | `glitch_realism` | object \\| null | `diagnostic` | no | — | Glitch realism diagnostics. |
 | `hook_skip_reasons` | object | `diagnostic` | no | — | Reasons hook evaluations were skipped. |
+| `ignored_issue_fault_types` | array | `diagnostic` | no | — | Fault types configured in expect.ignored_issue_fault_types and excluded from verdict gating. |
+| `ignored_issue_points` | integer | `diagnostic` | no | — | Count of issue points excluded from verdict gating by expect.ignored_issue_fault_types. |
+| `ignored_issue_points_by_type` | object | `diagnostic` | no | — | Per-fault-type counts of issue points excluded by expect.ignored_issue_fault_types. |
 | `incomplete_fault_points` | integer | `diagnostic` | no | — | Points classified as incomplete. |
 | `incomplete_mram_evidence_points` | integer | `diagnostic` | no | — | Single-cut MRAM points with incomplete tracked-word evidence. |
 | `instruction_skip_points` | integer | `diagnostic` | no | — | Instruction-skip fault points. |

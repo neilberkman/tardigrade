@@ -1350,6 +1350,29 @@
             "minimum": 0
           }
         },
+        "ignored_issue_fault_types": {
+          "type": "array",
+          "description": "Fault types configured in expect.ignored_issue_fault_types and excluded from verdict gating.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ignored_issue_points": {
+          "type": "integer",
+          "description": "Count of issue points excluded from verdict gating by expect.ignored_issue_fault_types.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "ignored_issue_points_by_type": {
+          "type": "object",
+          "description": "Per-fault-type counts of issue points excluded by expect.ignored_issue_fault_types.",
+          "x-stability": "diagnostic",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
         "incomplete_fault_points": {
           "type": "integer",
           "description": "Points classified as incomplete.",
@@ -2275,6 +2298,22 @@
           "type": "boolean",
           "description": "Whether control-only issues satisfy should_find_issues without fault cuts.",
           "x-stability": "stable"
+        },
+        "required_issue_reasons": {
+          "type": "array",
+          "description": "Exact issue_reasons keys required to appear when should_find_issues is true.",
+          "x-stability": "stable",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ignored_issue_fault_types": {
+          "type": "array",
+          "description": "Fault types whose issue points are excluded from verdict gating.",
+          "x-stability": "stable",
+          "items": {
+            "type": "string"
+          }
         },
         "findings_per_mode": {
           "type": [
