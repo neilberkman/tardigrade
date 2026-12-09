@@ -748,13 +748,13 @@ def _case_mutation(
     )
 
 
-def _mutation_records(
+def _generate_mutations(
     base: Sequence[Record],
     mutation_config: Mapping[str, Any],
     auth: Mapping[str, Any],
     grammar: Mapping[str, Any] | None = None,
     config_dir: Path | None = None,
-) -> list[Mutation]:
+) -> tuple[list[Mutation], int]:
     if mutation_config.get("cases"):
         if grammar is None:
             raise CampaignError("grammar is required for declarative mutation cases")
@@ -776,7 +776,7 @@ def _mutation_records(
             mutations.append(mutation)
         if not mutations:
             raise CampaignError("mutation set is empty")
-        return mutations
+        return mutations, len(mutations)
 
     boundary_type = auth["boundary_type"]
     boundary_indexes = [index for index, record in enumerate(base) if record.type == boundary_type]
@@ -799,16 +799,20 @@ def _mutation_records(
     tail = [index for index in range(tail_start, len(base)) if base[index].type != signature_type]
     max_mutants = mutation_config["max_mutants"]
     mutations: list[Mutation] = []
+    available = 0
 
     base_stream = b"".join(record.encoded for record in base)
     seen_streams = {base_stream}
 
     def add_legacy_mutation(operation: str, first_index: int, second_index: int | None, records: tuple[Record, ...]) -> bool:
+        nonlocal available
         stream = b"".join(record.encoded for record in records)
         if stream in seen_streams:
             return False
         seen_streams.add(stream)
-        mutations.append(Mutation("m{:04d}".format(len(mutations) + 1), operation, first_index, second_index, records))
+        available += 1
+        if len(mutations) < max_mutants:
+            mutations.append(Mutation("m{:04d}".format(len(mutations) + 1), operation, first_index, second_index, records))
         return True
 
     for index in tail:
@@ -816,8 +820,6 @@ def _mutation_records(
             continue
         records = tuple(base[:index + 1]) + (base[index],) + tuple(base[index + 1:])
         add_legacy_mutation("duplicate", index, None, records)
-        if len(mutations) >= max_mutants:
-            return mutations
 
     reorder_types = set(mutation_config["reorder_types"])
     for first_position, first_index in enumerate(tail[:-1]):
@@ -829,10 +831,19 @@ def _mutation_records(
             records_list = list(base)
             records_list[first_index], records_list[second_index] = records_list[second_index], records_list[first_index]
             add_legacy_mutation("reorder", first_index, second_index, tuple(records_list))
-            if len(mutations) >= max_mutants:
-                return mutations
     if not mutations:
         raise CampaignError("mutation set is empty")
+    return mutations, available
+
+
+def _mutation_records(
+    base: Sequence[Record],
+    mutation_config: Mapping[str, Any],
+    auth: Mapping[str, Any],
+    grammar: Mapping[str, Any] | None = None,
+    config_dir: Path | None = None,
+) -> list[Mutation]:
+    mutations, _ = _generate_mutations(base, mutation_config, auth, grammar, config_dir)
     return mutations
 
 
@@ -1022,7 +1033,7 @@ def run_campaign(config: Mapping[str, Any]) -> dict[str, Any]:
     data = _resolve_input({**normalized, "_config_dir": config.get("_config_dir", Path.cwd())})
     base_records = parse_tlv_stream(data, normalized["grammar"])
     expected_authenticated, expected_signature = _auth_identity(base_records, normalized["authentication"])
-    mutations = _mutation_records(
+    mutations, mutations_available = _generate_mutations(
         base_records,
         normalized["mutations"],
         normalized["authentication"],
@@ -1037,6 +1048,9 @@ def run_campaign(config: Mapping[str, Any]) -> dict[str, Any]:
         "campaign": normalized["name"],
         "status": "PASS",
         "input_sha256": hashlib.sha256(data).hexdigest(),
+        "mutations_available": mutations_available,
+        "mutations_run": len(mutations),
+        "truncated": mutations_available > len(mutations),
         "configuration": {
             key: value for key, value in normalized.items() if key != "_config_dir"
         },
@@ -1134,6 +1148,18 @@ def run_campaign(config: Mapping[str, Any]) -> dict[str, Any]:
                 if field not in ("accepted", "committed") and outcome["accepted"]
                 and outcome[field] != base_outcome[field]
             }
+            if (
+                normalized["schema_version"] >= SCHEMA_VERSION
+                and not outcome["accepted"]
+                and state_transition is None
+                and outcome["security_state"] != base_outcome["security_state"]
+            ):
+                raise CampaignError(
+                    "{} rejected with a different security_state than base without "
+                    "security_state_before/security_state_after transition evidence".format(
+                        mutation.mutation_id
+                    )
+                )
             if (
                 not outcome["accepted"]
                 and state_transition is not None
