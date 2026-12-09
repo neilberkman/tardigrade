@@ -2227,7 +2227,8 @@ def test_approximate_protected_replay_does_not_poison_committed_history():
         "pass_streak", "failure_streak",
     ):
         assert stored[field] == original[field]
-    assert summary["classifications"] == {"approximate_replay": 1}
+    assert summary["classifications"] == {"now_passes": 1}
+    assert summary["entries"][0]["approximate"] is True
 
     exact_replay = row(original_keys, outcome="wrong_image", entry=original["id"])
     exact_record = {

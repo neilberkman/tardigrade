@@ -144,11 +144,16 @@ report uses `stopped_reason: replay_complete`, records ordinary replay outcomes
 and classifications, and reports zero `exploration_boots`. It does not satisfy
 the opt-in complete-search gate.
 
-An entry receives `group_size_hint` and `call_chain_occurrence_hint` only when
-every cut resolves `exact`. These fields do not change its ID or its recorded
-operation-index hints. An approximate or incomplete replay keeps the committed
-keys unchanged and reports the resolution for review. Replaying an entry that
-already has both hints does not replace its keys.
+An entry receives initial `group_size_hint` and `call_chain_occurrence_hint`
+values when every cut resolves `exact`. These fields do not change its ID or
+its recorded operation-index hints. An approximate replay keeps the committed
+keys and committed outcome history unchanged, grades the replay against that
+committed history with `approximate: true` (so `error_on_regression` and
+`error_on_different_failure` still fire), and reports the resolution for
+review. During ordinary updates (not `replay_only`), an approximate replay
+whose only difference is `group_size` refreshes `group_size_hint` so subsequent
+runs resolve exact again. Replaying an entry that already has both hints does
+not replace its keys.
 
 Without this refresh, a legacy key keeps the pre-hint resolution behavior and
 can resolve a removed caller's write onto another caller at the same global
@@ -178,7 +183,7 @@ failure scope classifies as `fails_differently` and triggers
 | `still_passes` | A passing regression check still passes. |
 | `not_found` | The entry could not be resolved in the current firmware trace (kept until `retain_not_found_runs` expires). |
 | `retired_not_found` | The entry exceeded `retain_not_found_runs` without resolving and was retired. |
-| `approximate_replay` | One or more cuts resolved only approximately (not exact match). |
+| `approximate_replay` | Legacy/ungraded approximate-resolution classification; approximate replays are now graded against committed history with `approximate: true` in `summary.chain_corpus.summary.entries[]`. |
 | `new` | Entry-level `last_classification` recorded on newly discovered corpus entries. |
 
 Every replay policy refusal (`error_on_regression`, `error_on_different_failure`,
