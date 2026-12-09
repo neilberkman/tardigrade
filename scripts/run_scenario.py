@@ -161,9 +161,29 @@ def _scenario_asserts_step_verdict(
     return False
 
 
-def parse_args() -> argparse.Namespace:
+def _parse_workers_option(value: str) -> str:
+    raw = str(value).strip().lower()
+    if raw in ("0", "profile"):
+        return "profile"
+    if raw == "auto":
+        return "auto"
+    try:
+        parsed = int(raw, 10)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "--workers must be an integer between 1 and 64, 'auto', 'profile', or 0"
+        ) from exc
+    if parsed < 1 or parsed > 64:
+        raise argparse.ArgumentTypeError(
+            "--workers must be between 1 and 64, 'auto', 'profile', or 0"
+        )
+    return str(parsed)
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run a generic multi-step tardigrade scenario."
+        description="Run a generic multi-step tardigrade scenario.",
+        allow_abbrev=False,
     )
     parser.add_argument("--scenario", required=True, help="Scenario YAML/JSON path.")
     parser.add_argument("--output", required=True, help="Output JSON report path.")
@@ -191,12 +211,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--workers",
-        type=int,
-        default=0,
-        help="Override worker count for all audit steps (0 = use per-step YAML value).",
+        type=_parse_workers_option,
+        default="profile",
+        help="Override worker count for all audit steps (1-64, 'auto', 'profile', or 0 = use per-step YAML value).",
     )
     add_report_options(parser)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     validate_report_paths(parser, args, [args.scenario])
     return args
 
@@ -398,7 +418,7 @@ def build_audit_command(
     if step_audit.get("keep_run_artifacts") or args.keep_run_artifacts:
         cmd.append("--keep-run-artifacts")
     for key in ("fault_start", "fault_end", "fault_step", "workers", "max_batch_points"):
-        if key == "workers" and args.workers > 0:
+        if key == "workers" and args.workers not in (None, "", 0, "0", "profile"):
             value = args.workers
         else:
             value = step_audit.get(key)

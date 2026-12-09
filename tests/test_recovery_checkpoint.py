@@ -287,7 +287,7 @@ def test_cli_names_host_input_mismatch_before_calibration(tmp_path, monkeypatch,
     monkeypatch.setattr(sys, "argv", ["audit", "--profile", str(path), "--output", str(tmp_path / "run.json"),
                                       "--resume-state-search", str(source), "--no-assert-verdict"])
     monkeypatch.setattr(audit, "ensure_tool", lambda *_args: pytest.fail("started runner selection"))
-    assert audit.main() == audit.EXIT_INFRA_FAILURE
+    assert audit.main() == audit.EXIT_USAGE_OR_PROFILE_ERROR
     assert "state search checkpoint mismatch: " + key in capsys.readouterr().err
 
 

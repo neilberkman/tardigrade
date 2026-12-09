@@ -8,6 +8,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -28,14 +29,15 @@ def add_arguments(parser):
     parser.add_argument("--repo", type=Path, required=True, help="source repository")
     parser.add_argument("--good", required=True, help="revision where the point passes")
     parser.add_argument("--bad", required=True, help="revision where the point fails")
-    parser.add_argument("--find", choices=("regression", "fix"), default="regression")
+    parser.add_argument("--find", choices=("regression", "fix"), default="regression",
+                        help="direction to search for: regression or fix (default: regression)")
     parser.add_argument("--build", required=True, help="shell command exporting build outputs to $BISECT_OUT")
     parser.add_argument("--trial", type=Path, default=RECORD_TRIAL,
                         help="point test executable (default: built-in profile point runner)")
-    parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--profile", type=Path, required=True, help="profile YAML path")
     parser.add_argument("--point", required=True, help="one write or erase, e.g. w0, or an ordered tuple, e.g. w0,e1")
-    parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--timeout", type=int, default=300, help="seconds per build or trial")
+    parser.add_argument("--repeat", type=int, default=3, help="repeated trials per revision (default: 3)")
+    parser.add_argument("--timeout", type=float, default=300.0, help="seconds per build or trial (default: 300)")
     parser.add_argument("--state-dir", type=Path, required=True, help="persistent session and report directory")
     parser.add_argument("--cache-dir", type=Path, help="build cache, defaults to the session's cache directory")
 
@@ -236,8 +238,10 @@ def classify(state, commit):
 
 
 def configuration(args, state):
-    if args.timeout < 1 or args.repeat < 1:
-        raise ValueError("--timeout and --repeat must be positive")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        raise ValueError("--timeout must be positive")
+    if args.repeat < 1:
+        raise ValueError("--repeat must be positive")
     if not re.fullmatch(r"[we](?:0|[1-9][0-9]*)(?:,[we](?:0|[1-9][0-9]*)){0,7}", args.point):
         raise ValueError("--point requires 1 to 8 explicit write/erase indices, such as w0, w3,w6 or w1,e2,w0")
     source = args.repo.resolve()
@@ -363,7 +367,7 @@ def main(argv):
         except (ValueError, OSError) as exc:
             print(exc, file=sys.stderr)
             return 128
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     add_arguments(parser)
     try:
         return run(parser.parse_args(argv))

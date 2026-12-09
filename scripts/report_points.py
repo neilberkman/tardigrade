@@ -262,6 +262,7 @@ class ReportRun:
     elf: Path | None = None
 
     components: tuple[ReportRun, ...] = ()
+    source_path: Path | None = None
 
     @cached_property
     def counts(self):

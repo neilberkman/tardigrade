@@ -1391,25 +1391,54 @@ def render_comparison(summaries: List[Dict[str, Any]]) -> str:
     )
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Render HTML summary for audit/self-test JSON reports")
+def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description="Render HTML summary for audit/self-test JSON reports",
+        allow_abbrev=False,
+    )
     parser.add_argument("--input", action="append", required=True, help="Input JSON file (repeatable)")
     parser.add_argument("--output", required=True, help="Output HTML path")
-    from clause_mapping import load_mapping
     parser.add_argument("--clause-map", type=Path, help="Replace the clause mapping in each audit.")
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> int:
+    parser = build_arg_parser(prog=prog)
+    from clause_mapping import load_mapping
+
+    args = parser.parse_args(argv)
     mapping = None
     if args.clause_map:
         if args.clause_map.resolve() == Path(args.output).resolve():
             parser.error("--output must be distinct from --clause-map")
         try:
             mapping = load_mapping(args.clause_map)
-        except ValueError as exc:
-            parser.error(str(exc))
+        except (OSError, ValueError) as exc:
+            parser.exit(2, f"{parser.prog}: error: {exc}\n")
 
     paths = [Path(p) for p in args.input]
     out = Path(args.output)
-    write_html([(path, load_json(path)) for path in paths], out, mapping)
+    loaded: List[Tuple[Path, Any]] = []
+    for path in paths:
+        try:
+            payload = load_json(path)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            parser.exit(2, f"{parser.prog}: {exc}\n")
+        kind = classify_payload(payload)
+        if kind in {"audit", "runtime"} and not (
+            isinstance(payload, dict) and payload.get("initial_states")
+        ):
+            try:
+                from report_formats import saved_run
+
+                run = saved_run(payload, path, Path.cwd())
+                loaded.append((run.source_path or path, {**run.data, "profile": run.name}))
+                continue
+            except Exception:
+                pass
+        loaded.append((path, payload))
+    write_html(loaded, out, mapping)
     print(out)
     return 0
 

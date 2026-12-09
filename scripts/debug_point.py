@@ -11,6 +11,7 @@ import base64
 import dataclasses
 from dataclasses import dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -2350,7 +2351,7 @@ def build_debug_robot_vars(
     stop_at: str,
     port: int,
     ready_file: Path,
-    timeout_s: int,
+    timeout_s: float,
     repo_root: Path,
 ) -> tuple[list[str], list[str]]:
     """Return (merged_robot_vars, generated_base_robot_vars_for_cleanup)."""
@@ -2442,14 +2443,20 @@ def run_debug(
     port: int = 3333,
     gdb: str | None = None,
     renode_test: str = DEFAULT_RENODE_TEST,
-    timeout: int = 300,
+    timeout: float = 300.0,
     output: Path | None = None,
     gdb_ex: list[str] | None = None,
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
-    if timeout is None or isinstance(timeout, bool) or int(timeout) <= 0:
-        raise DebugError("--timeout must be a positive integer")
-    timeout_s = int(timeout)
+    if (
+        timeout is None
+        or isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(float(timeout))
+        or float(timeout) <= 0
+    ):
+        raise DebugError("--timeout must be a finite positive number")
+    timeout_s = float(timeout)
     canonical_stop = normalize_stop_at(stop_at)
     requested_port = validate_port(port)
     gdb_binary = select_gdb_binary(gdb)
@@ -2471,7 +2478,7 @@ def run_debug(
         renode_config = work_dir / "renode.config"
         bundle_dir.mkdir(parents=True, exist_ok=True)
 
-        robot_timeout_m = max(5, (timeout_s + 180 + 59) // 60)
+        robot_timeout_m = max(5, int(math.ceil((timeout_s + 180.0) / 60.0)))
         robot_vars, base_vars_for_cleanup = build_debug_robot_vars(
             target,
             stop_at=canonical_stop,
@@ -2662,19 +2669,38 @@ def run_debug(
             _cleanup_generated_robot_vars(base_vars_for_cleanup)
 
 
+class _DeprecatedReportAliasAction(argparse.Action):
+    def __call__(self, parser_obj, namespace, values, option_string=None):
+        if option_string in ("--input", "--sarif"):
+            print(
+                f"{parser_obj.prog}: warning: {option_string} is deprecated and will be removed "
+                "in a future release; use --report instead",
+                file=sys.stderr,
+            )
+        setattr(namespace, self.dest, values)
+
+
 def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prog,
         description="Rebuild a failing audit point or state and open it in Renode's GDB server.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--report",
-        "--input",
-        "--sarif",
         dest="report",
         type=Path,
         help="Audit JSON report or SARIF 2.1.0 report file.",
     )
+    deprecated_report = parser.add_argument(
+        "--input",
+        "--sarif",
+        dest="report",
+        type=Path,
+        action=_DeprecatedReportAliasAction,
+        help=argparse.SUPPRESS,
+    )
+    deprecated_report._tardigrade_deprecated_alias = "--report"  # type: ignore[attr-defined]
     parser.add_argument(
         "--point",
         help="Point or state selector within --report (e.g. '3,0', 'w[2]', '#1', or state identity).",
@@ -2722,8 +2748,8 @@ def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--timeout",
-        type=int,
-        default=300,
+        type=float,
+        default=300.0,
         help="Seconds to keep Renode running waiting for GDB to detach (default: 300).",
     )
     parser.add_argument(
@@ -2750,8 +2776,8 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     parser = build_arg_parser(prog=prog)
     args = parser.parse_args(argv)
     try:
-        if args.timeout is not None and args.timeout <= 0:
-            raise DebugError("--timeout must be positive")
+        if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
+            raise DebugError("--timeout must be a finite positive number")
         validate_port(args.port)
         canonical_stop = normalize_stop_at(args.stop_at)
         target = resolve_debug_target(

@@ -50,8 +50,17 @@ def write_formats(args, runs, root):
         args.sarif.write_text(json.dumps(sarif_report(runs, location_root), indent=2) + "\n", encoding="utf-8")
     if getattr(args, "html", None):
         from render_results_html import write_html
-        write_html([(r.profile_path or Path(r.name), {**r.data, "profile": r.name}) for r in runs],
-                   args.html, vars(args).get("clause_mapping"))
+        write_html(
+            [
+                (
+                    r.source_path or r.profile_path or Path(r.name),
+                    {**r.data, "profile": r.name},
+                )
+                for r in runs
+            ],
+            args.html,
+            vars(args).get("clause_mapping"),
+        )
 
 
 def profile_run(args, data, profile, root, name=None):
@@ -159,7 +168,13 @@ def saved_run(data, path, root, profile_path=None, elf=None, name=None, *, expla
             elf = _resolve_profile_input_path(raw_elf, repo_root=root, profile_path=profile_path)
     if kind == "runtime":
         data = runtime_payload(data, name or raw_profile.get("name") or path.stem, raw_profile)
-    run = ReportRun(data, name or data.get("profile") or path.stem, profile_path, elf)
+    run = ReportRun(
+        data,
+        name or data.get("profile") or path.stem,
+        profile_path,
+        elf,
+        source_path=Path(path),
+    )
     if explain:
         explain_saved_run(run, root, raw_profile=raw_profile)
     return run
@@ -239,26 +254,80 @@ def explain_saved_run(run, root, *, raw_profile=None, selected=None):
     )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", required=True, action="append", type=Path, help="Audit JSON (repeatable).")
-    parser.add_argument("--profile", type=Path, help="Profile location for raw or relocated reports.")
-    parser.add_argument("--elf", type=Path, help="ELF with debug line information for relocated reports.")
-    parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description=__doc__,
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--input",
+        required=True,
+        action="append",
+        type=Path,
+        help="Audit JSON (repeatable).",
+    )
+    parser.add_argument(
+        "--profile",
+        type=Path,
+        help="Profile location for raw or relocated reports.",
+    )
+    parser.add_argument(
+        "--elf",
+        type=Path,
+        help="ELF with debug line information for relocated reports.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path.cwd(),
+        help="Repository or runtime root directory for resolving profile paths.",
+    )
+    parser.add_argument(
+        "--clause-map",
+        type=Path,
+        help="Replacement YAML clause mapping applied when rendering --html.",
+    )
     add_report_options(parser)
-    args = parser.parse_args()
-    validate_report_paths(parser, args, [*args.input, args.profile, args.elf])
+    return parser
+
+
+def main(argv: list[str] | None = None, prog: str | None = None) -> int:
+    parser = build_arg_parser(prog=prog)
+    args = parser.parse_args(argv)
+    validate_report_paths(
+        parser,
+        args,
+        [*args.input, args.profile, args.elf, args.clause_map],
+    )
     if not requested(args):
         parser.error("choose --junit, --sarif or --html")
+    args.clause_mapping = None
+    if args.clause_map is not None:
+        from clause_mapping import load_mapping
+
+        try:
+            args.clause_mapping = load_mapping(args.clause_map)
+        except (OSError, ValueError) as exc:
+            parser.exit(2, f"{parser.prog}: {exc}\n")
     runs = []
     for path in args.input:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        run = saved_run(data, path, args.repo_root, args.profile, args.elf)
+        try:
+            text = path.read_text(encoding="utf-8")
+            data = json.loads(text)
+            run = saved_run(data, path, args.repo_root, args.profile, args.elf)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            parser.exit(2, f"{parser.prog}: {exc}\n")
+        except Exception as exc:
+            if exc.__class__.__name__ == "ProfileError":
+                parser.exit(2, f"{parser.prog}: {exc}\n")
+            raise
         if args.sarif and not run.profile_path:
             parser.error("--sarif requires --profile when the report has no profile_path")
         runs.append(run)
     write_formats(args, runs, args.repo_root)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

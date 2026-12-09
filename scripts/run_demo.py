@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import signal
@@ -356,9 +357,11 @@ def _resolve_renode_test(value: str) -> str:
     return resolved
 
 
-def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run the broken-versus-recovering power-loss demo."
+        prog=prog,
+        description="Run the broken-versus-recovering power-loss demo.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--renode-test",
@@ -370,18 +373,39 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default="results/demo",
         help="report directory (default: results/demo)",
     )
-    parser.add_argument("--workers", type=int, default=1)
-    parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="parallel workers per demo profile (1 or 2; default: 1)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=600.0,
+        help="wall-clock timeout in seconds per demo profile (default: 600)",
+    )
+    return parser
+
+
+def parse_args(
+    argv: Optional[Sequence[str]] = None,
+    prog: Optional[str] = None,
+) -> argparse.Namespace:
+    parser = build_arg_parser(prog=prog)
     args = parser.parse_args(argv)
     if args.workers not in (1, 2):
         parser.error("--workers must be 1 or 2")
-    if args.timeout < 1:
-        parser.error("--timeout must be positive")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be a finite positive number")
     return args
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = parse_args(argv)
+def main(
+    argv: Optional[Sequence[str]] = None,
+    prog: Optional[str] = None,
+) -> int:
+    args = parse_args(argv, prog=prog)
     if sys.version_info < (3, 10):
         print("ERROR: Python 3.10+ is required", file=sys.stderr)
         return 2
