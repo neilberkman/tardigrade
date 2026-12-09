@@ -4666,6 +4666,8 @@ def _main_single(
                     "mode": profile.expect.mode,
                     "control_outcome": profile.expect.control_outcome,
                     "allow_control_only_issues": bool(profile.expect.allow_control_only_issues),
+                    "required_issue_reasons": list(profile.expect.required_issue_reasons),
+                    "ignored_issue_fault_types": list(profile.expect.ignored_issue_fault_types),
                     "points": profile.expect.points,
                 },
                 "execution": {
@@ -6439,6 +6441,8 @@ def _main_single(
                 "mode": profile.expect.mode,
                 "control_outcome": profile.expect.control_outcome,
                 "allow_control_only_issues": bool(profile.expect.allow_control_only_issues),
+                "required_issue_reasons": list(profile.expect.required_issue_reasons),
+                "ignored_issue_fault_types": list(profile.expect.ignored_issue_fault_types),
                 "findings_per_mode": profile.expect.findings_per_mode,
                 "points": profile.expect.points,
             },
@@ -6948,6 +6952,12 @@ def _main_single(
                         "control_outcome": loaded_profile.expect.control_outcome,
                         "allow_control_only_issues": bool(
                             loaded_profile.expect.allow_control_only_issues
+                        ),
+                        "required_issue_reasons": list(
+                            loaded_profile.expect.required_issue_reasons
+                        ),
+                        "ignored_issue_fault_types": list(
+                            loaded_profile.expect.ignored_issue_fault_types
                         ),
                         "findings_per_mode": loaded_profile.expect.findings_per_mode,
                         "points": loaded_profile.expect.points,

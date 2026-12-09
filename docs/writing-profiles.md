@@ -2955,8 +2955,8 @@ When `allow_control_only_issues: true` and the control boot matches `control_out
 
 Additional `expect` controls:
 
-- `ignored_issue_fault_types`: list of fault types whose issue points are excluded from `should_find_issues` regression assertions (useful when isolating one fault family while keeping another exploratory).
-- `allow_followup_timeout`: boolean (default `false`; also accepted under `fault_sweep.allow_followup_timeout`) permitting unresolved follow-up cycle timeouts instead of failing closed with `error_kind: "followup_timeout"`.
+- Keys enforced by both `tardigrade audit` and `scripts/self_test.py`: `should_find_issues`, `mode`, `control_outcome`, `allow_control_only_issues`, `required_issue_reasons` (exact `issue_reasons` keys required when `should_find_issues: true`), `ignored_issue_fault_types` (fault types excluded from verdict gating; ignored counts are reported on `PASS` and recorded in `summary.runtime_sweep.ignored_issue_points`), `findings_per_mode`, `points`, and `allow_followup_timeout` (boolean, default `false`; also accepted under `fault_sweep.allow_followup_timeout`, permitting unresolved follow-up cycle timeouts instead of failing closed with `error_kind: "followup_timeout"`).
+- Keys enforced by `scripts/self_test.py` only (ignored by `tardigrade audit` verdicts): `allow_semantic_only_issues` and `brick_rate_min`.
 
 ## Advanced features
 
@@ -7301,11 +7301,11 @@ Renode emulation clock settings.
 | `mode` | string | `regression` | always | Expectation mode: `regression` (strict expected findings) or `exploratory` (zero findings still passes). |
 | `should_find_issues` | bool | `false` | always | Whether the audit is expected to find issues. |
 | `control_outcome` | string | `success` | always | Expected outcome of the clean control boot. |
-| `allow_semantic_only_issues` | bool | `false` | always | Allow semantic-only findings to satisfy `should_find_issues: true`. |
+| `allow_semantic_only_issues` | bool | `false` | always | Self-test only (`scripts/self_test.py`): allow semantic-only findings (0 bricks) to satisfy `should_find_issues: true`; `tardigrade audit` verdicts ignore this key. |
 | `allow_control_only_issues` | bool | `false` | always | Allow control-only findings without faulted-point findings; when `control_outcome` is `success`, still requires a control finding (such as non-zero `control.issue_count`, failed control checks, finding codes, or passing `semantic_assertions.control`). |
 | `allow_followup_timeout` | bool | `false` | always | Allow follow-up boot cycles to time out. |
-| `required_issue_reasons` | list<string> | `[]` | always | Specific issue reason substrings that must appear in findings. |
-| `ignored_issue_fault_types` | list<string> | `[]` | always | Fault types whose findings are excluded from verdict gating. |
+| `required_issue_reasons` | list<string> | `[]` | always | Exact `issue_reasons` keys that must appear in findings when `should_find_issues: true` (enforced by both `tardigrade audit` and `scripts/self_test.py`). |
+| `ignored_issue_fault_types` | list<string> | `[]` | always | Fault types whose issue points are excluded from verdict gating in both `tardigrade audit` and `scripts/self_test.py`. |
 | `findings_per_mode` | bool \| list<string> | `false` | with weighted `torn_word` modes | Require findings across configured torn-word modes. |
 | `points` | mapping<point_id, mapping> | `{}` | always | Per-point expected outcome/class assertions. |
 

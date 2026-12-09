@@ -464,3 +464,125 @@ def test_item422_pass_verdict_never_says_zero_bricks_and_reports_exploratory_fin
     )
     assert v_iskip_expl == "PASS \u2014 exploratory: 2 issue points (2 bricks)"
     assert "0 security bypass" not in v_iskip_expl
+
+
+# ---------------------------------------------------------------------------
+# Item 428: required_issue_reasons and ignored_issue_fault_types in audit verdict
+# ---------------------------------------------------------------------------
+
+
+def test_item428_required_issue_reasons_enforced_in_compute_verdict(tmp_path: Path) -> None:
+    profile = load_profile(
+        _write_profile(
+            tmp_path,
+            """
+            schema_version: 1
+            name: r69_item428_required_reason
+            description: required issue reason test
+            platform: platforms/cortex_m4_flash_fast.repl
+            bootloader:
+              elf: examples/vulnerable_ota/firmware.elf
+              entry: 0x10000000
+            memory:
+              sram: { start: 0x20000000, end: 0x20020000 }
+              write_granularity: 4
+              slots:
+                exec: { base: 0x10000000, size: 0x1000 }
+                staging: { base: 0x10001000, size: 0x1000 }
+            images:
+              staging: examples/vulnerable_ota/firmware.bin
+            success_criteria:
+              vtor_in_slot: exec
+            semantic_assertions:
+              faulted:
+                semantic_state.ok: true
+            expect:
+              should_find_issues: true
+              required_issue_reasons: [boot_outcome]
+            """,
+        )
+    )
+    rows = [_clean_control()] + [_faulted_row(i, semantic_state={"ok": False}) for i in range(4)]
+    annotate_result_checks(rows, profile)
+    summary = summarize_runtime_sweep(
+        rows,
+        total_writes=4,
+        expected_fault_points=4,
+        profile=profile,
+        calibration_coverage={"status": "slot_activity", "reason": "ok"},
+    )
+    verdict = compute_verdict(summary, profile.expect)
+    assert verdict == "FAIL \u2014 required issue reason boot_outcome not found"
+
+    # Exact key matching (substring 'semantic' does not match 'semantic_assertion').
+    sub_expect = ExpectConfig(
+        should_find_issues=True,
+        required_issue_reasons=["semantic"],
+    )
+    assert (
+        compute_verdict(summary, sub_expect)
+        == "FAIL \u2014 required issue reason semantic not found"
+    )
+
+    exact_expect = ExpectConfig(
+        should_find_issues=True,
+        required_issue_reasons=["semantic_assertion"],
+    )
+    assert compute_verdict(summary, exact_expect).startswith("PASS \u2014 ")
+
+
+def test_item428_ignored_issue_fault_types_enforced_in_summary_and_verdict(tmp_path: Path) -> None:
+    profile = load_profile(
+        _write_profile(
+            tmp_path,
+            """
+            schema_version: 1
+            name: r69_item428_ignored_ft
+            description: ignored fault type test
+            platform: platforms/cortex_m4_flash_fast.repl
+            bootloader:
+              elf: examples/vulnerable_ota/firmware.elf
+              entry: 0x10000000
+            memory:
+              sram: { start: 0x20000000, end: 0x20020000 }
+              write_granularity: 4
+              slots:
+                exec: { base: 0x10000000, size: 0x1000 }
+                staging: { base: 0x10001000, size: 0x1000 }
+            images:
+              staging: examples/vulnerable_ota/firmware.bin
+            success_criteria:
+              vtor_in_slot: exec
+            expect:
+              should_find_issues: false
+              ignored_issue_fault_types: [power_loss]
+            """,
+        )
+    )
+    rows = [_clean_control()] + [_faulted_row(i, boot_outcome="no_boot") for i in range(8)]
+    summary = summarize_runtime_sweep(
+        rows,
+        total_writes=8,
+        expected_fault_points=8,
+        profile=profile,
+        calibration_coverage={"status": "slot_activity", "reason": "ok"},
+    )
+    verdict = compute_verdict(summary, profile.expect)
+    assert summary["issue_points"] == 8
+    assert summary["ignored_issue_points"] == 8
+    assert summary["ignored_issue_fault_types"] == ["power_loss"]
+    assert summary["ignored_issue_points_by_type"] == {"power_loss": 8}
+    assert verdict == "PASS \u2014 0 non-ignored issue points (8 power_loss ignored)"
+
+    # Non-ignored fault type issues still fail.
+    erase_row = _faulted_row(8, boot_outcome="no_boot")
+    erase_row["fault_type"] = "e"
+    summary_mixed = summarize_runtime_sweep(
+        rows + [erase_row],
+        total_writes=9,
+        expected_fault_points=9,
+        profile=profile,
+        calibration_coverage={"status": "slot_activity", "reason": "ok"},
+    )
+    verdict_mixed = compute_verdict(summary_mixed, profile.expect)
+    assert verdict_mixed.startswith("FAIL \u2014 found 1 issue points")
