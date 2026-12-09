@@ -21,6 +21,21 @@ import yaml
 from chain_keys import canonical, cut_identity, digest, entry_id
 from fault_classification import result_has_issues, result_issue_reasons
 
+_YAML_SAFE_LOADER = (
+    yaml.CSafeLoader
+    if getattr(yaml, "__with_libyaml__", False) and hasattr(yaml, "CSafeLoader")
+    else yaml.SafeLoader
+)
+_YAML_DELTA_DUMPER = (
+    yaml.CSafeDumper
+    if getattr(yaml, "__with_libyaml__", False) and hasattr(yaml, "CSafeDumper")
+    else yaml.SafeDumper
+)
+
+
+def _yaml_safe_load(stream: str | bytes) -> Any:
+    return yaml.load(stream, Loader=_YAML_SAFE_LOADER)
+
 
 SCHEMA_VERSION = 1
 DELTA_SCHEMA_VERSION = 2
@@ -467,7 +482,7 @@ def load_corpus_snapshot(
         corpus = empty_corpus()
     else:
         try:
-            raw = yaml.safe_load(snapshot.decode("utf-8"))
+            raw = _yaml_safe_load(snapshot.decode("utf-8"))
         except (UnicodeDecodeError, yaml.YAMLError) as exc:
             raise ChainCorpusError(
                 "cannot read chain corpus {}: {}".format(source, exc)
@@ -482,9 +497,9 @@ def load_corpus(path: Path | str, seeds: Sequence[Any] = ()) -> Dict[str, Any]:
 
 
 def _plain(value: Any) -> Any:
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {key: _plain(value[key]) for key in sorted(value)}
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_plain(item) for item in value]
     return value
 
@@ -498,9 +513,13 @@ def corpus_text(corpus: Mapping[str, Any]) -> str:
 
 
 def delta_text(delta: Mapping[str, Any]) -> str:
-    return yaml.safe_dump(
-        _plain(copy.deepcopy(dict(delta))), sort_keys=False,
-        default_flow_style=False, allow_unicode=False, width=1000,
+    return yaml.dump(
+        _plain(delta),
+        Dumper=_YAML_DELTA_DUMPER,
+        sort_keys=False,
+        default_flow_style=False,
+        allow_unicode=False,
+        width=1000,
     )
 
 
@@ -2655,7 +2674,7 @@ def validate_exploration_deltas(
 
 def load_delta(path: Path | str) -> Dict[str, Any]:
     try:
-        value = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        value = _yaml_safe_load(Path(path).read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
         raise ChainCorpusError("cannot read chain corpus delta {}: {}".format(path, exc)) from exc
     if not isinstance(value, dict):
@@ -2677,7 +2696,7 @@ def load_key_chain_spec(value: str | Path) -> List[Dict[str, Any]]:
             ) from exc
         is_file = False
     try:
-        raw = yaml.safe_load(candidate.read_text(encoding="utf-8") if is_file else text)
+        raw = _yaml_safe_load(candidate.read_text(encoding="utf-8") if is_file else text)
     except (OSError, yaml.YAMLError) as exc:
         raise ChainCorpusError("cannot read successor keys: {}".format(exc)) from exc
     if isinstance(raw, Mapping) and "keys" in raw:
@@ -2705,7 +2724,7 @@ def load_keys_file(path: Path | str) -> List[Dict[str, Any]]:
             "cannot read keys file {}: {}".format(source, exc)
         ) from exc
     try:
-        raw = yaml.safe_load(text)
+        raw = _yaml_safe_load(text)
     except yaml.YAMLError as exc:
         raise ChainCorpusError(
             "cannot parse keys file {}: {}".format(source, exc)
