@@ -1286,6 +1286,25 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Fixed four issues observed against multi-phase Cortex-M targets:
+  - In-run CPU resets completed at reset-handler re-entry now record
+    `firmware_requested` (when preceded by `fault_sweep.firmware_reset_symbol`)
+    or `warm` (when unsolicited) consistently across `boot_cycles[].reset_kind`,
+    `reset_kind`, `final_reset_kind`, and `boot_reset_kinds` with or without a
+    power domain.
+  - Zero-progress stalls in the exception-return range
+    (`0xF0000000`–`0xFFFFFFFE`, such as `0xFFFF7FFE`) or outside
+    `pc_expected_range` are now stopped early and judged as `cpu_lockup` /
+    `hard_fault` (`status: cut_and_judged`) with the stuck PC recorded rather
+    than timing out against `--point-budget-s`.
+  - `semantic_assertions.phases.<name>` and `stimulus_completion`
+    `clean_phases` now fail closed when a required `update_sequence` phase
+    record is missing or renamed (`path: phases.<name>`,
+    `actual: <missing phase record>`, `reason: missing_phase_record`).
+  - `CustomMemoryFaultTracker` now synchronizes outer torn bytes of sub-unit
+    program faults to the target backing store (matching
+    `LastFaultPostFaultBytes` and the fault snapshot) and binds offset-returning
+    `(effectiveOffset, effectiveBytes, ...)` `ProgramHook` signatures.
 - Finding-bearing `FAIL` verdicts are now preserved (appending the auxiliary
   incompleteness note without flipping `verdict_status` to `error`) when
   geometry preflight, state-fuzz, fuzz-crash, terminal-error, or
