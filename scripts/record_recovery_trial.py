@@ -18,10 +18,111 @@ from fault_classification import (
     result_is_skipped,
     result_is_timeout,
 )
-from profile_loader import MAX_PROFILE_FAULT_POINTS, load_profile_raw
+from profile_loader import (
+    MAX_PROFILE_FAULT_POINTS,
+    VALID_MRAM_TORN_WORD_MODES,
+    VALID_TORN_WORD_MODES,
+    load_profile_raw,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 POINT_RE = re.compile(r"[we](?:0|[1-9][0-9]*)(?:,[we](?:0|[1-9][0-9]*)){0,7}")
+_ALL_TORN_WORD_MODES = frozenset(VALID_MRAM_TORN_WORD_MODES) | frozenset(VALID_TORN_WORD_MODES)
+_MRAM_ONLY_TORN_WORD_MODES = frozenset(VALID_MRAM_TORN_WORD_MODES) - frozenset(VALID_TORN_WORD_MODES)
+
+
+def _parse_torn_word_modes(raw, cut_count):
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    parts = [part.strip().lower() for part in text.split(",")]
+    if len(parts) == 1 and cut_count > 1:
+        parts = parts * cut_count
+    if len(parts) != cut_count:
+        raise ValueError(
+            f"torn-word mode expects 1 or {cut_count} comma-separated mode(s), got {len(parts)}"
+        )
+    for mode in parts:
+        if mode not in _ALL_TORN_WORD_MODES:
+            raise ValueError(f"unsupported torn-word mode {mode!r}")
+    return parts
+
+
+def _choice_modes(choices):
+    names = set()
+    for item in choices:
+        if isinstance(item, str):
+            names.add(item.strip().lower())
+        elif isinstance(item, dict) and len(item) == 1:
+            names.add(str(next(iter(item))).strip().lower())
+    return names
+
+
+def _override_selector_matches(raw_selector, kind, index):
+    match = re.match(r"^(program|write|w|erase|e)\[(\d+)\]$", str(raw_selector).strip().lower())
+    if match is None:
+        return False
+    sel_kind = "erase" if match.group(1) in ("erase", "e") else "program"
+    return sel_kind == kind and int(match.group(2)) == index
+
+
+def _pin_torn_word_modes(fault_sweep, cuts, modes):
+    if not modes:
+        return []
+    use_mram = (
+        isinstance(fault_sweep.get("mram_torn_word"), list)
+        or "mram_torn_word" in fault_sweep
+        or fault_sweep.get("mram_torn_word_seed") is not None
+        or "mram_torn_word_overrides" in fault_sweep
+        or any(mode in _MRAM_ONLY_TORN_WORD_MODES for mode in modes)
+    )
+    use_flash = (
+        isinstance(fault_sweep.get("torn_word"), list)
+        or "torn_word" in fault_sweep
+        or fault_sweep.get("torn_word_seed") is not None
+        or "torn_word_overrides" in fault_sweep
+    )
+    if use_mram:
+        mode_field, override_field = "mram_torn_word", "mram_torn_word_overrides"
+    elif use_flash:
+        mode_field, override_field = "torn_word", "torn_word_overrides"
+    else:
+        if len(set(modes)) == 1:
+            return ["--torn-word-mode", modes[0]]
+        mode_field, override_field = "torn_word", "torn_word_overrides"
+
+    if isinstance(fault_sweep.get(mode_field), list):
+        choices = list(fault_sweep[mode_field])
+        existing = _choice_modes(choices)
+        for mode in modes:
+            if mode not in existing:
+                choices.append(mode)
+                existing.add(mode)
+        fault_sweep[mode_field] = choices
+        overrides = dict(fault_sweep.get(override_field) or {})
+        for (op, index), mode in zip(cuts, modes):
+            kind = "erase" if op == "e" else "program"
+            for existing_key in list(overrides):
+                if _override_selector_matches(existing_key, kind, index):
+                    overrides.pop(existing_key)
+            overrides[f"{'e' if op == 'e' else 'w'}[{index}]"] = mode
+        fault_sweep[override_field] = overrides
+        return []
+
+    if len(set(modes)) == 1:
+        fault_sweep[mode_field] = modes[0]
+        fault_sweep.pop(override_field, None)
+        return []
+
+    unique_modes = list(dict.fromkeys(modes))
+    fault_sweep[mode_field] = unique_modes
+    overrides = {}
+    for (op, index), mode in zip(cuts, modes):
+        overrides[f"{'e' if op == 'e' else 'w'}[{index}]"] = mode
+    fault_sweep[override_field] = overrides
+    return []
 
 
 def _parse_point(point):
@@ -59,7 +160,7 @@ def _bind_artifacts(config, profile_path):
             config["platform"] = str(relative.resolve())
 
 
-def _configure_point_sweep(config, cuts):
+def _configure_point_sweep(config, cuts, torn_word_mode=None):
     if config.get("initial_states") or config.get("components"):
         raise ValueError("explicit point trial requires a single-state, single-component profile")
     for key in ("state_fuzzer", "fuzz_corpus", "boundary_campaigns", "update_sequence"):
@@ -80,13 +181,14 @@ def _configure_point_sweep(config, cuts):
         "timed_bit_corruption_config",
     ):
         fault_sweep.pop(key, None)
+    extra_args = _pin_torn_word_modes(fault_sweep, cuts, _parse_torn_word_modes(torn_word_mode, len(cuts)))
     if len(cuts) == 1:
         op, index = cuts[0]
         fault_sweep.pop("phase2_fault", None)
         fault_sweep["fault_types"] = ["power_loss" if op == "w" else "interrupted_erase"]
         if op == "e":
             fault_sweep["include_erase_fault_points"] = True
-        return ["--fault-start", str(index), "--fault-end", str(index + 1)]
+        return ["--fault-start", str(index), "--fault-end", str(index + 1), *extra_args]
     fault_sweep["fault_types"] = []
     if any(op == "e" for op, _ in cuts):
         fault_sweep["include_erase_fault_points"] = True
@@ -105,7 +207,7 @@ def _configure_point_sweep(config, cuts):
             "fault_types": ["power_loss" if cuts[1][0] == "w" else "interrupted_erase"],
             "chains": [[[idx, "power_loss" if op == "w" else "interrupted_erase"] for op, idx in cuts]],
         }
-    return ["--fault-start", str(MAX_PROFILE_FAULT_POINTS)]
+    return ["--fault-start", str(MAX_PROFILE_FAULT_POINTS), *extra_args]
 
 
 def _observation_matches_point(row, cuts):
@@ -155,11 +257,15 @@ def _observation_matches_point(row, cuts):
     )
 
 
-def measure(profile_path, point):
+def measure(profile_path, point, *, torn_word_mode=None):
     cuts = _parse_point(point)
+    effective_torn_word_mode = (
+        torn_word_mode if torn_word_mode is not None else os.environ.get("BISECT_TORN_WORD_MODE")
+    )
+    pinned_modes = _parse_torn_word_modes(effective_torn_word_mode, len(cuts))
     config = load_profile_raw(profile_path)
     _bind_artifacts(config, profile_path)
-    slice_args = _configure_point_sweep(config, cuts)
+    slice_args = _configure_point_sweep(config, cuts, torn_word_mode=effective_torn_word_mode)
     # Keep generated inputs outside the copied build, even if an exported
     # artifact happens to have the same name.
     scratch = Path(os.environ["BISECT_RESULT"]).parent
@@ -182,6 +288,18 @@ def measure(profile_path, point):
         or result_is_timeout(row)
     ):
         raise ValueError("the requested point did not yield a complete observation")
+    if pinned_modes and len(cuts) == 1:
+        sigs = row.get("signals") if isinstance(row.get("signals"), dict) else {}
+        observed_mode = (
+            row.get("mram_torn_word")
+            or row.get("torn_word")
+            or sigs.get("mram_torn_word_mode")
+            or sigs.get("torn_word_mode")
+        )
+        if observed_mode is not None and str(observed_mode).strip().lower() != pinned_modes[0]:
+            raise ValueError(
+                f"observed torn-word mode {observed_mode!r} did not match pinned mode {pinned_modes[0]!r}"
+            )
     if not row.get("boot_outcome"):
         raise ValueError("missing recovery outcome")
     expected_outcome = str((config.get("expect") or {}).get("control_outcome") or "success")

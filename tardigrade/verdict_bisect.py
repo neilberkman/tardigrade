@@ -36,6 +36,10 @@ def add_arguments(parser):
                         help="point test executable (default: built-in profile point runner)")
     parser.add_argument("--profile", type=Path, required=True, help="profile YAML path")
     parser.add_argument("--point", required=True, help="one write or erase, e.g. w0, or an ordered tuple, e.g. w0,e1")
+    parser.add_argument("--torn-word-mode", default=None,
+                        help="pin a torn-word mode (or comma-separated per-cut modes) on the selected point")
+    parser.add_argument("--report", type=Path, default=None,
+                        help="campaign audit report JSON used to copy the recorded torn-word mode and cut identity of --point")
     parser.add_argument("--repeat", type=int, default=3, help="repeated trials per revision (default: 3)")
     parser.add_argument("--timeout", type=float, default=300.0, help="seconds per build or trial (default: 300)")
     parser.add_argument("--state-dir", type=Path, required=True, help="persistent session and report directory")
@@ -157,6 +161,75 @@ def build(config, state, commit, logs):
             return entry / "out", info
 
 
+def _row_matches_point(row, cuts):
+    if not isinstance(row, dict) or row.get("is_control"):
+        return False
+    if len(cuts) == 1:
+        op, idx = cuts[0]
+        return row.get("fault_at") == idx and row.get("fault_type") == op
+    if len(cuts) == 2:
+        (op1, idx1), (op2, idx2) = cuts
+        expected_type = f"p2:{idx1}:{idx2}:{op1}:{op2}"
+        p2 = row.get("phase2_fault")
+        if row.get("fault_at") != idx1 or row.get("fault_type") not in ("p2", expected_type):
+            return False
+        return (
+            isinstance(p2, dict)
+            and p2.get("p1_fault_at") == idx1
+            and p2.get("p2_fault_at") == idx2
+            and p2.get("p1_fault_type") == op1
+            and p2.get("p2_fault_type") == op2
+        )
+    expected_code = "pc:" + ":".join(f"{idx}:{op}" for op, idx in cuts)
+    chain = row.get("phase2_fault_chain")
+    if row.get("fault_at") != cuts[0][1] or row.get("fault_type") not in ("pc", expected_code):
+        return False
+    recorded = chain.get("cuts") if isinstance(chain, dict) else None
+    if not isinstance(recorded, list) or len(recorded) != len(cuts):
+        return False
+    return all(
+        isinstance(item, dict) and item.get("fault_at") == idx and item.get("fault_type") == op
+        for (op, idx), item in zip(cuts, recorded)
+    )
+
+
+def _extract_report_torn_word_mode(report_path, point):
+    cuts = [(tok[0], int(tok[1:])) for tok in point.split(",")]
+    data = read_json(report_path)
+    rows = data.get("runtime_sweep_results")
+    if not isinstance(rows, list):
+        raise ValueError(f"--report {report_path} is missing runtime_sweep_results")
+    matches = [r for r in rows if _row_matches_point(r, cuts)]
+    if not matches:
+        raise ValueError(f"--report {report_path} contains no row matching point {point}")
+    row = matches[0]
+    if len(cuts) == 1:
+        sigs = row.get("signals") if isinstance(row.get("signals"), dict) else {}
+        mode = (
+            row.get("mram_torn_word")
+            or row.get("torn_word")
+            or sigs.get("mram_torn_word_mode")
+            or sigs.get("torn_word_mode")
+        )
+        return str(mode).strip().lower() if mode else None
+    if len(cuts) == 2:
+        p2 = row.get("phase2_fault") or {}
+        m1 = p2.get("p1_mram_torn_word") or p2.get("p1_torn_word")
+        m2 = p2.get("p2_mram_torn_word") or p2.get("p2_torn_word")
+        if m1 and m2:
+            return f"{str(m1).strip().lower()},{str(m2).strip().lower()}"
+        return None
+    chain_cuts = (row.get("phase2_fault_chain") or {}).get("cuts") or []
+    modes = [
+        str(c.get("mram_torn_word") or c.get("torn_word")).strip().lower()
+        for c in chain_cuts
+        if isinstance(c, dict) and (c.get("mram_torn_word") or c.get("torn_word"))
+    ]
+    if len(modes) == len(cuts):
+        return ",".join(modes)
+    return None
+
+
 def trial(config, artifacts, logs, number):
     with tempfile.TemporaryDirectory(dir=logs) as scratch:
         directory = Path(scratch)
@@ -166,9 +239,12 @@ def trial(config, artifacts, logs, number):
         command = [config["trial"]]
         if Path(config["trial"]) == RECORD_TRIAL:
             command.insert(0, sys.executable)
+        trial_env = {**os.environ, "BISECT_RESULT": str(result)}
+        if config.get("torn_word_mode"):
+            trial_env["BISECT_TORN_WORD_MODE"] = str(config["torn_word_mode"])
         run = execute(
             command + [config["profile"], config["point"]], cwd,
-            {**os.environ, "BISECT_RESULT": str(result)}, config["timeout"], logs / f"trial-{number}.log",
+            trial_env, config["timeout"], logs / f"trial-{number}.log",
         )
         verdict = "skip"
         reason = run["error"]
@@ -259,6 +335,15 @@ def configuration(args, state):
                   profile=str(profile), profile_sha256=digest(profile.read_bytes()),
                   trial=str(trial_path), trial_sha256=digest(trial_path.read_bytes()),
                   repeat=args.repeat, timeout=args.timeout, cache=str(cache))
+    torn_word_mode = getattr(args, "torn_word_mode", None)
+    report_path = getattr(args, "report", None)
+    if report_path is not None:
+        resolved_report = report_path.resolve(strict=True)
+        extracted_mode = _extract_report_torn_word_mode(resolved_report, args.point)
+        if not torn_word_mode and extracted_mode:
+            torn_word_mode = extracted_mode
+    if torn_word_mode:
+        config["torn_word_mode"] = str(torn_word_mode).strip().lower()
     for term in ("good", "bad"):
         ref = getattr(args, term)
         config[term] = git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").stdout.strip()

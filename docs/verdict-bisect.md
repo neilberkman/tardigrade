@@ -45,7 +45,12 @@ command uses the copy packaged under `tardigrade/runtime/scripts/`.
 This runner tests a single-state, single-component Tardigrade profile
 in Renode at one explicit point: a single write or erase (`w1`, `e51`), a
 two-cut `phase2_fault.pairs` point (`w3,w6`, `w484,e3`), or a three-to-eight-cut
-`phase2_fault.chains` sequence (`w1,e2,w0`). Export the bootloader ELF and slot
+`phase2_fault.chains` sequence (`w1,e2,w0`). Because a multi-mode
+`torn_word` or `mram_torn_word` list assigns modes across a concrete sweep plan,
+narrowing to one point changes its scheduled mode unless pinned; pass
+`--report audit.json` to copy the selected point's recorded torn-word mode into
+the trial override map automatically, or pass `--torn-word-mode <mode>`
+explicitly (`BISECT_TORN_WORD_MODE`). Export the bootloader ELF and slot
 images referenced by the profile into `BISECT_OUT` from each build. Use
 `RENODE_TEST` to select the Renode installation. To use a custom point runner,
 supply its executable with `--trial`.
