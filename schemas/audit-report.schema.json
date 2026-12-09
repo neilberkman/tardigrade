@@ -2320,7 +2320,7 @@
             "string",
             "null"
           ],
-          "description": "Expected clean-control boot outcome (default: 'success').",
+          "description": "Expected clean-control boot outcome and per-fault-point expected outcome (default: 'success').",
           "x-stability": "stable"
         },
         "allow_control_only_issues": {
