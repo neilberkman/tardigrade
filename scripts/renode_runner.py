@@ -2471,7 +2471,10 @@ def _run_batch_with_fallback(
                 context="retry wall-clock deadline",
                 remaining_s=remaining_after_exc,
             )
-        if len(rem_fault_points) <= 1 or _depth >= _MAX_FALLBACK_DEPTH:
+        if (
+            (len(fault_points) <= 1 and len(rem_fault_points) <= 1)
+            or _depth >= _MAX_FALLBACK_DEPTH
+        ):
             error_text = str(exc)
             verified_timeout = isinstance(exc, RenodeTimeoutError)
             error_kind = (
@@ -2508,6 +2511,38 @@ def _run_batch_with_fallback(
                 error=_relative_tool_diagnostic(error_text),
                 timeout=verified_timeout,
                 error_kind=error_kind,
+            )
+        if len(rem_fault_points) == 1:
+            _progress(
+                "Batch run failed after recovering {} point(s) (depth {}); "
+                "retrying remaining point {} in isolation. {}".format(
+                    len(recovered_rows),
+                    _depth,
+                    rem_fault_points[0],
+                    exc,
+                )
+            )
+            return recovered_rows + _run_batch_with_fallback(
+                repo_root=repo_root,
+                renode_test=renode_test,
+                robot_suite=robot_suite,
+                profile=profile,
+                fault_points=rem_fault_points,
+                robot_vars=robot_vars,
+                work_dir=work_dir,
+                renode_remote_server_dir=renode_remote_server_dir,
+                trace_file=trace_file,
+                program_trace_file=program_trace_file,
+                erase_trace_file=erase_trace_file,
+                trace_file_bin=trace_file_bin,
+                erase_trace_file_bin=erase_trace_file_bin,
+                fault_types_list=rem_fault_types,
+                bundle_dir=bundle_dir,
+                keep_run_artifacts=keep_run_artifacts,
+                _depth=_depth + 1,
+                deadline_monotonic=deadline_monotonic,
+                deadline_reserve_s=deadline_reserve_s,
+                min_retry_budget_s=min_retry_budget_s,
             )
         mid = max(1, len(rem_fault_points) // 2)
         left_points = rem_fault_points[:mid]
