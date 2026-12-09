@@ -294,14 +294,7 @@ def read_cgroup_memory_peak(
     return value if value >= 0 else None
 
 
-def read_cgroup_memory_max(
-    cgroup_dir: Optional[Union[str, Path]] = None,
-) -> Optional[int]:
-    """Return cgroup v2 ``memory.max`` in bytes when bounded, else None.
-
-    Returns None when the file is unreadable or set to ``max`` (unbounded).
-    """
-    raw = read_cgroup_file("memory.max", cgroup_dir=cgroup_dir)
+def _parse_positive_memory_max(raw: Optional[str]) -> Optional[int]:
     if raw is None:
         return None
     text = raw.strip().lower()
@@ -312,6 +305,81 @@ def read_cgroup_memory_max(
     except ValueError:
         return None
     return value if value > 0 else None
+
+
+def _read_cgroup_memory_max_with_source(
+    cgroup_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[Optional[int], Optional[str]]:
+    """Return ``(limit_bytes, source)`` from cgroup v2 ``memory.max``.
+
+    When an explicit ``cgroup_dir`` or ``TARDIGRADE_CGROUP_DIR`` is provided,
+    reads strictly that directory's ``memory.max``. Otherwise walks from the
+    process's own cgroup up through every ancestor to ``DEFAULT_CGROUP_ROOT``
+    and returns the smallest bounded ``memory.max`` found. When a strict
+    ancestor supplies the tightest bound, ``source`` is
+    ``cgroup_memory_max_ancestor:<relpath>``.
+    """
+    explicit = _explicit_cgroup_dir(cgroup_dir)
+    if explicit is not None:
+        try:
+            raw = (explicit / "memory.max").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None, None
+        val = _parse_positive_memory_max(raw)
+        return (val, "cgroup_memory_max") if val is not None else (None, None)
+
+    resolved = resolve_cgroup_dir(None)
+    if resolved is None:
+        return None, None
+    try:
+        resolved_real = resolved.resolve()
+        root_real = DEFAULT_CGROUP_ROOT.resolve()
+    except OSError:
+        return None, None
+
+    best_val: Optional[int] = None
+    best_dir: Optional[Path] = None
+    current = resolved_real
+    while True:
+        path = current / "memory.max"
+        if path.is_file():
+            try:
+                raw = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                raw = None
+            val = _parse_positive_memory_max(raw)
+            if val is not None and (best_val is None or val < best_val):
+                best_val = val
+                best_dir = current
+        if current == root_real:
+            break
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+
+    if best_val is None or best_dir is None:
+        return None, None
+    if best_dir == resolved_real:
+        return best_val, "cgroup_memory_max"
+    try:
+        rel = best_dir.relative_to(root_real).as_posix()
+    except ValueError:
+        rel = str(best_dir)
+    if not rel or rel == ".":
+        rel = "/"
+    return best_val, "cgroup_memory_max_ancestor:{}".format(rel)
+
+
+def read_cgroup_memory_max(
+    cgroup_dir: Optional[Union[str, Path]] = None,
+) -> Optional[int]:
+    """Return the tightest cgroup v2 ``memory.max`` in bytes when bounded, else None.
+
+    Returns None when unreadable or set to ``max`` (unbounded) at every visible level.
+    """
+    val, _source = _read_cgroup_memory_max_with_source(cgroup_dir=cgroup_dir)
+    return val
 
 
 def read_cgroup_oom_kill_count(
@@ -414,9 +482,9 @@ def resolve_memory_limit(
     available_memory_bytes: Optional[int] = None,
 ) -> Tuple[Optional[int], str]:
     """Return ``(limit_bytes, source)`` from cgroup ``memory.max`` or available host RAM."""
-    cgroup_max = read_cgroup_memory_max(cgroup_dir=cgroup_dir)
-    if cgroup_max is not None:
-        return cgroup_max, "cgroup_memory_max"
+    cgroup_max, cgroup_source = _read_cgroup_memory_max_with_source(cgroup_dir=cgroup_dir)
+    if cgroup_max is not None and cgroup_source is not None:
+        return cgroup_max, cgroup_source
     if (
         isinstance(available_memory_bytes, int)
         and not isinstance(available_memory_bytes, bool)

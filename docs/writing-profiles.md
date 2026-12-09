@@ -2204,9 +2204,15 @@ sibling profile fields). Tardigrade automatically adds the script directory,
 `REPRO_BUNDLE_DIR`, and `repo_root` to `sys.path` and traces transitive local
 Python helpers during standalone reproducer export.
 
-Scripts can use `stimulus.cancel_pending(boot_index=None, reason="...")` to cancel only
+Scripts can use `stimulus.cancel_pending(boot_index=None, reason="...", intentional=False, owner=None)` to cancel only
 undelivered frames while retaining earlier events, boot observations, and
-`once()` keys. `stimulus.on_boot(callback, key=None)` invokes `callback(boot_index,
+`once()` keys. Both `stimulus.queue_frame(..., owner=None)` and
+`stimulus.queue_exchange(..., owner=None)` accept any hashable `owner` value
+(recorded on each frame, in cancellation events, and in each `status()`
+exchange entry, and preserved across snapshot save/restore). Passing `owner=`
+to `cancel_pending()` withdraws only that owner's undelivered frames (across
+all boots when `boot_index=None`, or on one boot when `boot_index` is set),
+leaving frames queued by other scripts or hooks untouched. `stimulus.on_boot(callback, key=None)` invokes `callback(boot_index,
 previous_reset_kind)` once after each physical boot completes; restoring a
 snapshot of the same boot does not invoke it again. If a response predicate
 returns false, the API records `response_rejected` and cancels later frames for
@@ -2234,8 +2240,27 @@ share the same registration, replacement, handle, and snapshot rules:
   discarded branch do not leak across restores.
 
 For example, a helper shared by a setup script and a `boot_cycle_hook` can
-register its reset handler under one `key` so repeated calls in the same boot
-tree replace the previous handler instead of accumulating duplicates:
+tag its exchanges with `owner="batch"`, withdraw only its own earlier pending
+exchanges across all boots before queueing replacements, and register its reset
+handler under one `key` so repeated calls in the same boot tree never collide
+with other scripts or accumulate duplicate handlers:
+
+```python
+def queue_batch(stimulus, uart, payload, read_back_boot=None):
+    stimulus.cancel_pending(
+        owner="batch",
+        reason="superseded",
+        intentional=True,
+    )
+    stimulus.queue_exchange(uart, [payload], label="send", owner="batch")
+    if read_back_boot is not None:
+        stimulus.queue_exchange(
+            uart, [b"READ\n"], boot_index=read_back_boot, label="readback", owner="batch"
+        )
+    stimulus.on_reset(on_batch_reset, key="batch")
+```
+
+For callback-only registration:
 
 ```python
 def register_request_reset_handler(stimulus, handler):

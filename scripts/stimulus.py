@@ -725,6 +725,7 @@ class StimulusAPI:
         handoff=None,
         response_timeout_s=None,
         skip_empty=False,
+        owner=None,
     ):
         self._enter_timing()
         try:
@@ -745,6 +746,7 @@ class StimulusAPI:
                 handoff=handoff,
                 response_timeout_s=response_timeout_s,
                 skip_empty=skip_empty,
+                owner=owner,
             )
         finally:
             self._exit_timing()
@@ -767,6 +769,7 @@ class StimulusAPI:
         handoff=None,
         response_timeout_s=None,
         skip_empty=False,
+        owner=None,
     ):
         target_boot = self.boot_index if boot_index is None else int(boot_index)
         if target_boot < 0:
@@ -803,6 +806,11 @@ class StimulusAPI:
             not_before_tick = int(not_before_tick)
             if counter is None:
                 raise StimulusError("not_before_tick requires a tick_counter")
+        if owner is not None:
+            try:
+                hash(owner)
+            except TypeError:
+                raise StimulusError("owner must be hashable")
         validated_timeout = self._validate_response_timeout(response_timeout_s)
         frame_id = self._next_id
         self._next_id += 1
@@ -822,6 +830,7 @@ class StimulusAPI:
             "response_predicate": response_predicate,
             "line_idle": line_idle,
             "label": str(label) if label is not None else None,
+            "owner": owner,
             "delivered": False,
             "delivered_at_s": None,
             "response_matched": False,
@@ -924,12 +933,21 @@ class StimulusAPI:
         on_response=None,
         response_timeout_s=None,
         skip_empty=False,
+        owner=None,
     ):
         """Queue a declarative sequential request/response UART exchange.
 
         Steps execute strictly in order: request ``k+1`` is released via
         response handoff only after response ``k`` satisfies its matcher.
+        When ``owner`` is set (any hashable value), every frame in the exchange
+        and the exchange entry in :meth:`status` record it so
+        :meth:`cancel_pending` can withdraw only that owner's pending frames.
         """
+        if owner is not None:
+            try:
+                hash(owner)
+            except TypeError:
+                raise StimulusError("owner must be hashable")
         steps = list(requests or ())
         if not steps:
             raise StimulusError("queue_exchange requires at least one request")
@@ -1054,6 +1072,7 @@ class StimulusAPI:
                     handoff=step_handoff,
                     response_timeout_s=step_timeout_s,
                     skip_empty=step_skip_empty,
+                    owner=owner,
                 )
                 frame_ids.append(fid)
         finally:
@@ -1062,6 +1081,7 @@ class StimulusAPI:
             {
                 "id": int(exchange_id),
                 "label": exchange_label,
+                "owner": owner,
                 "boot_index": int(target_boot),
                 "peripheral": session.name,
                 "frame_ids": list(frame_ids),
@@ -1260,6 +1280,8 @@ class StimulusAPI:
         }
         if intentional:
             event["intentional"] = True
+        if item.get("owner") is not None:
+            event["owner"] = item.get("owner")
         self._events.append(event)
         return True
 
@@ -1268,18 +1290,29 @@ class StimulusAPI:
         boot_index=None,
         reason="cancelled by script",
         intentional=False,
+        owner=None,
     ):
         """Cancel pending frames without clearing boot-tree history.
 
-        When ``intentional=True``, cancellations (for example from a reset hook
-        superseding pre-reboot frames) are recorded as ``reset_cancelled`` and
-        do not fail ``stimulus_completion``.
+        When ``owner`` is not ``None``, cancels only undelivered frames queued
+        with that exact ``owner`` (across all boots when ``boot_index`` is
+        ``None``, or only on ``boot_index`` when specified). When
+        ``intentional=True``, cancellations (for example from a reset hook or
+        helper superseding earlier exchanges) are recorded as
+        ``reset_cancelled`` and do not fail ``stimulus_completion``.
         """
+        if owner is not None:
+            try:
+                hash(owner)
+            except TypeError:
+                raise StimulusError("owner must be hashable")
         selected_boot = None if boot_index is None else int(boot_index)
         cancelled = []
         affected_boots = set()
         for item in self._queued:
             if selected_boot is not None and item.get("boot_index") != selected_boot:
+                continue
+            if owner is not None and item.get("owner") != owner:
                 continue
             if self._cancel_item(item, reason, intentional=bool(intentional)):
                 cancelled.append(int(item["id"]))
@@ -2064,6 +2097,7 @@ class StimulusAPI:
                 {
                     "id": int(ex["id"]),
                     "label": ex.get("label"),
+                    "owner": ex.get("owner"),
                     "peripheral": ex.get("peripheral"),
                     "steps": len(fids),
                     "completed_steps": int(ex_completed),

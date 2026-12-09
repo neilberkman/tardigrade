@@ -342,7 +342,18 @@ recorded under `summary.siblings` with its `path`, `shard_index`,
 which discoveries were already present in the output corpus, while excluded
 siblings are recorded under `summary.skipped_siblings` with each delta `path`
 and its `reason` (`audit_not_passed`, `firmware_mismatch`, `campaign_mismatch`,
-`base_mismatch`, `shard_count_mismatch`, or `filename_shard_mismatch`).
+`base_mismatch`, `shard_count_mismatch`, `filename_shard_mismatch`,
+`invalid_delta`, or `duplicate_shard_index`).
+
+A shard's campaign identity (`provenance.campaign_sha256`) hashes the resolved
+profile's search, fault, memory, and check configuration, the resolved initial
+state / boundary parameters, `--robot-var` overrides, `--no-hash-bypass`, the
+active corpus policy, and the canonical input corpus bytes. Runner-local
+locations and per-runner execution settings do **not** enter the campaign
+identity: `base_profile`, `corpus.path`, `corpus.output_path`, `shard_count`,
+`shard_index`, `workers`, `max_workers`, `worker_memory_headroom`, and
+`worker_memory_growth_factor` are excluded so isolated runners writing to
+different output directories remain compatible for `--siblings` publication.
 
 `corpus merge` requires completed audit provenance in every mode. Pending,
 failed, malformed, tampered, and legacy deltas are refused before any output
