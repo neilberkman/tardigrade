@@ -486,6 +486,19 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Chain-corpus replay preflight and resolution accuracy:**
+  - `state_search.replay_only: true` (and `--replay-only`) now refuses a
+    configured corpus whose active entry count (after importing `seed_chains`)
+    is zero at audit start before calibration unless `--allow-empty-corpus` is
+    passed, without requiring `--require-complete-state-search`.
+  - `TraceKeys.resolve()` (`scripts/chain_keys.py`) now computes `differences`
+    from what actually changed between the recorded key and observed operation:
+    unchanged cuts whose operation group grew/shrank report
+    `differences: [group_size]` instead of `[occurrence]`, and per-chain
+    occurrence shifts at the same call chain and global occurrence (e.g.
+    `[A, A]` -> `[B, A]`) report `differences: [call_chain_occurrence]` instead
+    of `[call_chain]`; `docs/chain-corpus.md` documents every `(status, differences)`
+    pair.
 - **Corpus CLI (`ids`, `publish-shard`) and keyed stimulus callback docs:**
   - `tardigrade corpus ids --keys` now accepts inline YAML/JSON key lists in
     addition to file paths and can be repeated to compute multiple chain IDs in
@@ -957,6 +970,10 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Initialized `entries_approximate: 0` in `RecoveryStateExplorer._replay_corpus()`
+  (`scripts/recovery_search.py`) so approximate chain-corpus resolutions during
+  both serial (`workers: 1`) and concurrent (`workers > 1`) replay no longer
+  raise `KeyError: 'entries_approximate'`.
 - Scoped `_failed_memory_check_items()` in `scripts/result_checks.py` to the
   effective boot cycle (matching `fault_classification._effective_boot_signals()`)
   so multi-boot rows that fault on cycle 0 and recover cleanly on their final

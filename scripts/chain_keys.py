@@ -123,6 +123,38 @@ def cut_keys(operations, frames, flash_base, ranges, driver_functions=()):
     return keys
 
 
+def _approximate_differences(
+    recorded_key,
+    observed_key,
+    recorded_size=None,
+    current_size=None,
+    recorded_chain_occurrence=None,
+):
+    """Return the actual field differences between a recorded key and an observed match."""
+    diffs = []
+    if list(observed_key.get("call_chain") or ()) != list(
+        recorded_key.get("call_chain") or ()
+    ):
+        diffs.append("call_chain")
+    elif (
+        recorded_chain_occurrence is not None
+        and observed_key.get("call_chain_occurrence_hint")
+        != recorded_chain_occurrence
+    ):
+        diffs.append("call_chain_occurrence")
+    if int(observed_key.get("occurrence", 0)) != int(
+        recorded_key.get("occurrence", 0)
+    ):
+        diffs.append("occurrence")
+    elif (
+        recorded_size is not None
+        and current_size is not None
+        and int(current_size) != int(recorded_size)
+    ):
+        diffs.append("group_size")
+    return diffs
+
+
 class TraceKeys(object):
     def __init__(self, keys):
         self.by_index = {}
@@ -178,8 +210,11 @@ class TraceKeys(object):
                 return {"status": "exact", "observed": observed}
             matches = self.by_target_occurrence.get(canonical(target_occurrence), ())
             if len(matches) == 1:
-                return {"status": "approximate", "observed": matches[0],
-                        "differences": ["call_chain"]}
+                return {
+                    "status": "approximate",
+                    "observed": matches[0],
+                    "differences": _approximate_differences(key, matches[0]),
+                }
             if matches:
                 return {"status": "not_found", "reason": "ambiguous matching operations"}
             operation = "write" if key["kind"] == "write" else "erase"
@@ -201,15 +236,30 @@ class TraceKeys(object):
             return {
                 "status": "approximate",
                 "observed": chain_matches[0],
-                "differences": ["occurrence"],
+                "differences": _approximate_differences(
+                    key,
+                    chain_matches[0],
+                    recorded_size=recorded_size,
+                    current_size=current_size,
+                    recorded_chain_occurrence=recorded_chain_occurrence,
+                ),
             }
         if len(chain_matches) > 1:
             return {"status": "not_found", "reason": "ambiguous matching operations"}
 
         matches = self.by_target_occurrence.get(canonical(target_occurrence), ())
         if current_size == recorded_size and len(matches) == 1:
-            return {"status": "approximate", "observed": matches[0],
-                    "differences": ["call_chain"]}
+            return {
+                "status": "approximate",
+                "observed": matches[0],
+                "differences": _approximate_differences(
+                    key,
+                    matches[0],
+                    recorded_size=recorded_size,
+                    current_size=current_size,
+                    recorded_chain_occurrence=recorded_chain_occurrence,
+                ),
+            }
         if len(matches) == 1:
             matches = ()
         if len(matches) > 1:

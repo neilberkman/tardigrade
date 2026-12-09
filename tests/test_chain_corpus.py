@@ -2163,7 +2163,7 @@ def test_same_target_group_growth_prevents_exact_replay_and_hint_refresh():
     base = dict(empty_corpus(), entries=[existing])
     resolution = TraceKeys(current_trace).resolve(existing["keys"][0])
     assert resolution["status"] == "approximate"
-    assert resolution["differences"] == ["occurrence"]
+    assert resolution["differences"] == ["group_size"]
     replay = row([current_trace[1]], outcome="success", entry=existing["id"])
     record = {
         "entry_id": existing["id"],

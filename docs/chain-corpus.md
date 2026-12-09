@@ -88,11 +88,14 @@ and prints a warning on stderr.
 
 Replay reports one resolution for each cut:
 
-| Resolution | Meaning |
-| --- | --- |
-| `exact` | Kind, function, call chain, target, and occurrence all match, and the operation group has the recorded size. The operation index may have changed. |
-| `approximate` | The same call chain and per-chain occurrence still exist after another caller's write changed the global occurrence (`differences: [occurrence]`), or the group size is unchanged and the unique operation at the recorded occurrence has another call chain (`differences: [call_chain]`). |
-| `not_found` | No safe keyed operation exists in the current trace. The entry and key remain for the configured retention count and are then moved to `retired` with a reason. |
+| Resolution | `differences` | Meaning |
+| --- | --- | --- |
+| `exact` | *(none)* | Kind, function, call chain, target, global occurrence, and per-chain occurrence all match, and the operation group has the recorded size. The operation index may have changed. |
+| `approximate` | `[occurrence]` | The same call chain and per-chain occurrence still exist after another caller's operation shifted the global occurrence. |
+| `approximate` | `[group_size]` | The recorded identity and per-chain occurrence are unchanged, but the operation group grew or shrank (for example, an additional write to the same target after the recorded cut). |
+| `approximate` | `[call_chain]` | The group size is unchanged (or legacy key without hints) and the unique operation at the recorded global occurrence now has a different call chain. |
+| `approximate` | `[call_chain_occurrence]` | The group size, call chain, and global occurrence are unchanged, but the per-chain occurrence shifted (for example, `[A, A]` became `[B, A]`). |
+| `not_found` | *(none)* | No safe keyed operation exists in the current trace. The entry and key remain for the configured retention count and are then moved to `retired` with a reason. |
 
 A removed program operation is reported as: `The write this cut landed on no
 longer happens`. A removed erase uses the corresponding erase wording. When
@@ -123,6 +126,10 @@ fault_sweep:
 `replay_only: true` runs every active entry through its complete live recovery
 chain, including later cuts, but does not explore the first-cut frontier or add
 discovery entries. It is unsharded and cannot be combined with `plan_only`.
+At audit start, a `replay_only` search whose configured corpus (including
+configured `seed_chains`) has zero active entries is refused before calibration
+unless `--allow-empty-corpus` is passed (no `--require-complete-state-search`
+flag is required).
 The entry-count replay cap is ignored so every active entry is selected; a
 configured replay wall-time limit can still defer unfinished entries, and
 `corpus.error_on_deferred` defaults to `true` under `replay_only` (refusing
