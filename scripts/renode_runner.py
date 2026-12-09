@@ -2362,12 +2362,7 @@ def run_batch(
                 if partial is not None:
                     partial.unlink(missing_ok=True)
                 if summary.get("complete") and checkpoint is not None and checkpoint.exists():
-                    if had_checkpoint:
-                        temporary = checkpoint.with_name(checkpoint.name + ".final.tmp")
-                        temporary.write_text('{"version":1,"final":true}', encoding="utf-8")
-                        temporary.replace(checkpoint)
-                    else:
-                        checkpoint.unlink()
+                    checkpoint.unlink(missing_ok=True)
         return results_list
     finally:
         if not keep_run_artifacts and rf_results.exists():

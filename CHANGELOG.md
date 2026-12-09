@@ -452,6 +452,28 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Chain corpus DWARF warning, CLI ergonomics, and artifact hygiene:**
+  - Configured chain-corpus runs now record
+    `summary.chain_corpus.candidates_without_keys` and emit a stderr warning
+    when discovery candidates are dropped for lacking DWARF call-context keys
+    (e.g. stripped ELFs built without `-g`); `docs/chain-corpus.md` documents
+    the DWARF requirement.
+  - `tardigrade corpus ids --corpus` now fails with exit code 2 when the
+    specified corpus file does not exist instead of reporting 0 entries;
+    `tardigrade corpus merge` without `--profile` now defaults `--output` to
+    `--working` (matching `publish-shard`); `corpus merge` and `publish-shard`
+    accept either a base profile (`shard_count: 1`, inferring shard count from
+    delta provenance) or a shard overlay profile; `tardigrade corpus publish-shard`
+    and `tardigrade merge-state-search` print a one-line summary on success;
+    and `docs/chain-corpus.md` documents `--working`/`--profile` for
+    `--siblings`, base-profile shard inference, and the exact refusal line
+    format.
+  - State-search audits now remove `<name>.partial.json` once the final report
+    is written and remove `<name>.checkpoint.json` (and its journal) when the
+    search completes normally (retaining the checkpoint when stopped early or
+    when `--keep-run-artifacts` is passed), and atomic corpus, delta, summary,
+    and rejudged report writes honor the process umask instead of forcing mode
+    `0600`.
 - **Refusal — unknown profile fields by default:** `load_profile()` now rejects
   unknown top-level, nested, and list-item profile keys by default (not only
   under `--strict-profile`) and suggests the closest known field name via

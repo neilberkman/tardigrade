@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -21,11 +23,27 @@ SUPPORTED_ROBOT_VERSION = "6.1"
 RENODE_INSTALL_DOC = "docs/getting-started.md#install-renode"
 
 
+def _create_umask_temp_file(directory: Path, prefix: str, suffix: str) -> tuple[int, str]:
+    """Create a unique temp file honoring the process umask (unlike mkstemp 0600)."""
+    for _ in range(100):
+        candidate = str(directory / f"{prefix}{secrets.token_hex(6)}{suffix}")
+        try:
+            fd = os.open(
+                candidate,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o666,
+            )
+            return fd, candidate
+        except FileExistsError:
+            continue
+    raise OSError(errno.EEXIST, "could not create unique temporary file", str(directory))
+
+
 def _write_json_atomic(path: Path, payload) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix="." + target.name + ".", suffix=".tmp", dir=str(target.parent)
+    descriptor, temporary_name = _create_umask_temp_file(
+        target.parent, prefix="." + target.name + ".", suffix=".tmp"
     )
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
@@ -925,6 +943,12 @@ def main(argv=None):
             sys.path.insert(0, str(RUNTIME / "scripts"))
             from merge_state_search import merge_files
             merged = merge_files(args.shards, args.output)
+            verdict = merged.get("verdict") or ""
+            print(
+                "merged {} shard report(s) into {}: {}".format(
+                    len(args.shards), args.output, verdict
+                )
+            )
             return int(bool(merged["summary"].get("chain_corpus", {}).get("policy_failure")))
         if args.command == "corpus":
             sys.path.insert(0, str(RUNTIME / "scripts"))
@@ -982,6 +1006,8 @@ def main(argv=None):
                     else:
                         print(computed_id)
                     return 0
+                if not Path(args.corpus).is_file():
+                    raise ValueError(f"corpus file not found: {args.corpus}")
                 loaded = load_corpus(args.corpus, seeds=args.seed_chain or ())
                 inventory = corpus_inventory(loaded, prefix=args.prefix)
                 if args.as_json:
@@ -1071,7 +1097,11 @@ def main(argv=None):
                     seeds = profile_settings["seed_chains"]
                     retain_not_found = profile_settings["retain_not_found_runs"]
                     max_entries = profile_settings["max_entries"]
-                    expected_shard_count = profile_settings["shard_count"]
+                    expected_shard_count = (
+                        profile_settings["shard_count"]
+                        if profile_settings["shard_count"] > 1
+                        else None
+                    )
                     expected_replay_shard = profile_settings["replay_shard"]
                     policy = (
                         None
@@ -1132,6 +1162,12 @@ def main(argv=None):
                             summary["skipped_siblings"] = skipped_siblings
                         if args.summary:
                             _write_json_atomic(args.summary, summary)
+                        kept_count = len(working_corpus.get("entries") or ())
+                        print(
+                            "published {} (exploration-only; no write): added 0, kept {}, retired 0".format(
+                                working_path, kept_count
+                            )
+                        )
                         return 0
                     merged, summary = publish_deltas(
                         working_corpus,
@@ -1174,6 +1210,14 @@ def main(argv=None):
                         return 1
                     if args.summary:
                         _write_json_atomic(args.summary, summary)
+                    print(
+                        "published {}: added {}, kept {}, retired {}".format(
+                            output_path,
+                            len(summary.get("added") or ()),
+                            len(summary.get("kept") or ()),
+                            len(summary.get("retired") or ()),
+                        )
+                    )
                     return 0
                 except (CorpusPublishRefused, CorpusSizeLimitError) as exc:
                     report = dict(exc.report)
@@ -1248,7 +1292,12 @@ def main(argv=None):
                     args.seed_chain = configured_seeds
                 else:
                     if args.output is None:
-                        raise ValueError("--output is required without --profile")
+                        if args.working is not None:
+                            args.output = args.working.expanduser().resolve()
+                        else:
+                            raise ValueError(
+                                "--output or --working is required without --profile"
+                            )
                     if args.retain_not_found_runs is None:
                         args.retain_not_found_runs = 3
                     if args.max_entries is None:
@@ -1274,6 +1323,7 @@ def main(argv=None):
                         "expected_shard_count": (
                             profile_settings["shard_count"]
                             if profile_settings is not None
+                            and profile_settings["shard_count"] > 1
                             else None
                         ),
                         "expected_replay_shard": (

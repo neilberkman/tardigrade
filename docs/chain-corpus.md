@@ -80,6 +80,12 @@ operations in that kind/function/target group and the occurrence within the
 same call chain. These stability hints and the operation-index hint do not
 contribute to the stable entry ID. Program counters are not stored.
 
+Corpus entries are created only when the bootloader ELF includes DWARF debug
+information (compiled with `-g`). If the ELF is stripped or built without DWARF
+sections, Tardigrade cannot construct call-context keys, drops candidates that
+lack keys, records their count in `summary.chain_corpus.candidates_without_keys`,
+and prints a warning on stderr.
+
 Replay reports one resolution for each cut:
 
 | Resolution | Meaning |
@@ -187,7 +193,7 @@ nothing is retired. The error and structured refusal break the protected count
 down into boundaries, seeds, and failure-signature owners.
 
 ```text
-tardigrade corpus: merge refused: 6 protected entries exceed max_entries 4; raise max_entries to at least 6; protected breakdown: boundaries 3, seeds 1, failure owners 2
+refused protected_entries_exceed_max_entries: merge refused: 6 protected entries exceed max_entries 4; raise max_entries to at least 6; protected breakdown: boundaries 3, seeds 1, failure owners 2, history 0
 ```
 
 `tardigrade corpus merge` exits with status 1 and leaves the corpus output
@@ -289,9 +295,14 @@ tardigrade corpus merge \
   --summary results/recovery-chains.publish.json
 ```
 
-With `--profile`, the command reads the working corpus path,
+With `--profile`, the command accepts either the base campaign profile or a
+shard overlay profile. It reads the working corpus path,
 `max_entries`, `retain_not_found_runs`, `seed_chains`, and `replay_shard`
-from `fault_sweep.phase2_fault.state_search.corpus`. An explicitly supplied
+from `fault_sweep.phase2_fault.state_search.corpus`. When `--profile` is a
+shard overlay with `shard_count > 1`, the deltas' shard count must match it;
+when `--profile` is a base profile without sharding (`shard_count: 1`), the
+expected shard count is taken from the deltas' provenance (which must still
+agree across all deltas). An explicitly supplied
 `--working`, limit, or seed list must agree with the profile. `--output` may
 name a staging path; when it differs from the working path, the working corpus
 is left byte-for-byte unchanged. The summary is atomically published before
@@ -303,8 +314,12 @@ names the missing shard.
 `tardigrade corpus publish-shard` publishes a single shard's delta (supporting
 both replay shards and exploration-only shards), verifying that the
 `.shard-N.delta.yaml` filename matches `provenance.shard_index`, distinguishing
-`summary.discoveries` from `summary.rekeyed` and `added`, and removing any stale
-`.rejected.yaml` file on a clean write. Passing `--siblings` with one delta
+`summary.discoveries` from `summary.rekeyed` and `added`, removing any stale
+`.rejected.yaml` file on a clean write, and printing a one-line summary
+(`published <path>: added N, kept N, retired N`) on success. Pass either
+`--profile` or `--working` (required in all modes, including with `--siblings`;
+when `--output` is omitted with `--working`, updates are written in place to
+`--working`). Passing `--siblings` with one delta
 discovers every `<corpus>.shard-N.delta.yaml` beside it whose audit passed,
 whose filename index matches `provenance.shard_index`, and whose firmware
 identity, campaign identity, shard count, and canonical base match the given
@@ -348,8 +363,9 @@ corpus byte-for-byte unchanged, fails the audit, and appears as a structured
 list in `summary.chain_corpus.refused`.
 
 The delta merge applies the same selection, deduplication, retention, and
-ordering as an unsharded run. Without `--profile`, pass `--working`, each
-`--seed-chain`, and any overridden `--max-entries` or
+ordering as an unsharded run. Without `--profile`, pass `--working` (which also
+serves as the default `--output` when `--output` is omitted, matching
+`publish-shard`), each `--seed-chain`, and any overridden `--max-entries` or
 `--retain-not-found-runs` values explicitly; the limit defaults remain 1,000
 and 3. Merge and guarded publication select one replay record per entry before
 applying either update or history checks. A complete replay outranks `not_found`, deferred, and
