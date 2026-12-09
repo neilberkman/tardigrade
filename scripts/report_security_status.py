@@ -179,6 +179,12 @@ def _runtime_incomplete_reasons(
     ):
         if key in runtime and _nonnegative_int(runtime, key, context=source) > 0:
             reasons.append("{} reports {}".format(source, key))
+    if "candidate_findings" in runtime and _nonnegative_int(runtime, "candidate_findings", context=source) > 0:
+        reasons.append(
+            "{} has {} unconfirmed candidate finding(s)".format(
+                source, _nonnegative_int(runtime, "candidate_findings", context=source)
+            )
+        )
     return reasons
 
 

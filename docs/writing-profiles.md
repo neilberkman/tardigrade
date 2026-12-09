@@ -5615,17 +5615,24 @@ under the `security` severity model) is staged without being an issue point.
   - Bit-corruption and other continue-after-fault write faults are validated
     unless one of the dismissal conditions below applies.
   - Instruction skips are validated when a replay with the primary NOP skip
-    model reproduces the failure, or, under the `availability` severity
-    model, when the skip caused a denial of service.
-- **Candidate**: an instruction-skip observation that the primary NOP replay
+    model reproduces the failure, when a replay fails in infrastructure or
+    times out before any model confirms `bypass` (disposition
+    `replay_infrastructure_error`: kept reportable in `issue_points` so
+    infrastructure errors never silently dismiss a finding), or, under the
+    `availability` severity model, when the skip caused a denial of service.
+- **Candidate**: excluded from reportable `issue_points`, `bricks`, and
+  `security_bypass_points` (counted in `candidate_findings`), and marks
+  `security_aggregate.status` as `INCONCLUSIVE` when no validated findings
+  exist. Used for an instruction-skip observation that the primary NOP replay
   did not reproduce but a branch-inversion replay did, or whose skip address
   the validator was unable to resolve for replay.
 - **Dismissed**: excluded from reportable findings. The conditions are: a
   later verification layer rejected the faulted path; the skip never produced
   a successful return from the targeted verification layer; the result was a
-  denial of service under the `security` severity model; no replay model
-  reproduced it; a non-power write fault halted the first phase (a harness
-  artifact); or a later write replaced the faulted word.
+  denial of service under the `security` severity model; every attempted replay
+  model completed without reproducing it (`no_bypass`); a non-power write fault
+  halted the first phase (a harness artifact); or a later write replaced the
+  faulted word.
 
 "Validated" establishes that the emulated run produced the recorded outcome
 under the profile's fault model and success criteria. It does not establish a
