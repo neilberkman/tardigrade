@@ -13,6 +13,9 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `--quick`, `--fault-start`, and `--fault-end` options on
+  `scripts/run_scenario.py`, plus `SIGINT`/`SIGTERM` child process-group
+  teardown and temporary directory cleanup.
 - Top-level `project_root` report field recording the resolved project root of
   every audit report (and preserved across `rejudge` and `merge-state-search`);
   `tardigrade export-repro`, `tardigrade debug`, and `tardigrade report
@@ -515,6 +518,11 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **State-mode demo wording, `--evaluation-mode` default, measured chunk ETAs, and interrupt process count:**
+  - Updated `scripts/run_demo.py` and `scripts/run_runtime_fault_sweep.py` so state-mode findings report `modelled copy state judged <outcome>` instead of `next boot ...`, and changed `--evaluation-mode` in `scripts/audit_bootloader.py` to `default=None` so help and `docs/cli-reference.md` accurately describe the profile/platform default.
+  - Updated `scripts/sweep.py` and `scripts/renode_runner.py` to label upfront sweep estimates as a ceiling (`up to ... ceiling`), print measured `s/point` and remaining ETA after chunks complete, and trigger the >1-hour warning from the measured rate on multi-chunk sweeps.
+  - Updated `PersistentAuditSession.close(force=True)` in `scripts/audit_session.py`, `scripts/audit_bootloader.py`, and `tardigrade/cli.py` so interrupt messages include live Renode processes stopped by session close rather than reporting `stopped 0 Renode processes`.
+  - Noted `--rejudge` exclusion in `tardigrade report --junit`/`--sarif`/`--html` help, updated `docs/writing-profiles.md`'s scenario example to pass `--quick`, and tightened `docs/getting-started.md`'s bounded sweep runtime wording to `about 15 s`.
 - **Profile-load warning formatting, `--allow-unknown-keys` diagnostics, memory-check matcher migration, and platform validation polish:**
   - Added `ProfileWarning` and `format_profile_warnings_as_lines()` in `scripts/profile_loader.py` so CLI entrypoints (`scripts/audit_bootloader.py`, `tardigrade/cli.py`, `scripts/debug_point.py`, `scripts/export_repro.py`, `scripts/rejudge_report.py`) print profile-load warnings as concise `PROFILE WARNING: <message>` lines instead of Python `UserWarning` source paths, while suppressing duplicate warnings in `scripts/sweep.py` workers.
   - Updated `--allow-unknown-keys` (`scripts/profile_loader.py`, `scripts/audit_bootloader.py`, `scripts/sweep.py`, `scripts/rejudge_report.py`, `scripts/report_schema.py`, `docs/writing-profiles.md`) to emit one `PROFILE WARNING:` per unknown key with close-match suggestions, forward `allow_unknown_keys` into parallel sweep workers, and record unknown keys in `summary.unknown_profile_keys`.

@@ -642,10 +642,15 @@ def run_audit(
                 pgid_registry_dir, grace_s=2.0
             )
             if isinstance(exc, KeyboardInterrupt):
-                if not exited_gracefully or stopped_extra > 0:
+                if stopped_extra > 0:
                     noun = "process" if stopped_extra == 1 else "processes"
                     print(
                         f"interrupted; stopped {stopped_extra} Renode {noun}",
+                        file=sys.stderr,
+                    )
+                elif not exited_gracefully:
+                    print(
+                        "interrupted; Renode stopped",
                         file=sys.stderr,
                     )
                 sig = received_signal[0] if received_signal else signal.SIGINT
@@ -881,9 +886,9 @@ def build_arg_parser(runner: str | None = None) -> argparse.ArgumentParser:
     report.add_argument("paths", nargs="*", type=Path, help="Report JSON files or directories (accepted in every mode).")
     report.add_argument("--input", action="append", default=[], help="Input report JSON file (repeatable; accepted in every mode).")
     report.add_argument("--output", help="Output path (HTML in default mode, JSON with --rejudge, or Markdown with --markdown-summary).")
-    report.add_argument("--junit", type=Path, metavar="FILE", help="Write a JUnit XML report to FILE.")
-    report.add_argument("--sarif", type=Path, metavar="FILE", help="Write a SARIF 2.1.0 report to FILE.")
-    report.add_argument("--html", type=Path, metavar="FILE", help="Write an HTML report to FILE.")
+    report.add_argument("--junit", type=Path, metavar="FILE", help="Write a JUnit XML report to FILE (not with --rejudge or --markdown-summary).")
+    report.add_argument("--sarif", type=Path, metavar="FILE", help="Write a SARIF 2.1.0 report to FILE (not with --rejudge or --markdown-summary).")
+    report.add_argument("--html", type=Path, metavar="FILE", help="Write an HTML report to FILE (not with --rejudge or --markdown-summary).")
     report.add_argument("--elf", type=Path, help="ELF with debug line information (applies only with --junit, --sarif, or --html).")
     report.add_argument("--clause-map", type=Path, help="Replace the saved clause mapping (applies with --output or --junit/--sarif/--html).")
     report.add_argument(

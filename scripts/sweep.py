@@ -1044,7 +1044,7 @@ def _auto_execute_batch_points(
         total_est_s = (len(fault_points) * point_cost_s) + (est_batches * update_sequence_overhead_s)
         _progress(
             "Execute mode with trace replay: ~{} batches, {} pts/batch "
-            "({}s budget, {} total est, {} requested runtime plan entries).".format(
+            "({}s budget, up to {} ceiling, {} requested runtime plan entries).".format(
                 est_batches,
                 chosen,
                 int(batch_budget_s),
@@ -1052,7 +1052,8 @@ def _auto_execute_batch_points(
                 len(fault_points),
             )
         )
-        _warn_if_long_sweep_estimate(total_est_s)
+        if est_batches <= 1:
+            _warn_if_long_sweep_estimate(total_est_s)
         return chosen
 
     # Full sweeps without trace replay are memory-heavy in long single Renode
@@ -1122,7 +1123,7 @@ def _auto_execute_batch_points(
         )
         print(
             "{}: ~{} batches, safe {} pts/batch "
-            "({}s budget, {} total est, {} requested runtime plan entries, "
+            "({}s budget, up to {} ceiling, {} requested runtime plan entries, "
             "max fp={}).".format(
                 mode_label,
                 est_batches,
@@ -1134,7 +1135,8 @@ def _auto_execute_batch_points(
             ),
             file=sys.stderr,
         )
-        _warn_if_long_sweep_estimate(total_est_s)
+        if est_batches <= 1:
+            _warn_if_long_sweep_estimate(total_est_s)
         return chosen
 
     return max_batch_points
