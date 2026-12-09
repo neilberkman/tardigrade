@@ -68,6 +68,7 @@ from recovery_trace_comparison import RecoveryTraceMismatch, compare_recovery_tr
 from renode_runner import (
     RenodeTimeoutError,
     attach_peripheral_compile_vars,
+    configured_renode_point_budget,
     externalize_large_runtime_payloads,
     merge_robot_vars,
     parse_renode_point_timeout,
@@ -1572,6 +1573,15 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                 ["STATE_SEARCH_WORKER_DIR:{}".format(self.ipc_dir)],
             )
             env = prepare_run_environment(os.environ.copy(), self.bundle_dir, self.temp_root)
+            explicit_point_budget = configured_renode_point_budget(env)
+            if (
+                explicit_point_budget is not None
+                and not any(str(v).startswith("POINT_BUDGET_S:") for v in filtered_vars)
+            ):
+                filtered_vars = merge_robot_vars(
+                    filtered_vars,
+                    ["POINT_BUDGET_S:{}".format(explicit_point_budget)],
+                )
             filtered_vars = attach_peripheral_compile_vars(
                 filtered_vars, profile, self.repo_root, work_dir, env=env
             )
@@ -1814,6 +1824,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
             "record_read_set": bool(record_read_set),
             "capture_final_state": bool(capture_final_state),
             "allow_snapshot_start": bool(allow_snapshot_start),
+            "allow_point_budget": not bool(capture_final_state),
         }
         eff_cov = (
             coverage_mechanism

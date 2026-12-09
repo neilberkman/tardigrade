@@ -2245,8 +2245,7 @@ def run_batch(
         had_checkpoint = checkpoint is not None and checkpoint.exists()
     explicit_point_budget = configured_renode_point_budget(env)
     if (
-        not state_search_batch
-        and explicit_point_budget is not None
+        explicit_point_budget is not None
         and not any(str(v).startswith("POINT_BUDGET_S:") for v in robot_vars)
     ):
         robot_vars = merge_robot_vars(

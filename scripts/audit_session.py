@@ -888,8 +888,7 @@ class PersistentAuditSession:
         is_state_search = normalized_fault_types == ["rs"]
         explicit_point_budget = configured_renode_point_budget(self._env)
         if (
-            not is_state_search
-            and explicit_point_budget is not None
+            explicit_point_budget is not None
             and not any(str(v).startswith("POINT_BUDGET_S:") for v in prepared_vars)
         ):
             prepared_vars = merge_robot_vars(
@@ -1013,6 +1012,15 @@ class PersistentAuditSession:
         prepared_vars = externalize_large_runtime_payloads(
             list(robot_vars), self.session_dir
         )
+        explicit_point_budget = configured_renode_point_budget(self._env)
+        if (
+            explicit_point_budget is not None
+            and not any(str(v).startswith("POINT_BUDGET_S:") for v in prepared_vars)
+        ):
+            prepared_vars = merge_robot_vars(
+                prepared_vars,
+                ["POINT_BUDGET_S:{}".format(explicit_point_budget)],
+            )
         overrides = _extract_var_overrides(prepared_vars)
         expected_hash = overrides.pop("expected_exec_sha256", "")
         self._seq += 1
