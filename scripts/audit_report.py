@@ -3488,6 +3488,10 @@ def summarize_runtime_sweep(
             control_summary["effective_failed_checks"] = ctrl.get(
                 "effective_failed_checks"
             )
+        if ctrl.get("failed_checks_detail"):
+            control_summary["failed_checks_detail"] = ctrl.get(
+                "failed_checks_detail"
+            )
         if "initial_boot_outcome" in ctrl:
             control_summary["initial_boot_outcome"] = ctrl.get("initial_boot_outcome")
             control_summary["initial_boot_slot"] = ctrl.get("initial_boot_slot")
