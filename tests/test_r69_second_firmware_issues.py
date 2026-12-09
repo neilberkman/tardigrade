@@ -290,3 +290,311 @@ def test_item_472_machine_reset_observer_preserves_firmware_requested_with_power
     assert row["final_reset_kind"] == "firmware_requested"
     assert row["boot_reset_kinds"] == ["power_on", "firmware_requested"]
 
+
+# ---------------------------------------------------------------------------
+# Item 473: Stuck exception-return / invalid-PC zero-progress boot judged as fault
+# ---------------------------------------------------------------------------
+
+
+def _run_item_473_scenario(
+    scenario: str,
+    *,
+    point_budget_s: float = 10.0,
+    poll_interval_s: float = 0.03,
+) -> tuple[Dict[str, Any], str, str, Dict[str, Any], float]:
+    import threading
+    import time as _time
+
+    state: Dict[str, Any] = {
+        "pc": 0x10000100,
+        "vtor": 0x10000000,
+        "insns": 0,
+        "ipsr": 0,
+        "vtime_s": 0.0,
+        "paused": threading.Event(),
+    }
+    vectors = {
+        0x10000000: 0x20002000,
+        0x10000004: 0xFFFFFFFF if scenario == "erased_ffffffff" else 0x10000041,
+        0x1000000C: 0xFFFFFFFF if scenario == "erased_ffffffff" else 0x10000081,
+        0x10000014: 0x10000081,
+    }
+
+    class _FakeCpu:
+        def __init__(self) -> None:
+            self.IsHalted = False
+            self.IsLockedUp = False
+
+        @property
+        def PC(self) -> int:
+            return state["pc"]
+
+        @property
+        def ExecutedInstructions(self) -> int:
+            return state["insns"]
+
+        @property
+        def XProgramStatusRegister(self) -> int:
+            return state["ipsr"]
+
+        def GetRegisterUnsafe(self, reg: int) -> int:
+            if reg == 15:
+                return state["pc"]
+            return 0
+
+        def AddHook(self, _addr: int, _cb: Any) -> None:
+            pass
+
+        def RemoveHook(self, _addr: int, _cb: Any) -> None:
+            pass
+
+    class _FakeBus:
+        def ReadDoubleWord(self, addr: int) -> int:
+            if addr == 0xE000ED08:
+                return state["vtor"]
+            if addr in (0xE000ED28, 0xE000ED2C):
+                return 0
+            return vectors.get(addr, 0)
+
+        def WhatPeripheralIsAt(self, addr: int) -> Any:
+            if 0x10000000 <= addr < 0x10002000:
+                return SimpleNamespace(
+                    GetType=lambda: SimpleNamespace(FullName="Antmicro.Renode.Peripherals.Memory.MappedMemory")
+                )
+            return None
+
+    class _FakeMachine(dict):
+        @property
+        def ElapsedVirtualTime(self) -> Any:
+            return SimpleNamespace(TimeElapsed=SimpleNamespace(TotalSeconds=state["vtime_s"]))
+
+        def Pause(self) -> None:
+            state["paused"].set()
+
+    cpu = _FakeCpu()
+    machine = _FakeMachine({"sysbus.cpu": cpu})
+    budget_start = _time.time()
+
+    def _parse_cmd(cmd: str) -> None:
+        if not cmd.startswith("emulation RunFor"):
+            return
+        if scenario == "stuck_exc_return_0xffff7ffe_blocking":
+            # Simulates Renode spinning inside RunFor on 0xFFFF7FFE with 0 insns & 0 vtime.
+            state["pc"] = 0xFFFF7FFE
+            state["ipsr"] = 3
+            deadline = _time.time() + 5.0
+            while not cpu.IsHalted and not state["paused"].is_set() and _time.time() < deadline:
+                _time.sleep(0.01)
+        elif scenario == "stuck_exc_return_0xffff7ffe_slice":
+            # Simulates RunFor returning with 0 insns and 0 vtime at 0xFFFF7FFE.
+            state["pc"] = 0xFFFF7FFE
+            state["ipsr"] = 3
+        elif scenario == "erased_ffffffff":
+            state["pc"] = 0xFFFFFFFE
+            state["ipsr"] = 3
+        elif scenario == "busy_loop_in_range":
+            # Firmware executes continuously inside pc_expected_range until point budget expires.
+            state["pc"] = 0x10000240
+            state["ipsr"] = 0
+            deadline = _time.time() + 5.0
+            while not cpu.IsHalted and not state["paused"].is_set() and _time.time() < deadline:
+                state["insns"] += 100
+                state["vtime_s"] += 0.005
+                _time.sleep(0.01)
+
+    def _pb_remaining() -> float:
+        return point_budget_s - (_time.time() - budget_start)
+
+    ns = _load_runtime_nodes(
+        "_runfor_fetch_preflight",
+        "_run_for_with_watchdog",
+        "run_until_done",
+        "collect_recovery_execution_evidence",
+        "recovery_failure_outcome",
+        "evaluate_boot_outcome",
+        "classify_fault_result",
+        globals_dict={
+            "_time": _time,
+            "as_int": int,
+            "fmt_u32": lambda v: "0x{:08X}".format(int(v) & 0xFFFFFFFF),
+            "log": lambda _msg: None,
+            "bus": _FakeBus(),
+            "monitor": SimpleNamespace(Machine=machine, Parse=_parse_cmd),
+            "slot_ranges": {"exec": (0x10000000, 0x10001000)},
+            "sram_start": 0x20000000,
+            "sram_end": 0x20002000,
+            "sticky_vtor": {"captured": False, "value": 0, "slot": None},
+            "sticky_pc": {"captured": False, "value": 0, "slot": None},
+            "success_vtor_slot": "",
+            "success_pc_slot": "exec",
+            "success_vector_offset": 0,
+            "success_image_hash": False,
+            "success_image_hash_slot": "",
+            "success_marker_addr": 0,
+            "success_marker_value": 0,
+            "success_otadata_expect": {},
+            "success_otadata_expect_scope": "always",
+            "success_allow_fault_after_success": False,
+            "success_terminal_after_reset": False,
+            "security_anti_rollback": False,
+            "max_reset_vector_offset": None,
+            "allowed_image_hashes": [],
+            "expected_exec_sha256": "",
+            "image_exec_sha256": "",
+            "image_staging_sha256": "",
+            "expect_control_outcome": "success",
+            "phase1_time_slice": "0.1",
+            "runfor_watchdog_timeout_s": 5.0,
+            "max_step_limit": 100000,
+            "progress_stall_timeout_s": 5.0,
+            "no_boot_zero_write_slices": 10,
+            "no_boot_min_emulated_s": 0.5,
+            "calibration_mode": False,
+            "_calibration_stop_state": {},
+            "calibration_stop_address": 0,
+            "_recovery_zero_vector_guard": False,
+            "_recovery_erased_vector_lockup": None,
+            "_stuck_pc_poll_interval_s": poll_interval_s,
+            "_point_budget_remaining_s": _pb_remaining,
+            "_point_budget_timeout_reason": lambda: "wall_timeout({:.1f}s;point_budget)".format(
+                point_budget_s
+            ),
+            "_active_point_budget_exceeded": False,
+            "get_total_writes": lambda: 0,
+            "get_total_erases": lambda: 0,
+            "capture_console_state": lambda include_recent=False: {},
+            "check_console_fatal": lambda: None,
+            "fault_requires_immediate_stop": lambda: False,
+            "was_otp_fault_injected": lambda: False,
+            "capture_sticky_pc": lambda _pc: None,
+            "_calibration_success_stop_observation": lambda *a, **kw: None,
+            "_reset_gated_success_stop_observation": lambda *a, **kw: None,
+            "collect_otadata_signals": lambda: {},
+            "evaluate_structured_success_checks": lambda: {"requested": False, "all_ok": True},
+            "capture_boot_registers": lambda: None,
+            "boot_outcome_after_stop": lambda outcome, _stop_reason: outcome,
+        },
+    )
+
+    t0 = _time.time()
+    status = ns["run_until_done"](cpu, time_slice="0.1", max_iters=50, wall_timeout=10.0)
+    elapsed = _time.time() - t0
+    outcome, slot, signals = ns["evaluate_boot_outcome"](
+        state["vtor"], state["pc"], fault_injected=True, p2_status=status
+    )
+    fault_class = ns["classify_fault_result"](outcome, slot, signals)
+    return status, outcome, fault_class, signals, elapsed
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["stuck_exc_return_0xffff7ffe_blocking", "stuck_exc_return_0xffff7ffe_slice"],
+)
+def test_item_473_stuck_exc_return_0xffff7ffe_judged_as_lockup_inside_budget(
+    scenario: str,
+) -> None:
+    """AT1: Stuck at 0xFFFF7FFE with zero progress is judged as hard_fault / cpu_lockup well inside point budget."""
+    from audit_report import (
+        result_has_initial_timeout,
+        result_is_infrastructure_error,
+        summarize_runtime_sweep,
+    )
+
+    status, outcome, fault_class, signals, elapsed = _run_item_473_scenario(
+        scenario, point_budget_s=10.0, poll_interval_s=0.03
+    )
+    assert status["reason"] == "cpu_lockup"
+    assert not status.get("point_budget_exceeded")
+    assert not status.get("infrastructure_error")
+    assert outcome == "hard_fault"
+    assert fault_class == "unrecoverable"
+    assert elapsed < 2.0
+    rec_exec = signals["recovery_execution"]
+    assert rec_exec["lockup_observed"] is True
+    assert rec_exec["lockup_kind"] == "cpu_lockup"
+    assert rec_exec["lockup_observation"]["pc"] == "0xFFFF7FFE"
+    row = {
+        "fault_at": 1,
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": outcome,
+        "boot_slot": None,
+        "fault_class": fault_class,
+        "signals": signals,
+    }
+    assert result_is_infrastructure_error(row) is False
+    assert result_has_initial_timeout(row) is False
+    ctrl = {
+        "is_control": True,
+        "fault_at": 0,
+        "fault_type": "control",
+        "fault_injected": False,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "fault_class": "control",
+        "signals": {},
+    }
+    from result_checks import annotate_result_checks
+
+    profile = SimpleNamespace(
+        name="test_473",
+        expect=SimpleNamespace(
+            should_find_issues=False,
+            allow_control_only_issues=False,
+            allow_semantic_only_issues=False,
+            required_issue_reasons=[],
+            ignored_issue_fault_types=[],
+            expected_outcome="success",
+            control_outcome="success",
+            points=[],
+            known_findings=[],
+            brick_rate_min=None,
+            brick_rate_max=None,
+        ),
+        fault_sweep=SimpleNamespace(
+            boot_cycles=1,
+            metadata_delta=None,
+            fail_on_unclassified_findings=False,
+            allow_followup_timeout=False,
+        ),
+        invariants=[],
+        invariant_config={},
+        semantic_assertions={},
+        state_probe=None,
+        update_sequence=[],
+        success_criteria=SimpleNamespace(
+            boot_register_values=None,
+            memory_checks=[],
+        ),
+        memory=SimpleNamespace(write_granularity=4, page_size=4096, slots={}),
+        partitions=[],
+    )
+    annotate_result_checks([ctrl, row], profile)
+    report = summarize_runtime_sweep([ctrl, row], profile=profile)
+    assert row["status"] == "cut_and_judged"
+    assert report.get("timeouts", 0) == 0
+    assert report["bricks"] == 1
+
+
+def test_item_473_erased_0xffffffff_still_judged_as_erased_vector_lockup() -> None:
+    """AT2: Erased vector 0xFFFFFFFF still classifies as lockup_erased_vector."""
+    status, outcome, fault_class, signals, _ = _run_item_473_scenario(
+        "erased_ffffffff", point_budget_s=10.0, poll_interval_s=0.03
+    )
+    assert status["reason"] == "lockup_erased_vector"
+    assert outcome == "hard_fault"
+    assert fault_class == "unrecoverable"
+    assert signals["recovery_execution"]["lockup_observed"] is True
+    assert signals["recovery_execution"]["erased_vector_lockup"] is True
+
+
+def test_item_473_busy_loop_in_expected_range_still_hits_point_budget_timeout() -> None:
+    """AT3: Executing busy loop inside pc_expected_range still hits point-budget timeout."""
+    status, outcome, _fault_class, _signals, _ = _run_item_473_scenario(
+        "busy_loop_in_range", point_budget_s=0.25, poll_interval_s=0.03
+    )
+    assert status.get("point_budget_exceeded") is True
+    assert "point_budget" in str(status.get("reason") or "")
+    assert outcome == "timeout"
+
+
