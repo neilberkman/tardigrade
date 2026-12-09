@@ -39,8 +39,9 @@ def junit_report(runs):
         for point in run.points():
             case = ET.SubElement(suite, "testcase", classname=f"{run.name}.{point.kind}", name=point.name)
             row = point.row if isinstance(point.row, dict) else {}
+            case_metadata = {}
             if "fault_at" in row and not row.get("is_control") and row.get("fault_type") != "control":
-                case.set("fault_at", str(row.get("fault_at")))
+                case_metadata["fault_at"] = row.get("fault_at")
                 raw_op = str(row.get("operation_kind") or "").strip().lower()
                 ft = str(row.get("fault_type") or ("e" if raw_op == "erase" else "w"))
                 ft_base = ft.split(":", 1)[0].strip().lower()
@@ -52,17 +53,14 @@ def junit_report(runs):
                         else "program"
                     )
                 )
-                case.set("fault_type", ft)
-                case.set("operation_kind", op_kind)
+                case_metadata["fault_type"] = ft
+                case_metadata["operation_kind"] = op_kind
             if isinstance(row.get("mram_fault_evidence"), dict):
-                case.set("fault_evidence", json.dumps(row["mram_fault_evidence"], sort_keys=True))
+                case_metadata["fault_evidence"] = row["mram_fault_evidence"]
             if isinstance(row.get("marginal_operations"), dict):
-                case.set(
-                    "marginal_operations",
-                    json.dumps(row["marginal_operations"], sort_keys=True),
-                )
+                case_metadata["marginal_operations"] = row["marginal_operations"]
             if isinstance(row.get("fault_snapshot"), dict):
-                case.set("fault_snapshot", json.dumps(row["fault_snapshot"], sort_keys=True))
+                case_metadata["fault_snapshot"] = row["fault_snapshot"]
             elapsed = point_time(point.row)
             if elapsed is not None:
                 case.set("time", f"{elapsed:.3f}")
@@ -78,6 +76,9 @@ def junit_report(runs):
                     failure.text += "\n" + json.dumps(explanation, sort_keys=True)
                 counter = {"error": "errors", "failure": "failures", "skipped": "skipped"}[point.status]
                 counters[counter] += 1
+            if case_metadata:
+                sys_out = ET.SubElement(case, "system-out")
+                sys_out.text = json.dumps(case_metadata, sort_keys=True)
         suite.attrib.update({key: str(value) for key, value in counters.items()})
         if (duration := suite_time(run, case_times)) is not None:
             suite.set("time", f"{duration:.3f}")

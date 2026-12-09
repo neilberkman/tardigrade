@@ -39,6 +39,8 @@ include-package-data = false
     "scripts/*.resc",
     "scripts/clause_maps/*.json",
     "scripts/clause_maps/*.yaml",
+    "schemas/*.json",
+    "schemas/*.xsd",
     "tests/ota_fault_point.robot",
     "targets/*/*.py",
     "profiles/naive_bare_copy.yaml",

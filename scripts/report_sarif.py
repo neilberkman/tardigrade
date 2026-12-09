@@ -16,10 +16,103 @@ from trigger_discovery import selected_trigger_record
 SARIF_SCHEMA = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json"
 
 
+def _append_unique(items, text):
+    value = str(text or "").strip()
+    if value and value not in items:
+        items.append(value)
+
+
+def _sarif_execution_diagnostics(run, observed_points):
+    """Separate campaign execution errors from non-fatal coverage diagnostics.
+
+    SARIF ``invocations[0].executionSuccessful`` reflects whether the audit tool
+    and runner executed the campaign cleanly (no runner/infrastructure errors,
+    no missing results, and no setup/control abort). Non-fatal inconclusive
+    coverage notes from ``security_aggregate.inconclusive_reasons`` (for
+    example whole-device ownership not assessed or geometry preflight
+    unavailable) are emitted as ``note`` notifications without marking the tool
+    execution failed.
+    """
+    execution_errors = []
+    coverage_notes = []
+
+    top_error = run.data.get("error")
+    if isinstance(top_error, dict):
+        _append_unique(execution_errors, top_error.get("message") or str(top_error))
+    elif top_error:
+        _append_unique(execution_errors, top_error)
+
+    for point in observed_points:
+        if point.status == "error":
+            _append_unique(
+                execution_errors,
+                f"{point.name}: {point.message}" if point.message else point.name,
+            )
+
+    counts = run.counts if isinstance(run.counts, dict) else {}
+    totals = counts.get("totals") if isinstance(counts.get("totals"), dict) else {}
+    missing_total = int(totals.get("missing", 0) or 0)
+    if missing_total > 0:
+        _append_unique(
+            execution_errors,
+            f"campaign missing {missing_total} result(s)",
+        )
+
+    summary = run.data.get("summary") or {}
+    if isinstance(summary, dict):
+        sections = [
+            (name, section)
+            for name in (
+                "runtime_sweep",
+                "multi_fault_runtime_sweep",
+                "terminal_error_campaign",
+                "combined",
+                "partial_staging",
+            )
+            if isinstance(section := summary.get(name), dict)
+        ]
+        if not sections:
+            sections = [("summary", summary)]
+        for section_name, section in sections:
+            for key in (
+                "infrastructure_error_points",
+                "control_infrastructure_error_points",
+                "runner_error_points",
+                "protocol_error_points",
+                "infrastructure_error",
+            ):
+                count = int(section.get(key, 0) or 0)
+                if count > 0:
+                    _append_unique(
+                        execution_errors,
+                        f"{section_name} recorded {count} {key.replace('_', ' ')}",
+                    )
+            missing_points = int(section.get("missing_result_points", 0) or 0)
+            if missing_points > 0:
+                _append_unique(
+                    execution_errors,
+                    f"{section_name} missing {missing_points} result point(s)",
+                )
+
+    verdict = str(run.data.get("verdict", "") or "").strip()
+    if verdict.startswith("ERROR"):
+        _append_unique(execution_errors, verdict)
+    elif verdict.startswith("INCONCLUSIVE") and not observed_points and not run.data.get("security_aggregate"):
+        _append_unique(execution_errors, verdict)
+
+    aggregate = run.data.get("security_aggregate") or {}
+    if isinstance(aggregate, dict):
+        for reason in aggregate.get("inconclusive_reasons") or ():
+            _append_unique(coverage_notes, reason)
+
+    return execution_errors, coverage_notes
+
+
 def sarif_run(run, root):
     sources = {}
     groups = defaultdict(list)
-    for point in chain(run.points(), run.additional_findings()):
+    observed_points = list(run.points())
+    for point in chain(observed_points, run.additional_findings()):
         if not point.findings:
             continue
         elf = point.elf or run.elf
@@ -82,13 +175,19 @@ def sarif_run(run, root):
             "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}, "region": {"startLine": line}}}],
             "properties": properties,
         })
-    aggregate = run.data.get("security_aggregate") or {}
-    incomplete = aggregate.get("inconclusive_reasons") or []
-    if not incomplete and (run.data.get("error") or str(run.data.get("verdict", "")).startswith("INCONCLUSIVE")):
-        incomplete = [run.data.get("error") or run.data["verdict"]]
-    invocation = {"executionSuccessful": not incomplete}
-    if incomplete:
-        invocation["toolExecutionNotifications"] = [{"message": {"text": reason}} for reason in incomplete]
+    execution_errors, coverage_notes = _sarif_execution_diagnostics(run, observed_points)
+    invocation = {"executionSuccessful": not execution_errors}
+    notifications = [
+        {"level": "error", "message": {"text": reason}}
+        for reason in execution_errors
+    ]
+    seen_texts = set(execution_errors)
+    for note in coverage_notes:
+        if note not in seen_texts:
+            notifications.append({"level": "note", "message": {"text": note}})
+            seen_texts.add(note)
+    if notifications:
+        invocation["toolExecutionNotifications"] = notifications
     report = {"tool": {"driver": {"name": "Tardigrade", "rules": rules}},
               "automationDetails": {"id": f"{run.name}/"}, "invocations": [invocation], "results": results}
     first_cuts = run.counts.get("first_cut_states") or {}
@@ -105,6 +204,8 @@ def sarif_run(run, root):
     update_trigger = selected_trigger_record(run.data.get("trigger_discovery"))
     if update_trigger is not None:
         run_props["update_trigger"] = update_trigger
+    if coverage_notes:
+        run_props["inconclusive_reasons"] = list(coverage_notes)
     if run_props:
         report["properties"] = run_props
     return report

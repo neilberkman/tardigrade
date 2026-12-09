@@ -5,12 +5,17 @@
 
 import argparse
 import json
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.request import urlopen
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _SCRIPTS_DIR.parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
@@ -18,6 +23,12 @@ from fault_classification import _effective_boot_cycle_is_final, _effective_boot
 
 JUNIT_XSD = ("https://raw.githubusercontent.com/jenkinsci/xunit-plugin/master/"
              "src/main/resources/org/jenkinsci/plugins/xunit/types/model/xsd/junit-10.xsd")
+SCHEMAS_DIR = _REPO_ROOT / "schemas"
+JUNIT_XSD_PATH = SCHEMAS_DIR / "junit-10.xsd"
+SARIF_SCHEMA_PATH = SCHEMAS_DIR / "sarif-schema-2.1.0.json"
+
+_XSD_NS = {"xs": "http://www.w3.org/2001/XMLSchema"}
+_SARIF_VALIDATOR_CACHE: dict[Path, Any] = {}
 
 
 def _signals_have_failed_memory_checks(signals: Any) -> bool:
@@ -213,31 +224,185 @@ def validate_report_json(report: Mapping[str, Any]) -> None:
                     )
 
 
+def _load_xsd_element_rules(schema_path: Path) -> tuple[dict[str, dict[str, Any]], dict[str, re.Pattern[str]]]:
+    """Parse element, attribute, child, and regex restrictions from junit-10.xsd."""
+    root = ET.parse(str(schema_path)).getroot()
+    patterns: dict[str, re.Pattern[str]] = {}
+    for st in root.findall("xs:simpleType", _XSD_NS):
+        name = st.get("name")
+        pat = st.find("xs:restriction/xs:pattern", _XSD_NS)
+        if name and pat is not None and pat.get("value"):
+            patterns[name] = re.compile(r"\A(?:" + pat.get("value", "") + r")\Z")
+
+    named_types: dict[str, ET.Element] = {
+        ct.get("name", ""): ct
+        for ct in root.findall("xs:complexType", _XSD_NS)
+        if ct.get("name")
+    }
+
+    rules: dict[str, dict[str, Any]] = {}
+    for elem in root.findall("xs:element", _XSD_NS):
+        name = elem.get("name")
+        if not name:
+            continue
+        ct = elem.find("xs:complexType", _XSD_NS)
+        if ct is None and elem.get("type") in named_types:
+            ct = named_types[elem.get("type", "")]
+        allowed_attrs: dict[str, str | None] = {}
+        required_attrs: set[str] = set()
+        allowed_children: set[str] = set()
+        if ct is not None:
+            for attr in ct.findall("xs:attribute", _XSD_NS):
+                aname = attr.get("name")
+                if not aname:
+                    continue
+                allowed_attrs[aname] = attr.get("type")
+                if attr.get("use") == "required":
+                    required_attrs.add(aname)
+            for child_el in ct.findall(".//xs:element", _XSD_NS):
+                ref = child_el.get("ref") or child_el.get("name")
+                if ref:
+                    allowed_children.add(ref)
+        rules[name] = {
+            "allowed_attrs": allowed_attrs,
+            "required_attrs": required_attrs,
+            "allowed_children": allowed_children,
+        }
+    return rules, patterns
+
+
+def _validate_junit_against_xsd_stdlib(xml_text: str, schema_path: Path = JUNIT_XSD_PATH) -> None:
+    """Validate JUnit XML elements, children, attributes, and patterns using the pinned XSD."""
+    rules, patterns = _load_xsd_element_rules(schema_path)
+    root = ET.fromstring(xml_text)
+    if root.tag not in ("testsuites", "testsuite"):
+        raise ValueError(f"JUnit root element {root.tag!r} must be 'testsuites' or 'testsuite'")
+
+    def _check(node: ET.Element, path: str) -> None:
+        rule = rules.get(node.tag)
+        if rule is None:
+            raise ValueError(f"{path}: element {node.tag!r} is not declared in {schema_path.name}")
+        allowed_attrs = rule["allowed_attrs"]
+        for attr_name, attr_val in node.attrib.items():
+            if attr_name not in allowed_attrs:
+                raise ValueError(
+                    f"{path}: Element '{node.tag}', attribute '{attr_name}': "
+                    f"The attribute '{attr_name}' is not allowed."
+                )
+            attr_type = allowed_attrs[attr_name]
+            if attr_type in patterns and not patterns[attr_type].match(attr_val):
+                raise ValueError(
+                    f"{path}: Element '{node.tag}', attribute '{attr_name}': "
+                    f"value {attr_val!r} does not match XSD type {attr_type}"
+                )
+        for req in sorted(rule["required_attrs"]):
+            if req not in node.attrib:
+                raise ValueError(f"{path}: Element '{node.tag}' is missing required attribute '{req}'")
+        for idx, child in enumerate(list(node)):
+            if child.tag not in rule["allowed_children"]:
+                raise ValueError(
+                    f"{path}/{child.tag}[{idx}]: child element '{child.tag}' is not allowed under '{node.tag}'"
+                )
+            _check(child, f"{path}/{child.tag}[{idx}]")
+
+    _check(root, f"/{root.tag}")
+
+
+def validate_junit_xml(
+    xml_source: Path | str,
+    *,
+    schema_path: Path = JUNIT_XSD_PATH,
+) -> None:
+    """Validate a JUnit XML document against the pinned Jenkins junit-10.xsd offline."""
+    if not schema_path.is_file():
+        raise FileNotFoundError(f"Pinned JUnit XSD not found: {schema_path}")
+    is_path = isinstance(xml_source, Path)
+    xml_text = xml_source.read_text(encoding="utf-8") if is_path else str(xml_source)
+
+    try:
+        from lxml import etree  # type: ignore[import-untyped]
+    except ImportError:
+        etree = None
+
+    if etree is not None:
+        xsd = etree.XMLSchema(etree.parse(str(schema_path)))
+        doc = etree.parse(str(xml_source)) if is_path else etree.fromstring(xml_text.encode("utf-8"))
+        xsd.assertValid(doc)
+        return
+
+    xmllint = shutil.which("xmllint")
+    if xmllint:
+        if is_path:
+            proc = subprocess.run(
+                [xmllint, "--noout", "--schema", str(schema_path), str(xml_source)],
+                capture_output=True,
+                text=True,
+            )
+        else:
+            with tempfile.NamedTemporaryFile("w", suffix=".xml", encoding="utf-8", delete=True) as tmp:
+                tmp.write(xml_text)
+                tmp.flush()
+                proc = subprocess.run(
+                    [xmllint, "--noout", "--schema", str(schema_path), tmp.name],
+                    capture_output=True,
+                    text=True,
+                )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "xmllint validation failed").strip()
+            raise ValueError(detail)
+        return
+
+    _validate_junit_against_xsd_stdlib(xml_text, schema_path=schema_path)
+
+
+def validate_sarif_json(
+    sarif_data: Mapping[str, Any],
+    *,
+    schema_path: Path = SARIF_SCHEMA_PATH,
+) -> None:
+    """Validate a SARIF 2.1.0 JSON object against the pinned OASIS schema offline."""
+    if not schema_path.is_file():
+        raise FileNotFoundError(f"Pinned SARIF schema not found: {schema_path}")
+    resolved = schema_path.resolve()
+    validator = _SARIF_VALIDATOR_CACHE.get(resolved)
+    if validator is None:
+        schema = json.loads(resolved.read_text(encoding="utf-8"))
+        try:
+            from jsonschema import Draft7Validator, FormatChecker  # type: ignore[import-untyped]
+        except ImportError:
+            import fastjsonschema
+
+            compiled = fastjsonschema.compile(schema)
+            validator = ("fastjsonschema", compiled)
+        else:
+            validator = ("jsonschema", Draft7Validator(schema, format_checker=FormatChecker()))
+        _SARIF_VALIDATOR_CACHE[resolved] = validator
+
+    kind, impl = validator
+    if kind == "jsonschema":
+        impl.validate(sarif_data)
+    else:
+        impl(sarif_data)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--junit", type=Path)
-    parser.add_argument("--sarif", type=Path)
+    parser.add_argument("--junit", type=Path, help="JUnit XML report to validate against schemas/junit-10.xsd")
+    parser.add_argument("--sarif", type=Path, help="SARIF 2.1.0 report to validate against schemas/sarif-schema-2.1.0.json")
     parser.add_argument("--report", type=Path, help="audit JSON report to validate")
     args = parser.parse_args()
     if args.junit is None and args.sarif is None and args.report is None:
-        parser.error("provide --report and/or --junit and --sarif")
+        parser.error("provide --report, --junit, and/or --sarif")
     validated = []
     if args.report is not None:
         validate_report_json(json.loads(args.report.read_text(encoding="utf-8")))
         validated.append(f"{args.report} (audit report JSON)")
-    if args.sarif is not None or args.junit is not None:
-        if args.sarif is None or args.junit is None:
-            parser.error("--junit and --sarif must be supplied together")
-        from jsonschema import Draft7Validator, FormatChecker
-        from lxml import etree
-        from report_sarif import SARIF_SCHEMA
-
-        with urlopen(SARIF_SCHEMA, timeout=30) as schema:
-            Draft7Validator(json.load(schema), format_checker=FormatChecker()).validate(
-                json.loads(args.sarif.read_text(encoding="utf-8")))
-        with urlopen(JUNIT_XSD, timeout=30) as schema:
-            etree.XMLSchema(etree.parse(schema)).assertValid(etree.parse(str(args.junit)))
-        validated.append(f"{args.sarif} (SARIF 2.1.0) and {args.junit} (Jenkins junit-10.xsd)")
+    if args.sarif is not None:
+        validate_sarif_json(json.loads(args.sarif.read_text(encoding="utf-8")))
+        validated.append(f"{args.sarif} (SARIF 2.1.0)")
+    if args.junit is not None:
+        validate_junit_xml(args.junit)
+        validated.append(f"{args.junit} (Jenkins junit-10.xsd)")
     print("Validated " + "; ".join(validated))
 
 
