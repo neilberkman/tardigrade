@@ -90,8 +90,10 @@ run the profile-driven bootloader audit.
 
 | Option | Type / Choices | Default | Role | Description |
 | --- | --- | --- | --- | --- |
-| `--profile` | required path | — | `input_path` | Path to a YAML bootloader profile. |
-| `--output` | required path | — | `output_path` | Output JSON report path. |
+| `--profile` | required path repeatable | — | `input_path` | Path to a YAML bootloader profile (repeatable to audit multiple profiles in one emulator session). |
+| `--output` | path repeatable | — | `output_path` | Output JSON report path (repeatable to pair 1:1 with multiple --profile flags; mutually exclusive with --output-dir). |
+| `--output-dir` | path | — | `output_path` | Directory for per-profile JSON reports (<output-dir>/<profile.name>.json; mutually exclusive with --output). |
+| `--peripheral-cache-dir` | path | — | `output_path` | Shared directory for compiled C# peripheral assemblies reused across audits (default: $TARDIGRADE_PERIPHERAL_CACHE_DIR, $XDG_CACHE_HOME/tardigrade/peripherals, or ~/.cache/tardigrade/peripherals). |
 | `--repo-root` | path | — | `input_path` | Override the target project root used for relative paths inside the profile (useful when running via symlinks or outside a checkout). |
 | `--clause-map` | path | — | `input_path` | Replacement YAML clause mapping for report evidence. |
 | `--renode-test` | string | `renode-test` | `value` | Path to the renode-test executable, or docker://IMAGE to run inside Docker (default: $RENODE_TEST or renode-test). |
@@ -470,14 +472,15 @@ Boolean variables accept `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`
 | `OTA_RENODE_DOCKER_PLATFORM` | `string` | `linux/amd64` | `audit`, `demo`, `debug`, `export-repro` | Docker --platform argument used with docker://IMAGE runners. |
 | `OTA_VALIDATION_WORKERS` | `int` | `8` | `audit` | Thread count for parallel instruction-skip finding validation (must be >=1). |
 | `TARDIGRADE_DISABLE_SESSION_REUSE` | `bool` | `false` | `audit` | Disable persistent Renode session reuse across calibration, control, and batches. |
-| `TARDIGRADE_DISABLE_PERIPHERAL_CACHE` | `bool` | `false` | `audit` | Disable per-run compiled C# peripheral assembly caching. |
+| `TARDIGRADE_DISABLE_PERIPHERAL_CACHE` | `bool` | `false` | `audit` | Disable compiled C# peripheral assembly caching. |
+| `TARDIGRADE_PERIPHERAL_CACHE_DIR` | `path` | `XDG_CACHE_HOME/tardigrade/peripherals (or ~/.cache/tardigrade/peripherals)` | `audit`, `debug`, `export-repro`, `self-test` | Shared directory for compiled C# peripheral assemblies reused across audit processes (overridden by --peripheral-cache-dir). |
 | `TARDIGRADE_DISABLE_PERIPHERAL_BATCH_COMPILE` | `bool` | `false` | `audit` | Disable batched compilation of C# peripherals and fall back to per-file includes. |
 | `TARDIGRADE_FULL_FIRST_CUT_STATES` | `bool` | `false` | `audit` | Same as --full-first-cut-states (disable first-cut persistent-state deduplication). |
 | `TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE` | `bool` | `false` | `audit` | Embed full write_trace/erase_trace arrays in mram_fault_evidence instead of counts only. |
 | `TARDIGRADE_CGROUP_DIR` | `path` | `auto (/proc/self/cgroup)` | `audit` | Explicit cgroup v2 directory read for memory-aware worker sizing (disables ancestor walk). |
 | `TARDIGRADE_CALIBRATION_HMAC_KEY_FILE` | `path` | `XDG_STATE_HOME/tardigrade/calibration_cache.key` | `audit` | Path to the HMAC key file used to authenticate reusable calibration cache files. |
 | `XDG_STATE_HOME` | `path` | `~/.local/state` | `audit` | Base directory for default calibration cache HMAC key storage. |
-| `XDG_CACHE_HOME` | `path` | `~/.cache` | `audit`, `report`, `debug`, `export-repro` | Base directory for per-user caches (including DWARF line-index caches). |
+| `XDG_CACHE_HOME` | `path` | `~/.cache` | `audit`, `report`, `debug`, `export-repro` | Base directory for per-user caches (including DWARF line-index and compiled C# peripheral assembly caches). |
 | `TARDIGRADE_RUNNER_IMAGE` | `string` | `tardigrade-runner:1.17.1` | `demo` | Docker image tag built and run by ./demo --docker. |
 | `TARDIGRADE_DEMO_IMAGE` | `string` | `TARDIGRADE_RUNNER_IMAGE` | `demo` | Override Docker image name used by ./demo --docker. |
 | `TARDIGRADE_DEMO_CONTAINER_PREFIX` | `string` | `tardigrade-demo` | `demo` | Docker container name prefix for ./demo --docker runs. |

@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from memory_telemetry import (
     ProcessTreeSampler,
@@ -153,6 +154,226 @@ def _extract_var_overrides(
     return overrides
 
 
+_ROBOT_VAR_RE = re.compile(r"^\$\{([A-Z0-9_]+)\}\s{2,}(.+?)\s*$")
+_RESC_DEFAULT_RE = re.compile(r"^\$([a-zA-Z0-9_]+)\?=(.+?)\s*$")
+_ROBOT_VAR_REF_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
+
+
+def _default_robot_and_resc_vars(
+    robot_suite: Path,
+    repo_root: Path,
+) -> Dict[str, str]:
+    """Load canonical UPPER_CASE default variable values from the Robot suite and .resc."""
+    defaults: Dict[str, str] = {}
+    resc_path = repo_root / "scripts" / "run_runtime_fault_sweep.resc"
+    if not resc_path.is_file():
+        resc_path = Path(__file__).resolve().parent / "run_runtime_fault_sweep.resc"
+    if resc_path.is_file():
+        for line in resc_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = _RESC_DEFAULT_RE.match(line.strip())
+            if not m:
+                continue
+            key = m.group(1).upper()
+            raw_val = m.group(2).strip()
+            if len(raw_val) >= 2 and raw_val[0] == '"' and raw_val[-1] == '"':
+                raw_val = raw_val[1:-1]
+            defaults[key] = raw_val
+
+    suite_path = Path(robot_suite)
+    if not suite_path.is_file():
+        suite_path = repo_root / "tests" / "ota_fault_point.robot"
+    if not suite_path.is_file():
+        suite_path = Path(__file__).resolve().parent.parent / "tests" / "ota_fault_point.robot"
+    if suite_path.is_file():
+        in_vars = False
+        for raw_line in suite_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("***"):
+                in_vars = stripped.lower().startswith("*** variables")
+                continue
+            if not in_vars or not stripped or stripped.startswith("#"):
+                continue
+            m = _ROBOT_VAR_RE.match(stripped)
+            if not m:
+                continue
+            key = m.group(1).strip().upper()
+            val = m.group(2).strip()
+            if key in ("ROOT", "TEST_TIMEOUT"):
+                continue
+            if val == "${EMPTY}":
+                val = ""
+            defaults[key] = val
+
+    defaults["ROOT"] = str(repo_root)
+    return defaults
+
+
+def _build_reconfigure_payload(
+    *,
+    profile: Any,
+    robot_vars: Sequence[str],
+    repo_root: Path,
+    robot_suite: Path,
+    session_dir: Path,
+    result_file: Path,
+    work_dir: Path,
+    env: Dict[str, str],
+    force_platform_reload: bool = False,
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Build a complete ``reconfigure`` IPC request for switching profiles in-session."""
+    prepared_vars = attach_peripheral_compile_vars(
+        list(robot_vars), profile, repo_root, work_dir, env=env
+    )
+    prepared_vars = externalize_large_runtime_payloads(prepared_vars, session_dir)
+
+    upper_vars = _default_robot_and_resc_vars(robot_suite, repo_root)
+    tool_root = Path(__file__).resolve().parent.parent
+    upper_vars["ROOT"] = str(tool_root)
+
+    for entry in prepared_vars:
+        if not isinstance(entry, str) or ":" not in entry:
+            continue
+        k, v = entry.split(":", 1)
+        upper_key = k.strip().upper()
+        if not upper_key or upper_key in ("TEST_TIMEOUT", "HOST_LAUNCH_EPOCH_S", "AUDIT_SESSION_DIR"):
+            continue
+        upper_vars[upper_key] = v
+
+    # Fixed idle-session defaults matching PersistentAuditSession.__init__.
+    upper_vars["REPO_ROOT"] = str(tool_root)
+    upper_vars["AUDIT_SESSION_DIR"] = str(session_dir)
+    upper_vars["RESULT_FILE"] = str(result_file)
+    upper_vars["FAULT_POINTS_CSV"] = "0"
+    upper_vars["FAULT_AT"] = "0"
+    upper_vars["CALIBRATION_MODE"] = "false"
+    upper_vars["TRACE_FILE"] = ""
+    upper_vars["PROGRAM_TRACE_FILE"] = ""
+    upper_vars["ERASE_TRACE_FILE"] = ""
+    upper_vars["TRACE_FILE_BIN"] = ""
+    upper_vars["ERASE_TRACE_FILE_BIN"] = ""
+    upper_vars["FAULT_TYPES"] = "write"
+    upper_vars["FAULT_TYPE_CSV"] = "w"
+    upper_vars["HOST_LAUNCH_EPOCH_S"] = ""
+
+    # Resolve ${VAR} references (such as ${ROOT} and ${SLOT_*_BASE}) in two passes.
+    for _ in range(3):
+        changed = False
+        for k, v in list(upper_vars.items()):
+            if "${" not in v:
+                continue
+            def _sub(match: re.Match[str]) -> str:
+                ref = match.group(1)
+                if ref == "EMPTY":
+                    return ""
+                return upper_vars.get(ref, match.group(0))
+            new_v = _ROBOT_VAR_REF_RE.sub(_sub, v)
+            if new_v != v:
+                upper_vars[k] = new_v
+                changed = True
+        if not changed:
+            break
+
+    # Normalize filesystem paths for absolute paths so container/symlink paths match.
+    path_keys = {
+        "PLATFORM_REPL",
+        "BOOTLOADER_ELF",
+        "SYMBOLS_ELF",
+        "FIRMWARE_ELF",
+        "IMAGE_EXEC",
+        "IMAGE_STAGING",
+        "IMAGE_TERTIARY",
+        "IMAGE_RECOVERY",
+        "IMAGE_EXEC_PATH",
+        "IMAGE_STAGING_PATH",
+        "IMAGE_TERTIARY_PATH",
+        "IMAGE_RECOVERY_PATH",
+        "PRE_BOOT_STATE_BIN",
+        "UPDATE_SEQUENCE_FILE",
+        "SETUP_SCRIPT",
+        "PROFILE_REPO_ROOT",
+        "BOOT_CYCLE_HOOK",
+        "STATE_PROBE",
+        "PERIPHERAL_CACHE_DIR",
+        "AUDIT_SESSION_DIR",
+        "RESULT_FILE",
+        "REPO_ROOT",
+        "PHASE2_STATE_SEARCH_FILE",
+        "CHAIN_CORPUS_FILE",
+        "RECOVERY_COVERAGE_FILE",
+        "SETUP_ARGS_FILE",
+        "STIMULUS_FRAMES_FILE",
+        "STATE_PROBE_CONFIG_FILE",
+        "SUCCESS_CRITERIA_OVERRIDES_FILE",
+        "STATE_SEARCH_CHECKPOINT",
+        "STATE_SEARCH_RESUME",
+        "STATE_SEARCH_PARTIAL_REPORT",
+        "NVS_REGION_SNAPSHOT",
+        "RESIDUAL_IMAGE_PRIOR",
+        "DEBUG_READY_FILE",
+        "DEBUG_EXPECTED_STATE_FILE",
+    }
+    for pk in path_keys:
+        if pk in upper_vars and upper_vars[pk]:
+            upper_vars[pk] = _resolve_path_str(upper_vars[pk])
+
+    raw_sources = upper_vars.get("PERIPHERAL_SOURCES", "").strip()
+    peripheral_sources = [
+        _resolve_path_str(p) for p in raw_sources.split(",") if p.strip()
+    ]
+
+    slot_images: List[List[Any]] = []
+    for slot_name in ("exec", "staging", "tertiary", "recovery"):
+        img_path = upper_vars.get("IMAGE_" + slot_name.upper(), "").strip()
+        load_addr_raw = upper_vars.get("IMAGE_" + slot_name.upper() + "_LOAD_ADDR", "").strip()
+        if img_path and load_addr_raw:
+            try:
+                load_addr = int(load_addr_raw, 0)
+            except ValueError:
+                continue
+            slot_images.append([slot_name, img_path, load_addr])
+
+    monitor_vars: Dict[str, str] = {}
+    skip_monitor_keys = {
+        "ROOT",
+        "TEST_TIMEOUT",
+        "RUNTIME_MODE",
+        "IMAGE_EXEC",
+        "IMAGE_STAGING",
+        "IMAGE_TERTIARY",
+        "IMAGE_RECOVERY",
+        "EXTRA_PERIPHERALS",
+        "PERIPHERAL_SOURCES",
+        "PERIPHERAL_CACHE_DIR",
+        "PERIPHERAL_CACHE_ENABLED",
+        "PERIPHERAL_COMPILER_OPTIONS",
+    }
+    for k, v in upper_vars.items():
+        if k in skip_monitor_keys:
+            continue
+        monitor_vars[k.lower()] = v
+
+    cache_enabled_raw = upper_vars.get("PERIPHERAL_CACHE_ENABLED", "true").strip().lower()
+    req: Dict[str, Any] = {
+        "cmd": "reconfigure",
+        "platform_repl": upper_vars.get("PLATFORM_REPL", ""),
+        "watchdog_frequency": upper_vars.get("WATCHDOG_FREQUENCY", ""),
+        "machine_properties_b64": upper_vars.get("MACHINE_PROPERTIES_B64", ""),
+        "setup_once_per_machine": (
+            upper_vars.get("SETUP_ONCE_PER_MACHINE", "false").strip().lower()
+            in ("1", "true", "yes")
+        ),
+        "force_platform_reload": bool(force_platform_reload),
+        "bootloader_elf": upper_vars.get("BOOTLOADER_ELF", ""),
+        "slot_images": slot_images,
+        "peripheral_sources": peripheral_sources,
+        "peripheral_cache_dir": upper_vars.get("PERIPHERAL_CACHE_DIR", ""),
+        "peripheral_cache_enabled": cache_enabled_raw not in ("false", "0", "no", "off"),
+        "peripheral_compiler_options": upper_vars.get("PERIPHERAL_COMPILER_OPTIONS", ""),
+        "monitor_vars": monitor_vars,
+    }
+    return req, prepared_vars
+
+
 class PersistentAuditSession:
     """Manage a single long-lived Renode process across audit phases."""
 
@@ -244,6 +465,8 @@ class PersistentAuditSession:
         self._closed = False
         self.startup_s: float = 0.0
         self.commands_run: List[str] = []
+        self.reconfigure_count: int = 0
+        self.platform_reloads: int = 0
         self.num_workers: int = max(1, int(num_workers))
         self._oom_kill_baseline: Optional[int] = None
         self._memory_sampler: Optional[ProcessTreeSampler] = None
@@ -480,6 +703,40 @@ class PersistentAuditSession:
                     )
                 )
             time.sleep(0.05)
+
+    def reconfigure(
+        self,
+        *,
+        profile: Any,
+        robot_vars: Sequence[str],
+        repo_root: Optional[Path] = None,
+        work_dir: Optional[Path] = None,
+        timeout_s: float = 180.0,
+        force_platform_reload: bool = False,
+    ) -> Dict[str, Any]:
+        """Switch this running emulator session to a new profile without restarting Renode."""
+        target_repo = Path(repo_root) if repo_root is not None else self.repo_root
+        target_work = Path(work_dir).resolve() if work_dir is not None else self.work_dir
+        req, prepared_vars = _build_reconfigure_payload(
+            profile=profile,
+            robot_vars=robot_vars,
+            repo_root=target_repo,
+            robot_suite=Path(self.robot_suite),
+            session_dir=self.session_dir,
+            result_file=self.result_file,
+            work_dir=target_work,
+            env=self._env,
+            force_platform_reload=force_platform_reload,
+        )
+        resp = self._send_and_wait(req, timeout_s=float(timeout_s))
+        self.profile = profile
+        self.repo_root = target_repo
+        self._startup_vars = list(prepared_vars)
+        self.commands_run.append("reconfigure")
+        self.reconfigure_count += 1
+        if resp.get("platform_reloaded"):
+            self.platform_reloads += 1
+        return resp
 
     def run_calibration(
         self,

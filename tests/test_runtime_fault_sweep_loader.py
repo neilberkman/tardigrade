@@ -898,10 +898,14 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
     def test_resc_uses_explicit_file_scoped_exec(self) -> None:
         text = RESC_PATH.read_text(encoding="utf-8")
         self.assertNotIn("exec(open(_sweep_py).read())", text)
-        self.assertIn("_sweep_globals = globals()", text)
+        self.assertTrue(
+            "_sweep_globals = globals()" in text
+            or "_sweep_globals = dict(_tg_base_globals)" in text
+        )
         self.assertIn("_sweep_globals['__file__'] = _sweep_py", text)
         self.assertTrue(
             "execfile(_sweep_py, _sweep_globals)" in text
+            or "_tg_exec_file(_sweep_py, _sweep_globals)" in text
             or "exec(compile(_sweep_src, _sweep_py, 'exec'), _sweep_globals, _sweep_globals)" in text
         )
 

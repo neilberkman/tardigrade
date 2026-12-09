@@ -148,30 +148,50 @@ def test_attach_peripheral_compile_vars_anchors_cache_and_keeps_calibration_key_
     work_a.mkdir()
     work_b.mkdir()
 
+    xdg_cache = tmp_path / "xdg_cache"
+    shared_env = {"XDG_CACHE_HOME": str(xdg_cache)}
     vars_a = renode_runner.attach_peripheral_compile_vars(
-        base_vars, profile, REPO_ROOT, work_a, env={}
+        base_vars, profile, REPO_ROOT, work_a, env=shared_env
     )
     vars_b = renode_runner.attach_peripheral_compile_vars(
-        base_vars, profile, REPO_ROOT, work_b, env={}
+        base_vars, profile, REPO_ROOT, work_b, env=shared_env
     )
     map_a = dict(v.split(":", 1) for v in vars_a if ":" in v)
     map_b = dict(v.split(":", 1) for v in vars_b if ":" in v)
 
+    expected_shared = str((xdg_cache / "tardigrade" / "peripherals").resolve())
     assert map_a["PERIPHERAL_CACHE_ENABLED"] == "true"
-    assert map_a["PERIPHERAL_CACHE_DIR"] == str((work_a / ".peripheral_cache").resolve())
+    assert map_a["PERIPHERAL_CACHE_DIR"] == expected_shared
+    assert map_b["PERIPHERAL_CACHE_DIR"] == expected_shared
     assert Path(map_a["PERIPHERAL_CACHE_DIR"]).is_dir()
+
+    # Explicit TARDIGRADE_PERIPHERAL_CACHE_DIR overrides XDG_CACHE_HOME.
+    explicit_cache = tmp_path / "explicit_periph_cache"
+    vars_explicit = renode_runner.attach_peripheral_compile_vars(
+        base_vars,
+        profile,
+        REPO_ROOT,
+        work_a,
+        env={
+            "XDG_CACHE_HOME": str(xdg_cache),
+            renode_runner.PERIPHERAL_CACHE_DIR_ENV: str(explicit_cache),
+        },
+    )
+    map_explicit = dict(v.split(":", 1) for v in vars_explicit if ":" in v)
+    assert map_explicit["PERIPHERAL_CACHE_DIR"] == str(explicit_cache.resolve())
+    assert Path(map_explicit["PERIPHERAL_CACHE_DIR"]).is_dir()
     sources_list = [Path(p).name for p in map_a["PERIPHERAL_SOURCES"].split(",")]
     assert "NVMemoryController.cs" in sources_list
     assert "PowerResetDomain.cs" in sources_list
     for unused in UNUSED_CONTROLLER_SOURCES:
         assert unused not in sources_list
 
-    # Re-attaching in a child work_dir preserves the root PERIPHERAL_CACHE_DIR.
+    # Re-attaching in a child work_dir preserves the existing PERIPHERAL_CACHE_DIR.
     child_vars = renode_runner.attach_peripheral_compile_vars(
-        vars_a, profile, REPO_ROOT, work_a / "worker_1", env={}
+        vars_explicit, profile, REPO_ROOT, work_a / "worker_1", env=shared_env
     )
     child_map = dict(v.split(":", 1) for v in child_vars if ":" in v)
-    assert child_map["PERIPHERAL_CACHE_DIR"] == map_a["PERIPHERAL_CACHE_DIR"]
+    assert child_map["PERIPHERAL_CACHE_DIR"] == map_explicit["PERIPHERAL_CACHE_DIR"]
 
     # Disabling cache via env keeps selective PERIPHERAL_SOURCES but disables cache.
     disabled_vars = renode_runner.attach_peripheral_compile_vars(
@@ -179,14 +199,17 @@ def test_attach_peripheral_compile_vars_anchors_cache_and_keeps_calibration_key_
         profile,
         REPO_ROOT,
         work_a,
-        env={renode_runner.PERIPHERAL_CACHE_DISABLE_ENV: "1"},
+        env={
+            "XDG_CACHE_HOME": str(xdg_cache),
+            renode_runner.PERIPHERAL_CACHE_DISABLE_ENV: "1",
+        },
     )
     disabled_map = dict(v.split(":", 1) for v in disabled_vars if ":" in v)
     assert disabled_map["PERIPHERAL_CACHE_ENABLED"] == "false"
     assert "PERIPHERAL_CACHE_DIR" not in disabled_map
     assert disabled_map["PERIPHERAL_SOURCES"] == map_a["PERIPHERAL_SOURCES"]
 
-    # Different work_dir / PERIPHERAL_CACHE_DIR must not perturb calibration cache keys.
+    # Different PERIPHERAL_CACHE_DIR values must not perturb calibration cache keys.
     key_base = audit_bootloader._compute_calibration_cache_key(
         profile,
         REPO_ROOT,
@@ -206,7 +229,7 @@ def test_attach_peripheral_compile_vars_anchors_cache_and_keeps_calibration_key_
         REPO_ROOT,
         renode_test="docker://example@sha256:" + "a" * 64,
         robot_suite="tests/ota_fault_point.robot",
-        robot_vars=vars_b,
+        robot_vars=vars_explicit,
     )
     assert key_a == key_base
     assert key_b == key_base

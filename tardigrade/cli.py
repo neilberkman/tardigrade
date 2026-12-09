@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from typing import Sequence
 
 PACKAGE = Path(__file__).resolve().parent
 # Checkout scripts and Renode includes use the same relative layout as the wheel.
@@ -514,17 +515,34 @@ def _missing_replay_shard_report(paths, replay_shard, shard_count):
 
 
 def run_audit(
-    profile: Path,
-    output: Path,
+    profile: Path | Sequence[Path],
+    output: Path | Sequence[Path] | None,
     renode_test: str,
     timeout: float | None = None,
     extra_args=(),
     repo_root: Path | None = None,
+    *,
+    output_dir: Path | None = None,
 ):
     if timeout is not None and (not math.isfinite(float(timeout)) or float(timeout) <= 0):
         raise ValueError("--timeout must be positive")
-    resolved_profile = profile.expanduser().resolve()
-    resolved_output = output.expanduser().resolve()
+    profile_list = (
+        [Path(profile)]
+        if isinstance(profile, (str, Path))
+        else [Path(p) for p in profile]
+    )
+    output_list = (
+        []
+        if output is None
+        else (
+            [Path(output)]
+            if isinstance(output, (str, Path))
+            else [Path(o) for o in output]
+        )
+    )
+    resolved_profiles = [p.expanduser().resolve() for p in profile_list]
+    resolved_outputs = [o.expanduser().resolve() for o in output_list]
+    resolved_output_dir = output_dir.expanduser().resolve() if output_dir is not None else None
     runner = _resolve_runner_arg(renode_test)
     extra_list = _resolve_forwarded_path_args(list(extra_args), _audit_path_options())
     resolved_repo_root = repo_root.expanduser().resolve() if repo_root is not None else None
@@ -539,7 +557,7 @@ def run_audit(
             if token.startswith("--repo-root="):
                 resolved_repo_root = Path(token.split("=", 1)[1]).expanduser().resolve()
                 break
-    workdir = _audit_workdir(resolved_profile, repo_root=resolved_repo_root)
+    workdir = _audit_workdir(resolved_profiles[0], repo_root=resolved_repo_root)
     if not has_repo_root_flag:
         extra_list.extend(["--repo-root", str(workdir)])
     if timeout is not None:
@@ -571,14 +589,18 @@ def run_audit(
     command = [
         sys.executable,
         str(RUNTIME / "scripts/audit_bootloader.py"),
-        "--profile",
-        str(resolved_profile),
-        "--output",
-        str(resolved_output),
+    ]
+    for rp in resolved_profiles:
+        command.extend(["--profile", str(rp)])
+    for ro in resolved_outputs:
+        command.extend(["--output", str(ro)])
+    if resolved_output_dir is not None:
+        command.extend(["--output-dir", str(resolved_output_dir)])
+    command.extend([
         "--renode-test",
         runner,
         *extra_list,
-    ]
+    ])
     env = os.environ.copy()
     env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
     pgid_registry_dir = Path(tempfile.mkdtemp(prefix="tardigrade_pgids_"))
@@ -656,7 +678,12 @@ def run_audit(
                 sig = received_signal[0] if received_signal else signal.SIGINT
                 return 128 + int(sig)
             timeout_str = _format_timeout(timeout) if timeout is not None else "?"
-            suffix = "; no report written" if not resolved_output.is_file() else ""
+            any_report_written = any(o.is_file() for o in resolved_outputs) or (
+                resolved_output_dir is not None
+                and resolved_output_dir.is_dir()
+                and any(resolved_output_dir.glob("*.json"))
+            )
+            suffix = "; no report written" if not any_report_written else ""
             print(
                 f"tardigrade audit: audit exceeded {timeout_str}s{suffix}",
                 file=sys.stderr,
@@ -758,8 +785,10 @@ def build_arg_parser(runner: str | None = None) -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=format_command_epilog("audit"),
     )
-    audit.add_argument("--profile", required=True, type=Path, help=SHARED_AUDIT_OPTION_HELP["--profile"])
-    audit.add_argument("--output", required=True, type=Path, help=SHARED_AUDIT_OPTION_HELP["--output"])
+    audit.add_argument("--profile", action="append", required=True, type=Path, help=SHARED_AUDIT_OPTION_HELP["--profile"])
+    audit.add_argument("--output", action="append", default=None, type=Path, help=SHARED_AUDIT_OPTION_HELP["--output"])
+    audit.add_argument("--output-dir", type=Path, default=None, help=SHARED_AUDIT_OPTION_HELP["--output-dir"])
+    audit.add_argument("--peripheral-cache-dir", type=Path, default=None, help=SHARED_AUDIT_OPTION_HELP["--peripheral-cache-dir"])
     audit.add_argument("--repo-root", type=Path, help=SHARED_AUDIT_OPTION_HELP["--repo-root"])
     audit.add_argument("--clause-map", type=Path, help=SHARED_AUDIT_OPTION_HELP["--clause-map"])
     audit.add_argument("--renode-test", default=resolved_runner, help=SHARED_AUDIT_OPTION_HELP["--renode-test"])
@@ -2202,6 +2231,8 @@ def main(argv=None):
             unknown.extend(["--corpus-output", str(args.corpus_output.expanduser().resolve())])
         if args.results_dir:
             unknown.extend(["--results-dir", str(args.results_dir.expanduser().resolve())])
+        if args.peripheral_cache_dir:
+            unknown.extend(["--peripheral-cache-dir", str(args.peripheral_cache_dir.expanduser().resolve())])
         if args.point_budget_s is not None:
             if not math.isfinite(args.point_budget_s) or args.point_budget_s <= 0:
                 audit.error("--point-budget-s must be a finite positive number")
@@ -2225,18 +2256,30 @@ def main(argv=None):
         if args.assert_expected_points:
             unknown.append("--assert-expected-points")
         resolved_unknown = _resolve_forwarded_path_args(unknown, _audit_path_options())
-        validation_argv = [
-            "--profile",
-            str(args.profile.expanduser().resolve()),
-            "--output",
-            str(args.output.expanduser().resolve()),
+        validation_argv: list[str] = []
+        for prof_p in args.profile:
+            validation_argv.extend(["--profile", str(prof_p.expanduser().resolve())])
+        for out_p in (args.output or ()):
+            validation_argv.extend(["--output", str(out_p.expanduser().resolve())])
+        if args.output_dir is not None:
+            validation_argv.extend(["--output-dir", str(args.output_dir.expanduser().resolve())])
+        validation_argv.extend([
             "--renode-test",
             _resolve_runner_arg(args.renode_test),
             *resolved_unknown,
-        ]
+        ])
         if args.repo_root is not None:
             validation_argv.extend(["--repo-root", str(args.repo_root.expanduser().resolve())])
         _validate_audit_child_args(audit, validation_argv)
+        if args.output_dir is None and len(args.profile) == 1 and args.output and len(args.output) == 1:
+            return run_audit(
+                args.profile[0],
+                args.output[0],
+                args.renode_test,
+                args.timeout,
+                resolved_unknown,
+                repo_root=args.repo_root,
+            )
         return run_audit(
             args.profile,
             args.output,
@@ -2244,6 +2287,7 @@ def main(argv=None):
             args.timeout,
             resolved_unknown,
             repo_root=args.repo_root,
+            output_dir=args.output_dir,
         )
     except (OSError, ValueError) as exc:
         if args.command == "corpus" and getattr(args, "corpus_command", None):

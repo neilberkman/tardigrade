@@ -69,6 +69,7 @@ _FILE_TRANSPORT_PAYLOADS = {
     "STATE_PROBE_CONFIG_B64": "STATE_PROBE_CONFIG_FILE",
 }
 PERIPHERAL_CACHE_DISABLE_ENV = "TARDIGRADE_DISABLE_PERIPHERAL_CACHE"
+PERIPHERAL_CACHE_DIR_ENV = "TARDIGRADE_PERIPHERAL_CACHE_DIR"
 PERIPHERAL_BATCH_COMPILE_DISABLE_ENV = "TARDIGRADE_DISABLE_PERIPHERAL_BATCH_COMPILE"
 PERIPHERAL_CACHE_DIRNAME = ".peripheral_cache"
 PERIPHERAL_COMPILE_ROBOT_VARS = frozenset((
@@ -77,6 +78,27 @@ PERIPHERAL_COMPILE_ROBOT_VARS = frozenset((
     "PERIPHERAL_CACHE_ENABLED",
     "PERIPHERAL_COMPILER_OPTIONS",
 ))
+
+
+def default_peripheral_cache_dir(env: Optional[Dict[str, str]] = None) -> Path:
+    """Return the shared per-user directory for compiled C# peripheral assemblies."""
+    source = os.environ if env is None else env
+    override = str(source.get(PERIPHERAL_CACHE_DIR_ENV, "") or "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    xdg_cache = str(source.get("XDG_CACHE_HOME", "") or "").strip()
+    if xdg_cache:
+        base = Path(xdg_cache).expanduser()
+    else:
+        home = str(source.get("HOME", "") or "").strip()
+        if home:
+            base = Path(home).expanduser() / ".cache"
+        else:
+            try:
+                base = Path.home() / ".cache"
+            except Exception:
+                base = Path(tempfile.gettempdir())
+    return (base / "tardigrade" / "peripherals").resolve()
 
 
 def peripheral_cache_disabled(env: Optional[Dict[str, str]] = None) -> bool:
@@ -182,16 +204,21 @@ def attach_peripheral_compile_vars(
                 "false" if cache_disabled else "true"
             )
         )
-    if (
-        not cache_disabled
-        and "PERIPHERAL_CACHE_DIR" not in var_map
-        and work_dir is not None
-    ):
-        cache_dir = Path(work_dir).resolve() / PERIPHERAL_CACHE_DIRNAME
+    if not cache_disabled and "PERIPHERAL_CACHE_DIR" not in var_map:
+        cache_dir = default_peripheral_cache_dir(env)
         try:
             cache_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
-            pass
+            fallback = (
+                Path(work_dir).resolve() / PERIPHERAL_CACHE_DIRNAME
+                if work_dir is not None
+                else Path(tempfile.gettempdir()) / "tardigrade-peripherals-cache"
+            )
+            try:
+                fallback.mkdir(parents=True, exist_ok=True)
+                cache_dir = fallback
+            except OSError:
+                pass
         additions.append("PERIPHERAL_CACHE_DIR:{}".format(cache_dir))
 
     if not additions:

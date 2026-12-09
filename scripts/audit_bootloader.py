@@ -1476,15 +1476,23 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
     )
     _mark_path_action(
         parser.add_argument(
-            "--profile", required=True,
+            "--profile", action="append", required=True,
             help=SHARED_AUDIT_OPTION_HELP["--profile"],
         )
     )
     _mark_path_action(
         parser.add_argument(
-            "--output", required=True,
+            "--output", action="append", default=None,
             help=SHARED_AUDIT_OPTION_HELP["--output"],
         )
+    )
+    parser.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=SHARED_AUDIT_OPTION_HELP["--output-dir"],
+    )
+    parser.add_argument(
+        "--peripheral-cache-dir", type=Path, default=None,
+        help=SHARED_AUDIT_OPTION_HELP["--peripheral-cache-dir"],
     )
     parser.add_argument(
         "--resume-state-search", metavar="CHECKPOINT", type=Path,
@@ -1857,23 +1865,71 @@ def validate_parsed_args(
 ) -> argparse.Namespace:
     from clause_mapping import load_mapping
 
+    raw_profiles = (
+        list(args.profile)
+        if isinstance(args.profile, list)
+        else ([args.profile] if args.profile else [])
+    )
+    raw_outputs = (
+        list(args.output)
+        if isinstance(args.output, list)
+        else ([args.output] if args.output else [])
+    )
+    args.profiles = [str(p) for p in raw_profiles]
+    args.outputs = [str(o) for o in raw_outputs] if raw_outputs else None
+    if args.outputs and args.output_dir is not None:
+        parser.error("--output and --output-dir are mutually exclusive")
+    if not args.outputs and args.output_dir is None:
+        parser.error("either --output or --output-dir is required")
+    if args.outputs:
+        if len(args.outputs) != len(args.profiles):
+            parser.error(
+                "--output must be specified once per --profile "
+                "(got {} output(s) for {} profile(s))".format(
+                    len(args.outputs), len(args.profiles)
+                )
+            )
+        seen_outputs = set()
+        for out_path in args.outputs:
+            resolved_out = Path(out_path).resolve()
+            if resolved_out in seen_outputs:
+                parser.error("--output paths must be distinct: {}".format(out_path))
+            seen_outputs.add(resolved_out)
+    if len(args.profiles) > 1:
+        if args.resume_state_search:
+            parser.error(
+                "--resume-state-search cannot be combined with multiple --profile flags"
+            )
+        if args.initial_state:
+            parser.error(
+                "--initial-state cannot be combined with multiple --profile flags"
+            )
+        for fmt in FORMATS:
+            if getattr(args, fmt, None):
+                parser.error(
+                    "--{} cannot be combined with multiple --profile flags".format(fmt)
+                )
+    args.profile = args.profiles[0]
+    args.output = args.outputs[0] if (args.outputs and len(args.outputs) == 1) else None
+
     validate_report_paths(
         parser,
         args,
-        [args.profile, args.resume_state_search, args.clause_map, args.corpus, args.corpus_output],
+        [*args.profiles, args.resume_state_search, args.clause_map, args.corpus, args.corpus_output],
     )
+    output_resolved_set = {Path(o).resolve() for o in (args.outputs or ())}
     if args.clause_map:
-        if args.clause_map.resolve() == Path(args.output).resolve():
+        if args.clause_map.resolve() in output_resolved_set:
             parser.error("--output must be distinct from --clause-map")
         try:
             args.clause_mapping = load_mapping(args.clause_map)
         except ValueError as exc:
             parser.error(str(exc))
-    if args.resume_state_search and args.resume_state_search.resolve() == Path(args.output).resolve():
+    if args.resume_state_search and args.resume_state_search.resolve() in output_resolved_set:
         parser.error("--output must be distinct from --resume-state-search")
-    if args.corpus and args.corpus.resolve() == Path(args.output).resolve():
+    if args.corpus and args.corpus.resolve() in output_resolved_set:
         parser.error("--output must be distinct from --corpus")
-    if args.corpus_output and args.corpus_output.resolve() == Path(args.output).resolve():
+    if args.corpus_output and args.corpus_output.resolve() in output_resolved_set:
         parser.error("--output must be distinct from --corpus-output")
     if args.workers < 1 or args.workers > 64:
         parser.error("--workers must be between 1 and 64, or 'profile'/'auto'")
@@ -4229,6 +4285,7 @@ def _main_single(
     parsed_args: Optional[argparse.Namespace] = None,
     *,
     preloaded_profile: Optional[ProfileConfig] = None,
+    shared_session_holder: Optional[Dict[str, Any]] = None,
 ) -> int:
     run_started_monotonic = time.monotonic()
     args = parsed_args if parsed_args is not None else parse_args()
@@ -4239,6 +4296,8 @@ def _main_single(
     previous_point_budget_env = os.environ.get("OTA_RENODE_POINT_TIMEOUT_S")
     control_budget_env_was_set = "OTA_RENODE_CONTROL_TIMEOUT_S" in os.environ
     previous_control_budget_env = os.environ.get("OTA_RENODE_CONTROL_TIMEOUT_S")
+    periph_cache_env_was_set = "TARDIGRADE_PERIPHERAL_CACHE_DIR" in os.environ
+    previous_periph_cache_env = os.environ.get("TARDIGRADE_PERIPHERAL_CACHE_DIR")
     pgid_registry_owned = False
     pgid_registry_dir: Optional[Path] = None
     if not os.environ.get(PGID_REGISTRY_ENV, "").strip():
@@ -4284,6 +4343,10 @@ def _main_single(
             os.environ["OTA_RENODE_POINT_TIMEOUT_S"] = str(args.point_budget_s)
         if args.control_budget_s is not None:
             os.environ["OTA_RENODE_CONTROL_TIMEOUT_S"] = str(args.control_budget_s)
+        if getattr(args, "peripheral_cache_dir", None) is not None:
+            os.environ["TARDIGRADE_PERIPHERAL_CACHE_DIR"] = str(
+                Path(args.peripheral_cache_dir).expanduser().resolve()
+            )
         try:
             previous = _checkpoint_header(args.resume_state_search)
         except (OSError, ValueError) as exc:
@@ -4884,12 +4947,15 @@ def _main_single(
             profile, eval_mode, args, _session_workers
         )
         audit_session: Optional[PersistentAuditSession] = None
+        _session_configured_for_profile = False
 
         def _ensure_audit_session(extra_mount_vars: Optional[List[str]] = None) -> PersistentAuditSession:
-            nonlocal audit_session
-            if audit_session is not None:
+            nonlocal audit_session, _session_configured_for_profile
+            if audit_session is not None and _session_configured_for_profile:
                 return audit_session
             mount_vars: List[str] = []
+            if shared_session_holder is not None and shared_session_holder.get("mount_vars"):
+                mount_vars.extend(shared_session_holder["mount_vars"])
             if args.output:
                 report_out = Path(args.output).resolve()
                 mount_vars.append(
@@ -4915,18 +4981,55 @@ def _main_single(
                 profile,
                 no_hash_bypass=effective_no_hash_bypass,
             )
+            if shared_session_holder is not None:
+                existing_session = shared_session_holder.get("session")
+                if existing_session is not None and getattr(existing_session, "is_alive", False):
+                    reconf_resp = existing_session.reconfigure(
+                        profile=profile,
+                        robot_vars=session_startup_vars,
+                        repo_root=repo_root,
+                        work_dir=work_dir,
+                    )
+                    shared_session_holder["platform_reloads"] = int(
+                        getattr(existing_session, "platform_reloads", 0)
+                    )
+                    shared_session_holder["reconfigure_count"] = int(
+                        getattr(existing_session, "reconfigure_count", 0)
+                    )
+                    print(
+                        "[audit] Reusing persistent emulator session for '{}' "
+                        "(platform_reloaded={}).".format(
+                            profile.name,
+                            bool(reconf_resp.get("platform_reloaded", False)),
+                        ),
+                        file=sys.stderr,
+                    )
+                    audit_session = existing_session
+                    _session_configured_for_profile = True
+                    return audit_session
+            session_work_dir = (
+                Path(shared_session_holder["work_dir"]).resolve()
+                if shared_session_holder is not None and shared_session_holder.get("work_dir")
+                else work_dir
+            )
             audit_session = PersistentAuditSession(
                 repo_root=repo_root,
                 renode_test=renode_test,
                 robot_suite=robot_suite,
                 profile=profile,
                 robot_vars=session_startup_vars,
-                work_dir=work_dir,
+                work_dir=session_work_dir,
                 renode_remote_server_dir=args.renode_remote_server_dir,
                 mount_vars=mount_vars,
                 keep_run_artifacts=args.keep_run_artifacts,
             )
             audit_session.start()
+            _session_configured_for_profile = True
+            if shared_session_holder is not None:
+                shared_session_holder["session"] = audit_session
+                shared_session_holder["session_starts"] = (
+                    int(shared_session_holder.get("session_starts", 0)) + 1
+                )
             return audit_session
 
         calibration_cache_missing_peak = False
@@ -5537,8 +5640,14 @@ def _main_single(
             sweep_results = [ctrl_row]
         finally:
             if audit_session is not None:
-                audit_session.close()
-                audit_session = None
+                if shared_session_holder is None:
+                    audit_session.close()
+                    audit_session = None
+                elif not getattr(audit_session, "is_alive", False):
+                    audit_session.close()
+                    if shared_session_holder.get("session") is audit_session:
+                        shared_session_holder["session"] = None
+                    audit_session = None
         # Compact any incremental journal_v1 checkpoint in CPython so the
         # persisted artifact is a single canonical version-1 JSON file.
         for _rv in robot_vars:
@@ -6759,6 +6868,8 @@ def _main_single(
                     session_stopped = 1
             except Exception:
                 pass
+            if shared_session_holder is not None and shared_session_holder.get("session") is active_session:
+                shared_session_holder["session"] = None
         stopped = session_stopped + terminate_registered_process_groups(
             pgid_registry_dir, grace_s=2.0
         )
@@ -6870,11 +6981,20 @@ def _main_single(
                 pass
         active_session = locals().get("audit_session")
         if active_session is not None:
-            try:
-                active_session.close()
-            except Exception:
-                pass
-        terminate_registered_process_groups(pgid_registry_dir, grace_s=1.0)
+            if shared_session_holder is None:
+                try:
+                    active_session.close()
+                except Exception:
+                    pass
+            elif not getattr(active_session, "is_alive", False):
+                try:
+                    active_session.close()
+                except Exception:
+                    pass
+                if shared_session_holder.get("session") is active_session:
+                    shared_session_holder["session"] = None
+        if shared_session_holder is None:
+            terminate_registered_process_groups(pgid_registry_dir, grace_s=1.0)
         if pgid_registry_owned and pgid_registry_dir is not None:
             os.environ.pop(PGID_REGISTRY_ENV, None)
             shutil.rmtree(pgid_registry_dir, ignore_errors=True)
@@ -6924,6 +7044,13 @@ def _main_single(
                 )
             else:
                 os.environ.pop("OTA_RENODE_CONTROL_TIMEOUT_S", None)
+        if getattr(args, "peripheral_cache_dir", None) is not None:
+            if periph_cache_env_was_set:
+                os.environ["TARDIGRADE_PERIPHERAL_CACHE_DIR"] = str(
+                    previous_periph_cache_env
+                )
+            else:
+                os.environ.pop("TARDIGRADE_PERIPHERAL_CACHE_DIR", None)
 
 
 def _initial_state_child_command(
@@ -7413,9 +7540,236 @@ def check_profile(
     return profile
 
 
+def _collect_multi_profile_mount_vars(
+    profiles: Sequence[ProfileConfig],
+    output_paths: Sequence[Path],
+    repo_root: Path,
+) -> List[str]:
+    """Collect absolute path mount vars across all profiles for docker:// sessions."""
+    mounts: List[str] = []
+    seen_dirs = set()
+
+    def _add(tag: str, raw_path: Optional[Any]) -> None:
+        if not raw_path:
+            return
+        try:
+            p = Path(str(raw_path)).expanduser().resolve()
+        except OSError:
+            return
+        target_dir = p if p.is_dir() else p.parent
+        key = str(target_dir)
+        if key in seen_dirs:
+            return
+        seen_dirs.add(key)
+        mounts.append("{}:{}".format(tag, p))
+
+    for idx, prof in enumerate(profiles):
+        if getattr(prof, "platform", None):
+            _add("MULTI_MOUNT_PLATFORM_{}".format(idx), prof.resolve_path(repo_root, prof.platform))
+        if getattr(prof, "bootloader_elf", None):
+            _add("MULTI_MOUNT_ELF_{}".format(idx), prof.resolve_path(repo_root, prof.bootloader_elf))
+        for s_idx, (_slot_name, img_rel) in enumerate(sorted((getattr(prof, "images", None) or {}).items())):
+            if img_rel:
+                _add("MULTI_MOUNT_IMG_{}_{}".format(idx, s_idx), prof.resolve_path(repo_root, img_rel))
+        for e_idx, extra_p in enumerate(getattr(prof, "extra_peripherals", None) or ()):
+            _add("MULTI_MOUNT_PERIPH_{}_{}".format(idx, e_idx), prof.resolve_path(repo_root, extra_p))
+        if getattr(prof, "setup_script", None):
+            _add("MULTI_MOUNT_SETUP_{}".format(idx), prof.resolve_path(repo_root, prof.setup_script))
+    for idx, out_p in enumerate(output_paths):
+        _add("MULTI_MOUNT_OUT_{}".format(idx), out_p.parent)
+    return mounts
+
+
+def _combine_multi_profile_exit_codes(codes: Sequence[int]) -> int:
+    """Return the highest-severity exit code across multiple audited profiles."""
+    for rc in codes:
+        if rc >= 128:
+            return int(rc)
+    if EXIT_USAGE_OR_PROFILE_ERROR in codes:
+        return EXIT_USAGE_OR_PROFILE_ERROR
+    if EXIT_INFRA_FAILURE in codes:
+        return EXIT_INFRA_FAILURE
+    if EXIT_ASSERTION_FAILURE in codes:
+        return EXIT_ASSERTION_FAILURE
+    for rc in codes:
+        if rc != 0:
+            return int(rc)
+    return 0
+
+
+def _run_multi_profile_audit(
+    args: argparse.Namespace,
+    *,
+    session_holder: Optional[Dict[str, Any]] = None,
+) -> int:
+    """Audit multiple profiles sequentially while reusing one PersistentAuditSession."""
+    repo_root = Path(args.repo_root) if args.repo_root else REPO_ROOT
+    strict_root = Path(args.repo_root) if args.repo_root else None
+    load_kwargs: Dict[str, Any] = {
+        "strict": args.strict_profile,
+        "strict_root": strict_root,
+        "repo_root": repo_root,
+    }
+    if args.allow_unknown_keys:
+        load_kwargs["allow_unknown_keys"] = True
+
+    loaded_profiles: List[Tuple[str, ProfileConfig]] = []
+    for raw_profile in args.profiles:
+        try:
+            with format_profile_warnings_as_lines():
+                prof = load_profile(raw_profile, **load_kwargs)
+        except (ProfileError, FileNotFoundError) as exc:
+            print("PROFILE ERROR: {}".format(exc), file=sys.stderr)
+            if getattr(args, "debug", False):
+                import traceback
+                traceback.print_exc(file=sys.stderr)
+            return EXIT_USAGE_OR_PROFILE_ERROR
+        loaded_profiles.append((raw_profile, prof))
+
+    output_paths: List[Path] = []
+    if args.outputs:
+        output_paths = [Path(o) for o in args.outputs]
+    else:
+        assert args.output_dir is not None
+        out_dir = Path(args.output_dir).expanduser()
+        seen_names = set()
+        for raw_profile, prof in loaded_profiles:
+            if prof.name in seen_names:
+                print(
+                    "PROFILE ERROR: --output-dir cannot write duplicate profile name {!r} "
+                    "({}): pass explicit --output paths instead".format(
+                        prof.name, raw_profile
+                    ),
+                    file=sys.stderr,
+                )
+                return EXIT_USAGE_OR_PROFILE_ERROR
+            seen_names.add(prof.name)
+            output_paths.append(out_dir / "{}.json".format(prof.name))
+
+    periph_cache_env_was_set = "TARDIGRADE_PERIPHERAL_CACHE_DIR" in os.environ
+    previous_periph_cache_env = os.environ.get("TARDIGRADE_PERIPHERAL_CACHE_DIR")
+    if getattr(args, "peripheral_cache_dir", None) is not None:
+        os.environ["TARDIGRADE_PERIPHERAL_CACHE_DIR"] = str(
+            Path(args.peripheral_cache_dir).expanduser().resolve()
+        )
+
+    pgid_registry_owned = False
+    pgid_registry_dir: Optional[Path] = None
+    if not os.environ.get(PGID_REGISTRY_ENV, "").strip():
+        pgid_registry_dir = Path(tempfile.mkdtemp(prefix="tardigrade_pgids_"))
+        os.environ[PGID_REGISTRY_ENV] = str(pgid_registry_dir)
+        pgid_registry_owned = True
+    else:
+        pgid_registry_dir = Path(os.environ[PGID_REGISTRY_ENV])
+
+    session_temp_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
+    if args.keep_run_artifacts:
+        runs_dir = _retained_audit_runs_dir(args.results_dir, repo_root)
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        session_work_dir = (
+            runs_dir / "multi_session_{}_{}".format(stamp, os.getpid())
+        ).resolve()
+        session_work_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        session_temp_ctx = tempfile.TemporaryDirectory(prefix="ota_audit_multi_session_")
+        session_work_dir = Path(session_temp_ctx.name).resolve()
+
+    holder: Dict[str, Any] = session_holder if session_holder is not None else {}
+    holder.setdefault("session", None)
+    holder["work_dir"] = session_work_dir
+    holder["mount_vars"] = _collect_multi_profile_mount_vars(
+        [p for _, p in loaded_profiles], output_paths, repo_root
+    )
+    holder.setdefault("session_starts", 0)
+    holder.setdefault("platform_reloads", 0)
+    holder.setdefault("reconfigure_count", 0)
+
+    exit_codes: List[int] = []
+    total = len(loaded_profiles)
+    try:
+        for idx, ((raw_profile, prof), out_path) in enumerate(
+            zip(loaded_profiles, output_paths), start=1
+        ):
+            print(
+                "[audit {}/{}] Auditing profile '{}' -> {}".format(
+                    idx, total, prof.name, out_path
+                ),
+                file=sys.stderr,
+            )
+            per_args = copy.copy(args)
+            per_args.profile = raw_profile
+            per_args.profiles = [raw_profile]
+            per_args.output = str(out_path)
+            per_args.outputs = [str(out_path)]
+            per_args.output_dir = None
+            if getattr(prof, "initial_states", None):
+                search_profiles = prof.component_profiles() or [prof]
+                per_state_reports = any(
+                    p.fault_sweep.phase2_fault.state_search.enabled
+                    for p in search_profiles
+                )
+                rc = _run_initial_state_matrix(per_args, prof, per_state_reports)
+            else:
+                rc = _main_single(
+                    per_args,
+                    preloaded_profile=prof,
+                    shared_session_holder=holder,
+                )
+            exit_codes.append(int(rc))
+            if rc >= 128:
+                return int(rc)
+        return _combine_multi_profile_exit_codes(exit_codes)
+    finally:
+        active = holder.get("session")
+        if active is not None:
+            try:
+                active.close()
+            except Exception:
+                pass
+            holder["session"] = None
+        terminate_registered_process_groups(pgid_registry_dir, grace_s=1.0)
+        if pgid_registry_owned and pgid_registry_dir is not None:
+            os.environ.pop(PGID_REGISTRY_ENV, None)
+            shutil.rmtree(pgid_registry_dir, ignore_errors=True)
+        if session_temp_ctx is not None:
+            try:
+                session_temp_ctx.cleanup()
+            except OSError:
+                pass
+        if getattr(args, "peripheral_cache_dir", None) is not None:
+            if periph_cache_env_was_set:
+                os.environ["TARDIGRADE_PERIPHERAL_CACHE_DIR"] = str(
+                    previous_periph_cache_env
+                )
+            else:
+                os.environ.pop("TARDIGRADE_PERIPHERAL_CACHE_DIR", None)
+
+
 def main() -> int:
     args = parse_args()
+    if len(getattr(args, "profiles", ())) > 1:
+        return _run_multi_profile_audit(args)
     if args.initial_state or args.resume_state_search:
+        if args.output is None and args.output_dir is not None:
+            repo_root = Path(args.repo_root) if args.repo_root else REPO_ROOT
+            strict_root = Path(args.repo_root) if args.repo_root else None
+            load_kwargs_tmp: Dict[str, Any] = {
+                "strict": args.strict_profile,
+                "strict_root": strict_root,
+                "repo_root": repo_root,
+            }
+            if args.allow_unknown_keys:
+                load_kwargs_tmp["allow_unknown_keys"] = True
+            try:
+                with format_profile_warnings_as_lines():
+                    prof_tmp = load_profile(args.profile, **load_kwargs_tmp)
+            except (ProfileError, FileNotFoundError) as exc:
+                print("PROFILE ERROR: {}".format(exc), file=sys.stderr)
+                return EXIT_USAGE_OR_PROFILE_ERROR
+            args.output = str(
+                (Path(args.output_dir).expanduser() / "{}.json".format(prof_tmp.name)).resolve()
+            )
+            args.outputs = [args.output]
         return _main_single(args)
     repo_root = Path(args.repo_root) if args.repo_root else REPO_ROOT
     strict_root = Path(args.repo_root) if args.repo_root else None
@@ -7437,6 +7791,11 @@ def main() -> int:
         return EXIT_USAGE_OR_PROFILE_ERROR
     except Exception:
         return _main_single(args)
+    if args.output is None and args.output_dir is not None:
+        args.output = str(
+            (Path(args.output_dir).expanduser() / "{}.json".format(profile.name)).resolve()
+        )
+        args.outputs = [args.output]
     if not getattr(profile, "initial_states", None):
         return _main_single(args, preloaded_profile=profile)
     search_profiles = profile.component_profiles() or [profile]
