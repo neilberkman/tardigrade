@@ -13,6 +13,14 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- Shared cross-process C# peripheral assembly cache and multi-profile session
+  reuse (`--peripheral-cache-dir`, `TARDIGRADE_PERIPHERAL_CACHE_DIR`,
+  `--output-dir`, and repeatable `--profile` / `--output` on
+  `tardigrade audit` and `scripts/audit_bootloader.py`). Compiled peripheral
+  assemblies now default to `$XDG_CACHE_HOME/tardigrade/peripherals` (or
+  `~/.cache/tardigrade/peripherals`), and multi-profile audits reuse a single
+  persistent Renode session across profiles while reloading the platform only
+  when it differs.
 - Top-level `emulation.advance_immediately` profile option (boolean, default
   `true`) and report provenance (`emulation.advance_immediately`), running
   `emulation SetGlobalAdvanceImmediately true` for execute-mode sessions

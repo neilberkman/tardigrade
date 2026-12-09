@@ -13,8 +13,23 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 # (tardigrade/cli.py) and `scripts/audit_bootloader.py` so `--help` and the
 # forwarded-options epilog can never drift apart.
 SHARED_AUDIT_OPTION_HELP: Dict[str, str] = {
-    "--profile": "Path to a YAML bootloader profile.",
-    "--output": "Output JSON report path.",
+    "--profile": (
+        "Path to a YAML bootloader profile (repeatable to audit multiple profiles "
+        "in one emulator session)."
+    ),
+    "--output": (
+        "Output JSON report path (repeatable to pair 1:1 with multiple --profile "
+        "flags; mutually exclusive with --output-dir)."
+    ),
+    "--output-dir": (
+        "Directory for per-profile JSON reports (<output-dir>/<profile.name>.json; "
+        "mutually exclusive with --output)."
+    ),
+    "--peripheral-cache-dir": (
+        "Shared directory for compiled C# peripheral assemblies reused across audits "
+        "(default: $TARDIGRADE_PERIPHERAL_CACHE_DIR, $XDG_CACHE_HOME/tardigrade/peripherals, "
+        "or ~/.cache/tardigrade/peripherals)."
+    ),
     "--repo-root": (
         "Override the target project root used for relative paths inside the profile "
         "(useful when running via symlinks or outside a checkout)."
@@ -248,6 +263,7 @@ CANONICAL_OPTION_ROLES: Dict[str, str] = {
     "--junit": "output_path",
     "--output": "output_path",
     "--output-dir": "output_path",
+    "--peripheral-cache-dir": "output_path",
     "--results-dir": "output_path",
     "--sarif": "output_path",
     "--state-dir": "output_path",

@@ -38411,6 +38411,68 @@ def _cleanup_after_audit_session_command(cmd):
         pass
 
 
+def _cleanup_before_reconfigure(same_platform):
+    """Detach hooks and reset flash/NVM state before switching profiles in-session."""
+    _cleanup_after_audit_session_command('reconfigure')
+    try:
+        stimulus.clear()
+    except Exception:
+        pass
+    try:
+        disarm_vtor_watchpoint()
+    except Exception:
+        pass
+    if same_platform:
+        try:
+            monitor.Parse('machine Pause')
+        except Exception:
+            pass
+        try:
+            b = backend
+            if b['kind'] == 'mram':
+                _clear_mram_uncorrectable_words()
+                mram_size = int(b['data'].Size)
+                import System
+                erase_fill = int(b['data'].EraseFill)
+                erased = System.Array.CreateInstance(System.Byte, mram_size)
+                if erase_fill != 0:
+                    for i in range(mram_size):
+                        erased[i] = erase_fill
+                b['data'].WriteBytes(0, erased, 0, mram_size)
+            elif b['kind'] == 'fast':
+                _clear_mram_uncorrectable_words()
+                flash_size = int(b['data'].FlashSize)
+                page_size = int(b['data'].PageSize)
+                flash_ref = b['data'].Flash
+                import System
+                erase_page = System.Array.CreateInstance(System.Byte, page_size)
+                for i in range(page_size):
+                    erase_page[i] = 0xFF
+                for offset in range(0, flash_size, page_size):
+                    remaining = min(page_size, flash_size - offset)
+                    if remaining == page_size:
+                        flash_ref.WriteBytes(offset, erase_page)
+                    else:
+                        partial = System.Array.CreateInstance(System.Byte, remaining)
+                        for i in range(remaining):
+                            partial[i] = 0xFF
+                        flash_ref.WriteBytes(offset, partial)
+            else:
+                nvm_size = int(b['data'].Nvm.Size)
+                sector = 4096
+                erase_raw = getattr(b['data'].Nvm, 'EraseSectorRaw', None)
+                for offset in range(0, nvm_size, sector):
+                    chunk = min(sector, nvm_size - offset)
+                    if erase_raw is not None:
+                        erase_raw(offset, chunk)
+                    else:
+                        b['data'].Nvm.EraseSector(offset, chunk)
+            if hasattr(b['data'], 'Reset'):
+                b['data'].Reset()
+        except Exception:
+            pass
+
+
 def _run_persistent_audit_session(session_dir):
     global _session_emulator_start_and_load_s
     import traceback as _session_tb
@@ -38419,16 +38481,54 @@ def _run_persistent_audit_session(session_dir):
     # Start clean (hash bypass disabled) so calibration/control never see
     # pre-patched images cached at startup.
     _set_session_hash_bypass(False)
-    remaining_startup_s = float(_session_emulator_start_and_load_s)
-    ready_path = os.path.join(session_dir, 'ready.json')
-    _write_state_search_json(ready_path, {
-        'ok': True,
-        'startup_s': round(remaining_startup_s, 6),
-    })
+    _session_state = globals().get('_tardigrade_session_state')
+    if not isinstance(_session_state, dict):
+        _session_state = {
+            'seq': 0,
+            'ready_written': False,
+            'platform_repl': get_optional_var('platform_repl', '').strip(),
+            'watchdog_frequency': get_optional_var('watchdog_frequency', '').strip(),
+            'machine_properties_b64': get_optional_var('machine_properties_b64', '').strip(),
+            'setup_once_per_machine': get_optional_var('setup_once_per_machine', 'false').strip().lower() in ('1', 'true', 'yes'),
+            'init_result_file': result_file,
+            'pending_reconfigure': None,
+            'pending_reconfigure_ack': None,
+        }
 
-    seq = 0
+    _reconf_ack = _session_state.get('pending_reconfigure_ack')
+    if isinstance(_reconf_ack, dict):
+        _session_state['pending_reconfigure_ack'] = None
+        _reconf_elapsed = round(
+            max(0.0, _time.time() - float(_reconf_ack.get('reconfigure_t0', _time.time()))),
+            6,
+        )
+        remaining_startup_s = float(_reconf_elapsed)
+        _write_state_search_json(_reconf_ack['resp_path'], {
+            'ok': True,
+            'seq': int(_reconf_ack.get('seq', 0)),
+            'cmd': 'reconfigure',
+            'platform_reloaded': bool(_reconf_ack.get('platform_reloaded', False)),
+            'reconfigure_s': _reconf_elapsed,
+        })
+        if _reconf_ack.get('req_path'):
+            try:
+                os.unlink(_reconf_ack['req_path'])
+            except Exception:
+                pass
+    else:
+        remaining_startup_s = float(_session_emulator_start_and_load_s)
+        if not _session_state.get('ready_written'):
+            ready_path = os.path.join(session_dir, 'ready.json')
+            _write_state_search_json(ready_path, {
+                'ok': True,
+                'startup_s': round(remaining_startup_s, 6),
+            })
+            _session_state['ready_written'] = True
+
+    seq = int(_session_state.get('seq', 0))
     while True:
         seq += 1
+        _session_state['seq'] = seq
         req_path = os.path.join(session_dir, 'req_{}.json'.format(seq))
         resp_path = os.path.join(session_dir, 'resp_{}.json'.format(seq))
         while not os.path.isfile(req_path):
@@ -38437,12 +38537,41 @@ def _run_persistent_audit_session(session_dir):
             req = json.load(_rf)
         cmd = str(req.get('cmd') or '')
         if cmd == 'shutdown':
+            _init_rf = str(_session_state.get('init_result_file') or result_file or '').strip()
+            if _init_rf and not os.path.isfile(_init_rf):
+                try:
+                    _write_state_search_json(_init_rf, {'status': 'session_shutdown'})
+                except Exception:
+                    pass
             _write_state_search_json(resp_path, {'ok': True, 'seq': seq})
             try:
                 os.unlink(req_path)
             except Exception:
                 pass
             break
+        if cmd == 'reconfigure':
+            _new_repl = str(req.get('platform_repl') or '').strip()
+            _new_wdt = str(req.get('watchdog_frequency') or '').strip()
+            _new_mprops = str(req.get('machine_properties_b64') or '').strip()
+            _new_setup_once = bool(req.get('setup_once_per_machine', False))
+            _prev_setup_once = bool(_session_state.get('setup_once_per_machine', False))
+            _force_reload = bool(req.get('force_platform_reload', False))
+            _same_platform = (
+                not _force_reload
+                and _new_repl == str(_session_state.get('platform_repl') or '').strip()
+                and _new_wdt == str(_session_state.get('watchdog_frequency') or '').strip()
+                and _new_mprops == str(_session_state.get('machine_properties_b64') or '').strip()
+                and not _prev_setup_once
+                and not _new_setup_once
+            )
+            _cleanup_before_reconfigure(_same_platform)
+            _session_state['pending_reconfigure'] = {
+                'req': req,
+                'resp_path': resp_path,
+                'req_path': req_path,
+                'seq': seq,
+            }
+            return
         _session_emulator_start_and_load_s = remaining_startup_s
         remaining_startup_s = 0.0
         try:

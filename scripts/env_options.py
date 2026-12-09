@@ -163,8 +163,18 @@ ENV_OPTIONS: Tuple[EnvOption, ...] = (
         name="TARDIGRADE_DISABLE_PERIPHERAL_CACHE",
         value_type="bool",
         default="false",
-        effect="Disable per-run compiled C# peripheral assembly caching.",
+        effect="Disable compiled C# peripheral assembly caching.",
         commands=("audit",),
+    ),
+    EnvOption(
+        name="TARDIGRADE_PERIPHERAL_CACHE_DIR",
+        value_type="path",
+        default="XDG_CACHE_HOME/tardigrade/peripherals (or ~/.cache/tardigrade/peripherals)",
+        effect=(
+            "Shared directory for compiled C# peripheral assemblies reused across "
+            "audit processes (overridden by --peripheral-cache-dir)."
+        ),
+        commands=("audit", "debug", "export-repro", "self-test"),
     ),
     EnvOption(
         name="TARDIGRADE_DISABLE_PERIPHERAL_BATCH_COMPILE",
@@ -212,7 +222,10 @@ ENV_OPTIONS: Tuple[EnvOption, ...] = (
         name="XDG_CACHE_HOME",
         value_type="path",
         default="~/.cache",
-        effect="Base directory for per-user caches (including DWARF line-index caches).",
+        effect=(
+            "Base directory for per-user caches (including DWARF line-index and "
+            "compiled C# peripheral assembly caches)."
+        ),
         commands=("audit", "report", "debug", "export-repro"),
     ),
     EnvOption(

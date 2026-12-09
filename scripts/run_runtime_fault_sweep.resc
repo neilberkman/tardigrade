@@ -197,18 +197,251 @@ $flash_wear_b64?=""
 $host_launch_epoch_s?=""
 
 python """
-import os as _os
-_repo_root = str(monitor.GetVariable('repo_root')).strip()
-_sweep_py = _os.path.join(_repo_root, 'scripts', 'run_runtime_fault_sweep.py')
-_sweep_globals = globals()
-_sweep_globals['__file__'] = _sweep_py
-_sweep_globals.setdefault('__name__', '__main__')
-try:
-    execfile
-except NameError:
-    with open(_sweep_py, 'rb') as _f:
-        _sweep_src = _f.read()
-    exec(compile(_sweep_src, _sweep_py, 'exec'), _sweep_globals, _sweep_globals)
-else:
-    execfile(_sweep_py, _sweep_globals)
+import json as _tg_json
+import os as _tg_os
+import time as _tg_time
+import traceback as _tg_traceback
+
+
+def _tg_read_mvar(name, default=''):
+    try:
+        val = monitor.GetVariable(name)
+        if val is None:
+            return default
+        return str(val).strip()
+    except Exception:
+        return default
+
+
+def _tg_write_json_atomic(path, payload):
+    tmp = str(path) + '.tmp.' + str(_tg_os.getpid())
+    with open(tmp, 'w') as _f:
+        _f.write(_tg_json.dumps(payload, separators=(',', ':')))
+    if _tg_os.path.exists(path):
+        try:
+            _tg_os.unlink(path)
+        except Exception:
+            pass
+    _tg_os.rename(tmp, path)
+
+
+def _tg_exec_file(script_path, scope):
+    try:
+        execfile
+    except NameError:
+        with open(script_path, 'rb') as _f:
+            _src = _f.read()
+        exec(compile(_src, script_path, 'exec'), scope, scope)
+    else:
+        execfile(script_path, scope)
+
+
+_tg_repo_root = _tg_read_mvar('repo_root', '')
+_sweep_py = _tg_os.path.join(_tg_repo_root, 'scripts', 'run_runtime_fault_sweep.py')
+_tg_base_globals = {}
+for _tg_k, _tg_v in list(globals().items()):
+    if not _tg_k.startswith('_tg_') and _tg_k not in ('_sweep_py', '_sweep_globals'):
+        _tg_base_globals[_tg_k] = _tg_v
+
+_tg_observed_image_loads = set(globals().get('observed_image_loads', set()))
+_tg_loaded_peripherals = set()
+for _tg_p in _tg_read_mvar('peripheral_sources_csv', '').split(','):
+    _tg_p = _tg_p.strip()
+    if _tg_p:
+        _tg_loaded_peripherals.add(_tg_p)
+
+_tg_session_state = {
+    'seq': 0,
+    'ready_written': False,
+    'platform_repl': _tg_read_mvar('platform_repl', ''),
+    'watchdog_frequency': _tg_read_mvar('watchdog_frequency', ''),
+    'machine_properties_b64': _tg_read_mvar('machine_properties_b64', ''),
+    'setup_once_per_machine': _tg_read_mvar('setup_once_per_machine', 'false').lower() in ('1', 'true', 'yes'),
+    'bootloader_elf': _tg_read_mvar('bootloader_elf', ''),
+    'loaded_peripherals': _tg_loaded_peripherals,
+    'init_result_file': _tg_read_mvar('result_file', ''),
+    'pending_reconfigure': None,
+    'pending_reconfigure_ack': None,
+}
+
+while True:
+    _sweep_globals = dict(_tg_base_globals)
+    _sweep_globals['__file__'] = _sweep_py
+    _sweep_globals['__name__'] = '__main__'
+    _sweep_globals['observed_image_loads'] = _tg_observed_image_loads
+    try:
+        _sweep_globals['bus'] = monitor.Machine.SystemBus
+    except Exception:
+        pass
+    _sweep_globals['_tardigrade_session_state'] = _tg_session_state
+
+    try:
+        _tg_exec_file(_sweep_py, _sweep_globals)
+    except Exception as _tg_exc:
+        _tg_ack = _tg_session_state.get('pending_reconfigure_ack')
+        if isinstance(_tg_ack, dict) and _tg_ack.get('resp_path'):
+            _tg_session_state['pending_reconfigure_ack'] = None
+            try:
+                _tg_write_json_atomic(_tg_ack['resp_path'], {
+                    'ok': False,
+                    'seq': _tg_ack.get('seq', 0),
+                    'cmd': 'reconfigure',
+                    'error': str(_tg_exc),
+                    'traceback': _tg_traceback.format_exc(),
+                })
+            except Exception:
+                pass
+            if _tg_ack.get('req_path'):
+                try:
+                    _tg_os.unlink(_tg_ack['req_path'])
+                except Exception:
+                    pass
+            break
+        raise
+
+    _tg_pending = _tg_session_state.get('pending_reconfigure')
+    if not isinstance(_tg_pending, dict):
+        break
+    _tg_session_state['pending_reconfigure'] = None
+    _tg_req = _tg_pending.get('req') or {}
+    _tg_resp_path = _tg_pending.get('resp_path')
+    _tg_req_path = _tg_pending.get('req_path')
+    _tg_req_seq = int(_tg_pending.get('seq', 0))
+    _tg_reconf_t0 = _tg_time.time()
+
+    try:
+        _tg_req_sources = []
+        for _tg_raw_src in (_tg_req.get('peripheral_sources') or []):
+            _tg_src_text = str(_tg_raw_src).strip()
+            if _tg_src_text:
+                _tg_req_sources.append(_tg_src_text)
+        _tg_missing_sources = [
+            _tg_s for _tg_s in _tg_req_sources
+            if _tg_s not in _tg_session_state['loaded_peripherals']
+        ]
+        if _tg_missing_sources:
+            _tg_p_cache_dir = str(_tg_req.get('peripheral_cache_dir') or '').strip()
+            _tg_p_cache_en = 'true' if _tg_req.get('peripheral_cache_enabled', True) else 'false'
+            _tg_p_comp_opt = str(_tg_req.get('peripheral_compiler_options') or '').strip()
+            monitor.Parse('$peripheral_sources_csv={}'.format(_tg_json.dumps(','.join(_tg_missing_sources))))
+            monitor.Parse('$peripheral_cache_dir={}'.format(_tg_json.dumps(_tg_p_cache_dir)))
+            monitor.Parse('$peripheral_cache_enabled={}'.format(_tg_json.dumps(_tg_p_cache_en)))
+            monitor.Parse('$peripheral_compiler_options={}'.format(_tg_json.dumps(_tg_p_comp_opt)))
+            _tg_load_periph_py = _tg_os.path.join(_tg_repo_root, 'scripts', 'load_peripherals.py')
+            monitor.Parse('include {}'.format(_tg_json.dumps(_tg_load_periph_py)))
+            for _tg_s in _tg_missing_sources:
+                _tg_session_state['loaded_peripherals'].add(_tg_s)
+
+        _tg_new_repl = str(_tg_req.get('platform_repl') or '').strip()
+        _tg_new_wdt = str(_tg_req.get('watchdog_frequency') or '').strip()
+        _tg_new_mprops = str(_tg_req.get('machine_properties_b64') or '').strip()
+        _tg_new_setup_once = bool(_tg_req.get('setup_once_per_machine', False))
+        _tg_prev_setup_once = bool(_tg_session_state.get('setup_once_per_machine', False))
+        _tg_force_reload = bool(_tg_req.get('force_platform_reload', False))
+        _tg_need_reload = (
+            _tg_force_reload
+            or _tg_new_repl != _tg_session_state.get('platform_repl', '')
+            or _tg_new_wdt != _tg_session_state.get('watchdog_frequency', '')
+            or _tg_new_mprops != _tg_session_state.get('machine_properties_b64', '')
+            or _tg_prev_setup_once
+            or _tg_new_setup_once
+        )
+        if _tg_need_reload:
+            monitor.Parse('Clear')
+            monitor.Parse('mach create')
+            monitor.Parse('mach set 0')
+            monitor.Parse('machine LoadPlatformDescription @{}'.format(_tg_new_repl))
+            if _tg_new_wdt:
+                monitor.Parse('watchdogNs ClockFrequency {}'.format(_tg_new_wdt))
+            _tg_platform_reloaded = True
+        else:
+            try:
+                monitor.Parse('machine Pause')
+            except Exception:
+                pass
+            try:
+                _tg_cpu = monitor.Machine['sysbus.cpu']
+                _tg_cpu.IsHalted = True
+                if hasattr(_tg_cpu, 'RemoveAllHooks'):
+                    _tg_cpu.RemoveAllHooks()
+                if hasattr(_tg_cpu, 'ClearHookAtInterruptBegin'):
+                    _tg_cpu.ClearHookAtInterruptBegin()
+                if hasattr(_tg_cpu, 'SetHookAtBlockBegin'):
+                    _tg_cpu.SetHookAtBlockBegin(None)
+                if hasattr(_tg_cpu, 'SetHookAtMemoryAccess'):
+                    _tg_cpu.SetHookAtMemoryAccess(None)
+            except Exception:
+                pass
+            monitor.Parse('machine Reset')
+            for _tg_zero_name in ('sysbus.sram', 'sysbus.boot', 'sysbus.boot_alias', 'sysbus.flash_boot_alias'):
+                if _tg_zero_name != 'sysbus.sram' and str(_tg_req.get('bootloader_elf') or '').strip() == _tg_session_state.get('bootloader_elf', ''):
+                    continue
+                try:
+                    _tg_mem = monitor.Machine[_tg_zero_name]
+                    if _tg_mem is not None and hasattr(_tg_mem, 'ZeroAll'):
+                        _tg_mem.ZeroAll()
+                except Exception:
+                    pass
+            _tg_platform_reloaded = False
+
+        _tg_monitor_vars = _tg_req.get('monitor_vars') or {}
+        for _tg_mv_k, _tg_mv_v in _tg_monitor_vars.items():
+            _tg_sv = '' if _tg_mv_v is None else str(_tg_mv_v)
+            monitor.Parse('${}={}'.format(_tg_mv_k, _tg_json.dumps(_tg_sv)))
+
+        _tg_eval_mode = str(_tg_monitor_vars.get('evaluation_mode') or 'execute').strip().lower()
+        _tg_adv_imm = str(_tg_monitor_vars.get('emulation_advance_immediately') or 'true').strip().lower()
+        _tg_adv_val = (
+            'true'
+            if (_tg_eval_mode == 'execute' and _tg_adv_imm not in ('0', 'false', 'no', 'off'))
+            else 'false'
+        )
+        try:
+            monitor.Parse('emulation SetGlobalAdvanceImmediately {}'.format(_tg_adv_val))
+        except Exception:
+            pass
+
+        _tg_bus = monitor.Machine.SystemBus
+        _tg_observed_image_loads = set()
+        for _tg_slot_item in (_tg_req.get('slot_images') or []):
+            if len(_tg_slot_item) == 3:
+                _tg_s_name, _tg_s_path, _tg_s_addr = _tg_slot_item
+                if _tg_s_path and _tg_s_addr is not None:
+                    _tg_bus.LoadBinary(str(_tg_s_path), int(_tg_s_addr))
+                    _tg_observed_image_loads.add((str(_tg_s_name), str(_tg_s_path), int(_tg_s_addr)))
+        _tg_new_bl_elf = str(_tg_req.get('bootloader_elf') or '').strip()
+        if _tg_new_bl_elf:
+            _tg_bus.LoadELF(_tg_new_bl_elf)
+            _tg_observed_image_loads.add(('bootloader', _tg_new_bl_elf, None))
+
+        _tg_session_state['platform_repl'] = _tg_new_repl
+        _tg_session_state['watchdog_frequency'] = _tg_new_wdt
+        _tg_session_state['machine_properties_b64'] = _tg_new_mprops
+        _tg_session_state['setup_once_per_machine'] = _tg_new_setup_once
+        _tg_session_state['bootloader_elf'] = _tg_new_bl_elf
+        _tg_session_state['pending_reconfigure_ack'] = {
+            'resp_path': _tg_resp_path,
+            'req_path': _tg_req_path,
+            'seq': _tg_req_seq,
+            'platform_reloaded': _tg_platform_reloaded,
+            'reconfigure_t0': _tg_reconf_t0,
+        }
+    except Exception as _tg_reconf_exc:
+        if _tg_resp_path:
+            try:
+                _tg_write_json_atomic(_tg_resp_path, {
+                    'ok': False,
+                    'seq': _tg_req_seq,
+                    'cmd': 'reconfigure',
+                    'error': str(_tg_reconf_exc),
+                    'traceback': _tg_traceback.format_exc(),
+                })
+            except Exception:
+                pass
+        if _tg_req_path:
+            try:
+                _tg_os.unlink(_tg_req_path)
+            except Exception:
+                pass
+        break
 """

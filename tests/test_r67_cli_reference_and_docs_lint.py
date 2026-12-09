@@ -144,7 +144,7 @@ def test_every_tardigrade_parser_has_help_no_abbrev_and_tardigrade_prog() -> Non
             names = ", ".join(action.option_strings) if action.option_strings else action.dest
             assert action.help and str(action.help).strip(), f"{label}: missing help on {names}"
 
-    # All 18 shadowed options between `tardigrade audit` and `audit_bootloader.py` must match verbatim.
+    # All shadowed options between `tardigrade audit` and `audit_bootloader.py` must match verbatim.
     top = tardigrade_cli.build_arg_parser(runner="renode-test")
     audit_sub = top._subparsers_map["audit"]  # type: ignore[attr-defined]
     ab_parser = audit_bootloader.build_arg_parser(prog="tardigrade audit")
@@ -161,7 +161,7 @@ def test_every_tardigrade_parser_has_help_no_abbrev_and_tardigrade_prog() -> Non
         if opt not in ("-h", "--help") and action.help is not argparse.SUPPRESS
     }
     shared = sorted(set(cli_opts) & set(ab_opts))
-    assert len(shared) == 18
+    assert shared == sorted(cli_option_specs.SHARED_AUDIT_OPTION_HELP)
     for opt in shared:
         assert cli_opts[opt] == ab_opts[opt], f"Shadowed option {opt} help drifted"
 
