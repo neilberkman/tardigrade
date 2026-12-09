@@ -6853,7 +6853,7 @@ Renode emulation clock settings.
 | `evaluation_mode` | string | platform-derived (`execute` or `state`) | always | Recovery evaluation mode: `execute` (re-boot target) or `state` (inspect vector/flash state). |
 | `sweep_strategy` | string | `heuristic` | always | Point selection strategy: `heuristic`, `exhaustive`, or `distinct_states`. |
 | `sweep_hash_bypass_symbols` | list<string> | `[]` | always | Optional verification symbols bypassed during calibration/sweep speedup. |
-| `progress_stall_timeout_s` | float (> 0) | none | always | Wall-clock stall timeout before aborting an unresponsive sweep. |
+| `progress_stall_timeout_s` | float (>= 0) | none | always | Emulated-time progress-stall timeout after writes settle (`0` disables); set above the longest silent computation of a correct recovery (such as image verification). |
 | `boot_cycles` | int (>= 1) | `1` | always | Number of consecutive post-fault boot cycles evaluated per point. |
 | `boot_cycle_hook` | string \| mapping | none | `boot_cycles >= 2` | Hook executed between consecutive boot cycles (or `{path\|script, mutates_state, skip_on_terminal_fault}`). |
 | `boot_cycle_hook_mutates_state` | bool | `true` | with `boot_cycle_hook` | Whether `boot_cycle_hook` may mutate persistent state. |
@@ -6910,8 +6910,8 @@ Renode emulation clock settings.
 | `driver_functions` | list<string> | `[]` | always | Driver function names stripped from call chains (merged with top-level `driver_functions`). |
 | `recovery_coverage` | mapping | disabled | `evaluation_mode: execute` | Recovery code-coverage tracking configuration. |
 | `marginal_operations` | mapping | disabled | `evaluation_mode: execute` | Marginal flash program/erase retention-corruption campaign settings. |
-| `fault_handler_early_stop` | bool \| string \| mapping | `off` | always | Stop recovery early when PC enters a terminal fault handler. |
-| `skip_followup_on_terminal_fault` | bool | `false` | always | Skip remaining boot cycles after a terminal fault handler stops execution. |
+| `fault_handler_early_stop` | bool \| string \| mapping | `off` | always | Stop recovery early at provable self-branching fault handlers (`true`/`self_branch`), any fault handler entry (`any`), or explicit targets (`{mode, symbols, addresses}`). |
+| `skip_followup_on_terminal_fault` | bool | `false` | always | Skip follow-up cycles after cycle 0 hits lockup, erased-vector lockup, unmapped fetch, fault-handler early stop, or a provable self-branch with zero writes and erases. |
 | `stimulus_early_stop` | bool \| string \| mapping | `off` | with `stimulus_frames` | Stop booting once stimulus exchanges complete (`off`, `immediate`, or `{mode, settle_s}`). |
 | `stimulus` | mapping | `{}` | always | Sweep-scoped stimulus completion requirements. |
 | `workers` | int \| `auto` \| mapping | none (CLI default) | always | Parallel worker count (`int`, `auto`, or sizing mapping). |
@@ -7304,7 +7304,7 @@ Renode emulation clock settings.
 
 | Key | Type | Default | Condition | Description |
 | --- | --- | --- | --- | --- |
-| `mode` | string | `off` | always | Early-stop mode (`off`, `self_branch`, `symbols`, `addresses`). |
+| `mode` | string | `off` | always | Early-stop mode (`off`, `self_branch`, `any`). |
 | `symbols` | list<string> | `[]` | always | Fault-handler symbol names that trigger early stop. |
 | `addresses` | list<int> | `[]` | always | Fault-handler PC addresses that trigger early stop. |
 

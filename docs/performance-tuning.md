@@ -1,12 +1,26 @@
 # Performance and speed tuning
 
 Tardigrade's default settings prioritize soundness and fail-closed evidence over
-raw wall-clock speed. Several major optimizations run automatically, and every
-opt-in acceleration knob either preserves byte-identical outcomes or verifies
-itself against unaccelerated cold runs and fails closed on any disagreement.
+raw wall-clock speed. Several optimizations run automatically, while opt-in
+knobs fall into two categories:
+
+- **Exact or self-verified knobs** — Parallel worker count (`--workers`,
+  `fault_sweep.workers`, `state_search.workers`), `state_search.read_set_reuse`
+  with cold-boot verification, native trace replay with live cross-checks,
+  persistent emulator sessions, cached flash restore,
+  `emulation.advance_immediately`, and range-scoped call-context capture.
+- **Knobs that trade fidelity or coverage for speed** —
+  `fault_sweep.sweep_hash_bypass_symbols` replaces cryptographic validation on
+  faulted runs; `fault_sweep.skip_followup_on_terminal_fault` drops follow-up
+  cycles after qualifying cycle-0 faults; `fault_sweep.fault_handler_early_stop:
+  any` stops fault handlers that might otherwise reset and recover;
+  `state_search.snapshot_start` cold-verifies only every `verify_every` boot
+  and retains unverified rows in between; and heuristic pruning /
+  `state_search` caps intentionally reduce the tested point set. None of these
+  trades is exhaustively cross-checked against unaccelerated cold runs.
 
 Use this guide to see what runs automatically, diagnose where your campaign
-spends time, and choose the right speedup knobs without weakening coverage.
+spends time, and choose the right speedup knobs for your verification goals.
 
 ---
 
@@ -97,7 +111,7 @@ Look at two blocks in `perf.json`:
 | High `cut_boot_s` across many `state_search` states | `state_search.workers` / `--workers N` and `state_search.read_set_reuse: true` | Concurrent workers scale linearly on multi-core hosts with byte-identical commit order. `read_set_reuse` skips boots whose read set is unchanged. |
 | High `cut_boot_s` spent inside SHA-256 / signature checks | `fault_sweep.sweep_hash_bypass_symbols` | Applies only to faulted runs (never calibration or control). Automatically disabled when `instruction_skip` is active. |
 | High `followup_boots_s` (`boot_cycles > 1`) | `fault_sweep.skip_followup_on_terminal_fault: true` and `snapshot_start.followup_cycles: true` | Only enable `skip_followup_on_terminal_fault` when cycle 1 cannot recover from a cycle-0 terminal fault. |
-| High `harness_and_stimulus_waits_s` | `fault_sweep.stimulus_early_stop`, `fault_sweep.fault_handler_early_stop: true`, `fault_sweep.setup_once_per_machine: true` | With `stimulus_early_stop: off`, a recovery boot stops at its first success signal even when frames are queued (so they may never be delivered). With `slice` or `immediate`, success stops wait for queued stimulus and stop once exchanges finish. |
+| High `harness_and_stimulus_waits_s` | `fault_sweep.stimulus_early_stop`, `fault_sweep.fault_handler_early_stop: true`, `fault_sweep.setup_once_per_machine: true` | With `stimulus_early_stop: off`, a recovery boot stops at its first success signal even when frames are queued; with `slice` or `immediate`, success stops wait for queued stimulus and stop once exchanges finish. `fault_handler_early_stop` stops at provable self-branching fault handlers (`true`/`self_branch`) or any handler entry (`mode: any`). |
 | Slow tail / hung fault points | `--point-budget-s`, `fault_sweep.phase2_wall_timeout_s`, `fault_sweep.progress_stall_timeout_s`, `fault_sweep.max_step_limit` | Bounds worst-case point runtime cleanly without killing the entire batch or losing earlier point results. |
 | Large state space exceeding single-runner budget | `state_search.address_ranges`, `state_search.first_cuts`, `state_search.order`, `--shard-count` / `--shard-index`, `state_search.corpus` | Narrow to mutable persistent regions, prioritize high-value cuts, or fan out shards across CI runners and merge with `tardigrade merge-state-search`. |
 | Many profiles in a self-test suite | `python3 scripts/self_test.py --jobs N` | Runs independent profiles concurrently while respecting manifest runtime estimates. |
@@ -469,12 +483,17 @@ How to read those fields:
 
 ```yaml
 fault_sweep:
-  fault_handler_early_stop: true
+  fault_handler_early_stop: true  # parses to mode: self_branch
 ```
 
-Immediately ends a boot slice when the CPU enters HardFault / MemManage /
-BusFault / UsageFault or locks up, instead of spinning until `run_duration` or
-`progress_stall_timeout_s`.
+Accepted `mode` values are `off` (default), `self_branch`, and `any`. `true`
+parses to `self_branch`, which installs an early-stop hook only when the vector
+table's fault handler is a provable branch-to-self (`b .` / `b.w .` or an
+unconditional branch loop). Stopping on arbitrary fault-handler entry (without
+proving a self-branch) requires `mode: any`, which can terminate handlers that
+would otherwise log or trigger a recovery reset. Optional `symbols` and
+`addresses` keys (in mapping form `{mode, symbols, addresses}`) add explicit
+stop targets; they are mapping keys, not `mode` values.
 
 ### `stimulus_early_stop`
 
@@ -511,9 +530,13 @@ fault_sweep:
 
 ### `skip_followup_on_terminal_fault`
 
-For multi-cycle campaigns (`boot_cycles > 1`), skip remaining follow-up cycles
-whenever a cycle already hit a terminal fault (`hard_fault`, `bus_fault`,
-`lockup`, `timeout`, `no_boot`):
+For multi-cycle campaigns (`boot_cycles > 1`), checked once after cycle 0: skips
+remaining follow-up cycles only when cycle 0 wrote and erased nothing (0 writes
+and 0 erases), any configured `boot_cycle_hook` has
+`boot_cycle_hook_skip_on_terminal_fault: true`, and cycle 0 ended by CPU lockup,
+erased-vector lockup, unmapped fetch, `fault_handler_early_stop`, or a provable
+terminal self-branch. Plain `hard_fault`, `bus_fault`, `timeout`, and `no_boot`
+outcomes — and any cycle 0 that modified NVM — always run every follow-up cycle:
 
 ```yaml
 fault_sweep:

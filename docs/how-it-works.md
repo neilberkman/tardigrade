@@ -219,7 +219,7 @@ In `execute` mode, Phase 2 performs a full CPU recovery boot from faulted NVM:
 - **VTOR polling** detects which slot the bootloader jumped to.
 - **5ms confirmation window + CFSR HardFault check** verifies boot stability.
 - **Sticky fault signal** (`FaultEverFired`) survives subsequent writes and resets.
-- **Write stabilization early-exit** reduces per-point runtime when writes settle.
+- **Progress-stall early-exit (`progress_stall_timeout_s`)**: once a boot has written, only writes, erases, and success capture count as progress; after `progress_stall_timeout_s` of emulated time without progress, the boot ends `no_progress_stall`, which is classified as `no_boot`. Set `progress_stall_timeout_s` above the longest silent computation of a correct recovery, such as image verification.
 - **No-boot introspection** emits partition post-mortem dumps and per-operation PC traces for `no_boot` outcomes.
 - **Recovery code coverage and search ordering** (`fault_sweep.recovery_coverage`) optionally records which bootloader basic blocks, functions, and DWARF source lines execute during the clean control boot and each recovery boot, and can drive `state_search.order: coverage_guided` expansion and `max_boots_without_new_coverage` plateau stopping (see [Recovery-state search](writing-profiles.md#recovery-state-search) and [Recovery coverage](writing-profiles.md#recovery-coverage)).
 
