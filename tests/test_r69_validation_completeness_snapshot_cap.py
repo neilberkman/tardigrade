@@ -437,3 +437,33 @@ def test_item426_snapshot_start_eleventh_boot_mismatch_fails_verdict_and_gate() 
     )
     assert agg["status"] == "INCONCLUSIVE"
     assert any("snapshot_start.verifications_failed" in r for r in agg["inconclusive_reasons"])
+
+
+# ---------------------------------------------------------------------------
+# Item 427: max_writes_cap truncation recorded in summary, warnings, verdict
+# ---------------------------------------------------------------------------
+
+
+def test_item427_writes_cap_truncation_recorded_in_verdict_and_has_warnings() -> None:
+    base_summary = {
+        "total_fault_points": 3,
+        "bricks": 0,
+        "issue_points": 0,
+        "timeout_points": 0,
+        "resilient_rollbacks": 0,
+    }
+    # Under the cap (no writes_cap recorded): unchanged.
+    v_clean = compute_verdict(base_summary, ExpectConfig(should_find_issues=False))
+    assert v_clean == "PASS"
+    assert verdict_summary_fields(v_clean, sweep_summary=base_summary)["has_warnings"] is False
+
+    # Truncated by max_writes_cap: records writes_cap, has_warnings=True, verdict suffix.
+    capped_summary = dict(base_summary)
+    capped_summary["writes_cap"] = {"calibrated": 28672, "cap": 1000}
+    v_capped = compute_verdict(capped_summary, ExpectConfig(should_find_issues=False))
+    assert v_capped == "PASS (WARNING: writes 1000..28671 not cut: max_writes_cap)"
+    fields = verdict_summary_fields(v_capped, sweep_summary=capped_summary)
+    assert fields["verdict_status"] == "pass"
+    assert fields["has_warnings"] is True
+    # Even if verdict text had no WARNING substring, sweep_summary.writes_cap still sets has_warnings.
+    assert verdict_summary_fields("PASS", sweep_summary=capped_summary)["has_warnings"] is True

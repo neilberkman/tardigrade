@@ -1621,6 +1621,33 @@
           "x-stability": "diagnostic",
           "minimum": 0
         },
+        "writes_cap": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Recorded when fault_sweep.max_writes_cap truncated calibrated writes ({calibrated, cap}).",
+          "x-stability": "diagnostic",
+          "additionalProperties": false,
+          "properties": {
+            "calibrated": {
+              "type": "integer",
+              "description": "Calibrated write count before applying max_writes_cap.",
+              "x-stability": "diagnostic",
+              "minimum": 0
+            },
+            "cap": {
+              "type": "integer",
+              "description": "Applied fault_sweep.max_writes_cap limit.",
+              "x-stability": "diagnostic",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "calibrated",
+            "cap"
+          ]
+        },
         "trace_replay_cross_check": {
           "type": [
             "object",

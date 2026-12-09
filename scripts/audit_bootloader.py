@@ -5318,11 +5318,16 @@ def _main_single(
             int(cal.total_writes) if cal is not None else int(max_writes)
         )
         cap = profile.fault_sweep.max_writes_cap
+        writes_cap_truncation = None
         if max_writes > cap:
             print(
                 "Capping max_writes from {} to {}".format(max_writes, cap),
                 file=sys.stderr,
             )
+            writes_cap_truncation = {
+                "calibrated": int(max_writes),
+                "cap": int(cap),
+            }
             max_writes = cap
 
         fault_start = args.fault_start
@@ -6015,6 +6020,8 @@ def _main_single(
             trace_replay_cross_check_plan=trace_replay_cross_check_plan,
         )
         sweep_summary["wall_time_s"] = round(sweep_wall_s, 3)
+        if writes_cap_truncation is not None:
+            sweep_summary["writes_cap"] = dict(writes_cap_truncation)
         if getattr(profile, "dropped_fault_types", None):
             from fault_types import _fault_type_label
 

@@ -60,6 +60,9 @@ def verdict_summary_fields(
         rf = sweep_summary.get("read_fault")
         if isinstance(rf, dict) and rf.get("warning"):
             has_warnings = True
+        wc = sweep_summary.get("writes_cap")
+        if isinstance(wc, dict) and int(wc.get("calibrated", 0) or 0) > int(wc.get("cap", 0) or 0):
+            has_warnings = True
         for key in (
             "infrastructure_error_points",
             "control_infrastructure_error_points",

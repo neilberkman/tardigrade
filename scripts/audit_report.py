@@ -4729,6 +4729,14 @@ def compute_verdict(
             out += " (WARNING: dropped unsupported fault type(s): {})".format(
                 dropped_desc
             )
+        writes_cap = sweep_summary.get("writes_cap")
+        if isinstance(writes_cap, dict):
+            wc_cal = int(writes_cap.get("calibrated", 0) or 0)
+            wc_cap = int(writes_cap.get("cap", 0) or 0)
+            if wc_cal > wc_cap:
+                out += " (WARNING: writes {}..{} not cut: max_writes_cap)".format(
+                    wc_cap, wc_cal - 1
+                )
         return out
 
     verdict = "PASS"
