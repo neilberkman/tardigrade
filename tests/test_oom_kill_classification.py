@@ -47,9 +47,11 @@ def _write_killable_fake_renode(
     *,
     cgroup_dir: Path,
     increment_oom_kill: bool,
+    peer_ready_marker: Path | None = None,
 ) -> Path:
     """Create a fake renode-test where worker 1 (or batch child) dies via real SIGKILL."""
     inc_flag = "True" if increment_oom_kill else "False"
+    peer_marker_str = str(peer_ready_marker) if peer_ready_marker is not None else ""
     code = f"""#!{sys.executable}
 import hashlib
 import json
@@ -61,6 +63,7 @@ from pathlib import Path
 
 CGROUP_DIR = Path({str(cgroup_dir)!r})
 INCREMENT_OOM = {inc_flag}
+PEER_READY_MARKER = Path({peer_marker_str!r}) if {bool(peer_marker_str)!r} else None
 
 
 def parse_robot_vars(argv):
@@ -164,6 +167,8 @@ def run_rs_worker_loop(ipc_dir: Path, *, die_on_boot: bool):
         }}),
         encoding="utf-8",
     )
+    if die_on_boot and PEER_READY_MARKER is not None:
+        PEER_READY_MARKER.write_text("ready", encoding="utf-8")
     seq = 0
     while True:
         seq += 1
@@ -179,7 +184,13 @@ def run_rs_worker_loop(ipc_dir: Path, *, die_on_boot: bool):
         if cmd == "boot":
             if die_on_boot:
                 simulate_sigkill()
-            time.sleep(0.05)
+            if PEER_READY_MARKER is not None:
+                wait_deadline = time.monotonic() + 5.0
+                while not PEER_READY_MARKER.is_file() and time.monotonic() < wait_deadline:
+                    time.sleep(0.01)
+                time.sleep(0.08)
+            else:
+                time.sleep(0.05)
             resp_path.write_text(
                 json.dumps({{
                     "ok": True,
@@ -321,6 +332,7 @@ def test_state_search_worker_oom_kill_vs_plain_sigkill_end_to_end(
         tmp_path / "fake-renode-oom",
         cgroup_dir=cg_oom,
         increment_oom_kill=True,
+        peer_ready_marker=tmp_path / "peer_ready_oom.flag",
     )
     report_oom_path = tmp_path / "report_oom.json"
     monkeypatch.setattr(
@@ -374,6 +386,7 @@ def test_state_search_worker_oom_kill_vs_plain_sigkill_end_to_end(
         tmp_path / "fake-renode-plain-sigkill",
         cgroup_dir=cg_plain,
         increment_oom_kill=False,
+        peer_ready_marker=tmp_path / "peer_ready_plain.flag",
     )
     report_plain_path = tmp_path / "report_plain.json"
     monkeypatch.setattr(
