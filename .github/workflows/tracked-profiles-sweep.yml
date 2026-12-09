@@ -26,8 +26,8 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     env:
-      RENODE_URL: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux.tar.gz
-      RENODE_SHA256: d47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe
+      RENODE_URL: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz
+      RENODE_SHA256: ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c
       PYTHONUNBUFFERED: "1"
 
     steps:
@@ -35,16 +35,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install .NET for Renode
-        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
-        with:
-          dotnet-version: '10.0.x'
-
       - name: Cache pinned Renode
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ~/.cache/tardigrade-ci/renode-${{ env.RENODE_SHA256 }}
-          key: renode-${{ runner.os }}-${{ env.RENODE_SHA256 }}
+          key: renode-portable-${{ runner.os }}-${{ env.RENODE_SHA256 }}
 
       - name: Install Renode
         run: |

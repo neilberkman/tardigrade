@@ -31,13 +31,13 @@ inputs:
     required: false
     default: 1252a8cafe9237de27a765376697230368eec21db44dc3f1edeb8d838dabd530
   renode-url:
-    description: Pinned Renode Linux archive URL
+    description: Pinned Renode Linux portable archive URL
     required: false
-    default: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux.tar.gz
+    default: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz
   renode-sha256:
-    description: SHA-256 for the pinned Renode Linux archive
+    description: SHA-256 for the pinned Renode Linux portable archive
     required: false
-    default: d47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe
+    default: ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c
 
 runs:
   using: composite
@@ -94,18 +94,12 @@ runs:
         echo "$HOME/tools/gcc-arm-none-eabi-8-2018-q4-major/bin" >> "${GITHUB_PATH}"
         "$HOME/tools/gcc-arm-none-eabi-8-2018-q4-major/bin/arm-none-eabi-gcc" --version
 
-    - name: Install .NET for Renode
-      if: inputs.install-renode == 'true'
-      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
-      with:
-        dotnet-version: '10.0.x'
-
     - name: Cache pinned Renode
       if: inputs.install-renode == 'true'
       uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
       with:
         path: ~/.cache/tardigrade-ci/renode-${{ inputs.renode-sha256 }}
-        key: renode-${{ runner.os }}-${{ inputs.renode-sha256 }}
+        key: renode-portable-${{ runner.os }}-${{ inputs.renode-sha256 }}
 
     - name: Cache pip packages
       if: inputs.install-renode == 'true' || inputs.python-requirements != ''
