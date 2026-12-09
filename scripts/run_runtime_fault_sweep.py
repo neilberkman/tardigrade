@@ -34004,6 +34004,13 @@ def run_recovery_state_search():
     if isinstance(summary.get('write_site'), dict):
         summary['write_site'] = dict(summary['write_site'])
         summary['write_site'].update(_write_site_status)
+    _fc_cfg = phase2_state_search.get('first_cuts')
+    _fc_mode = (
+        str(_fc_cfg.get('mode') or '').strip().lower()
+        if isinstance(_fc_cfg, dict)
+        else ''
+    ) or 'quick'
+    summary['first_cut_mode'] = _fc_mode
     summary['first_cut_programs_out_of_range'] = int(excluded.get('write', 0))
     summary['first_cut_erases_out_of_range'] = int(excluded.get('erase', 0))
     summary['first_cuts_out_of_range'] = sum(excluded.values())
@@ -34066,7 +34073,8 @@ def run_recovery_state_search():
     if results:
         results[0]['recovery_state_search_summary'] = dict(summary)
     log(
-        'recovery state search: booted={} single={} deeper={} reused={} reason={}'.format(
+        'recovery state search: first_cuts={} booted={} single={} deeper={} reused={} reason={}'.format(
+            summary.get('first_cut_mode'),
             summary.get('states_booted'),
             summary.get('single_cut_states_booted'),
             summary.get('deeper_cut_states_booted'),
