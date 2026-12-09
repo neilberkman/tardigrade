@@ -496,6 +496,31 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Profile scalar typing, defaults, and conditional-block validation:**
+  - Routed scalar profile keys through typed parsers (`_parse_int`, `_parse_seed`,
+    `_parse_probability`, `_parse_positive_duration_str`, `_parse_non_empty_str`)
+    and wrapped `HeuristicConfig` / `FaultDistributionConfig` / `FaultSweepConfig`
+    range `ValueError`s into `ProfileError` so wrong-typed scalars (including
+    booleans, non-integral floats, and list-typed slot criteria) always raise
+    `ProfileError` instead of `TypeError`/`ValueError` or silent coercion.
+  - Refused unknown `fault_sweep.reset_mode` and `fault_sweep.mode` values,
+    empty `{}` mappings for `fault_handler_early_stop`/`stimulus_early_stop`/
+    `workers`, invalid `partial_staging.*` fields at load time, non-boolean
+    `skip_self_test`, out-of-range seeds outside `0..0xFFFFFFFF`, undeclared
+    `success_criteria.expected_image`, and explicit
+    `include_erase_fault_points: false` contradicting erase-first chains, typed
+    pairs, or erase `points`; fixed `image_hash_slot: any` digest target-slot
+    resolution to cover every declared slot, required `flash_backend` under
+    pre-run `validate_runtime=True` on platforms with fault-injection backends,
+    and documented derived defaults in `docs/writing-profiles.md`.
+  - Unified conditional `fault_sweep` block checks (`read_fault_config`,
+    `instruction_skip_config`, `i2c_fault_config`, `rc_injection_config`,
+    `timed_bit_corruption_config`, `nvs_corruption`, `fault_distribution`, and
+    `max_heuristic_points`) to warn once on default loads and raise `ProfileError`
+    under strict validation when their enabling fault type or strategy is absent,
+    extended `check_fault_platform_compatibility()` across `phase2_fault`,
+    `hook_fault`, and `metadata_fault` fault-type lists, and built erase-support
+    error text from the platform's actual backend peripheral type.
 - **Profile validation (`shard_partition`, `evaluation_mode`, `invariant_config`, `writeback.barriers`):**
   - `state_search.shard_partition` now defaults to `state_identity` only when
     absent and refuses present falsy/empty/non-string values (`""`, `null`, `0`,

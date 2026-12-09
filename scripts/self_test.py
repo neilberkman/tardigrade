@@ -452,7 +452,7 @@ def discover_profiles(repo_root: Path) -> List[Path]:
             if allowlist is None or p.name in allowlist:
                 profiles.append(p)  # let main loop handle load errors
             continue
-        if not raw.get("skip_self_test", False):
+        if raw.get("skip_self_test", False) is not True:
             if allowlist is not None and p.name not in allowlist:
                 continue
             profiles.append(p)

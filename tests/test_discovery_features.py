@@ -138,6 +138,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: zero_point_execute_control
                 description: zero-point execute control coverage
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -268,6 +269,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                     name: measured_write_report
                     description: measured write export regression
                     platform: platforms/cortex_m4_flash_fast.repl
+                    flash_backend: faultFlash
                     bootloader:
                       elf: examples/vulnerable_ota/firmware.elf
                       entry: 0x10000000
@@ -418,6 +420,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: zero_point_execute_control_from_profile
                 description: zero-point execute control coverage from profile
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000

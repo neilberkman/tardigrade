@@ -39,6 +39,7 @@ def _write_repro_profile(tmp_path: Path) -> Path:
                 "name: repro_control_budget",
                 "description: Control takes ~8s, cuts take 1-3s",
                 "platform: platforms/cortex_m4_flash_fast.repl",
+                "flash_backend: faultFlash",
                 "bootloader:",
                 "  elf: examples/vulnerable_ota/firmware.elf",
                 "  entry: 0x10000000",

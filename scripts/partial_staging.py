@@ -670,7 +670,26 @@ def parse_partial_staging_config(
     if not isinstance(raw, dict):
         raise ValueError("partial_staging: expected mapping")
 
-    staging_slot = str(raw.get("staging_slot", "staging"))
+    def _parse_ps_int(value: Any, field: str) -> int:
+        if isinstance(value, bool):
+            raise ValueError("{}: expected integer, got {!r}".format(field, value))
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.strip():
+            try:
+                return int(value.strip(), 0)
+            except ValueError:
+                pass
+        raise ValueError("{}: expected integer, got {!r}".format(field, value))
+
+    staging_slot_raw = raw["staging_slot"] if "staging_slot" in raw else "staging"
+    if not isinstance(staging_slot_raw, str) or not staging_slot_raw.strip():
+        raise ValueError(
+            "partial_staging.staging_slot: expected non-empty slot name, got {!r}".format(
+                staging_slot_raw
+            )
+        )
+    staging_slot = staging_slot_raw.strip()
     if staging_slot not in slots:
         raise ValueError(
             "partial_staging.staging_slot '{}' not found in memory.slots".format(
@@ -679,8 +698,16 @@ def parse_partial_staging_config(
         )
 
     # Resolve staging image path.
-    staging_image = raw.get("staging_image")
-    if staging_image is None:
+    if "staging_image" in raw:
+        staging_image_raw = raw["staging_image"]
+        if not isinstance(staging_image_raw, str) or not staging_image_raw.strip():
+            raise ValueError(
+                "partial_staging.staging_image: expected non-empty path, got {!r}".format(
+                    staging_image_raw
+                )
+            )
+        staging_image = staging_image_raw.strip()
+    else:
         # Default: use the "staging" image from the images dict.
         staging_image = images.get(staging_slot) or images.get("staging")
     if staging_image is None:
@@ -689,34 +716,53 @@ def parse_partial_staging_config(
             "define a 'staging' image in images."
         )
 
-    fill_raw = raw.get("fill_pattern", "0xFF")
-    if isinstance(fill_raw, int):
-        fill_pattern = fill_raw
-    else:
-        fill_pattern = int(str(fill_raw), 0)
+    fill_raw = raw["fill_pattern"] if "fill_pattern" in raw else "0xFF"
+    fill_pattern = _parse_ps_int(fill_raw, "partial_staging.fill_pattern")
 
-    header_size = int(raw.get("header_size", 32))
-    trailer_size = int(raw.get("trailer_size", 0))
-    truncation_points = str(raw.get("truncation_points", "heuristic"))
-    if truncation_points not in {"heuristic", "exhaustive", "explicit"}:
+    header_size = _parse_ps_int(
+        raw["header_size"] if "header_size" in raw else 32,
+        "partial_staging.header_size",
+    )
+    trailer_size = _parse_ps_int(
+        raw["trailer_size"] if "trailer_size" in raw else 0,
+        "partial_staging.trailer_size",
+    )
+    truncation_points_raw = (
+        raw["truncation_points"] if "truncation_points" in raw else "heuristic"
+    )
+    if not isinstance(truncation_points_raw, str) or truncation_points_raw not in {
+        "heuristic",
+        "exhaustive",
+        "explicit",
+    }:
         raise ValueError(
             "partial_staging.truncation_points must be heuristic, exhaustive, "
-            "or explicit; got {!r}".format(truncation_points)
+            "or explicit; got {!r}".format(truncation_points_raw)
         )
+    truncation_points = truncation_points_raw
 
     explicit_offsets = None
     if truncation_points == "explicit":
         offsets_raw = raw.get("offsets", [])
         if not isinstance(offsets_raw, list):
             raise ValueError("partial_staging.offsets: expected list of integers")
-        explicit_offsets = [int(str(o), 0) for o in offsets_raw]
+        explicit_offsets = [
+            _parse_ps_int(o, "partial_staging.offsets[{}]".format(idx))
+            for idx, o in enumerate(offsets_raw)
+        ]
 
-    max_points_raw = raw.get("max_points")
-    max_points = int(max_points_raw) if max_points_raw is not None else None
+    if "max_points" in raw:
+        max_points = (
+            None
+            if raw["max_points"] is None
+            else _parse_ps_int(raw["max_points"], "partial_staging.max_points")
+        )
+    else:
+        max_points = None
 
     # Profile-level sector_size overrides the caller default.
     if "sector_size" in raw:
-        sector_size = int(raw["sector_size"])
+        sector_size = _parse_ps_int(raw["sector_size"], "partial_staging.sector_size")
 
     return PartialStagingConfig(
         staging_image_path=str(staging_image),

@@ -66,9 +66,15 @@ def test_flash_timing_accepted_for_controls_and_full_sweeps(tmp_path, profile_re
     assert [v for v in loaded.robot_vars(ROOT) if v.startswith("FLASH_TIMING:")] == expected
 
 
-@pytest.mark.parametrize("sweep", [{"mode": "batch"}, {"evaluation_mode": "state"}])
-def test_flash_timing_requires_runtime_execute_profile(tmp_path, sweep):
-    with pytest.raises(ProfileError, match="runtime execute"):
+@pytest.mark.parametrize(
+    ("sweep", "match"),
+    [
+        ({"mode": "batch"}, r"fault_sweep\.mode.*runtime"),
+        ({"evaluation_mode": "state"}, "runtime execute"),
+    ],
+)
+def test_flash_timing_requires_runtime_execute_profile(tmp_path, sweep, match):
+    with pytest.raises(ProfileError, match=match):
         config(tmp_path, "maximum", **sweep)
 
 
