@@ -3539,12 +3539,14 @@ deeper verdicts for a merge.
 
 ##### Live checks and preflight
 
-Every `cross_check_every`th newly booted generation-two state is also
-reproduced through the established two-cut live injector. At generation three
-and later, the rate applies to candidate chains, including a chain whose
-computed state was already seen and therefore needs no additional recovery
-boot. Those chains use the explicit chain injector, including erase cuts
-anywhere in the chain. All persistent bytes, MRAM uncorrectable marks, and
+The first generation-two state and every `cross_check_every`th newly booted
+generation-two state thereafter is also reproduced through the established
+two-cut live injector (when `cross_check_every > 0`, ensuring searches with
+fewer than `cross_check_every` boots still run at least one live check). At
+generation three and later, the rate applies to candidate chains, including a
+chain whose computed state was already seen and therefore needs no additional
+recovery boot. Those chains use the explicit chain injector, including erase
+cuts anywhere in the chain. All persistent bytes, MRAM uncorrectable marks, and
 declared persistent values must match. The first mismatch aborts as an
 infrastructure error and names the first differing address or value. If the
 computed state exists but the live chain does not reach one of its cuts, the
@@ -3612,12 +3614,15 @@ point accounting uses `state_search_single_cut` for program-first states and
 
 Pass `--require-complete-state-search` when an audit must exhaust the search
 rather than merely report the configured stopping bound. The gate requires a
-`complete` stop, at least one selected first cut and booted state, every
-selected first-cut state to be computed, zero out-of-range first cuts, all live
-cross-checks to pass, balanced corpus replay accounting, balanced computed,
-booted, and reused state counts, complete campaign integrity, and zero
-unclassified findings. A configured corpus must contain at least one entry;
-pass `--allow-empty-corpus` for the intentional first run of a new corpus.
+`complete` stop, a non-`quick` `first_cut_mode`, at least one selected first
+cut and booted state, every selected first-cut state to be computed, zero
+out-of-range first cuts, all live cross-checks to pass (and at least one live
+cross-check or passing `determinism_preflight` whenever generation-two+ states
+were booted or `cross_check_every: 0`), balanced corpus replay accounting,
+balanced computed, booted, and reused state counts, complete campaign
+integrity, and zero unclassified findings. A configured corpus must contain at
+least one entry; pass `--allow-empty-corpus` for the intentional first run of a
+new corpus.
 Classified findings do not fail this gate. Composite-action callers can apply
 the same check to a saved report with
 `scripts/action_helpers.py require-bounded-state-search-report --policy complete`.
@@ -6921,7 +6926,7 @@ Renode emulation clock settings.
 | `max_new_states` | int (>= 1) | `1000` | always | Maximum newly discovered persistent states before stopping. |
 | `max_wall_time_s` | float (> 0) | `900.0` | always | Wall-clock budget in seconds for the state search. |
 | `address_ranges` | list<mapping> \| `persistent_ranges` | derived from `memory.persistent_ranges` | always | Persistent address ranges hashed for state identity. |
-| `cross_check_every` | int (>= 0) | `100` | always | Live cross-check interval for state-search transitions (`0` disables). |
+| `cross_check_every` | int (>= 0) | `100` | always | Live cross-check interval for generation-2+ state-search transitions (`0` disables; when `> 0`, the first generation-2+ state is also checked so small searches still run at least one live check). |
 | `determinism_preflight` | int (>= 0) | `0` (`1` with `read_set_reuse` or `recovery_coverage`) | always | Number of determinism preflight re-runs before exploration. |
 | `shard_count` | int (>= 1) | `1` | always | Total number of static search shards. |
 | `shard_index` | int (`0..shard_count-1`) | `0` | always | Zero-based index of this search shard. |

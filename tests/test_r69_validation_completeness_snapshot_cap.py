@@ -231,3 +231,103 @@ def test_item424_complete_state_search_policy_refuses_quick_first_cuts() -> None
     all_summary = copy.deepcopy(summary)
     all_summary["recovery_state_search"]["first_cut_mode"] = "all"
     assert complete_state_search_policy_reason(all_summary, allow_empty_corpus=True) is None
+
+
+# ---------------------------------------------------------------------------
+# Item 425: At least one live cross-check on small gen-2 searches + gate check
+# ---------------------------------------------------------------------------
+
+
+def test_item425_small_search_below_cross_check_every_runs_first_live_check() -> None:
+    from recovery_state import PersistentState
+
+    initial = PersistentState.from_bytes(b"\xff" * 16, name="nvm", base_address=0)
+    cal_ops = [
+        {"kind": "write", "write_index": 1, "offset": 0, "width": 4, "intended_hex": "01020304", "pre_hex": "ffffffff"},
+        {"kind": "write", "write_index": 2, "offset": 4, "width": 4, "intended_hex": "05060708", "pre_hex": "ffffffff"},
+    ]
+    checked_chains: list = []
+
+    def boot_state(state, chain, generation):
+        ops = []
+        if generation == 1:
+            ops = [
+                {"kind": "write", "write_index": 1, "offset": 8, "width": 4, "intended_hex": "aabbccdd", "pre_hex": "ffffffff"},
+                {"kind": "write", "write_index": 2, "offset": 12, "width": 4, "intended_hex": "11223344", "pre_hex": "ffffffff"},
+            ]
+        return {"boot_outcome": "success", "fault_injected": True}, ops
+
+    def cross_check(_state, chain, _generation, _op):
+        checked_chains.append(chain)
+        return {"matched": True}
+
+    explorer = RecoveryStateExplorer(
+        initial_state=initial,
+        calibration_operations=cal_ops,
+        first_cuts=[("write", 0), ("write", 1)],
+        boot_state=boot_state,
+        clock=lambda: 0.0,
+        max_cuts=2,
+        max_new_states=20,
+        max_wall_time_s=60.0,
+        address_ranges=[{"start": 0, "end": 15}],
+        cross_check_every=100,
+        cross_check=cross_check,
+    )
+    explorer.run()
+
+    assert explorer.summary["states_booted"] < 100
+    assert explorer.summary["deeper_cut_states_booted"] >= 1
+    assert explorer.summary["cross_checks_run"] >= 1
+    assert explorer.summary["cross_checks_passed"] == explorer.summary["cross_checks_run"]
+    assert len(checked_chains) == explorer.summary["cross_checks_run"]
+
+
+def test_item425_complete_search_gate_rejects_zero_cross_checks_and_disabled_interval() -> None:
+    base = {
+        "campaign_integrity": {"complete": True},
+        "unclassified_findings": 0,
+        "recovery_state_search": {
+            "complete": True,
+            "stopped_reason": "complete",
+            "first_cut_mode": "all",
+            "first_cut_states_computed": 2,
+            "first_cuts_selected": 2,
+            "states_computed": 5,
+            "states_booted": 5,
+            "deeper_cut_states_booted": 3,
+            "states_reused": 0,
+            "first_cuts_out_of_range": 0,
+            "first_cut_programs_out_of_range": 0,
+            "first_cut_erases_out_of_range": 0,
+            "cross_checks_run": 0,
+            "cross_checks_passed": 0,
+            "corpus": {
+                "configured": False,
+                "entries_available": 0,
+                "entries_replayed": 0,
+                "entries_not_found": 0,
+                "entries_deferred": 0,
+                "replay_boots": 0,
+                "replay_boots_counted_in_states_booted": True,
+            },
+        },
+    }
+    err_zero = complete_state_search_policy_reason(base, allow_empty_corpus=True)
+    assert err_zero is not None
+    assert "cross_checks_run must be at least 1" in err_zero
+
+    # Passing determinism_preflight satisfies the live-verification gate.
+    with_preflight = copy.deepcopy(base)
+    with_preflight["recovery_state_search"]["determinism_preflight"] = [{"matched": True}]
+    assert complete_state_search_policy_reason(with_preflight, allow_empty_corpus=True) is None
+
+    # cross_check_every: 0 with no preflight fails even on single-cut searches.
+    disabled = copy.deepcopy(base)
+    disabled["recovery_state_search"]["states_computed"] = 2
+    disabled["recovery_state_search"]["states_booted"] = 2
+    disabled["recovery_state_search"]["deeper_cut_states_booted"] = 0
+    disabled["recovery_state_search"]["cross_check_every"] = 0
+    err_disabled = complete_state_search_policy_reason(disabled, allow_empty_corpus=True)
+    assert err_disabled is not None
+    assert "cross_checks_run must be at least 1" in err_disabled

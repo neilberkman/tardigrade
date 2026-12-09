@@ -1802,6 +1802,7 @@ class RecoveryStateExplorer(object):
             "states_excluded_by_coverage_plateau": 0,
             "unexpanded_states_at_wall_time": 0,
             "unexpanded_states_at_coverage_plateau": 0,
+            "cross_check_every": self.cross_check_every,
             "cross_checks_run": 0,
             "cross_checks_passed": 0,
             "cross_check_wall_s": 0.0,
@@ -2281,7 +2282,10 @@ class RecoveryStateExplorer(object):
             generation < 2
             or self.cross_check is None
             or self.cross_check_every <= 0
-            or selected % self.cross_check_every != 0
+            or (
+                self.summary["cross_checks_run"] > 0
+                and selected % self.cross_check_every != 0
+            )
         ):
             return None
         self.budget.require_time("cross_check")

@@ -585,7 +585,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("max_new_states", "int (>= 1)", "`1000`", "always", "Maximum newly discovered persistent states before stopping."),
             _f("max_wall_time_s", "float (> 0)", "`900.0`", "always", "Wall-clock budget in seconds for the state search."),
             _f("address_ranges", "list<mapping> | `persistent_ranges`", "derived from `memory.persistent_ranges`", "always", "Persistent address ranges hashed for state identity."),
-            _f("cross_check_every", "int (>= 0)", "`100`", "always", "Live cross-check interval for state-search transitions (`0` disables)."),
+            _f("cross_check_every", "int (>= 0)", "`100`", "always", "Live cross-check interval for generation-2+ state-search transitions (`0` disables; when `> 0`, the first generation-2+ state is also checked so small searches still run at least one live check)."),
             _f("determinism_preflight", "int (>= 0)", "`0` (`1` with `read_set_reuse` or `recovery_coverage`)", "always", "Number of determinism preflight re-runs before exploration."),
             _f("shard_count", "int (>= 1)", "`1`", "always", "Total number of static search shards."),
             _f("shard_index", "int (`0..shard_count-1`)", "`0`", "always", "Zero-based index of this search shard."),
