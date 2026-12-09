@@ -3952,6 +3952,28 @@ def _finish_chain_corpus(context, profile, rows):
             "policy": policy,
             "summary": summary,
         }, None
+    stopped_before_replay = any(
+        isinstance(row, dict)
+        and isinstance(row.get("recovery_state_search_summary"), dict)
+        and str(row["recovery_state_search_summary"].get("stopped_reason") or "").strip()
+        == "first_cut_selection_error"
+        for row in rows
+    )
+    if stopped_before_replay:
+        summary = corpus_summary(base["entries"])
+        summary["not_found"] = 0
+        summary["entries_not_found"] = 0
+        summary["entries_approximate"] = 0
+        return {
+            **budget,
+            "replayed_here": False,
+            "skipped_reason": "first_cut_selection_error",
+            "entries_approximate": 0,
+            "entries_not_found": 0,
+            "file": context["path"].name,
+            "policy": policy,
+            "summary": summary,
+        }, None
     target_corpus_path = Path(context.get("output_path") or context["path"])
     if search.shard_count > 1:
         delta = make_delta(

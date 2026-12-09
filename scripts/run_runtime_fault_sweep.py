@@ -74,9 +74,11 @@ from recovery_checkpoint import (
     write_checkpoint_json,
 )
 from recovery_search import (
+    RecoverySearchError,
     RecoveryStateExplorer,
     SearchBudget,
     SearchWallTimeReached,
+    build_first_cut_selection_error_result,
     first_persistent_difference,
     recovery_trace_size,
     select_first_cut_operations,
@@ -33398,11 +33400,30 @@ def run_recovery_state_search():
         calibration_operations = _corpus_enrich(
             calibration_operations, flash_base
         )
-    selected, excluded = select_first_cut_operations(
-        calibration_operations, phase2_state_search.get('first_cuts')
-    )
+    try:
+        selected, excluded = select_first_cut_operations(
+            calibration_operations, phase2_state_search.get('first_cuts')
+        )
+    except RecoverySearchError as exc:
+        return [build_first_cut_selection_error_result(
+            str(exc),
+            first_cuts_config=phase2_state_search.get('first_cuts'),
+            order=phase2_state_search.get('order', 'breadth_first'),
+            replay_only=bool(phase2_state_search.get('replay_only', False)),
+            corpus_configured=chain_corpus is not None,
+            corpus_entries_available=len((chain_corpus or {}).get('entries') or ()),
+            workers=1,
+        )]
     if not selected:
-        raise RuntimeError('recovery state search selected no in-range first cuts')
+        return [build_first_cut_selection_error_result(
+            'recovery state search selected no in-range first cuts',
+            first_cuts_config=phase2_state_search.get('first_cuts'),
+            order=phase2_state_search.get('order', 'breadth_first'),
+            replay_only=bool(phase2_state_search.get('replay_only', False)),
+            corpus_configured=chain_corpus is not None,
+            corpus_entries_available=len((chain_corpus or {}).get('entries') or ()),
+            workers=1,
+        )]
     _site_enrich = globals().get('_write_site_enrich_operations')
     if callable(_site_enrich):
         calibration_operations = _site_enrich(calibration_operations)

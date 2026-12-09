@@ -212,7 +212,7 @@ Deferred replay record `reason` values (`DEFERRED_REPLAY_REASONS`):
 State-search `stopped_reason` values (`STOPPED_REASONS` in
 `scripts/recovery_search.py`): `complete`, `replay_complete`, `plan_complete`,
 `max_wall_time_s`, `max_new_states`, `coverage_plateau`,
-`determinism_preflight`, `in_progress` (checkpoint partial reports), and
+`determinism_preflight`, `first_cut_selection_error`, `in_progress` (checkpoint partial reports), and
 cross-check mismatch kinds (`recovery_state_cross_check_mismatch`,
 `recovery_state_read_set_mismatch`, `recovery_state_determinism_preflight`,
 `recovery_coverage_parity`, `recovery_state_cross_check_cut_not_reached`).

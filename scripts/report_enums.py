@@ -134,6 +134,7 @@ FAILURE_CATEGORIES = (
 
 ROW_ERROR_KINDS = (
     "control_timeout",
+    "first_cut_selection_error",
     "followup_timeout",
     "infra_error",
     "instruction_fetch_non_executable_peripheral",
