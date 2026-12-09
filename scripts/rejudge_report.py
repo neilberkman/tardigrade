@@ -24,7 +24,12 @@ from fault_classification import (
     result_is_infrastructure_error,
     result_is_skipped,
 )
-from profile_loader import ExpectConfig, ProfileConfig, load_profile
+from profile_loader import (
+    ExpectConfig,
+    ProfileConfig,
+    format_profile_warnings_as_lines,
+    load_profile,
+)
 from report_security_status import attach_security_aggregate
 from result_checks import (
     UNCORRECTABLE_CUT_WORD_FINDING,
@@ -946,6 +951,8 @@ def rejudge_report(
     new_summary["runtime_sweep"] = sweep_summary
     if rejudged_mf_summary is not None:
         new_summary["multi_fault_runtime_sweep"] = rejudged_mf_summary
+    if getattr(profile, "unknown_profile_keys", None):
+        new_summary["unknown_profile_keys"] = list(profile.unknown_profile_keys)
     from report_enums import REPORT_SCHEMA_VERSION
 
     rejudged["report_schema_version"] = REPORT_SCHEMA_VERSION
@@ -986,10 +993,11 @@ def rejudge_report_file(
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise RejudgeError("cannot read report {}: {}".format(src, exc)) from exc
 
-    profile = load_profile(
-        Path(profile_path).expanduser().resolve(),
-        repo_root=repo_root,
-    )
+    with format_profile_warnings_as_lines():
+        profile = load_profile(
+            Path(profile_path).expanduser().resolve(),
+            repo_root=repo_root,
+        )
     return rejudge_report(
         report_data,
         profile,

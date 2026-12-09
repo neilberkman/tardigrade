@@ -87,6 +87,7 @@ The starter runs no fault points (`fault_sweep.max_writes: 0`). Set that to `aut
 
 ### In CI
 
+<!-- docs-test: skip=true reason="GitHub Actions workflow step, not a profile" -->
 ```yaml
 - uses: neilberkman/tardigrade@<reviewed-commit-sha>
   with:

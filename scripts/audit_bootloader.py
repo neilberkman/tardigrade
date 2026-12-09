@@ -231,6 +231,7 @@ from profile_loader import (
     ProfileConfig,
     ProfileError,
     TargetSourceConfig,
+    format_profile_warnings_as_lines,
     load_profile,
     load_profile_raw,
     validate_profile_runtime_inputs,
@@ -4231,7 +4232,8 @@ def _main_single(
             if args.allow_unknown_keys:
                 load_kwargs["allow_unknown_keys"] = True
             try:
-                profile = load_profile(args.profile, **load_kwargs)
+                with format_profile_warnings_as_lines():
+                    profile = load_profile(args.profile, **load_kwargs)
             except FileNotFoundError as exc:
                 raise ProfileError(str(exc)) from exc
         if args.target_revision is not None:
@@ -4475,6 +4477,7 @@ def _main_single(
                 allow_state_evaluator=args.allow_mcuboot_state_evaluator,
                 profile_strict=args.strict_profile,
                 profile_strict_root=strict_root,
+                profile_allow_unknown_keys=bool(args.allow_unknown_keys),
                 not_requested_expected_points=not_requested_expected_points,
                 require_expected_points=bool(args.require_expected_points),
             )
@@ -4542,6 +4545,11 @@ def _main_single(
                         name: data["summary"]
                         for name, data in mc_result["per_component"].items()
                     },
+                    **(
+                        {"unknown_profile_keys": list(profile.unknown_profile_keys)}
+                        if getattr(profile, "unknown_profile_keys", None)
+                        else {}
+                    ),
                 },
                 "combined_results": mc_result["combined_results"],
                 "control_combined_result": mc_result.get(
@@ -5455,6 +5463,7 @@ def _main_single(
                 profile_initial_state_name=args.initial_state or None,
                 profile_strict=args.strict_profile,
                 profile_strict_root=strict_root,
+                profile_allow_unknown_keys=bool(args.allow_unknown_keys),
                 audit_session=_active_audit_session,
                 calibration_elapsed_s=(
                     float(cal.elapsed_s)
@@ -5601,6 +5610,7 @@ def _main_single(
                     profile_initial_state_name=args.initial_state or None,
                     profile_strict=args.strict_profile,
                     profile_strict_root=strict_root,
+                    profile_allow_unknown_keys=bool(args.allow_unknown_keys),
                 )
                 terminal_control = next(
                     (item for item in terminal_error_results if item.get("is_control")),
@@ -5856,9 +5866,27 @@ def _main_single(
         )
         sweep_summary["wall_time_s"] = round(sweep_wall_s, 3)
         if getattr(profile, "dropped_fault_types", None):
-            sweep_summary["dropped_fault_types"] = [
-                dict(item) for item in profile.dropped_fault_types
+            from fault_types import _fault_type_label
+
+            planned_labels = set()
+            for planned_ft in (planned_fault_types or ()):
+                raw_ft = str(planned_ft or "").strip().lower()
+                if not raw_ft:
+                    continue
+                planned_labels.add(raw_ft)
+                planned_labels.add(_fault_type_label(raw_ft).lower())
+                for prefix in ("m:", "h:", "p2:", "cc:", "c:"):
+                    if raw_ft.startswith(prefix):
+                        leaf = raw_ft.rsplit(":", 1)[-1]
+                        planned_labels.add(leaf)
+                        planned_labels.add(_fault_type_label(leaf).lower())
+            still_dropped = [
+                dict(item)
+                for item in profile.dropped_fault_types
+                if str(item.get("fault_type", "")).strip().lower() not in planned_labels
             ]
+            if still_dropped:
+                sweep_summary["dropped_fault_types"] = still_dropped
         cal_peak_rss = (
             int(cal.peak_rss_bytes)
             if (
@@ -5924,6 +5952,7 @@ def _main_single(
                 trace_file=trace_file,
                 profile_strict=args.strict_profile,
                 profile_strict_root=strict_root,
+                profile_allow_unknown_keys=bool(args.allow_unknown_keys),
             )
             multi_fault_plan: Optional[MultiFaultPlan] = mf_phase.plan
             multi_fault_plan_data = mf_phase.plan_data
@@ -6022,6 +6051,7 @@ def _main_single(
                             profile_initial_state_name=args.initial_state or None,
                             profile_strict=args.strict_profile,
                             profile_strict_root=strict_root,
+                            profile_allow_unknown_keys=bool(args.allow_unknown_keys),
                         )
                     )
 
@@ -6249,6 +6279,11 @@ def _main_single(
             "summary": {
                 "runtime_sweep": sweep_summary,
                 **({"chain_corpus": chain_corpus_report} if chain_corpus_report else {}),
+                **(
+                    {"unknown_profile_keys": list(profile.unknown_profile_keys)}
+                    if getattr(profile, "unknown_profile_keys", None)
+                    else {}
+                ),
             },
             "expect": {
                 "should_find_issues": profile.expect.should_find_issues,
@@ -6763,6 +6798,11 @@ def _main_single(
                     "summary": {
                         "verdict_status": "error",
                         "has_warnings": False,
+                        **(
+                            {"unknown_profile_keys": list(loaded_profile.unknown_profile_keys)}
+                            if getattr(loaded_profile, "unknown_profile_keys", None)
+                            else {}
+                        ),
                     },
                     **_report_provenance(loaded_profile, repo_root),
                 }
@@ -7337,7 +7377,8 @@ def main() -> int:
         }
         if args.allow_unknown_keys:
             load_kwargs["allow_unknown_keys"] = True
-        profile = load_profile(args.profile, **load_kwargs)
+        with format_profile_warnings_as_lines():
+            profile = load_profile(args.profile, **load_kwargs)
     except (ProfileError, FileNotFoundError) as exc:
         print("PROFILE ERROR: {}".format(exc), file=sys.stderr)
         if getattr(args, "debug", False):

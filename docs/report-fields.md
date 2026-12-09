@@ -125,6 +125,7 @@ Structured verdict status and per-campaign summary sections.
 | `verdict_status` | string | `stable` | no | `pass`, `fail`, `error` | Structured verdict status (pass, fail, or error). |
 | `has_warnings` | boolean | `stable` | no | — | True when timeouts, read-fault warnings, or verdict warnings occurred. |
 | `unclassified_findings` | integer | `stable` | no | — | Total findings not matched by configured known_findings. |
+| `unknown_profile_keys` | array | `diagnostic` | no | — | Unknown profile keys accepted via --allow-unknown-keys. |
 | `runtime_sweep` | object | `stable` | no | — | Aggregated counts, integrity checks, control baseline, and diagnostics for a runtime fault sweep. |
 | `multi_fault_runtime_sweep` | object | `stable` | no | — | Aggregated counts, integrity checks, control baseline, and diagnostics for a runtime fault sweep. |
 | `terminal_error_campaign` | object | `diagnostic` | no | — | Summary for terminal-error-path campaign. |

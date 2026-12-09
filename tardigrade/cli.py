@@ -387,11 +387,12 @@ def _print_corpus_refusal(report):
 
 def _corpus_profile_settings(profile_path: Path, repo_root: Path | None = None):
     sys.path.insert(0, str(RUNTIME / "scripts"))
-    from profile_loader import load_profile
+    from profile_loader import format_profile_warnings_as_lines, load_profile
 
     resolved_profile = profile_path.expanduser().resolve()
     project_root = _audit_workdir(resolved_profile, repo_root=repo_root)
-    profile = load_profile(resolved_profile, repo_root=project_root)
+    with format_profile_warnings_as_lines():
+        profile = load_profile(resolved_profile, repo_root=project_root)
     search = profile.fault_sweep.phase2_fault.state_search
     corpus = search.corpus
     if not corpus.path:
@@ -1220,7 +1221,7 @@ def main(argv=None):
     if args.command == "check":
         sys.path.insert(0, str(RUNTIME / "scripts"))
         import audit_bootloader
-        from profile_loader import ProfileError
+        from profile_loader import ProfileError, format_profile_warnings_as_lines
 
         explicit_repo_root = (
             args.repo_root.expanduser().resolve()
@@ -1232,15 +1233,16 @@ def main(argv=None):
             resolved_profile = raw_profile.expanduser().resolve()
             workdir = _audit_workdir(resolved_profile, repo_root=explicit_repo_root)
             try:
-                loaded = audit_bootloader.check_profile(
-                    resolved_profile,
-                    repo_root=workdir,
-                    strict=bool(args.strict_profile),
-                    strict_root=workdir,
-                    allow_unknown_keys=bool(args.allow_unknown_keys),
-                    require_complete_state_search=bool(args.require_complete_state_search),
-                    allow_empty_corpus=bool(args.allow_empty_corpus),
-                )
+                with format_profile_warnings_as_lines():
+                    loaded = audit_bootloader.check_profile(
+                        resolved_profile,
+                        repo_root=workdir,
+                        strict=bool(args.strict_profile),
+                        strict_root=workdir,
+                        allow_unknown_keys=bool(args.allow_unknown_keys),
+                        require_complete_state_search=bool(args.require_complete_state_search),
+                        allow_empty_corpus=bool(args.allow_empty_corpus),
+                    )
             except ProfileError as exc:
                 print(
                     f"PROFILE ERROR ({raw_profile}): {exc}",

@@ -496,6 +496,12 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Profile-load warning formatting, `--allow-unknown-keys` diagnostics, memory-check matcher migration, and platform validation polish:**
+  - Added `ProfileWarning` and `format_profile_warnings_as_lines()` in `scripts/profile_loader.py` so CLI entrypoints (`scripts/audit_bootloader.py`, `tardigrade/cli.py`, `scripts/debug_point.py`, `scripts/export_repro.py`, `scripts/rejudge_report.py`) print profile-load warnings as concise `PROFILE WARNING: <message>` lines instead of Python `UserWarning` source paths, while suppressing duplicate warnings in `scripts/sweep.py` workers.
+  - Updated `--allow-unknown-keys` (`scripts/profile_loader.py`, `scripts/audit_bootloader.py`, `scripts/sweep.py`, `scripts/rejudge_report.py`, `scripts/report_schema.py`, `docs/writing-profiles.md`) to emit one `PROFILE WARNING:` per unknown key with close-match suggestions, forward `allow_unknown_keys` into parallel sweep workers, and record unknown keys in `summary.unknown_profile_keys`.
+  - Moved `kind: "memory_check"` entries in `effective_failed_checks` out of `known_findings` `exactly_failed_checks` / `none_failed_checks` / `failed_checks` comparisons (`scripts/audit_report.py`) so fault-crash classes with `exactly_failed_checks: []` match rows whose faulted boot exited before liveness `memory_checks` were satisfied. **Migration:** classes written against earlier behavior that list a configured memory check in `exactly_failed_checks` (or `none_failed_checks`) must move that check name to `exactly_failed_memory_checks` (or `none_failed_memory_checks`). Loading a profile that still lists a configured `memory_checks` name/symbol under `exactly_failed_checks`, `none_failed_checks`, or `failed_checks` now emits a `PROFILE WARNING:` naming the class and check.
+  - Added `MappedMRAMTracker` and `CustomMemoryFaultTracker` to `ERASE_CAPABLE_BACKEND_TYPES` in `scripts/platform_repl.py` (matching `docs/writing-profiles.md`), filtered genuinely unsupported `dropped_fault_types` out of `scripts/fault_plan.py` so dropped fault types plan 0 points, and restricted `summary.runtime_sweep.dropped_fault_types` in `scripts/audit_bootloader.py` to fault types with 0 planned points.
+  - Updated the `evaluation_mode: execute` NVMemory refusal in `scripts/profile_loader.py` to suggest `evaluation_mode: state` only for profiles with at most two slots and to name concrete execute-mode platforms (`platforms/cortex_m0_hybrid_nvm.repl`, `platforms/cortex_m4_flash_fast.repl`) and `docs/writing-profiles.md#choosing-a-platform`; added nested `range: { min: ..., max: ... }` suggestions for `config_checks` `range_min`/`range_max` and included `README.md` in `tests/test_docs_yaml_examples.py`.
 - **Idle/shutdown search-peer exit detection and peakless calibration-cache worker sizing:**
   - Updated `scripts/concurrent_state_search.py` (`ConcurrentBootCoordinator._poll_all()`, `RenodeStateSearchWorker.poll_idle_exit()`, `RenodeStateSearchWorker.shutdown()`, `run_concurrent_state_search()`), `scripts/sweep.py`, and `scripts/audit_bootloader.py` to detect workers that exit unexpectedly while idle or during shutdown, record `exit_status`, `exited_while_idle`, and cgroup OOM classification in `worker_utilization.per_worker[]` (surfaced under both `summary.runtime_sweep.recovery_state_search.worker_utilization` and `execution.worker_utilization`), and fail the search under existing worker infrastructure failure policy while preserving `worker_utilization`.
   - Added `has_peak_rss` to calibration cache files in `scripts/calibration_cache.py`, added `missing_calibration_peak` fallback handling (`fallback_reason: "missing_calibration_peak"`, sizing to 1 worker with warning) in `scripts/memory_telemetry.py`, and updated `scripts/audit_bootloader.py` so `workers: auto` under a bounded memory limit recalibrates and refreshes unpinned writable peakless caches or falls back safely to 1 worker for pinned/unwritable peakless caches instead of sizing from CPU count alone.
@@ -1236,14 +1242,6 @@ or a `Changelog: none` line in the PR description or commit message).
   retaining per-cycle memory check failures in `failed_checks_detail` tagged
   with their integer `cycle` index (`cycle: 0`, etc.); aligned
   `scripts/check_report_formats.py` and `docs/writing-profiles.md`.
-- Kept `kind: "memory_check"` entries in `effective_failed_checks` out of
-  `known_findings` `exactly_failed_checks` / `none_failed_checks` /
-  `failed_checks` comparisons (`scripts/audit_report.py`) so fault-crash
-  classes with `exactly_failed_checks: []` continue matching rows whose faulted
-  boot exited before liveness `memory_checks` were satisfied, while exposing
-  `exactly_failed_memory_checks` / `none_failed_memory_checks` for explicit
-  memory-check matching and documenting the separation in
-  `docs/writing-profiles.md`.
 - Replaced BuildKit-only `ARG TARGETARCH` and `COPY --chmod=` directives in
   `docker/runner.Dockerfile`, `docker/demo.Dockerfile`, and
   `docker/oss-validation.Dockerfile` with `dpkg --print-architecture` and
