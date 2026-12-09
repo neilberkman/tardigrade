@@ -37,7 +37,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from fault_inject import (
     MultiFaultPlan,
@@ -69,6 +69,7 @@ from audit_report import (
     apply_complete_state_search_policy,
     apply_unclassified_finding_policy,
     compute_verdict,
+    finalize_runtime_sweep_summary,
     git_metadata,
     ownership_plan_for_report,
     qualify_ownership_verdict,
@@ -3832,6 +3833,85 @@ def _finish_chain_corpus(context, profile, rows):
     return report, refusal or policy_error
 
 
+def _is_within_directory(candidate: Path, parent: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(parent.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _materialize_fault_snapshot_files(
+    *roots: Any,
+    report_output_path: Optional[Union[str, Path]],
+    temp_root: Optional[Union[str, Path]],
+    keep_run_artifacts: bool,
+) -> Optional[Path]:
+    """Ensure every ``fault_snapshot_file`` in a finished report exists on disk.
+
+    When ``keep_run_artifacts`` is False, Renode's temporary working directory
+    is deleted at exit; copy any snapshot files referenced inside ``temp_root``
+    beside ``report_output_path`` in ``<report>.snapshots/`` and rewrite the
+    recorded paths. Remove any dangling ``fault_snapshot_file`` entries whose
+    backing file does not exist.
+    """
+    out_path = Path(report_output_path).resolve() if report_output_path else None
+    temp_dir = Path(temp_root).resolve() if temp_root else None
+    snapshot_dir = (
+        Path(str(out_path) + ".snapshots")
+        if out_path is not None
+        else None
+    )
+    copied_map: Dict[Path, Path] = {}
+    used_names: Dict[str, int] = {}
+    materialized_dir: Optional[Path] = None
+
+    def _visit(node: Any) -> None:
+        nonlocal materialized_dir
+        if isinstance(node, list):
+            for item in node:
+                _visit(item)
+            return
+        if not isinstance(node, dict):
+            return
+        raw_path = node.get("fault_snapshot_file")
+        if isinstance(raw_path, str) and raw_path.strip():
+            src = Path(raw_path)
+            if not src.is_file():
+                node.pop("fault_snapshot_file", None)
+            elif not keep_run_artifacts and (
+                temp_dir is None or _is_within_directory(src, temp_dir)
+            ):
+                if snapshot_dir is None:
+                    node.pop("fault_snapshot_file", None)
+                else:
+                    resolved_src = src.resolve()
+                    dest = copied_map.get(resolved_src)
+                    if dest is None:
+                        snapshot_dir.mkdir(parents=True, exist_ok=True)
+                        base_name = src.name or "snapshot.bin"
+                        count = used_names.get(base_name, 0)
+                        used_names[base_name] = count + 1
+                        if count > 0:
+                            stem = Path(base_name).stem
+                            suffix = Path(base_name).suffix
+                            dest_name = "{}_{}{}".format(stem, count, suffix)
+                        else:
+                            dest_name = base_name
+                        dest = snapshot_dir / dest_name
+                        shutil.copy2(resolved_src, dest)
+                        copied_map[resolved_src] = dest
+                        materialized_dir = snapshot_dir
+                    node["fault_snapshot_file"] = str(dest)
+        for value in list(node.values()):
+            if isinstance(value, (dict, list)):
+                _visit(value)
+
+    for root in roots:
+        _visit(root)
+    return materialized_dir
+
+
 def _cleanup_state_search_sidecars(args, sweep_summary: Optional[Dict[str, Any]]) -> None:
     """Remove superseded partial report and completed state-search checkpoints."""
     output_arg = getattr(args, "output", None)
@@ -4313,6 +4393,13 @@ def _main_single(
             if resolved_runtime_profile is not None:
                 payload["resolved_profile"] = resolved_runtime_profile
 
+            _materialize_fault_snapshot_files(
+                payload,
+                mc_result.get("per_component"),
+                report_output_path=args.output,
+                temp_root=work_dir if temp_ctx is not None else None,
+                keep_run_artifacts=bool(args.keep_run_artifacts),
+            )
             attach_security_aggregate(payload)
             runs = None
             if requested(args):
@@ -5836,45 +5923,13 @@ def _main_single(
             )
             verdict = qualify_ownership_verdict(verdict, ownership_plan)
 
-        point_count_blocks = [sweep_summary.get("point_counts")]
-        point_count_sources = ["runtime_sweep"]
-        if multi_fault_summary is not None:
-            point_count_blocks.append(multi_fault_summary.get("point_counts"))
-            point_count_sources.append("multi_fault_runtime_sweep")
-        if terminal_error_results is not None:
-            terminal_point_counts = build_point_counts(
-                terminal_error_results,
-                planned_fault_types=terminal_types,
-                expected_control_points=1,
-                profile=profile,
-                issue_predicate=lambda result: bool(
-                    isinstance(result.get("signals"), dict)
-                    and result["signals"].get("terminal_error_escaped")
-                ),
-            )
-            point_count_blocks.append(terminal_point_counts)
-            point_count_sources.append("terminal_error_campaign")
-        sweep_summary["point_counts"] = merge_point_counts(*point_count_blocks)
-        sweep_summary["point_counts"]["sources"] = point_count_sources
-        sweep_summary["compatibility_field_scopes"] = {
-            "total_fault_points": (
-                "injected points in the main runtime sweep across all configured "
-                "fault mechanisms; excludes controls and follow-on campaigns"
-            ),
-            "issue_points": (
-                "reportable issue points among injected main-runtime points; "
-                "excludes controls and follow-on campaigns"
-            ),
-            "brick_rate": (
-                "main-runtime bricks divided by injected main-runtime points"
-            ),
-            "fault_type_points": (
-                "injected main-runtime points grouped by fault type"
-            ),
-            "operation_kind_points": (
-                "injected main-runtime points grouped as program or erase"
-            ),
-        }
+        finalize_runtime_sweep_summary(
+            sweep_summary,
+            multi_fault_summary=multi_fault_summary,
+            terminal_error_results=terminal_error_results,
+            terminal_types=(terminal_types if terminal_error_results is not None else None),
+            profile=profile,
+        )
 
         # -------------------------------------------------------------------
         # Build output
@@ -6283,6 +6338,12 @@ def _main_single(
         if fuzz_crash_summary is not None:
             payload["summary"]["fuzz_crash"] = fuzz_crash_summary
 
+        _materialize_fault_snapshot_files(
+            payload,
+            report_output_path=args.output,
+            temp_root=work_dir if temp_ctx is not None else None,
+            keep_run_artifacts=bool(args.keep_run_artifacts),
+        )
         attach_security_aggregate(payload)
         write_audit_report(args, payload, profile, repo_root)
         _cleanup_state_search_sidecars(args, sweep_summary)

@@ -5669,21 +5669,36 @@ checks in `signals.unmet_memory_checks`, `signals.failed_memory_checks`, and
 Captured execution is progress evidence, not terminal `no_boot` or
 successful-boot evidence.
 
-For injected MRAM programs and interrupted erases, the backend contract is
-fail-closed. The per-point record includes `mram_fault_evidence` with
-`operation_kind` (`"program"` or `"erase"`), the selected and backend
-write/erase indices (`selected_write_index` / `backend_write_index` or
+For single-cut injected MRAM programs and interrupted erases, the backend
+contract is fail-closed. The per-point record includes `mram_fault_evidence`
+with `contract_version` (`1`), `exact` (`true` when every required field is
+consistent), `operation_kind` (`"program"` or `"erase"`), the selected and
+backend write/erase indices (`selected_write_index` / `backend_write_index` or
 `selected_erase_index` / `backend_erase_index`), absolute address
-(`program_address` / `erase_address`), offset, exact unit size (`program_width` /
-`erase_size`), intended/pre/post byte strings (`intended_bytes`,
-`pre_program_bytes` / `pre_erase_bytes`, `post_fault_bytes` /
-`post_erase_bytes`), uncorrectable marks (`word_marked_uncorrectable`,
-`uncorrectable_word_address`, `uncorrectable_words`), and the ordered
-operation trace (`write_trace` or `erase_trace`). `fault_snapshot` describes the
-immediate post-fault persistent-memory image with its SHA-256, closest declared
-image, differing-byte count, and compact differing ranges. The raw snapshot is
-stored in `fault_snapshot_file`. Missing or contradictory address/width data is
-an infrastructure error and cannot contribute valid campaign evidence.
+(`program_address` / `erase_address`), `offset`, exact unit size
+(`program_width` / `erase_size`), intended/pre/post byte strings
+(`intended_bytes`, `pre_program_bytes` / `pre_erase_bytes`,
+`post_fault_bytes` / `post_erase_bytes`), uncorrectable marks
+(`word_marked_uncorrectable`, `uncorrectable_word_address`,
+`uncorrectable_words`), operation trace length (`write_trace_count` or
+`erase_trace_count`), and when available `fault_pc` and `fault_call_context`.
+The full ordered trace list (`write_trace` or `erase_trace`) is omitted by
+default and embedded only when `TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE=1`;
+`summary.runtime_sweep.failures[].mram_fault_evidence` mirrors the trace count
+as `write_trace_events` or `erase_trace_events`. Recovery state-search
+(`fault_type: "rs"`) and explicit multi-cut (`fault_type: "p2:..."` / `pc:...`)
+rows record per-cut locations in `recovery_state_search.chain.cuts[]` /
+`phase2_fault` and their post-cut image comparison in `fault_snapshot` rather
+than single-cut `mram_fault_evidence` or `fault_snapshot_file`.
+`fault_snapshot` describes the immediate post-fault persistent-memory image
+with its SHA-256, closest declared image, differing-byte count, and compact
+differing ranges. For single-cut rows where a raw snapshot is captured,
+`fault_snapshot_file` points into the kept `audit_runs/` directory when
+`--keep-run-artifacts` is passed, or to a copied file in
+`<report>.snapshots/` beside the finished JSON report otherwise, so every
+`fault_snapshot_file` in a finished report exists on disk. Missing or
+contradictory address/width data is an infrastructure error and cannot
+contribute valid campaign evidence.
 
 ### Failure classes
 
@@ -5735,9 +5750,9 @@ runtime_sweep_results[]                 -- per-point detail
   .fault_class                          -- recoverable/previous_image/wrong_image/unrecoverable
   .signals                              -- raw harness signals (VTOR, markers, etc.)
   .recovery_coverage                    -- (when recovery_coverage is enabled) per-boot executed probe PCs and recording overhead
-  .mram_fault_evidence                  -- exact program/erase bytes, address, width/size, uncorrectable marks, trace
+  .mram_fault_evidence                  -- (single-cut MRAM rows) contract_version, exact, exact program/erase bytes, address, offset, width/size, uncorrectable marks, write_trace_count/erase_trace_count (full write_trace/erase_trace when TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE=1), optional fault_pc/fault_call_context
   .fault_snapshot                       -- immediate digest, closest image, byte ranges
-  .fault_snapshot_file                  -- raw immediate persistent-memory snapshot
+  .fault_snapshot_file                  -- (single-cut MRAM rows) path to raw immediate persistent-memory snapshot (in audit_runs/ with --keep-run-artifacts, or materialized in <report>.snapshots/ otherwise)
   .postmortem_partition_dump            -- (no_boot only) slot header/trailer data
   .resume_trace                         -- (no_boot only) PC samples from second boot
 ```

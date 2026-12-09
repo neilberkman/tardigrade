@@ -496,6 +496,26 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Rejudge state-mode/derived-field/summary parity and durable `fault_snapshot_file` materialization:**
+  - Updated `scripts/rejudge_report.py` to support state-mode reports
+    (evaluating `vtor_in_slot` and `pc_in_slot` from `signals.vector_base`,
+    `signals.vector_reset`, and `signals.vector_valid`, and allowing omitted
+    `marker_actual`/`marker_ok` on non-booting state-mode rows), synchronize
+    `initial_boot_outcome`, `final_boot_outcome`, `multi_boot_analysis.final_outcome`,
+    `effective_outcome`, `fault_class`, and `summary.runtime_sweep.failure_outcomes`
+    when rejudging flips `boot_outcome`, read and rejudge
+    `summary.multi_fault_runtime_sweep` / `multi_fault_results`, omit
+    `known_finding_counts` when `known_findings` is not configured, and share
+    `finalize_runtime_sweep_summary()` in `scripts/audit_report.py` with
+    `scripts/audit_bootloader.py` so `point_counts.sources` and
+    `compatibility_field_scopes` match live audits.
+  - Updated `scripts/audit_bootloader.py` to materialize temporary
+    `fault_snapshot_file` artifacts into `<report>.snapshots/` beside the
+    output report when `--keep-run-artifacts` is not set (and omit any missing
+    paths) so every `fault_snapshot_file` in a finished report exists on disk
+    after exit, and updated `docs/writing-profiles.md` and
+    `docs/report-formats.md` with the exact `mram_fault_evidence` keys and
+    single-cut vs state-search/multi-cut scope.
 - **JUnit XSD conformance, pinned offline report schemas, SARIF `executionSuccessful`, and coverage-incomplete verdict option names:**
   - Moved per-testcase metadata (`fault_at`, `fault_type`, `operation_kind`,
     `fault_evidence`, `marginal_operations`, `fault_snapshot`) in
