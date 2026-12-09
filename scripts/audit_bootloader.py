@@ -6900,6 +6900,59 @@ def _run_initial_state_matrix(
     return 0
 
 
+def check_profile(
+    profile_path: Union[str, Path],
+    *,
+    repo_root: Optional[Union[str, Path]] = None,
+    strict: bool = False,
+    strict_root: Optional[Union[str, Path]] = None,
+    allow_unknown_keys: bool = False,
+) -> ProfileConfig:
+    """Run the audit's pre-Renode profile load and runtime-input checks without booting Renode.
+
+    Validates profile YAML, optional strict rules and asset containment,
+    resolved initial states, evaluation-mode compatibility, flash wear mode,
+    runtime input paths, platform .repl backend and slot bounds, fault-type
+    compatibility, and multi-component / replay-only constraints. Writes no
+    files and never checks for or launches Renode.
+    """
+    resolved_repo_root = Path(repo_root) if repo_root else REPO_ROOT
+    resolved_strict_root = Path(strict_root) if strict_root is not None else None
+    load_kwargs: Dict[str, Any] = {
+        "strict": bool(strict),
+        "strict_root": resolved_strict_root,
+        "repo_root": resolved_repo_root,
+    }
+    if allow_unknown_keys:
+        load_kwargs["allow_unknown_keys"] = True
+    profile = load_profile(profile_path, **load_kwargs)
+    candidates = (
+        [profile.resolve_initial_state(state) for state in profile.initial_states]
+        if getattr(profile, "initial_states", None)
+        else [profile]
+    )
+    for candidate in candidates:
+        if strict:
+            _validate_profile_asset_containment(candidate, resolved_repo_root)
+        eval_mode = candidate.fault_sweep.evaluation_mode or "execute"
+        try:
+            validate_runtime_fault_mode_compat(candidate, eval_mode)
+        except RuntimeError as exc:
+            raise ProfileError(str(exc)) from exc
+        if candidate.memory.flash_wear and eval_mode != "execute":
+            raise ProfileError("flash wear requires an execute control")
+        validate_profile_runtime_inputs(candidate, resolved_repo_root)
+        if candidate.is_multi_component and any(
+            component.to_profile_config(candidate).fault_sweep.phase2_fault.state_search.corpus.enabled
+            for component in candidate.multi_component.components
+        ):
+            raise ProfileError("chain corpus does not support multi-component state searches")
+        ss_cfg = candidate.fault_sweep.phase2_fault.state_search
+        if ss_cfg.replay_only and not ss_cfg.corpus.path:
+            raise ProfileError("state_search.replay_only requires corpus.path or --corpus")
+    return profile
+
+
 def main() -> int:
     args = parse_args()
     if args.initial_state or args.resume_state_search:

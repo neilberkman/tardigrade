@@ -1011,7 +1011,7 @@ success_criteria:
   vtor_in_slot: exec
 fault_sweep:
   mode: runtime
-  evaluation_mode: trace_replay
+  evaluation_mode: execute
   sweep_strategy: full
   fault_types: [power_loss, interrupted_erase]
   include_erase_fault_points: true
@@ -1234,7 +1234,7 @@ success_criteria:
   vtor_in_slot: exec
 fault_sweep:
   mode: runtime
-  evaluation_mode: trace_replay
+  evaluation_mode: execute
   fault_types: [power_loss, interrupted_erase]
   include_erase_fault_points: true
   trace_replay_cross_check:
@@ -1291,7 +1291,7 @@ success_criteria:
   vtor_in_slot: exec
 fault_sweep:
   mode: runtime
-  evaluation_mode: trace_replay
+  evaluation_mode: execute
   fault_types: [power_loss, interrupted_erase]
   include_erase_fault_points: true
   trace_replay_cross_check:

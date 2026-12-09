@@ -1933,9 +1933,11 @@ class RecoveryStateSearchConfig:
             raise ProfileError("state_search.shard_index must be an integer in [0, shard_count)")
         self.shard_count = shard_count
         self.shard_index = shard_index
-        self.shard_partition = str(
-            shard_partition or "state_identity"
-        ).strip().lower()
+        if not isinstance(shard_partition, str):
+            raise ProfileError(
+                "state_search.shard_partition must be state_identity or call_context"
+            )
+        self.shard_partition = shard_partition.strip().lower()
         if self.shard_partition not in ("state_identity", "call_context"):
             raise ProfileError(
                 "state_search.shard_partition must be state_identity or call_context"
@@ -3748,7 +3750,23 @@ class FaultSweepConfig:
             )
         self.runfor_watchdog_timeout_s = runfor_watchdog_timeout_s
         self.fault_types = ["power_loss"] if fault_types is None else list(fault_types)
-        self.evaluation_mode = evaluation_mode
+        if evaluation_mode is None:
+            self.evaluation_mode = None
+        else:
+            if not isinstance(evaluation_mode, str):
+                raise ProfileError(
+                    "fault_sweep.evaluation_mode: expected 'execute' or 'state', got {!r}".format(
+                        evaluation_mode
+                    )
+                )
+            normalized_eval = evaluation_mode.strip().lower()
+            if normalized_eval not in ("execute", "state"):
+                raise ProfileError(
+                    "fault_sweep.evaluation_mode: expected 'execute' or 'state', got {!r}".format(
+                        evaluation_mode
+                    )
+                )
+            self.evaluation_mode = normalized_eval
         self.sweep_strategy = str(sweep_strategy).strip()
         if self.sweep_strategy not in VALID_SWEEP_STRATEGIES:
             raise ProfileError(
@@ -7072,7 +7090,11 @@ class ProfileConfig:
             vars_list.append("WRITEBACK_BUFFER_CAPACITY:{}".format(wb.buffer_capacity))
             barrier_strs = []
             for b in wb.barriers:
-                barrier_strs.append(str(b.get("address", b.get("symbol", ""))))
+                addr = b.get("address")
+                if isinstance(addr, int) and not isinstance(addr, bool):
+                    barrier_strs.append("0x{:X}".format(addr))
+                else:
+                    barrier_strs.append(str(addr if addr is not None else b.get("symbol", "")))
             vars_list.append("WRITEBACK_BARRIERS:{}".format(",".join(barrier_strs)))
             vars_list.append(
                 "WRITEBACK_ERASE_FLUSHES:{}".format("true" if wb.erase_flushes_domain else "false")
@@ -8938,6 +8960,99 @@ def _parse_stimulus_early_stop(raw: Any) -> Dict[str, Any]:
     return parsed
 
 
+def _is_non_executable_nvm_platform(platform: str) -> bool:
+    platform_name = Path(platform).name.lower()
+    return (
+        ("nvm" in platform_name or "otp" in platform_name)
+        and "flash_fast" not in platform_name
+        and "hybrid" not in platform_name
+        and "external_nvm" not in platform_name
+    )
+
+
+def _parse_evaluation_mode(
+    raw: Dict[str, Any], *, default: Optional[str] = None
+) -> Optional[str]:
+    if "evaluation_mode" not in raw:
+        return default
+    value = raw["evaluation_mode"]
+    if not isinstance(value, str):
+        raise ProfileError(
+            "fault_sweep.evaluation_mode: expected 'execute' or 'state', got {!r}".format(
+                value
+            )
+        )
+    normalized = value.strip().lower()
+    if normalized not in ("execute", "state"):
+        raise ProfileError(
+            "fault_sweep.evaluation_mode: expected 'execute' or 'state', got {!r}".format(
+                value
+            )
+        )
+    return normalized
+
+
+def _parse_writeback_barriers(
+    raw_barriers: Any,
+    *,
+    symbol_source: Optional[str],
+    profile_path: Optional[Path],
+    resolve_symbols: bool = True,
+) -> List[Dict[str, Any]]:
+    if raw_barriers is None:
+        return []
+    if not isinstance(raw_barriers, list):
+        raise ProfileError("fault_sweep.writeback.barriers: expected list")
+    parsed: List[Dict[str, Any]] = []
+    for index, item in enumerate(raw_barriers):
+        ctx = "fault_sweep.writeback.barriers[{}]".format(index)
+        if not isinstance(item, dict):
+            raise ProfileError("{}: expected mapping".format(ctx))
+        _reject_unknown_keys(item, frozenset({"address", "symbol", "type"}), ctx)
+        barrier_type: Optional[str] = None
+        if "type" in item:
+            if not isinstance(item["type"], str) or not item["type"].strip():
+                raise ProfileError("{}.type: expected non-empty string".format(ctx))
+            barrier_type = item["type"].strip()
+        has_addr = "address" in item and item["address"] is not None
+        has_sym = "symbol" in item and item["symbol"] is not None
+        if "address" in item and item["address"] is None:
+            raise ProfileError("{}.address: expected non-negative integer".format(ctx))
+        if "symbol" in item and item["symbol"] is None:
+            raise ProfileError("{}.symbol: expected non-empty string".format(ctx))
+        if has_addr == has_sym:
+            raise ProfileError(
+                "{}: expected exactly one of 'address' or 'symbol'".format(ctx)
+            )
+        if has_addr:
+            addr = _parse_int(item["address"], ctx + ".address")
+            if addr < 0:
+                raise ProfileError(
+                    "{}.address: expected non-negative integer, got {!r}".format(
+                        ctx, item["address"]
+                    )
+                )
+            entry_out: Dict[str, Any] = {"address": addr}
+        else:
+            sym = item["symbol"]
+            if not isinstance(sym, str) or not sym.strip():
+                raise ProfileError("{}.symbol: expected non-empty string".format(ctx))
+            if resolve_symbols:
+                resolved_name, resolved_addr = _resolve_boundary_symbol(
+                    sym,
+                    symbol_elf=symbol_source,
+                    profile_path=profile_path,
+                    field=ctx + ".symbol",
+                )
+                entry_out = {"symbol": resolved_name, "address": resolved_addr}
+            else:
+                entry_out = {"symbol": sym.strip()}
+        if barrier_type is not None:
+            entry_out["type"] = barrier_type
+        parsed.append(entry_out)
+    return parsed
+
+
 def _parse_fault_sweep(
     raw: Optional[Dict[str, Any]],
     *,
@@ -8945,9 +9060,10 @@ def _parse_fault_sweep(
     symbols_elf: Optional[str] = None,
     profile_path: Optional[Path] = None,
     persistent_ranges: Optional[Sequence[PersistentRangeConfig]] = None,
+    default_evaluation_mode: Optional[str] = None,
 ) -> FaultSweepConfig:
     if raw is None:
-        return FaultSweepConfig()
+        return FaultSweepConfig(evaluation_mode=default_evaluation_mode)
     if not isinstance(raw, dict):
         raise ProfileError("fault_sweep: expected mapping")
     removed_keys = {
@@ -8979,9 +9095,7 @@ def _parse_fault_sweep(
         "fault_sweep.fault_types",
         allow_empty=True,
     )
-    eval_mode = raw.get("evaluation_mode")
-    if eval_mode is not None:
-        eval_mode = str(eval_mode)
+    eval_mode = _parse_evaluation_mode(raw, default=default_evaluation_mode)
     if "hash_bypass_symbols" in raw:
         raise ProfileError(
             "fault_sweep.hash_bypass_symbols was renamed to "
@@ -9113,22 +9227,32 @@ def _parse_fault_sweep(
         )
     if (
         durability_model == "writeback"
-        and str(eval_mode or "").strip().lower() != "execute"
+        and eval_mode != "execute"
     ):
         raise ProfileError(
             "fault_sweep.durability_model=writeback requires "
             "fault_sweep.evaluation_mode 'execute'"
         )
+    symbol_source = symbols_elf or bootloader_elf
     writeback = None
     if durability_model == "writeback":
-        wb_raw = raw.get("writeback") or {}
-        barriers = wb_raw.get("barriers", [])
+        wb_raw = raw.get("writeback")
+        if wb_raw is None:
+            wb_raw = {}
+        elif not isinstance(wb_raw, dict):
+            raise ProfileError("fault_sweep.writeback: expected mapping")
         domains = wb_raw.get("domains", "auto")
         if domains not in ("auto", None):
             raise ProfileError(
                 "fault_sweep.writeback.domains: custom domains are not supported; "
                 "use 'auto'"
             )
+        barriers = _parse_writeback_barriers(
+            wb_raw.get("barriers", []),
+            symbol_source=symbol_source,
+            profile_path=profile_path,
+            resolve_symbols=True,
+        )
         writeback = WritebackConfig(
             buffer_capacity=wb_raw.get("buffer_capacity", "auto"),
             domains="auto",
@@ -9138,8 +9262,17 @@ def _parse_fault_sweep(
                 "fault_sweep.writeback.erase_flushes_domain",
             ),
         )
-
-    symbol_source = symbols_elf or bootloader_elf
+    elif raw.get("writeback") is not None:
+        wb_raw = raw.get("writeback")
+        if not isinstance(wb_raw, dict):
+            raise ProfileError("fault_sweep.writeback: expected mapping")
+        if "barriers" in wb_raw:
+            _parse_writeback_barriers(
+                wb_raw.get("barriers"),
+                symbol_source=symbol_source,
+                profile_path=profile_path,
+                resolve_symbols=False,
+            )
     if "tracking_start_address" in raw and "tracking_start_symbol" in raw:
         raise ProfileError(
             "fault_sweep.tracking_start_symbol: use either tracking_start_address "
@@ -9391,7 +9524,7 @@ def _parse_fault_sweep(
             raise ProfileError(
                 "fault_sweep.recovery_coverage requires fault_sweep.mode runtime"
             )
-        if str(fs_cfg.evaluation_mode or "execute").strip().lower() == "state":
+        if fs_cfg.evaluation_mode != "execute":
             raise ProfileError(
                 "fault_sweep.recovery_coverage requires "
                 "fault_sweep.evaluation_mode execute"
@@ -9421,7 +9554,7 @@ def _parse_fault_sweep(
             "fault_sweep.phase2_fault.first_fault_types: interrupted_erase "
             "requires fault_sweep.include_erase_fault_points: true"
         )
-    if fs_cfg.recovery_tracking_start_address is not None and fs_cfg.evaluation_mode == "state":
+    if fs_cfg.recovery_tracking_start_address is not None and fs_cfg.evaluation_mode != "execute":
         raise ProfileError("fault_sweep.recovery_tracking_start_address requires execute evaluation mode")
     if fs_cfg.phase2_fault.state_search.enabled:
         ss_cfg = fs_cfg.phase2_fault.state_search
@@ -9429,7 +9562,7 @@ def _parse_fault_sweep(
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search requires fault_sweep.mode runtime"
             )
-        if str(fs_cfg.evaluation_mode or "").strip().lower() != "execute":
+        if fs_cfg.evaluation_mode != "execute":
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search requires "
                 "fault_sweep.evaluation_mode execute"
@@ -9462,7 +9595,7 @@ def _parse_fault_sweep(
                 ):
                     ss_cfg.determinism_preflight = 1
     if fs_cfg.marginal_operations.enabled:
-        if str(fs_cfg.evaluation_mode or "").strip().lower() != "execute":
+        if fs_cfg.evaluation_mode != "execute":
             raise ProfileError(
                 "fault_sweep.marginal_operations requires "
                 "fault_sweep.evaluation_mode execute"
@@ -9510,7 +9643,7 @@ def _parse_fault_sweep(
             )
     if (
         fs_cfg.phase2_fault.chains
-        and str(fs_cfg.evaluation_mode or "execute").strip().lower() != "execute"
+        and fs_cfg.evaluation_mode != "execute"
     ):
         raise ProfileError(
             "fault_sweep.phase2_fault.chains requires "
@@ -10192,7 +10325,9 @@ def _parse_recovery_state_search(
         ),
         shard_count=raw.get("shard_count", 1),
         shard_index=raw.get("shard_index", 0),
-        shard_partition=raw.get("shard_partition", "state_identity"),
+        shard_partition=(
+            raw["shard_partition"] if "shard_partition" in raw else "state_identity"
+        ),
         order=str(raw.get("order", "breadth_first")),
         max_boots_without_new_coverage=max_boots_without_new_coverage,
         corpus=corpus,
@@ -14311,11 +14446,15 @@ def _parse_component(
         profile_path=profile_path,
         ctx=ctx + ".success_criteria",
     )
+    component_default_eval_mode = (
+        "state" if _is_non_executable_nvm_platform(platform) else "execute"
+    )
     fault_sweep = (
         _parse_fault_sweep(
             raw.get("fault_sweep"),
             bootloader_elf=bootloader_elf,
             profile_path=profile_path,
+            default_evaluation_mode=component_default_eval_mode,
         )
         if "fault_sweep" in raw
         else None
@@ -14323,7 +14462,7 @@ def _parse_component(
     if (
         success_criteria.approved_image_running is not None
         and fault_sweep is not None
-        and str(fault_sweep.evaluation_mode or "state").strip().lower() != "execute"
+        and fault_sweep.evaluation_mode != "execute"
     ):
         raise ProfileError(
             "{}.success_criteria.approved_image_running requires bounded CPU "
@@ -14415,6 +14554,140 @@ def _parse_invariant_providers(raw: Optional[Any]) -> List[str]:
     raise ProfileError("invariant_providers: expected string or list of strings")
 
 
+_STRICT_INVARIANT_CONFIG_KEYS = frozenset({
+    "semantic_state_stage",
+    "stimulus_completion",
+    "success_implies_effect",
+    "state_relations",
+    "transaction_state_isolation",
+    "reference_state_atomicity",
+    "persistent_state_fail_closed",
+    "atomic_state_groups",
+    "monotonic_state_fields",
+    "zephyr_fcb_durability",
+})
+
+
+def _validate_atomic_state_groups_config(raw: Any) -> None:
+    """Validate invariant_config.atomic_state_groups at profile load time."""
+    if not isinstance(raw, list) or not raw:
+        raise ProfileError(
+            "invariant_config.atomic_state_groups: expected non-empty list of group mappings"
+        )
+    for group_index, group in enumerate(raw):
+        gctx = "invariant_config.atomic_state_groups[{}]".format(group_index)
+        if not isinstance(group, dict):
+            raise ProfileError("{}: expected mapping".format(gctx))
+        _reject_unknown_keys(group, frozenset({"name", "members"}), gctx)
+        if "name" in group and (
+            not isinstance(group["name"], str) or not group["name"].strip()
+        ):
+            raise ProfileError("{}.name: expected non-empty string".format(gctx))
+        members = group.get("members")
+        if not isinstance(members, list) or len(members) < 2:
+            raise ProfileError(
+                "{}.members: expected list of at least two member mappings".format(gctx)
+            )
+        for member_index, member in enumerate(members):
+            mctx = "{}.members[{}]".format(gctx, member_index)
+            if not isinstance(member, dict):
+                raise ProfileError("{}: expected mapping".format(mctx))
+            _reject_unknown_keys(
+                member, frozenset({"path", "before", "after"}), mctx
+            )
+            path = member.get("path")
+            if not isinstance(path, str) or not path.strip():
+                raise ProfileError("{}.path: expected non-empty string".format(mctx))
+            if "before" not in member or "after" not in member:
+                raise ProfileError(
+                    "{}: requires 'before' and 'after'".format(mctx)
+                )
+            if member["before"] == member["after"]:
+                raise ProfileError(
+                    "{}: 'before' and 'after' must differ".format(mctx)
+                )
+
+
+def _validate_monotonic_state_fields_config(raw: Any) -> None:
+    """Validate invariant_config.monotonic_state_fields at profile load time."""
+    valid_dirs = ("nondecreasing", "nonincreasing")
+    if isinstance(raw, dict):
+        has_paths_key = "paths" in raw or "fields" in raw
+        if has_paths_key:
+            _reject_unknown_keys(
+                raw,
+                frozenset({"paths", "fields", "direction"}),
+                "invariant_config.monotonic_state_fields",
+            )
+            if "paths" in raw and "fields" in raw:
+                raise ProfileError(
+                    "invariant_config.monotonic_state_fields: specify either 'paths' or 'fields', not both"
+                )
+            direction = raw.get("direction", "nondecreasing")
+            if not isinstance(direction, str) or direction not in valid_dirs:
+                raise ProfileError(
+                    "invariant_config.monotonic_state_fields.direction: expected 'nondecreasing' or 'nonincreasing'"
+                )
+            paths = raw.get("paths") if "paths" in raw else raw.get("fields")
+        else:
+            if not raw:
+                raise ProfileError(
+                    "invariant_config.monotonic_state_fields: expected non-empty mapping or list"
+                )
+            if set(raw) == {"direction"}:
+                raise ProfileError(
+                    "invariant_config.monotonic_state_fields: requires 'paths' or 'fields'"
+                )
+            for field_path, field_dir in raw.items():
+                if field_path == "direction":
+                    if not isinstance(field_dir, str) or field_dir not in valid_dirs:
+                        raise ProfileError(
+                            "invariant_config.monotonic_state_fields.direction: expected 'nondecreasing' or 'nonincreasing'"
+                        )
+                    continue
+                if not isinstance(field_path, str) or not field_path.strip():
+                    raise ProfileError(
+                        "invariant_config.monotonic_state_fields: path key must be a non-empty string"
+                    )
+                if not isinstance(field_dir, str) or field_dir not in valid_dirs:
+                    raise ProfileError(
+                        "invariant_config.monotonic_state_fields.{}: expected 'nondecreasing' or 'nonincreasing', got {!r}".format(
+                            field_path, field_dir
+                        )
+                    )
+            return
+    elif isinstance(raw, list):
+        paths = raw
+    else:
+        raise ProfileError(
+            "invariant_config.monotonic_state_fields: expected mapping or list"
+        )
+
+    if not isinstance(paths, list) or not paths:
+        raise ProfileError(
+            "invariant_config.monotonic_state_fields: paths must be a non-empty list"
+        )
+    for index, entry in enumerate(paths):
+        ectx = "invariant_config.monotonic_state_fields.paths[{}]".format(index)
+        if isinstance(entry, dict):
+            _reject_unknown_keys(entry, frozenset({"path", "direction"}), ectx)
+            path = entry.get("path")
+            if not isinstance(path, str) or not path.strip():
+                raise ProfileError("{}.path: expected non-empty string".format(ectx))
+            if "direction" in entry:
+                edir = entry["direction"]
+                if not isinstance(edir, str) or edir not in valid_dirs:
+                    raise ProfileError(
+                        "{}.direction: expected 'nondecreasing' or 'nonincreasing'".format(
+                            ectx
+                        )
+                    )
+        elif not isinstance(entry, str) or not entry.strip():
+            raise ProfileError(
+                "{}: expected non-empty string or mapping with 'path'".format(ectx)
+            )
+
+
 def _parse_invariant_config(raw: Optional[Any]) -> Dict[str, Any]:
     if raw is None:
         return {}
@@ -14455,6 +14728,10 @@ def _parse_invariant_config(raw: Optional[Any]) -> Dict[str, Any]:
         _validate_persistent_state_fail_closed_config(
             parsed["persistent_state_fail_closed"]
         )
+    if "atomic_state_groups" in parsed and parsed["atomic_state_groups"] is not None:
+        _validate_atomic_state_groups_config(parsed["atomic_state_groups"])
+    if "monotonic_state_fields" in parsed and parsed["monotonic_state_fields"] is not None:
+        _validate_monotonic_state_fields_config(parsed["monotonic_state_fields"])
     if "stimulus_completion" in parsed and parsed["stimulus_completion"] is not None:
         parsed["stimulus_completion"] = _parse_stimulus_config(
             parsed["stimulus_completion"],
@@ -16863,12 +17140,21 @@ def _validate_strict_profile_data(
         _validate_strict_path_list(data.get("extra_peripherals"), "extra_peripherals")
         _validate_strict_path_list(data.get("invariant_providers"), "invariant_providers")
         _validate_strict_path_list(data.get("bundle_support_files"), "bundle_support_files")
-    if "invariant_config" in data and isinstance(data.get("invariant_config"), dict):
-        if "success_implies_effect" in data["invariant_config"] and (
-            enforce_strict_rules or data["invariant_config"].get("success_implies_effect") is not None
+    if "invariant_config" in data and data.get("invariant_config") is not None:
+        inv_cfg = data["invariant_config"]
+        if not isinstance(inv_cfg, dict):
+            raise ProfileError("invariant_config: expected mapping")
+        if not data.get("invariant_providers"):
+            _reject_unknown_keys(
+                inv_cfg,
+                _STRICT_INVARIANT_CONFIG_KEYS,
+                "invariant_config",
+            )
+        if "success_implies_effect" in inv_cfg and (
+            enforce_strict_rules or inv_cfg.get("success_implies_effect") is not None
         ):
             _validate_success_implies_effect_config(
-                data["invariant_config"].get("success_implies_effect")
+                inv_cfg.get("success_implies_effect")
             )
 
     if enforce_strict_rules:
@@ -17499,24 +17785,16 @@ def _load_profile(
         profile_path=path,
         allowed_images=bool(success_criteria.allowed_images),
     )
+    is_non_executable_nvm_platform = _is_non_executable_nvm_platform(platform)
+    default_eval_mode = "state" if is_non_executable_nvm_platform else "execute"
     fault_sweep = _parse_fault_sweep(
         data.get("fault_sweep"),
         bootloader_elf=bootloader_elf,
         symbols_elf=symbols_elf,
         profile_path=path,
         persistent_ranges=memory.persistent_ranges,
+        default_evaluation_mode=default_eval_mode,
     )
-    platform_name = Path(platform).name.lower()
-    is_non_executable_nvm_platform = (
-        ("nvm" in platform_name or "otp" in platform_name)
-        and "flash_fast" not in platform_name
-        and "hybrid" not in platform_name
-        and "external_nvm" not in platform_name
-    )
-    if fault_sweep.evaluation_mode is None:
-        fault_sweep.evaluation_mode = (
-            "state" if is_non_executable_nvm_platform else "execute"
-        )
     if fault_sweep.evaluation_mode == "state" and len(memory.slots) > 2:
         raise ProfileError(
             "fault_sweep.evaluation_mode 'state' models a two-slot direct "
@@ -17526,14 +17804,14 @@ def _load_profile(
         )
     if (
         fault_sweep.calibration_stop.enabled
-        and str(fault_sweep.evaluation_mode or "").strip().lower() == "state"
+        and fault_sweep.evaluation_mode != "execute"
     ):
         raise ProfileError(
             "fault_sweep.calibration_stop requires execute evaluation mode"
         )
     if (
         success_criteria.approved_image_running is not None
-        and str(fault_sweep.evaluation_mode or "state").strip().lower() != "execute"
+        and fault_sweep.evaluation_mode != "execute"
     ):
         raise ProfileError(
             "success_criteria.approved_image_running requires bounded CPU "
@@ -17541,7 +17819,7 @@ def _load_profile(
         )
     if (
         success_criteria.terminal_after_reset
-        and str(fault_sweep.evaluation_mode or "").strip().lower() == "state"
+        and fault_sweep.evaluation_mode != "execute"
     ):
         raise ProfileError(
             "success_criteria.terminal_after_reset requires execute evaluation mode"
@@ -17567,7 +17845,7 @@ def _load_profile(
         )
     if (
         success_criteria.allow_fault_after_success
-        and str(fault_sweep.evaluation_mode or "").strip().lower() == "state"
+        and fault_sweep.evaluation_mode != "execute"
     ):
         raise ProfileError(
             "success_criteria.allow_fault_after_success requires execute evaluation mode"
@@ -17632,7 +17910,7 @@ def _load_profile(
             phase.success_criteria.approved_image_running is not None
             for phase in update_sequence
         )
-        and str(fault_sweep.evaluation_mode or "state").strip().lower() != "execute"
+        and fault_sweep.evaluation_mode != "execute"
     ):
         raise ProfileError(
             "success_criteria.approved_image_running requires bounded CPU "
@@ -17789,6 +18067,22 @@ def _load_profile(
             "invariants includes persistent_state_fail_closed but "
             "invariant_config.persistent_state_fail_closed is missing"
         )
+    if (
+        "atomic_state_groups" in invariants
+        and not invariant_config.get("atomic_state_groups")
+    ):
+        raise ProfileError(
+            "invariants includes atomic_state_groups but "
+            "invariant_config.atomic_state_groups is missing"
+        )
+    if (
+        "monotonic_state_fields" in invariants
+        and not invariant_config.get("monotonic_state_fields")
+    ):
+        raise ProfileError(
+            "invariants includes monotonic_state_fields but "
+            "invariant_config.monotonic_state_fields is missing"
+        )
     _validate_success_effect_runtime_compatibility(
         fault_sweep, invariants, effect_contracts
     )
@@ -17827,7 +18121,7 @@ def _load_profile(
             raise ProfileError(
                 "boundary campaign follow_up requires a real update_sequence"
             )
-        if str(fault_sweep.evaluation_mode or "").strip().lower() != "execute":
+        if fault_sweep.evaluation_mode != "execute":
             raise ProfileError(
                 "boundary campaign follow_up requires fault_sweep.evaluation_mode: execute"
             )
@@ -17948,10 +18242,7 @@ def _load_profile(
     if (
         success_criteria is not None
         and bool(getattr(success_criteria, "image_hash", False))
-        and str(getattr(fault_sweep, "evaluation_mode", None) or "state")
-        .strip()
-        .lower()
-        != "execute"
+        and getattr(fault_sweep, "evaluation_mode", None) != "execute"
     ):
         import warnings
 

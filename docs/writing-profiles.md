@@ -1214,12 +1214,15 @@ names exist in `memory.slots`, and that configured `fault_types` have the
 required platform peripherals (`OTPMemory`, `I2CFaultProxy`,
 `GenericNvmController`, or an erase-capable flash backend).
 
-Use `audit_bootloader.py --strict-profile` or set `strict_validation: true` in
-the YAML for CI-facing profiles. In addition to rejecting unknown fields,
-strict validation requires at least one observable success criterion and
-requires platform, firmware, image, setup, probe, provider, hook, component,
-and phase asset paths to be relative and remain beneath the selected repository
-root.
+Use `tardigrade check --profile path/to/profile.yaml --strict-profile` (with
+repeatable `--profile` and optional `--repo-root`) to run the full loader and
+pre-Renode input, `.repl`, slot, and mode checks without launching Renode or
+writing any files. Use `audit_bootloader.py --strict-profile` or set
+`strict_validation: true` in the YAML for CI-facing profiles. In addition to
+rejecting unknown fields, strict validation requires at least one observable
+success criterion and requires platform, firmware, image, setup, probe,
+provider, hook, component, and phase asset paths to be relative and remain
+beneath the selected repository root.
 
 For `base_profile`, strict validation rejects empty or absolute paths and checks that the resolved target stays within the active directory boundary. `load_profile` accepts an optional `strict_root` boundary and defaults to the directory containing the child profile when `strict_root` is `None`. Relative `base_profile` paths may use `..` segments when the resolved target remains inside that boundary. `audit_bootloader.py` passes `--repo-root` as `strict_root` only when `--repo-root` is given on the command line, which allows a profile in a subdirectory to inherit from a base profile higher in the same repository tree.
 
