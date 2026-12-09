@@ -468,7 +468,18 @@ jobs:
           python3 -m pip install -r requirements-test.txt
 
       - name: Run pytest shard ${{ matrix.shard }}/4
-        run: python3 scripts/pytest_shards.py --shard "${{ matrix.shard }}/4" -- -q
+        run: python3 scripts/pytest_shards.py --shard "${{ matrix.shard }}/4" -- -q --junitxml="results/pytest-shard-${{ matrix.shard }}.xml"
+
+      - name: Check CI shard manifests
+        if: matrix.shard == 1
+        run: python3 scripts/check_ci_shard_balance.py
+
+      - name: Upload pytest timings
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pytest-junit-${{ matrix.shard }}
+          path: results/pytest-shard-${{ matrix.shard }}.xml
 
   runtime-self-update-e2e:
     runs-on: ubuntu-22.04

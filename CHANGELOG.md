@@ -13,6 +13,13 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `scripts/check_ci_shard_balance.py` (`check`, `refresh-pytest`,
+  `refresh-self-test`, `plan-self-test`) and `--shard` / `--timings-output`
+  on `scripts/check_examples_to_study.py` to shard "Examples to study" and
+  `nxboot_style` execute-mode checks across all five `self-test` CI shards,
+  skip `ci_skip_examples` rows already covered by `pr-differentials`, pin
+  `requires_toolchain` pytest modules to shard 1, and enforce complete,
+  balanced pytest and self-test runtime manifests in CI.
 - Shared cross-process C# peripheral assembly cache and multi-profile session
   reuse (`--peripheral-cache-dir`, `TARDIGRADE_PERIPHERAL_CACHE_DIR`,
   `--output-dir`, and repeatable `--profile` / `--output` on
