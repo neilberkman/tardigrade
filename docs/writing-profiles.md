@@ -5434,9 +5434,12 @@ known_findings:
     boot_outcomes: [hard_fault, success]
 ```
 
-`finding_codes` and the legacy `failed_checks` matcher retain their
-any-overlap behavior. Use `exactly_finding_codes` to require equality with the
-full observed code set and `none_finding_codes` to reject listed codes.
+The three legacy lists (`finding_codes`, `failed_checks`, and
+`failed_memory_checks`) form one any-overlap test: a row matches when it shares
+a value with any of the three lists. Use the `exactly_*` and `none_*` forms
+(`exactly_finding_codes`, `none_finding_codes`, `exactly_failed_checks`,
+`none_failed_checks`, `exactly_failed_memory_checks`,
+`none_failed_memory_checks`) to require each dimension independently.
 `fault_class` accepts one value or a list of accepted values. The corresponding
 failed-check matchers are `exactly_failed_checks` and `none_failed_checks`,
 which compare only invariant, semantic assertion, semantic observation, and
@@ -5598,10 +5601,20 @@ are intentionally omitted. Violating rewritten paths also supply
 `written_path_values`. Custom invariants continue to use the convention above.
 
 Counts are by `state_identity`, so multiple cut points that reach the same
-persistent bytes count once. Every result row assigned to that identity must
-independently satisfy the class, including its cut chain and cycle outcomes;
-conflicting rows make the state unclassified. A state must match exactly one
-class. With `--fail-on-unclassified-findings`, an otherwise passing campaign fails if any
+persistent bytes count once (including `unclassified_findings` when no
+`known_findings` classes are configured). Every result row assigned to that
+identity must independently satisfy the class, including its cut chain and
+cycle outcomes; conflicting rows make the state unclassified. A state must
+match exactly one class. Each entry in `known_findings.unclassified_states`
+records one of five `reason` values:
+
+- `no_matching_class`: no configured class matched the state's rows.
+- `multiple_matching_classes`: more than one configured class matched the state.
+- `ambiguous_point_state`: a single `point_id` mapped to more than one `state_identity`.
+- `finding_without_failure`: a non-dismissed, non-timed-out row carried finding evidence without being classified as an issue point.
+- `finding_without_result_row`: a failure state had no backing result row in the report.
+
+With `--fail-on-unclassified-findings`, an otherwise passing campaign fails if any
 state does not; the option never changes an existing `FAIL` or `INCONCLUSIVE`
 verdict into a pass.
 
@@ -7598,10 +7611,10 @@ Renode emulation clock settings.
 | Key | Type | Default | Condition | Description |
 | --- | --- | --- | --- | --- |
 | `name` | string | mapping key or required | always | Known-finding class identifier. |
-| `finding_codes` (aliases: `exactly_finding_codes`, `exact_finding_codes`, `finding_codes_exact`, `none_finding_codes`, `excluded_finding_codes`, `finding_codes_none`) | list<string> \| mapping | `[]` | always | Required finding codes (or `{any, exact, exactly, none}`), with aliases `exactly_finding_codes` / `exact_finding_codes` / `finding_codes_exact` and `none_finding_codes` / `excluded_finding_codes` / `finding_codes_none`. |
+| `finding_codes` (aliases: `exactly_finding_codes`, `exact_finding_codes`, `finding_codes_exact`, `none_finding_codes`, `excluded_finding_codes`, `finding_codes_none`) | list<string> \| mapping | `[]` | always | Legacy any-overlap finding codes (combined with legacy `failed_checks` and `failed_memory_checks` as one OR test; use `exactly_*` / `none_*` or `{exact, none}` to require each dimension independently), with aliases `exactly_finding_codes` / `exact_finding_codes` / `finding_codes_exact` and `none_finding_codes` / `excluded_finding_codes` / `finding_codes_none`. |
 | `fault_class` (alias: `fault_classes`) | string \| list<string> | `[]` | always | Matching fault class(es). |
-| `failed_checks` (aliases: `exactly_failed_checks`, `exact_failed_checks`, `failed_checks_exact`, `failed_checks_exactly`, `none_failed_checks`, `excluded_failed_checks`, `failed_checks_none`) | list<string> | `[]` | always | Non-memory failed check labels (excludes `kind: memory_check`), with `exactly_*` and `none_*` variants. |
-| `failed_memory_checks` (aliases: `exactly_failed_memory_checks`, `exact_failed_memory_checks`, `failed_memory_checks_exact`, `failed_memory_checks_exactly`, `none_failed_memory_checks`, `excluded_failed_memory_checks`, `failed_memory_checks_none`) | list<string> | `[]` | always | Failed `memory_checks` labels, with `exactly_*` and `none_*` variants. |
+| `failed_checks` (aliases: `exactly_failed_checks`, `exact_failed_checks`, `failed_checks_exact`, `failed_checks_exactly`, `none_failed_checks`, `excluded_failed_checks`, `failed_checks_none`) | list<string> | `[]` | always | Legacy any-overlap non-memory failed check labels (excludes `kind: memory_check`; forms one OR test together with legacy `finding_codes` and `failed_memory_checks`), with `exactly_*` and `none_*` variants for independent AND matching. |
+| `failed_memory_checks` (aliases: `exactly_failed_memory_checks`, `exact_failed_memory_checks`, `failed_memory_checks_exact`, `failed_memory_checks_exactly`, `none_failed_memory_checks`, `excluded_failed_memory_checks`, `failed_memory_checks_none`) | list<string> | `[]` | always | Legacy any-overlap failed `memory_checks` labels (forms one OR test together with legacy `finding_codes` and `failed_checks`), with `exactly_*` and `none_*` variants for independent AND matching. |
 | `cut_index_ranges` (aliases: `cut_index_range`, `cut_ranges`, `cut_indices`) | list<mapping> | `[]` | always | Cut-index ranges matching single-fault cuts. |
 | `cut_chain` (aliases: `cut_chain_matcher`, `chain_matcher`, `chain_cuts`, `chain_length`, `cut_chain_length`, `stable_chain_ids`, `chain_ids`, `stable_chain_keys`, `corpus_entry_ids`) | mapping | none | always | Chain matcher (`length`, `positions` with `indices`/`position`/`cut_ranges`, `stable_chain_ids`). |
 | `paths_after_cut` (aliases: `paths_after_repeat`, `paths`, `unchanged_paths`, `lost_paths`, `changed_paths`) | mapping | none | always | Semantic state path changes (`unchanged`, `lost`, `changed`) after the first cut. |
