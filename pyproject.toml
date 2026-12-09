@@ -15,10 +15,10 @@ dependencies = [
     "pyelftools>=0.31,<1",
     "capstone>=5.0,<6",
     "devicetree>=0.0.2,<1",
-    "robotframework>=6.1,<8",
-    "robotframework-retryfailed>=0.2.0,<1",
+    "robotframework==6.1",
+    "robotframework-retryfailed>=0.2.0,<0.3",
     "psutil>=5.9,<8",
-    "telnetlib3>=2.0,<3",
+    "telnetlib3>=2.0,<2.1",
 ]
 
 [project.scripts]

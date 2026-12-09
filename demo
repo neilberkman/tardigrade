@@ -75,7 +75,7 @@ if [[ "$mode" == "auto" ]]; then
   elif command -v docker >/dev/null 2>&1; then
     mode="docker"
   else
-    echo "ERROR: neither renode-test nor Docker was found" >&2
+    echo "ERROR: neither renode-test nor Docker was found (see docs/getting-started.md#install-renode)" >&2
     exit 2
   fi
 fi
@@ -135,7 +135,7 @@ fi
 if [[ "$renode_was_given" == false && -z "${RENODE_TEST:-}" ]]; then
   renode_path="$(command -v renode-test || true)"
   if [[ -z "$renode_path" ]]; then
-    echo "ERROR: renode-test was not found; pass --renode-test PATH" >&2
+    echo "ERROR: renode-test was not found; pass --renode-test PATH (see docs/getting-started.md#install-renode)" >&2
     exit 2
   fi
 fi

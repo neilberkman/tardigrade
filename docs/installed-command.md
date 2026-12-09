@@ -1,7 +1,8 @@
 # Install and check Tardigrade
 
-Python 3.10 or later can install the command from a local checkout or a Git URL.
-Activate a virtual environment and choose one installation command.
+Python 3.10 or later can install the command from a local checkout or a Git URL
+(on Debian/Ubuntu, install `python3-venv` first). Activate a virtual
+environment and choose one installation command.
 
 ```sh
 python3 -m venv .venv
@@ -12,10 +13,13 @@ pip install 'git+https://github.com/neilberkman/tardigrade.git@REVISION'
 tardigrade doctor
 ```
 
-`doctor` prints the Python executable and probes Renode and the Docker
-server. Renode 1.17.1 is the only supported release. Set `RENODE_TEST` to
-the `renode-test` path if it is outside `PATH`. Exit status 0 means that
-either the local version check passed or the Docker daemon answered. To
+`doctor` prints the Python executable and probes Renode, the Python packages
+`renode-test` imports (`psutil` and `robotframework==6.1`), and the Docker
+server. Renode 1.17.1 is the only supported release — see
+[Install Renode](getting-started.md#install-renode) for the pinned download URL
+and SHA-256. Set `RENODE_TEST` to the `renode-test` path if it is outside
+`PATH`. Exit status 0 means that either the local Renode + Python dependency
+checks passed or the Docker daemon answered (with no broken local Renode). To
 audit through Docker, select a compatible image with
 `--renode-test docker://IMAGE`. See [Docker sweeps](writing-profiles.md#docker).
 

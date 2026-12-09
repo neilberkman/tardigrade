@@ -448,6 +448,18 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- `pyproject.toml` now pins `robotframework==6.1` (and constrains
+  `robotframework-retryfailed>=0.2.0,<0.3` and `telnetlib3>=2.0,<2.1`) to
+  match Renode 1.17.1's Robot Framework listeners instead of installing
+  Robot Framework 7.x, and `requirements-renode-constraints.txt` includes
+  `robotframework==6.1`.
+- `tardigrade doctor` now verifies that `psutil` and the `robotframework`
+  version pinned by the detected Renode 1.17.1 (`tests/requirements.txt`,
+  default `6.1`) import cleanly in the active Python environment, failing
+  with install/fix commands when missing or mismatched; `doctor` and `./demo`
+  point missing-Renode errors at `docs/getting-started.md#install-renode`,
+  which now documents the pinned Renode 1.17.1 URL, SHA-256, and venv
+  installation.
 - **Refusal — abbreviated CLI flags (`allow_abbrev=False`):** `tardigrade`
   (`tardigrade/cli.py`) and `scripts/audit_bootloader.py` disable `argparse`
   prefix abbreviation and refuse abbreviated flags cleanly instead of matching

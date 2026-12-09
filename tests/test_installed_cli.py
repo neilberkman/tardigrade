@@ -265,11 +265,79 @@ def test_debug_and_export_forward_explicit_target_root(cli, tmp_path, monkeypatc
 def test_doctor_checks_server_and_version(cli, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(shutil, "which", lambda cmd: str(tmp_path / cmd))
     monkeypatch.setattr(cli, "probe", lambda cmd: "Renode v1.17.1.123" if cmd[-1] == "--version" else "")
+    monkeypatch.setattr(cli, "_probe_renode_python", lambda _py: (True, "6.1"))
     assert cli.main(["doctor"]) == 0
-    assert "Renode 1.17.1" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Renode 1.17.1" in out
+    assert "Robot Framework 6.1 (psutil ok)" in out
     monkeypatch.setattr(cli, "probe", lambda cmd: "")
     assert cli.main(["doctor"]) == 1
-    assert "Renode unavailable" in capsys.readouterr().out
+    err_out = capsys.readouterr().out
+    assert "Renode unavailable" in err_out
+    assert "docs/getting-started.md#install-renode" in err_out
+
+
+def test_doctor_fails_when_renode_python_deps_missing_or_wrong_robot_version(
+    cli, tmp_path, monkeypatch, capsys
+):
+    """Items 241 & 251: doctor checks psutil/robot import and compares Robot Framework version to Renode."""
+    renode_dir = tmp_path / "renode-1.17.1"
+    (renode_dir / "tests").mkdir(parents=True)
+    (renode_dir / "tests" / "requirements.txt").write_text(
+        "psutil==5.9.4\nrobotframework==6.1\n", encoding="utf-8"
+    )
+    runner = renode_dir / "renode-test"
+    runner.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda cmd: str(runner) if cmd == "renode-test" else (str(tmp_path / "docker") if cmd == "docker" else None),
+    )
+    monkeypatch.setattr(
+        cli,
+        "probe",
+        lambda cmd: "Renode v1.17.1.123" if cmd[-1] == "--version" else "29.1.3",
+    )
+
+    # 1) Missing psutil fails with install command (even when Docker is available).
+    monkeypatch.setattr(
+        cli,
+        "_probe_renode_python",
+        lambda _py: (False, "ModuleNotFoundError: No module named 'psutil'"),
+    )
+    assert cli.main(["doctor"]) == 1
+    out_missing = capsys.readouterr().out
+    assert "No module named 'psutil'" in out_missing
+    assert "requirements-renode-constraints.txt" in out_missing
+    assert str(renode_dir / "tests" / "requirements.txt") in out_missing
+
+    # 2) Incompatible Robot Framework 7.5.1 fails with version mismatch and fix command.
+    monkeypatch.setattr(cli, "_probe_renode_python", lambda _py: (True, "7.5.1"))
+    assert cli.main(["doctor"]) == 1
+    out_mismatch = capsys.readouterr().out
+    assert "Robot Framework 7.5.1 is incompatible" in out_mismatch
+    assert "robotframework==6.1" in out_mismatch
+
+    # 3) Matching Robot Framework 6.1 + psutil passes.
+    monkeypatch.setattr(cli, "_probe_renode_python", lambda _py: (True, "6.1"))
+    assert cli.main(["doctor"]) == 0
+    assert "Robot Framework 6.1 (psutil ok)" in capsys.readouterr().out
+
+
+def test_getting_started_install_renode_matches_action_yml_and_demo_links_it() -> None:
+    """Item 241: getting-started documents pinned Renode URL/SHA-256, venv install, and demo links to it."""
+    gs = (ROOT / "docs/getting-started.md").read_text(encoding="utf-8")
+    action = (ROOT / "action.yml").read_text(encoding="utf-8")
+    demo = (ROOT / "demo").read_text(encoding="utf-8")
+    assert "## Install Renode" in gs
+    assert "renode-1.17.1.linux-portable.tar.gz" in gs
+    assert "ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c" in gs
+    assert "ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c" in action
+    assert "python3 -m venv .venv" in gs
+    assert "pip install ." in gs
+    assert "requirements-renode-constraints.txt" in gs
+    assert "docs/getting-started.md#install-renode" in demo
 
 
 @pytest.mark.parametrize("version", ["1.16.1", "1.17.0"])

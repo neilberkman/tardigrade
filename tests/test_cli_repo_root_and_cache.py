@@ -164,14 +164,19 @@ def test_pyproject_dependencies_allow_compatible_minor_patch_versions():
     parsed = {Requirement(item).name.lower(): Requirement(item) for item in deps}
     for name, req in parsed.items():
         operators = {spec.operator for spec in req.specifier}
+        if name == "robotframework":
+            # Renode 1.17.1 listeners require exact robotframework==6.1 (item 251).
+            assert Version("6.1") in req.specifier
+            assert Version("6.1.1") not in req.specifier
+            assert Version("7.1.0") not in req.specifier
+            continue
         assert "==" not in operators, f"{name} must not use exact == pin in pyproject.toml: {req}"
 
-    # Newer patch/minor versions of PyYAML, psutil, pyelftools, robotframework must satisfy specs.
+    # Newer patch/minor versions of PyYAML, psutil, and pyelftools must satisfy specs.
     assert Version("6.0.9") in parsed["pyyaml"].specifier
     assert Version("6.1.0") in parsed["pyyaml"].specifier
     assert Version("7.3.0") in parsed["psutil"].specifier
     assert Version("0.33") in parsed["pyelftools"].specifier
-    assert Version("7.1.0") in parsed["robotframework"].specifier
 
 
 def test_local_hmac_calibration_cache_reuses_safely_and_rejects_tampering(
