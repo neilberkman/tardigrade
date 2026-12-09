@@ -395,3 +395,72 @@ def test_item421_wrong_image_control_outcome_still_passes(tmp_path: Path) -> Non
         compute_verdict(summary, profile.expect)
         == "PASS \u2014 control exhibits expected wrong_image"
     )
+
+
+# ---------------------------------------------------------------------------
+# Item 422: PASS verdicts never claim "0 bricks" when bricks > 0
+# ---------------------------------------------------------------------------
+
+
+def test_item422_pass_verdict_never_says_zero_bricks_and_reports_exploratory_findings() -> None:
+    summary_with_rollbacks = {
+        "total_fault_points": 20,
+        "bricks": 12,
+        "issue_points": 12,
+        "semantic_issue_points": 0,
+        "invariant_issue_points": 0,
+        "recoveries": 8,
+        "resilient_rollbacks": 8,
+        "timeout_points": 0,
+    }
+    v_expected = compute_verdict(
+        summary_with_rollbacks,
+        ExpectConfig(should_find_issues=True, mode="regression"),
+    )
+    assert v_expected == "PASS \u2014 found 12 issue points (12 bricks, expected)"
+    assert "0 bricks" not in v_expected
+
+    v_expl_rb = compute_verdict(
+        summary_with_rollbacks,
+        ExpectConfig(should_find_issues=False, mode="exploratory"),
+    )
+    assert v_expl_rb == "PASS \u2014 exploratory: 12 issue points (12 bricks)"
+    assert "0 bricks" not in v_expl_rb
+
+    v_fail = compute_verdict(
+        summary_with_rollbacks,
+        ExpectConfig(should_find_issues=False, mode="regression"),
+    )
+    assert v_fail == "FAIL \u2014 found 12 issue points (12 boot mismatches, 0 semantic, 0 invariant)"
+
+    summary_no_rollbacks = dict(summary_with_rollbacks, resilient_rollbacks=0)
+    v_expl = compute_verdict(
+        summary_no_rollbacks,
+        ExpectConfig(should_find_issues=False, mode="exploratory"),
+    )
+    assert v_expl == "PASS \u2014 exploratory: 12 issue points (12 bricks)"
+
+    summary_iskip_plus_bricks = {
+        "total_fault_points": 10,
+        "bricks": 2,
+        "issue_points": 2,
+        "instruction_skip_points": 5,
+        "security_bypass_points": 0,
+        "dos_crash_points": 5,
+        "dos_recovery_points": 0,
+        "resilient_rollbacks": 0,
+        "timeout_points": 0,
+    }
+    v_iskip_expected = compute_verdict(
+        summary_iskip_plus_bricks,
+        ExpectConfig(should_find_issues=True, mode="regression"),
+    )
+    assert v_iskip_expected == "PASS \u2014 found 2 issue points (2 bricks, expected)"
+    assert "0 security bypass" not in v_iskip_expected
+
+    v_iskip_expl = compute_verdict(
+        summary_iskip_plus_bricks,
+        ExpectConfig(should_find_issues=False, mode="exploratory"),
+    )
+    assert v_iskip_expl == "PASS \u2014 exploratory: 2 issue points (2 bricks)"
+    assert "0 security bypass" not in v_iskip_expl
