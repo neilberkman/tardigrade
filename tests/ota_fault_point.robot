@@ -9,6 +9,7 @@ ${PLATFORM_REPL}               ${ROOT}/platforms/cortex_m0_nvm.repl
 ${RUNTIME_MODE}                true
 ${CALIBRATION_MODE}            false
 ${EVALUATION_MODE}             execute
+${EMULATION_ADVANCE_IMMEDIATELY}    true
 ${BOOTLOADER_ELF}              ${EMPTY}
 ${BOOTLOADER_ENTRY}            0x10000000
 ${SRAM_START}                  0x20000000
@@ -228,6 +229,7 @@ Load Runtime Scenario
         Run Keyword If    '${EXTRA_PERIPHERALS}' != ''    Load Extra Peripherals
     END
     Execute Command    mach create
+    Run Keyword If    '${EVALUATION_MODE}' == 'execute'    Execute Command    emulation SetGlobalAdvanceImmediately ${EMULATION_ADVANCE_IMMEDIATELY}
     Execute Command    machine LoadPlatformDescription @${PLATFORM_REPL}
     Run Keyword If    '${WATCHDOG_FREQUENCY}' != ''    Execute Command    watchdogNs ClockFrequency ${WATCHDOG_FREQUENCY}
     Execute Command    python "bus=monitor.Machine.SystemBus; observed_image_loads=set()"
@@ -305,6 +307,7 @@ Run Runtime Fault Point
     Execute Command    $result_file="${RESULT_FILE}"
     Execute Command    $calibration_mode=${CALIBRATION_MODE}
     Execute Command    $evaluation_mode="${EVALUATION_MODE}"
+    Execute Command    $emulation_advance_immediately="${EMULATION_ADVANCE_IMMEDIATELY}"
     Execute Command    $run_duration="${RUN_DURATION}"
     Execute Command    $max_step_limit=${MAX_STEP_LIMIT}
     Execute Command    $max_writes_cap=${MAX_WRITES_CAP}

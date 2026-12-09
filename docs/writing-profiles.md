@@ -6483,6 +6483,7 @@ Root keys of a profile YAML document.
 | `stimulus` | mapping | `{}` | always | Stimulus completion requirements for UART/bus-driven firmware. |
 | `stimulus_frames` | list<mapping> | `[]` | always | Scripted input frames delivered to a peripheral during emulation. |
 | `bundle_support_files` | list<path> | `[]` | always | Additional support files copied into exported reproducer bundles. |
+| `emulation` | mapping | `{advance_immediately: true}` | always | Emulation clock settings (for example `advance_immediately`). |
 | `machine_properties` (alias: `peripheral_properties`) | mapping<periph, mapping> | `{}` | always | Renode peripheral property overrides applied after loading the platform. |
 | `flash_backend` | string | required on fault-backend platforms | always | Name of the fault-injection flash/NVM peripheral in the platform `.repl`. |
 | `nvm_controller` | string | none | NVM controller faults | Name of the `GenericNvmController` peripheral in the platform `.repl`. |
@@ -6526,6 +6527,14 @@ Root keys of a profile YAML document.
 | `license` (alias: `license_spdx`) | string | none | always | Declared target SPDX license identifier evaluated by reproducer export. |
 | `known_findings` | mapping \| list<mapping> | `[]` | always | Named finding matchers for classifying known issues in audit reports. |
 | `driver_functions` | list<string> | `[]` | always | Flash/storage driver function names stripped from call-chain keys. |
+
+### Emulation settings (`emulation`)
+
+Renode emulation clock settings.
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `advance_immediately` | bool | `true` | execute mode | Enable Renode `emulation SetGlobalAdvanceImmediately` so idle wait-for-interrupt time advances without host-clock pacing. Set `false` for targets whose stimulus or peripherals depend on host pacing. |
 
 ### `bootloader`
 

@@ -988,6 +988,20 @@ def build_audit_report_schema() -> Dict[str, Any]:
             "clean_trace": _prop("object", "Calibration write/erase trace summary.", stability="diagnostic", nullable=True, additionalProperties=True),
             "contracts": _prop("object", "Serialized state-probe and success-check contracts.", stability="diagnostic", nullable=True, additionalProperties=True),
             "execution": _prop("object", "Run timestamps, worker sizing, CLI policy flags, and artifact paths.", stability="diagnostic", nullable=True, additionalProperties=True),
+            "emulation": _prop(
+                "object",
+                "Effective emulation clock settings applied during execution (for example advance_immediately).",
+                stability="diagnostic",
+                nullable=True,
+                properties={
+                    "advance_immediately": _prop(
+                        "boolean",
+                        "Whether Renode SetGlobalAdvanceImmediately was enabled for execute-mode sessions.",
+                        stability="diagnostic",
+                    ),
+                },
+                additionalProperties=False,
+            ),
             "memory": _prop("object", "Peak process/cgroup memory telemetry.", stability="diagnostic", nullable=True, additionalProperties=True),
             "git": _prop("object", "Tardigrade checkout git commit/dirty metadata.", stability="diagnostic", nullable=True, additionalProperties=True),
             "resolved_base_profiles": _prop("array", "Resolved base_profile inheritance chain.", stability="diagnostic", items={"type": "object", "additionalProperties": True}),

@@ -1273,6 +1273,22 @@ def _report_provenance(profile: ProfileConfig, repo_root: Path) -> Dict[str, Any
     raise TypeError("profile.target_source must be TargetSourceConfig or mapping")
 
 
+def _report_emulation_provenance(
+    profile: ProfileConfig,
+    evaluation_mode: Optional[str] = None,
+) -> Dict[str, bool]:
+    eff_mode = (
+        str(evaluation_mode).strip().lower()
+        if evaluation_mode
+        else str(getattr(getattr(profile, "fault_sweep", None), "evaluation_mode", "") or "execute").strip().lower()
+    )
+    adv = bool(
+        eff_mode == "execute"
+        and getattr(profile, "emulation_advance_immediately", True)
+    )
+    return {"advance_immediately": adv}
+
+
 def _write_trigger_discovery_failure(
     *,
     args: argparse.Namespace,
@@ -1337,6 +1353,7 @@ def _write_trigger_discovery_failure(
             "artifacts_dir": report_artifacts_dir,
             "workers": _resolve_effective_workers(args, profile),
         },
+        "emulation": _report_emulation_provenance(profile),
         **_report_provenance(profile, repo_root),
     }
     attach_security_aggregate(payload)
@@ -1410,6 +1427,7 @@ def _write_geometry_preflight_failure(
             .isoformat()
             .replace("+00:00", "Z"),
         },
+        "emulation": _report_emulation_provenance(profile),
         **_report_provenance(profile, repo_root),
     }
     attach_security_aggregate(payload)
@@ -4598,6 +4616,7 @@ def _main_single(
                     "require_expected_points": bool(args.require_expected_points),
                     "assert_expected_points": bool(args.assert_expected_points),
                 },
+                "emulation": _report_emulation_provenance(profile, eval_mode),
                 "memory": merge_memory_snapshots(
                     run_memory.snapshot(),
                     *(
@@ -6398,6 +6417,7 @@ def _main_single(
                     ),
                 },
             },
+            "emulation": _report_emulation_provenance(profile, eval_mode),
             "memory": {
                 **merge_memory_snapshots(
                     sweep_summary.get("memory"),
@@ -6830,6 +6850,7 @@ def _main_single(
                             else {}
                         ),
                     },
+                    "emulation": _report_emulation_provenance(loaded_profile),
                     **_report_provenance(loaded_profile, repo_root),
                 }
                 attach_security_aggregate(error_payload)
@@ -7309,6 +7330,7 @@ def _run_initial_state_matrix(
             .isoformat()
             .replace("+00:00", "Z"),
         },
+        "emulation": _report_emulation_provenance(profile),
         **_report_provenance(profile, repo_root),
     }
     attach_security_aggregate(payload)

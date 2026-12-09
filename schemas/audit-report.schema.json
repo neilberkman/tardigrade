@@ -3307,6 +3307,22 @@
       "x-stability": "diagnostic",
       "additionalProperties": true
     },
+    "emulation": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Effective emulation clock settings applied during execution (for example advance_immediately).",
+      "x-stability": "diagnostic",
+      "properties": {
+        "advance_immediately": {
+          "type": "boolean",
+          "description": "Whether Renode SetGlobalAdvanceImmediately was enabled for execute-mode sessions.",
+          "x-stability": "diagnostic"
+        }
+      },
+      "additionalProperties": false
+    },
     "memory": {
       "type": [
         "object",

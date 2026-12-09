@@ -3,12 +3,15 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
+using Antmicro.Migrant;
 using Antmicro.Renode.Peripherals;
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Logging.Profiling;
 using Antmicro.Renode.Peripherals.Bus;
 using Antmicro.Renode.Peripherals.CPU;
+using Antmicro.Renode.Time;
 
 namespace Antmicro.Renode.Peripherals.Miscellaneous
 {
@@ -397,6 +400,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public bool Enabled { get; private set; }
         public bool Observed { get; private set; }
         public double WallMicroseconds { get; private set; }
+        public double HostClockWaitMicroseconds { get; private set; }
+        public double PreFirstReadHostClockWaitMicroseconds { get; private set; }
         public double VirtualMicroseconds { get; private set; }
         public ulong Address { get; private set; }
         public long Offset { get; private set; } = -1;
@@ -405,6 +410,15 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public string Operation { get; private set; } = string.Empty;
         public ulong Instructions { get; private set; }
         public bool HasObservedRanges => observedRangeStarts != null && observedRangeStarts.Length > 0;
+        public bool AdvanceImmediately
+        {
+            get => advanceImmediatelyOverrideSet ? advanceImmediatelyOverrideValue : ReadAdvanceImmediately();
+            set
+            {
+                advanceImmediatelyOverrideSet = true;
+                advanceImmediatelyOverrideValue = value;
+            }
+        }
 
         public void ClearObservedRanges()
         {
@@ -429,42 +443,337 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public void Begin(Core.IMachine owner)
         {
-            machine = owner;
-            Enabled = true;
-            Observed = false;
-            WallMicroseconds = 0.0;
-            VirtualMicroseconds = 0.0;
-            Address = 0;
-            Offset = -1;
-            Width = 0;
-            PC = 0;
-            Operation = string.Empty;
-            Instructions = 0;
-            startVirtualUs = owner != null
-                ? owner.LocalTimeSource.ElapsedVirtualTime.TotalMicroseconds
-                : 0.0;
-            accumulatedTicks = 0;
-            inRunFor = false;
-            runForStartTicks = 0;
-            startInstructionsValid = false;
-            startInstructions = 0;
+            UnsubscribeSinksReported();
+            lock(stateLock)
+            {
+                machine = owner;
+                Enabled = true;
+                Observed = false;
+                WallMicroseconds = 0.0;
+                HostClockWaitMicroseconds = 0.0;
+                PreFirstReadHostClockWaitMicroseconds = 0.0;
+                VirtualMicroseconds = 0.0;
+                Address = 0;
+                Offset = -1;
+                Width = 0;
+                PC = 0;
+                Operation = string.Empty;
+                Instructions = 0;
+                startVirtualUs = owner != null
+                    ? owner.LocalTimeSource.ElapsedVirtualTime.TotalMicroseconds
+                    : 0.0;
+                accumulatedTicks = 0;
+                hostClockWaitTicks = 0;
+                preFirstReadHostWaitTicks = 0;
+                inRunFor = false;
+                segmentStartTicks = 0;
+                segmentStartAheadUs = 0.0;
+                segmentRecordedMidQuantum = false;
+                segmentStartInstructionsValid = false;
+                segmentStartInstructions = 0;
+                advanceImmediatelyCached = false;
+                observedCpu = null;
+                startInstructionsValid = false;
+                startInstructions = 0;
+            }
         }
 
         public void Stop()
         {
             ExitRunFor();
-            Enabled = false;
-            machine = null;
+            UnsubscribeSinksReported();
+            lock(stateLock)
+            {
+                Enabled = false;
+                machine = null;
+                observedCpu = null;
+            }
+        }
+
+        public void RequestEarlyStop()
+        {
+            System.Threading.Volatile.Write(ref earlyStopRequested, 1);
+        }
+
+        public void ForceStopRunFor()
+        {
+            System.Threading.Volatile.Write(ref earlyStopRequested, 1);
+            try
+            {
+                var emu = EmulationManager.Instance != null
+                    ? EmulationManager.Instance.CurrentEmulation
+                    : null;
+                var mts = emu != null ? emu.MasterTimeSource : null;
+                if(mts != null)
+                {
+                    mts.Stop();
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public bool RunForInterruptible(double durationSeconds)
+        {
+            var emu = EmulationManager.Instance != null
+                ? EmulationManager.Instance.CurrentEmulation
+                : null;
+            var mts = emu != null ? emu.MasterTimeSource : null;
+            if(emu == null || mts == null)
+            {
+                return false;
+            }
+            if(durationSeconds <= 0.0)
+            {
+                return true;
+            }
+            var targetUs = (long)Math.Round(durationSeconds * 1000000.0);
+            if(targetUs <= 0L)
+            {
+                targetUs = 1L;
+            }
+            System.Threading.Volatile.Write(ref earlyStopRequested, 0);
+            var targetVt = mts.ElapsedVirtualTime + TimeInterval.FromMicroseconds((ulong)targetUs);
+            var doneEvent = new System.Threading.ManualResetEventSlim(false);
+            int stopInitiated = 0;
+
+            Action signalDone = () =>
+            {
+                try
+                {
+                    doneEvent.Set();
+                }
+                catch(ObjectDisposedException)
+                {
+                }
+            };
+            Action<TimeInterval> onSync = elapsedVt =>
+            {
+                if(System.Threading.Volatile.Read(ref earlyStopRequested) != 0
+                    || elapsedVt >= targetVt)
+                {
+                    if(System.Threading.Interlocked.Exchange(ref stopInitiated, 1) == 0)
+                    {
+                        mts.Stop();
+                        signalDone();
+                    }
+                }
+            };
+            Action onStop = () =>
+            {
+                signalDone();
+            };
+            Action<Core.IMachine, MachineStateChangedEventArgs> onMachState = (mach, args) =>
+            {
+                if(args != null && args.CurrentState == MachineStateChangedEventArgs.State.Aborted)
+                {
+                    System.Threading.Volatile.Write(ref earlyStopRequested, 1);
+                    if(System.Threading.Interlocked.Exchange(ref stopInitiated, 1) == 0)
+                    {
+                        mts.Stop();
+                        signalDone();
+                    }
+                }
+            };
+
+            mts.SyncHook += onSync;
+            mts.StopRequested += onStop;
+            emu.MachineStateChanged += onMachState;
+            try
+            {
+                emu.ExternalsManager.Start();
+                foreach(var m in emu.Machines.ToList())
+                {
+                    m.Start();
+                }
+                mts.Start();
+                doneEvent.Wait();
+            }
+            finally
+            {
+                mts.SyncHook -= onSync;
+                mts.StopRequested -= onStop;
+                emu.MachineStateChanged -= onMachState;
+                emu.PauseAll();
+                doneEvent.Dispose();
+            }
+            return true;
+        }
+
+        private bool ReadAdvanceImmediately()
+        {
+            try
+            {
+                var owner = machine;
+                var lts = owner != null ? owner.LocalTimeSource as TimeSourceBase : null;
+                if(lts != null && lts.AdvanceImmediately)
+                {
+                    return true;
+                }
+                var emu = EmulationManager.Instance != null
+                    ? EmulationManager.Instance.CurrentEmulation
+                    : null;
+                var mts = emu != null ? emu.MasterTimeSource : null;
+                return mts != null && mts.AdvanceImmediately;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private double ReadVirtualHostAheadUs()
+        {
+            try
+            {
+                var owner = machine;
+                var lts = owner != null ? owner.LocalTimeSource as TimeSourceBase : null;
+                if(lts != null)
+                {
+                    var diffUs = lts.ElapsedVirtualHostTimeDifference.TotalMicroseconds;
+                    return diffUs > 0.0 ? diffUs : 0.0;
+                }
+            }
+            catch
+            {
+            }
+            return 0.0;
+        }
+
+        private void SubscribeSinksReported()
+        {
+            UnsubscribeSinksReported();
+            var owner = machine;
+            if(owner == null)
+            {
+                return;
+            }
+            try
+            {
+                var tsb = owner.LocalTimeSource as TimeSourceBase;
+                if(tsb == null)
+                {
+                    return;
+                }
+                tsb.SinksReportedHook += OnSinksReported;
+                subscribedTimeSource = tsb;
+            }
+            catch
+            {
+                subscribedTimeSource = null;
+            }
+        }
+
+        private void UnsubscribeSinksReported()
+        {
+            var tsb = subscribedTimeSource;
+            subscribedTimeSource = null;
+            if(tsb != null)
+            {
+                try
+                {
+                    tsb.SinksReportedHook -= OnSinksReported;
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private void OnSinksReported()
+        {
+            var nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            ulong curInstructions;
+            var curInsnValid = TryReadExecutedInstructions(observedCpu, out curInstructions);
+            var nextAheadUs = ReadVirtualHostAheadUs();
+            lock(stateLock)
+            {
+                if(!Enabled || !inRunFor)
+                {
+                    return;
+                }
+                AccountSegmentLocked(nowTicks, curInsnValid, curInstructions);
+                segmentStartTicks = nowTicks;
+                segmentStartAheadUs = nextAheadUs;
+                segmentStartInstructionsValid = curInsnValid;
+                segmentStartInstructions = curInstructions;
+                segmentRecordedMidQuantum = false;
+            }
+        }
+
+        private void AccountSegmentLocked(long endTicks, bool endInsnValid, ulong endInstructions)
+        {
+            var elapsed = endTicks - segmentStartTicks;
+            if(elapsed < 0)
+            {
+                elapsed = 0;
+            }
+            long segWait = 0;
+            long segEmul = elapsed;
+            if(!advanceImmediatelyCached)
+            {
+                var zeroInstructionsRetired =
+                    !segmentRecordedMidQuantum
+                    && segmentStartInstructionsValid
+                    && endInsnValid
+                    && endInstructions == segmentStartInstructions;
+                if(zeroInstructionsRetired)
+                {
+                    segWait = elapsed;
+                    segEmul = 0;
+                }
+                else if(segmentStartAheadUs > 0.0)
+                {
+                    var aheadTicks = (long)Math.Round(
+                        (segmentStartAheadUs * System.Diagnostics.Stopwatch.Frequency) / 1000000.0
+                    );
+                    if(aheadTicks > 0)
+                    {
+                        segWait = aheadTicks < elapsed ? aheadTicks : elapsed;
+                        segEmul = elapsed - segWait;
+                    }
+                }
+            }
+            hostClockWaitTicks += segWait;
+            if(!Observed)
+            {
+                preFirstReadHostWaitTicks += segWait;
+                accumulatedTicks += segEmul;
+            }
+            HostClockWaitMicroseconds =
+                (hostClockWaitTicks * 1000000.0) / System.Diagnostics.Stopwatch.Frequency;
+            PreFirstReadHostClockWaitMicroseconds =
+                (preFirstReadHostWaitTicks * 1000000.0) / System.Diagnostics.Stopwatch.Frequency;
         }
 
         public void EnterRunFor()
         {
-            if(!Enabled || Observed || inRunFor)
+            bool useHostWaitHooks = false;
+            lock(stateLock)
             {
-                return;
+                if(!Enabled || inRunFor)
+                {
+                    return;
+                }
+                inRunFor = true;
+                segmentRecordedMidQuantum = false;
+                advanceImmediatelyCached = advanceImmediatelyOverrideSet
+                    ? advanceImmediatelyOverrideValue
+                    : ReadAdvanceImmediately();
+                useHostWaitHooks = !advanceImmediatelyCached;
+                segmentStartAheadUs = useHostWaitHooks ? ReadVirtualHostAheadUs() : 0.0;
+                segmentStartInstructionsValid = useHostWaitHooks
+                    && TryReadExecutedInstructions(observedCpu, out segmentStartInstructions);
             }
-            inRunFor = true;
-            runForStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            if(useHostWaitHooks)
+            {
+                SubscribeSinksReported();
+            }
+            lock(stateLock)
+            {
+                segmentStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
         }
 
         public void ExitRunFor()
@@ -473,20 +782,34 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 return;
             }
-            if(Enabled && !Observed)
+            var exitTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            UnsubscribeSinksReported();
+            ulong endInstructions = 0;
+            bool endInsnValid = false;
+            if(!advanceImmediatelyCached)
             {
-                var elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - runForStartTicks;
-                if(elapsed > 0)
-                {
-                    accumulatedTicks += elapsed;
-                }
+                endInsnValid = TryReadExecutedInstructions(observedCpu, out endInstructions);
             }
-            inRunFor = false;
-            runForStartTicks = 0;
+            lock(stateLock)
+            {
+                if(!inRunFor)
+                {
+                    return;
+                }
+                if(Enabled)
+                {
+                    AccountSegmentLocked(exitTicks, endInsnValid, endInstructions);
+                }
+                inRunFor = false;
+                segmentStartTicks = 0;
+                segmentStartAheadUs = 0.0;
+                segmentRecordedMidQuantum = false;
+            }
         }
 
         public void CaptureStartInstructions(ICPU cpu)
         {
+            observedCpu = cpu;
             ulong executed;
             if(TryReadExecutedInstructions(cpu, out executed))
             {
@@ -510,17 +833,32 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 return false;
             }
-            long totalTicks = accumulatedTicks;
-            if(inRunFor)
+            var nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            lock(stateLock)
             {
-                var currentTicks = System.Diagnostics.Stopwatch.GetTimestamp() - runForStartTicks;
-                if(currentTicks > 0)
+                if(!Enabled || Observed)
                 {
-                    totalTicks += currentTicks;
+                    return false;
                 }
+                long totalTicks = accumulatedTicks;
+                if(inRunFor)
+                {
+                    var currentTicks = nowTicks - segmentStartTicks;
+                    if(currentTicks > 0)
+                    {
+                        totalTicks += currentTicks;
+                    }
+                    accumulatedTicks = totalTicks;
+                    segmentStartTicks = nowTicks;
+                    segmentRecordedMidQuantum = true;
+                }
+                Observed = true;
+                WallMicroseconds = (totalTicks * 1000000.0) / System.Diagnostics.Stopwatch.Frequency;
+                HostClockWaitMicroseconds =
+                    (hostClockWaitTicks * 1000000.0) / System.Diagnostics.Stopwatch.Frequency;
+                PreFirstReadHostClockWaitMicroseconds =
+                    (preFirstReadHostWaitTicks * 1000000.0) / System.Diagnostics.Stopwatch.Frequency;
             }
-            Observed = true;
-            WallMicroseconds = (totalTicks * 1000000.0) / System.Diagnostics.Stopwatch.Frequency;
             if(machine != null)
             {
                 var deltaUs = machine.LocalTimeSource.ElapsedVirtualTime.TotalMicroseconds - startVirtualUs;
@@ -608,7 +946,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             return observer.Record(offset, busAddress, accessWidth, pc, opName, cpu);
         }
 
-        private static bool TryReadExecutedInstructions(ICPU cpu, out ulong executed)
+        private bool TryReadExecutedInstructions(ICPU cpu, out ulong executed)
         {
             executed = 0;
             if(cpu == null)
@@ -617,7 +955,51 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             try
             {
-                var prop = cpu.GetType().GetProperty("ExecutedInstructions");
+                if(ReferenceEquals(cachedCpuInstance, cpu))
+                {
+                    if(cachedExecutedInstructionsGetter != null)
+                    {
+                        executed = cachedExecutedInstructionsGetter();
+                        return true;
+                    }
+                    if(cachedExecutedInstructionsProp == null)
+                    {
+                        return false;
+                    }
+                    var cachedVal = cachedExecutedInstructionsProp.GetValue(cpu, null);
+                    if(cachedVal == null)
+                    {
+                        return false;
+                    }
+                    executed = Convert.ToUInt64(cachedVal);
+                    return true;
+                }
+                var cpuType = cpu.GetType();
+                var prop = cpuType.GetProperty("ExecutedInstructions");
+                Func<ulong> getter = null;
+                if(prop != null && prop.PropertyType == typeof(ulong))
+                {
+                    var getMethod = prop.GetGetMethod();
+                    if(getMethod != null)
+                    {
+                        try
+                        {
+                            getter = (Func<ulong>)Delegate.CreateDelegate(typeof(Func<ulong>), cpu, getMethod);
+                        }
+                        catch
+                        {
+                            getter = null;
+                        }
+                    }
+                }
+                cachedCpuInstance = cpu;
+                cachedExecutedInstructionsProp = prop;
+                cachedExecutedInstructionsGetter = getter;
+                if(getter != null)
+                {
+                    executed = getter();
+                    return true;
+                }
                 if(prop == null)
                 {
                     return false;
@@ -636,11 +1018,32 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
         }
 
+        private readonly object stateLock = new object();
         private Core.IMachine machine;
         private double startVirtualUs;
         private long accumulatedTicks;
+        private long hostClockWaitTicks;
+        private long preFirstReadHostWaitTicks;
         private bool inRunFor;
-        private long runForStartTicks;
+        private long segmentStartTicks;
+        private double segmentStartAheadUs;
+        private bool segmentRecordedMidQuantum;
+        private bool segmentStartInstructionsValid;
+        private ulong segmentStartInstructions;
+        private bool advanceImmediatelyCached;
+        private bool advanceImmediatelyOverrideSet;
+        private bool advanceImmediatelyOverrideValue;
+        private int earlyStopRequested;
+        [Transient]
+        private ICPU observedCpu;
+        [Transient]
+        private TimeSourceBase subscribedTimeSource;
+        [Transient]
+        private ICPU cachedCpuInstance;
+        [Transient]
+        private Func<ulong> cachedExecutedInstructionsGetter;
+        [Transient]
+        private System.Reflection.PropertyInfo cachedExecutedInstructionsProp;
         private bool startInstructionsValid;
         private ulong startInstructions;
         private long[] observedRangeStarts;

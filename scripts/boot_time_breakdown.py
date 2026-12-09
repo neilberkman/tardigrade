@@ -14,6 +14,7 @@ BOOT_TIME_BREAKDOWN_SCHEMA_VERSION = 1
 
 BOOT_TIME_COMPONENT_KEYS = (
     'emulator_start_and_load_s',
+    'host_clock_wait_s',
     'pre_first_persistent_read_s',
     'cut_boot_s',
     'followup_boots_s',
@@ -23,6 +24,7 @@ BOOT_TIME_COMPONENT_KEYS = (
 
 BOOT_TIME_SHARE_KEYS = (
     ('emulator_start_and_load_s', 'emulator_start_and_load'),
+    ('host_clock_wait_s', 'host_clock_wait'),
     ('pre_first_persistent_read_s', 'pre_first_persistent_read'),
     ('cut_boot_s', 'cut_boot'),
     ('followup_boots_s', 'followup_boots'),
