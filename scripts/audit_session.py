@@ -570,6 +570,7 @@ class PersistentAuditSession:
             batch_result_file,
             batch_checkpoint_path(batch_result_file),
             Path(str(batch_result_file) + ".read_fault_summary.json"),
+            Path(str(batch_result_file) + ".read_fault_summary.json.tmp"),
         ):
             if p.exists():
                 try:

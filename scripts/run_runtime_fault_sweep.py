@@ -879,11 +879,61 @@ def _batch_checkpoint_path(path):
     return str(path) + '.partial.jsonl'
 
 
-def _append_batch_checkpoint(checkpoint_path, row):
+def _read_fault_sidecar_path(path):
+    if not path:
+        return None
+    return str(path) + '.read_fault_summary.json'
+
+
+def _write_read_fault_sidecar(result_path, payload):
+    sidecar_path = _read_fault_sidecar_path(result_path)
+    if not sidecar_path or not isinstance(payload, dict):
+        return False
+    tmp_path = sidecar_path + '.tmp'
+    text = _json_dump_text(payload)
+    try:
+        with open(tmp_path, 'w') as _sf:
+            _sf.write(text)
+            _sf.flush()
+            try:
+                os.fsync(_sf.fileno())
+            except Exception:
+                pass
+        if hasattr(os, 'replace'):
+            os.replace(tmp_path, sidecar_path)
+        else:
+            try:
+                if os.path.exists(sidecar_path):
+                    os.remove(sidecar_path)
+            except Exception:
+                pass
+            os.rename(tmp_path, sidecar_path)
+        return True
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        with open(sidecar_path, 'w') as _sf:
+            _sf.write(text)
+            _sf.flush()
+            try:
+                os.fsync(_sf.fileno())
+            except Exception:
+                pass
+        return True
+
+
+def _append_batch_checkpoint(checkpoint_path, row, read_fault_summary=None):
     if not checkpoint_path or not isinstance(row, dict):
         return
     try:
-        line = _json_dump_text(row).replace('\r', ' ').replace('\n', ' ')
+        entry = row
+        if isinstance(read_fault_summary, dict):
+            entry = dict(row)
+            entry['_checkpoint_read_fault_summary'] = read_fault_summary
+        line = _json_dump_text(entry).replace('\r', ' ').replace('\n', ' ')
         with open(checkpoint_path, 'a') as _ckf:
             _ckf.write(line + '\n')
             _ckf.flush()
@@ -37372,12 +37422,37 @@ def _execute_main_dispatch():
         # -------------------------------------------------------------------
         results = []
         _batch_ck_path = _batch_checkpoint_path(result_file) if batch_mode else None
-        if _batch_ck_path:
-            try:
-                if os.path.exists(_batch_ck_path):
-                    os.remove(_batch_ck_path)
-            except Exception:
-                pass
+        _batch_sidecar_path = _read_fault_sidecar_path(result_file) if batch_mode else None
+        for _stale_path in (
+            _batch_ck_path,
+            _batch_sidecar_path,
+            (_batch_sidecar_path + '.tmp') if _batch_sidecar_path else None,
+        ):
+            if _stale_path:
+                try:
+                    if os.path.exists(_stale_path):
+                        os.remove(_stale_path)
+                except Exception:
+                    pass
+
+        def _current_read_fault_summary_payload():
+            # `requested` must reflect whether the sweep plan actually asked for
+            # read faults, NOT whether read_fault_regions happened to be configured.
+            # Deriving it from the region config hides the exact failure the warning
+            # exists to catch: a profile that enables read_bit_flip but supplies no
+            # regions plans 'f' points that all skip with no_regions_configured, yet
+            # read_fault_regions is empty so the old flag reported not-requested and
+            # suppressed the warning. Use the dispatched plan ('f' in the type list);
+            # planned > 0 is strictly implied by that ('f' is the only path that calls
+            # record_planned), so it adds nothing.
+            _rf_req = (
+                bool(read_fault_requested)
+                or ('f' in fault_type_list)
+            )
+            return {
+                'stats': read_fault_stats.as_dict(),
+                'requested': bool(_rf_req),
+            }
 
         # Select run function: trace replay eliminates Phase 1 emulation.
         import os as _os
@@ -37434,7 +37509,16 @@ def _execute_main_dispatch():
                             _disp_row.setdefault('image_loads', image_load_provenance())
                         results.append(_disp_row)
                         if _batch_ck_path:
-                            _append_batch_checkpoint(_batch_ck_path, _disp_row)
+                            _rf_ck_payload = _current_read_fault_summary_payload()
+                            _append_batch_checkpoint(
+                                _batch_ck_path,
+                                _disp_row,
+                                read_fault_summary=_rf_ck_payload,
+                            )
+                            try:
+                                _write_read_fault_sidecar(result_file, _rf_ck_payload)
+                            except Exception:
+                                pass
                     continue
                 result = annotate_boot_span_result(
                     annotate_update_sequence_result(
@@ -37447,7 +37531,16 @@ def _execute_main_dispatch():
                     result.setdefault('image_loads', image_load_provenance())
                 results.append(result)
                 if _batch_ck_path:
-                    _append_batch_checkpoint(_batch_ck_path, result)
+                    _rf_ck_payload = _current_read_fault_summary_payload()
+                    _append_batch_checkpoint(
+                        _batch_ck_path,
+                        result,
+                        read_fault_summary=_rf_ck_payload,
+                    )
+                    try:
+                        _write_read_fault_sidecar(result_file, _rf_ck_payload)
+                    except Exception:
+                        pass
             finally:
                 if _point_budget_is_exceeded():
                     try:
@@ -37501,28 +37594,9 @@ def _execute_main_dispatch():
 
         # Per-batch read-fault accounting. Written as a sidecar so the
         # primary result file keeps its existing list/dict shape.
-        # `requested` must reflect whether the sweep plan actually asked for
-        # read faults, NOT whether read_fault_regions happened to be configured.
-        # Deriving it from the region config hides the exact failure the warning
-        # exists to catch: a profile that enables read_bit_flip but supplies no
-        # regions plans 'f' points that all skip with no_regions_configured, yet
-        # read_fault_regions is empty so the old flag reported not-requested and
-        # suppressed the warning. Use the dispatched plan ('f' in the type list);
-        # planned > 0 is strictly implied by that ('f' is the only path that calls
-        # record_planned), so it adds nothing.
-        _read_fault_requested = (
-            bool(read_fault_requested)
-            or ('f' in fault_type_list)
-        )
-        _read_fault_payload = {
-            'stats': read_fault_stats.as_dict(),
-            'requested': bool(_read_fault_requested),
-        }
+        _read_fault_payload = _current_read_fault_summary_payload()
         try:
-            _sidecar_path = result_file + '.read_fault_summary.json' if isinstance(
-                result_file, str) else str(result_file) + '.read_fault_summary.json'
-            with open(_sidecar_path, 'w') as f:
-                f.write(_json_dump_text(_read_fault_payload))
+            _write_read_fault_sidecar(result_file, _read_fault_payload)
         except Exception as _sidecar_exc:
             log('WARNING: could not write read-fault sidecar: {}'.format(_sidecar_exc))
 
