@@ -2065,7 +2065,11 @@ def _run_batches_in_audit_session(
                         )
                     )
                     break
-                if len(rem_chunk_points) == 1 and isinstance(exc, RenodeTimeoutError):
+                if (
+                    len(chunk_points) == 1
+                    and len(rem_chunk_points) == 1
+                    and isinstance(exc, RenodeTimeoutError)
+                ):
                     _progress(
                         "Persistent audit session point {} exceeded the verified "
                         "wall timeout; recording an incomplete result. {}".format(
