@@ -579,9 +579,10 @@ python3 scripts/check_repro_bundle.py reproduce \
 
 ### Firmware handling
 
-The exporter evaluates declared license metadata, recognized target
-provenance, and markers in the input files and nearby license files against
-its bundled redistribution policy. In the absence of a restriction it
+The exporter evaluates declared license metadata (`license` or `license_spdx`
+at the profile root, under `target_source`, or under `bootloader`), recognized
+target provenance, and markers in the input files and nearby license files
+against its bundled redistribution policy. In the absence of a restriction it
 bundles the firmware by default.
 
 When the target's license forbids redistributing its binaries, the bundle

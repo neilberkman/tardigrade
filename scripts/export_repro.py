@@ -56,6 +56,7 @@ from profile_loader import (  # noqa: E402
     load_profile_raw,
     mcuboot_validated_image_extent,
 )
+from profile_schema import raw_reader_paths  # noqa: E402
 from recovery_checkpoint import restore_snapshots, select_snapshot  # noqa: E402
 from recovery_search import first_persistent_difference  # noqa: E402
 from recovery_state import PersistentState  # noqa: E402
@@ -541,23 +542,16 @@ def classify_target_license(
     provenance = resolve_upstream_provenance(target, report_data, raw_profile, repo_root)
 
     declared_licenses: list[str] = []
+    license_paths = raw_reader_paths("export_repro_license")
     for obj in (report_data, raw_profile):
         if not isinstance(obj, dict):
             continue
-        for key in ("license", "license_spdx"):
-            val = obj.get(key)
-            if isinstance(val, str) and val.strip():
-                declared_licenses.append(val.strip())
-        ts = obj.get("target_source")
-        if isinstance(ts, dict):
-            for key in ("license", "license_spdx"):
-                val = ts.get(key)
-                if isinstance(val, str) and val.strip():
-                    declared_licenses.append(val.strip())
-        bl = obj.get("bootloader")
-        if isinstance(bl, dict):
-            for key in ("license", "license_spdx"):
-                val = bl.get(key)
+        for parent_section, keys in license_paths:
+            container = obj if parent_section is None else obj.get(parent_section)
+            if not isinstance(container, dict):
+                continue
+            for key in keys:
+                val = container.get(key)
                 if isinstance(val, str) and val.strip():
                     declared_licenses.append(val.strip())
 

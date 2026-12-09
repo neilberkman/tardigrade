@@ -2,6 +2,7 @@
 
 Run a profile in CI with the reusable Action.
 
+<!-- docs-test: skip=true reason="GitHub Actions workflow step snippet, not a profile" -->
 ```yaml
 - id: tardigrade
   uses: neilberkman/tardigrade@<reviewed-commit-sha>
@@ -42,6 +43,7 @@ or host Python. Run only profiles and referenced assets from reviewed,
 open-source revisions; do not accept them directly from an untrusted pull
 request or artifact.
 
+<!-- docs-test: skip=true reason="GitHub Actions upload-artifact workflow step, not a profile" -->
 ```yaml
 - name: Upload tardigrade report
   if: always()

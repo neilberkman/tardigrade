@@ -59,6 +59,7 @@ reconstructed independently for every mutant, and any drift fails closed.
 Declarative mutation cases can express coupled, deterministic operations while
 legacy `duplicate_types`/`reorder_types` remains supported:
 
+<!-- docs-test: skip=true reason="authenticated-equivalence campaign mutation manifest, not a profile" -->
 ```yaml
 mutations:
   max_mutants: 8

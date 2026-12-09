@@ -53,6 +53,7 @@ from platform_repl import (
     parse_platform_repl,
 )
 from verdicts import EXPECTATION_MODES, expectation_mode
+from profile_schema import strict_keys as _schema_strict_keys
 from update_protocol_analyzer import (
     UpdateProtocolError,
     UpdateProtocolModel,
@@ -1641,17 +1642,7 @@ def _validate_worker_sizing_spec(
                     workers_ctx
                 )
             )
-        allowed_map_keys = frozenset(
-            {
-                "mode",
-                "max",
-                "max_workers",
-                "headroom",
-                "memory_headroom",
-                "growth_factor",
-                "memory_growth_factor",
-            }
-        )
+        allowed_map_keys = _schema_strict_keys("fault_sweep.workers")
         unknown_keys = sorted(str(k) for k in set(raw_workers) - allowed_map_keys)
         if unknown_keys:
             raise ProfileError(
@@ -9357,7 +9348,7 @@ def _parse_writeback_barriers(
         ctx = "fault_sweep.writeback.barriers[{}]".format(index)
         if not isinstance(item, dict):
             raise ProfileError("{}: expected mapping".format(ctx))
-        _reject_unknown_keys(item, frozenset({"address", "symbol", "type"}), ctx)
+        _reject_unknown_keys(item, _schema_strict_keys("fault_sweep.writeback.barriers[]"), ctx)
         barrier_type: Optional[str] = None
         if "type" in item:
             if not isinstance(item["type"], str) or not item["type"].strip():
@@ -10468,7 +10459,7 @@ def _parse_recovery_state_ranges(
         if allow_address_forms:
             _reject_unknown_keys(
                 item,
-                frozenset({"start", "end", "base", "size", "range", "persistent_range"}),
+                _schema_strict_keys("fault_sweep.phase2_fault.state_search.address_ranges[]"),
                 item_context,
             )
             ref_name = item.get("range") if "range" in item else item.get("persistent_range")
@@ -10839,16 +10830,7 @@ def _parse_recovery_coverage(
         raise ProfileError("{}: expected mapping".format(context))
     _reject_unknown_keys(
         raw,
-        frozenset(
-            {
-                "enabled",
-                "functions",
-                "source_files",
-                "address_ranges",
-                "mechanism",
-                "function_match",
-            }
-        ),
+        _schema_strict_keys("fault_sweep.recovery_coverage"),
         context,
     )
     enabled = _parse_bool(
@@ -12613,9 +12595,7 @@ def _parse_runtime_mapping(raw: Any, context: str) -> Dict[str, Any]:
 _MACHINE_PROPERTY_NAME_RE = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$"
 )
-_BOOT_CYCLE_HOOK_MAPPING_KEYS = frozenset(
-    {"path", "script", "mutates_state", "skip_on_terminal_fault"}
-)
+_BOOT_CYCLE_HOOK_MAPPING_KEYS = _schema_strict_keys("fault_sweep.boot_cycle_hook")
 
 
 def _parse_machine_properties(raw: Any, context: str) -> Dict[str, Dict[str, Any]]:
@@ -12877,13 +12857,10 @@ def _parse_target_source(raw: Optional[Any]) -> Optional[TargetSourceConfig]:
         revision = raw.strip()
         name = repository = None
     elif isinstance(raw, dict):
-        unknown = sorted(set(raw) - {"name", "repository", "revision", "commit"})
-        if unknown:
-            raise ProfileError(
-                "target_source: unknown field(s): {}".format(
-                    ", ".join(str(key) for key in unknown)
-                )
-            )
+        _reject_unknown_keys(raw, _schema_strict_keys("target_source"), "target_source")
+        for extra_str_key in ("license", "license_spdx", "build_command"):
+            if extra_str_key in raw and raw[extra_str_key] is not None:
+                _parse_non_empty_str(raw[extra_str_key], "target_source.{}".format(extra_str_key))
         if "revision" in raw and "commit" in raw:
             raise ProfileError(
                 "target_source: specify only one of 'revision' or 'commit'"
@@ -13880,12 +13857,7 @@ _EXPECT_STRING_FIELDS = frozenset({"mode"})
 _EXPECT_LIST_FIELDS = frozenset(
     {"required_issue_reasons", "ignored_issue_fault_types"}
 )
-_EXPECT_KEYS = frozenset(
-    set(_EXPECT_BOOLEAN_FIELDS)
-    | set(_EXPECT_LIST_FIELDS)
-    | set(_EXPECT_STRING_FIELDS)
-    | {"control_outcome", "findings_per_mode", "points"}
-)
+_EXPECT_KEYS = _schema_strict_keys("expect")
 
 
 def _parse_expect_values(
@@ -15134,18 +15106,7 @@ def _parse_invariant_providers(raw: Optional[Any]) -> List[str]:
     raise ProfileError("invariant_providers: expected string or list of strings")
 
 
-_STRICT_INVARIANT_CONFIG_KEYS = frozenset({
-    "semantic_state_stage",
-    "stimulus_completion",
-    "success_implies_effect",
-    "state_relations",
-    "transaction_state_isolation",
-    "reference_state_atomicity",
-    "persistent_state_fail_closed",
-    "atomic_state_groups",
-    "monotonic_state_fields",
-    "zephyr_fcb_durability",
-})
+_STRICT_INVARIANT_CONFIG_KEYS = _schema_strict_keys("invariant_config")
 
 
 def _validate_atomic_state_groups_config(raw: Any) -> None:
@@ -15158,7 +15119,7 @@ def _validate_atomic_state_groups_config(raw: Any) -> None:
         gctx = "invariant_config.atomic_state_groups[{}]".format(group_index)
         if not isinstance(group, dict):
             raise ProfileError("{}: expected mapping".format(gctx))
-        _reject_unknown_keys(group, frozenset({"name", "members"}), gctx)
+        _reject_unknown_keys(group, _schema_strict_keys("invariant_config.atomic_state_groups[]"), gctx)
         if "name" in group and (
             not isinstance(group["name"], str) or not group["name"].strip()
         ):
@@ -15173,7 +15134,7 @@ def _validate_atomic_state_groups_config(raw: Any) -> None:
             if not isinstance(member, dict):
                 raise ProfileError("{}: expected mapping".format(mctx))
             _reject_unknown_keys(
-                member, frozenset({"path", "before", "after"}), mctx
+                member, _schema_strict_keys("invariant_config.atomic_state_groups[].members[]"), mctx
             )
             path = member.get("path")
             if not isinstance(path, str) or not path.strip():
@@ -15196,7 +15157,7 @@ def _validate_monotonic_state_fields_config(raw: Any) -> None:
         if has_paths_key:
             _reject_unknown_keys(
                 raw,
-                frozenset({"paths", "fields", "direction"}),
+                _schema_strict_keys("invariant_config.monotonic_state_fields"),
                 "invariant_config.monotonic_state_fields",
             )
             if "paths" in raw and "fields" in raw:
@@ -15250,7 +15211,9 @@ def _validate_monotonic_state_fields_config(raw: Any) -> None:
     for index, entry in enumerate(paths):
         ectx = "invariant_config.monotonic_state_fields.paths[{}]".format(index)
         if isinstance(entry, dict):
-            _reject_unknown_keys(entry, frozenset({"path", "direction"}), ectx)
+            _reject_unknown_keys(
+                entry, _schema_strict_keys("invariant_config.monotonic_state_fields.paths[]"), ectx
+            )
             path = entry.get("path")
             if not isinstance(path, str) or not path.strip():
                 raise ProfileError("{}.path: expected non-empty string".format(ectx))
@@ -16856,129 +16819,17 @@ def _parse_metadata_fault_regions(raw, slots=None, persistent_ranges=None):
 # Main loader
 # ---------------------------------------------------------------------------
 
-_STRICT_TOP_LEVEL_KEYS = frozenset(
-    {
-        "schema_version", "name", "description", "platform", "bootloader",
-        "memory", "images", "pre_boot_state", "update_trigger", "setup_script",
-        "setup_phases", "setup_on_recovery",
-        "setup_args", "stimulus", "stimulus_frames", "bundle_support_files",
-        "machine_properties", "peripheral_properties",
-        "flash_backend", "nvm_controller", "otp_peripheral", "extra_peripherals",
-        "state_probe", "success_criteria", "success_criteria_overrides",
-        "fault_sweep", "update_sequence", "state_fuzzer", "security_policy",
-        "update_protocol", "authorization_review",
-        "firmware_elf", "symbols_elf", "fuzz_corpus", "expect", "semantic_assertions",
-        "invariants", "invariant_providers", "invariant_config", "initial_states",
-        "metadata_fault_regions", "multi_component", "nvs_region",
-        "bootloader_region", "boot_register_pre_writes", "boot_registers",
-        "write_order_constraints", "residual_image", "scenario",
-        "skip_self_test", "strict_validation",
-        "persistent_state_layout",
-        "ownership_manifest_complete",
-        "terminal_error_paths",
-        "boundary_campaigns",
-        "target_source",
-        "license",
-        "known_findings",
-        "driver_functions",
-    }
-)
+_STRICT_TOP_LEVEL_KEYS = _schema_strict_keys("profile")
 
-_STRICT_SUCCESS_CRITERIA_KEYS = frozenset(
-    {
-        "vtor_in_slot", "vector_table_offset", "pc_in_slot", "marker_address",
-        "marker_value", "image_hash", "expected_image", "allowed_images",
-        "previous_image",
-        "image_hash_slot", "image_hash_extent",
-        "otadata_expect", "otadata_expect_scope", "bootloader_integrity",
-        "config_checks", "boot_register_values", "max_reset_vector_offset",
-        "memory_checks", "terminal_after_reset", "allow_fault_after_success",
-        "approved_image_running",
-    }
-)
+_STRICT_SUCCESS_CRITERIA_KEYS = _schema_strict_keys("success_criteria")
 
-_STRICT_FAULT_SWEEP_KEYS = frozenset(
-    {
-        "mode", "max_writes", "max_otp_blows", "max_writes_cap",
-        "max_step_limit", "run_duration", "calibration_time_slice",
-        "phase1_time_slice", "phase2_time_slice", "phase1_wall_timeout_s",
-        "phase2_wall_timeout_s",
-        "runfor_watchdog_timeout_s",
-        "fault_types",
-        "evaluation_mode", "sweep_strategy", "sweep_hash_bypass_symbols",
-        "progress_stall_timeout_s", "boot_cycles", "boot_cycle_hook",
-        "boot_cycle_hook_mutates_state", "boot_cycle_hook_skip_on_terminal_fault",
-        "firmware_reset_symbol", "stimulus_tick_counter_symbol",
-        "stimulus_scheduler_state_symbol", "setup_once_per_machine",
-        "vtor_settle_iters",
-        "tracking_start_address", "tracking_start_symbol",
-        "recovery_tracking_start_address", "recovery_tracking_start_symbol",
-        "calibration_stop",
-        "expected_rollback_at_cycle", "phase2_fault", "hook_fault",
-        "confirm_cycle", "multi_fault", "read_fault_config",
-        "instruction_skip_config", "timed_bit_corruption_config",
-        "verification_probes", "function_return_probes", "verification_bypass_probe", "metadata_fault",
-        "metadata_delta", "partial_staging", "nvs_corruption",
-        "fault_distribution", "heuristic", "max_heuristic_points",
-        "max_distinct_states",
-        "quick_use_heuristic", "reset_mode", "i2c_fault_config",
-        "durability_model", "writeback",
-        "rc_injection_config",
-        "rc_injection_config_explicit",
-        "mram_torn_word",
-        "mram_torn_word_seed",
-        "mram_torn_word_overrides",
-        "torn_word",
-        "torn_word_seed",
-        "torn_word_overrides",
-        "include_erase_fault_points",
-        "require_planned_points_per_kind",
-        "require_evaluated_points_per_kind",
-        "require_judged_points_per_mode",
-        "allow_followup_timeout",
-        "points",
-        "trace_replay_cross_check_every",
-        "trace_replay_cross_check",
-        "driver_functions",
-        "recovery_coverage",
-        "marginal_operations",
-        "fault_handler_early_stop",
-        "skip_followup_on_terminal_fault",
-        "stimulus_early_stop",
-        "stimulus",
-        "workers",
-        "max_workers",
-        "worker_memory_headroom",
-        "worker_memory_growth_factor",
-    }
-)
+_STRICT_FAULT_SWEEP_KEYS = _schema_strict_keys("fault_sweep")
 
-_STRICT_UPDATE_TRIGGER_KEYS = frozenset(
-    {
-        "type", "slot", "max_align", "unprotected_tlv_sizes", "image_ok",
-        "copy_done", "swap_info", "swap_type", "image_num", "swap_size",
-        "hdr_len", "version",
-    }
-)
+_STRICT_UPDATE_TRIGGER_KEYS = _schema_strict_keys("update_trigger")
 
-_STRICT_UPDATE_PHASE_KEYS = frozenset(
-    {
-        "name", "description", "images", "setup_script",
-        "setup_phases", "setup_on_recovery", "setup_args",
-        "stimulus_frames", "pre_boot_state",
-        "success_criteria", "boot_cycles", "boot_cycle_hook",
-        "boot_cycle_hook_mutates_state", "boot_cycle_hook_skip_on_terminal_fault",
-        "expected_rollback_at_cycle", "fault_injection", "fault_types",
-    }
-)
+_STRICT_UPDATE_PHASE_KEYS = _schema_strict_keys("update_sequence[]")
 
-_STRICT_COMPONENT_KEYS = frozenset(
-    {
-        "name", "platform", "bootloader", "memory", "images",
-        "pre_boot_state", "setup_script", "extra_peripherals",
-        "success_criteria", "fault_sweep", "flash_backend",
-    }
-)
+_STRICT_COMPONENT_KEYS = _schema_strict_keys("multi_component.components[]")
 
 
 def _reject_unknown_keys(
@@ -17009,11 +16860,14 @@ def _reject_unknown_keys(
 
 
 def _validate_strict_bootloader(raw: Any, context: str) -> None:
-    _reject_unknown_keys(raw, frozenset({"elf", "entry", "algorithm", "driver_functions"}), context)
+    _reject_unknown_keys(raw, _schema_strict_keys("bootloader"), context)
     if "algorithm" in raw:
         _parse_bootloader_algorithm(raw.get("algorithm"), "{}.algorithm".format(context))
     if "driver_functions" in raw:
         _parse_driver_functions(raw.get("driver_functions"), "{}.driver_functions".format(context))
+    for lic_key in ("license", "license_spdx"):
+        if lic_key in raw and raw[lic_key] is not None:
+            _parse_non_empty_str(raw[lic_key], "{}.{}".format(context, lic_key))
 
 
 def _validate_strict_memory(
@@ -17024,20 +16878,13 @@ def _validate_strict_memory(
 ) -> None:
     _reject_unknown_keys(
         raw,
-        frozenset(
-            {
-                "sram", "write_granularity", "page_size", "erase_fill", "slots", "flash_timing", "flash_wear",
-                "bootloader_region", "trace_address_map", "erase_regions",
-                "postmortem_partitions", "volatile_regions", "retained_regions",
-                "vbat_present", "persistent_ranges",
-            }
-        ),
+        _schema_strict_keys("memory"),
         context,
     )
     if enforce_strict_rules or raw.get("sram") is not None:
         _reject_unknown_keys(
             raw.get("sram"),
-            frozenset({"start", "end"}),
+            _schema_strict_keys("memory.sram"),
             "{}.sram".format(context),
         )
     slots = raw.get("slots")
@@ -17050,7 +16897,7 @@ def _validate_strict_memory(
         for slot_name, slot in slots.items():
             _reject_unknown_keys(
                 slot,
-                frozenset({"base", "size", "compiled_offset"}),
+                _schema_strict_keys("memory.slots.*"),
                 "{}.slots.{}".format(context, slot_name),
             )
     for field_name in ("erase_regions", "postmortem_partitions", "volatile_regions", "retained_regions"):
@@ -17071,16 +16918,9 @@ def _validate_strict_memory(
                         context, field_name, index
                     )
                 )
-            region_keys = {"base", "size", "name"}
-            if field_name == "retained_regions":
-                region_keys.add("fill")
-            if field_name in ("erase_regions", "postmortem_partitions"):
-                region_keys.update({"sector_size", "erase_size"})
-            if field_name == "postmortem_partitions":
-                region_keys.add("parent")
             _reject_unknown_keys(
                 region,
-                frozenset(region_keys),
+                _schema_strict_keys("memory.{}[]".format(field_name)),
                 "{}.{}[{}]".format(context, field_name, index),
             )
     if "persistent_ranges" in raw:
@@ -17091,13 +16931,13 @@ def _validate_strict_memory(
             for index, prange in enumerate(pranges):
                 _reject_unknown_keys(
                     prange,
-                    frozenset({"base", "size", "start", "end", "name"}),
+                    _schema_strict_keys("memory.persistent_ranges[]"),
                     "{}.persistent_ranges[{}]".format(context, index),
                 )
     if "bootloader_region" in raw:
         _reject_unknown_keys(
             raw.get("bootloader_region"),
-            frozenset({"base", "size"}),
+            _schema_strict_keys("memory.bootloader_region"),
             "{}.bootloader_region".format(context),
         )
     trace_address_map = raw.get("trace_address_map", [])
@@ -17106,7 +16946,7 @@ def _validate_strict_memory(
     for index, entry in enumerate(trace_address_map):
         _reject_unknown_keys(
             entry,
-            frozenset({"offset_start", "offset_end", "address_addend"}),
+            _schema_strict_keys("memory.trace_address_map[]"),
             "{}.trace_address_map[{}]".format(context, index),
         )
 
@@ -17119,7 +16959,7 @@ def _validate_strict_pre_boot_state(raw: Any, context: str) -> None:
     for index, write in enumerate(raw):
         _reject_unknown_keys(
             write,
-            frozenset({"address", "u32"}),
+            _schema_strict_keys("pre_boot_state[]"),
             "{}[{}]".format(context, index),
         )
 
@@ -17140,7 +16980,7 @@ def _validate_strict_success_criteria(
     if raw.get("approved_image_running") is not None:
         _reject_unknown_keys(
             raw.get("approved_image_running"),
-            frozenset({"slot", "images", "dwell_s"}),
+            _schema_strict_keys("success_criteria.approved_image_running"),
             context + ".approved_image_running",
         )
     if require_meaningful and not _strict_success_criteria_is_meaningful(raw):
@@ -17149,12 +16989,9 @@ def _validate_strict_success_criteria(
             "check".format(context)
         )
 
-    for check_name, allowed in (
-        ("memory_checks", {"address", "symbol", "expected_value", "mask", "op", "image", "width"}),
-        (
-            "config_checks",
-            {"address", "symbol", "expected", "nonzero", "range", "mask", "expected_masked", "image"},
-        ),
+    for check_name, section_id in (
+        ("memory_checks", "success_criteria.memory_checks[]"),
+        ("config_checks", "success_criteria.config_checks[]"),
     ):
         checks = raw.get(check_name) or []
         if not isinstance(checks, list):
@@ -17162,13 +16999,13 @@ def _validate_strict_success_criteria(
         for index, check in enumerate(checks):
             _reject_unknown_keys(
                 check,
-                frozenset(allowed),
+                _schema_strict_keys(section_id),
                 "{}.{}[{}]".format(context, check_name, index),
             )
             if check_name == "config_checks" and "range" in check:
                 _reject_unknown_keys(
                     check.get("range"),
-                    frozenset({"min", "max"}),
+                    _schema_strict_keys("success_criteria.config_checks[].range"),
                     "{}.config_checks[{}].range".format(context, index),
                 )
 
@@ -17178,11 +17015,8 @@ def _validate_strict_terminal_error_paths(raw: Any, context: str) -> None:
         return
     if not isinstance(raw, list):
         raise ProfileError("{}: expected list".format(context))
-    allowed = frozenset({
-        "name", "handler_symbols", "containing_symbols", "forbidden_sink_symbols",
-        "expected_control", "required_failure_marker", "observation_window",
-    })
-    marker_allowed = frozenset({"address", "expected_value", "mask", "op"})
+    allowed = _schema_strict_keys("terminal_error_paths[]")
+    marker_allowed = _schema_strict_keys("terminal_error_paths[].required_failure_marker")
     for index, entry in enumerate(raw):
         item_context = "{}[{}]".format(context, index)
         _reject_unknown_keys(entry, allowed, item_context)
@@ -17283,7 +17117,7 @@ def _validate_strict_profile_data(
     if isinstance(target_source, dict):
         _reject_unknown_keys(
             target_source,
-            frozenset({"name", "repository", "revision", "commit"}),
+            _schema_strict_keys("target_source"),
             "target_source",
         )
 
@@ -17303,77 +17137,35 @@ def _validate_strict_profile_data(
                     "fault_sweep.max_distinct_states is only valid when "
                     "fault_sweep.sweep_strategy is 'distinct_states'"
                 )
-        nested_fault_schemas = {
-            "phase2_fault": {
-                "enabled", "first_fault_types", "fault_types", "max_points",
-                "pairs", "chains", "state_search",
-            },
-            "hook_fault": {"enabled", "fault_types", "max_points"},
-            "confirm_cycle": {
-                "enabled", "confirm_function", "post_confirm_assertions",
-                "expected_ratchet_version", "fault_types", "max_points",
-            },
-            "multi_fault": {
-                "enabled", "max_faults_per_run", "strategy",
-                "fallback_strategy", "max_pairs", "seed", "sequences",
-            },
-            "read_fault_config": {
-                "target_regions", "bit_flip_count", "fault_probability", "seed",
-            },
-            "instruction_skip_config": {
-                "skip_count", "target_addresses", "include_literal_pools",
-                "severity_model",
-            },
-            "timed_bit_corruption_config": {"pairs"},
-            "calibration_stop": {"address", "symbol", "success_criteria"},
-            "verification_bypass_probe": {"enabled", "probe_functions"},
-            "metadata_fault": {"enabled", "fault_types"},
-            "metadata_delta": {"enabled", "fields"},
-            "partial_staging": {
-                "enabled", "staging_slot", "staging_image", "fill_pattern", "header_size",
-                "trailer_size", "truncation_points", "offsets", "max_points",
-                "sector_size",
-            },
-            "nvs_corruption": {
-                "enabled", "modes", "bit_flip_counts", "erase_fractions",
-                "truncate_offsets", "seed",
-            },
-            "fault_distribution": {
-                "mode", "cluster_sectors", "cluster_start", "cluster_end",
-                "flip_probability_in_cluster", "flip_probability_outside", "seed",
-            },
-            "heuristic": {
-                "tier2_step", "tier3_step", "discontinuity_window",
-                "target_points", "preserve_critical_tiers", "shard_count",
-                "shard_index", "random_tail_budget", "critical_regions",
-            },
-            "i2c_fault_config": {
-                "peripheral_name", "target_address", "fault_types",
-                "fault_at_transaction", "fault_seed",
-            },
-            "writeback": {
-                "buffer_capacity", "domains", "barriers", "erase_flushes_domain",
-            },
-            "rc_injection_config": {
-                "symbols", "return_value", "return_register", "require_applied",
-                "severity_model",
-            },
-            "recovery_coverage": {
-                "enabled", "functions", "source_files", "address_ranges",
-                "mechanism", "function_match",
-            },
-            "marginal_operations": {
-                "enabled", "window_us", "bit_fraction", "decay", "seed",
-                "direction",
-            },
-        }
-        for field_name, allowed in nested_fault_schemas.items():
+        nested_fault_fields = (
+            "phase2_fault",
+            "hook_fault",
+            "confirm_cycle",
+            "multi_fault",
+            "read_fault_config",
+            "instruction_skip_config",
+            "timed_bit_corruption_config",
+            "calibration_stop",
+            "verification_bypass_probe",
+            "metadata_fault",
+            "metadata_delta",
+            "partial_staging",
+            "nvs_corruption",
+            "fault_distribution",
+            "heuristic",
+            "i2c_fault_config",
+            "writeback",
+            "rc_injection_config",
+            "recovery_coverage",
+            "marginal_operations",
+        )
+        for field_name in nested_fault_fields:
             nested = fault_sweep.get(field_name)
             if nested is None or isinstance(nested, bool):
                 continue
             _reject_unknown_keys(
                 nested,
-                frozenset(allowed),
+                _schema_strict_keys("fault_sweep.{}".format(field_name)),
                 "fault_sweep.{}".format(field_name),
             )
 
@@ -17382,72 +17174,42 @@ def _validate_strict_profile_data(
         if isinstance(state_search, dict):
             _reject_unknown_keys(
                 state_search,
-                frozenset(
-                    {
-                        "enabled", "plan_only", "replay_only", "first_cuts", "max_cuts", "max_new_states",
-                        "max_wall_time_s", "address_ranges", "cross_check_every", "determinism_preflight",
-                        "shard_count", "shard_index", "shard_partition",
-                        "order", "max_boots_without_new_coverage",
-                        "plateau_boots", "recovery_coverage", "corpus",
-                        "read_set_reuse", "snapshot_start", "workers",
-                        "max_workers", "worker_memory_headroom",
-                        "worker_memory_growth_factor",
-                        "strip_driver_functions", "chain_keys",
-                    }
-                ),
+                _schema_strict_keys("fault_sweep.phase2_fault.state_search"),
                 "fault_sweep.phase2_fault.state_search",
             )
             read_set_reuse_raw = state_search.get("read_set_reuse")
             if isinstance(read_set_reuse_raw, dict):
                 _reject_unknown_keys(
                     read_set_reuse_raw,
-                    frozenset({"enabled", "verify_every", "max_entries"}),
+                    _schema_strict_keys("fault_sweep.phase2_fault.state_search.read_set_reuse"),
                     "fault_sweep.phase2_fault.state_search.read_set_reuse",
                 )
             snapshot_start_raw = state_search.get("snapshot_start")
             if isinstance(snapshot_start_raw, dict):
                 _reject_unknown_keys(
                     snapshot_start_raw,
-                    frozenset({"enabled", "address", "verify_every", "followup_cycles"}),
+                    _schema_strict_keys("fault_sweep.phase2_fault.state_search.snapshot_start"),
                     "fault_sweep.phase2_fault.state_search.snapshot_start",
                 )
             first_cuts = state_search.get("first_cuts")
             if isinstance(first_cuts, dict):
                 _reject_unknown_keys(
                     first_cuts,
-                    frozenset({"mode", "ranges", "keys"}),
+                    _schema_strict_keys("fault_sweep.phase2_fault.state_search.first_cuts"),
                     "fault_sweep.phase2_fault.state_search.first_cuts",
                 )
             nested_cov = state_search.get("recovery_coverage")
             if nested_cov is not None:
                 _reject_unknown_keys(
                     nested_cov,
-                    frozenset(
-                        {
-                            "enabled",
-                            "functions",
-                            "source_files",
-                            "address_ranges",
-                            "mechanism",
-                            "function_match",
-                        }
-                    ),
+                    _schema_strict_keys("fault_sweep.recovery_coverage"),
                     "fault_sweep.phase2_fault.state_search.recovery_coverage",
                 )
             corpus = state_search.get("corpus")
             if isinstance(corpus, dict):
                 _reject_unknown_keys(
                     corpus,
-                    frozenset(
-                        {
-                            "path", "output_path", "replay_max_entries", "replay_max_wall_time_s",
-                            "retain_not_found_runs", "max_entries",
-                            "error_on_regression", "error_on_different_failure",
-                            "error_on_not_found", "error_on_deferred",
-                            "error_on_approximate",
-                            "seed_chains", "replay_shard",
-                        }
-                    ),
+                    _schema_strict_keys("fault_sweep.phase2_fault.state_search.corpus"),
                     "fault_sweep.phase2_fault.state_search.corpus",
                 )
 
@@ -17457,7 +17219,7 @@ def _validate_strict_profile_data(
         for index, probe in enumerate(probes):
             _reject_unknown_keys(
                 probe,
-                frozenset({"symbol", "return_register", "success_value", "label"}),
+                _schema_strict_keys("fault_sweep.verification_probes[]"),
                 "fault_sweep.verification_probes[{}]".format(index),
             )
 
@@ -17467,7 +17229,7 @@ def _validate_strict_profile_data(
         for index, probe in enumerate(function_probes):
             _reject_unknown_keys(
                 probe,
-                frozenset({"symbol", "return_register", "label", "capture"}),
+                _schema_strict_keys("fault_sweep.function_return_probes[]"),
                 "fault_sweep.function_return_probes[{}]".format(index),
             )
 
@@ -17482,12 +17244,7 @@ def _validate_strict_profile_data(
             for index, probe in enumerate(probe_functions):
                 _reject_unknown_keys(
                     probe,
-                    frozenset(
-                        {
-                            "symbol", "return_register",
-                            "expected_success_value", "layer",
-                        }
-                    ),
+                    _schema_strict_keys("fault_sweep.verification_bypass_probe.probe_functions[]"),
                     "fault_sweep.verification_bypass_probe.probe_functions[{}]".format(
                         index
                     ),
@@ -17503,7 +17260,7 @@ def _validate_strict_profile_data(
             for index, assertion in enumerate(assertions):
                 _reject_unknown_keys(
                     assertion,
-                    frozenset({"address", "expected", "label"}),
+                    _schema_strict_keys("fault_sweep.confirm_cycle.post_confirm_assertions[]"),
                     "fault_sweep.confirm_cycle.post_confirm_assertions[{}]".format(
                         index
                     ),
@@ -17522,7 +17279,7 @@ def _validate_strict_profile_data(
                 )
                 _reject_unknown_keys(
                     pair,
-                    frozenset({"trigger", "corrupt_address", "bit_flips"}),
+                    _schema_strict_keys("fault_sweep.timed_bit_corruption_config.pairs[]"),
                     context,
                 )
                 trigger = pair.get("trigger")
@@ -17535,14 +17292,14 @@ def _validate_strict_profile_data(
                         )
                     _reject_unknown_keys(
                         trigger,
-                        frozenset({"address"}),
+                        _schema_strict_keys("fault_sweep.timed_bit_corruption_config.pairs[].trigger"),
                         "{}.trigger".format(context),
                     )
 
-        for config_name, region_key, allowed_region_keys in (
-            ("read_fault_config", "target_regions", {"start", "end"}),
-            ("instruction_skip_config", "target_addresses", {"start", "end", "symbol"}),
-            ("heuristic", "critical_regions", {"start", "end", "symbol"}),
+        for config_name, region_key, region_section_id in (
+            ("read_fault_config", "target_regions", "fault_sweep.read_fault_config.target_regions[]"),
+            ("instruction_skip_config", "target_addresses", "fault_sweep.instruction_skip_config.target_addresses[]"),
+            ("heuristic", "critical_regions", "fault_sweep.instruction_skip_config.target_addresses[]"),
         ):
             nested = fault_sweep.get(config_name)
             if not isinstance(nested, dict):
@@ -17555,7 +17312,7 @@ def _validate_strict_profile_data(
             for index, region in enumerate(regions):
                 _reject_unknown_keys(
                     region,
-                    frozenset(allowed_region_keys),
+                    _schema_strict_keys(region_section_id),
                     "fault_sweep.{}.{}[{}]".format(config_name, region_key, index),
                 )
 
@@ -17567,7 +17324,7 @@ def _validate_strict_profile_data(
             for index, field in enumerate(fields):
                 _reject_unknown_keys(
                     field,
-                    frozenset({"address", "name", "min_delta", "max_delta", "when"}),
+                    _schema_strict_keys("fault_sweep.metadata_delta.fields[]"),
                     "fault_sweep.metadata_delta.fields[{}]".format(index),
                 )
 
@@ -17575,25 +17332,20 @@ def _validate_strict_profile_data(
         if data.get("bootloader_region") is not None:
             _reject_unknown_keys(
                 data.get("bootloader_region"),
-                frozenset({"base", "size"}),
+                _schema_strict_keys("memory.bootloader_region"),
                 "bootloader_region",
             )
     if "nvs_region" in data and data.get("nvs_region") is not None:
         _reject_unknown_keys(
             data.get("nvs_region"),
-            frozenset({"address", "size", "snapshot", "parent"}),
+            _schema_strict_keys("nvs_region"),
             "nvs_region",
         )
 
-    for field_name, allowed in (
-        ("expect", _EXPECT_KEYS),
-        ("security_policy", {"anti_rollback", "minimum_version", "toctou_protection"}),
-        ("state_fuzzer", {"enabled", "metadata_model", "iterations", "seed"}),
-        ("residual_image", {"slot", "prior_image", "fill_pattern"}),
-    ):
+    for field_name in ("expect", "security_policy", "state_fuzzer", "residual_image"):
         nested = data.get(field_name)
         if nested is not None:
-            _reject_unknown_keys(nested, frozenset(allowed), field_name)
+            _reject_unknown_keys(nested, _schema_strict_keys(field_name), field_name)
 
     state_fuzzer = data.get("state_fuzzer")
     if isinstance(state_fuzzer, dict) and isinstance(
@@ -17602,7 +17354,7 @@ def _validate_strict_profile_data(
         metadata_model = state_fuzzer.get("metadata_model")
         _reject_unknown_keys(
             metadata_model,
-            frozenset({"base_address", "fields", "fill"}),
+            _schema_strict_keys("state_fuzzer.metadata_model"),
             "state_fuzzer.metadata_model",
         )
         fields = metadata_model.get("fields") or []
@@ -17611,7 +17363,7 @@ def _validate_strict_profile_data(
         for index, field in enumerate(fields):
             _reject_unknown_keys(
                 field,
-                frozenset({"name", "offset", "size", "type", "valid", "valid_range"}),
+                _schema_strict_keys("state_fuzzer.metadata_model.fields[]"),
                 "state_fuzzer.metadata_model.fields[{}]".format(index),
             )
 
@@ -17621,7 +17373,7 @@ def _validate_strict_profile_data(
     for fault_type, overrides in criteria_overrides.items():
         _reject_unknown_keys(
             overrides,
-            frozenset({"vtor_in_slot", "image_hash", "image_hash_slot", "memory_checks", "config_checks"}),
+            _schema_strict_keys("success_criteria_overrides.*"),
             "success_criteria_overrides.{}".format(fault_type),
         )
 
@@ -17631,27 +17383,21 @@ def _validate_strict_profile_data(
     for index, region in enumerate(metadata_regions):
         _reject_unknown_keys(
             region,
-            frozenset({
-                "name", "start", "end", "base", "range", "slot", "offset",
-                "size", "end_offset", "parent",
-            }),
+            _schema_strict_keys("metadata_fault_regions[]"),
             "metadata_fault_regions[{}]".format(index),
         )
 
     _validate_strict_pre_boot_state(data.get("pre_boot_state"), "pre_boot_state")
     _validate_strict_update_trigger(data.get("update_trigger"), "update_trigger")
 
-    for field_name, allowed in (
-        ("boot_register_pre_writes", {"address", "value"}),
-        ("boot_registers", {"address", "name"}),
-    ):
+    for field_name in ("boot_register_pre_writes", "boot_registers"):
         entries = data.get(field_name) or []
         if not isinstance(entries, list):
             raise ProfileError("{}: expected list".format(field_name))
         for index, entry in enumerate(entries):
             _reject_unknown_keys(
                 entry,
-                frozenset(allowed),
+                _schema_strict_keys("{}[]".format(field_name)),
                 "{}[{}]".format(field_name, index),
             )
 
@@ -17662,13 +17408,13 @@ def _validate_strict_profile_data(
         context = "write_order_constraints[{}]".format(index)
         _reject_unknown_keys(
             constraint,
-            frozenset({"first", "then", "label", "bidirectional"}),
+            _schema_strict_keys("write_order_constraints[]"),
             context,
         )
         for relation in ("first", "then"):
             _reject_unknown_keys(
                 constraint.get(relation),
-                frozenset({"start", "size"}),
+                _schema_strict_keys("write_order_constraints[].endpoint"),
                 "{}.{}".format(context, relation),
             )
 
@@ -17676,7 +17422,7 @@ def _validate_strict_profile_data(
     if isinstance(state_probe_value, dict):
         _reject_unknown_keys(
             state_probe_value,
-            frozenset({"script", "required_paths", "contract_version", "format", "config"}),
+            _schema_strict_keys("state_probe"),
             "state_probe",
         )
 
@@ -17696,7 +17442,7 @@ def _validate_strict_profile_data(
     if isinstance(raw_setup_script, dict):
         _reject_unknown_keys(
             raw_setup_script,
-            frozenset({"path", "phases", "on_recovery"}),
+            _schema_strict_keys("setup_script"),
             "setup_script",
         )
         if enforce_strict_rules and raw_setup_script.get("path"):
@@ -17786,12 +17532,7 @@ def _validate_strict_profile_data(
         context = "initial_states[{}]".format(index)
         _reject_unknown_keys(
             state,
-            frozenset(
-                {
-                    "name", "description", "pre_boot_state", "setup_script",
-                    "update_trigger", "expect",
-                }
-            ),
+            _schema_strict_keys("initial_states[]"),
             context,
         )
         _validate_strict_pre_boot_state(
@@ -17843,7 +17584,7 @@ def _validate_strict_profile_data(
         if isinstance(phase_ss, dict):
             _reject_unknown_keys(
                 phase_ss,
-                frozenset({"path", "phases", "on_recovery"}),
+                _schema_strict_keys("setup_script"),
                 "{}.setup_script".format(context),
             )
             if enforce_strict_rules and phase_ss.get("path"):
@@ -17884,17 +17625,14 @@ def _validate_strict_profile_data(
         context = "boundary_campaigns[{}]".format(index)
         _reject_unknown_keys(
             campaign,
-            frozenset({
-                "name", "parameter", "type", "width_bits", "capacity",
-                "values", "setup_environment", "follow_up",
-            }),
+            _schema_strict_keys("boundary_campaigns[]"),
             context,
         )
         follow_up = campaign.get("follow_up")
         if follow_up is not None:
             _reject_unknown_keys(
                 follow_up,
-                frozenset({"parameter_value", "expect"}),
+                _schema_strict_keys("boundary_campaigns[].follow_up"),
                 context + ".follow_up",
             )
 
@@ -17904,7 +17642,7 @@ def _validate_strict_profile_data(
     if multi_component:
         _reject_unknown_keys(
             multi_component,
-            frozenset({"components", "fault_matrix"}),
+            _schema_strict_keys("multi_component"),
             "multi_component",
         )
     components = multi_component.get("components", []) or []
@@ -18124,6 +17862,9 @@ def _load_profile(
         description = ""
     if "skip_self_test" in data:
         _parse_bool(data["skip_self_test"], "skip_self_test")
+    for lic_key in ("license", "license_spdx"):
+        if lic_key in data and data[lic_key] is not None:
+            _parse_non_empty_str(data[lic_key], lic_key)
     platform = _parse_non_empty_str(_require(data, "platform"), "platform")
 
     known_findings = _parse_known_findings(data.get("known_findings"))
@@ -18193,22 +17934,19 @@ def _load_profile(
         if data.get("bootloader_region") is not None:
             _reject_unknown_keys(
                 data.get("bootloader_region"),
-                frozenset({"base", "size"}),
+                _schema_strict_keys("memory.bootloader_region"),
                 "bootloader_region",
             )
         if data.get("nvs_region") is not None:
             _reject_unknown_keys(
                 data.get("nvs_region"),
-                frozenset({"address", "size", "snapshot", "parent"}),
+                _schema_strict_keys("nvs_region"),
                 "nvs_region",
             )
         for index, region in enumerate(data.get("metadata_fault_regions") or []):
             _reject_unknown_keys(
                 region,
-                frozenset({
-                    "name", "start", "end", "base", "range", "slot", "offset",
-                    "size", "end_offset", "parent",
-                }),
+                _schema_strict_keys("metadata_fault_regions[]"),
                 "metadata_fault_regions[{}]".format(index),
             )
         raw_multi_component = data.get("multi_component")
@@ -18217,7 +17955,7 @@ def _load_profile(
                 raise ProfileError("multi_component: expected mapping")
             _reject_unknown_keys(
                 raw_multi_component,
-                frozenset({"components", "fault_matrix"}),
+                _schema_strict_keys("multi_component"),
                 "multi_component",
             )
             raw_components = raw_multi_component.get("components")

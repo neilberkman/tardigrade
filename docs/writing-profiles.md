@@ -184,9 +184,13 @@ setup_args:
   block_count: 12
 update_sequence:
   - name: prepare
+    fault_injection: false
     setup_script: targets/store/setup.resc
     setup_args:
       request: seed
+    success_criteria:
+      vtor_in_slot: exec
+      expected_image: exec
   - name: install
     fault_injection: true
     setup_script: targets/store/setup.resc
@@ -274,6 +278,7 @@ sequence of reset, state restoration, script, and hook invocations:
 
 A profile can extend a base profile with `base_profile`. The child profile deep-merges on top of the base: dicts merge recursively, lists and scalars in the child replace the base value. The base path is resolved relative to the child profile's directory.
 
+<!-- docs-test: base_dir=profiles -->
 ```yaml
 # profiles/mcuboot_pr2100_broken.yaml
 base_profile: mcuboot_head_upgrade.yaml
@@ -333,6 +338,7 @@ The sweep chooses its MRAM or flash handling from the peripheral, not only from 
 
 `memory.slots` defines named regions. The two standard names are `exec` (active/primary) and `staging` (download/secondary). Some bootloaders use a third slot:
 
+<!-- docs-test: platform=platforms/stm32f4_fast.repl -->
 ```yaml
 memory:
   sram: { start: 0x20000000, end: 0x240A0000 }
@@ -433,13 +439,15 @@ non-image regions under `memory`. Each `erase_regions` entry describes a
 contiguous range divided into sectors of `sector_size`; each
 `postmortem_partitions` entry is a named region such as scratch or metadata:
 
+<!-- docs-test: platform=platforms/stm32f4_fast.repl context=stm32_slots -->
 ```yaml
 memory:
   erase_regions:
-    - { base: 0x08000000, size: 0x4000, sector_size: 0x4000 }
-    - { base: 0x08004000, size: 0x10000, sector_size: 0x10000 }
+    - { base: 0x08000000, size: 0x10000, sector_size: 0x4000 }
+    - { base: 0x08010000, size: 0x10000, sector_size: 0x10000 }
+    - { base: 0x08020000, size: 0x60000, sector_size: 0x20000 }
   postmortem_partitions:
-    - { name: scratch, base: 0x08014000, size: 0x4000 }
+    - { name: scratch, base: 0x08010000, size: 0x10000 }
 ```
 
 Postmortem capture keeps the image header separate from vector-table
@@ -1009,7 +1017,7 @@ success_criteria:
   config_checks:
     - { address: 0x40001030, expected: 0x00000001 } # exact match
     - { address: 0x20000100, nonzero: true } # any nonzero value
-    - { address: 0x20000200, range_min: 1, range_max: 255 } # range check
+    - { address: 0x20000200, range: { min: 1, max: 255 } } # range check
     - { address: 0x40002000, mask: 0x0F, expected_masked: 0x05 } # masked bits
 ```
 
@@ -1185,6 +1193,7 @@ count may cover only a prefix of the operation.
 
 OTP-only campaigns can declare an independent operation bound:
 
+<!-- docs-test: context=otp_platform -->
 ```yaml
 fault_sweep:
   max_writes: 100
@@ -1294,6 +1303,7 @@ layout safety instead of implying a clean result.
 
 Minimal vendor-neutral example:
 
+<!-- docs-test: platform=platforms/stm32f4_fast.repl -->
 ```yaml
 ownership_manifest_complete: true
 
@@ -1706,7 +1716,7 @@ selected cells change only when the configured later trigger is reached.
 fault_sweep:
   evaluation_mode: execute
   fault_types: [power_loss]
-  points: [w[41]]
+  points: ["w[41]"]
   boot_cycles: 2
   marginal_operations:
     window_us: 75
@@ -1863,6 +1873,7 @@ is available, which is correct but materializes the complete trace.
 
 ### MRAM torn-word mode
 
+<!-- docs-test: context=mram_platform -->
 ```yaml
 fault_sweep:
   mram_torn_word: half # half, half_retain, untouched, erased, programmed, uncorrectable, or corrupted
@@ -1893,6 +1904,7 @@ fault_sweep:
 
 A single mode applies the same outcome to every cut. On real parts the state a cut leaves varies from cut to cut, so a profile can instead list modes and have each fault point draw one:
 
+<!-- docs-test: context=mram_platform -->
 ```yaml
 fault_sweep:
   mram_torn_word: # each cut draws one; a bare name has weight 1
@@ -2071,10 +2083,14 @@ Diagnostics include a barrier audit (detects missing flush barriers between upda
 
 ### Read fault injection
 
+<!-- docs-test: platform=platforms/cortex_m4_flash.repl context=nvm_flash_backend -->
 ```yaml
 fault_sweep:
+  fault_types: [power_loss, read_bit_flip]
   read_fault_config:
-    target_regions: [exec, staging] # which slots to inject read faults in
+    target_regions:
+      - { start: 0x0000C000, end: 0x00082000 } # exec slot address range
+      - { start: 0x00082000, end: 0x000F8000 } # staging slot address range
     bit_flip_count: 1 # bits to flip per faulted read
     fault_probability: 0.01 # probability of fault per read operation
     seed: 42 # deterministic PRNG seed
@@ -2409,19 +2425,23 @@ invariants:
   - boot_target_matches_metadata # boot slot matches metadata active slot
   - last_known_good_preserved # at least one slot has a valid image
   - no_oob_writes # no writes outside normalized durable ownership ranges
-  - atomic_state_groups # jointly committed persistent state is all-before or all-after
-  - reference_state_atomicity # derive atomic boundaries from live probe states
-  - monotonic_state_fields # configured numeric persistent state does not regress
-  - state_relations # cross-component compatibility rules
-  - success_implies_effect # successful API return has its durable effect
-  - persistent_state_fail_closed # failed state reads cannot write or accept
   - zephyr_fcb_durability # Zephyr FCB and settings-on-FCB power-loss durability oracle
 ```
 
-Use `invariants: [strict]` to enable all built-in invariants. Contracts that
-need specialized telemetry, such as `success_implies_effect` and
-`persistent_state_fail_closed`, remain inactive unless their corresponding
-configuration block is present; configure them directly when applicable.
+Additional built-in invariants require their matching configuration block under
+`invariant_config` when listed explicitly in `invariants:` (listing them
+without their configuration is refused at profile load):
+
+- `atomic_state_groups`: jointly committed persistent state is all-before or all-after
+- `reference_state_atomicity`: derive atomic boundaries from live probe states
+- `monotonic_state_fields`: configured numeric persistent state does not regress
+- `state_relations`: cross-component compatibility rules
+- `success_implies_effect`: successful API return has its durable effect
+- `transaction_state_isolation`: reset/cancel phases clear security metadata between transactions
+- `persistent_state_fail_closed`: failed state reads cannot write or accept
+
+Use `invariants: [strict]` to enable all standalone built-in invariants plus
+any configured contract blocks present under `invariant_config`.
 
 For a transition that commits several durable objects, declare each member's
 stable value before and after the transition:
@@ -2453,6 +2473,7 @@ last `update_sequence` phase without fault injection as `before`, and the
 clean control's final semantic state as `after`. Every leaf path present in
 those references is checked automatically:
 
+<!-- docs-test: context=update_sequence_phases -->
 ```yaml
 invariants: [reference_state_atomicity]
 invariant_config:
@@ -2755,9 +2776,18 @@ invariant_config:
     paths: [security.header, security.authorization]
     reset_phases: [cancel]
 update_sequence:
-  - {name: transaction_a, fault_injection: false, ...}
-  - {name: cancel, fault_injection: false, ...}
-  - {name: transaction_b, fault_injection: true, ...}
+  - name: transaction_a
+    fault_injection: false
+    success_criteria:
+      vtor_in_slot: exec
+      expected_image: exec
+  - name: cancel
+    fault_injection: false
+    success_criteria:
+      vtor_in_slot: exec
+      expected_image: exec
+  - name: transaction_b
+    fault_injection: true
 ```
 
 The `cancel` phase can omit the fields (or report `null`, `false`, `0`, or an
@@ -2910,8 +2940,8 @@ fault_sweep:
     enabled: true
     fault_types: [power_loss]
 metadata_fault_regions:
-  - { name: trailer_a, start: 0x00081FF0, size: 16 }
-  - { name: trailer_b, start: 0x000F7FF0, size: 16 }
+  - { name: trailer_a, slot: exec, offset: 0x75FF0, size: 16 }
+  - { name: trailer_b, slot: staging, offset: 0x75FF0, size: 16 }
 ```
 
 ### Phase 2 and hook faults
@@ -2920,6 +2950,8 @@ Inject faults during the recovery boot's own writes, or during between-boot hook
 
 ```yaml
 fault_sweep:
+  boot_cycles: 2
+  boot_cycle_hook: path/to/confirm_hook.py
   phase2_fault:
     enabled: true
     first_fault_types: [power_loss] # power_loss or interrupted_erase
@@ -3076,6 +3108,7 @@ default when `fault_sweep.sweep_strategy: distinct_states` is configured and
 `first_cuts.mode` is omitted). `keys` selects configured build-independent
 call-context keys:
 
+<!-- docs-test: context=state_search_nested -->
 ```yaml
 first_cuts:
   mode: keys
@@ -3358,6 +3391,7 @@ To distribute one search, create a small overlay beside the original profile
 for each runner. Give all runners the same base profile and shard count. Use
 each index from zero through `shard_count - 1` once.
 
+<!-- docs-test: base_dir=examples/phase2_mram_parity -->
 ```yaml
 base_profile: profile_state_search_16_corrupted.yaml
 fault_sweep:
@@ -3619,6 +3653,7 @@ fault_sweep:
 Combining recovery coverage with `coverage_guided` state search and a plateau
 stop condition (`examples/phase2_mram_parity/profile_state_search_coverage.yaml`):
 
+<!-- docs-test: base_dir=examples/phase2_mram_parity -->
 ```yaml
 base_profile: profile_state_search.yaml
 name: phase2_mram_state_search_coverage
@@ -4695,7 +4730,7 @@ Supported stage types are `power_loss` (including the `swap_progress` and
 `driver_error`, `rc_injection`, `write_disturb`, `wear_leveling_corruption`,
 `write_rejection`, `interrupted_erase`, `multi_sector_atomicity`, and
 `read_bit_flip`. `read_bit_flip` stages need a read-intercepting backend and
-`read_fault_config.regions`, `rc_injection` stages need the configured return
+`read_fault_config.target_regions`, `rc_injection` stages need the configured return
 symbols, and erase stages need a backend with page erases. A stage that cannot
 be applied (for example `instruction_skip`, or `read_bit_flip` on a fast-path
 backend) fails its sequence as an `infra_error` whose `error` names the stage
@@ -4875,8 +4910,9 @@ just as durable backing storage is preserved.
 
 For MRAM platforms with a separate command-register controller:
 
+<!-- docs-test: context=generic_nvm_ctrl_platform -->
 ```yaml
-nvm_controller: flash_ctrl
+nvm_controller: nvm_ctrl
 ```
 
 Enables `command_drop` fault type on MRAM paths.
@@ -4885,6 +4921,7 @@ Enables `command_drop` fault type on MRAM paths.
 
 For platforms with one-time-programmable fuse memory (anti-rollback counters, security fuses):
 
+<!-- docs-test: context=otp_platform -->
 ```yaml
 otp_peripheral: sysbus.otp
 ```
@@ -4895,6 +4932,7 @@ Enables the OTP fault types (`otp_partial_program`, `otp_stuck_bit`, `otp_read_d
 
 For platforms with I2C-attached secure elements (e.g., ATECC608 for ECDSA signature verification):
 
+<!-- docs-test: context=i2c_platform -->
 ```yaml
 fault_sweep:
   fault_types: [power_loss, i2c_nack, i2c_timeout]
@@ -4937,6 +4975,7 @@ fault_sweep:
 
 Model a separate config/NVS region that gets corrupted independently of firmware slots:
 
+<!-- docs-test: context=non_overlapping_nvs -->
 ```yaml
 nvs_region:
   address: 0x000F0000
@@ -4972,15 +5011,44 @@ multi_component:
   components:
     - name: app_mcu
       platform: platforms/cortex_m4_flash_fast.repl
+      flash_backend: faultFlash
       bootloader: { elf: app_boot.elf, entry: 0x00000000 }
-      memory: { ... }
-      images: { ... }
+      memory:
+        sram: { start: 0x20000000, end: 0x20040000 }
+        write_granularity: 4
+        page_size: 0x1000
+        slots:
+          exec: { base: 0x0000C000, size: 0x76000 }
+          staging: { base: 0x00082000, size: 0x76000 }
+      images:
+        exec: app_v1.bin
+        staging: app_v2.bin
+      success_criteria:
+        vtor_in_slot: exec
     - name: radio
       platform: platforms/cortex_m0_nvm.repl
+      flash_backend: nvm
       bootloader: { elf: radio_boot.elf, entry: 0x10000000 }
-      memory: { ... }
-      images: { ... }
+      memory:
+        sram: { start: 0x20000000, end: 0x20004000 }
+        write_granularity: 8
+        page_size: 0x400
+        slots:
+          exec: { base: 0x10000000, size: 0x40000 }
+          staging: { base: 0x10040000, size: 0x40000 }
+      images:
+        exec: radio_v1.bin
+        staging: radio_v2.bin
+      success_criteria:
+        vtor_in_slot: exec
 ```
+
+Each component may set its own `flash_backend`; when omitted, a component
+inherits the parent profile's top-level `flash_backend`. When components target
+different platforms with different peripheral names (such as `faultFlash` on
+`cortex_m4_flash_fast.repl` and `nvm` on `cortex_m0_nvm.repl`), set
+`flash_backend` on each component so pre-run runtime validation resolves the
+right peripheral on each platform.
 
 Each component is swept with the canonical planner and runner.
 `fault_matrix: cross_product` currently combines each observed fault result with
@@ -5444,6 +5512,7 @@ or value-less evidence cannot satisfy an exact value map.
 For invariant-driven classification, put structured evidence in
 `invariant_violations[*].details` using this convention:
 
+<!-- docs-test: skip=true reason="invariant_violations report details excerpt, not a profile" -->
 ```yaml
 details:
   finding_code: RECORD_LOSS
@@ -5726,6 +5795,7 @@ The tool extracts byte-level array assignments from the counterexample trace, ma
 
 Maps CBMC symbolic variable names to flash addresses:
 
+<!-- docs-test: skip=true reason="CBMC address_map.yaml input file, not a profile" -->
 ```yaml
 # address_map.yaml
 meta_bytes: 0x00080000
@@ -5808,6 +5878,7 @@ The tool auto-detects AFL (`id:NNNNNN`) and libFuzzer (`crash-*`, `oom-*`, `time
 
 Describes how to partition sequential crash bytes into flash memory regions:
 
+<!-- docs-test: skip=true reason="fuzzer address_map.yaml input file, not a profile" -->
 ```yaml
 # address_map.yaml
 regions:
@@ -5859,6 +5930,7 @@ python3 scripts/audit_bootloader.py \
 
 `scripts/run_scenario.py` runs multi-step discovery sequences — each step is a profile sweep with optional overrides. Define scenarios in `scenarios/`:
 
+<!-- docs-test: skip=true reason="multi-step scenario file for scripts/run_scenario.py, not a profile" -->
 ```yaml
 # scenarios/mcuboot_upgrade_then_revert.yaml
 schema_version: 1
@@ -6206,13 +6278,23 @@ loader derives the physical capacity, resolves named values deterministically,
 and materializes ordinary initial-state runs named `<campaign>__<decimal>`.
 
 ```yaml
+update_sequence:
+  - name: stage_and_install
+    fault_injection: false
+    setup_script: targets/boundary/setup.resc
+    success_criteria:
+      vtor_in_slot: exec
+      expected_image: exec
+  - name: follow_up_attempt
+    fault_injection: true
+    setup_script: targets/boundary/setup.resc
 boundary_campaigns:
   - name: synthetic_epoch_capacity
     parameter: candidate_epoch
     type: unsigned_integer
     width_bits: 32
     capacity: {storage_bytes: 64, element_bytes: 4}
-    values: [zero, one, capacity_minus_one, capacity, capacity_plus_one, type_max]
+    values: [one, capacity_minus_one, capacity, capacity_plus_one, type_max]
     setup_environment: CANDIDATE_EPOCH
     follow_up: {parameter_value: previous, expect: rejected}
 ```
@@ -6274,3 +6356,1216 @@ settings-on-FCB targets (pinned at both `36940db938a8` / `v3.7.0` and current
 upstream head `06b50e7c66d2`), the `zephyr_fcb_durability` oracle with
 kind-qualified `ack_write_boundaries` (`"w[N]"`), and the mapping to upstream
 Zephyr issues `#121749` (referencing `#121748`) and `#122446`.
+
+---
+
+<!-- BEGIN GENERATED PROFILE KEY REFERENCE -->
+## Complete Profile Key Reference
+
+Generated from `scripts/profile_schema.py` via `python3 scripts/generate_profile_reference.py --write`. Do not edit this appendix by hand; update `scripts/profile_schema.py` and regenerate.
+
+### Raw metadata readers
+
+Keys read directly from profile YAML by tooling outside the runtime sweep:
+
+| Reader | Accepted profile paths |
+| --- | --- |
+| `export_repro (license)` | `license`, `license_spdx`, `bootloader.license`, `bootloader.license_spdx`, `target_source.license`, `target_source.license_spdx` |
+| `export_repro (build_command)` | `target_source.build_command` |
+| `self_test` | `skip_self_test` |
+
+### Top-level profile keys
+
+Root keys of a profile YAML document.
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `schema_version` | int | required | always | Profile schema version (currently `1`). |
+| `base_profile` | string (path) | none | resolved before validation | Optional parent profile YAML whose mappings merge under this profile. |
+| `name` | string | required | always | Unique identifier for the profile. |
+| `description` | string | `""` | always | Human-readable description of the audit scenario. |
+| `platform` | string (path) | required | always | Path to the Renode `.repl` platform description. |
+| `bootloader` | mapping | required | always | Bootloader ELF, entry point, algorithm, and optional provenance/license keys. |
+| `memory` | mapping | required | always | SRAM, slot layout, write granularity, page size, erase/retained/volatile regions, and flash timing/wear. |
+| `images` | mapping<slot, path> | `{}` | always | Mapping of slot name to firmware binary path. |
+| `pre_boot_state` | list<mapping> | `[]` | always | Explicit 32-bit memory writes applied before the first boot. |
+| `update_trigger` | string \| mapping | none | always | Named trigger preset or MCUboot/custom trailer configuration. |
+| `setup_script` | string \| mapping | none | always | Python setup hook executed before booting (or `{path, phases, on_recovery}`). |
+| `setup_phases` | list<string> | none | with `setup_script` | Phases in which `setup_script` runs (`calibration`, `sweep`, `recovery`). |
+| `setup_on_recovery` | bool | `false` | with `setup_script` | Whether `setup_script` also runs before recovery boots. |
+| `setup_args` | mapping<string, any> | `{}` | with `setup_script` | JSON-compatible keyword arguments passed to `setup_script`. |
+| `stimulus` | mapping | `{}` | always | Stimulus completion requirements for UART/bus-driven firmware. |
+| `stimulus_frames` | list<mapping> | `[]` | always | Scripted input frames delivered to a peripheral during emulation. |
+| `bundle_support_files` | list<path> | `[]` | always | Additional support files copied into exported reproducer bundles. |
+| `machine_properties` (alias: `peripheral_properties`) | mapping<periph, mapping> | `{}` | always | Renode peripheral property overrides applied after loading the platform. |
+| `flash_backend` | string | required on fault-backend platforms | always | Name of the fault-injection flash/NVM peripheral in the platform `.repl`. |
+| `nvm_controller` | string | none | NVM controller faults | Name of the `GenericNvmController` peripheral in the platform `.repl`. |
+| `otp_peripheral` | string | none | OTP fuse faults | Name of the `FaultableOTP` peripheral in the platform `.repl`. |
+| `extra_peripherals` | list<path> | `[]` | always | Additional C# peripheral source files compiled into Renode. |
+| `state_probe` | string \| mapping | none | always | Python probe script and contract used to inspect semantic firmware state. |
+| `success_criteria` | mapping | required | always | Checks that determine whether a boot succeeded. |
+| `success_criteria_overrides` | mapping<fault_type, mapping> | `{}` | always | Per-fault-type overrides for selected `success_criteria` keys. |
+| `fault_sweep` | mapping | defaults | always | Fault types, evaluation mode, sweep strategy, timing, phase-2, and state-search settings. |
+| `update_sequence` | list<mapping> | `[]` | always | Ordered multi-phase update scenario combining clean setup and faulted phases. |
+| `state_fuzzer` | mapping | disabled | always | Synthetic persistent-metadata fuzzer configuration. |
+| `security_policy` | mapping | none | always | Declared anti-rollback, minimum-version, and TOCTOU policy assertions. |
+| `update_protocol` | mapping | none | always | Static update-protocol analyzer model (content, bindings, events, sequences). |
+| `authorization_review` | mapping | none | always | Static authorization-review analyzer model (scalars, collections, digests, events, sequences). |
+| `firmware_elf` | string (path) | none | always | Optional application firmware ELF used for symbol lookups and diagnostics. |
+| `symbols_elf` | string (path) | none | always | Optional ELF providing symbols instead of or alongside `bootloader.elf`. |
+| `fuzz_corpus` | string (path) | none | always | Optional fuzzing corpus path for crash-to-profile workflows. |
+| `expect` | mapping | regression defaults | always | Expected audit verdict, control outcome, and per-point expectations. |
+| `semantic_assertions` | mapping | `{}` | with `state_probe` | Expected semantic state values on control, faulted, always, or named phases. |
+| `invariants` | list<string> | `[]` | always | Built-in or custom invariant names evaluated on every sweep result. |
+| `invariant_providers` | string \| list<path> | `[]` | always | Custom Python modules supplying additional invariant functions. |
+| `invariant_config` | mapping | `{}` | with `invariants` | Configuration sub-blocks for built-in and custom invariants. |
+| `initial_states` | list<mapping> | `[]` | always | Multiple starting-state variants expanded into separate sweep runs. |
+| `metadata_fault_regions` | list<mapping> | `[]` | always | Named flash/NVM metadata regions targeted by metadata faults or ownership checks. |
+| `multi_component` | mapping | none | always | Multi-SoC / multi-component coordinated fault-injection configuration. |
+| `nvs_region` | mapping | none | always | NVS storage region bounds and optional initial snapshot. |
+| `bootloader_region` | mapping | none | always | Top-level bootloader flash region `{base, size}` for integrity and ownership checks. |
+| `boot_register_pre_writes` | list<mapping> | `[]` | always | Register `{address, value}` writes applied before boot. |
+| `boot_registers` | list<mapping> | `[]` | always | Named registers `{address, name}` sampled after boot. |
+| `write_order_constraints` | list<mapping> | `[]` | always | Ordering constraints between persistent write address ranges. |
+| `residual_image` | mapping | none | always | Pre-existing residual firmware image seeded into a slot before the sweep. |
+| `scenario` | string | `runtime` | always | Profile scenario kind (`runtime` or `freshness_oracle`). |
+| `skip_self_test` | bool | `false` | always | Exclude this profile from automated self-test runs. |
+| `strict_validation` | bool | `false` | always | Opt the profile into strict validation on every load. |
+| `persistent_state_layout` | mapping | none | always | Security-state erase regions and field layout for write-order and cutpoint analysis. |
+| `ownership_manifest_complete` | bool | `false` | always | Assert that declared slots, partitions, and regions completely map durable memory. |
+| `terminal_error_paths` | list<mapping> | `[]` | always | Terminal error-handler escape specifications. |
+| `boundary_campaigns` | list<mapping> | `[]` | execute + `update_sequence` | Parameterized boundary-value campaigns across integer widths and capacities. |
+| `target_source` | string \| mapping | none | always | Declared upstream target provenance (`name`, `repository`, `revision`/`commit`, `license`). |
+| `license` (alias: `license_spdx`) | string | none | always | Declared target SPDX license identifier evaluated by reproducer export. |
+| `known_findings` | mapping \| list<mapping> | `[]` | always | Named finding matchers for classifying known issues in audit reports. |
+| `driver_functions` | list<string> | `[]` | always | Flash/storage driver function names stripped from call-chain keys. |
+
+### `bootloader`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `elf` | string (path) | required | always | Path to the bootloader ELF binary. |
+| `entry` | int (address) | required | always | Reset or entry address of the bootloader. |
+| `algorithm` | string | none | always | Optional bootloader algorithm tag (e.g. `swap-move`, `swap-scratch`, `overwrite-only`). |
+| `driver_functions` | list<string> | `[]` | always | Driver function names stripped from call chains (merged with top-level `driver_functions`). |
+| `license` (alias: `license_spdx`) | string | none | always | Declared bootloader SPDX license identifier evaluated by reproducer export. |
+
+### `target_source`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string | none | always | Human-readable upstream target name. |
+| `repository` | string | none | always | Upstream repository URL or identifier. |
+| `revision` | string | required (or `commit`) | always | Immutable target source revision identifier. |
+| `commit` | string (hex SHA) | required (or `revision`) | always | Full Git SHA-1/SHA-256 commit ID (canonicalized into `revision`). |
+| `license` (alias: `license_spdx`) | string | none | always | Declared target-source SPDX license identifier evaluated by reproducer export. |
+| `build_command` | string | none | always | Optional build command emitted into `fetch_and_build.sh` for non-redistributable reproducer exports. |
+
+### `memory`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `sram` | mapping | required | always | SRAM address bounds (`start`, `end`). |
+| `write_granularity` | int | `4` | always | Minimum flash/NVM write alignment in bytes (must be `>= 1`). |
+| `page_size` | int | `4096` | always | Flash erase sector/page size in bytes. |
+| `erase_fill` | int (0..255) | `0xFF` (backend default) | always | Byte value produced by an erase operation. |
+| `slots` | mapping<name, mapping> | required | always | Named firmware image slots (`base`, `size`, optional `compiled_offset`). |
+| `flash_timing` | string \| bool \| mapping | `off` | `mode: runtime`, `evaluation_mode: execute` | Datasheet flash program/erase timing model (`off`, `typical`, `maximum`, or `{program_us, erase_us}`). |
+| `flash_wear` | string \| bool \| mapping | `off` | `scenario: runtime`, `evaluation_mode: execute` | Flash endurance tracking or wear-failure injection (`off` or `{mode, endurance_cycles, seed, cycles}`). |
+| `bootloader_region` | mapping | none | always | Bootloader flash region `{base, size}`. |
+| `trace_address_map` | list<mapping> | `[]` | always | Offset-to-address translation intervals for write/erase traces. |
+| `erase_regions` | list<mapping> | `[]` | always | Declared durable flash erase regions and sector sizes. |
+| `postmortem_partitions` | list<mapping> | `[]` | always | Partitions captured and inspected during postmortem analysis. |
+| `volatile_regions` | list<mapping> \| `auto` | `[]` | always | Volatile RAM/retention regions cleared across power loss. |
+| `retained_regions` | list<mapping> | `[]` | always | Battery-backed RAM regions preserved across power loss when `vbat_present` is true. |
+| `vbat_present` | bool | none | with `retained_regions` | Whether VBAT power preserves `retained_regions` across power cuts. |
+| `persistent_ranges` | list<mapping> | `[]` | always | Named persistent byte ranges referenced by state search and ownership checks. |
+
+### `memory.sram`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `start` | int (address) | required | always | Inclusive SRAM start address. |
+| `end` | int (address) | required | always | Exclusive SRAM end address. |
+
+### `memory.slots.<name>`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `base` | int (address) | required | always | Base address of the slot. |
+| `size` | int (bytes) | required | always | Size of the slot in bytes. |
+| `compiled_offset` | int (bytes) | none | always | Optional flash offset expected by compiled partition-map checks. |
+
+### `memory.erase_regions[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `base` | int (address) | required | always | Base address of the erase region. |
+| `size` | int (bytes) | required | always | Total byte length of the erase region. |
+| `name` | string | none | always | Optional label for the region. |
+| `sector_size` (alias: `erase_size`) | int (bytes) | none | always | Erase sector size within this region. |
+
+### `memory.postmortem_partitions[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `base` | int (address) | required | always | Base address of the partition. |
+| `size` | int (bytes) | required | always | Total byte length of the partition. |
+| `name` | string | none | always | Label for the partition. |
+| `sector_size` (alias: `erase_size`) | int (bytes) | none | always | Sector size of the partition. |
+| `parent` | string | none | always | Optional containing owner name for nested ownership manifests. |
+
+### `memory.volatile_regions[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `base` | int (address) | required | always | Base address of the volatile region. |
+| `size` | int (bytes) | required | always | Size of the volatile region in bytes. |
+| `name` | string | none | always | Optional label for the region. |
+
+### `memory.retained_regions[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `base` | int (address) | required | always | Base address of the retained region. |
+| `size` | int (bytes) | required | always | Size of the retained region in bytes. |
+| `name` | string | none | always | Optional label for the region. |
+| `fill` | int (0..255) | `0` | always | Byte fill value used when VBAT is absent. |
+
+### `memory.persistent_ranges[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string | none | always | Optional name referenced by `state_search.address_ranges` or `metadata_fault_regions`. |
+| `base` | int (address) | required (or `start`/`end`) | always | Start address when using `{base, size}` form. |
+| `size` | int (bytes) | required with `base` | always | Length in bytes when using `{base, size}` form. |
+| `start` | int (address) | required (or `base`/`size`) | always | Inclusive start address when using `{start, end}` form. |
+| `end` | int (address) | required with `start` | always | Inclusive/exclusive end address when using `{start, end}` form. |
+
+### `memory.bootloader_region` / `bootloader_region`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `base` | int (address) | required | always | Base address of the bootloader flash region. |
+| `size` | int (bytes) | required | always | Size of the bootloader flash region in bytes. |
+
+### `memory.trace_address_map[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `offset_start` | int | required | always | Inclusive trace-offset start of the mapped interval. |
+| `offset_end` | int | required | always | Exclusive trace-offset end of the mapped interval. |
+| `address_addend` | int | required | always | Signed addend translating trace offsets to CPU addresses. |
+
+### `memory.flash_timing` (mapping form)
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `program_us` | int (> 0) | required in mapping form | `mode: runtime`, `evaluation_mode: execute` | Flash program latency in microseconds. |
+| `erase_us` | int (> 0) | required in mapping form | `mode: runtime`, `evaluation_mode: execute` | Flash sector erase latency in microseconds. |
+
+### `memory.flash_wear` (mapping form)
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `mode` | string | `count` | `scenario: runtime`, `evaluation_mode: execute` | Wear mode: `count` (track cycles) or `fail` (inject wear failures). |
+| `endurance_cycles` | int | none | `mode: fail` | Erase endurance limit before wear failures occur. |
+| `seed` | int (uint32) | `0` | always | PRNG seed for probabilistic wear failure. |
+| `cycles` | int (>= 1) | `1` | always | Simulated prior erase cycles. |
+
+### `pre_boot_state[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `address` | int (address) | required | always | Target bus address written before boot. |
+| `u32` | int (uint32) | required | always | 32-bit little-endian word written to `address`. |
+
+### `update_trigger`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `type` | string | required | always | Trigger generator type (e.g. `mcuboot_trailer`, `mcuboot_revert`, `none`). |
+| `slot` | string | `staging` | always | Target slot name where the trigger trailer is written. |
+| `max_align` | int | `8` | always | MCUboot flash alignment (`1`, `2`, `4`, `8`, `16`, or `32`). |
+| `unprotected_tlv_sizes` | mapping | none | always | Optional per-slot unprotected TLV sizes. |
+| `image_ok` | int (0..255) | none | MCUboot trailers | Explicit `image_ok` trailer byte value (e.g. `0x01` confirmed, `0xFF` unconfirmed). |
+| `copy_done` | int (0..255) | none | MCUboot trailers | Explicit `copy_done` trailer byte value. |
+| `swap_info` | int (0..255) | none | MCUboot trailers | Explicit `swap_info` trailer byte value. |
+| `swap_type` | int | none | MCUboot trailers | Explicit MCUboot swap type field. |
+| `image_num` | int | `0` | MCUboot trailers | Image pair index for multi-image MCUboot layouts. |
+| `swap_size` | int | none | MCUboot trailers | Explicit swap size recorded in the trailer. |
+| `hdr_len` | int | none | MCUboot trailers | Image header length override. |
+| `version` | string | none | MCUboot trailers | Optional trailer version tag. |
+
+### `setup_script` (mapping form)
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `path` | string (path) | required | always | Path to the Python setup hook script. |
+| `phases` | list<string> | none | always | Phases where the setup script runs. |
+| `on_recovery` | bool | `false` | always | Whether to re-run the setup script on recovery boots. |
+
+### `state_probe`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `script` | string (path) | required | always | Path to the Python state-probe module exporting `collect_state()`. |
+| `required_paths` | string \| list<string> | `[]` | always | Dotted state paths that must be present in probe output. |
+| `contract_version` | int \| string | none | always | Optional expected probe contract version. |
+| `format` | string | none | always | Optional probe output format identifier. |
+| `config` | mapping | `{}` | always | Free-form configuration mapping passed to the probe script. |
+
+### `success_criteria`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `vtor_in_slot` | string | none | always | Declared slot name (or `any`) that Cortex-M VTOR must point into. |
+| `vector_table_offset` | int | `0` | with `vtor_in_slot` | Offset from slot base to the application vector table (e.g. MCUboot header size). |
+| `pc_in_slot` | string | none | always | Declared slot name (or `any`) that PC must reside in after boot. |
+| `marker_address` | int (address) | none | always | Address checked against `marker_value` after boot. |
+| `marker_value` | int (uint32) | none | with `marker_address` | Expected 32-bit word at `marker_address`. |
+| `image_hash` | bool | `false` | effective only in `evaluation_mode: execute` | Verify SHA-256 of the booted slot matches an allowed image. |
+| `expected_image` | string | none | always | Declared image key in `images` expected on a clean/upgraded boot. |
+| `allowed_images` | list<string> | `[]` | always | Declared image keys considered valid booted images. |
+| `previous_image` | string | none | always | Declared image key representing a valid rollback to the prior image. |
+| `image_hash_slot` | string | `exec` (or `any`) | with `image_hash` | Declared slot name to hash, or `any` to check all declared slots. |
+| `image_hash_extent` | string \| int | `auto` | with `image_hash` | Byte extent hashed (`auto`, `slot`, `image`, or explicit byte count). |
+| `otadata_expect` | string \| mapping | none | ESP32/OTA targets | Expected active OTA partition metadata after boot. |
+| `otadata_expect_scope` | string | `always` | with `otadata_expect` | Scope where `otadata_expect` applies (`always`, `control`, `faulted`). |
+| `bootloader_integrity` | bool | `false` | always | Verify bootloader flash bytes are unmodified after boot. |
+| `config_checks` | list<mapping> | `[]` | always | Post-boot memory/register configuration assertions. |
+| `boot_register_values` | mapping<name, int> | `{}` | with `boot_registers` | Expected values for named `boot_registers`. |
+| `max_reset_vector_offset` | int | none | always | Maximum allowed offset of the reset vector from slot base. |
+| `memory_checks` | list<mapping> | `[]` | always | Post-boot word/halfword/byte memory comparison assertions. |
+| `terminal_after_reset` | bool | `false` | `evaluation_mode: execute` | Require execution to reach a terminal state after reset. |
+| `allow_fault_after_success` | bool | `false` | `evaluation_mode: execute` | Treat a fault injected after success criteria are already satisfied as non-failing. |
+| `approved_image_running` | mapping | none | `evaluation_mode: execute` | Verify an approved image continues executing across a post-boot dwell window. |
+
+### `success_criteria.approved_image_running`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `slot` | string | `exec` | `evaluation_mode: execute` | Slot name expected to hold the running image. |
+| `images` | list<string> | from `allowed_images`/`expected_image` | `evaluation_mode: execute` | Declared image names approved to run. |
+| `dwell_s` | float (> 0) | `0.25` | `evaluation_mode: execute` | Emulated dwell duration in seconds after reaching the image. |
+
+### `success_criteria.memory_checks[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `address` | int (address) | required (or `symbol`) | always | Memory address to read. |
+| `symbol` | string | required (or `address`) | always | ELF symbol name resolved to an address. |
+| `expected_value` | int | required | always | Expected integer value. |
+| `mask` | int | none | always | Optional bitmask applied before comparing. |
+| `op` | string | `eq` | always | Comparison operator (`eq`, `ne`, `gt`, `ge`, `lt`, `le`). |
+| `image` | string | none | always | Optional image name restricting when this check applies. |
+| `width` | int (1\|2\|4) | `4` | always | Read width in bytes. |
+
+### `success_criteria.config_checks[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `address` | int (address) | required (or `symbol`) | always | Address to read. |
+| `symbol` | string | required (or `address`) | always | ELF symbol resolved to an address. |
+| `expected` | int | none | always | Exact expected value. |
+| `nonzero` | bool | `false` | always | Require the read value to be non-zero. |
+| `range` | mapping `{min, max}` | none | always | Inclusive numeric bounds `{min, max}`. |
+| `mask` | int | none | with `expected_masked` | Bitmask applied before checking `expected_masked`. |
+| `expected_masked` | int | none | with `mask` | Expected value after `(value & mask)`. |
+| `image` | string | none | always | Optional image name restricting when this check applies. |
+
+### `success_criteria.config_checks[].range`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `min` | int | required | always | Inclusive minimum value. |
+| `max` | int | required | always | Inclusive maximum value. |
+
+### `success_criteria_overrides.<fault_type>`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `vtor_in_slot` | string | inherited | always | Override `vtor_in_slot` for this fault type. |
+| `image_hash` | bool | inherited | always | Override `image_hash` for this fault type. |
+| `image_hash_slot` | string | inherited | always | Override `image_hash_slot` for this fault type. |
+| `memory_checks` | list<mapping> | inherited | always | Override `memory_checks` for this fault type. |
+| `config_checks` | list<mapping> | inherited | always | Override `config_checks` for this fault type. |
+
+### `fault_sweep`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `mode` | string | `runtime` | always | Sweep execution mode (only `runtime` is supported). |
+| `max_writes` | int \| `auto` | `auto` | always | Maximum write points to plan (`0` for control-only, or `auto` from calibration). |
+| `max_otp_blows` | int (> 0) | none | OTP platforms | Cap on planned OTP fuse-blow fault points. |
+| `max_writes_cap` | int (> 0) | `100000` | always | Upper bound when `max_writes: auto`. |
+| `max_step_limit` | int (> 0) | none | always | Maximum CPU instructions per boot before timeout. |
+| `run_duration` | float \| string (> 0) | `"0.5"` | always | Emulated virtual-time budget per boot in seconds. |
+| `calibration_time_slice` | float \| string (> 0) | none | always | Emulated polling interval during calibration in seconds. |
+| `phase1_time_slice` | float \| string (> 0) | none | always | Emulated polling interval during Phase 1 fault runs in seconds. |
+| `phase2_time_slice` | float \| string (> 0) | `calibration_time_slice` | always | Emulated polling interval during Phase 2 recovery runs in seconds. |
+| `phase1_wall_timeout_s` | float (> 0) | none | always | Wall-clock timeout in seconds for Phase 1 runs. |
+| `phase2_wall_timeout_s` | float (> 0) | `30.0` | always | Wall-clock timeout in seconds for Phase 2 recovery runs. |
+| `runfor_watchdog_timeout_s` | float (> 0) | `300.0` | always | Host wall-clock watchdog timeout for a single Renode `RunFor` call. |
+| `fault_types` | list<string> | `[power_loss]` | always | Fault types to plan and inject during the single-fault sweep. |
+| `evaluation_mode` | string | platform-derived (`execute` or `state`) | always | Recovery evaluation mode: `execute` (re-boot target) or `state` (inspect vector/flash state). |
+| `sweep_strategy` | string | `heuristic` | always | Point selection strategy: `heuristic`, `exhaustive`, or `distinct_states`. |
+| `sweep_hash_bypass_symbols` | list<string> | `[]` | always | Optional verification symbols bypassed during calibration/sweep speedup. |
+| `progress_stall_timeout_s` | float (> 0) | none | always | Wall-clock stall timeout before aborting an unresponsive sweep. |
+| `boot_cycles` | int (>= 1) | `1` | always | Number of consecutive post-fault boot cycles evaluated per point. |
+| `boot_cycle_hook` | string \| mapping | none | `boot_cycles >= 2` | Hook executed between consecutive boot cycles (or `{path\|script, mutates_state, skip_on_terminal_fault}`). |
+| `boot_cycle_hook_mutates_state` | bool | `true` | with `boot_cycle_hook` | Whether `boot_cycle_hook` may mutate persistent state. |
+| `boot_cycle_hook_skip_on_terminal_fault` | bool | `false` | with `boot_cycle_hook` | Skip running `boot_cycle_hook` when a boot already ended in a terminal fault. |
+| `firmware_reset_symbol` | string | none | always | ELF symbol indicating firmware-initiated reset. |
+| `stimulus_tick_counter_symbol` | string | none | with `stimulus_frames` | ELF symbol of the firmware tick counter for `not_before_tick` delivery. |
+| `stimulus_scheduler_state_symbol` | string | none | with `stimulus_frames` | ELF symbol of the firmware scheduler state for stimulus handoff. |
+| `setup_once_per_machine` | bool | `false` | always | Run `setup_script` once per worker machine instead of per point. |
+| `vtor_settle_iters` | int (>= 0) | `0` | always | Extra settle iterations after VTOR enters the target slot. |
+| `tracking_start_address` | int (>= 0) | `0` | always | PC address at which write/erase tracking starts during Phase 1. |
+| `tracking_start_symbol` | string | none | always | ELF symbol resolved to `tracking_start_address`. |
+| `recovery_tracking_start_address` | int (>= 0) | none | `evaluation_mode: execute` | PC address at which tracking starts during Phase 2 recovery. |
+| `recovery_tracking_start_symbol` | string | none | `evaluation_mode: execute` | ELF symbol resolved to `recovery_tracking_start_address`. |
+| `calibration_stop` | mapping | none | `evaluation_mode: execute` | Early-stop address/symbol or success criteria for calibration. |
+| `expected_rollback_at_cycle` | int (>= 2) | none | `boot_cycles >= 2` | Boot cycle on which an unconfirmed image is expected to roll back. |
+| `phase2_fault` | mapping | disabled | always | Secondary/chained power-loss fault injection and recovery state search. |
+| `hook_fault` | mapping | disabled | `boot_cycles >= 2` + `boot_cycle_hook` | Fault injection during `boot_cycle_hook` execution. |
+| `confirm_cycle` | mapping | disabled | always | Fault injection during post-boot image confirmation cycles. |
+| `multi_fault` | mapping | disabled | always | Multi-stage combined fault sequences. |
+| `read_fault_config` | mapping | none | `read_bit_flip` in fault types | Read-time bit-flip target regions, bit count, probability, and seed. |
+| `instruction_skip_config` | mapping | none | `instruction_skip` in fault types | Instruction-skip target ranges/symbols, skip count, literal pools, and severity model. |
+| `timed_bit_corruption_config` | mapping | none | `timed_bit_corruption` in fault types | PC-triggered flash bit-corruption pairs. |
+| `verification_probes` | list<mapping> | `[]` | always | Return-value probes monitoring signature/hash verification functions. |
+| `function_return_probes` | list<mapping> | `[]` | `mode: runtime`, `evaluation_mode: execute` | Function return-value telemetry probes for `success_implies_effect` contracts. |
+| `verification_bypass_probe` | mapping | disabled | always | Multi-layer verification-bypass detection probe. |
+| `metadata_fault` | mapping | disabled | always | Targeted faults restricted to `metadata_fault_regions`. |
+| `metadata_delta` | mapping | disabled | always | Post-fault metadata delta assertions on counter/version fields. |
+| `partial_staging` | mapping | disabled | always | Truncated/partial staging-image campaign configuration. |
+| `nvs_corruption` | mapping | disabled | `nvs_corruption` in fault types | NVS corruption modes, bit-flip counts, erase fractions, truncation offsets, and seed. |
+| `fault_distribution` | mapping | `{mode: uniform}` | `bit_corruption` in fault types | Spatial distribution of bit-corruption faults (`uniform` or `clustered`). |
+| `heuristic` | mapping | defaults | `sweep_strategy: heuristic` | Tiered heuristic point-selection parameters and critical regions. |
+| `max_heuristic_points` | int (> 0) \| `null` | `2000` | `sweep_strategy: heuristic` | Maximum points selected by heuristic strategy (`null` disables the cap). |
+| `max_distinct_states` | int (> 0) | none | `sweep_strategy: distinct_states` | Maximum distinct first-cut states selected by `distinct_states` strategy. |
+| `quick_use_heuristic` | bool | `false` | always | Use heuristic selection when `--quick` is requested. |
+| `reset_mode` | string | `warm` | always | Reset type between fault and recovery (`warm` or `cold`). |
+| `i2c_fault_config` | mapping | none | I2C fault type in fault types | I2C proxy fault peripheral, address, fault types, transaction index, and seed. |
+| `durability_model` | string | `direct` | `writeback` requires `evaluation_mode: execute` | Persistence model: `direct` (write-through) or `writeback` (buffered). |
+| `writeback` | mapping | defaults | `durability_model: writeback` | Writeback buffer capacity, domains, explicit flush barriers, and erase-flush behavior. |
+| `rc_injection_config` | mapping | defaults | `rc_injection` in fault types | Return-code fault injection symbols, return value/register, and severity model. |
+| `mram_torn_word` | string \| list | `half` | MRAM/tracked backend | Torn-word mode or weighted mode list for `MRAMMemory` / `CustomMemoryFaultTracker`. |
+| `mram_torn_word_seed` | int (uint32) | `0` | MRAM/tracked backend | PRNG seed for `mram_torn_word`. |
+| `mram_torn_word_overrides` | mapping | `{}` | MRAM/tracked backend | Per-range or per-point torn-word mode overrides. |
+| `torn_word` | string \| list | `fixed` | always | Torn-word fault mode (`fixed`, `half`, `partial_bits`, `uncorrectable`, or weighted list). |
+| `torn_word_seed` | int (uint32) | `0` | always | PRNG seed for `torn_word`. |
+| `torn_word_overrides` | mapping | `{}` | always | Per-range or per-point overrides for `torn_word`. |
+| `include_erase_fault_points` | bool | `true` if erase fault types enabled, else `false` | always | Include erase fault points alongside write points in sweeps and phase-2 chains. |
+| `require_planned_points_per_kind` | bool | `false` | always | Require every configured fault kind to produce at least one planned point. |
+| `require_evaluated_points_per_kind` | bool | `false` | always | Require every configured fault kind to produce at least one evaluated point. |
+| `require_judged_points_per_mode` | bool | `false` | always | Require every configured torn-word mode to produce judged points. |
+| `allow_followup_timeout` | bool | `false` | always | Allow follow-up boot cycles to time out without failing the point. |
+| `points` | list<string \| int> | `[]` | always | Explicit single-fault point IDs or write indices to test. |
+| `trace_replay_cross_check_every` | int (>= 0) | `100` | always | Interval for live cross-checking trace-replayed points (`0` disables). |
+| `trace_replay_cross_check` | bool \| mapping | derived from `trace_replay_cross_check_every` | always | Structured cross-check schedule (`false` or `{first, last, every_sampled, every}`). |
+| `driver_functions` | list<string> | `[]` | always | Driver function names stripped from call chains (merged with top-level `driver_functions`). |
+| `recovery_coverage` | mapping | disabled | `evaluation_mode: execute` | Recovery code-coverage tracking configuration. |
+| `marginal_operations` | mapping | disabled | `evaluation_mode: execute` | Marginal flash program/erase retention-corruption campaign settings. |
+| `fault_handler_early_stop` | bool \| string \| mapping | `off` | always | Stop recovery early when PC enters a terminal fault handler. |
+| `skip_followup_on_terminal_fault` | bool | `false` | always | Skip remaining boot cycles after a terminal fault handler stops execution. |
+| `stimulus_early_stop` | bool \| string \| mapping | `off` | with `stimulus_frames` | Stop booting once stimulus exchanges complete (`off`, `immediate`, or `{mode, settle_s}`). |
+| `stimulus` | mapping | `{}` | always | Sweep-scoped stimulus completion requirements. |
+| `workers` | int \| `auto` \| mapping | none (CLI default) | always | Parallel worker count (`int`, `auto`, or sizing mapping). |
+| `max_workers` | int (> 0) | none | always | Upper cap on automatically sized workers. |
+| `worker_memory_headroom` | float (0..1) | none | always | Fraction of available memory reserved as headroom when sizing workers. |
+| `worker_memory_growth_factor` | float (> 0) | `1.0` (runner default) | always | Multiplier applied to measured worker RSS when sizing workers. |
+
+### `fault_sweep.boot_cycle_hook` (mapping form)
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `path` (alias: `script`) | string (path) | required (or `script`) | `boot_cycles >= 2` | Path to the Python boot-cycle hook script. |
+| `mutates_state` | bool | `true` | always | Whether the hook mutates persistent memory. |
+| `skip_on_terminal_fault` | bool | `false` | always | Skip running the hook if the prior boot ended in a terminal fault. |
+
+### `fault_sweep.phase2_fault`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | always | Enable secondary power-loss faults during recovery. |
+| `first_fault_types` | list<string> | derived from `fault_sweep.fault_types` | always | First-cut fault types (`power_loss`, `interrupted_erase`). |
+| `fault_types` | list<string> | `[power_loss]` | always | Follow-up fault types injected during recovery. |
+| `max_points` | int (>= 0) | `0` (unlimited) | always | Maximum Phase 2 fault pairs/points to evaluate. |
+| `pairs` | list | `[]` | always | Explicit `[p1, p2]` pairs or typed cut-pair mappings (also accepts runner keys `fault_points_csv`/`FAULT_POINTS_CSV`, `fault_type_csv`/`FAULT_TYPE_CSV`). |
+| `chains` | list | `[]` | `evaluation_mode: execute` | Explicit multi-cut chains of length `>= 2`. |
+| `state_search` | mapping | disabled | `mode: runtime`, `evaluation_mode: execute`, `durability_model: direct` | Stateful multi-cut recovery explorer settings. |
+
+### `fault_sweep.phase2_fault.state_search`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | `evaluation_mode: execute` | Enable stateful multi-cut recovery exploration. |
+| `plan_only` | bool | `false` | always | Stop after planning first cuts and printing shard/plan summaries. |
+| `replay_only` | bool | `false` | with `corpus` | Replay corpus chains only without exploring new states. |
+| `first_cuts` | string \| mapping | `all` | always | First-cut selection mode (`all`, `distinct_states`, or `{mode, ranges, keys}`). |
+| `max_cuts` | int (>= 2) | `2` | always | Maximum chain depth (number of cuts). |
+| `max_new_states` | int (>= 1) | `1000` | always | Maximum newly discovered persistent states before stopping. |
+| `max_wall_time_s` | float (> 0) | `900.0` | always | Wall-clock budget in seconds for the state search. |
+| `address_ranges` | list<mapping> \| `persistent_ranges` | derived from `memory.persistent_ranges` | always | Persistent address ranges hashed for state identity. |
+| `cross_check_every` | int (>= 0) | `100` | always | Live cross-check interval for state-search transitions (`0` disables). |
+| `determinism_preflight` | int (>= 0) | `0` (`1` with `read_set_reuse` or `recovery_coverage`) | always | Number of determinism preflight re-runs before exploration. |
+| `shard_count` | int (>= 1) | `1` | always | Total number of static search shards. |
+| `shard_index` | int (`0..shard_count-1`) | `0` | always | Zero-based index of this search shard. |
+| `shard_partition` | string | `state_identity` | always | Shard partitioning key (`state_identity` or `call_context`). |
+| `order` | string | `breadth_first` | always | Frontier scheduling order (`breadth_first` or `best_first`). |
+| `max_boots_without_new_coverage` (alias: `plateau_boots`) | int (> 0) | none | `recovery_coverage` enabled | Stop search after this many boots without new recovery coverage. |
+| `recovery_coverage` | mapping | inherited from `fault_sweep.recovery_coverage` | always | State-search-scoped recovery coverage configuration. |
+| `corpus` | mapping | none | always | Persistent chain corpus input, output, replay limits, and regression gates. |
+| `read_set_reuse` | bool \| mapping | disabled | always | Reuse cached boot results when a state's read bytes are unchanged. |
+| `snapshot_start` | bool \| mapping | disabled | always | Snapshot the VM at a pre-persistent-read PC to speed up recovery boots. |
+| `workers` | int \| `auto` \| mapping | `1` | always | Worker count for parallel state search. |
+| `max_workers` | int (> 0) | none | always | Upper cap on state-search workers. |
+| `worker_memory_headroom` | float (0..1) | none | always | Memory headroom fraction reserved when sizing state-search workers. |
+| `worker_memory_growth_factor` | float (> 0) | `1.0` (runner default) | always | RSS growth factor used when sizing state-search workers. |
+| `strip_driver_functions` | bool | `true` | always | Strip configured `driver_functions` frames from chain call keys. |
+| `chain_keys` | bool \| string | enabled | always | Control stable call-chain key recording during search. |
+
+### `fault_sweep.phase2_fault.state_search.first_cuts`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `mode` | string | `all` | always | Selection mode (`all`, `distinct_states`, `ranges`, `keys`). |
+| `ranges` | list<mapping> | `[]` | `mode: ranges` | Index or address ranges restricting first cuts. |
+| `keys` | list<mapping> | `[]` | `mode: keys` | Stable chain keys selecting specific first cuts. |
+
+### `state_search.address_ranges[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `start` | int (address) | required with `end` | always | Inclusive range start address. |
+| `end` | int (address) | required with `start` | always | Inclusive range end address. |
+| `base` | int (address) | required with `size` | always | Range base address. |
+| `size` | int (bytes) | required with `base` | always | Range length in bytes. |
+| `range` (alias: `persistent_range`) | string | required (or address bounds) | always | Name of an entry in `memory.persistent_ranges`. |
+
+### `state_search.read_set_reuse`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `true` when mapping present | always | Enable read-set memoization of recovery boots. |
+| `verify_every` | int (>= 0) | `0` | always | Re-execute every Nth cache hit live to verify soundness. |
+| `max_entries` | int (> 0) | default cap | always | Maximum cached read-set entries retained in memory. |
+
+### `state_search.snapshot_start`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `true` when mapping present | always | Enable VM snapshot restore before the first persistent read. |
+| `address` | int (address) | auto-detected | always | Explicit PC address at which to capture the snapshot. |
+| `verify_every` | int (>= 0) | `0` | always | Run every Nth boot cold to verify snapshot equivalence. |
+| `followup_cycles` | bool | `true` | always | Allow snapshot restore on follow-up boot cycles. |
+
+### `state_search.corpus`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `path` | string (path) | none | always | Path to an input/output YAML chain corpus file. |
+| `output_path` | string (path) | `path` | always | Separate output path for writing updated corpus entries. |
+| `replay_max_entries` | int (> 0) | none | always | Maximum corpus entries replayed in one audit. |
+| `replay_max_wall_time_s` | float (> 0) | none | always | Wall-clock budget in seconds for corpus replay. |
+| `retain_not_found_runs` | int (>= 0) | `3` | always | Consecutive misses before a corpus entry is retired. |
+| `max_entries` | int (> 0) | none | always | Cap on total active entries stored in the corpus. |
+| `error_on_regression` | bool | `false` | always | Fail if a previously passing corpus entry now fails. |
+| `error_on_different_failure` | bool | `false` | always | Fail if a corpus entry fails with a different signature. |
+| `error_on_not_found` | bool | `false` | always | Fail if a corpus entry's chain cannot be resolved. |
+| `error_on_deferred` | bool | `false` | always | Fail if replay budget defers active corpus entries. |
+| `error_on_approximate` | bool | `false` | always | Fail if a keyed cut resolves only approximately. |
+| `seed_chains` | list<string \| mapping> | `[]` | always | Fixed chains imported into a new or existing corpus on startup. |
+| `replay_shard` | string (`index/count`) | none | always | Shard slice for parallel corpus replay. |
+
+### `fault_sweep.hook_fault`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | `boot_cycles >= 2` + `boot_cycle_hook` | Enable fault injection during boot-cycle hooks. |
+| `fault_types` | list<string> | `[power_loss]` | always | Fault types injected during hook execution. |
+| `max_points` | int (>= 0) | `0` (unlimited) | always | Cap on hook fault points. |
+
+### `fault_sweep.confirm_cycle`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | always | Enable fault injection during image confirmation. |
+| `confirm_function` | string | required when enabled | always | ELF symbol or hex address of the confirmation function. |
+| `post_confirm_assertions` | list<mapping> | `[]` | always | Memory assertions verified after confirmation completes. |
+| `expected_ratchet_version` | int | none | always | Expected anti-rollback ratchet counter after confirmation. |
+| `fault_types` | list<string> | `[power_loss]` | always | Fault types injected during the confirm cycle. |
+| `max_points` | int (>= 0) | `0` (unlimited) | always | Cap on confirm-cycle fault points. |
+
+### `fault_sweep.confirm_cycle.post_confirm_assertions[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `address` | int (address) | required | always | Address read after confirmation. |
+| `expected` | int | required | always | Expected 32-bit value. |
+| `label` | string | none | always | Human-readable assertion label. |
+
+### `fault_sweep.multi_fault`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | always | Enable multi-stage combined fault sequences. |
+| `max_faults_per_run` | int (>= 2) | `2` | always | Number of fault stages per sequence. |
+| `strategy` | string | `pairwise_interesting` | always | Sequence planning strategy (`pairwise_interesting`, `boundary_pairs`, `random_pairs`, `explicit`). |
+| `fallback_strategy` | string | `boundary_pairs` | always | Fallback strategy when `pairwise_interesting` finds no seed points. |
+| `max_pairs` | int (>= 1) | `5000` | always | Maximum multi-fault sequences to plan. |
+| `seed` | int (uint32) | none | always | PRNG seed for `random_pairs`. |
+| `sequences` | list<list> | `[]` | always | Explicit multi-fault index sequences. |
+
+### `fault_sweep.read_fault_config`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `target_regions` | list<mapping> | `[]` | `read_bit_flip` in fault types | Address ranges `{start, end}` eligible for read bit-flips. |
+| `bit_flip_count` | int (>= 1) | `1` | `read_bit_flip` in fault types | Number of bits flipped per read fault. |
+| `fault_probability` | float (`0.0..1.0`) | `1.0` | `read_bit_flip` in fault types | Probability of corrupting each matching read. |
+| `seed` | int (uint32) | `0` | `read_bit_flip` in fault types | PRNG seed for read bit-flip selection. |
+
+### `fault_sweep.read_fault_config.target_regions[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `start` | int (address) | required | always | Inclusive start address. |
+| `end` | int (address) | required | always | Exclusive end address (`> start`). |
+
+### `fault_sweep.instruction_skip_config`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `skip_count` | int (>= 1) | `1` | `instruction_skip` in fault types | Number of consecutive instructions skipped at each target PC. |
+| `target_addresses` | list<mapping> | `[]` | `instruction_skip` in fault types | Code regions `{start, end}` or `{symbol}` targeted for instruction skips. |
+| `include_literal_pools` | bool | `false` | `instruction_skip` in fault types | Include literal-pool halfwords when enumerating Thumb instruction addresses. |
+| `severity_model` | string | `security` | `instruction_skip` in fault types | Severity classification model for skip findings. |
+
+### `instruction_skip_config.target_addresses[]` / `heuristic.critical_regions[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `start` | int (address) | required (or `symbol`) | always | Inclusive start address. |
+| `end` | int (address) | required with `start` | always | Exclusive end address. |
+| `symbol` | string | required (or `start`/`end`) | always | ELF function symbol resolved to `[start, end)`. |
+
+### `fault_sweep.timed_bit_corruption_config`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `pairs` | list<mapping> | `[]` | `timed_bit_corruption` in fault types | Trigger-PC and target-address bit-corruption pairs. |
+
+### `fault_sweep.timed_bit_corruption_config.pairs[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `trigger` | mapping `{address}` | required | always | PC address that triggers the corruption. |
+| `corrupt_address` | int (address) | required | always | Flash/NVM address corrupted when the trigger PC hits. |
+| `bit_flips` | int (>= 1) | `1` | always | Number of bits flipped at `corrupt_address`. |
+
+### `timed_bit_corruption_config.pairs[].trigger`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `address` | int (address) | required | always | Explicit PC address triggering corruption. |
+
+### `fault_sweep.calibration_stop`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `address` | int (address) | none | `evaluation_mode: execute` | Stop calibration once PC reaches this address. |
+| `symbol` | string | none | `evaluation_mode: execute` | ELF symbol resolved to `address`. |
+| `success_criteria` | bool | `false` | `evaluation_mode: execute` | Stop calibration as soon as `success_criteria` are satisfied. |
+
+### `fault_sweep.verification_probes[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `symbol` | string | required | always | Verification function symbol to instrument. |
+| `return_register` | string \| int | `r0` | always | Register carrying the function return code. |
+| `success_value` | int | `0` | always | Return value indicating verification succeeded. |
+| `label` | string | `symbol` | always | Report label for this probe. |
+
+### `fault_sweep.function_return_probes[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `symbol` | string | required | `mode: runtime`, `evaluation_mode: execute` | Function symbol to record return values for. |
+| `return_register` | string \| int | `r0` | always | Register carrying the return value. |
+| `label` | string | `symbol` | always | Probe label referenced by `success_implies_effect` contracts. |
+| `capture` | string | `all` | always | Capture policy (`all`, `first`, `last`). |
+
+### `fault_sweep.verification_bypass_probe`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | always | Enable multi-layer verification-bypass detection. |
+| `probe_functions` | list<mapping> | `[]` | always | Verification functions monitored across defense layers. |
+
+### `verification_bypass_probe.probe_functions[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `symbol` | string | required | always | Function symbol to monitor. |
+| `return_register` | string \| int | `r0` | always | Return-value register. |
+| `expected_success_value` | int | `0` | always | Expected return value on successful verification. |
+| `layer` | string | none | always | Defense-in-depth layer name. |
+
+### `fault_sweep.metadata_fault`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | with `metadata_fault_regions` | Enable targeted faults on `metadata_fault_regions`. |
+| `fault_types` | list<string> | `[bit_corruption]` | always | Fault types injected into metadata regions. |
+
+### `fault_sweep.metadata_delta`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | always | Enable metadata field delta checks between control and faulted runs. |
+| `fields` | list<mapping> | `[]` | always | Metadata fields with allowed `[min_delta, max_delta]` bounds. |
+
+### `fault_sweep.metadata_delta.fields[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `address` | int (address) | required | always | Address of the 32-bit metadata field. |
+| `name` | string | required | always | Field name shown in findings. |
+| `min_delta` | int | none | always | Minimum permitted delta from baseline. |
+| `max_delta` | int | none | always | Maximum permitted delta from baseline. |
+| `when` | string | `always` | always | Condition under which the delta constraint applies. |
+
+### `fault_sweep.partial_staging`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `true` when mapping present | always | Enable partial/truncated staging image tests. |
+| `staging_slot` | string | `staging` | always | Slot name holding the staged image. |
+| `staging_image` | string (path) | from `images[staging_slot]` | always | Optional override path to the staging binary. |
+| `fill_pattern` | int (0..255) | `0xFF` | always | Byte value filling the unprogrammed tail. |
+| `header_size` | int (>= 0) | `0` | always | Image header size in bytes used for structural truncation points. |
+| `trailer_size` | int (>= 0) | `0` | always | Trailer size in bytes reserved at the end of the slot. |
+| `truncation_points` | int \| list<int> | auto | always | Count of automatic truncation points or explicit byte offsets. |
+| `offsets` | list<int> | `[]` | always | Explicit byte truncation offsets. |
+| `max_points` | int (> 0) | default cap | always | Maximum truncation points generated. |
+| `sector_size` | int (> 0) | `memory.page_size` | always | Sector size for sector-boundary truncation points. |
+
+### `fault_sweep.nvs_corruption`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | `nvs_corruption` in fault types | Enable structured NVS corruption points. |
+| `modes` | list<string> | defaults | `nvs_corruption` in fault types | Corruption modes (`bit_flip`, `partial_erase`, `truncate`, etc.). |
+| `bit_flip_counts` | list<int> | `[1]` | `nvs_corruption` in fault types | Bit-flip counts tested per NVS corruption point. |
+| `erase_fractions` | list<float> | defaults | `nvs_corruption` in fault types | Fractional sector-erase proportions tested. |
+| `truncate_offsets` | list<int> | `[]` | `nvs_corruption` in fault types | Explicit NVS truncation offsets in bytes. |
+| `seed` | int (uint32) | `0` | `nvs_corruption` in fault types | PRNG seed for NVS corruption. |
+
+### `fault_sweep.fault_distribution`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `mode` | string | `uniform` | `bit_corruption` in fault types | Spatial distribution mode (`uniform` or `clustered`). |
+| `cluster_sectors` | list<int> | `[]` | `mode: clustered` | Sector indices forming the high-probability fault cluster. |
+| `cluster_start` | int (address) | none | `mode: clustered` | Cluster start address. |
+| `cluster_end` | int (address) | none | `mode: clustered` | Cluster end address. |
+| `flip_probability_in_cluster` | float (`0.0..1.0`) | `0.1` | `mode: clustered` | Bit-flip probability inside the cluster. |
+| `flip_probability_outside` | float (`0.0..1.0`) | `0.001` | `mode: clustered` | Bit-flip probability outside the cluster. |
+| `seed` | int (uint32) | `0` | `bit_corruption` in fault types | PRNG seed for clustered distribution. |
+
+### `fault_sweep.heuristic`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `tier2_step` | int (>= 1) | `4` | `sweep_strategy: heuristic` | Sampling stride for tier-2 structural writes. |
+| `tier3_step` | int (>= 1) | `16` | `sweep_strategy: heuristic` | Sampling stride for tier-3 bulk writes. |
+| `discontinuity_window` | int (>= 0) | `2` | `sweep_strategy: heuristic` | Extra writes sampled on either side of address discontinuities. |
+| `target_points` | int (>= 1) | none | `sweep_strategy: heuristic` | Optional target total heuristic point budget. |
+| `preserve_critical_tiers` | bool | `true` | `sweep_strategy: heuristic` | Always keep tier-0/tier-1 critical writes when downsampling to `target_points`. |
+| `shard_count` | int (>= 1) | `1` | `sweep_strategy: heuristic` | Number of deterministic shards splitting heuristic points. |
+| `shard_index` | int (`0..shard_count-1`) | `0` | `sweep_strategy: heuristic` | Zero-based shard index for this run. |
+| `random_tail_budget` | int (>= 0) | `0` | `sweep_strategy: heuristic` | Additional pseudo-random tail points sampled from unselected writes. |
+| `critical_regions` | list<mapping> | `[]` | `sweep_strategy: heuristic` | Address ranges `{start, end}` or `{symbol}` promoted to tier-0 exhaustive coverage. |
+
+### `fault_sweep.i2c_fault_config`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `peripheral_name` | string | required | I2C fault type in fault types | Full Renode name of the `I2CFaultProxy` peripheral (e.g. `sysbus.i2c_proxy`). |
+| `target_address` | int (0..127) | `0` | I2C fault type in fault types | 7-bit I2C device address targeted for fault injection. |
+| `fault_types` | list<string> | from `fault_sweep.fault_types` | I2C fault type in fault types | Subset of I2C bus fault modes (`nack`, `corrupt_byte`, `truncate`, `clock_stretch`). |
+| `fault_at_transaction` | int (>= 0) | `0` | I2C fault type in fault types | Zero-based I2C transaction index to fault. |
+| `fault_seed` | int (uint32) | `0` | I2C fault type in fault types | PRNG seed for byte corruption. |
+
+### `fault_sweep.writeback`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `buffer_capacity` | int (> 0) \| `auto` | `auto` | `durability_model: writeback` | Maximum buffered uncommitted writes (`auto` derives from `page_size / write_granularity`). |
+| `domains` | list<mapping> | `[]` | `durability_model: writeback` | Optional address-domain partitions with separate buffers. |
+| `barriers` | list<mapping> | `[]` | `durability_model: writeback` | Explicit write addresses or ELF symbols that flush buffered writes. |
+| `erase_flushes_domain` | bool | `false` | `durability_model: writeback` | Whether an erase flushes buffered writes before erasing. |
+
+### `fault_sweep.writeback.barriers[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `address` | int (address) | required (or `symbol`) | `durability_model: writeback` | Explicit bus address whose write acts as a flush barrier. |
+| `symbol` | string | required (or `address`) | `durability_model: writeback` | ELF symbol resolved to a flush-barrier address at profile load. |
+| `type` | string | none | `durability_model: writeback` | Optional barrier descriptor label. |
+
+### `fault_sweep.rc_injection_config`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `symbols` | list<string> | `[flash_area_write]` | `rc_injection` in fault types | Function symbols whose return value is replaced with `return_value`. |
+| `return_value` | int | `-5` | `rc_injection` in fault types | Injected error return code. |
+| `return_register` | int \| string | `0` (`r0`) | `rc_injection` in fault types | CPU register receiving `return_value`. |
+| `require_applied` | bool | `true` | `rc_injection` in fault types | Require the fault hook to actually fire during the run. |
+| `severity_model` | string | `security` | `rc_injection` in fault types | Severity classification model for return-code injection findings. |
+
+### `fault_sweep.recovery_coverage` / `state_search.recovery_coverage`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` omitted, `true` present | `evaluation_mode: execute` | Enable recovery basic-block/function coverage tracking. |
+| `functions` | list<string> | `[]` | always | Function names or patterns included in coverage scoring. |
+| `source_files` | list<string> | `[]` | always | Source file filters for DWARF-based coverage scoping. |
+| `address_ranges` | list<mapping> | `[]` | always | Explicit code address ranges `{start, end}` scored for coverage. |
+| `mechanism` | string | `auto` | always | Coverage instrumentation mechanism (`auto`, `block_hook`, `pc_trace`). |
+| `function_match` | string | `substring` | always | Function-name matching mode (`substring`, `exact`, `prefix`, `glob`). |
+
+### `fault_sweep.marginal_operations`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `true` when mapping present | `evaluation_mode: execute` | Enable marginal flash operation corruption campaign. |
+| `window_us` | float (> 0) | `75.0` | always | Vulnerability window width in microseconds. |
+| `bit_fraction` | float (`0..1`) | `0.125` | always | Fraction of written/erased bits disturbed. |
+| `decay` | bool \| string | none | always | Optional time-decay model for disturbed bits. |
+| `seed` | int (uint32) | `0` | always | PRNG seed for bit disturbance selection. |
+| `direction` | string | `auto` | always | Bit drift direction (`auto`, `to_erased`, `to_programmed`, `both`). |
+
+### `fault_sweep.trace_replay_cross_check` (mapping form)
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `first` | int (>= 0) | `0` | always | Always live cross-check the first N trace-replayed points. |
+| `last` | int (>= 0) | `0` | always | Always live cross-check the last N trace-replayed points. |
+| `every_sampled` | int (>= 0) | `0` | always | Live cross-check every Nth sampled point. |
+| `every` | int (>= 0) | `100` | always | Live cross-check every Nth point overall. |
+
+### `fault_sweep.fault_handler_early_stop` (mapping form)
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `mode` | string | `off` | always | Early-stop mode (`off`, `self_branch`, `symbols`, `addresses`). |
+| `symbols` | list<string> | `[]` | always | Fault-handler symbol names that trigger early stop. |
+| `addresses` | list<int> | `[]` | always | Fault-handler PC addresses that trigger early stop. |
+
+### `fault_sweep.stimulus_early_stop` (mapping form)
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `mode` | string | `off` | with `stimulus_frames` | Early-stop mode (`off`, `slice`, or `immediate`). |
+| `settle_s` | float (>= 0) | `0.0` | with `stimulus_frames` | Additional emulated settle time in seconds after stimulus completion. |
+| `response_timeout_s` | float (> 0) | slice-bounded default | with `stimulus_frames` | Emulated-time deadline for unanswered stimulus replies. |
+
+### `fault_sweep.workers` / `state_search.workers` (mapping form)
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `mode` | string | `auto` | always | Automatic worker sizing mode (`auto`). |
+| `max_workers` (alias: `max`) | int (> 0) | none | always | Upper cap on automatically sized workers. |
+| `memory_headroom` (alias: `headroom`) | float (0..1) | none | always | Usable fraction of available memory budget. |
+| `memory_growth_factor` (alias: `growth_factor`) | float (> 0) | `1.0` | always | Multiplier applied to calibrated worker RSS. |
+
+### `nvs_region`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `address` | int (address) | required | always | Base address of the NVS region. |
+| `size` | int (bytes) | required | always | Byte size of the NVS region. |
+| `snapshot` | string (path) | none | always | Optional binary file pre-loaded into the NVS region. |
+| `parent` | string | none | always | Optional containing owner name for nested ownership manifests. |
+
+### `expect` / `initial_states[].expect`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `mode` | string | `regression` | always | Expectation mode: `regression` (strict expected findings) or `exploratory` (zero findings still passes). |
+| `should_find_issues` | bool | `false` | always | Whether the audit is expected to find issues. |
+| `control_outcome` | string | `success` | always | Expected outcome of the clean control boot. |
+| `allow_semantic_only_issues` | bool | `false` | always | Allow semantic-only findings to satisfy `should_find_issues: true`. |
+| `allow_control_only_issues` | bool | `false` | always | Allow control-only findings without faulted-point findings. |
+| `allow_followup_timeout` | bool | `false` | always | Allow follow-up boot cycles to time out. |
+| `required_issue_reasons` | list<string> | `[]` | always | Specific issue reason substrings that must appear in findings. |
+| `ignored_issue_fault_types` | list<string> | `[]` | always | Fault types whose findings are excluded from verdict gating. |
+| `findings_per_mode` | bool \| list<string> | `false` | with weighted `torn_word` modes | Require findings across configured torn-word modes. |
+| `points` | mapping<point_id, mapping> | `{}` | always | Per-point expected outcome/class assertions. |
+
+### `security_policy`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `anti_rollback` | bool | `false` | always | Require anti-rollback protection. |
+| `minimum_version` | string \| int | none | always | Minimum permitted firmware version. |
+| `toctou_protection` | bool | `false` | always | Require time-of-check-to-time-of-use protection. |
+
+### `state_fuzzer`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | always | Enable synthetic metadata state fuzzing. |
+| `metadata_model` | mapping | none | when enabled | Base address, fill byte, and structured field descriptors. |
+| `iterations` | int (>= 1) | `100` | always | Number of mutated metadata states tested. |
+| `seed` | int (uint32) | `0` | always | PRNG seed for metadata fuzzing. |
+
+### `state_fuzzer.metadata_model`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `base_address` | int (address) | required | always | Base address of the metadata buffer. |
+| `fields` | list<mapping> | required | always | Field definitions inside the metadata buffer. |
+| `fill` | int (0..255) | `0xFF` | always | Default fill byte for unspecified bytes. |
+
+### `state_fuzzer.metadata_model.fields[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string | required | always | Field identifier. |
+| `offset` | int (>= 0) | required | always | Byte offset from `base_address`. |
+| `size` | int (> 0) | required | always | Field width in bytes. |
+| `type` | string | none | always | Field semantic type (e.g. `magic`, `counter`, `flags`, `crc`). |
+| `valid` | list<int> | none | always | Discrete valid values for this field. |
+| `valid_range` | list<int> | none | always | Two-element `[min, max]` valid value range. |
+
+### `residual_image`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `slot` | string | required | always | Declared slot pre-populated with a prior image. |
+| `prior_image` | string (path) | none | always | Binary image pre-written into `slot`. |
+| `fill_pattern` | int (0..255) | none | always | Byte pattern pre-filled into `slot`. |
+
+### `metadata_fault_regions[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string | required | always | Unique label for the metadata region. |
+| `start` | int (address) | absolute form | always | Inclusive start address (pair with `end`). |
+| `end` | int (address) | absolute form | always | Exclusive end address (pair with `start`). |
+| `base` | int (address) | base/size form | always | Base address (pair with `size`). |
+| `range` | string | range-ref form | always | Name of an entry in `memory.persistent_ranges`. |
+| `slot` | string | slot-relative form | always | Declared slot name (pair with `offset`/`size` or `end_offset`). |
+| `offset` | int | slot-relative form | always | Byte offset from slot base. |
+| `size` | int (> 0) | base/size or relative form | always | Region size in bytes. |
+| `end_offset` | int | slot-relative form | always | Exclusive end offset from slot base. |
+| `parent` | string | none | always | Optional containing owner name for nested ownership manifests. |
+
+### `boot_register_pre_writes[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `address` | int (address) | required | always | Register address written before boot. |
+| `value` | int (uint32) | required | always | 32-bit value written to the register. |
+
+### `boot_registers[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `address` | int (address) | required | always | Register address sampled after boot. |
+| `name` | string | required | always | Register name referenced by `success_criteria.boot_register_values`. |
+
+### `write_order_constraints[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `first` | mapping `{start, size}` | required | always | Region that must be written first. |
+| `then` | mapping `{start, size}` | required | always | Region that must be written after `first`. |
+| `label` | string | none | always | Human-readable constraint label. |
+| `bidirectional` | bool | `false` | always | Allow either strict ordering without interleaving. |
+
+### `write_order_constraints[].first` / `.then`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `start` | int (address) | required | always | Start address of the constrained region. |
+| `size` | int (> 0) | required | always | Byte size of the constrained region. |
+
+### `initial_states[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string | required | always | Unique identifier for the initial-state variant. |
+| `description` | string | `""` | always | Optional description of the starting state. |
+| `pre_boot_state` | list<mapping> | inherited | always | Pre-boot memory writes for this variant. |
+| `setup_script` | string (path) | inherited | always | Setup script override for this variant. |
+| `update_trigger` | string \| mapping | inherited | always | Update trigger override for this variant. |
+| `expect` | mapping | inherited | always | Per-variant expectation overrides. |
+
+### `update_sequence[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string | required | always | Unique name for this update phase. |
+| `description` | string | `""` | always | Optional phase description. |
+| `images` | mapping<slot, path> | `{}` | always | Images staged into slots at the start of this phase. |
+| `setup_script` | string \| mapping | none | always | Phase-specific setup script. |
+| `setup_phases` | list<string> | none | always | Phases in which `setup_script` runs. |
+| `setup_on_recovery` | bool | `false` | always | Whether `setup_script` runs on recovery boots in this phase. |
+| `setup_args` | mapping<string, any> | `{}` | always | Phase-specific keyword arguments merged onto top-level `setup_args`. |
+| `stimulus_frames` | list<mapping> | `[]` | always | Phase-specific peripheral input frames. |
+| `pre_boot_state` | list<mapping> | `[]` | always | Pre-boot memory writes applied before this phase. |
+| `success_criteria` | mapping | inherited | always | Phase-specific success criteria (`expected_image` required on clean phases before later phases). |
+| `boot_cycles` | int (>= 1) | inherited | always | Boot cycle count override for this phase. |
+| `boot_cycle_hook` | string \| mapping | inherited | always | Boot-cycle hook override for this phase. |
+| `boot_cycle_hook_mutates_state` | bool | inherited | always | Override `boot_cycle_hook_mutates_state` for this phase. |
+| `boot_cycle_hook_skip_on_terminal_fault` | bool | inherited | always | Override `boot_cycle_hook_skip_on_terminal_fault` for this phase. |
+| `expected_rollback_at_cycle` | int (>= 2) | inherited | always | Override `expected_rollback_at_cycle` for this phase. |
+| `fault_injection` | bool | `true` | always | Set `false` for clean setup phases that precede a faulted phase. |
+| `fault_types` | list<string> | inherited | always | Phase-specific fault types. |
+
+### `boundary_campaigns[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string | required | `evaluation_mode: execute` + `update_sequence` | Campaign identifier. |
+| `parameter` | string | required | always | Parameter name varied across boundary candidates. |
+| `type` | string | required | always | Parameter kind (`uint`, `int`, `capacity`, etc.). |
+| `width_bits` | int | required for integer types | always | Bit width of the integer parameter (e.g. `16`, `32`, `64`). |
+| `capacity` | mapping `{storage_bytes, element_bytes}` | required for capacity type | always | Storage and element byte sizes deriving capacity boundary values. |
+| `values` | list<string \| int> | required | always | Candidate boundary selectors (e.g. `zero`, `one`, `max_minus_one`, `max`, `wrap`). |
+| `setup_environment` | mapping<string, string> | `{}` | always | Environment variables passed to setup hooks. |
+| `follow_up` | mapping `{parameter_value, expect}` | none | always | Follow-up phase candidate relation (e.g. `next`, `previous`, `same`) and expected outcome. |
+
+### `boundary_campaigns[].follow_up`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `parameter_value` | string \| int | required | always | Follow-up value selector (`next`, `previous`, `same`, or explicit integer). |
+| `expect` | string | required | always | Expected follow-up result (`accept`, `reject`, etc.). |
+
+### `terminal_error_paths[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string | required | always | Terminal error path name. |
+| `handler_symbols` | list<string> | `[]` | always | Symbols representing terminal error handlers. |
+| `containing_symbols` | list<string> | `[]` | always | Calling/containing function symbols scoped to this path. |
+| `forbidden_sink_symbols` | list<string> | `[]` | always | Symbols that must never be reached after entering the error path. |
+| `expected_control` | string | none | always | Expected control behavior (`halt`, `reset`, `reject`). |
+| `required_failure_marker` | mapping | none | always | Memory marker `{address, expected_value, mask, op}` required on failure. |
+| `observation_window` | int \| float | none | always | Window over which escape to forbidden sinks is observed. |
+
+### `terminal_error_paths[].required_failure_marker`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `address` | int (address) | required | always | Marker address. |
+| `expected_value` | int | required | always | Expected marker value. |
+| `mask` | int | none | always | Optional bitmask. |
+| `op` | string | `eq` | always | Comparison operator (`eq`, `ne`, etc.). |
+
+### `multi_component`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `components` | list<mapping> | required | always | List of component sub-profiles in the multi-component system. |
+| `fault_matrix` | string | `independent` | always | Fault pairing matrix across components (`independent` or `cross_product`). |
+
+### `multi_component.components[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string | required | always | Unique component identifier. |
+| `platform` | string (path) | required | always | Path to this component's `.repl` platform file. |
+| `bootloader` | mapping | required | always | Component bootloader ELF and entry point. |
+| `memory` | mapping | required | always | Component SRAM and slot map. |
+| `images` | mapping<slot, path> | `{}` | always | Component firmware binaries. |
+| `pre_boot_state` | list<mapping> | `[]` | always | Component pre-boot memory writes. |
+| `setup_script` | string (path) | none | always | Component setup hook. |
+| `extra_peripherals` | list<path> | `[]` | always | Component extra C# peripherals. |
+| `success_criteria` | mapping | required | always | Component success criteria. |
+| `fault_sweep` | mapping | inherited | always | Optional component-specific fault sweep overrides. |
+| `flash_backend` | string | inherited from parent `flash_backend` | required on fault-backend platforms | Component fault-injection peripheral name; overrides the parent's `flash_backend` when the component uses a different platform. |
+
+### `invariant_config`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `semantic_state_stage` | string | none | with `state_probe` | Semantic state stage evaluated by invariants (e.g. `after_cut`, `after_repeat`). |
+| `stimulus_completion` | mapping | `{}` | with `stimulus_completion` invariant | Stimulus completion gate configuration. |
+| `success_implies_effect` | list<mapping> | required when `success_implies_effect` listed | always | Contracts linking function return values to persistent effects. |
+| `state_relations` | list<mapping> | required when `state_relations` listed | always | Relational predicates across semantic state paths. |
+| `transaction_state_isolation` | mapping | required when `transaction_state_isolation` listed | always | Phases and state paths that must stay isolated across transactions. |
+| `reference_state_atomicity` | mapping | required when `reference_state_atomicity` listed | always | Allowed clean/baseline/tolerated state sets for atomic updates. |
+| `persistent_state_fail_closed` | mapping | required when `persistent_state_fail_closed` listed | always | Fail-closed semantic state assertions on rejected updates. |
+| `atomic_state_groups` | list<mapping> | required when `atomic_state_groups` listed | always | Groups of state paths that must transition atomically together. |
+| `monotonic_state_fields` | list \| mapping | required when `monotonic_state_fields` listed | always | Monotonic counter/version state paths and direction (`nondecreasing` / `nonincreasing`). |
+| `zephyr_fcb_durability` | mapping | none | with `zephyr_fcb_durability` invariant | Configuration for Zephyr FCB durability invariant. |
+
+### `invariant_config.atomic_state_groups[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string | optional label | always | Group identifier. |
+| `members` | list<mapping> | required (>= 2 members) | always | Member state paths with `{path, before, after}` values. |
+
+### `invariant_config.atomic_state_groups[].members[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `path` | string | required | always | Dotted semantic state path. |
+| `before` | any | required | always | Pre-update value. |
+| `after` | any | required | always | Post-update value. |
+
+### `invariant_config.monotonic_state_fields`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `paths` (alias: `fields`) | list<string \| mapping> | required | always | State paths (or `{path, direction}` entries) checked for monotonicity. |
+| `direction` | string | `nondecreasing` | always | Default direction (`nondecreasing` or `nonincreasing`). |
+
+### `invariant_config.monotonic_state_fields.paths[]` (mapping form)
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `path` | string | required | always | Dotted semantic state path. |
+| `direction` | string | inherited | always | Per-path direction (`nondecreasing` or `nonincreasing`). |
+
+### `invariant_config.transaction_state_isolation`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `reset_phases` (alias: `clear_phases`) | list<string> | required | always | Phase names that reset or clear transaction state. |
+| `paths` (alias: `fields`) | list<string> | required | always | Semantic state paths checked for isolation. |
+
+### `stimulus` / `fault_sweep.stimulus` / `invariant_config.stimulus_completion`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `require_completion` | bool | `false` | `stimulus` / `fault_sweep.stimulus` only | Require scripted stimulus exchanges to complete before boot finishes. |
+| `require_on_control` | bool | `true` when completion required | always | Enforce stimulus completion on control boots. |
+| `require_on_clean_phases` | bool | `true` when completion required | always | Enforce stimulus completion on clean `update_sequence` phases. |
+| `require_on_faulted` | bool | `false` | always | Enforce stimulus completion on faulted runs. |
+| `require_stimulus_present` | bool \| mapping | `false` | always | Require stimulus metadata to be present on evaluated runs. |
+| `require_exchanges` | list<string> | `[]` | always | Specific exchange labels that must complete. |
+| `scopes` | list<string> | none | always | Boot scopes to evaluate (`control`, `clean_phases`, `faulted`). |
+| `only_on_success_boots` | bool | `false` | always | Evaluate completion only on boots whose outcome is `success`. |
+| `ignore_boot_outcomes` | list<string> | `[]` | always | Boot outcomes exempt from stimulus completion failures. |
+
+### `stimulus_frames[]`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `peripheral` | string | required | always | Target Renode peripheral name (e.g. `sysbus.usart1`). |
+| `boot_index` | int (>= 0) | `0` | always | Zero-based boot index on which frames are injected. |
+| `frames` | list<string \| mapping> | required | always | Ordered frame payloads delivered to `peripheral`. |
+| `idle_symbol` | string | none | always | ELF idle-loop symbol triggering frame delivery. |
+| `quiet_gap` | int (>= 1) | `1` | always | Idle iterations waited between consecutive frames. |
+| `not_before_tick` | int (>= 0) | none | with `stimulus_tick_counter_symbol` | Minimum firmware tick value before delivering frames. |
+| `handoff` | mapping | none | with `stimulus_scheduler_state_symbol` | Scheduler handoff trigger configuration. |
+
+### `known_findings`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string | mapping key or required | always | Known-finding class identifier. |
+| `finding_codes` (aliases: `exactly_finding_codes`, `exact_finding_codes`, `finding_codes_exact`, `none_finding_codes`, `excluded_finding_codes`, `finding_codes_none`) | list<string> \| mapping | `[]` | always | Required finding codes (or `{any, exact, exactly, none}`), with aliases `exactly_finding_codes` / `exact_finding_codes` / `finding_codes_exact` and `none_finding_codes` / `excluded_finding_codes` / `finding_codes_none`. |
+| `fault_class` (alias: `fault_classes`) | string \| list<string> | `[]` | always | Matching fault class(es). |
+| `failed_checks` (aliases: `exactly_failed_checks`, `exact_failed_checks`, `failed_checks_exact`, `failed_checks_exactly`, `none_failed_checks`, `excluded_failed_checks`, `failed_checks_none`) | list<string> | `[]` | always | Non-memory failed check labels (excludes `kind: memory_check`), with `exactly_*` and `none_*` variants. |
+| `failed_memory_checks` (aliases: `exactly_failed_memory_checks`, `exact_failed_memory_checks`, `failed_memory_checks_exact`, `failed_memory_checks_exactly`, `none_failed_memory_checks`, `excluded_failed_memory_checks`, `failed_memory_checks_none`) | list<string> | `[]` | always | Failed `memory_checks` labels, with `exactly_*` and `none_*` variants. |
+| `cut_index_ranges` (aliases: `cut_index_range`, `cut_ranges`, `cut_indices`) | list<mapping> | `[]` | always | Cut-index ranges matching single-fault cuts. |
+| `cut_chain` (aliases: `cut_chain_matcher`, `chain_matcher`, `chain_cuts`, `chain_length`, `cut_chain_length`, `stable_chain_ids`, `chain_ids`, `stable_chain_keys`, `corpus_entry_ids`) | mapping | none | always | Chain matcher (`length`, `positions` with `indices`/`position`/`cut_ranges`, `stable_chain_ids`). |
+| `paths_after_cut` (aliases: `paths_after_repeat`, `paths`, `unchanged_paths`, `lost_paths`, `changed_paths`) | mapping | none | always | Semantic state path changes (`unchanged`, `lost`, `changed`) after the first cut. |
+| `written_path_values` (aliases: `written_values`, `stage_written_values`) | mapping | none | always | Expected written values by stage (`after_cut`, `after_repeat`). |
+| `boot_outcomes` (aliases: `cycle_boot_outcomes`, `cycle_outcomes`) | list<string> \| mapping | none | always | Matching per-cycle boot outcomes. |
+
+### `semantic_assertions`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `control` | mapping<path, any> | `{}` | with `state_probe` | Assertions evaluated on clean control boots. |
+| `faulted` | mapping<path, any> | `{}` | with `state_probe` | Assertions evaluated on faulted boots. |
+| `always` | mapping<path, any> | `{}` | with `state_probe` | Assertions evaluated on every boot. |
+| `phases` | mapping<phase, mapping> | `{}` | with `update_sequence` | Per-phase semantic state assertions. |
+| `allowed_keys_under` (alias: `forbidden_prefix_except`) | mapping<prefix, list<string>> | `{}` | with `state_probe` | Whitelist of allowed sub-keys under a dotted state prefix. |
+
+### `authorization_review`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `scalars` | mapping<name, mapping> | `{}` | always | Named scalar fields reviewed/authorized (`path`, `type`, `review`, `authorization`, `width_bits`, `encoding`, `max_encoded_bytes`, `max_bytes`, `max_chars`, `enum_values`). |
+| `collections` | mapping<name, mapping> | `{}` | always | Named collection fields (`path`, `max_items`, `review`, `authorization`, `normalization`, `item_scalars`). |
+| `digests` | mapping<name, mapping> | `{}` | always | Named SHA-256 digests (`algorithm`, `covers`). |
+| `events` | mapping<name, mapping> | required | always | Protocol events (`kind`, `produces`, `reviews`, `requires`, `digest`). |
+| `sequences` | list<mapping> | required | always | Ordered event sequences (`name`, `events`) analyzed for review/authorization gaps. |
+
+### `authorization_review.scalars.<name>` / `.item_scalars.<name>`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `path` | string | scalar name | top-level scalars only | Dotted logical path of the field. |
+| `type` | string | required | always | Scalar type (`uint`, `int`, `bool`, `string`, `bytes`, `enum`). |
+| `review` | string | `required` | always | Review requirement (`required`). |
+| `authorization` | string | none | top-level scalars only | Set `required` if authorization must bind this scalar. |
+| `width_bits` | int | `128` | `type: uint\|int` | Integer bit width (`8`, `16`, `32`, `64`, `128`). |
+| `encoding` | string | required for `uint`/`int` | `type: uint\|int` | Wire encoding (`big_endian_fixed`, `little_endian_fixed`, `varint`). |
+| `max_encoded_bytes` | int (> 0) | `32` | `encoding: varint` | Maximum encoded varint byte length. |
+| `max_bytes` | int (> 0) | default cap | `type: bytes` | Maximum byte-string length. |
+| `max_chars` | int (> 0) | default cap | `type: string` | Maximum character length. |
+| `enum_values` | list<string> | required for `enum` | `type: enum` | Allowed non-empty enum string values. |
+
+### `authorization_review.collections.<name>`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `path` | string | required | always | Dotted logical path of the collection. |
+| `max_items` | int (> 0) | default cap | always | Maximum allowed collection items. |
+| `review` | string | `required` | always | Review requirement (`required`). |
+| `authorization` | string | none | always | Set `required` if authorization must bind the collection. |
+| `normalization` | string | none | always | Optional normalization mode (`ordered`). |
+| `item_scalars` | mapping<name, mapping> | required | always | Scalar schema for each item in the collection. |
+
+### `authorization_review.digests.<name>`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `algorithm` | string | required (`sha256`) | always | Digest algorithm. |
+| `covers` | list<string> | required | always | Scalar and collection names covered by the digest. |
+
+### `authorization_review.events.<name>`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `kind` | string | required | always | Event kind (`parse`, `user_review`, `digest`, `signature`, `authorization`). |
+| `produces` | list<string> | `[]` | `kind: parse` | Fields produced by parsing. |
+| `reviews` | list<string> | `[]` | `kind: user_review` | Fields reviewed by the user. |
+| `requires` | list<string> | `[]` | `kind: authorization` | Fields required for authorization. |
+| `digest` | string | none | `kind: digest\|signature` | Digest name computed or signed by this event. |
+
+### `update_protocol`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `metadata` | mapping | `{}` | always | Protocol metadata attributes. |
+| `content` | mapping<name, mapping> | `{}` | always | Named update content items (`semantic`, `size`). |
+| `destinations` | mapping<name, mapping> | `{}` | always | Named target storage destinations (`role`, `require_modeled_content`). |
+| `content_bindings` | list<mapping> | `[]` | always | Parent-to-child authenticity bindings (`authenticated_parent`, `child`, `method`). |
+| `events` | mapping<name, mapping> | `{}` | always | Named protocol step definitions. |
+| `bindings` | list<mapping> | `[]` | always | Field authentication bindings (`fields`, `before`, `required`). |
+| `sequences` | list<mapping> | `[]` | always | Ordered event sequences (`name`, `events`) checked against policy. |
+| `required_policies` | list<string> | `[]` | always | Security policies enforced on `sequences`. |
+
+### `persistent_state_layout`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `erase_regions` | list<mapping> | `[]` | always | Erase regions (`base`, `size`, `sector_size`/`erase_size`, `name`). |
+| `fields` | list<mapping> | `[]` | always | Persistent security-state fields (`name`, `address`/`base`, `size`, `role`, `parent`). |
+
+<!-- END GENERATED PROFILE KEY REFERENCE -->

@@ -66,6 +66,7 @@ Set `BlowFaultMode` to select the fault model when `FaultAtBlow` triggers:
 
 ### Declaring the OTP peripheral
 
+<!-- docs-test: context=otp_platform -->
 ```yaml
 platform: platforms/cortex_m0_otp.repl
 flash_backend: nvm_ctrl # Main storage backend (unchanged)

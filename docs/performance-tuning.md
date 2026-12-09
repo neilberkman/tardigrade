@@ -184,6 +184,7 @@ fault_sweep:
 
 You can also express the same bounded auto policy inline as a mapping:
 
+<!-- docs-test: context=state_search_nested -->
 ```yaml
       workers:
         mode: auto
@@ -402,7 +403,7 @@ as all queued stimulus frames finish and configured success checks hold:
 ```yaml
 fault_sweep:
   stimulus_early_stop:
-    enabled: true
+    mode: immediate
     response_timeout_s: 0.5 # optional emulated-time deadline for unanswered replies
 ```
 

@@ -149,14 +149,18 @@ Reference partition mapping used while developing the independent adapter:
 0x00080000 - 0x000FFFFF  Unused / config
 ```
 
-Profile YAML variables:
+Profile YAML layout:
 
 ```yaml
 flash_backend: faultFlash
-slot_exec_base: 0x0002F000
-slot_exec_size: 0x00028000
-slot_staging_base: 0x00058000
-slot_staging_size: 0x00028000
+memory:
+  slots:
+    exec:
+      base: 0x0002F000
+      size: 0x00028000
+    staging:
+      base: 0x00058000
+      size: 0x00028000
 state_probe:
   script: targets/rustboot/probe.py
 invariant_providers:

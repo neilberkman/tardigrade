@@ -14,6 +14,7 @@ The model is deliberately generic and target-neutral.  Field offsets are
 relative to `layout.component_offset`; component and authentication extents are
 declared by the campaign, while the four field names identify the length roles:
 
+<!-- docs-test: skip=true reason="preauth-bounds-oracle campaign layout config, not a profile" -->
 ```yaml
 layout:
   byteorder: little

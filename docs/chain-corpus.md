@@ -260,6 +260,7 @@ The list appears in `summary.chain_corpus.summary.retired` in an unsharded audit
 
 Seed chains use the established point-ID spelling. They are imported on the first run and replaced with firmware keys after a successful live replay:
 
+<!-- docs-test: context=state_search_nested -->
 ```yaml
 corpus:
   path: results/recovery-chains.yaml

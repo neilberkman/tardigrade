@@ -147,7 +147,7 @@ In `docs/writing-profiles.md` and `scripts/run_runtime_fault_sweep.py` at lines 
 As Phase 1 replays the chronological event stream up to write index `fault_at`, each write event is appended to `buffer` instead of reaching the flash image immediately. Buffered writes commit to flash only when one of three events occurs before `fault_at`:
 
 1. FIFO capacity eviction: when `len(buffer) > cap`, `buffer.pop(0)` commits the oldest buffered write to flash.
-2. Explicit barrier write: when a write targets an address listed in `_writeback_barriers` from `writeback.flush_trigger`, the runner commits every entry in `buffer` and clears it. None of the four MCUboot writeback profiles declare a `flush_trigger`.
+2. Explicit barrier write: when a write targets an address listed in `_writeback_barriers` from `writeback.barriers`, the runner commits every entry in `buffer` and clears it. None of the four MCUboot writeback profiles declare `writeback.barriers`.
 3. Erase with domain flush enabled: when `erase_flushes_domain: true`, an erase commits all entries in `buffer` before erasing `[e_off, e_off + e_sz)`. All four MCUboot writeback profiles set `erase_flushes_domain: false`, so an erase at `[e_off, e_off + e_sz)` drops any buffered writes overlapping that erased range and leaves buffered writes to all other addresses uncommitted in `buffer`.
 
 When power fails at `fault_at`, all remaining entries in `buffer`, up to the last `cap` writes before `fault_at`, are discarded.
