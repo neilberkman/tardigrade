@@ -1536,7 +1536,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Allow a configured zero-entry corpus under the complete "
-            "state-search policy."
+            "state-search policy or replay-only searches."
         ),
     )
     parser.add_argument(
@@ -3281,10 +3281,16 @@ def _chain_corpus_file_sha256(path):
         return None
 
 
-def _check_nonempty_required_corpus(args, path: Path, corpus: Mapping[str, Any]) -> None:
-    """Refuse an empty configured corpus when complete state search requires one."""
+def _check_nonempty_required_corpus(
+    args,
+    path: Path,
+    corpus: Mapping[str, Any],
+    *,
+    replay_only: bool = False,
+) -> None:
+    """Refuse an empty configured corpus when complete state search or replay_only requires one."""
     if (
-        bool(getattr(args, "require_complete_state_search", False))
+        (bool(getattr(args, "require_complete_state_search", False)) or bool(replay_only))
         and not bool(getattr(args, "allow_empty_corpus", False))
         and not (corpus.get("entries") or ())
     ):
@@ -3295,14 +3301,15 @@ def _check_nonempty_required_corpus(args, path: Path, corpus: Mapping[str, Any])
 
 
 def _preflight_nonempty_chain_corpus(args, profile, repo_root, previous=None) -> None:
-    """Fail fast before calibration when a required-complete audit has an empty corpus."""
-    if (
-        profile.is_multi_component
-        or not bool(getattr(args, "require_complete_state_search", False))
-        or bool(getattr(args, "allow_empty_corpus", False))
-    ):
+    """Fail fast before calibration when a required-complete or replay-only audit has an empty corpus."""
+    if profile.is_multi_component or bool(getattr(args, "allow_empty_corpus", False)):
         return
     search = profile.fault_sweep.phase2_fault.state_search
+    require_nonempty = bool(
+        getattr(args, "require_complete_state_search", False)
+    ) or bool(getattr(search, "replay_only", False))
+    if not require_nonempty:
+        return
     configured = search.corpus
     raw_path = args.corpus if args.corpus is not None else configured.path
     if raw_path is None or not search.enabled:
@@ -3319,7 +3326,9 @@ def _preflight_nonempty_chain_corpus(args, profile, repo_root, previous=None) ->
         corpus = checkpoint_write["base"]
     else:
         corpus = load_corpus(path, seeds=configured.seed_chains)
-    _check_nonempty_required_corpus(args, path, corpus)
+    _check_nonempty_required_corpus(
+        args, path, corpus, replay_only=bool(getattr(search, "replay_only", False))
+    )
 
 
 def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
@@ -3362,7 +3371,9 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
         # Replay rows in the saved search describe this original corpus. Apply
         # them once to that base even when the previous leg already wrote YAML.
         corpus = checkpoint_write["base"]
-    _check_nonempty_required_corpus(args, path, corpus)
+    _check_nonempty_required_corpus(
+        args, path, corpus, replay_only=bool(getattr(search, "replay_only", False))
+    )
     named_ranges = []
     seen_range_names = set()
     for region in getattr(profile, "metadata_fault_regions", ()) or ():

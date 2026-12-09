@@ -538,7 +538,7 @@ def main(argv=None):
     audit.add_argument(
         "--allow-empty-corpus",
         action="store_true",
-        help="allow a configured empty corpus under the complete-search policy",
+        help="allow a configured empty corpus under complete-search policy or replay_only",
     )
     audit.add_argument(
         "--require-expected-points",

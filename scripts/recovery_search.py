@@ -1927,6 +1927,7 @@ class RecoveryStateExplorer(object):
             ),
             "entries_available": len(self.corpus_entries),
             "entries_replayed": 0,
+            "entries_approximate": 0,
             "entries_not_found": 0,
             "entries_deferred": 0,
             "replay_boots": 0,
