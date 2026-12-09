@@ -2226,6 +2226,28 @@ boot-cycle contexts both expose the prefixed and unprefixed helper names:
 non-NVM SystemBus read can use `bus_read_range(address, size)`; do not use that
 helper from a CPU hook when the access must bypass CPU-visible faults.
 
+Setup scripts, boot-cycle hooks, and exported standalone reproducer bundles also
+expose two ELF symbol lookup helpers:
+
+- `resolve_symbol(name) -> int` resolves `name` using the configured ELF sources
+  (`symbols_elf`, then `bootloader.elf`, falling back to the bus symbol table)
+  and returns its single address (with the Thumb bit cleared). It raises a
+  `ValueError` naming `name` if no match exists, or listing every matching
+  address if `name` resolves ambiguously to multiple addresses.
+- `resolve_symbols(pattern) -> list[int]` resolves an exact name or `fnmatch`
+  glob pattern (such as `"handler_*"`) and returns the sorted list of unique
+  matching addresses (or an empty list if none match).
+
+```python
+state_addr = resolve_symbol("verify_state")
+stimulus.queue_frame(
+    port,
+    frame,
+    idle_symbol="idle_hook",
+    line_idle=lambda: bus_read_range(state_addr + 8, 1)[0] != 0,
+)
+```
+
 A hook script is a Python file with a `run(monitor)` function (or raw top-level statements executed in the hook namespace). Both `context["boot_role"]` (and top-level `boot_role`, `boot_phase`, `boot_generation`, `boot_source`, `is_computed_source`, `is_live_injection`, `preceding_cut`, `preceding_cuts`, `boot_reset_kind`, `boot_cycle`) and the Renode monitor variables (`$boot_phase`, `$boot_generation`, `$boot_source`, `$boot_reset_kind`, `$boot_cycle`, etc.) are populated before the hook executes:
 
 ```python

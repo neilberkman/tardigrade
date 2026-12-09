@@ -2145,6 +2145,25 @@ def _reproducer_symbol_addresses(
     }
 
 
+def _reproducer_bootloader_symbol_addresses(
+    elf_path: Path | None,
+    prof: Any,
+    repo_root: Path,
+) -> dict[str, list[str]]:
+    """Resolve bootloader-ELF symbols for standalone glob and exact lookups."""
+    if elf_path is None or not elf_path.is_file():
+        return {}
+    resolved = elf_path.resolve()
+    if getattr(prof, "symbols_elf", None):
+        symbols_source = Path(prof.resolve_path(repo_root, prof.symbols_elf)).resolve()
+        if symbols_source == resolved:
+            return {}
+    return {
+        name: [f"0x{address:08X}" for address in addresses]
+        for name, addresses in _elf_symbol_address_table(resolved).items()
+    }
+
+
 def _slot_scrub_extent(
     prof: Any,
     repo_root: Path,
@@ -2393,6 +2412,9 @@ def _build_recovery_config_dict(
     )
     bypass_addrs = _resolve_elf_symbol_addrs(target.elf_path, bypass_syms)
     symbol_addresses = _reproducer_symbol_addresses(prof, repo_root)
+    bootloader_symbol_addresses = _reproducer_bootloader_symbol_addresses(
+        target.elf_path, prof, repo_root
+    )
 
     rec_tracking_start = (
         int(fs.recovery_tracking_start_address)
@@ -2582,6 +2604,8 @@ def _build_recovery_config_dict(
     }
     if symbol_addresses:
         recovery_cfg["symbol_addresses"] = symbol_addresses
+    if bootloader_symbol_addresses:
+        recovery_cfg["bootloader_symbol_addresses"] = bootloader_symbol_addresses
     if setup_args:
         recovery_cfg["setup_args"] = setup_args
     setup_phases = list(
@@ -3293,16 +3317,94 @@ def _enrich_probe_context_with_boot_role(context, boot_role, cycle):
     return context
 
 
-def _standalone_symbol_addresses(bus, recovery_config, symbol):
-    try:
-        return [int(str(symbol), 0) & ~1]
-    except Exception:
-        values = (recovery_config.get('symbol_addresses') or {}).get(str(symbol))
-        if values is not None:
-            if not isinstance(values, (list, tuple)):
-                values = [values]
-            return sorted(set(int(str(value), 0) & ~1 for value in values))
-        return [int(bus.GetSymbolAddress(str(symbol))) & ~1]
+def _standalone_symbol_addresses(bus, recovery_config, symbol, allow_numeric=True):
+    text = str(symbol or '').strip()
+    if not text:
+        return []
+    is_glob = False
+    for ch in ('*', '?', '['):
+        if ch in text:
+            is_glob = True
+            break
+    if allow_numeric and not is_glob:
+        try:
+            return [int(text, 0) & ~1]
+        except Exception:
+            pass
+    import fnmatch as _fnmatch
+    for table_key in ('symbol_addresses', 'bootloader_symbol_addresses'):
+        table = (recovery_config or {}).get(table_key) or {}
+        if not table:
+            continue
+        found = set()
+        if is_glob:
+            for name, values in table.items():
+                if _fnmatch.fnmatch(str(name), text):
+                    if not isinstance(values, (list, tuple)):
+                        values = [values]
+                    for value in values:
+                        try:
+                            found.add(int(str(value), 0) & ~1)
+                        except Exception:
+                            pass
+        else:
+            values = table.get(text)
+            if values is not None:
+                if not isinstance(values, (list, tuple)):
+                    values = [values]
+                for value in values:
+                    try:
+                        found.add(int(str(value), 0) & ~1)
+                    except Exception:
+                        pass
+        if found:
+            return sorted(found)
+    if not is_glob and bus is not None:
+        try:
+            return [int(bus.GetSymbolAddress(text)) & ~1]
+        except Exception:
+            pass
+    return []
+
+
+def _standalone_resolve_symbols(bus, recovery_config, pattern):
+    _str_types = globals().get('string_types', (str,))
+    if not isinstance(pattern, _str_types):
+        raise ValueError('resolve_symbols: pattern must be a non-empty string')
+    query = str(pattern).strip()
+    if not query:
+        raise ValueError('resolve_symbols: pattern must not be empty')
+    return [
+        int(addr)
+        for addr in _standalone_symbol_addresses(
+            bus, recovery_config, query, allow_numeric=False
+        )
+    ]
+
+
+def _standalone_resolve_symbol(bus, recovery_config, name):
+    _str_types = globals().get('string_types', (str,))
+    if not isinstance(name, _str_types):
+        raise ValueError('resolve_symbol: symbol name must be a non-empty string')
+    query = str(name).strip()
+    if not query:
+        raise ValueError('resolve_symbol: symbol name must not be empty')
+    addresses = [
+        int(addr)
+        for addr in _standalone_symbol_addresses(
+            bus, recovery_config, query, allow_numeric=False
+        )
+    ]
+    if not addresses:
+        raise ValueError('symbol {!r} was not found'.format(query))
+    if len(addresses) > 1:
+        formatted = ', '.join('0x{:08X}'.format(int(addr)) for addr in addresses)
+        raise ValueError(
+            'symbol {!r} is ambiguous; matched {} addresses: {}'.format(
+                query, len(addresses), formatted
+            )
+        )
+    return int(addresses[0])
 
 
 def _collect_probe_state(meta, cwd, bus, stage, boot_outcome, boot_slot, signals,
@@ -3499,8 +3601,13 @@ def run_standalone_reproducer():
     }
 
     def _install_stimulus_hook(symbol, callback):
+        addresses = _standalone_symbol_addresses(bus, rcfg, symbol)
+        if not addresses:
+            raise RuntimeError(
+                'stimulus idle/reset symbol not found: {}'.format(symbol)
+            )
         tokens = []
-        for address in _standalone_symbol_addresses(bus, rcfg, symbol):
+        for address in addresses:
             def hook(cpu, hook_address, _callback=callback):
                 _callback(cpu, hook_address)
             cpu_ref.AddHook(address, hook)
@@ -3662,6 +3769,12 @@ def run_standalone_reproducer():
         mram_target, nvm_base, pstate.get('uncorrectable_words')
     )
 
+    def resolve_symbols(pattern):
+        return _standalone_resolve_symbols(bus, rcfg, pattern)
+
+    def resolve_symbol(name):
+        return _standalone_resolve_symbol(bus, rcfg, name)
+
     probe_helpers = _probe_memory_context(
         bus, backend_dev, backend_kind, nvm_base, nvm_size, pstate
     )
@@ -3669,6 +3782,8 @@ def run_standalone_reproducer():
     globals().update({
         'stimulus': stimulus,
         'stimulus_api': stimulus,
+        'resolve_symbol': resolve_symbol,
+        'resolve_symbols': resolve_symbols,
         'boot_role': boot_role,
         'boot_index': 0,
         'boot_previous_reset_kind': 'power_on',
@@ -3717,6 +3832,8 @@ def run_standalone_reproducer():
                         'monitor': monitor,
                         'machine': m_ref,
                         'bus': bus,
+                        'resolve_symbol': resolve_symbol,
+                        'resolve_symbols': resolve_symbols,
                         'repo_root': cwd,
                         'boot_role': boot_role,
                         'boot_phase': boot_role.get('phase'),
@@ -5030,6 +5147,8 @@ def run_standalone_reproducer():
             'success_vtor_slot': eff_vtor_slot,
             'stimulus': stimulus,
             'stimulus_api': stimulus,
+            'resolve_symbol': resolve_symbol,
+            'resolve_symbols': resolve_symbols,
             'boot_index': int(stimulus.boot_index),
             'boot_previous_reset_kind': cycle_records[-1].get('reset_kind'),
             'boot_role': boot_role,
