@@ -1835,6 +1835,7 @@ class RecoveryStateExplorer(object):
         ]
         self._read_set_active = False
         self._read_set_refused_reason = None
+        self._point_budget_truncated = False
         self.results = []
         self.summary = {
             "order": self.order,
@@ -2660,10 +2661,44 @@ class RecoveryStateExplorer(object):
             state, setup_key, require_recovery_trace=require_trace
         )
 
+    @staticmethod
+    def _result_timed_out_by_point_budget(result):
+        if not isinstance(result, dict):
+            return False
+        if result.get("point_budget_exceeded") is True:
+            return True
+        if str(result.get("skip_reason") or "").strip().lower() == "point_budget_exceeded":
+            return True
+        signals = result.get("signals")
+        if isinstance(signals, dict):
+            if signals.get("point_budget_exceeded") is True:
+                return True
+            if (
+                str(signals.get("recovery_skipped_reason") or "").strip().lower()
+                == "point_budget_exceeded"
+            ):
+                return True
+            stop_reason = str(signals.get("phase2_stop_reason") or "")
+            if stop_reason.startswith("wall_timeout(") and "point_budget" in stop_reason:
+                return True
+        for cycle in result.get("boot_cycles") or ():
+            if isinstance(cycle, dict):
+                if cycle.get("point_budget_exceeded") is True:
+                    return True
+                cs = cycle.get("signals")
+                if isinstance(cs, dict) and cs.get("point_budget_exceeded") is True:
+                    return True
+        return False
+
     def _record_boot_read_set(
         self, parent, state, chain, generation, result, trace_base_state, obs
     ):
         if not self._read_set_requested or not isinstance(obs, dict):
+            return
+        if isinstance(result, dict) and (
+            result.get("boot_outcome") == "timeout"
+            or self._result_timed_out_by_point_budget(result)
+        ):
             return
         if obs.get("complete") is False:
             reason = str(obs.get("incomplete_reason") or "incomplete_read_tracking")
@@ -2920,7 +2955,10 @@ class RecoveryStateExplorer(object):
         self._trace_bases[parent] = trace_base_state
         self.results.append(result)
         self._traces.append(self._normalize_trace(operations))
-        if self._traces[-1]:
+        if self._result_timed_out_by_point_budget(result):
+            if int(generation) < self.max_cuts:
+                self._point_budget_truncated = True
+        elif self._traces[-1]:
             self._frames.append((parent, 0, trace_base_state, 0))
         self.summary["states_booted"] += 1
         if generation == 1:
@@ -5399,6 +5437,8 @@ class RecoveryStateExplorer(object):
                 if visit:
                     self._pending.append(visit)
 
+        if reason == "complete" and self._point_budget_truncated:
+            reason = "point_budget_exceeded"
         if self.plan_only:
             if reason != "complete":
                 raise RecoverySearchError("incomplete state_search plan: " + reason + " reached")

@@ -32889,466 +32889,489 @@ def _state_search_boot_state(
         state, chain, generation, observe_trace=False, corpus_replay=False,
         corpus_replay_needs_trace=None,
         record_read_set=False, capture_final_state=False, snapshot_record=None,
-        followup_snapshot_ctx=None):
+        followup_snapshot_ctx=None, enforce_point_budget=False):
     global _recovery_marker_precondition
-    _begin_tree_fn = globals().get('_begin_boot_tree')
-    _outer_stim_api = globals().get('stimulus')
-    _outer_stim_held = False
-    if callable(_begin_tree_fn):
-        _bt_code = getattr(_begin_tree_fn, '__code__', None) or getattr(
-            _begin_tree_fn, 'func_code', None
-        )
-        _bt_vars = getattr(_bt_code, 'co_varnames', ()) if _bt_code is not None else ()
-        if (
-            'hold_delivery' in _bt_vars
-            and _outer_stim_api is not None
-            and hasattr(_outer_stim_api, 'hold_delivery')
-            and hasattr(_outer_stim_api, 'release_delivery')
-        ):
-            _begin_tree_fn(hold_delivery=True)
-            _outer_stim_held = True
-        else:
-            _begin_tree_fn()
-    _recovery_marker_precondition = None
-    started = _time.time()
-    _start_ctx_fn = globals().get('_start_boot_timing_context')
-    _load_end_fn = globals().get('_record_boot_machine_load_end')
-    _run_end_fn = globals().get('_record_boot_run_end')
-    _state_boot_ctx = (
-        _start_ctx_fn(started_t=started) if callable(_start_ctx_fn) else None
-    )
-    snapshot_copy_started = _time.time()
-    state_bytes = state.materialize()['nvm']
-    state_marks = [
-        int(offset)
-        for region_name, offset in sorted(state.uncorrectable_words)
-        if region_name == 'nvm'
-    ]
-    state_restore_bytes = to_clr_bytes(state_bytes)
-    snapshot_copy_s = max(0.0, _time.time() - snapshot_copy_started)
-    setup_started = _time.time()
-    _gen_int = max(1, int(generation))
-    _p1_reset_kind_fn = globals().get('_phase1_initial_reset_kind')
-    _p1_reset_kind = (
-        _p1_reset_kind_fn()
-        if callable(_p1_reset_kind_fn)
-        else ('warm' if globals().get('update_sequence_enabled', False) else 'power_on')
-    )
-    globals()['_trial_boot_reset_kinds'] = [_p1_reset_kind] + (
-        ['power_loss'] * max(0, _gen_int - 1)
-    )
-    globals()['_current_boot_reset_kind'] = 'power_loss' if _gen_int > 1 else _p1_reset_kind
-    globals()['_next_reset_kind'] = 'power_loss'
-    if globals().get('power_domain') is not None:
-        try:
-            power_domain.StartTrial()
-        except Exception:
-            pass
-    _set_boot_fn = globals().get('_set_boot_role')
-    if callable(_set_boot_fn):
-        _set_boot_fn(
-            phase='recovery',
-            generation=int(generation),
-            source='computed_source',
-            preceding_cut=chain[-1] if chain else None,
-            preceding_cuts=chain,
-            reset_kind='power_loss',
-            cycle=0,
-        )
+    _pb_started = False
+    _start_pb_fn = globals().get('_start_point_budget')
+    _clear_pb_fn = globals().get('_clear_point_budget')
+    _pb_exc_fn = globals().get('_point_budget_is_exceeded')
+    if enforce_point_budget and globals().get('point_budget_s') is not None and callable(_start_pb_fn):
+        _start_pb_fn()
+        _pb_started = True
     try:
-        if snapshot_record is not None:
-            globals()['_recovery_zero_vector_guard'] = False
-            globals()['_recovery_erased_vector_lockup'] = None
-            _restore_snap_fn = globals().get('_restore_pre_first_read_snapshot_state')
-            if callable(_restore_snap_fn):
-                globals()['_last_recovery_setup_detail'] = _restore_snap_fn(
-                    snapshot_record,
-                    state_restore_bytes,
-                    state_marks,
-                    state_bytes=state_bytes,
-                    reset_kind=globals().get('_current_boot_reset_kind', 'power_loss'),
-                    is_followup=False,
-                )
+        _begin_tree_fn = globals().get('_begin_boot_tree')
+        _outer_stim_api = globals().get('stimulus')
+        _outer_stim_held = False
+        if callable(_begin_tree_fn):
+            _bt_code = getattr(_begin_tree_fn, '__code__', None) or getattr(
+                _begin_tree_fn, 'func_code', None
+            )
+            _bt_vars = getattr(_bt_code, 'co_varnames', ()) if _bt_code is not None else ()
+            if (
+                'hold_delivery' in _bt_vars
+                and _outer_stim_api is not None
+                and hasattr(_outer_stim_api, 'hold_delivery')
+                and hasattr(_outer_stim_api, 'release_delivery')
+            ):
+                _begin_tree_fn(hold_delivery=True)
+                _outer_stim_held = True
             else:
-                _snap_load_started = _time.time()
-                load_machine_snapshot(snapshot_record['path'])
-                if globals().get('power_domain') is not None:
-                    try:
-                        power_domain.StartTrial()
-                    except Exception:
-                        pass
-                _snap_load_s = max(0.0, _time.time() - _snap_load_started)
-                _overlay_started = _time.time()
-                _overlay_persistent_state_on_loaded_machine(
-                    state_restore_bytes,
-                    state_marks,
-                    overlay_spans=snapshot_record.get('overlay_spans'),
-                    state_bytes=state_bytes,
+                _begin_tree_fn()
+        _recovery_marker_precondition = None
+        started = _time.time()
+        _start_ctx_fn = globals().get('_start_boot_timing_context')
+        _load_end_fn = globals().get('_record_boot_machine_load_end')
+        _run_end_fn = globals().get('_record_boot_run_end')
+        _state_boot_ctx = (
+            _start_ctx_fn(started_t=started) if callable(_start_ctx_fn) else None
+        )
+        snapshot_copy_started = _time.time()
+        state_bytes = state.materialize()['nvm']
+        state_marks = [
+            int(offset)
+            for region_name, offset in sorted(state.uncorrectable_words)
+            if region_name == 'nvm'
+        ]
+        state_restore_bytes = to_clr_bytes(state_bytes)
+        snapshot_copy_s = max(0.0, _time.time() - snapshot_copy_started)
+        setup_started = _time.time()
+        _gen_int = max(1, int(generation))
+        _p1_reset_kind_fn = globals().get('_phase1_initial_reset_kind')
+        _p1_reset_kind = (
+            _p1_reset_kind_fn()
+            if callable(_p1_reset_kind_fn)
+            else ('warm' if globals().get('update_sequence_enabled', False) else 'power_on')
+        )
+        globals()['_trial_boot_reset_kinds'] = [_p1_reset_kind] + (
+            ['power_loss'] * max(0, _gen_int - 1)
+        )
+        globals()['_current_boot_reset_kind'] = 'power_loss' if _gen_int > 1 else _p1_reset_kind
+        globals()['_next_reset_kind'] = 'power_loss'
+        if globals().get('power_domain') is not None:
+            try:
+                power_domain.StartTrial()
+            except Exception:
+                pass
+        _set_boot_fn = globals().get('_set_boot_role')
+        if callable(_set_boot_fn):
+            _set_boot_fn(
+                phase='recovery',
+                generation=int(generation),
+                source='computed_source',
+                preceding_cut=chain[-1] if chain else None,
+                preceding_cuts=chain,
+                reset_kind='power_loss',
+                cycle=0,
+            )
+        try:
+            if snapshot_record is not None:
+                globals()['_recovery_zero_vector_guard'] = False
+                globals()['_recovery_erased_vector_lockup'] = None
+                _restore_snap_fn = globals().get('_restore_pre_first_read_snapshot_state')
+                if callable(_restore_snap_fn):
+                    globals()['_last_recovery_setup_detail'] = _restore_snap_fn(
+                        snapshot_record,
+                        state_restore_bytes,
+                        state_marks,
+                        state_bytes=state_bytes,
+                        reset_kind=globals().get('_current_boot_reset_kind', 'power_loss'),
+                        is_followup=False,
+                    )
+                else:
+                    _snap_load_started = _time.time()
+                    load_machine_snapshot(snapshot_record['path'])
+                    if globals().get('power_domain') is not None:
+                        try:
+                            power_domain.StartTrial()
+                        except Exception:
+                            pass
+                    _snap_load_s = max(0.0, _time.time() - _snap_load_started)
+                    _overlay_started = _time.time()
+                    _overlay_persistent_state_on_loaded_machine(
+                        state_restore_bytes,
+                        state_marks,
+                        overlay_spans=snapshot_record.get('overlay_spans'),
+                        state_bytes=state_bytes,
+                    )
+                    _overlay_s = max(0.0, _time.time() - _overlay_started)
+                    globals()['_last_recovery_setup_detail'] = {
+                        'shell_mode': 'pre_first_read_snapshot',
+                        'snapshot_load_s': round(_snap_load_s, 6),
+                        'flash_overlay_s': round(_overlay_s, 6),
+                        'total_s': round(max(0.0, _time.time() - setup_started), 6),
+                    }
+            else:
+                globals()['_pending_recovery_uncorrectable_offsets'] = list(state_marks)
+                restore_flash_and_boot(state_restore_bytes)
+                _clear_mram_uncorrectable_words()
+                _restore_mram_uncorrectable_offsets(state_marks)
+        finally:
+            if _outer_stim_held:
+                _outer_stim_api.release_delivery()
+                if hasattr(_outer_stim_api, 'after_machine_reset'):
+                    _outer_stim_api.after_machine_reset()
+        _rs_session = None
+        _rs_tracking_started = False
+        if record_read_set:
+            _rs_target_fn = globals().get('_state_search_trace_target')
+            _rs_target = _rs_target_fn() if callable(_rs_target_fn) else None
+            _rs_cpu = monitor.Machine['sysbus.cpu']
+            if (
+                _rs_target is not None
+                and hasattr(_rs_target, 'BeginReadSetTracking')
+                and getattr(_rs_target, 'ReadSetTracker', None) is not None
+            ):
+                _rs_base, _rs_size, _, _ = _replay_storage_geometry()
+                _rs_capture_trace = _state_search_should_capture_trace(
+                    generation,
+                    corpus_replay=corpus_replay,
+                    corpus_replay_needs_trace=corpus_replay_needs_trace,
                 )
-                _overlay_s = max(0.0, _time.time() - _overlay_started)
-                globals()['_last_recovery_setup_detail'] = {
-                    'shell_mode': 'pre_first_read_snapshot',
-                    'snapshot_load_s': round(_snap_load_s, 6),
-                    'flash_overlay_s': round(_overlay_s, 6),
-                    'total_s': round(max(0.0, _time.time() - setup_started), 6),
-                }
-        else:
-            globals()['_pending_recovery_uncorrectable_offsets'] = list(state_marks)
-            restore_flash_and_boot(state_restore_bytes)
+                _rs_session = _start_boot_read_set_session(
+                    _rs_target,
+                    _rs_cpu,
+                    _rs_base,
+                    _rs_size,
+                    track_sibling_reads=bool(_rs_capture_trace),
+                    observed_ranges=globals().get('_state_search_observed_persistent_ranges') or (),
+                )
+                _rs_tracking_started = True
+        try:
+            fault_semantic_state = collect_semantic_state({
+                'cycle': 0,
+                'boot_outcome': 'power_loss_boundary',
+                'boot_slot': None,
+                'fault_injected': True,
+                'stage': 'fault_snapshot',
+                'recovery_state_generation': int(generation),
+            })
+            if _hash_bypass_active:
+                apply_hash_bypass()
+            recovery_start = _recovery_tracking_start()
+            reset_nvmc_for_recovery(tracking_start=recovery_start)
             _clear_mram_uncorrectable_words()
             _restore_mram_uncorrectable_offsets(state_marks)
-    finally:
-        if _outer_stim_held:
-            _outer_stim_api.release_delivery()
-            if hasattr(_outer_stim_api, 'after_machine_reset'):
-                _outer_stim_api.after_machine_reset()
-    _rs_session = None
-    _rs_tracking_started = False
-    if record_read_set:
-        _rs_target_fn = globals().get('_state_search_trace_target')
-        _rs_target = _rs_target_fn() if callable(_rs_target_fn) else None
-        _rs_cpu = monitor.Machine['sysbus.cpu']
-        if (
-            _rs_target is not None
-            and hasattr(_rs_target, 'BeginReadSetTracking')
-            and getattr(_rs_target, 'ReadSetTracker', None) is not None
-        ):
-            _rs_base, _rs_size, _, _ = _replay_storage_geometry()
-            _rs_capture_trace = _state_search_should_capture_trace(
+            _clear_mram_uncorrectable_read_log()
+
+            target = _state_search_trace_target()
+            capture_recovery_trace = _state_search_should_capture_trace(
                 generation,
                 corpus_replay=corpus_replay,
                 corpus_replay_needs_trace=corpus_replay_needs_trace,
             )
-            _rs_session = _start_boot_read_set_session(
-                _rs_target,
-                _rs_cpu,
-                _rs_base,
-                _rs_size,
-                track_sibling_reads=bool(_rs_capture_trace),
-                observed_ranges=globals().get('_state_search_observed_persistent_ranges') or (),
+            start_identity = None
+            trace_clock = None
+            operation_trace_mode = 'disabled_terminal_generation'
+            call_ctx_spec = None
+            call_ctx_spans = ()
+            call_ctx_ranges_applied = False
+            _prior_virtual_us = (
+                float(snapshot_record.get('virtual_us', 0.0) or 0.0)
+                if snapshot_record is not None
+                else 0.0
             )
-            _rs_tracking_started = True
-    try:
-        fault_semantic_state = collect_semantic_state({
-            'cycle': 0,
-            'boot_outcome': 'power_loss_boundary',
-            'boot_slot': None,
-            'fault_injected': True,
-            'stage': 'fault_snapshot',
-            'recovery_state_generation': int(generation),
-        })
-        if _hash_bypass_active:
-            apply_hash_bypass()
-        recovery_start = _recovery_tracking_start()
-        reset_nvmc_for_recovery(tracking_start=recovery_start)
-        _clear_mram_uncorrectable_words()
-        _restore_mram_uncorrectable_offsets(state_marks)
-        _clear_mram_uncorrectable_read_log()
-
-        target = _state_search_trace_target()
-        capture_recovery_trace = _state_search_should_capture_trace(
-            generation,
-            corpus_replay=corpus_replay,
-            corpus_replay_needs_trace=corpus_replay_needs_trace,
-        )
-        start_identity = None
-        trace_clock = None
-        operation_trace_mode = 'disabled_terminal_generation'
-        call_ctx_spec = None
-        call_ctx_spans = ()
-        call_ctx_ranges_applied = False
-        _prior_virtual_us = (
-            float(snapshot_record.get('virtual_us', 0.0) or 0.0)
-            if snapshot_record is not None
-            else 0.0
-        )
-        if capture_recovery_trace:
-            if (
-                not observe_trace
-                and not corpus_replay
-                and isinstance(phase2_state_search, dict)
-                and phase2_state_search.get('address_ranges')
-            ):
-                call_ctx_spec, call_ctx_spans = _state_search_call_context_range_spec(
-                    phase2_state_search.get('address_ranges'),
-                    state.region('nvm').base_address,
-                )
-            if call_ctx_spec and hasattr(target, 'SetCallContextRanges'):
-                target.SetCallContextRanges(call_ctx_spec)
-                call_ctx_ranges_applied = True
-            operation_trace_mode = _state_search_enable_operation_trace(target)
-            if (observe_trace or phase2_state_search.get('cross_check_every', 100)
-                    or phase2_state_search.get('determinism_preflight')
-                    or phase2_state_search.get('plan_only')):
-                if _prior_virtual_us:
-                    start_identity, trace_clock = _state_search_begin_observation(
-                        prior_elapsed_us=_prior_virtual_us
-                    )
-                else:
-                    start_identity, trace_clock = _state_search_begin_observation()
-        cpu_ref = monitor.Machine['sysbus.cpu']
-        cpu_ref.IsHalted = False
-        _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
-        if callable(_enable_th_fn):
-            _enable_th_fn()
-        eff_criteria = get_effective_criteria('p2')
-        arm_vtor_watchpoint()
-        boot_started = _time.time()
-        if callable(_load_end_fn) and _state_boot_ctx is not None:
-            _load_end_fn(_state_boot_ctx, ended_t=boot_started)
-        _run_kwargs = dict(
-            label='recovery_state_{}_{}'.format(generation, len(chain)),
-            expect_writes=False,
-            zero_writes_is_brick=False,
-            wall_timeout=phase2_wall_timeout_s,
-            stop_on_fault=False,
-            time_slice=phase2_time_slice,
-            reset_already_observed=True,
-            effective_criteria=eff_criteria,
-            fault_injected=True,
-        )
-        if snapshot_record is not None:
-            _run_kwargs['initial_boot_entry_hits'] = int(
-                snapshot_record.get('boot_entry_hits', 1)
-            )
-        try:
-            p2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
-                cpu_ref,
-                **_run_kwargs
-            )
-        finally:
-            if callable(_run_end_fn) and _state_boot_ctx is not None:
-                _run_end_fn(_state_boot_ctx)
-            if trace_clock is not None:
-                trace_clock.End()
-            disarm_vtor_watchpoint()
             if capture_recovery_trace:
-                if hasattr(target, 'WriteTraceEnabled'):
-                    target.WriteTraceEnabled = False
-                target.EraseTraceEnabled = False
-                if hasattr(target, 'OperationTraceFastMode'):
-                    target.OperationTraceFastMode = False
-                if call_ctx_ranges_applied and hasattr(target, 'ClearCallContextRanges'):
-                    target.ClearCallContextRanges()
-        if (
-            snapshot_record is not None
-            and isinstance(snapshot_record.get('pre_snapshot_coverage'), dict)
-            and isinstance(p2_status, dict)
-            and isinstance(p2_status.get('recovery_coverage'), dict)
-        ):
-            _merge_cov_fn = globals().get('_merge_recovery_coverage_records')
-            if callable(_merge_cov_fn):
-                p2_status['recovery_coverage'] = _merge_cov_fn(
-                    snapshot_record['pre_snapshot_coverage'],
-                    p2_status['recovery_coverage'],
+                if (
+                    not observe_trace
+                    and not corpus_replay
+                    and isinstance(phase2_state_search, dict)
+                    and phase2_state_search.get('address_ranges')
+                ):
+                    call_ctx_spec, call_ctx_spans = _state_search_call_context_range_spec(
+                        phase2_state_search.get('address_ranges'),
+                        state.region('nvm').base_address,
+                    )
+                if call_ctx_spec and hasattr(target, 'SetCallContextRanges'):
+                    target.SetCallContextRanges(call_ctx_spec)
+                    call_ctx_ranges_applied = True
+                operation_trace_mode = _state_search_enable_operation_trace(target)
+                if (observe_trace or phase2_state_search.get('cross_check_every', 100)
+                        or phase2_state_search.get('determinism_preflight')
+                        or phase2_state_search.get('plan_only')):
+                    if _prior_virtual_us:
+                        start_identity, trace_clock = _state_search_begin_observation(
+                            prior_elapsed_us=_prior_virtual_us
+                        )
+                    else:
+                        start_identity, trace_clock = _state_search_begin_observation()
+            cpu_ref = monitor.Machine['sysbus.cpu']
+            cpu_ref.IsHalted = False
+            _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
+            if callable(_enable_th_fn):
+                _enable_th_fn()
+            eff_criteria = get_effective_criteria('p2')
+            arm_vtor_watchpoint()
+            boot_started = _time.time()
+            if callable(_load_end_fn) and _state_boot_ctx is not None:
+                _load_end_fn(_state_boot_ctx, ended_t=boot_started)
+            _run_kwargs = dict(
+                label='recovery_state_{}_{}'.format(generation, len(chain)),
+                expect_writes=False,
+                zero_writes_is_brick=False,
+                wall_timeout=phase2_wall_timeout_s,
+                stop_on_fault=False,
+                time_slice=phase2_time_slice,
+                reset_already_observed=True,
+                effective_criteria=eff_criteria,
+                fault_injected=True,
+            )
+            if snapshot_record is not None:
+                _run_kwargs['initial_boot_entry_hits'] = int(
+                    snapshot_record.get('boot_entry_hits', 1)
                 )
-        _state_breakdown = p2_status.setdefault('wall_time_breakdown', {})
-        _state_breakdown['snapshot_copy_s'] = round(snapshot_copy_s, 6)
-        _state_breakdown['boot_setup_s'] = round(
-            max(0.0, boot_started - setup_started), 6
-        )
-        if isinstance(_last_recovery_setup_detail, dict):
-            _state_breakdown['boot_setup_detail'] = dict(
-                _last_recovery_setup_detail
-            )
-        trace_export_started = _time.time()
-        if (capture_recovery_trace and backend['kind'] == 'fast' and not observe_trace
-                and hasattr(target, 'DrainWriteTraceContexts') and chain_corpus is None
-                and not _write_site_order_active()):
-            recovery_operations = _state_search_compact_native_trace(target, trace_clock)
-            recovery_trace_base, deferred_tracking_gate_reached = state, None
-        else:
-            (
-                recovery_operations,
-                recovery_trace_base,
-                deferred_tracking_gate_reached,
-            ) = _state_search_resolve_recovery_trace(
-                state, capture_recovery_trace, recovery_start
-            )
-            timestamped_operations = _state_search_timestamp(
-                recovery_operations, trace_clock
-            )
-            if timestamped_operations is not None:
-                recovery_operations = timestamped_operations
-        if call_ctx_spans and not call_ctx_ranges_applied and recovery_operations:
-            recovery_operations = _state_search_strip_out_of_range_call_context(
-                recovery_operations, call_ctx_spans
-            )
-        _corpus_enrich = globals().get('_chain_corpus_enrich_operations')
-        if callable(_corpus_enrich):
-            recovery_operations = _corpus_enrich(
-                recovery_operations, state.region('nvm').base_address
-            )
-        _site_enrich = globals().get('_write_site_enrich_operations')
-        if callable(_site_enrich):
-            recovery_operations = _site_enrich(recovery_operations)
-        _trace_export_s = max(0.0, _time.time() - trace_export_started)
-        _state_breakdown['trace_export_s'] = round(_trace_export_s, 6)
-        if isinstance(_state_boot_ctx, dict):
-            _state_boot_ctx['trace_export_s'] = _trace_export_s
-        _state_breakdown['operation_trace_mode'] = operation_trace_mode
-        if deferred_tracking_gate_reached is not None:
-            _state_breakdown['deferred_tracking_gate_reached'] = bool(
-                deferred_tracking_gate_reached
-            )
-        recovery_writes = get_total_writes()
-        boot_ms = int((_time.time() - boot_started) * 1000)
-
-        vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
-        _read_pc_fn = globals().get('_safe_read_pc')
-        pc_value = _read_pc_fn(cpu_ref, p2_status) if callable(_read_pc_fn) else as_int(cpu_ref.GetRegisterUnsafe(15))
-        boot_outcome, boot_slot, signals = evaluate_boot_outcome(
-            vtor_value,
-            pc_value,
-            fault_injected=True,
-            effective_criteria=eff_criteria,
-            p2_status=p2_status,
-        )
-        marked_addresses = _state_search_mark_addresses(state)
-        _attach_uncorrectable_read_signals(
-            signals,
-            boot_outcome,
-            p2_status=p2_status,
-            marked_at_fault=marked_addresses,
-            torn_word_mode=(torn_word if torn_word_explicit else mram_torn_word),
-        )
-        signals['phase1_ms'] = 0
-        signals['phase2_ms'] = boot_ms
-        signals['emulation_ms'] = boot_ms
-        signals['total_ms'] = int((_time.time() - started) * 1000)
-        signals['p2_iters'] = p2_status.get('iters')
-        signals['trace_replay_mode'] = 'computed_recovery_state'
-        signals['recovery_state_generation'] = int(generation)
-        recovery_tracking_gate = None
-        state_search_extra_fields = {'recovery_writes': recovery_writes}
-        if start_identity is not None:
-            state_search_extra_fields['recovery_boot_start_identity'] = start_identity
-            state_search_extra_fields['recovery_trace_base_identity'] = recovery_trace_base.identity_hex()
-        if recovery_tracking_start_address is not None:
-            state_search_extra_fields['recovery_tracking_start_address'] = fmt_u32(recovery_start)
-        if chain and chain[-1].get('pc'):
-            state_search_extra_fields['fault_pc'] = chain[-1]['pc']
-        if chain and chain[-1].get('call_context'):
-            state_search_extra_fields['fault_call_context'] = chain[-1]['call_context']
-        if recovery_tracking_start_address is not None and capture_recovery_trace:
-            recovery_tracking_gate = recovery_trace_size(
-                recovery_operations, recovery_start, state.region('nvm').base_address, phase2_state_search
-            )
-            recovery_tracking_gate['reached'] = recovery_start == 0 or bool(deferred_tracking_gate_reached)
-        elif deferred_tracking_gate_reached is not None:
-            recovery_tracking_gate = {
-                'address': fmt_u32(recovery_start),
-                'reached': bool(deferred_tracking_gate_reached),
-                'candidate_operations': len(recovery_operations),
-            }
-        if recovery_tracking_gate is not None:
-            signals['recovery_tracking_gate'] = dict(recovery_tracking_gate)
-            state_search_extra_fields['recovery_tracking_gate'] = (
-                recovery_tracking_gate
-            )
-        merge_stop_status_signals(signals, 'phase2', p2_status)
-        fault_address = int(str(chain[-1]['address']), 0) if chain else 0
-        globals()['_pending_boot_timing_context'] = _state_boot_ctx
-        if isinstance(followup_snapshot_ctx, dict):
-            globals()['_pending_followup_snapshot_ctx'] = followup_snapshot_ctx
-        else:
-            globals().pop('_pending_followup_snapshot_ctx', None)
-        try:
-            result = _build_fault_result(
-                int(chain[0]['operation_index']) if chain else 0,
-                'rs',
-                True,
-                fault_address,
-                recovery_writes,
-                signals,
-                boot_outcome=boot_outcome,
-                boot_slot=boot_slot,
-                eff_criteria=eff_criteria,
-                p2_status=p2_status,
-                followup_label='recovery_state_{}_followup'.format(generation),
-                saved_flash=state_restore_bytes,
-                fault_snapshot_bytes=bytearray(state_bytes),
-                extra_fields=state_search_extra_fields,
-                fault_semantic_state=fault_semantic_state,
-                fault_uncorrectable_words=marked_addresses,
-                recovery_writes=recovery_writes,
-            )
-        finally:
-            globals().pop('_pending_boot_timing_context', None)
-            globals().pop('_pending_followup_snapshot_ctx', None)
-    finally:
-        if _rs_tracking_started:
             try:
-                _drain_active_read_set_tracker(
-                    cycle_label=(max(0, int(boot_cycles) - 1) if globals().get('boot_cycles', 1) else 0),
-                    commit=True,
+                p2_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
+                    cpu_ref,
+                    **_run_kwargs
                 )
             finally:
-                globals()['_ACTIVE_BOOT_READ_SET_SESSION'] = None
-                globals()['_ACTIVE_READ_SET_TRACKER'] = None
-    result = annotate_boot_span_result(
-        annotate_update_sequence_result(
-            _finalize_recovery_marker_precondition_result(result)
-        )
-    )
-    if _rs_tracking_started or capture_final_state:
-        _post_base, _post_size, _, _ = _replay_storage_geometry()
-        _post_raw = bytes(bytearray(to_py_bytes(_replay_storage_read_bytes(0, _post_size))))
-        _post_marks = tuple(
-            ('nvm', int(off)) for off in _snapshot_mram_uncorrectable_offsets()
-        )
-        _eff_unit = int(
-            getattr(backend.get('data'), 'ProgramUnitSize', 0)
-            or getattr(backend.get('data'), 'WordSize', 0)
-            or 4
-        )
-        if _rs_tracking_started:
-            _rs_segs = list(_rs_session.get('segments') or ()) if isinstance(_rs_session, dict) else []
-            _rs_all_ok, _read_spans, _written_spans, _rs_reason = _merge_read_set_segments(_rs_segs)
-            if _rs_all_ok:
-                _final_delta = compute_state_delta_from_bytes(
-                    state,
-                    {'nvm': _post_raw},
-                    post_uncorrectable_words=_post_marks,
-                    written_spans_by_region={'nvm': _written_spans},
-                    program_unit=_eff_unit,
-                    pre_bytes_by_region={'nvm': state_bytes},
+                if callable(_run_end_fn) and _state_boot_ctx is not None:
+                    _run_end_fn(_state_boot_ctx)
+                if trace_clock is not None:
+                    trace_clock.End()
+                disarm_vtor_watchpoint()
+                if capture_recovery_trace:
+                    if hasattr(target, 'WriteTraceEnabled'):
+                        target.WriteTraceEnabled = False
+                    target.EraseTraceEnabled = False
+                    if hasattr(target, 'OperationTraceFastMode'):
+                        target.OperationTraceFastMode = False
+                    if call_ctx_ranges_applied and hasattr(target, 'ClearCallContextRanges'):
+                        target.ClearCallContextRanges()
+            if (
+                snapshot_record is not None
+                and isinstance(snapshot_record.get('pre_snapshot_coverage'), dict)
+                and isinstance(p2_status, dict)
+                and isinstance(p2_status.get('recovery_coverage'), dict)
+            ):
+                _merge_cov_fn = globals().get('_merge_recovery_coverage_records')
+                if callable(_merge_cov_fn):
+                    p2_status['recovery_coverage'] = _merge_cov_fn(
+                        snapshot_record['pre_snapshot_coverage'],
+                        p2_status['recovery_coverage'],
+                    )
+            _state_breakdown = p2_status.setdefault('wall_time_breakdown', {})
+            _state_breakdown['snapshot_copy_s'] = round(snapshot_copy_s, 6)
+            _state_breakdown['boot_setup_s'] = round(
+                max(0.0, boot_started - setup_started), 6
+            )
+            if isinstance(_last_recovery_setup_detail, dict):
+                _state_breakdown['boot_setup_detail'] = dict(
+                    _last_recovery_setup_detail
                 )
-                _rs_obs = {
-                    'complete': True,
-                    'spans_by_region': {'nvm': _read_spans},
-                    'written_spans_by_region': {'nvm': _written_spans},
-                    'has_recovery_trace': bool(capture_recovery_trace),
-                    'final_state_delta': _final_delta,
-                    'per_cycle_read_spans': {
-                        str(seg.get('cycle')): list(seg.get('read_spans') or ())
-                        for seg in _rs_segs
-                    },
-                }
+            trace_export_started = _time.time()
+            if (capture_recovery_trace and backend['kind'] == 'fast' and not observe_trace
+                    and hasattr(target, 'DrainWriteTraceContexts') and chain_corpus is None
+                    and not _write_site_order_active()):
+                recovery_operations = _state_search_compact_native_trace(target, trace_clock)
+                recovery_trace_base, deferred_tracking_gate_reached = state, None
             else:
-                _rs_obs = {
-                    'complete': False,
-                    'incomplete_reason': 'incomplete_read_tracking:region=nvm:{}'.format(_rs_reason),
-                    'untracked_regions': [{'region': 'nvm', 'reason': _rs_reason}],
-                }
-            if capture_final_state:
-                _rs_obs['final_state'] = PersistentState.from_bytes(
-                    bytearray(_post_raw),
-                    name='nvm',
-                    base_address=_post_base,
-                    uncorrectable_words=_post_marks,
+                (
+                    recovery_operations,
+                    recovery_trace_base,
+                    deferred_tracking_gate_reached,
+                ) = _state_search_resolve_recovery_trace(
+                    state, capture_recovery_trace, recovery_start
                 )
-            result['_read_set_observation'] = _rs_obs
-        elif capture_final_state:
-            result['_read_set_observation'] = {
-                'final_state': PersistentState.from_bytes(
-                    bytearray(_post_raw),
-                    name='nvm',
-                    base_address=_post_base,
-                    uncorrectable_words=_post_marks,
-                ),
-            }
-    return result, recovery_operations, recovery_trace_base
+                timestamped_operations = _state_search_timestamp(
+                    recovery_operations, trace_clock
+                )
+                if timestamped_operations is not None:
+                    recovery_operations = timestamped_operations
+            if call_ctx_spans and not call_ctx_ranges_applied and recovery_operations:
+                recovery_operations = _state_search_strip_out_of_range_call_context(
+                    recovery_operations, call_ctx_spans
+                )
+            _corpus_enrich = globals().get('_chain_corpus_enrich_operations')
+            if callable(_corpus_enrich):
+                recovery_operations = _corpus_enrich(
+                    recovery_operations, state.region('nvm').base_address
+                )
+            _site_enrich = globals().get('_write_site_enrich_operations')
+            if callable(_site_enrich):
+                recovery_operations = _site_enrich(recovery_operations)
+            _trace_export_s = max(0.0, _time.time() - trace_export_started)
+            _state_breakdown['trace_export_s'] = round(_trace_export_s, 6)
+            if isinstance(_state_boot_ctx, dict):
+                _state_boot_ctx['trace_export_s'] = _trace_export_s
+            _state_breakdown['operation_trace_mode'] = operation_trace_mode
+            if deferred_tracking_gate_reached is not None:
+                _state_breakdown['deferred_tracking_gate_reached'] = bool(
+                    deferred_tracking_gate_reached
+                )
+            recovery_writes = get_total_writes()
+            boot_ms = int((_time.time() - boot_started) * 1000)
+
+            vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
+            _read_pc_fn = globals().get('_safe_read_pc')
+            pc_value = _read_pc_fn(cpu_ref, p2_status) if callable(_read_pc_fn) else as_int(cpu_ref.GetRegisterUnsafe(15))
+            boot_outcome, boot_slot, signals = evaluate_boot_outcome(
+                vtor_value,
+                pc_value,
+                fault_injected=True,
+                effective_criteria=eff_criteria,
+                p2_status=p2_status,
+            )
+            marked_addresses = _state_search_mark_addresses(state)
+            _attach_uncorrectable_read_signals(
+                signals,
+                boot_outcome,
+                p2_status=p2_status,
+                marked_at_fault=marked_addresses,
+                torn_word_mode=(torn_word if torn_word_explicit else mram_torn_word),
+            )
+            signals['phase1_ms'] = 0
+            signals['phase2_ms'] = boot_ms
+            signals['emulation_ms'] = boot_ms
+            signals['total_ms'] = int((_time.time() - started) * 1000)
+            signals['p2_iters'] = p2_status.get('iters')
+            signals['trace_replay_mode'] = 'computed_recovery_state'
+            signals['recovery_state_generation'] = int(generation)
+            recovery_tracking_gate = None
+            state_search_extra_fields = {'recovery_writes': recovery_writes}
+            if start_identity is not None:
+                state_search_extra_fields['recovery_boot_start_identity'] = start_identity
+                state_search_extra_fields['recovery_trace_base_identity'] = recovery_trace_base.identity_hex()
+            if recovery_tracking_start_address is not None:
+                state_search_extra_fields['recovery_tracking_start_address'] = fmt_u32(recovery_start)
+            if chain and chain[-1].get('pc'):
+                state_search_extra_fields['fault_pc'] = chain[-1]['pc']
+            if chain and chain[-1].get('call_context'):
+                state_search_extra_fields['fault_call_context'] = chain[-1]['call_context']
+            if recovery_tracking_start_address is not None and capture_recovery_trace:
+                recovery_tracking_gate = recovery_trace_size(
+                    recovery_operations, recovery_start, state.region('nvm').base_address, phase2_state_search
+                )
+                recovery_tracking_gate['reached'] = recovery_start == 0 or bool(deferred_tracking_gate_reached)
+            elif deferred_tracking_gate_reached is not None:
+                recovery_tracking_gate = {
+                    'address': fmt_u32(recovery_start),
+                    'reached': bool(deferred_tracking_gate_reached),
+                    'candidate_operations': len(recovery_operations),
+                }
+            if recovery_tracking_gate is not None:
+                signals['recovery_tracking_gate'] = dict(recovery_tracking_gate)
+                state_search_extra_fields['recovery_tracking_gate'] = (
+                    recovery_tracking_gate
+                )
+            merge_stop_status_signals(signals, 'phase2', p2_status)
+            fault_address = int(str(chain[-1]['address']), 0) if chain else 0
+            globals()['_pending_boot_timing_context'] = _state_boot_ctx
+            if isinstance(followup_snapshot_ctx, dict):
+                globals()['_pending_followup_snapshot_ctx'] = followup_snapshot_ctx
+            else:
+                globals().pop('_pending_followup_snapshot_ctx', None)
+            try:
+                result = _build_fault_result(
+                    int(chain[0]['operation_index']) if chain else 0,
+                    'rs',
+                    True,
+                    fault_address,
+                    recovery_writes,
+                    signals,
+                    boot_outcome=boot_outcome,
+                    boot_slot=boot_slot,
+                    eff_criteria=eff_criteria,
+                    p2_status=p2_status,
+                    followup_label='recovery_state_{}_followup'.format(generation),
+                    saved_flash=state_restore_bytes,
+                    fault_snapshot_bytes=bytearray(state_bytes),
+                    extra_fields=state_search_extra_fields,
+                    fault_semantic_state=fault_semantic_state,
+                    fault_uncorrectable_words=marked_addresses,
+                    recovery_writes=recovery_writes,
+                )
+            finally:
+                globals().pop('_pending_boot_timing_context', None)
+                globals().pop('_pending_followup_snapshot_ctx', None)
+        finally:
+            if _rs_tracking_started:
+                try:
+                    _drain_active_read_set_tracker(
+                        cycle_label=(max(0, int(boot_cycles) - 1) if globals().get('boot_cycles', 1) else 0),
+                        commit=True,
+                    )
+                finally:
+                    globals()['_ACTIVE_BOOT_READ_SET_SESSION'] = None
+                    globals()['_ACTIVE_READ_SET_TRACKER'] = None
+        result = annotate_boot_span_result(
+            annotate_update_sequence_result(
+                _finalize_recovery_marker_precondition_result(result)
+            )
+        )
+        if _rs_tracking_started or capture_final_state:
+            _post_base, _post_size, _, _ = _replay_storage_geometry()
+            _post_raw = bytes(bytearray(to_py_bytes(_replay_storage_read_bytes(0, _post_size))))
+            _post_marks = tuple(
+                ('nvm', int(off)) for off in _snapshot_mram_uncorrectable_offsets()
+            )
+            _eff_unit = int(
+                getattr(backend.get('data'), 'ProgramUnitSize', 0)
+                or getattr(backend.get('data'), 'WordSize', 0)
+                or 4
+            )
+            if _rs_tracking_started:
+                _rs_segs = list(_rs_session.get('segments') or ()) if isinstance(_rs_session, dict) else []
+                _rs_all_ok, _read_spans, _written_spans, _rs_reason = _merge_read_set_segments(_rs_segs)
+                if _rs_all_ok:
+                    _final_delta = compute_state_delta_from_bytes(
+                        state,
+                        {'nvm': _post_raw},
+                        post_uncorrectable_words=_post_marks,
+                        written_spans_by_region={'nvm': _written_spans},
+                        program_unit=_eff_unit,
+                        pre_bytes_by_region={'nvm': state_bytes},
+                    )
+                    _rs_obs = {
+                        'complete': True,
+                        'spans_by_region': {'nvm': _read_spans},
+                        'written_spans_by_region': {'nvm': _written_spans},
+                        'has_recovery_trace': bool(capture_recovery_trace),
+                        'final_state_delta': _final_delta,
+                        'per_cycle_read_spans': {
+                            str(seg.get('cycle')): list(seg.get('read_spans') or ())
+                            for seg in _rs_segs
+                        },
+                    }
+                else:
+                    _rs_obs = {
+                        'complete': False,
+                        'incomplete_reason': 'incomplete_read_tracking:region=nvm:{}'.format(_rs_reason),
+                        'untracked_regions': [{'region': 'nvm', 'reason': _rs_reason}],
+                    }
+                if capture_final_state:
+                    _rs_obs['final_state'] = PersistentState.from_bytes(
+                        bytearray(_post_raw),
+                        name='nvm',
+                        base_address=_post_base,
+                        uncorrectable_words=_post_marks,
+                    )
+                result['_read_set_observation'] = _rs_obs
+            elif capture_final_state:
+                result['_read_set_observation'] = {
+                    'final_state': PersistentState.from_bytes(
+                        bytearray(_post_raw),
+                        name='nvm',
+                        base_address=_post_base,
+                        uncorrectable_words=_post_marks,
+                    ),
+                }
+        return result, recovery_operations, recovery_trace_base
+    finally:
+        if _pb_started:
+            if callable(_pb_exc_fn) and _pb_exc_fn():
+                _disarm_fn = globals().get('disarm_fault')
+                if callable(_disarm_fn):
+                    try:
+                        _disarm_fn()
+                    except Exception:
+                        pass
+                try:
+                    monitor.Machine['sysbus.cpu'].IsHalted = False
+                except Exception:
+                    pass
+            if callable(_clear_pb_fn):
+                _clear_pb_fn()
 
 
 def _run_verified_snapshot_boot(
@@ -33364,11 +33387,26 @@ def _run_verified_snapshot_boot(
     record_rs=False,
     capture_final=False,
     begin_work_cb=None,
+    enforce_point_budget=False,
 ):
     """Run a snapshot-started boot with pristine cold-boot verification and clean fallback."""
     ordinal = snapshot_mgr.note_snapshot_boot()
     boot_fn = globals().get('_state_search_boot_state')
     recreate_fn = globals().get('_recreate_clean_cold_machine')
+
+    def _is_pb_timeout(res_dict):
+        if not isinstance(res_dict, dict):
+            return False
+        if res_dict.get('point_budget_exceeded') is True:
+            return True
+        sigs = res_dict.get('signals')
+        if isinstance(sigs, dict):
+            if sigs.get('point_budget_exceeded') is True:
+                return True
+            stop_reason = str(sigs.get('phase2_stop_reason') or '')
+            if stop_reason.startswith('wall_timeout(') and 'point_budget' in stop_reason:
+                return True
+        return False
 
     def _strip_extra_final_state(res_dict):
         if not capture_final and isinstance(res_dict, dict) and isinstance(res_dict.get('_read_set_observation'), dict):
@@ -33377,8 +33415,9 @@ def _run_verified_snapshot_boot(
             else:
                 res_dict['_read_set_observation'].pop('final_state', None)
 
-    def _run_cold_ref():
+    def _run_cold_ref(use_point_budget=False):
         t0 = _time.time()
+        extra_kw = {'enforce_point_budget': True} if use_point_budget else {}
         c_res, c_ops, c_base = boot_fn(
             state,
             chain,
@@ -33390,11 +33429,13 @@ def _run_verified_snapshot_boot(
             capture_final_state=True,
             snapshot_record=None,
             followup_snapshot_ctx=None,
+            **extra_kw
         )
         return c_res, c_ops, c_base, max(0.0, _time.time() - t0)
 
-    def _run_snap_boot(outer_verified):
+    def _run_snap_boot(outer_verified, use_point_budget=False):
         t0 = _time.time()
+        extra_kw = {'enforce_point_budget': True} if use_point_budget else {}
         s_res, s_ops, s_base = boot_fn(
             state,
             chain,
@@ -33410,6 +33451,7 @@ def _run_verified_snapshot_boot(
                 if base_fu_ctx is not None
                 else None
             ),
+            **extra_kw
         )
         return s_res, s_ops, s_base, max(0.0, _time.time() - t0)
 
@@ -33419,18 +33461,30 @@ def _run_verified_snapshot_boot(
         snap_res = snap_ops = snap_base = None
         _snap_boot_wall_s = 0.0
         if cold_first:
-            cold_res, cold_ops, cold_base, _cold_boot_wall_s = _run_cold_ref()
+            cold_res, cold_ops, cold_base, _cold_boot_wall_s = _run_cold_ref(
+                use_point_budget=enforce_point_budget
+            )
+            if _is_pb_timeout(cold_res):
+                _strip_extra_final_state(cold_res)
+                return cold_res, cold_ops, cold_base
             if callable(begin_work_cb):
                 begin_work_cb()
             try:
-                snap_res, snap_ops, snap_base, _snap_boot_wall_s = _run_snap_boot(True)
+                snap_res, snap_ops, snap_base, _snap_boot_wall_s = _run_snap_boot(
+                    True, use_point_budget=False
+                )
             except Exception as exc:
                 snap_exc = exc
         else:
             try:
-                snap_res, snap_ops, snap_base, _snap_boot_wall_s = _run_snap_boot(True)
+                snap_res, snap_ops, snap_base, _snap_boot_wall_s = _run_snap_boot(
+                    True, use_point_budget=enforce_point_budget
+                )
             except Exception as exc:
                 snap_exc = exc
+            if snap_exc is None and _is_pb_timeout(snap_res):
+                _strip_extra_final_state(snap_res)
+                return snap_res, snap_ops, snap_base
             if globals().get('_machine_loaded_from_snapshot', False) and callable(recreate_fn):
                 recreate_fn(
                     reason=(
@@ -33442,7 +33496,9 @@ def _run_verified_snapshot_boot(
                 )
             if callable(begin_work_cb):
                 begin_work_cb()
-            cold_res, cold_ops, cold_base, _cold_boot_wall_s = _run_cold_ref()
+            cold_res, cold_ops, cold_base, _cold_boot_wall_s = _run_cold_ref(
+                use_point_budget=False
+            )
 
         if snap_exc is not None:
             snapshot_mgr.note_load_failure(
@@ -33508,7 +33564,9 @@ def _run_verified_snapshot_boot(
         return snap_res, snap_ops, snap_base
 
     try:
-        snap_res, snap_ops, snap_base, _ = _run_snap_boot(False)
+        snap_res, snap_ops, snap_base, _ = _run_snap_boot(
+            False, use_point_budget=enforce_point_budget
+        )
         return snap_res, snap_ops, snap_base
     except Exception as snap_exc:
         snapshot_mgr.note_load_failure(
@@ -33528,6 +33586,7 @@ def _run_verified_snapshot_boot(
                 ordinal, snap_exc
             )
         )
+        fallback_kw = {'enforce_point_budget': True} if enforce_point_budget else {}
         return boot_fn(
             state,
             chain,
@@ -33539,6 +33598,7 @@ def _run_verified_snapshot_boot(
             capture_final_state=capture_final,
             snapshot_record=None,
             followup_snapshot_ctx=None,
+            **fallback_kw
         )
 
 
@@ -33563,6 +33623,9 @@ def _state_search_live_cross_check(
 ):
     if int(generation) < 2 or len(chain) < 2:
         return False
+    _clear_pb_cc = globals().get('_clear_point_budget')
+    if callable(_clear_pb_cc):
+        _clear_pb_cc()
     live_cuts = [
         (
             int(cut['operation_index']),
@@ -33824,6 +33887,9 @@ def _state_search_qualified_preflight(states, base, fill, deadline, budget, begi
     # Returns (observations, mechanism selection, failure). With recovery
     # coverage on, an automatic choice moves to the next mechanism when the
     # current one fails recording parity; a configured one fails at once.
+    _clear_pb_pf = globals().get('_clear_point_budget')
+    if callable(_clear_pb_pf):
+        _clear_pb_pf()
     cfg = globals().get('recovery_coverage_config') or {}
     coverage = bool(isinstance(cfg, dict) and cfg.get('enabled'))
     selection = None
@@ -34206,6 +34272,7 @@ def run_recovery_state_search():
                 record_rs=record_rs,
                 capture_final=False,
                 begin_work_cb=lambda: begin_work('boot'),
+                enforce_point_budget=True,
             )
         if snapshot_mgr.requested:
             snapshot_mgr.note_cold_boot()
@@ -34216,6 +34283,7 @@ def run_recovery_state_search():
             corpus_replay=corpus_replay_active,
             corpus_replay_needs_trace=corpus_needs_trace,
             record_read_set=record_rs,
+            enforce_point_budget=True,
         )
 
     def verify_read_set_reuse(state, chain, generation, donor_entry):
@@ -34956,7 +35024,7 @@ def run_recovery_state_search_worker():
             uncorrectable_words=marks,
         )
 
-    def _boot_with_optional_snapshot(state, chain, generation, observe_trace, corpus_replay, corpus_replay_needs_trace, record_rs, capture_final, allow_snapshot):
+    def _boot_with_optional_snapshot(state, chain, generation, observe_trace, corpus_replay, corpus_replay_needs_trace, record_rs, capture_final, allow_snapshot, allow_point_budget=True):
         if allow_snapshot and snapshot_mgr.requested:
             snap_code_ok = True
             if _ss_obs_spans and _ss_imm_sha is not None:
@@ -35007,6 +35075,7 @@ def run_recovery_state_search_worker():
                     record_rs=record_rs,
                     capture_final=capture_final,
                     begin_work_cb=None,
+                    enforce_point_budget=bool(allow_point_budget),
                 )
             snapshot_mgr.note_cold_boot()
         return _state_search_boot_state(
@@ -35018,6 +35087,7 @@ def run_recovery_state_search_worker():
             corpus_replay_needs_trace=corpus_replay_needs_trace,
             record_read_set=record_rs,
             capture_final_state=capture_final,
+            enforce_point_budget=bool(allow_point_budget),
         )
 
     def _apply_worker_coverage_mechanism(raw_mechanism):
@@ -35092,9 +35162,11 @@ def run_recovery_state_search_worker():
                 record_rs = bool(req.get('record_read_set', False))
                 capture_final = bool(req.get('capture_final_state', False))
                 allow_snapshot = bool(req.get('allow_snapshot_start', True))
+                allow_point_budget = bool(req.get('allow_point_budget', not capture_final))
                 res, ops, trace_base = _boot_with_optional_snapshot(
                     st, chain, generation, observe_trace, corpus_replay,
                     corpus_replay_needs_trace, record_rs, capture_final, allow_snapshot,
+                    allow_point_budget=allow_point_budget,
                 )
                 boots_executed += 1
                 raw_obs = res.pop('_read_set_observation', None)
