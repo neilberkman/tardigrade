@@ -900,6 +900,27 @@ def _multi_component_verdict(
     return "PASS"
 
 
+def _is_finding_bearing_fail_verdict(verdict: str) -> bool:
+    """True when a FAIL verdict already reports concrete issues rather than missing expected findings."""
+    text = str(verdict or "").strip()
+    upper = text.upper()
+    if not upper.startswith("FAIL"):
+        return False
+    return "EXPECTED TO FIND ISSUES BUT FOUND NONE" not in upper
+
+
+def _apply_auxiliary_inconclusive(
+    base_verdict: str,
+    inconclusive_reason: str,
+    fail_append_note: Optional[str] = None,
+) -> str:
+    """Downgrade PASS (or missing-findings FAIL) to INCONCLUSIVE, preserving finding-bearing FAIL."""
+    if _is_finding_bearing_fail_verdict(base_verdict):
+        note = (fail_append_note or inconclusive_reason).strip()
+        return "{}; {}".format(base_verdict.strip(), note)
+    return "INCONCLUSIVE \u2014 {}".format(inconclusive_reason)
+
+
 def _aggregate_auxiliary_verdict(
     base_verdict: str,
     profile: ProfileConfig,
@@ -911,84 +932,151 @@ def _aggregate_auxiliary_verdict(
     geometry_preflight: Optional[Dict[str, Any]],
 ) -> str:
     """Fold every enabled campaign and preflight into the top verdict."""
+    verdict = base_verdict
     if geometry_preflight and geometry_preflight.get("status") == "mismatch":
-        return "INCONCLUSIVE — geometry preflight mismatch: {}".format(
+        reason = "geometry preflight mismatch: {}".format(
             geometry_preflight.get("reason") or "compiled map differs from profile"
         )
+        verdict = _apply_auxiliary_inconclusive(verdict, reason)
+        if not _is_finding_bearing_fail_verdict(base_verdict):
+            return verdict
 
     auxiliary_findings = 0
     if state_fuzz_summary is not None:
+        sf_inconclusive: Optional[Tuple[str, str]] = None
         requested = int(state_fuzz_summary.get("iterations_requested", 0) or 0)
         completed = int(state_fuzz_summary.get("iterations_completed", 0) or 0)
         if requested <= 0:
-            return "INCONCLUSIVE — state-fuzz campaign planned no scenarios"
-        if completed != requested:
-            return "INCONCLUSIVE — state-fuzz completed {}/{} scenarios".format(
-                completed, requested
+            sf_inconclusive = (
+                "state-fuzz campaign planned no scenarios",
+                "state-fuzz campaign planned no scenarios",
             )
-        if int(state_fuzz_summary.get("infrastructure_errors", 0) or 0):
-            return "INCONCLUSIVE — state-fuzz produced infrastructure errors"
-        if int(state_fuzz_summary.get("timeouts", 0) or 0):
-            return "INCONCLUSIVE — state-fuzz produced timeouts"
-        for entry in state_fuzz_results or []:
-            outcome = str(entry.get("boot_outcome") or "unknown")
-            if entry.get("infrastructure_error"):
-                return "INCONCLUSIVE — state-fuzz produced an infrastructure error"
-            if entry.get("timeout"):
-                return "INCONCLUSIVE — state-fuzz produced a timeout"
-            if outcome in {"infra_error", "timeout", "unknown"}:
-                return "INCONCLUSIVE — state-fuzz produced {}".format(outcome)
-        reported_findings = int(state_fuzz_summary.get("findings", 0) or 0)
-        observed_findings = sum(
-            1 for entry in state_fuzz_results or [] if entry.get("finding")
-        )
-        if observed_findings != reported_findings:
-            return "INCONCLUSIVE — state-fuzz finding count is inconsistent"
-        auxiliary_findings += reported_findings
+        elif completed != requested:
+            msg = "state-fuzz completed {}/{} scenarios".format(completed, requested)
+            sf_inconclusive = (msg, msg)
+        elif int(state_fuzz_summary.get("infrastructure_errors", 0) or 0):
+            sf_inconclusive = (
+                "state-fuzz produced infrastructure errors",
+                "state-fuzz campaign incomplete",
+            )
+        elif int(state_fuzz_summary.get("timeouts", 0) or 0):
+            sf_inconclusive = (
+                "state-fuzz produced timeouts",
+                "state-fuzz campaign incomplete (timeouts)",
+            )
+        else:
+            for entry in state_fuzz_results or []:
+                outcome = str(entry.get("boot_outcome") or "unknown")
+                if entry.get("infrastructure_error"):
+                    sf_inconclusive = (
+                        "state-fuzz produced an infrastructure error",
+                        "state-fuzz campaign incomplete",
+                    )
+                    break
+                if entry.get("timeout"):
+                    sf_inconclusive = (
+                        "state-fuzz produced a timeout",
+                        "state-fuzz campaign incomplete (timeout)",
+                    )
+                    break
+                if outcome in {"infra_error", "timeout", "unknown"}:
+                    sf_inconclusive = (
+                        "state-fuzz produced {}".format(outcome),
+                        "state-fuzz campaign incomplete ({})".format(outcome),
+                    )
+                    break
+        if sf_inconclusive is not None:
+            verdict = _apply_auxiliary_inconclusive(
+                verdict, sf_inconclusive[0], sf_inconclusive[1]
+            )
+            if not _is_finding_bearing_fail_verdict(base_verdict):
+                return verdict
+        else:
+            reported_findings = int(state_fuzz_summary.get("findings", 0) or 0)
+            observed_findings = sum(
+                1 for entry in state_fuzz_results or [] if entry.get("finding")
+            )
+            if observed_findings != reported_findings:
+                verdict = _apply_auxiliary_inconclusive(
+                    verdict, "state-fuzz finding count is inconsistent"
+                )
+                if not _is_finding_bearing_fail_verdict(base_verdict):
+                    return verdict
+            else:
+                auxiliary_findings += reported_findings
 
     if fuzz_crash_summary is not None:
+        fc_inconclusive: Optional[Tuple[str, str]] = None
+        fc_fail: Optional[str] = None
         expected_results = int(fuzz_crash_summary.get("generated_profiles", 0) or 0)
         completed_results = int(fuzz_crash_summary.get("results", 0) or 0)
         if expected_results <= 0:
-            return "INCONCLUSIVE — fuzz-crash campaign generated no regressions"
-        if completed_results != expected_results:
-            return "INCONCLUSIVE — fuzz-crash completed {}/{} regressions".format(
+            fc_inconclusive = (
+                "fuzz-crash campaign generated no regressions",
+                "fuzz-crash campaign generated no regressions",
+            )
+        elif completed_results != expected_results:
+            msg = "fuzz-crash completed {}/{} regressions".format(
                 completed_results, expected_results
             )
-        for entry in fuzz_crash_results or []:
-            returncode = int(entry.get("returncode", -1))
-            if returncode != 0:
-                return "INCONCLUSIVE — fuzz-crash child exited with status {}".format(
-                    returncode
+            fc_inconclusive = (msg, msg)
+        else:
+            for entry in fuzz_crash_results or []:
+                returncode = int(entry.get("returncode", -1))
+                if returncode != 0:
+                    msg = "fuzz-crash child exited with status {}".format(returncode)
+                    fc_inconclusive = (msg, msg)
+                    break
+                child_verdict = str(entry.get("verdict") or "")
+                if not child_verdict:
+                    msg = "fuzz-crash regression produced no verdict"
+                    fc_inconclusive = (msg, msg)
+                    break
+                if not is_pass_verdict(child_verdict):
+                    fc_fail = "fuzz-crash regression failed: {}".format(child_verdict)
+                    break
+        if fc_fail is not None:
+            if _is_finding_bearing_fail_verdict(verdict):
+                verdict = "{}; {}".format(verdict.strip(), fc_fail)
+            else:
+                return "FAIL \u2014 {}".format(fc_fail)
+        elif fc_inconclusive is not None:
+            verdict = _apply_auxiliary_inconclusive(
+                verdict, fc_inconclusive[0], fc_inconclusive[1]
+            )
+            if not _is_finding_bearing_fail_verdict(base_verdict):
+                return verdict
+        else:
+            reported_security_findings = int(
+                fuzz_crash_summary.get("security_findings", 0) or 0
+            )
+            observed_security_findings = sum(
+                1 for entry in fuzz_crash_results or [] if entry.get("security_finding")
+            )
+            if observed_security_findings != reported_security_findings:
+                verdict = _apply_auxiliary_inconclusive(
+                    verdict, "fuzz-crash finding count is inconsistent"
                 )
-            child_verdict = str(entry.get("verdict") or "")
-            if not child_verdict:
-                return "INCONCLUSIVE — fuzz-crash regression produced no verdict"
-            if not is_pass_verdict(child_verdict):
-                return "FAIL — fuzz-crash regression failed: {}".format(
-                    child_verdict
-                )
-        reported_security_findings = int(
-            fuzz_crash_summary.get("security_findings", 0) or 0
-        )
-        observed_security_findings = sum(
-            1 for entry in fuzz_crash_results or [] if entry.get("security_finding")
-        )
-        if observed_security_findings != reported_security_findings:
-            return "INCONCLUSIVE — fuzz-crash finding count is inconsistent"
-        auxiliary_findings += reported_security_findings
+                if not _is_finding_bearing_fail_verdict(base_verdict):
+                    return verdict
+            else:
+                auxiliary_findings += reported_security_findings
 
     if auxiliary_findings:
         if (
             not is_exploratory_expectation(profile.expect)
             and not profile.expect.should_find_issues
         ):
-            return "FAIL — auxiliary campaigns found {} issues".format(
+            if _is_finding_bearing_fail_verdict(verdict):
+                return "{}; auxiliary campaigns found {} issues".format(
+                    verdict.strip(), auxiliary_findings
+                )
+            return "FAIL \u2014 auxiliary campaigns found {} issues".format(
                 auxiliary_findings
             )
-        if "expected to find issues but found none" in base_verdict:
+        if "expected to find issues but found none" in verdict:
             return "PASS"
-    return base_verdict
+    return verdict
 
 
 def _merge_calibration_expected_exec_hash(
@@ -4640,9 +4728,17 @@ def _main_single(
                         break
             if authorization_review_analysis is not None:
                 if authorization_review_analysis["verdict"] == "FAIL":
-                    mc_verdict = "FAIL — authorization review analysis found a mismatch"
+                    if _is_finding_bearing_fail_verdict(mc_verdict):
+                        mc_verdict = "{}; authorization review analysis found a mismatch".format(
+                            mc_verdict.strip()
+                        )
+                    else:
+                        mc_verdict = "FAIL \u2014 authorization review analysis found a mismatch"
                 elif authorization_review_analysis["verdict"] != "PASS":
-                    mc_verdict = "INCONCLUSIVE — authorization review evidence incomplete"
+                    mc_verdict = _apply_auxiliary_inconclusive(
+                        mc_verdict,
+                        "authorization review evidence incomplete",
+                    )
             ownership_plan = ownership_plan_for_report(
                 getattr(profile, "ownership_plan", None)
             )
@@ -6339,14 +6435,29 @@ def _main_single(
             )
             if terminal_error_summary is not None:
                 if terminal_error_summary.get("infrastructure_errors") or terminal_error_summary.get("unresolved_candidates"):
-                    verdict = "INCONCLUSIVE — terminal-error campaign infrastructure failure"
+                    verdict = _apply_auxiliary_inconclusive(
+                        verdict,
+                        "terminal-error campaign infrastructure failure",
+                        "terminal-error campaign incomplete",
+                    )
                 elif terminal_error_summary.get("findings"):
-                    verdict = "FAIL — terminal-error path escaped"
+                    if _is_finding_bearing_fail_verdict(verdict):
+                        verdict = "{}; terminal-error path escaped".format(verdict.strip())
+                    else:
+                        verdict = "FAIL \u2014 terminal-error path escaped"
             if authorization_review_analysis is not None:
                 if authorization_review_analysis["verdict"] == "FAIL":
-                    verdict = "FAIL — authorization review analysis found a mismatch"
+                    if _is_finding_bearing_fail_verdict(verdict):
+                        verdict = "{}; authorization review analysis found a mismatch".format(
+                            verdict.strip()
+                        )
+                    else:
+                        verdict = "FAIL \u2014 authorization review analysis found a mismatch"
                 elif authorization_review_analysis["verdict"] != "PASS":
-                    verdict = "INCONCLUSIVE — authorization review evidence incomplete"
+                    verdict = _apply_auxiliary_inconclusive(
+                        verdict,
+                        "authorization review evidence incomplete",
+                    )
             if chain_corpus_error:
                 verdict = "FAIL \u2014 chain corpus " + chain_corpus_error
             ownership_plan = ownership_plan_for_report(
