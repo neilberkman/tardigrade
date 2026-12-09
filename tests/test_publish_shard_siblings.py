@@ -482,3 +482,197 @@ def test_siblings_classifies_all_exclusion_reasons_and_without_flag_unchanged(
             "--siblings",
         ])
     assert excinfo.value.code == 2
+
+
+def _write_profile_with_output(
+    tmp_path: Path, corpus_path: Path, output_path: Path, *, shard_count: int = 3
+) -> Path:
+    profile_path = tmp_path / "profile_out.yaml"
+    profile_path.write_text(
+        textwrap.dedent(
+            f"""
+            schema_version: 1
+            name: siblings_output_test
+            description: test
+            platform: platforms/cortex_m4_flash_fast.repl
+            bootloader:
+              elf: examples/vulnerable_ota/firmware.elf
+              entry: 0x10000000
+            memory:
+              sram: {{ start: 0x20000000, end: 0x20020000 }}
+              write_granularity: 4
+              slots:
+                exec: {{ base: 0x10000000, size: 0x1000 }}
+                staging: {{ base: 0x10001000, size: 0x1000 }}
+            images:
+              staging: examples/vulnerable_ota/firmware.bin
+            success_criteria:
+              vtor_in_slot: exec
+            fault_sweep:
+              evaluation_mode: execute
+              phase2_fault:
+                enabled: true
+                state_search:
+                  enabled: true
+                  shard_count: {shard_count}
+                  corpus:
+                    path: {corpus_path}
+                    output_path: {output_path}
+                    replay_shard: 0
+            expect:
+              should_find_issues: false
+            """
+        ).lstrip(),
+        encoding="utf-8",
+    )
+    return profile_path
+
+
+def test_publish_shard_reports_output_before_new_in_output_and_siblings(
+    tmp_path: Path,
+) -> None:
+    """Item 224 AT1, AT2, AT3: output_before, new_in_output, and per-sibling breakdown."""
+    ledger_path = tmp_path / "ledger.yaml"
+    out_path = tmp_path / "out.yaml"
+    base, orig_key, orig_id = _base_with_one_entry()
+    write_corpus_atomic(ledger_path, base)
+    profile_path = _write_profile_with_output(
+        tmp_path, ledger_path, out_path, shard_count=3
+    )
+
+    key_x = _key("find_x", 1)
+    id_x = entry_id([key_x])
+    key_y = _key("find_y", 2)
+    id_y = entry_id([key_y])
+
+    d0 = _signed_delta(
+        base,
+        [_replay_row([orig_key], entry_id_value=orig_id)],
+        [_replay_record(orig_id, orig_key)],
+        shard_index=0,
+        shard_count=3,
+    )
+    d1 = _signed_delta(
+        base,
+        [_discovery_row([key_x], state_id="1" * 64)],
+        [],
+        shard_index=1,
+        shard_count=3,
+    )
+    d2 = _signed_delta(
+        base,
+        [_discovery_row([key_y], state_id="2" * 64)],
+        [],
+        shard_index=2,
+        shard_count=3,
+    )
+
+    p0 = tmp_path / "out.yaml.shard-0.delta.yaml"
+    p1 = tmp_path / "out.yaml.shard-1.delta.yaml"
+    p2 = tmp_path / "out.yaml.shard-2.delta.yaml"
+    write_delta_atomic(p0, d0)
+
+    # Step 1 (AT2): publish shard 0 into a fresh (absent) output.
+    s0_path = tmp_path / "s0.json"
+    assert cli.main([
+        "corpus", "publish-shard", str(p0),
+        "--siblings",
+        "--profile", str(profile_path),
+        "--summary", str(s0_path),
+    ]) == 0
+    s0 = json.loads(s0_path.read_text(encoding="utf-8"))
+    assert s0["output_before"] == []
+    assert s0["discoveries"] == []
+    assert s0["new_in_output"] == s0["discoveries"] == []
+
+    # Step 2: shard 1 finishes with discovery X and publishes with --siblings.
+    write_delta_atomic(p1, d1)
+    s1_path = tmp_path / "s1.json"
+    assert cli.main([
+        "corpus", "publish-shard", str(p1),
+        "--siblings",
+        "--profile", str(profile_path),
+        "--summary", str(s1_path),
+    ]) == 0
+    s1 = json.loads(s1_path.read_text(encoding="utf-8"))
+    assert s1["output_before"] == [orig_id]
+    assert s1["discoveries"] == [id_x]
+    assert s1["new_in_output"] == [id_x]
+
+    # Step 3 (AT1): shard 2 finishes with discovery Y and publishes with --siblings.
+    write_delta_atomic(p2, d2)
+    s2_path = tmp_path / "s2.json"
+    assert cli.main([
+        "corpus", "publish-shard", str(p2),
+        "--siblings",
+        "--profile", str(profile_path),
+        "--summary", str(s2_path),
+    ]) == 0
+    s2 = json.loads(s2_path.read_text(encoding="utf-8"))
+    assert s2["discoveries"] == sorted([id_x, id_y])
+    assert s2["output_before"] == sorted([orig_id, id_x])
+    assert id_x in s2["output_before"]
+    assert s2["new_in_output"] == [id_y]
+    by_shard = {item["shard_index"]: item for item in s2["siblings"]}
+    assert by_shard[0]["discoveries"] == []
+    assert by_shard[1]["discoveries"] == [id_x]
+    assert by_shard[1]["already_in_output"] == [id_x]
+    assert by_shard[1]["new_in_output"] == []
+    assert by_shard[2]["discoveries"] == [id_y]
+    assert by_shard[2]["already_in_output"] == []
+    assert by_shard[2]["new_in_output"] == [id_y]
+
+    # AT2 (single shard with discovery into fresh output): new_in_output == discoveries.
+    fresh_out = tmp_path / "fresh_out.yaml"
+    fresh_s = tmp_path / "fresh_s.json"
+    d_single = _signed_delta(
+        base,
+        [_replay_row([orig_key], entry_id_value=orig_id), _discovery_row([key_x], state_id="3" * 64)],
+        [_replay_record(orig_id, orig_key)],
+        shard_index=0,
+        shard_count=2,
+    )
+    p_single = tmp_path / "single.shard-0.delta.yaml"
+    write_delta_atomic(p_single, d_single)
+    assert cli.main([
+        "corpus", "publish-shard", str(p_single),
+        "--working", str(ledger_path),
+        "--output", str(fresh_out),
+        "--summary", str(fresh_s),
+    ]) == 0
+    fresh_summary = json.loads(fresh_s.read_text(encoding="utf-8"))
+    assert fresh_summary["output_before"] == []
+    assert fresh_summary["discoveries"] == [id_x]
+    assert fresh_summary["new_in_output"] == fresh_summary["discoveries"] == [id_x]
+    assert "siblings" not in fresh_summary
+
+    # AT3: publishing shard 2 alone (no siblings) into the output shard 1 wrote has new_in_output: [Y].
+    alone_dir = tmp_path / "alone"
+    alone_dir.mkdir()
+    out_after_s1 = alone_dir / "out_after_s1.yaml"
+    write_corpus_atomic(
+        out_after_s1,
+        {
+            "schema_version": 1,
+            "entries": [
+                base["entries"][0],
+                {"id": id_x, "keys": [key_x], "purposes": ["failure"]},
+            ],
+            "retired": [],
+        },
+    )
+    p2_alone = alone_dir / "out_after_s1.yaml.shard-2.delta.yaml"
+    write_delta_atomic(p2_alone, d2)
+    s2_alone_path = alone_dir / "s2_alone.json"
+    profile_alone = _write_profile_with_output(
+        alone_dir, ledger_path, out_after_s1, shard_count=3
+    )
+    assert cli.main([
+        "corpus", "publish-shard", str(p2_alone),
+        "--profile", str(profile_alone),
+        "--summary", str(s2_alone_path),
+    ]) == 0
+    s2_alone = json.loads(s2_alone_path.read_text(encoding="utf-8"))
+    assert s2_alone["output_before"] == sorted([orig_id, id_x])
+    assert s2_alone["new_in_output"] == [id_y]
+    assert "siblings" not in s2_alone

@@ -2182,18 +2182,42 @@ Python helpers during standalone reproducer export.
 
 Scripts can use `stimulus.cancel_pending(boot_index=None, reason="...")` to cancel only
 undelivered frames while retaining earlier events, boot observations, and
-`once()` keys. `stimulus.on_boot(callback)` invokes `callback(boot_index,
+`once()` keys. `stimulus.on_boot(callback, key=None)` invokes `callback(boot_index,
 previous_reset_kind)` once after each physical boot completes; restoring a
 snapshot of the same boot does not invoke it again. If a response predicate
 returns false, the API records `response_rejected` and cancels later frames for
 the same boot and idle symbol, allowing a refused sequence to terminate
 without leaving its FIFO blocked.
 
-`stimulus.on_reset(callback)` invokes `callback(boot_index, reset_kind)` at
+`stimulus.on_reset(callback, key=None)` invokes `callback(boot_index, reset_kind)` at
 reset entry for the retiring boot, including firmware-requested, unsolicited,
 and runtime-started between-cycle resets. It runs even while delivery is held,
 before the next boot's frames or `on_boot` callback. Snapshot restoration does
 not invoke it.
+
+Both `stimulus.on_boot(callback, key=None)` and `stimulus.on_reset(callback, key=None)`
+share the same registration, replacement, handle, and snapshot rules:
+
+- Without `key` (or `key=None`), each call appends a registration that runs in
+  registration order until the boot tree ends.
+- With a non-`None` `key`, registering under a key that is already registered
+  replaces that callback in place, keeping its original position in
+  registration order and invalidating the earlier handle.
+- Both methods return a `CallbackHandle` (with `.key` and `.remove()`); calling
+  `handle.remove()` unregisters that registration (returning `True` once and
+  `False` if already removed or replaced).
+- Snapshot save and restore keep keyed registrations; replacements made in a
+  discarded branch do not leak across restores.
+
+For example, a helper shared by a setup script and a `boot_cycle_hook` can
+register its reset handler under one `key` so repeated calls in the same boot
+tree replace the previous handler instead of accumulating duplicates:
+
+```python
+def register_request_reset_handler(stimulus, handler):
+    """Install or replace the request-queue reset handler for this boot tree."""
+    return stimulus.on_reset(handler, key="requests")
+```
 
 The configured firmware-reset symbol advances `stimulus.boot_index` even when
 the firmware requests a reset from inside `RunFor`, and sets

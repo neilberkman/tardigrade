@@ -481,6 +481,24 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Corpus CLI (`ids`, `publish-shard`) and keyed stimulus callback docs:**
+  - `tardigrade corpus ids --keys` now accepts inline YAML/JSON key lists in
+    addition to file paths and can be repeated to compute multiple chain IDs in
+    one call (emitting a JSON list in argument order under `--json` when more
+    than one `--keys` is given, while preserving a single JSON object for one
+    `--keys`); `tardigrade corpus ids` also accepts `--seed-chain` without
+    `--corpus` to inventory first-run seed chains while keeping missing
+    `--corpus` paths an error.
+  - `tardigrade corpus publish-shard` summaries now record output-relative
+    `output_before` and `new_in_output` (`discoveries` minus `output_before`),
+    plus per-sibling `siblings` entries (`path`, `shard_index`, `discoveries`,
+    `new_in_output`, `already_in_output`) when `--siblings` is passed, and
+    `docs/chain-corpus.md` documents the difference between base-relative
+    `discoveries` and `new_in_output`.
+  - Documented `stimulus.on_boot(callback, key=None)` and
+    `stimulus.on_reset(callback, key=None)` replacement, `CallbackHandle.remove()`,
+    and snapshot preservation semantics with a shared setup/hook helper example
+    in `docs/writing-profiles.md`.
 - **Ownership verdict explanation and cleaner reports:**
   - `docs/getting-started.md` now explains `— whole-device layout not assessed`,
     how `ownership_manifest_complete: true` asserts whole-device coverage, and

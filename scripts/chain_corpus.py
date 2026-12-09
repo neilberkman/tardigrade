@@ -2810,6 +2810,109 @@ def load_keys_file(path: Path | str) -> List[Dict[str, Any]]:
     ]
 
 
+def load_keys_spec(value: str | Path) -> List[Dict[str, Any]]:
+    """Load an ordered key list from inline YAML/JSON or a YAML/JSON file.
+
+    Hint fields are optional (matching ``load_keys_file``) and validated when
+    present. Invalid inline values and missing paths raise ``ChainCorpusError``
+    naming the argument.
+    """
+    text = str(value)
+    candidate = Path(text).expanduser()
+    is_file = False
+    is_dir = False
+    try:
+        is_file = candidate.is_file()
+        is_dir = candidate.is_dir()
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise ChainCorpusError(
+                "cannot inspect --keys {!r}: {}".format(text, exc)
+            ) from exc
+    if is_file:
+        return load_keys_file(candidate)
+    if is_dir:
+        raise ChainCorpusError(
+            "cannot read --keys {!r}: path is a directory".format(text)
+        )
+    try:
+        raw = _yaml_safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ChainCorpusError(
+            "cannot parse --keys {!r} as inline YAML/JSON and no such file exists: {}".format(
+                text, exc
+            )
+        ) from exc
+    if isinstance(raw, Mapping) and "keys" in raw:
+        raw = raw["keys"]
+    if not isinstance(raw, list) or not raw:
+        raise ChainCorpusError(
+            "--keys {!r} is neither an existing file nor a non-empty YAML/JSON "
+            "list of keys (or mapping with a 'keys' list)".format(text)
+        )
+    return [
+        _validate_key(
+            key,
+            "keys[{}]".format(index),
+            require_index_hint=False,
+        )
+        for index, key in enumerate(raw)
+    ]
+
+
+def seed_only_corpus(seeds: Sequence[Any]) -> Dict[str, Any]:
+    """Build an active corpus view from configured seed chains alone.
+
+    Matches the corpus an audit loads when ``corpus.path`` does not yet exist
+    and ``seed_chains`` are configured.
+    """
+    return _import_seeds(empty_corpus(), seeds)
+
+
+def annotate_publish_output_summary(
+    summary: Dict[str, Any],
+    *,
+    deltas: Sequence[Mapping[str, Any]],
+    delta_paths: Sequence[Path | str | None],
+    output_before: Sequence[str],
+    include_siblings: bool = False,
+) -> Dict[str, Any]:
+    """Attach output-relative discovery fields (and per-sibling breakdown) to a summary."""
+    output_before_sorted = sorted({str(eid) for eid in output_before if eid})
+    output_before_set = set(output_before_sorted)
+    discoveries = [str(eid) for eid in (summary.get("discoveries") or ())]
+    discoveries_set = set(discoveries)
+    summary["output_before"] = output_before_sorted
+    summary["new_in_output"] = sorted(discoveries_set - output_before_set)
+    if include_siblings:
+        sibling_entries: List[Dict[str, Any]] = []
+        for idx, delta in enumerate(deltas):
+            path_val = (
+                str(delta_paths[idx])
+                if idx < len(delta_paths) and delta_paths[idx] is not None
+                else ""
+            )
+            prov = delta.get("provenance") if isinstance(delta.get("provenance"), Mapping) else {}
+            shard_index = prov.get("shard_index")
+            expected_outcome = str(delta.get("expected_outcome") or "success")
+            delta_cand_ids = {
+                str(cand.get("id") or "")
+                for cand in discovery_candidates(delta.get("rows") or (), expected_outcome)
+                if cand.get("id")
+            }
+            delta_discoveries = sorted(delta_cand_ids & discoveries_set)
+            delta_discoveries_set = set(delta_discoveries)
+            sibling_entries.append({
+                "path": path_val,
+                "shard_index": shard_index,
+                "discoveries": delta_discoveries,
+                "new_in_output": sorted(delta_discoveries_set - output_before_set),
+                "already_in_output": sorted(delta_discoveries_set & output_before_set),
+            })
+        summary["siblings"] = sibling_entries
+    return summary
+
+
 def corpus_inventory(
     corpus: Mapping[str, Any],
     *,
