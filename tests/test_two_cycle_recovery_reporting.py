@@ -12,6 +12,13 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+try:
+    import pytest
+except ImportError:
+    pytest = None
+else:
+    pytestmark = pytest.mark.requires_toolchain
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:

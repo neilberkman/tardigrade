@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import shutil
 import subprocess
 import sys
-import hashlib
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.requires_toolchain
 
 pytest.importorskip("elftools")
 
@@ -27,7 +30,18 @@ from terminal_error_escape import (  # noqa: E402
 from render_results_html import render_terminal_error_panel  # noqa: E402
 
 
+def _require_cross_tools() -> None:
+    missing = [
+        tool
+        for tool in ("arm-none-eabi-as", "arm-none-eabi-ld")
+        if shutil.which(tool) is None
+    ]
+    if missing:
+        pytest.skip("{} not installed".format(", ".join(missing)))
+
+
 def _fixture_elf(tmp_path: Path) -> Path:
+    _require_cross_tools()
     source = tmp_path / "terminal.s"
     obj = tmp_path / "terminal.o"
     elf = tmp_path / "terminal.elf"
@@ -141,6 +155,7 @@ def test_declaration_validation_rejects_non_terminal_control() -> None:
 
 
 def _wide_tail_fixture_elf(tmp_path: Path) -> Path:
+    _require_cross_tools()
     source = tmp_path / "terminal_wide.s"
     obj = tmp_path / "terminal_wide.o"
     elf = tmp_path / "terminal_wide.elf"

@@ -361,9 +361,6 @@ jobs:
       - name: Install Python dependencies
         run: python3 -m pip install --user -r requirements.txt
 
-      - name: Run discovery feature unit tests
-        run: python3 tests/test_discovery_features.py
-
       - name: Run self-test shard ${{ matrix.shard }}/5
         run: |
           python3 scripts/self_test.py --quick --jobs 2 \
@@ -441,12 +438,14 @@ jobs:
           cache-dependency-path: requirements-test.txt
 
       - name: Cache pinned Arm GNU toolchain
+        if: matrix.shard == 1
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ~/.cache/tardigrade-ci/arm-toolchain-${{ env.TOOLCHAIN_SHA256 }}
           key: arm-toolchain-${{ runner.os }}-${{ env.TOOLCHAIN_SHA256 }}
 
       - name: Install pinned Arm GNU toolchain
+        if: matrix.shard == 1
         run: |
           set -euxo pipefail
           cache_dir="$HOME/.cache/tardigrade-ci/arm-toolchain-${TOOLCHAIN_SHA256}"

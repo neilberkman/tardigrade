@@ -9,6 +9,13 @@ import subprocess
 import unittest
 from pathlib import Path
 
+try:
+    import pytest
+except ImportError:
+    pytest = None
+else:
+    pytestmark = pytest.mark.requires_toolchain
+
 
 ROOT = Path(__file__).resolve().parents[1]
 ELF = ROOT / "examples" / "vulnerable_ota" / "firmware.elf"
