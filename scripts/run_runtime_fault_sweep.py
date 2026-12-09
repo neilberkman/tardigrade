@@ -15949,6 +15949,8 @@ def evaluate_boot_outcome(
                 pc = as_int(pc_value) & ~1
                 if slot_base + eff_vector_offset <= pc < slot_base + extent:
                     boot_outcome = 'previous_image'
+                    signals['image_policy_rejected'] = True
+                    signals['previous_image_allowed'] = False
                     reasons = [signals.get('failure_reason'), PREVIOUS_IMAGE_EXPLANATION]
                     signals['failure_reason'] = '. '.join(reason.rstrip('.') for reason in reasons if reason) + '.'
 

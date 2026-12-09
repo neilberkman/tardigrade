@@ -195,7 +195,7 @@ def _select(campaign, clause, name, expected):
                 criteria[key][measured[key]] += 1
             verdicts["finding" if result_has_issues(row, expected) else "observation"] += 1
             outcome, _ = _effective_boot_result(row)
-            if outcome != "previous_image" and is_resilient_rollback(row):
+            if is_resilient_rollback(row):
                 outcome = "resilient_rollback"
             outcomes[profile_label(outcome)] += 1
         if outside_scope:

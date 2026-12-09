@@ -26,6 +26,7 @@ from fault_classification import (
     finding_validation_disposition,
     instruction_skip_severity_model,
     is_resilient_rollback,
+    profile_allows_previous_image,
     result_has_initial_timeout,
     result_has_issues,
     result_is_brick,
@@ -2961,7 +2962,16 @@ def summarize_runtime_sweep(
         rci = getattr(profile.fault_sweep, "rc_injection_config", None)
         if rci is not None and rc_injection_severity_model is None:
             rc_injection_severity_model = getattr(rci, "severity_model", "security") or "security"
+    allow_prev_image = profile_allows_previous_image(profile) if profile is not None else None
     for r in injected:
+        if allow_prev_image is not None and r.get("previous_image_allowed") is None:
+            eff_out_check, _ = _effective_boot_result(r)
+            if str(eff_out_check or "").strip().lower() == "previous_image":
+                eff_sigs = _effective_boot_signals(r)
+                if isinstance(eff_sigs, dict) and eff_sigs.get("image_policy_rejected") is True:
+                    r["previous_image_allowed"] = False
+                else:
+                    r["previous_image_allowed"] = bool(allow_prev_image)
         if result_is_software_return_code_fault(r):
             if rc_injection_severity_model is not None:
                 r["rc_injection_severity_model"] = rc_injection_severity_model

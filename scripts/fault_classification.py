@@ -621,17 +621,50 @@ def result_is_invalidated_finding(result: Dict[str, Any]) -> bool:
     return disposition in _NON_REPORTABLE_VALIDATION_DISPOSITIONS
 
 
-def is_resilient_rollback(result: Dict[str, Any]) -> bool:
-    """Return True when the result represents a correct rollback after fault injection.
+def profile_allows_previous_image(profile: Any) -> Optional[bool]:
+    """Return whether *profile* permits rolling back to the previous image.
 
-    A resilient rollback is when:
-    - A fault was injected (fault_injected is True)
-    - The device booted successfully (raw/initial boot_outcome is "success")
-    - The final boot outcome is "previous_image" or the legacy
-      "wrong_image" outcome for an image mismatch after the initial success.
+    Returns ``None`` when *profile* is absent or has no ``success_criteria``.
+    Returns ``False`` when anti-rollback is enabled or an explicit image
+    allowlist/expected image excludes the declared previous image.
+    """
+    if profile is None:
+        return None
+    sec_policy = getattr(profile, "security_policy", None)
+    if sec_policy is not None and bool(getattr(sec_policy, "anti_rollback", False)):
+        return False
+    sc = getattr(profile, "success_criteria", None)
+    if sc is None:
+        return None
+    prev_name = str(getattr(sc, "previous_image", None) or "exec").strip()
+    allowed_images = getattr(sc, "allowed_images", None)
+    if allowed_images:
+        return prev_name in {str(img).strip() for img in allowed_images if str(img or "").strip()}
+    approved = getattr(sc, "approved_image_running", None)
+    approved_images = getattr(approved, "images", None) if approved is not None else None
+    if approved_images:
+        return prev_name in {str(img).strip() for img in approved_images if str(img or "").strip()}
+    expected_image = getattr(sc, "expected_image", None)
+    if expected_image:
+        return str(expected_image).strip() == prev_name
+    return True
 
-    This is correct bootloader behavior: the bootloader detected the corrupted
-    update and fell back to the known-good image.
+
+def is_resilient_rollback(
+    result: Dict[str, Any],
+    *,
+    allow_previous_image: Optional[bool] = None,
+) -> bool:
+    """Return True when the result represents a verified, allowed rollback.
+
+    A resilient rollback requires ALL of:
+    - A fault was injected (``fault_injected`` is True).
+    - The initial boot outcome was ``"success"``.
+    - The effective boot outcome is ``"previous_image"`` (never ``"wrong_image"``).
+    - Effective (or top-level) ``previous_image_evidence`` is ``"matched"``.
+    - ``anti_rollback_ok`` is not ``False``.
+    - The previous image is allowed by policy (via *allow_previous_image*,
+      row/signal ``previous_image_allowed``, and not ``image_policy_rejected``).
     """
     if not result.get("fault_injected", False):
         return False
@@ -641,7 +674,27 @@ def is_resilient_rollback(result: Dict[str, Any]) -> bool:
         return False
     eff_outcome, _ = _effective_boot_result(result)
     eff_outcome = str(eff_outcome or "unknown").strip().lower()
-    return eff_outcome in {"wrong_image", "previous_image"}
+    if eff_outcome != "previous_image":
+        return False
+    signals = _effective_boot_signals(result)
+    if not isinstance(signals, dict):
+        signals = {}
+    prev_evidence = signals.get("previous_image_evidence")
+    if prev_evidence is None:
+        prev_evidence = result.get("previous_image_evidence")
+    if str(prev_evidence or "").strip().lower() != "matched":
+        return False
+    if signals.get("anti_rollback_ok") is False:
+        return False
+    if allow_previous_image is not None:
+        return bool(allow_previous_image)
+    if isinstance(result.get("previous_image_allowed"), bool):
+        return result["previous_image_allowed"]
+    if isinstance(signals.get("previous_image_allowed"), bool):
+        return signals["previous_image_allowed"]
+    if signals.get("image_policy_rejected") is True:
+        return False
+    return False
 
 
 def result_recovered_after_failure(
@@ -1107,8 +1160,6 @@ def classify_failure_class(result: Dict[str, Any]) -> str:
             return "resilient_rollback"
         return "previous_image"
     if outcome == "wrong_image":
-        if is_resilient_rollback(result):
-            return "resilient_rollback"
         signals = _effective_boot_signals(result)
         top_signals = result.get("signals")
         if not isinstance(top_signals, dict):

@@ -5734,7 +5734,7 @@ contribute valid campaign evidence.
 | --- | --- |
 | `recoverable` | Boot reached the expected image/slot (`boot_outcome: success`; check `effective_outcome` for post-boot check failures) |
 | `previous_image` | Booted the intact previous image outside `success_criteria.allowed_images` |
-| `resilient_rollback` | Booted the previous image cleanly under an accepted rollback policy |
+| `resilient_rollback` | Fault-injected multi-boot point that booted `success` initially and settled on `previous_image` with a verified previous-image digest (`previous_image_evidence: matched`), no anti-rollback rejection, and the previous image allowed by profile policy (`wrong_image` never counts as a resilient rollback) |
 | `wrong_image` | Booted with wrong slot/image or content mismatch |
 | `silent_corruption` | `wrong_image` boot whose `image_hash_match` is `"unknown"` at the expected slot |
 | `memory_checks_unmet` | Booted valid firmware content, but required runtime `memory_checks` never held |
