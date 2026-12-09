@@ -5530,6 +5530,7 @@ summary.runtime_sweep.point_counts
   .trace_replay_cross_checks.failed     -- sampled comparisons that failed as infrastructure errors
   .calibration.program                  -- calibrated writes and their direct/represented coverage
   .calibration.erase                    -- calibrated erases and their direct/represented coverage
+summary.runtime_sweep.control           -- control-boot summary (mirrors effective_failed_checks and failed_checks_detail when control checks fail; omits both when control passes)
 summary.runtime_sweep.timing            -- per-phase timing breakdown
 summary.runtime_sweep.recovery_coverage -- aggregated recovery code coverage report (also mirrored at top-level recovery_coverage)
 recovery_coverage                       -- top-level recovery code coverage summary, per-function/per-line attribution, and uncovered basic blocks
@@ -5539,6 +5540,11 @@ runtime_sweep_results[]                 -- per-point detail
   .operation_kind                       -- "program" or "erase" (carried on every per-point structure with fault_at)
   .point_id                             -- point label used by the reports, such as "w[0]" or "e[0]"
   .boot_outcome                         -- success/previous_image/wrong_image/no_boot/...
+  .effective_outcome                    -- (string, always present on finalized rows) final per-row verdict outcome; "checks_failed" when boot_outcome is "success" but checks fail, otherwise the effective boot outcome
+  .effective_failed_checks              -- (list[{kind: string, name: string}], present when checks fail) failed invariant, semantic assertion, semantic observation, metadata delta, or memory checks; omitted when all checks pass
+  .failed_checks_detail                 -- (list[{check: string, finding_code: string | null, kind: string}], present when checks fail) deduplicated per-check failure records pairing check names with finding codes (or null); omitted when all checks pass
+  .closest_declared_image               -- (string, present when snapshot image comparison ran) declared image name closest to the fault snapshot, copied from fault_snapshot.closest_declared_image.name or signals.fault_snapshot_closest_image
+  .differing_bytes                      -- (integer, present when snapshot byte-difference count was recorded) byte count differing from closest_declared_image, copied from fault_snapshot.closest_declared_image.differing_bytes or signals.fault_snapshot_differing_bytes
   .fault_class                          -- recoverable/previous_image/wrong_image/unrecoverable
   .signals                              -- raw harness signals (VTOR, markers, etc.)
   .recovery_coverage                    -- (when recovery_coverage is enabled) per-boot executed probe PCs and recording overhead

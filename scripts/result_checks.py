@@ -249,6 +249,40 @@ def _followup_timeout_cycles(result: Dict[str, Any]) -> List[int]:
     return timed_out
 
 
+def _memory_check_name(item: Any, index: int) -> str:
+    if isinstance(item, dict):
+        for field in ("name", "symbol", "summary"):
+            value = item.get(field)
+            if value is not None and str(value).strip():
+                return str(value)
+        addr = item.get("address")
+        idx = item.get("index", index)
+        if addr is not None:
+            return "memory_check[{}] @ {}".format(idx, addr)
+        return "memory_check[{}]".format(idx)
+    return str(item or "memory_checks[{}]".format(index))
+
+
+def _failed_memory_check_items(result: Dict[str, Any]) -> List[Any]:
+    items = result.get("failed_memory_checks")
+    if isinstance(items, list) and items:
+        return items
+    signals = result.get("signals")
+    if isinstance(signals, dict):
+        sig_items = signals.get("failed_memory_checks")
+        if isinstance(sig_items, list) and sig_items:
+            return sig_items
+    success_checks = result.get("success_checks")
+    if isinstance(success_checks, dict):
+        mc_list = success_checks.get("memory_checks")
+        if isinstance(mc_list, list):
+            return [
+                entry for entry in mc_list
+                if isinstance(entry, dict) and entry.get("ok") is False
+            ]
+    return []
+
+
 def _failed_check_list(result: Dict[str, Any]) -> List[Dict[str, str]]:
     failed: List[Dict[str, str]] = []
     for field, kind in (
@@ -268,6 +302,8 @@ def _failed_check_list(result: Dict[str, Any]) -> List[Dict[str, str]]:
             else:
                 name = item
             failed.append({"kind": kind, "name": str(name or "{}[{}]".format(field, index))})
+    for index, item in enumerate(_failed_memory_check_items(result)):
+        failed.append({"kind": "memory_check", "name": _memory_check_name(item, index)})
     return failed
 
 
@@ -317,6 +353,22 @@ def _failed_checks_detail(result: Dict[str, Any]) -> List[Dict[str, Optional[str
                     "finding_code": code,
                     "kind": kind,
                 })
+    for index, item in enumerate(_failed_memory_check_items(result)):
+        check_name = _memory_check_name(item, index)
+        code = None
+        if isinstance(item, dict):
+            top_code = item.get("finding_code") or item.get("finding")
+            if top_code is not None:
+                code = str(top_code)
+        dedup_key = (check_name, code, "memory_check")
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        details_out.append({
+            "check": check_name,
+            "finding_code": code,
+            "kind": "memory_check",
+        })
     return details_out
 
 
