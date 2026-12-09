@@ -442,12 +442,14 @@ def test_parallel_corpus_replay_matches_serial_resolutions_reuse_and_corpus_byte
     ]
     base_corpus = {"schema_version": 1, "entries": list(entries), "retired": []}
 
-    # Deliberately skew boot delays so later entries finish BEFORE earlier entries!
-    def _skewed_delay(_wid, chain, gen, is_replay):
+    # Deliberately skew boot delays so worker 1 (running later entries, including
+    # the standalone 1-cut final [k0]) finishes BEFORE worker 0 (running entry 0's [k0]).
+    def _skewed_delay(wid, chain, gen, is_replay):
         if not is_replay:
             return 0.003
-        first_idx = int(chain[0]["operation_index"])
-        return 0.05 if first_idx == 0 else 0.008
+        if wid == 0 and int(chain[0]["operation_index"]) == 0:
+            return 0.06
+        return 0.005
 
     rows_1, _ = _run_corpus_search(
         num_workers=1, corpus_entries=entries, delay_fn=_skewed_delay, max_new_states=4
