@@ -503,6 +503,12 @@ phase-1 polling than the 1.0 s default.
   Caps wall-clock time per fault point inside batch runners so one pathologically
   slow or hung point records `wall_timeout` cleanly without blowing the entire
   batch budget or forcing recursive bisection across healthy neighbors.
+- **Peripheral compilation controls**: by default Tardigrade compiles only the
+  needed C# peripheral sources into one cached assembly per work directory. Set
+  `TARDIGRADE_DISABLE_PERIPHERAL_CACHE=1` to disable on-disk assembly caching,
+  or `TARDIGRADE_DISABLE_PERIPHERAL_BATCH_COMPILE=1` to fall back to per-file
+  `include` for bundled and extra peripherals (useful when A/B benchmarking
+  per-boot JIT behavior).
 - **Once-per-boot-tree setup (`fault_sweep.setup_once_per_machine: true`)**:
   Runs expensive `setup_script` initialization once per emulated machine boot
   tree instead of repeating on every warm reset.

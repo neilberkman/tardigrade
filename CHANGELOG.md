@@ -13,6 +13,12 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- Optional `tolerance_pct` (top-level or per-metric `{"value", "tolerance_pct"}`)
+  in `scripts/performance_budget.py` (`tardigrade perf check`) for percentage
+  tolerance gating on metrics such as
+  `audit.boot_time_breakdown.totals_s.pre_first_persistent_read_s`, and
+  `TARDIGRADE_DISABLE_PERIPHERAL_BATCH_COMPILE=1` in `scripts/renode_runner.py`
+  to opt out of batched C# peripheral compilation back to per-file `include`.
 - `known_findings` memory-check matchers (`exactly_failed_memory_checks`,
   `none_failed_memory_checks`, and `failed_memory_checks`) in
   `scripts/profile_loader.py` and `scripts/audit_report.py` to match unmet
@@ -970,6 +976,10 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Skipped redundant per-row `.read_fault_summary.json` sidecar `fsync` writes
+  in `scripts/run_runtime_fault_sweep.py` when read faults are inactive or
+  unchanged (while preserving per-row checkpoint read-fault summaries and the
+  end-of-batch sidecar write).
 - Initialized `entries_approximate: 0` in `RecoveryStateExplorer._replay_corpus()`
   (`scripts/recovery_search.py`) so approximate chain-corpus resolutions during
   both serial (`workers: 1`) and concurrent (`workers > 1`) replay no longer

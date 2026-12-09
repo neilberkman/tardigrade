@@ -68,6 +68,7 @@ _FILE_TRANSPORT_PAYLOADS = {
     "STATE_PROBE_CONFIG_B64": "STATE_PROBE_CONFIG_FILE",
 }
 PERIPHERAL_CACHE_DISABLE_ENV = "TARDIGRADE_DISABLE_PERIPHERAL_CACHE"
+PERIPHERAL_BATCH_COMPILE_DISABLE_ENV = "TARDIGRADE_DISABLE_PERIPHERAL_BATCH_COMPILE"
 PERIPHERAL_CACHE_DIRNAME = ".peripheral_cache"
 PERIPHERAL_COMPILE_ROBOT_VARS = frozenset((
     "PERIPHERAL_SOURCES",
@@ -84,6 +85,18 @@ def peripheral_cache_disabled(env: Optional[Dict[str, str]] = None) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def peripheral_batch_compile_disabled(env: Optional[Dict[str, str]] = None) -> bool:
+    """Return True when batched peripheral compilation is explicitly disabled.
+
+    When set, Tardigrade omits ``PERIPHERAL_SOURCES`` so the Robot suite uses
+    per-file ``include`` for bundled and extra peripherals instead of compiling
+    a single merged peripheral assembly.
+    """
+    source = env if env is not None else os.environ
+    raw = str(source.get(PERIPHERAL_BATCH_COMPILE_DISABLE_ENV, "")).strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 def attach_peripheral_compile_vars(
     robot_vars: List[str],
     profile: Any,
@@ -97,6 +110,9 @@ def attach_peripheral_compile_vars(
     ``PERIPHERAL_CACHE_DIR`` to its root work directory once and share the
     compiled assembly across calibration, sessions, workers, and batches.
     """
+    if peripheral_batch_compile_disabled(env):
+        return list(robot_vars)
+
     var_map: Dict[str, str] = {}
     for entry in robot_vars:
         key, sep, val = str(entry).partition(":")
