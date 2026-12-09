@@ -104,7 +104,7 @@ class ResilientRollbackTests(unittest.TestCase):
     """Verify that correct rollback after fault injection is not an issue."""
 
     def _resilient_rollback_result(self) -> dict:
-        """A fault during OTA update; bootloader rolled back to original image."""
+        """A fault during OTA update; bootloader rolled back to verified allowed previous image."""
         return {
             "fault_injected": True,
             "fault_at": 42,
@@ -112,8 +112,18 @@ class ResilientRollbackTests(unittest.TestCase):
             "boot_slot": "exec",
             "initial_boot_outcome": "success",
             "initial_boot_slot": "exec",
-            "final_boot_outcome": "wrong_image",
+            "final_boot_outcome": "previous_image",
             "final_boot_slot": "exec",
+            "previous_image_allowed": True,
+            "boot_cycles": [
+                {"cycle": 0, "boot_outcome": "success", "boot_slot": "exec", "signals": {}},
+                {
+                    "cycle": 1,
+                    "boot_outcome": "previous_image",
+                    "boot_slot": "exec",
+                    "signals": {"previous_image_evidence": "matched"},
+                },
+            ],
         }
 
     def test_is_resilient_rollback_positive(self) -> None:

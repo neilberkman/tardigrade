@@ -1258,6 +1258,31 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Non-timed-out faulted rows with `semantic_observation_failures` (such as an
+  absent semantic assertion path or out-of-range list index) now record the
+  `semantic_observation` issue reason and count in `issue_points` and
+  `security_aggregate` instead of passing silently while rows report
+  `effective_outcome: checks_failed`.
+- `expect.allow_control_only_issues: true` now requires concrete control
+  finding evidence (non-zero `control.issue_count`, failed checks, control
+  finding codes, or passing `semantic_assertions.control`) when
+  `control_outcome` is `success`, and runs the clean-verdict calibration
+  coverage gate before the control-only `PASS` branch.
+- `compute_verdict` now reports actual issue and brick counts on `PASS`
+  verdicts with findings under `expect.should_find_issues: true` and
+  `expect.mode: exploratory` instead of falling through to
+  `PASS — 0 bricks, N resilient rollbacks` or `PASS — 0 security bypass points`.
+- `compute_verdict` and `summarize_runtime_sweep` now enforce
+  `expect.required_issue_reasons` (exact `issue_reasons` key lookup) and
+  `expect.ignored_issue_fault_types` (recording `ignored_issue_points` and
+  reporting ignored points on `PASS`), serialize both into `report.expect`, and
+  document `allow_semantic_only_issues` and `brick_rate_min` as
+  `scripts/self_test.py`-only controls.
+- `is_resilient_rollback` now requires an effective `previous_image` outcome
+  with a matching previous-image digest (`previous_image_evidence: matched`),
+  no anti-rollback rejection, and the previous image allowed by policy —
+  `wrong_image` convergence and excluded `previous_image` rollbacks now remain
+  issue points.
 - Mid-slice `fault_sweep.stimulus_early_stop: immediate` halts now pause the
   active emulation slice instead of letting `emulation RunFor` fast-forward the
   remaining halted virtual time ahead of the host clock, eliminating the

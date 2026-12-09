@@ -586,3 +586,175 @@ def test_item428_ignored_issue_fault_types_enforced_in_summary_and_verdict(tmp_p
     )
     verdict_mixed = compute_verdict(summary_mixed, profile.expect)
     assert verdict_mixed.startswith("FAIL \u2014 found 1 issue points")
+
+
+# ---------------------------------------------------------------------------
+# Item 429: Resilient rollback requires verified, allowed previous_image
+# ---------------------------------------------------------------------------
+
+
+def _multiboot_cycle_row(
+    outcomes: list[str],
+    *,
+    previous_image_evidence: str | None = "matched",
+    previous_image_allowed: bool | None = None,
+    image_policy_rejected: bool = False,
+) -> dict:
+    cycles = []
+    for idx, outcome in enumerate(outcomes):
+        sigs: dict = {}
+        if idx > 0 and previous_image_evidence is not None:
+            sigs["previous_image_evidence"] = previous_image_evidence
+        if idx > 0 and image_policy_rejected:
+            sigs["image_policy_rejected"] = True
+        cycles.append(
+            {
+                "cycle": idx,
+                "boot_outcome": outcome,
+                "boot_slot": "exec",
+                "signals": sigs,
+            }
+        )
+    row = {
+        "is_control": False,
+        "fault_at": 5,
+        "fault_requested": 5,
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": outcomes[0],
+        "boot_slot": "exec",
+        "initial_boot_outcome": outcomes[0],
+        "initial_boot_slot": "exec",
+        "final_boot_outcome": outcomes[-1],
+        "final_boot_slot": "exec",
+        "boot_cycles": cycles,
+        "multi_boot_analysis": {
+            "status": "converged",
+            "initial_outcome": outcomes[0],
+            "final_outcome": outcomes[-1],
+            "final_slot": "exec",
+        },
+    }
+    if previous_image_allowed is not None:
+        row["previous_image_allowed"] = previous_image_allowed
+    return row
+
+
+def test_item429_wrong_image_convergence_is_issue_not_resilient_rollback() -> None:
+    row = _multiboot_cycle_row(
+        ["success", "wrong_image", "wrong_image"],
+        previous_image_evidence="different",
+        previous_image_allowed=True,
+    )
+    assert is_resilient_rollback(row) is False
+    assert "boot_outcome" in result_issue_reasons(row, "success")
+    assert result_has_issues(row, "success") is True
+    assert result_is_recovery(row, "success") is False
+    assert classify_failure_class(row) == "wrong_image"
+
+
+def test_item429_previous_image_allowed_with_matched_digest_is_resilient_rollback(tmp_path: Path) -> None:
+    profile = load_profile(
+        _write_profile(
+            tmp_path,
+            """
+            schema_version: 1
+            name: r69_item429_allowed
+            description: previous image allowed
+            platform: platforms/cortex_m4_flash_fast.repl
+            bootloader:
+              elf: examples/vulnerable_ota/firmware.elf
+              entry: 0x10000000
+            memory:
+              sram: { start: 0x20000000, end: 0x20020000 }
+              write_granularity: 4
+              slots:
+                exec: { base: 0x10000000, size: 0x1000 }
+                staging: { base: 0x10001000, size: 0x1000 }
+            images:
+              exec: examples/vulnerable_ota/firmware.bin
+              staging: examples/vulnerable_ota/firmware.bin
+            success_criteria:
+              vtor_in_slot: exec
+              image_hash: true
+              allowed_images: [exec, staging]
+            expect:
+              should_find_issues: false
+            """,
+        )
+    )
+    row = _multiboot_cycle_row(
+        ["success", "previous_image", "previous_image"],
+        previous_image_evidence="matched",
+    )
+    summary = summarize_runtime_sweep(
+        [_clean_control(), row],
+        total_writes=1,
+        expected_fault_points=1,
+        profile=profile,
+        calibration_coverage={"status": "slot_activity", "reason": "ok"},
+    )
+    assert is_resilient_rollback(row) is True
+    assert result_has_issues(row, "success") is False
+    assert classify_failure_class(row) == "resilient_rollback"
+    assert summary["resilient_rollbacks"] == 1
+    assert summary["issue_points"] == 0
+    assert compute_verdict(summary, profile.expect) == "PASS \u2014 0 bricks, 1 resilient rollbacks"
+
+
+def test_item429_previous_image_excluded_or_unmatched_is_issue_point(tmp_path: Path) -> None:
+    profile_excluded = load_profile(
+        _write_profile(
+            tmp_path,
+            """
+            schema_version: 1
+            name: r69_item429_excluded
+            description: previous image excluded
+            platform: platforms/cortex_m4_flash_fast.repl
+            bootloader:
+              elf: examples/vulnerable_ota/firmware.elf
+              entry: 0x10000000
+            memory:
+              sram: { start: 0x20000000, end: 0x20020000 }
+              write_granularity: 4
+              slots:
+                exec: { base: 0x10000000, size: 0x1000 }
+                staging: { base: 0x10001000, size: 0x1000 }
+            images:
+              exec: examples/vulnerable_ota/firmware.bin
+              staging: examples/vulnerable_ota/firmware.bin
+            success_criteria:
+              vtor_in_slot: exec
+              image_hash: true
+              expected_image: staging
+            expect:
+              should_find_issues: false
+            """,
+        )
+    )
+    row_excluded = _multiboot_cycle_row(
+        ["success", "previous_image", "previous_image"],
+        previous_image_evidence="matched",
+    )
+    summary = summarize_runtime_sweep(
+        [_clean_control(), row_excluded],
+        total_writes=1,
+        expected_fault_points=1,
+        profile=profile_excluded,
+        calibration_coverage={"status": "slot_activity", "reason": "ok"},
+    )
+    assert is_resilient_rollback(row_excluded) is False
+    assert "boot_outcome" in result_issue_reasons(row_excluded, "success")
+    assert classify_failure_class(row_excluded) == "previous_image"
+    assert summary["resilient_rollbacks"] == 0
+    assert summary["issue_points"] == 1
+    assert compute_verdict(summary, profile_excluded.expect).startswith("FAIL \u2014 ")
+
+    # Unmatched digest also cannot be a resilient rollback even when previous image is allowed.
+    row_unmatched = _multiboot_cycle_row(
+        ["success", "previous_image", "previous_image"],
+        previous_image_evidence="unavailable",
+        previous_image_allowed=True,
+    )
+    assert is_resilient_rollback(row_unmatched) is False
+    assert "boot_outcome" in result_issue_reasons(row_unmatched, "success")
