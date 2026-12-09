@@ -245,7 +245,7 @@ def test_audit_cli_rejects_trace_without_authorization_review(tmp_path, monkeypa
         "--output", str(output_path), "--trace", str(trace_path),
     ])
 
-    assert audit_bootloader.main() == audit_bootloader.EXIT_INFRA_FAILURE
+    assert audit_bootloader.main() == audit_bootloader.EXIT_USAGE_OR_PROFILE_ERROR
     assert "traces were provided but profile has no authorization_review block" in capsys.readouterr().err
     assert not output_path.exists()
 
@@ -255,7 +255,7 @@ def test_audit_cli_rejects_trace_without_authorization_review(tmp_path, monkeypa
     [
         ({}, "PASS", 0, "PASS — whole-device layout not assessed"),
         ({"review_digest": "f"}, "FAIL", 1, "FAIL \u2014 authorization review analysis found a mismatch"),
-        ({"include_signature": False}, "INCONCLUSIVE", 1, "INCONCLUSIVE \u2014 authorization review evidence incomplete"),
+        ({"include_signature": False}, "INCONCLUSIVE", 3, "INCONCLUSIVE \u2014 authorization review evidence incomplete"),
     ],
 )
 def test_audit_cli_propagates_authorization_verdict_to_exit_and_json(

@@ -12,6 +12,7 @@ import binascii
 from dataclasses import dataclass, replace
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1154,8 +1155,8 @@ def _reconstruct_state_via_renode(
         renode_config = work_dir / "renode.config"
         bundle_dir.mkdir(parents=True, exist_ok=True)
 
-        timeout_s = max(1, int(timeout))
-        robot_timeout_m = max(5, (timeout_s + 180 + 59) // 60)
+        timeout_s = max(0.001, float(timeout))
+        robot_timeout_m = max(5, int(math.ceil((timeout_s + 180.0) / 60.0)))
         robot_vars, base_vars_for_cleanup = build_debug_robot_vars(
             target,
             stop_at="recovery-reset",
@@ -6074,11 +6075,17 @@ def export_reproducer(
     renode_test: str = DEFAULT_RENODE_TEST,
     renode_version: str | None = None,
     allow_renode_version: str | bool | None = None,
-    timeout: int = 300,
+    timeout: float = 300.0,
     repo_root: Path = REPO_ROOT,
 ) -> Path:
-    if timeout is None or isinstance(timeout, bool) or int(timeout) <= 0:
-        raise ExportReproError("--timeout must be a positive integer")
+    if (
+        timeout is None
+        or isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(float(timeout))
+        or float(timeout) <= 0
+    ):
+        raise ExportReproError("--timeout must be a finite positive number")
     repo_root = Path(repo_root).resolve()
 
     target = resolve_export_target(
@@ -6471,10 +6478,22 @@ def _export_resolved_reproducer(
     return out_path
 
 
+class _DeprecatedReportAliasAction(argparse.Action):
+    def __call__(self, parser_obj, namespace, values, option_string=None):
+        if option_string in ("--input", "--sarif"):
+            print(
+                f"{parser_obj.prog}: warning: {option_string} is deprecated and will be removed "
+                "in a future release; use --report instead",
+                file=sys.stderr,
+            )
+        setattr(namespace, self.dest, values)
+
+
 def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prog,
         description="Export a failing audit point or state as a standalone reproducer bundle.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "positional",
@@ -6483,12 +6502,19 @@ def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--report",
-        "--input",
-        "--sarif",
         dest="report",
         type=Path,
         help="Audit JSON report, state-search checkpoint, or SARIF 2.1.0 report file.",
     )
+    deprecated_report = parser.add_argument(
+        "--input",
+        "--sarif",
+        dest="report",
+        type=Path,
+        action=_DeprecatedReportAliasAction,
+        help=argparse.SUPPRESS,
+    )
+    deprecated_report._tardigrade_deprecated_alias = "--report"  # type: ignore[attr-defined]
     parser.add_argument(
         "--point",
         help="Point or state selector within --report (e.g. '3,0', 'w[11]', '#1', or state identity).",
@@ -6544,8 +6570,8 @@ def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--timeout",
-        type=int,
-        default=300,
+        type=float,
+        default=300.0,
         help="Wall-clock timeout in seconds for state reconstruction (default: 300).",
     )
     parser.add_argument(

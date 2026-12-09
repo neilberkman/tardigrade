@@ -105,22 +105,84 @@ timeout in seconds, `<= 0` to disable), `--fault-start` / `--fault-end`,
 optional `--timeout` total audit wall-clock timeout in seconds (separate from
 `--point-budget-s`, which bounds each individual fault point). Run
 `tardigrade audit --help` to see all forwarded options with descriptions.
-`--repo-root` is supported across `audit`, `corpus merge`, `corpus publish-shard`,
-`debug`, `export-repro`, and `report --rejudge`; when omitted, every subcommand
-resolves relative user paths against the project root inferred from `--profile`
-(or the current working directory) and never writes user files under the
-installed package directory. Flag parsers set
+`--repo-root` is supported across `audit`, `check`, `corpus merge`,
+`corpus publish-shard`, `debug`, `export-repro`, `report --rejudge`, and
+`report --junit/--sarif/--html`. Paths on the command line are relative to the
+current directory. Paths inside the profile are relative to `--repo-root`, or
+to the project root inferred from `--profile`, and Tardigrade never writes user
+files under the installed package directory. Flag parsers set
 `allow_abbrev=False` so misspelled or abbreviated flags fail cleanly instead of
 matching unrelated options. `init --control` runs the same clean-control path on
-the generated starter profile and writes `<output>.control.json`.
+the generated starter profile and writes `<stem>.control.json` (for example,
+`--output audit/starter.yaml` writes `audit/starter.control.json`).
 
-`tardigrade report` renders HTML, JUnit XML, SARIF, or a compact
-`--markdown-summary` digest (using the report's structured `summary.verdict_status`,
-`summary.has_warnings`, and `summary.unclassified_findings` fields, with optional
-`--fail-on-error` to exit non-zero when any report failed), and
-automatically resolves a profile's `symbols_elf` (or `firmware_elf`) for symbol
-annotation. See [Performance and speed tuning](performance-tuning.md) for tuning
-wall-clock runtime across sweeps and recovery state searches.
+By default, `tardigrade audit` prints two concise summary lines on stdout after
+writing `--output`:
+
+```text
+Verdict: <verdict>
+Report: <path>
+```
+
+Pass `--summary-json` to print the structured summary JSON block to stdout
+instead, and pass `--debug` to include full Python tracebacks on `PROFILE ERROR`
+or `INFRASTRUCTURE FAILURE` exits. When `--timeout N` is set on
+`tardigrade audit` (accepting fractional seconds), Tardigrade forwards
+`--sweep-deadline-s` (clamping `--sweep-deadline-reserve-s` when needed) so the
+audit stops gracefully and writes its report, keeping a hard-kill backstop that
+exits `124` (`audit exceeded Ns; no report written`) without printing an
+interrupt banner if the child does not exit in time.
+
+`tardigrade report` supports four distinct output modes, each accepting either
+positional report paths or repeatable `--input` paths:
+
+- `--rejudge --profile FILE --output FILE`: re-evaluates one saved audit report
+  against `--profile` without booting Renode (also accepts `--repo-root`,
+  `--fail-on-unclassified-findings`, `--require-complete-state-search`,
+  `--allow-empty-corpus`, and `--require-expected-points`).
+- `--markdown-summary` (with optional `--output FILE` and `--fail-on-error`):
+  renders a Markdown summary table across one or more reports or directories.
+- `--junit FILE`, `--sarif FILE`, and/or `--html FILE` (forwarding to
+  `scripts/report_formats.py`, also accepting `--profile`, `--repo-root`,
+  `--elf`, and `--clause-map`): writes the requested machine-readable and HTML
+  report formats and automatically resolves `symbols_elf` / `firmware_elf`.
+- Default HTML mode (`--output FILE`, with optional `--clause-map`): renders an
+  HTML report identical to `--html FILE`. Passing `--output` with a `.xml`,
+  `.sarif`, or `.json` suffix is refused with exit status `2` and a hint to use
+  `--junit`, `--sarif`, `--html`, or `--rejudge --output`.
+
+Options ignored by the selected `tardigrade report` mode are refused with exit
+status `2`, and missing or malformed JSON inputs fail cleanly with exit status
+`2` and a single-line error message (no traceback). See
+[Performance and speed tuning](performance-tuning.md) for tuning wall-clock
+runtime across sweeps and recovery state searches.
+
+## Exit status
+
+Every `tardigrade` subcommand separates clean expectation failures from
+usage/profile refusals and infrastructure or incomplete-evidence errors:
+
+| Command and case | Exit | Notes / output |
+| --- | ---: | --- |
+| `tardigrade doctor` | `0` / `1` / `2` | `0` if local Renode + Python deps pass or Docker answers with no broken local Renode; `1` otherwise; `2` on usage error |
+| `tardigrade check` | `0` / `2` | `0` when all profiles pass; `2` with `PROFILE ERROR (...)` on stderr (writes no files) |
+| `tardigrade init` | `0` / `2` | `0` when profile is written; `2` on usage, bad input, or incomplete layout; with `--control`, returns the clean-control audit's exit status |
+| `tardigrade audit` — `PASS` verdict (or `FAIL` with `--no-assert-verdict`) | `0` | Report written; prints `Verdict:` and `Report:` (or JSON with `--summary-json`) |
+| `tardigrade audit` — expectation/assertion `FAIL` (complete campaign) | `1` | Report written |
+| `tardigrade audit` — usage error, missing profile file, `PROFILE ERROR`, or preflight refusal | `2` | Prints `PROFILE ERROR:` (or usage error); no report written |
+| `tardigrade audit` — runner/infrastructure error, `CLEAN CONTROL FAILED`, `ERROR`/`INCONCLUSIVE` verdict, or incomplete evidence (`campaign_complete: false` / missing results) | `3` | Prints `INFRASTRUCTURE FAILURE:` or `CLEAN CONTROL FAILED:`; writes error report when a runner fails after profile load |
+| `tardigrade audit --timeout N` hard-kill backstop | `124` | Prints `tardigrade audit: audit exceeded Ns; no report written` (graceful `--sweep-deadline-s` stops write a report and return the audit's own status) |
+| `tardigrade audit` interrupted by `SIGINT` / `SIGTERM` | `128 + sig` | `130` (`SIGINT`) or `143` (`SIGTERM`); prints `interrupted; stopped N Renode process(es)` |
+| `tardigrade report --rejudge` | `0` / `1` / `2` | `0` on `PASS`, `1` on non-`PASS` verdict, `2` on refusal or missing/malformed input |
+| `tardigrade report --markdown-summary` | `0` / `1` / `2` | `0` on success; `1` with `--fail-on-error` when any report failed/errored; `2` on usage or missing input |
+| `tardigrade report --junit` / `--sarif` / `--html` / `--output` | `0` / `2` | `0` on success; `2` on usage error, incompatible mode flag, bad `--output` suffix, or missing/malformed input |
+| `tardigrade merge-state-search` | `0` / `1` / `2` | `0` when merged without corpus policy failure; `1` on corpus policy failure; `2` on refusal or missing input |
+| `tardigrade corpus merge` / `publish-shard` / `supersede` | `0` / `1` / `2` | `0` published/validated; `1` on policy/provenance/write/`invalid_delta` refusal (writes refused `--summary` when requested, including missing/unreadable delta files on `merge` and `publish-shard`); `2` on usage or invalid CLI/profile arguments |
+| `tardigrade corpus ids` | `0` / `2` | `0` on success; `2` on usage or missing/invalid input |
+| `tardigrade demo`, `./demo` | `0` / `1` / `2` | `0` when both profiles match expectations; `1` when a smoke check fails; `2` on usage/setup/Renode error |
+| `tardigrade bisect` | `0` / `2` / `130` | `0` when a unique first-changed commit is found; `2` on usage, invalid input, or inconclusive result; `130` on interrupt |
+| `tardigrade debug`, `tardigrade export-repro` | `0` / `2` | `0` on success; `2` on usage, missing input, or runtime error |
+| `tardigrade perf analyze` / `check` / `record` | `0` / `1` / `2` | `0` on pass; `1` on budget violation; `2` on usage or malformed input (`record` returns the wrapped command's non-zero status) |
 
 Recovery state searches can replay and update a persistent chain corpus with
 `--corpus` (and `--corpus-output` to write updated corpora or shard deltas
@@ -136,7 +198,8 @@ command in a checkout remains available for Docker-only hosts.
 ## Open a failing point in GDB
 
 `tardigrade debug` (or `python3 scripts/debug_point.py` in a checkout) takes an
-audit report (`--report` / `--input` / `--sarif`), a state-search checkpoint
+audit report (`--report`; `--input` and `--sarif` remain as deprecated aliases
+that emit a warning), a state-search checkpoint
 (`*.checkpoint.json`), or a SARIF reproduction block (`--reproduction`) together
 with a `--point` or `--state` selector, rebuilds the exact persistent state in
 Renode (flash or MRAM bytes, uncorrectable or torn-word marks, and peripheral

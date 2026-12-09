@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import errno
 import json
 import math
@@ -21,6 +22,118 @@ RUNTIME = PACKAGE / "runtime" if (PACKAGE / "runtime").is_dir() else PACKAGE.par
 SUPPORTED_RENODE_VERSION = "1.17.1"
 SUPPORTED_ROBOT_VERSION = "6.1"
 RENODE_INSTALL_DOC = "docs/getting-started.md#install-renode"
+EXIT_TIMEOUT = 124
+
+
+def _format_timeout(value: float) -> str:
+    numeric = float(value)
+    return str(int(numeric)) if numeric.is_integer() else str(numeric)
+
+
+def _deprecated_alias_action(canonical: str):
+    class _DeprecatedOptionAction(argparse.Action):
+        def __call__(self, parser_obj, namespace, values, option_string=None):
+            if option_string:
+                print(
+                    f"{parser_obj.prog}: warning: {option_string} is deprecated and will be "
+                    f"removed in a future release; use {canonical} instead",
+                    file=sys.stderr,
+                )
+            setattr(namespace, self.dest, values)
+
+    return _DeprecatedOptionAction
+
+
+def _audit_path_options() -> set[str]:
+    scripts_dir = str(RUNTIME / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import audit_bootloader
+
+    return audit_bootloader.path_option_strings()
+
+
+def _resolve_forwarded_path_args(
+    args_list: list[str],
+    path_options: set[str],
+    base_dir: Path | None = None,
+) -> list[str]:
+    cwd = (base_dir or Path.cwd()).resolve()
+
+    def _resolve_one(raw: str) -> str:
+        if not raw:
+            return raw
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = cwd / candidate
+        return str(candidate.resolve())
+
+    resolved: list[str] = []
+    idx = 0
+    passthrough = False
+    while idx < len(args_list):
+        token = args_list[idx]
+        if passthrough:
+            resolved.append(token)
+            idx += 1
+            continue
+        if token == "--":
+            passthrough = True
+            resolved.append(token)
+            idx += 1
+            continue
+        if token in path_options and idx + 1 < len(args_list):
+            resolved.append(token)
+            resolved.append(_resolve_one(args_list[idx + 1]))
+            idx += 2
+            continue
+        if token.startswith("--") and "=" in token:
+            opt, raw_val = token.split("=", 1)
+            if opt in path_options and raw_val:
+                resolved.append(f"{opt}={_resolve_one(raw_val)}")
+                idx += 1
+                continue
+        resolved.append(token)
+        idx += 1
+    return resolved
+
+
+def _validate_audit_child_args(
+    audit_subparser: argparse.ArgumentParser,
+    child_args: list[str],
+) -> None:
+    scripts_dir = str(RUNTIME / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import audit_bootloader
+
+    ab_parser = audit_bootloader.build_arg_parser(prog="tardigrade audit")
+    ab_parser.error = audit_subparser.error  # type: ignore[method-assign]
+    ab_args, extra = ab_parser.parse_known_args(child_args)
+    if extra:
+        known_opts: set[str] = set()
+        for src_parser in (audit_subparser, ab_parser):
+            for action in src_parser._actions:
+                if action.help == argparse.SUPPRESS:
+                    continue
+                for opt in action.option_strings or ():
+                    if opt not in ("-h", "--help"):
+                        known_opts.add(opt)
+        suggestions: list[str] = []
+        known_sorted = sorted(known_opts)
+        for tok in extra:
+            if tok.startswith("-"):
+                flag = tok.split("=", 1)[0]
+                matches = difflib.get_close_matches(flag, known_sorted, n=1, cutoff=0.6)
+                if matches and matches[0] not in suggestions:
+                    suggestions.append(matches[0])
+        msg = f"unrecognized arguments: {' '.join(extra)}"
+        if len(suggestions) == 1:
+            msg += f" (did you mean {suggestions[0]}?)"
+        elif suggestions:
+            msg += f" (did you mean {', '.join(suggestions)}?)"
+        audit_subparser.error(msg)
+    audit_bootloader.validate_parsed_args(audit_subparser, ab_args)
 
 
 def _create_umask_temp_file(directory: Path, prefix: str, suffix: str) -> tuple[int, str]:
@@ -347,16 +460,16 @@ def run_audit(
     profile: Path,
     output: Path,
     renode_test: str,
-    timeout: int | None = None,
+    timeout: float | None = None,
     extra_args=(),
     repo_root: Path | None = None,
 ):
-    if timeout is not None and timeout <= 0:
+    if timeout is not None and (not math.isfinite(float(timeout)) or float(timeout) <= 0):
         raise ValueError("--timeout must be positive")
     resolved_profile = profile.expanduser().resolve()
     resolved_output = output.expanduser().resolve()
     runner = _resolve_runner_arg(renode_test)
-    extra_list = list(extra_args)
+    extra_list = _resolve_forwarded_path_args(list(extra_args), _audit_path_options())
     resolved_repo_root = repo_root.expanduser().resolve() if repo_root is not None else None
     has_repo_root_flag = any(
         t == "--repo-root" or t.startswith("--repo-root=") for t in extra_list
@@ -372,6 +485,32 @@ def run_audit(
     workdir = _audit_workdir(resolved_profile, repo_root=resolved_repo_root)
     if not has_repo_root_flag:
         extra_list.extend(["--repo-root", str(workdir)])
+    if timeout is not None:
+        has_deadline_flag = any(
+            t == "--sweep-deadline-s" or t.startswith("--sweep-deadline-s=")
+            for t in extra_list
+        )
+        has_deadline_env = bool(str(os.environ.get("OTA_SWEEP_DEADLINE_S", "") or "").strip())
+        if not has_deadline_flag and not has_deadline_env:
+            timeout_f = float(timeout)
+            has_reserve_flag = any(
+                t == "--sweep-deadline-reserve-s"
+                or t.startswith("--sweep-deadline-reserve-s=")
+                for t in extra_list
+            )
+            effective_reserve = 30.0
+            raw_env_reserve = str(os.environ.get("OTA_SWEEP_DEADLINE_RESERVE_S", "") or "").strip()
+            if raw_env_reserve:
+                try:
+                    effective_reserve = float(raw_env_reserve)
+                except ValueError:
+                    effective_reserve = 30.0
+            extra_list.extend(["--sweep-deadline-s", _format_timeout(timeout_f)])
+            if not has_reserve_flag and timeout_f <= effective_reserve:
+                clamped_reserve = round(timeout_f * 0.25, 3)
+                extra_list.extend(
+                    ["--sweep-deadline-reserve-s", _format_timeout(clamped_reserve)]
+                )
     command = [
         sys.executable,
         str(RUNTIME / "scripts/audit_bootloader.py"),
@@ -408,6 +547,11 @@ def run_audit(
             grace_sig = signal.SIGTERM
             if isinstance(exc, KeyboardInterrupt) and not received_signal:
                 grace_sig = signal.SIGINT
+            if isinstance(exc, subprocess.TimeoutExpired):
+                try:
+                    (pgid_registry_dir / ".timeout").write_text("timeout\n", encoding="utf-8")
+                except OSError:
+                    pass
             try:
                 os.killpg(process.pid, grace_sig)
             except (ProcessLookupError, PermissionError, OSError):
@@ -449,7 +593,13 @@ def run_audit(
                     )
                 sig = received_signal[0] if received_signal else signal.SIGINT
                 return 128 + int(sig)
-            raise ValueError(f"audit exceeded {timeout}s") from exc
+            timeout_str = _format_timeout(timeout) if timeout is not None else "?"
+            suffix = "; no report written" if not resolved_output.is_file() else ""
+            print(
+                f"tardigrade audit: audit exceeded {timeout_str}s{suffix}",
+                file=sys.stderr,
+            )
+            return EXIT_TIMEOUT
     finally:
         if installed_sigterm:
             try:
@@ -465,7 +615,7 @@ def main(argv=None):
         sys.path.insert(0, str(RUNTIME / "scripts"))
         import performance_budget as perf_mod
 
-        return perf_mod.main(raw_argv[1:])
+        return perf_mod.main(raw_argv[1:], prog="tardigrade perf")
 
     parser = argparse.ArgumentParser(prog="tardigrade", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -517,7 +667,7 @@ def main(argv=None):
     init.add_argument("--output", required=True, type=Path)
     init.add_argument("--control", action="store_true", help="boot the completed profile once")
     init.add_argument("--renode-test", default=runner)
-    init.add_argument("--timeout", type=int, default=300, help="control wall-clock budget in seconds")
+    init.add_argument("--timeout", type=float, default=300.0, help="control wall-clock budget in seconds (default: 300)")
     audit = commands.add_parser(
         "audit",
         help="run the profile-driven bootloader audit",
@@ -589,9 +739,12 @@ def main(argv=None):
     )
     audit.add_argument(
         "--timeout",
-        type=int,
+        type=float,
         default=None,
-        help="optional total audit wall-clock timeout in seconds (does not alter --point-budget-s)",
+        help=(
+            "optional total audit wall-clock timeout in seconds; forwards --sweep-deadline-s "
+            "for graceful report writing with a hard-kill backstop (does not alter --point-budget-s)"
+        ),
     )
     _orig_audit_format_help = audit.format_help
 
@@ -639,22 +792,22 @@ def main(argv=None):
 
     audit.format_help = _audit_format_help_with_forwarded  # type: ignore[method-assign]
     demo = commands.add_parser("demo", help="run the two-profile power-loss demo", allow_abbrev=False)
-    demo.add_argument("--renode-test", default=runner)
-    demo.add_argument("--timeout", type=int, default=600)
-    demo.add_argument("--workers", type=int, default=1)
-    demo.add_argument("--output-dir", type=Path, default=Path("results/demo"))
+    demo.add_argument("--renode-test", default=runner, help="renode-test executable (default: $RENODE_TEST or renode-test)")
+    demo.add_argument("--timeout", type=float, default=600.0, help="wall-clock timeout in seconds per demo profile (default: 600)")
+    demo.add_argument("--workers", type=int, default=1, help="parallel workers per demo profile (1 or 2; default: 1)")
+    demo.add_argument("--output-dir", type=Path, default=Path("results/demo"), help="report directory (default: results/demo)")
     bisect_parser = commands.add_parser("bisect", help="find a change in a repeated point verdict", allow_abbrev=False)
     from .verdict_bisect import add_arguments, run as run_bisect
     add_arguments(bisect_parser)
     report = commands.add_parser("report", help="render or rejudge saved audit JSON reports", allow_abbrev=False)
-    report.add_argument("paths", nargs="*", type=Path, help="report files or directories (with --markdown-summary or --rejudge)")
-    report.add_argument("--input", action="append", default=[])
-    report.add_argument("--output")
+    report.add_argument("paths", nargs="*", type=Path, help="report files or directories (accepted in every mode)")
+    report.add_argument("--input", action="append", default=[], help="input report JSON file (repeatable; accepted in every mode)")
+    report.add_argument("--output", help="output path (HTML in default mode, JSON with --rejudge, or Markdown with --markdown-summary)")
     report.add_argument("--junit", type=Path, metavar="FILE", help="write a JUnit XML report to FILE")
     report.add_argument("--sarif", type=Path, metavar="FILE", help="write a SARIF 2.1.0 report to FILE")
     report.add_argument("--html", type=Path, metavar="FILE", help="write an HTML report to FILE")
-    report.add_argument("--elf", type=Path, help="ELF with debug line information for relocated SARIF/JUnit reports")
-    report.add_argument("--clause-map", type=Path, help="replace the saved clause mapping")
+    report.add_argument("--elf", type=Path, help="ELF with debug line information (applies only with --junit, --sarif, or --html)")
+    report.add_argument("--clause-map", type=Path, help="replace the saved clause mapping (applies with --output or --junit/--sarif/--html)")
     report.add_argument(
         "--markdown-summary",
         action="store_true",
@@ -663,7 +816,7 @@ def main(argv=None):
     report.add_argument(
         "--fail-on-error",
         action="store_true",
-        help="with --markdown-summary, exit non-zero when any report failed",
+        help="with --markdown-summary only, exit non-zero when any report failed",
     )
     report.add_argument(
         "--rejudge",
@@ -673,12 +826,12 @@ def main(argv=None):
     report.add_argument(
         "--profile",
         type=Path,
-        help="profile YAML used with --rejudge",
+        help="profile YAML (applies with --rejudge or --junit/--sarif/--html)",
     )
     report.add_argument(
         "--repo-root",
         type=Path,
-        help="target checkout used by profile paths with --rejudge",
+        help="target checkout used by profile paths (applies with --rejudge or --junit/--sarif/--html)",
     )
     report.add_argument(
         "--fail-on-unclassified-findings",
@@ -740,8 +893,20 @@ def main(argv=None):
         action="store_true",
         help="publish despite profile replay completeness policy failures",
     )
-    corpus_merge.add_argument("--summary", "--report", dest="summary", type=Path,
-                              help="write the merge summary, including retired entries, as JSON")
+    corpus_merge.add_argument(
+        "--summary",
+        dest="summary",
+        type=Path,
+        help="write the merge summary, including retired entries, as JSON",
+    )
+    _cm_dep = corpus_merge.add_argument(
+        "--report",
+        dest="summary",
+        type=Path,
+        action=_deprecated_alias_action("--summary"),
+        help=argparse.SUPPRESS,
+    )
+    _cm_dep._tardigrade_deprecated_alias = "--summary"  # type: ignore[attr-defined]
     corpus_publish_shard = corpus_commands.add_parser(
         "publish-shard",
         help="validate and publish replay or exploration-only shard deltas",
@@ -785,11 +950,18 @@ def main(argv=None):
     )
     corpus_publish_shard.add_argument(
         "--summary",
-        "--report",
         dest="summary",
         type=Path,
         help="write the publication/validation summary as JSON",
     )
+    _cps_dep = corpus_publish_shard.add_argument(
+        "--report",
+        dest="summary",
+        type=Path,
+        action=_deprecated_alias_action("--summary"),
+        help=argparse.SUPPRESS,
+    )
+    _cps_dep._tardigrade_deprecated_alias = "--summary"  # type: ignore[attr-defined]
     corpus_supersede = corpus_commands.add_parser(
         "supersede", help="retire a protected keyed chain in favor of new keys", allow_abbrev=False
     )
@@ -803,7 +975,15 @@ def main(argv=None):
     corpus_supersede.add_argument("--reason", required=True)
     corpus_supersede.add_argument("--force", action="store_true")
     corpus_supersede.add_argument("--output", type=Path)
-    corpus_supersede.add_argument("--summary", "--report", dest="summary", type=Path)
+    corpus_supersede.add_argument("--summary", dest="summary", type=Path, help="write the supersession summary as JSON")
+    _cs_dep = corpus_supersede.add_argument(
+        "--report",
+        dest="summary",
+        type=Path,
+        action=_deprecated_alias_action("--summary"),
+        help=argparse.SUPPRESS,
+    )
+    _cs_dep._tardigrade_deprecated_alias = "--summary"  # type: ignore[attr-defined]
     corpus_ids = corpus_commands.add_parser(
         "ids",
         help="compute canonical chain IDs or inventory active corpus entries",
@@ -839,7 +1019,16 @@ def main(argv=None):
         help="emit structured JSON output",
     )
     debug = commands.add_parser("debug", help="open a failing point or state in a Renode GDB session", allow_abbrev=False)
-    debug.add_argument("--report", "--input", "--sarif", dest="report", type=Path)
+    debug.add_argument("--report", dest="report", type=Path, help="audit JSON or SARIF 2.1.0 report file")
+    _dbg_dep = debug.add_argument(
+        "--input",
+        "--sarif",
+        dest="report",
+        type=Path,
+        action=_deprecated_alias_action("--report"),
+        help=argparse.SUPPRESS,
+    )
+    _dbg_dep._tardigrade_deprecated_alias = "--report"  # type: ignore[attr-defined]
     debug.add_argument("--point")
     debug.add_argument("--state", help="state identity/prefix or chain corpus entry id")
     debug.add_argument("--reproduction")
@@ -849,7 +1038,7 @@ def main(argv=None):
     debug.add_argument("--port", type=int, default=3333)
     debug.add_argument("--gdb")
     debug.add_argument("--renode-test", default=runner)
-    debug.add_argument("--timeout", type=int, default=300)
+    debug.add_argument("--timeout", type=float, default=300.0, help="seconds to keep Renode running waiting for GDB to detach (default: 300)")
     debug.add_argument("--output", type=Path)
     debug.add_argument("--ex", dest="gdb_ex", action="append")
     debug.add_argument("--repo-root", type=Path, help="target checkout used by profile paths")
@@ -859,7 +1048,16 @@ def main(argv=None):
         allow_abbrev=False,
     )
     export_repro.add_argument("positional", nargs="*", help="<report> <point or state id> [output]")
-    export_repro.add_argument("--report", "--input", "--sarif", dest="report", type=Path)
+    export_repro.add_argument("--report", dest="report", type=Path, help="audit JSON, state-search checkpoint, or SARIF 2.1.0 report file")
+    _exp_dep = export_repro.add_argument(
+        "--input",
+        "--sarif",
+        dest="report",
+        type=Path,
+        action=_deprecated_alias_action("--report"),
+        help=argparse.SUPPRESS,
+    )
+    _exp_dep._tardigrade_deprecated_alias = "--report"  # type: ignore[attr-defined]
     export_repro.add_argument("--point")
     export_repro.add_argument("--state", help="state identity/prefix or chain corpus entry id")
     export_repro.add_argument("--reproduction")
@@ -876,15 +1074,39 @@ def main(argv=None):
         default=None,
         metavar="VERSION",
     )
-    export_repro.add_argument("--timeout", type=int, default=300)
+    export_repro.add_argument("--timeout", type=float, default=300.0, help="wall-clock timeout in seconds for state reconstruction (default: 300)")
     export_repro.add_argument("--repo-root", type=Path, help="target checkout used by profile paths")
     commands.add_parser(
         "perf",
         help="record campaign resources, analyze boot-time breakdowns, and check budgets",
+        allow_abbrev=False,
     )
+    subparsers_map = {
+        "doctor": doctor_cmd,
+        "check": check_cmd,
+        "init": init,
+        "audit": audit,
+        "demo": demo,
+        "bisect": bisect_parser,
+        "report": report,
+        "merge-state-search": merge,
+        "corpus": corpus,
+        "debug": debug,
+        "export-repro": export_repro,
+    }
+    corpus_subparsers_map = {
+        "merge": corpus_merge,
+        "publish-shard": corpus_publish_shard,
+        "supersede": corpus_supersede,
+        "ids": corpus_ids,
+    }
     args, unknown = parser.parse_known_args(argv)
     if unknown and args.command != "audit":
-        parser.error(f"unrecognized arguments: {' '.join(unknown)}")
+        if args.command == "corpus":
+            owner = corpus_subparsers_map.get(getattr(args, "corpus_command", None), corpus)
+        else:
+            owner = subparsers_map.get(args.command, parser)
+        owner.error(f"unrecognized arguments: {' '.join(unknown)}")
     if args.command == "doctor":
         return doctor(args)
     if args.command == "check":
@@ -927,6 +1149,8 @@ def main(argv=None):
                 print(f"OK {loaded.name}")
         return 2 if any_failed else 0
     if args.command == "export-repro":
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            export_repro.error("--timeout must be a finite positive number")
         sys.path.insert(0, str(RUNTIME / "scripts"))
         import export_repro as export_repro_mod
 
@@ -943,7 +1167,7 @@ def main(argv=None):
             "--renode-test",
             _resolve_runner_arg(args.renode_test),
             "--timeout",
-            str(args.timeout),
+            _format_timeout(args.timeout),
             "--repo-root",
             str(target_root),
         ]
@@ -971,6 +1195,8 @@ def main(argv=None):
             export_argv.append(str(extra_pos))
         return export_repro_mod.main(export_argv, prog="tardigrade export-repro")
     if args.command == "debug":
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            debug.error("--timeout must be a finite positive number")
         sys.path.insert(0, str(RUNTIME / "scripts"))
         import debug_point
 
@@ -983,7 +1209,7 @@ def main(argv=None):
             "--renode-test",
             _resolve_runner_arg(args.renode_test),
             "--timeout",
-            str(args.timeout),
+            _format_timeout(args.timeout),
             "--repo-root",
             str(target_root),
         ]
@@ -1007,18 +1233,33 @@ def main(argv=None):
             debug_argv.extend(["--ex", str(ex_cmd)])
         return debug_point.main(debug_argv, prog="tardigrade debug")
     if args.command == "report":
+        has_formats = bool(args.junit or args.sarif or args.html)
+        rejudge_only_flags = (
+            ("--fail-on-unclassified-findings", bool(args.fail_on_unclassified_findings)),
+            ("--require-complete-state-search", bool(args.require_complete_state_search)),
+            ("--allow-empty-corpus", bool(args.allow_empty_corpus)),
+            ("--require-expected-points", bool(args.require_expected_points)),
+        )
         if args.rejudge:
             if args.markdown_summary:
-                parser.error("--rejudge cannot be combined with --markdown-summary")
+                report.error("--rejudge cannot be combined with --markdown-summary")
+            if has_formats:
+                report.error("--rejudge cannot be combined with --junit, --sarif, or --html")
+            if args.elf is not None:
+                report.error("--elf applies only with --junit, --sarif, or --html (not --rejudge)")
+            if args.clause_map is not None:
+                report.error("--clause-map does not apply with --rejudge")
+            if args.fail_on_error:
+                report.error("--fail-on-error applies only with --markdown-summary (not --rejudge)")
             if args.profile is None:
-                parser.error("report --rejudge requires --profile")
+                report.error("report --rejudge requires --profile")
             if not args.output:
-                parser.error("report --rejudge requires --output")
+                report.error("report --rejudge requires --output")
             candidates = [Path(p) for p in (args.paths or ())] + [
                 Path(p) for p in (args.input or ())
             ]
             if len(candidates) != 1:
-                parser.error("report --rejudge requires exactly one input report path")
+                report.error("report --rejudge requires exactly one input report path")
             sys.path.insert(0, str(RUNTIME / "scripts"))
             from profile_loader import ProfileError
             from rejudge_report import rejudge_report_file
@@ -1040,12 +1281,23 @@ def main(argv=None):
                 )
                 _write_json_atomic(Path(args.output), rejudged)
             except (OSError, ValueError, ProfileError) as exc:
-                parser.exit(2, f"tardigrade report: {exc}\n")
+                report.exit(2, f"tardigrade report: {exc}\n")
             verdict = str(rejudged.get("verdict") or "")
             if verdict:
                 print(verdict)
             return 0 if verdict.strip().upper().startswith("PASS") else 1
         if args.markdown_summary:
+            if has_formats:
+                report.error("--markdown-summary cannot be combined with --junit, --sarif, or --html")
+            for opt_name, is_set in (
+                ("--profile", args.profile is not None),
+                ("--repo-root", args.repo_root is not None),
+                ("--elf", args.elf is not None),
+                ("--clause-map", args.clause_map is not None),
+                *rejudge_only_flags,
+            ):
+                if is_set:
+                    report.error(f"{opt_name} does not apply with --markdown-summary")
             sys.path.insert(0, str(RUNTIME / "scripts"))
             from markdown_summary import main as markdown_summary_main
 
@@ -1056,49 +1308,86 @@ def main(argv=None):
                 md_argv.extend(["--output", str(args.output)])
             if args.fail_on_error:
                 md_argv.append("--fail-on-error")
-            return markdown_summary_main(md_argv)
-        if args.junit or args.sarif or args.html:
+            return markdown_summary_main(md_argv, prog="tardigrade report")
+        if has_formats:
             if args.output:
-                parser.error("--output cannot be combined with --junit/--sarif/--html; use --html FILE")
+                report.error("--output cannot be combined with --junit/--sarif/--html; use --html FILE")
+            for opt_name, is_set in (
+                ("--fail-on-error", bool(args.fail_on_error)),
+                *rejudge_only_flags,
+            ):
+                if is_set:
+                    report.error(f"{opt_name} does not apply with --junit, --sarif, or --html")
             inputs = [str(p) for p in (args.input or ())] + [
                 str(p) for p in (args.paths or ())
             ]
             if not inputs:
-                parser.error("report requires --input (or positional report path) with --junit/--sarif/--html")
-            command = [sys.executable, str(RUNTIME / "scripts/report_formats.py")]
+                report.error("report requires --input (or positional report path) with --junit/--sarif/--html")
+            sys.path.insert(0, str(RUNTIME / "scripts"))
+            import report_formats as report_formats_mod
+
+            rf_argv: list[str] = []
             for item in inputs:
-                command.extend(["--input", item])
+                rf_argv.extend(["--input", item])
             if args.profile is not None:
-                command.extend(["--profile", str(args.profile.expanduser().resolve())])
+                rf_argv.extend(["--profile", str(args.profile.expanduser().resolve())])
             if args.elf is not None:
-                command.extend(["--elf", str(args.elf.expanduser().resolve())])
+                rf_argv.extend(["--elf", str(args.elf.expanduser().resolve())])
+            if args.clause_map is not None:
+                rf_argv.extend(["--clause-map", str(args.clause_map.expanduser().resolve())])
             target_root = _project_root(args.profile, repo_root=args.repo_root)
-            command.extend(["--repo-root", str(target_root)])
+            rf_argv.extend(["--repo-root", str(target_root)])
             if args.junit is not None:
-                command.extend(["--junit", str(args.junit)])
+                rf_argv.extend(["--junit", str(args.junit)])
             if args.sarif is not None:
-                command.extend(["--sarif", str(args.sarif)])
+                rf_argv.extend(["--sarif", str(args.sarif)])
             if args.html is not None:
-                command.extend(["--html", str(args.html)])
-            return subprocess.call(command)
-        if not args.input:
-            parser.error("report requires --input (or use --markdown-summary)")
+                rf_argv.extend(["--html", str(args.html)])
+            return report_formats_mod.main(rf_argv, prog="tardigrade report")
+        for opt_name, is_set in (
+            ("--profile", args.profile is not None),
+            ("--repo-root", args.repo_root is not None),
+            ("--elf", args.elf is not None),
+            ("--fail-on-error", bool(args.fail_on_error)),
+            *rejudge_only_flags,
+        ):
+            if is_set:
+                report.error(f"{opt_name} does not apply with HTML --output mode")
+        inputs = [str(p) for p in (args.paths or ())] + [
+            str(p) for p in (args.input or ())
+        ]
+        if not inputs:
+            report.error("report requires --input or positional report path(s) (or use --markdown-summary)")
         if not args.output:
-            parser.error("report requires --output when rendering HTML")
-        command = [sys.executable, str(RUNTIME / "scripts/render_results_html.py")]
+            report.error("report requires --output when rendering HTML")
+        output_suffix = Path(args.output).suffix.lower()
+        if output_suffix in {".xml", ".sarif", ".json"}:
+            report.error(
+                f"--output {args.output} writes HTML only and cannot target a {output_suffix} file; "
+                "use --junit FILE, --sarif FILE, --html FILE, or --rejudge --output FILE"
+            )
+        sys.path.insert(0, str(RUNTIME / "scripts"))
+        import render_results_html as render_html_mod
+
+        html_argv: list[str] = []
         if args.clause_map:
-            command.extend(["--clause-map", str(args.clause_map.expanduser().resolve())])
-        for item in args.input:
-            command.extend(["--input", item])
-        return subprocess.call([*command, "--output", args.output])
+            html_argv.extend(["--clause-map", str(args.clause_map.expanduser().resolve())])
+        for item in inputs:
+            html_argv.extend(["--input", item])
+        html_argv.extend(["--output", args.output])
+        return render_html_mod.main(html_argv, prog="tardigrade report")
     if args.command == "demo":
+        if args.workers not in (1, 2):
+            demo.error("--workers must be 1 or 2")
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            demo.error("--timeout must be a finite positive number")
         return subprocess.call([
             sys.executable,
             str(RUNTIME / "scripts/run_demo.py"),
             "--renode-test",
             _resolve_runner_arg(args.renode_test),
             "--timeout",
-            str(args.timeout),
+            _format_timeout(args.timeout),
             "--workers",
             str(args.workers),
             "--output-dir",
@@ -1670,7 +1959,7 @@ def main(argv=None):
                     ))
                 return 0
         if args.command == "init":
-            if args.timeout is not None and args.timeout <= 0:
+            if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
                 raise ValueError("--timeout must be positive")
             sys.path.insert(0, str(RUNTIME / "scripts"))
             from .starter import generate
@@ -1683,6 +1972,8 @@ def main(argv=None):
                 args.renode_test,
                 args.timeout,
             )
+        if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
+            audit.error("--timeout must be a finite positive number")
         if args.clause_map:
             unknown.extend(["--clause-map", str(args.clause_map.expanduser().resolve())])
         if args.resume_state_search:
@@ -1715,16 +2006,33 @@ def main(argv=None):
             unknown.append("--require-expected-points")
         if args.assert_expected_points:
             unknown.append("--assert-expected-points")
+        resolved_unknown = _resolve_forwarded_path_args(unknown, _audit_path_options())
+        validation_argv = [
+            "--profile",
+            str(args.profile.expanduser().resolve()),
+            "--output",
+            str(args.output.expanduser().resolve()),
+            "--renode-test",
+            _resolve_runner_arg(args.renode_test),
+            *resolved_unknown,
+        ]
+        if args.repo_root is not None:
+            validation_argv.extend(["--repo-root", str(args.repo_root.expanduser().resolve())])
+        _validate_audit_child_args(audit, validation_argv)
         return run_audit(
             args.profile,
             args.output,
             args.renode_test,
             args.timeout,
-            unknown,
+            resolved_unknown,
             repo_root=args.repo_root,
         )
     except (OSError, ValueError) as exc:
-        parser.exit(2, f"tardigrade {args.command}: {exc}\n")
+        if args.command == "corpus" and getattr(args, "corpus_command", None):
+            prefix = f"tardigrade corpus {args.corpus_command}"
+        else:
+            prefix = f"tardigrade {args.command}"
+        parser.exit(2, f"{prefix}: {exc}\n")
 
 
 if __name__ == "__main__":

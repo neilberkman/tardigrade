@@ -224,7 +224,7 @@ def _run_audit_expect_preflight_exit2(
     )
     rc = audit_bootloader._main_single()
     captured = capsys.readouterr()
-    assert rc == audit_bootloader.EXIT_INFRA_FAILURE
+    assert rc == audit_bootloader.EXIT_USAGE_OR_PROFILE_ERROR
     assert not ensure_called, "Preflight failed to stop before ensure_tool/Renode"
     return captured.err
 

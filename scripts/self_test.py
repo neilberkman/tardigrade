@@ -891,8 +891,28 @@ def _evaluate_one_profile(
     )
 
 
+def _parse_workers_option(value: str) -> str:
+    raw = str(value).strip().lower()
+    if raw in ("auto", "profile"):
+        return raw
+    try:
+        parsed = int(raw, 10)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "--workers must be an integer between 1 and 64, or 'auto'/'profile'"
+        ) from exc
+    if parsed < 1 or parsed > 64:
+        raise argparse.ArgumentTypeError(
+            "--workers must be between 1 and 64, or 'auto'/'profile'"
+        )
+    return str(parsed)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Self-test for audit_bootloader.py")
+    parser = argparse.ArgumentParser(
+        description="Self-test for audit_bootloader.py",
+        allow_abbrev=False,
+    )
     parser.add_argument(
         "--quick", action="store_true",
         help="Pass --quick to each audit run.",
@@ -901,7 +921,11 @@ def main() -> int:
         "--profile", action="append", default=[],
         help="Test specific profile(s) instead of all.",
     )
-    parser.add_argument("--renode-test", default=os.environ.get("RENODE_TEST", "renode-test"))
+    parser.add_argument(
+        "--renode-test",
+        default=os.environ.get("RENODE_TEST", "renode-test"),
+        help="renode-test executable path or docker://IMAGE (default: $RENODE_TEST or renode-test).",
+    )
     parser.add_argument(
         "--renode-remote-server-dir", default=os.environ.get("RENODE_REMOTE_SERVER_DIR"),
         help="Path to Renode remote server directory.",
@@ -911,8 +935,10 @@ def main() -> int:
         help="Pass --fault-step to audit runs.",
     )
     parser.add_argument(
-        "--workers", type=int, default=None,
-        help="Pass --workers to each audit run.",
+        "--workers",
+        type=_parse_workers_option,
+        default=None,
+        help="Pass --workers (1-64, 'auto', or 'profile') to each audit run.",
     )
     parser.add_argument(
         "--jobs", type=int, default=1,

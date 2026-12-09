@@ -165,7 +165,7 @@ def test_item305_runner_failure_before_first_record_writes_all_reports(tmp_path:
         capture_output=True,
         text=True,
     )
-    assert proc.returncode == 2
+    assert proc.returncode == 3
     assert out_json.is_file(), f"expected error JSON report; stderr:\n{proc.stderr}"
     assert out_junit.is_file(), "expected JUnit XML sidecar"
     assert out_sarif.is_file(), "expected SARIF sidecar"

@@ -279,27 +279,34 @@ def build_markdown_summary(
     return render_markdown_summary(rows), rows, any_failed
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
+        prog=prog,
         description="Render a Markdown summary table across Tardigrade audit reports.",
         allow_abbrev=False,
     )
     parser.add_argument("paths", nargs="*", type=Path, help="report files or directories")
-    parser.add_argument("--input", dest="inputs", action="append", default=[], type=Path)
+    parser.add_argument("--input", dest="inputs", action="append", default=[], type=Path,
+                        help="report file or directory (repeatable)")
     parser.add_argument("--output", type=Path, default=None, help="optional Markdown output path")
     parser.add_argument(
         "--fail-on-error",
         action="store_true",
         help="exit non-zero if any report failed or errored",
     )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None, prog: Optional[str] = None) -> int:
+    parser = build_arg_parser(prog=prog)
     args = parser.parse_args(argv)
     all_inputs = list(args.paths) + list(args.inputs)
     if not all_inputs:
         parser.error("at least one report file or directory is required")
     try:
         markdown, _rows, any_failed = build_markdown_summary(all_inputs)
-    except (FileNotFoundError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        print(f"{parser.prog}: error: {exc}", file=sys.stderr)
         return 2
     if args.output is not None:
         out_path = args.output.expanduser().resolve()

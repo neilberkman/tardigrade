@@ -91,6 +91,7 @@ def test_dispatch_audit_uses_existing_audit_runtime_and_forwards_flags(cli, tmp_
         "--allow-empty-corpus",
         "--require-expected-points",
         "--repo-root", str(ROOT),
+        "--sweep-deadline-s", "180",
     ]
     assert recorded["cwd"] == str(ROOT)
     assert recorded["timeout"] == 180
@@ -563,4 +564,4 @@ def test_audit_and_init_control_run_existing_audit_runtime_on_starter(cli, tmp_p
         "--output", str(bad_report),
         "--renode-test", str(fake_runner),
         "--robot-var", f"MODE_FILE:{mode_file}",
-    ]) == 2
+    ]) == 3

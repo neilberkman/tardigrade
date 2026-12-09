@@ -10,12 +10,27 @@ python3 scripts/audit_bootloader.py --profile profiles/mcuboot_head_move_small_u
 
 The same options work on `self_test.py`, `run_scenario.py` and `merge_runtime_sweep_reports.py`. Self-test HTML shows the profile assertions. Its XML and SARIF include the underlying audit runs. For an initial-state matrix, request the formats during the audit so that the writers can read the child observations before the runner removes them.
 
-To export existing runtime audit JSON, repeat `--input` for each run. For raw Renode batches, `--profile` supplies the profile location for SARIF. Use `--elf` to supply a relocated copy of the firmware ELF with debug information.
+To export existing runtime audit JSON, use `tardigrade report` with `--junit FILE`, `--sarif FILE`, and/or `--html FILE` (or `python3 scripts/report_formats.py` in a checkout). Supply positional report paths or repeat `--input` for each run, and add `--clause-map FILE` to apply a custom clause mapping to HTML output. For raw Renode batches, `--profile` supplies the profile location for SARIF, and `--elf` supplies a relocated copy of the firmware ELF with debug information. Default HTML rendering (`tardigrade report --input results/audit.json --output results/audit.html`) refuses `.xml`, `.sarif`, and `.json` suffixes on `--output` so non-HTML paths are never overwritten with HTML.
 
 ```sh
+tardigrade report --input results/audit.json \
+  --junit results/audit.xml --sarif results/audit.sarif --html results/audit.html
 python3 scripts/report_formats.py --input results/audit.json \
   --junit results/audit.xml --sarif results/audit.sarif --html results/audit.html
 ```
+
+## Audit stdout and exit status
+
+By default, `tardigrade audit` (and `scripts/audit_bootloader.py`) prints `Verdict: <verdict>` and `Report: <path>` on stdout after writing `--output`. Pass `--summary-json` to print the structured summary JSON block on stdout instead, and `--debug` to include Python tracebacks on profile or infrastructure errors.
+
+| Command | `0` | `1` | `2` | `3` / Other |
+| --- | --- | --- | --- | --- |
+| `tardigrade audit` | `PASS` verdict (or `FAIL` with `--no-assert-verdict`) | Clean campaign expectation/assertion `FAIL` | Usage error, missing profile, `PROFILE ERROR`, or preflight refusal | `3` on runner/infrastructure error (`INFRASTRUCTURE FAILURE`), `CLEAN CONTROL FAILED`, `ERROR`/`INCONCLUSIVE` verdict, or incomplete evidence; `124` on `--timeout` hard kill; `128 + signal` on interrupt |
+| `tardigrade report` | Rendered / rejudged `PASS` | `--rejudge` non-`PASS` verdict, or `--markdown-summary --fail-on-error` failure | Usage error, incompatible mode flag, non-HTML `--output` suffix, refusal, or missing/malformed input | — |
+| `tardigrade merge-state-search` | Merged without corpus policy failure | Corpus policy failure | Usage error, refusal, or missing input | — |
+| `tardigrade corpus` (`merge`, `publish-shard`, `supersede`, `ids`) | Published / validated / printed | Refused (writes `--summary` JSON when requested, including `invalid_delta` for unreadable/missing deltas on `merge`/`publish-shard`) | Usage error, invalid CLI/profile arguments, or missing input on `ids` | — |
+
+See [Exit status](installed-command.md#exit-status) for the full table covering every subcommand and `./demo`.
 
 ## Rejudging a saved report
 

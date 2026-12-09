@@ -233,8 +233,8 @@ def cmd_compile(args: argparse.Namespace) -> int:
             len({r["platform"] for r in results}), len(file_sets),
         )
     )
-    if args.json:
-        Path(args.json).write_text(
+    if args.json_output:
+        Path(args.json_output).write_text(
             json.dumps(
                 [{k: v for k, v in r.items() if k != "output" or not r["ok"]} for r in results],
                 indent=2,
@@ -352,20 +352,54 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
             shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--repo-root", default=str(REPO_ROOT))
+class _DeprecatedJsonAliasAction(argparse.Action):
+    def __call__(self, parser_obj, namespace, values, option_string=None):
+        if option_string == "--json":
+            print(
+                f"{parser_obj.prog}: warning: --json is deprecated and will be removed "
+                "in a future release; use --json-output instead",
+                file=sys.stderr,
+            )
+        setattr(namespace, self.dest, values)
+
+
+def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description=__doc__.splitlines()[0],
+        allow_abbrev=False,
+    )
+    parser.add_argument("--repo-root", default=str(REPO_ROOT), help="Repository root directory.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    compile_parser = sub.add_parser("compile", help="load every platform's bundled file set")
+    compile_parser = sub.add_parser(
+        "compile",
+        help="load every platform's bundled file set",
+        allow_abbrev=False,
+    )
     compile_parser.add_argument("--renode", help="Renode executable (default: $RENODE, then PATH)")
     compile_parser.add_argument("--platform", action="append", help="platforms/<name> to check (repeatable)")
     compile_parser.add_argument("--jobs", type=int, default=4, help="parallel Renode processes")
     compile_parser.add_argument("--timeout", type=float, default=300.0, help="seconds per Renode process")
-    compile_parser.add_argument("--json", help="write per-set results to this file")
+    compile_parser.add_argument(
+        "--json-output",
+        dest="json_output",
+        help="write per-set results to this JSON file",
+    )
+    deprecated_json = compile_parser.add_argument(
+        "--json",
+        dest="json_output",
+        action=_DeprecatedJsonAliasAction,
+        help=argparse.SUPPRESS,
+    )
+    deprecated_json._tardigrade_deprecated_alias = "--json-output"  # type: ignore[attr-defined]
     compile_parser.set_defaults(func=cmd_compile)
 
-    reproduce_parser = sub.add_parser("reproduce", help="audit, export and run one failing point")
+    reproduce_parser = sub.add_parser(
+        "reproduce",
+        help="audit, export and run one failing point",
+        allow_abbrev=False,
+    )
     reproduce_parser.add_argument("--profile", help="profile to audit and export from")
     reproduce_parser.add_argument("--report", help="use this audit report and skip the audit")
     reproduce_parser.add_argument("--point", help="failing point selector (default: the first one)")

@@ -1025,35 +1025,68 @@ def _file_version(path: Path) -> tuple[int, int, int, int, int] | None:
     )
 
 
-def _parser() -> argparse.ArgumentParser:
+def _parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Record Tardigrade campaign resources and enforce explicit budgets."
+        prog=prog,
+        description="Record Tardigrade campaign resources and enforce explicit budgets.",
+        allow_abbrev=False,
     )
     commands = parser.add_subparsers(dest="action", required=True)
 
-    analyze = commands.add_parser("analyze", help="summarize an existing audit report")
-    analyze.add_argument("--audit-report", required=True, type=Path)
-    analyze.add_argument("--output", type=Path)
-    analyze.add_argument("--budget", type=Path)
+    analyze = commands.add_parser(
+        "analyze",
+        help="summarize an existing audit report",
+        allow_abbrev=False,
+    )
+    analyze.add_argument("--audit-report", required=True, type=Path, help="Audit JSON report path to analyze.")
+    analyze.add_argument("--output", type=Path, help="Optional JSON output path (default: stdout).")
+    analyze.add_argument("--budget", type=Path, help="Optional budget JSON file to evaluate against the report.")
 
-    record = commands.add_parser("record", help="measure a command and optionally its audit report")
-    record.add_argument("--output", required=True, type=Path)
-    record.add_argument("--audit-report", type=Path)
-    record.add_argument("--budget", type=Path)
-    record.add_argument("--sample-interval-ms", type=float, default=50.0)
-    record.add_argument("command", nargs=argparse.REMAINDER)
+    record = commands.add_parser(
+        "record",
+        help="measure a command and optionally its audit report",
+        allow_abbrev=False,
+    )
+    record.add_argument("--output", required=True, type=Path, help="Output JSON measurement path.")
+    record.add_argument("--audit-report", type=Path, help="Audit JSON report produced by the wrapped command.")
+    record.add_argument("--budget", type=Path, help="Optional budget JSON file to check after recording.")
+    record.add_argument(
+        "--sample-interval-ms",
+        type=float,
+        default=50.0,
+        help="Resource sampling interval in milliseconds (default: 50.0).",
+    )
+    record.add_argument(
+        "command",
+        nargs=argparse.REMAINDER,
+        help="Command to measure (pass after '--').",
+    )
 
-    check = commands.add_parser("check", help="check a saved measurement or audit report against a budget")
+    check = commands.add_parser(
+        "check",
+        help="check a saved measurement or audit report against a budget",
+        allow_abbrev=False,
+    )
     check_input = check.add_mutually_exclusive_group(required=True)
-    check_input.add_argument("--measurement", type=Path)
-    check_input.add_argument("--audit-report", type=Path)
-    check.add_argument("--budget", required=True, type=Path)
-    check.add_argument("--output", type=Path)
+    check_input.add_argument("--measurement", type=Path, help="Saved measurement JSON file to check.")
+    check_input.add_argument("--audit-report", type=Path, help="Audit JSON report to analyze and check.")
+    check.add_argument("--budget", required=True, type=Path, help="Budget JSON file defining performance limits.")
+    check.add_argument("--output", type=Path, help="Optional JSON output path for check results (default: stdout).")
+    parser._subparsers_map = {  # type: ignore[attr-defined]
+        "analyze": analyze,
+        "record": record,
+        "check": check,
+    }
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+def main(argv: Sequence[str] | None = None, prog: str | None = None) -> int:
+    parser = _parser(prog=prog)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        subparsers_map = getattr(parser, "_subparsers_map", {})
+        owner = subparsers_map.get(getattr(args, "action", None), parser)
+        owner.error(f"unrecognized arguments: {' '.join(unknown)}")
     try:
         if args.action == "check":
             if args.measurement is not None:
@@ -1117,7 +1150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         return 0
     except PerformanceError as exc:
-        print("performance error: {}".format(exc), file=sys.stderr)
+        print("{} {}: performance error: {}".format(parser.prog, args.action, exc), file=sys.stderr)
         return 2
 
 

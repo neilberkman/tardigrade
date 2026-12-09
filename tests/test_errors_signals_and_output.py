@@ -210,7 +210,7 @@ def test_infra_failure_surfaces_robot_xml_cause_and_preserves_logs_dir(
         text=True,
         timeout=30,
     )
-    assert proc.returncode == 2
+    assert proc.returncode == 3
     assert "INFRASTRUCTURE FAILURE:" in proc.stderr
     assert "has no attribute 'FlashSize'" in proc.stderr
     m = re.search(r"Run logs saved to:\s+(\S+)", proc.stderr)
@@ -305,8 +305,9 @@ def test_interrupt_and_timeout_terminate_renode_and_clean_temp_dir(
     assert "Traceback (most recent call last)" not in stderr
     assert "KeyboardInterrupt" not in stderr
     if mode == "timeout":
-        assert proc.returncode == 2
-        assert "audit exceeded 4s" in stderr
+        assert proc.returncode == 124
+        assert "audit exceeded 4s; no report written" in stderr
+        assert "interrupted;" not in stderr
     elif mode == "sigint":
         assert proc.returncode == 130
         assert "interrupted; stopped" in stderr

@@ -349,7 +349,9 @@ def _resolve_hash_bypass_addresses(
             resolved[sym] = sorted(nm_entries[sym])
     return resolved
 EXIT_ASSERTION_FAILURE = 1
-EXIT_INFRA_FAILURE = 2
+EXIT_USAGE_OR_PROFILE_ERROR = 2
+EXIT_INFRA_FAILURE = 3
+EXIT_TIMEOUT = 124
 
 
 def _calibrated_program_operation_count(
@@ -1400,20 +1402,44 @@ def _write_geometry_preflight_failure(
     )
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
-    from env_options import format_command_env_epilog
+def _mark_path_action(action: argparse.Action) -> argparse.Action:
+    """Tag a string-typed parser option as accepting a filesystem path."""
+    setattr(action, "_tardigrade_is_path", True)
+    return action
 
+
+def path_option_strings(
+    parser: Optional[argparse.ArgumentParser] = None,
+) -> set[str]:
+    """Return every option string on the audit parser whose value is a filesystem path."""
+    target = parser if parser is not None else build_arg_parser()
+    options: set[str] = set()
+    for action in target._actions:
+        if not action.option_strings:
+            continue
+        if action.type is Path or getattr(action, "_tardigrade_is_path", False):
+            options.update(action.option_strings)
+    return options
+
+
+def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
+    from env_options import format_command_env_epilog
     parser = argparse.ArgumentParser(
+        prog=prog,
         description="Profile-driven bootloader fault-injection audit.",
         allow_abbrev=False,
         epilog=format_command_env_epilog("audit"),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument(
-        "--profile", required=True,
-        help="Path to a YAML bootloader profile.",
+    _mark_path_action(
+        parser.add_argument(
+            "--profile", required=True,
+            help="Path to a YAML bootloader profile.",
+        )
     )
-    parser.add_argument("--output", required=True, help="Output JSON report path.")
+    _mark_path_action(
+        parser.add_argument("--output", required=True, help="Output JSON report path.")
+    )
     parser.add_argument(
         "--resume-state-search", metavar="CHECKPOINT", type=Path,
         help="Continue a limited recovery search with this invocation's state and time budgets.",
@@ -1443,14 +1469,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_RENODE_TEST,
         help="renode-test executable path, or docker://IMAGE to run inside Docker.",
     )
-    parser.add_argument(
-        "--renode-remote-server-dir", default=None,
-        help=(
-            "Optional directory containing the renode remote-server binary "
-            "(default from RENODE_REMOTE_SERVER_DIR if set)."
-        ),
+    _mark_path_action(
+        parser.add_argument(
+            "--renode-remote-server-dir", default=None,
+            help=(
+                "Optional directory containing the renode remote-server binary "
+                "(default from RENODE_REMOTE_SERVER_DIR if set)."
+            ),
+        )
     )
-    parser.add_argument("--robot-suite", help="Robot suite path. Defaults to the bundled OTA suite.")
+    _mark_path_action(
+        parser.add_argument("--robot-suite", help="Robot suite path. Defaults to the bundled OTA suite.")
+    )
     parser.add_argument(
         "--robot-var", action="append", default=[], metavar="KEY:VALUE",
         help="Extra Robot variable (repeatable).",
@@ -1585,7 +1615,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--no-assert-control-boots", action="store_true",
-        help="Disable control-boot assertion.",
+        help=(
+            "Disable the post-sweep control-boot exit assertion (does not "
+            "disable the pre-sweep clean-control outcome gate that aborts "
+            "fault dispatch when the clean control fails)."
+        ),
     )
     parser.add_argument(
         "--no-assert-verdict", action="store_true",
@@ -1693,21 +1727,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "multi-fault sweep."
         ),
     )
-    parser.add_argument(
-        "--fuzz-crash-dir",
-        default="",
-        help=(
-            "Directory of fuzzer crash inputs to auto-convert into regression "
-            "profiles and audit alongside the main profile."
-        ),
+    _mark_path_action(
+        parser.add_argument(
+            "--fuzz-crash-dir",
+            default="",
+            help=(
+                "Directory of fuzzer crash inputs to auto-convert into regression "
+                "profiles and audit alongside the main profile."
+            ),
+        )
     )
-    parser.add_argument(
-        "--repo-root",
-        default="",
-        help=(
-            "Override repo root path. Useful when running via symlinks to "
-            "avoid space-in-path issues (e.g. /tmp/tardigrade_repo)."
-        ),
+    _mark_path_action(
+        parser.add_argument(
+            "--repo-root",
+            default="",
+            help=(
+                "Override repo root path. Useful when running via symlinks to "
+                "avoid space-in-path issues (e.g. /tmp/tardigrade_repo)."
+            ),
+        )
     )
     parser.add_argument(
         "--strict-profile",
@@ -1719,22 +1757,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow unknown profile fields instead of rejecting them by default (ignored with --strict-profile).",
     )
-    parser.add_argument(
-        "--authorization-review-trace", "--trace",
-        dest="authorization_review_traces", action="append", default=[],
-        metavar="PATH",
-        help="Authorization-review trace JSON (repeatable; requires authorization_review).",
+    _mark_path_action(
+        parser.add_argument(
+            "--authorization-review-trace", "--trace",
+            dest="authorization_review_traces", action="append", default=[],
+            metavar="PATH",
+            help="Authorization-review trace JSON (repeatable; requires authorization_review).",
+        )
     )
-    parser.add_argument(
-        "--reuse-calibration",
-        default="",
-        metavar="PATH",
-        help=(
-            "Path to a calibration cache JSON file. If the file exists and "
-            "the cache key matches, calibration is loaded from it instead of "
-            "running Renode. After a fresh calibration the result is saved "
-            "to this path for future reuse."
-        ),
+    _mark_path_action(
+        parser.add_argument(
+            "--reuse-calibration",
+            default="",
+            metavar="PATH",
+            help=(
+                "Path to a calibration cache JSON file. If the file exists and "
+                "the cache key matches, calibration is loaded from it instead of "
+                "running Renode. After a fresh calibration the result is saved "
+                "to this path for future reuse."
+            ),
+        )
     )
     parser.add_argument(
         "--reuse-calibration-sha256",
@@ -1773,10 +1815,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    parser = build_arg_parser()
+def validate_parsed_args(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> argparse.Namespace:
     from clause_mapping import load_mapping
-    args = parser.parse_args(argv)
+
     validate_report_paths(
         parser,
         args,
@@ -1901,6 +1945,15 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
             "--recalibrate-on-unauthenticated-cache requires --reuse-calibration"
         )
     return args
+
+
+def parse_args(
+    argv: Optional[List[str]] = None,
+    prog: Optional[str] = None,
+) -> argparse.Namespace:
+    parser = build_arg_parser(prog=prog)
+    args = parser.parse_args(argv)
+    return validate_parsed_args(parser, args)
 
 
 def _resolve_worker_request(
@@ -4094,7 +4147,10 @@ def _main_single(
             }
             if args.allow_unknown_keys:
                 load_kwargs["allow_unknown_keys"] = True
-            profile = load_profile(args.profile, **load_kwargs)
+            try:
+                profile = load_profile(args.profile, **load_kwargs)
+            except FileNotFoundError as exc:
+                raise ProfileError(str(exc)) from exc
         if args.target_revision is not None:
             profile._target_revision_override = args.target_revision
         _apply_cli_profile_overrides(profile, args, repo_root)
@@ -4102,11 +4158,14 @@ def _main_single(
             os.environ["OTA_RENODE_POINT_TIMEOUT_S"] = str(args.point_budget_s)
         if args.control_budget_s is not None:
             os.environ["OTA_RENODE_CONTROL_TIMEOUT_S"] = str(args.control_budget_s)
-        previous = _checkpoint_header(args.resume_state_search)
+        try:
+            previous = _checkpoint_header(args.resume_state_search)
+        except (OSError, ValueError) as exc:
+            raise ProfileError(str(exc)) from exc
         if previous and profile.initial_states and not args.initial_state:
             args.initial_state = previous["inputs"].get("initial_state")
             if not args.initial_state:
-                raise ValueError("state search checkpoint mismatch: initial_state")
+                raise ProfileError("state search checkpoint mismatch: initial_state")
         if args.initial_state:
             matches = [
                 state
@@ -4114,7 +4173,7 @@ def _main_single(
                 if state.name == args.initial_state
             ]
             if len(matches) != 1:
-                raise RuntimeError(
+                raise ProfileError(
                     "initial state {!r} was not declared exactly once by {}".format(
                         args.initial_state, args.profile
                     )
@@ -4131,10 +4190,13 @@ def _main_single(
                 target = next((p for p in profile.component_profiles()
                                if p.name == previous["inputs"].get("search_profile")), None)
                 if target is None:
-                    raise ValueError("state search checkpoint mismatch: search_profile")
-            validate_checkpoint(previous, _state_search_inputs(target, repo_root), host_only=True)
+                    raise ProfileError("state search checkpoint mismatch: search_profile")
+            try:
+                validate_checkpoint(previous, _state_search_inputs(target, repo_root), host_only=True)
+            except ValueError as exc:
+                raise ProfileError(str(exc)) from exc
             if not target.fault_sweep.phase2_fault.state_search.enabled:
-                raise ValueError("--resume-state-search requires an enabled phase2_fault.state_search")
+                raise ProfileError("--resume-state-search requires an enabled phase2_fault.state_search")
         authorization_review_analysis = None
         if getattr(profile, "authorization_review", None) is not None:
             authorization_traces = [load_trace(path) for path in args.authorization_review_traces]
@@ -4142,7 +4204,7 @@ def _main_single(
                 profile.authorization_review, authorization_traces
             )
         elif args.authorization_review_traces:
-            raise RuntimeError("authorization-review traces were provided but profile has no authorization_review block")
+            raise ProfileError("authorization-review traces were provided but profile has no authorization_review block")
         robot_suite = args.robot_suite or DEFAULT_ROBOT_SUITE
 
         if profile.success_criteria.image_hash:
@@ -4169,7 +4231,10 @@ def _main_single(
             raise ProfileError(str(exc)) from exc
         if profile.memory.flash_wear and (eval_mode != "execute" or args.no_control):
             raise ProfileError("flash wear requires an execute control")
-        _preflight_nonempty_chain_corpus(args, profile, repo_root, previous)
+        try:
+            _preflight_nonempty_chain_corpus(args, profile, repo_root, previous)
+        except (ValueError, ChainCorpusError) as exc:
+            raise ProfileError(str(exc)) from exc
         validate_profile_runtime_inputs(profile, repo_root)
         if eval_mode == "state":
             print(
@@ -4208,7 +4273,7 @@ def _main_single(
                 for component in profile.multi_component.components
             )
         ):
-            raise ValueError("chain corpus does not support multi-component state searches")
+            raise ProfileError("chain corpus does not support multi-component state searches")
         chain_corpus_context = (
             None
             if profile.is_multi_component
@@ -4218,7 +4283,7 @@ def _main_single(
             profile.fault_sweep.phase2_fault.state_search.replay_only
             and chain_corpus_context is None
         ):
-            raise ValueError(
+            raise ProfileError(
                 "state_search.replay_only requires corpus.path or --corpus"
             )
         _clear_stale_output_report(args.output)
@@ -4478,6 +4543,8 @@ def _main_single(
             ):
                 return EXIT_ASSERTION_FAILURE
             if not is_pass_verdict(mc_verdict) and not args.no_assert_verdict:
+                if mc_verdict.strip().upper().startswith(("INCONCLUSIVE", "ERROR")):
+                    return EXIT_INFRA_FAILURE
                 return EXIT_ASSERTION_FAILURE
             return 0
 
@@ -6420,7 +6487,7 @@ def _main_single(
         # -------------------------------------------------------------------
         if clean_control_failure is not None:
             print(
-                "INFRASTRUCTURE FAILURE: {}".format(clean_control_failure),
+                "CLEAN CONTROL FAILED: {}".format(clean_control_failure),
                 file=sys.stderr,
             )
             return EXIT_INFRA_FAILURE
@@ -6455,6 +6522,15 @@ def _main_single(
             return EXIT_ASSERTION_FAILURE
         if not is_pass_verdict(verdict):
             if not args.no_assert_verdict:
+                verdict_upper = verdict.strip().upper()
+                if (
+                    payload["summary"].get("verdict_status") == "error"
+                    or verdict_upper.startswith(("INCONCLUSIVE", "ERROR"))
+                    or "CAMPAIGN INCOMPLETE" in verdict_upper
+                    or "CAMPAIGN RESULT COVERAGE IS INCOMPLETE" in verdict_upper
+                    or "CAMPAIGN EXECUTED NO FAULT POINTS" in verdict_upper
+                ):
+                    return EXIT_INFRA_FAILURE
                 return EXIT_ASSERTION_FAILURE
             # Exit suppression does not turn failed audit evidence into a
             # publishable shard delta.
@@ -6471,7 +6547,7 @@ def _main_single(
         if getattr(args, "debug", False):
             import traceback
             traceback.print_exc(file=sys.stderr)
-        return EXIT_INFRA_FAILURE
+        return EXIT_USAGE_OR_PROFILE_ERROR
     except KeyboardInterrupt:
         active_session = locals().get("audit_session")
         if active_session is not None:
@@ -6480,11 +6556,15 @@ def _main_single(
             except Exception:
                 pass
         stopped = terminate_registered_process_groups(pgid_registry_dir, grace_s=2.0)
-        noun = "process" if stopped == 1 else "processes"
-        print(
-            "interrupted; stopped {} Renode {}".format(stopped, noun),
-            file=sys.stderr,
+        timeout_marker = (
+            pgid_registry_dir is not None and (pgid_registry_dir / ".timeout").exists()
         )
+        if not timeout_marker:
+            noun = "process" if stopped == 1 else "processes"
+            print(
+                "interrupted; stopped {} Renode {}".format(stopped, noun),
+                file=sys.stderr,
+            )
         if getattr(args, "debug", False):
             import traceback
             traceback.print_exc(file=sys.stderr)
@@ -7149,12 +7229,12 @@ def main() -> int:
         if args.allow_unknown_keys:
             load_kwargs["allow_unknown_keys"] = True
         profile = load_profile(args.profile, **load_kwargs)
-    except ProfileError as exc:
+    except (ProfileError, FileNotFoundError) as exc:
         print("PROFILE ERROR: {}".format(exc), file=sys.stderr)
         if getattr(args, "debug", False):
             import traceback
             traceback.print_exc(file=sys.stderr)
-        return EXIT_INFRA_FAILURE
+        return EXIT_USAGE_OR_PROFILE_ERROR
     except Exception:
         return _main_single(args)
     if not getattr(profile, "initial_states", None):
