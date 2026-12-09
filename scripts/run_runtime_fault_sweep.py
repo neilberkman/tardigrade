@@ -15360,7 +15360,8 @@ def evaluate_boot_outcome(
         signals['image_hash_slot'] = eff_image_hash_slot
     if security_anti_rollback:
         signals['anti_rollback_ok'] = rollback_ok
-    signals.update(collect_otadata_signals())
+    if success_otadata_expect:
+        signals.update(collect_otadata_signals())
 
     structured_checks_ok = True
     memory_checks_requested = False
@@ -15513,9 +15514,10 @@ def evaluate_boot_outcome(
                         '|'.join(expected_values),
                     )
                 )
-    signals['otadata_expect_scope'] = success_otadata_expect_scope
-    signals['otadata_expect_enforced'] = enforce_otadata_expect
-    signals['otadata_expect_ok'] = otadata_expect_ok
+    if success_otadata_expect:
+        signals['otadata_expect_scope'] = success_otadata_expect_scope
+        signals['otadata_expect_enforced'] = enforce_otadata_expect
+        signals['otadata_expect_ok'] = otadata_expect_ok
     if otadata_mismatches:
         signals['otadata_expect_mismatches'] = ';'.join(otadata_mismatches)
     if followup_skipped_criteria:

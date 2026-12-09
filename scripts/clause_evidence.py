@@ -172,13 +172,23 @@ def _select(campaign, clause, name, expected):
     verdicts = Counter()
     outcomes = Counter()
     criteria = {key: Counter() for key in clause["criteria"]}
-    if not gaps:
+    omission_reasons = []
+    if gaps:
+        if campaign.fault_rows:
+            omission_reasons.append(
+                f"{len(campaign.fault_rows)} point(s) omitted because campaign has unresolved gaps"
+            )
+    else:
+        outside_scope = 0
+        no_selected_criteria = 0
         for row in campaign.fault_rows:
             if clause["fault_scope"] == "interruption" and not _interrupted(row):
+                outside_scope += 1
                 continue
             measured = _observations(row)
             selected = criteria.keys() & measured.keys()
             if not selected:
+                no_selected_criteria += 1
                 continue
             evaluated += 1
             for key in selected:
@@ -188,11 +198,21 @@ def _select(campaign, clause, name, expected):
             if outcome != "previous_image" and is_resilient_rollback(row):
                 outcome = "resilient_rollback"
             outcomes[profile_label(outcome)] += 1
+        if outside_scope:
+            omission_reasons.append(
+                f"{outside_scope} point(s) outside fault_scope '{clause['fault_scope']}'"
+            )
+        if no_selected_criteria:
+            criteria_list = ", ".join(sorted(criteria))
+            omission_reasons.append(
+                f"{no_selected_criteria} point(s) recorded none of the selected criteria ({criteria_list})"
+            )
         if not evaluated:
             gaps.append("No fault point with a selected observation.")
     evidence = {
         "campaign": name, "requested_fault_points": campaign.requested, "returned_fault_points": len(campaign.fault_rows),
         "points_evaluated": evaluated, "returned_points_omitted": len(campaign.fault_rows) - evaluated,
+        "omission_reasons": omission_reasons,
         "verdicts": dict(verdicts), "boot_outcomes": dict(outcomes),
         "criteria": {key: dict(values) for key, values in criteria.items()},
         "absent_criteria": [key for key, values in criteria.items() if not values],
@@ -256,6 +276,12 @@ def clause_html(section):
                          f'Campaign requested {planned if planned is not None else "unknown"}, '
                          f'returned {campaign["returned_fault_points"]:d}, '
                          f'omitted from clause evidence {campaign["returned_points_omitted"]:d}.</p>')
+            if campaign.get("omission_reasons"):
+                parts.append(
+                    "<p>Omission reasons · "
+                    + "; ".join(escape(reason) for reason in campaign["omission_reasons"])
+                    + "</p>"
+                )
             parts.append(f'<p>Point verdicts · {_counts(campaign["verdicts"])}<br>'
                          f'Boot outcomes · {_counts(campaign["boot_outcomes"])}</p><ul>')
             for key, counts in campaign["criteria"].items():

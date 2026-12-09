@@ -3497,6 +3497,7 @@ class FaultSweepConfig:
         "durability_model",
         "writeback",
         "rc_injection_config",
+        "rc_injection_config_explicit",
         "mram_torn_word",
         "mram_torn_word_explicit",
         "mram_torn_word_seed",
@@ -3583,6 +3584,7 @@ class FaultSweepConfig:
         durability_model: str = "direct",
         writeback: Optional["WritebackConfig"] = None,
         rc_injection_config: Optional["RcInjectionConfig"] = None,
+        rc_injection_config_explicit: bool = False,
         phase1_wall_timeout_s: Optional[float] = None,
         phase2_wall_timeout_s: Optional[float] = 30.0,
         runfor_watchdog_timeout_s: Optional[float] = 300.0,
@@ -3901,6 +3903,7 @@ class FaultSweepConfig:
         self.durability_model = durability_model
         self.writeback = writeback
         self.rc_injection_config = rc_injection_config or RcInjectionConfig()
+        self.rc_injection_config_explicit = bool(rc_injection_config_explicit)
         self.mram_torn_word, self.mram_torn_word_choices = _parse_mram_torn_word(
             mram_torn_word
         )
@@ -4038,6 +4041,12 @@ class FaultSweepConfig:
             )
         self.recovery_coverage = recovery_coverage or RecoveryCoverageConfig()
         self.marginal_operations = marginal_operations or MarginalOperationsConfig()
+
+    def has_rc_injection(self) -> bool:
+        """Return True when rc_injection / driver_error is configured on this profile."""
+        if getattr(self, "rc_injection_config_explicit", False):
+            return True
+        return bool(set(self.fault_types or ()) & {"rc_injection", "driver_error"})
 
 
 class StateFuzzerConfig:
@@ -9300,6 +9309,7 @@ def _parse_fault_sweep(
         rc_injection_config=_parse_rc_injection_config(
             raw.get("rc_injection_config")
         ),
+        rc_injection_config_explicit=raw.get("rc_injection_config") is not None,
         mram_torn_word=raw.get("mram_torn_word", "half"),
         mram_torn_word_explicit="mram_torn_word" in raw,
         mram_torn_word_seed=raw.get("mram_torn_word_seed", 0),
@@ -15967,6 +15977,7 @@ _STRICT_FAULT_SWEEP_KEYS = frozenset(
         "quick_use_heuristic", "reset_mode", "i2c_fault_config",
         "durability_model", "writeback",
         "rc_injection_config",
+        "rc_injection_config_explicit",
         "mram_torn_word",
         "mram_torn_word_seed",
         "mram_torn_word_overrides",
