@@ -527,6 +527,27 @@ or a `Changelog: none` line in the PR description or commit message).
     `failure_explanation` field, location/call-chain frame object,
     `passing_sibling`, `recovery.boot_slot` / `execution_evidence`, and all
     seven `state_comparison.status` values.
+- **Canonical corpus/state-search enums, policy `entry_ids`, and unified corpus summary shapes:**
+  - Defined canonical enumeration constants in `scripts/chain_corpus.py`
+    (`REPLAY_CLASSIFICATIONS`, `ENTRY_CLASSIFICATIONS`,
+    `UPDATE_SUMMARY_COUNTERS`, `DEFERRED_REPLAY_REASONS`,
+    `SKIPPED_SIBLING_REASONS`, `RETIREMENT_REASONS`, `CORPUS_SUMMARY_STATUSES`,
+    `CORPUS_REFUSAL_RULES`, `CORPUS_REPLAY_ROW_KEYS`),
+    `scripts/recovery_search.py` (`DEFERRED_REPLAY_REASONS`, `STOPPED_REASONS`),
+    and `scripts/merge_state_search.py` (`MERGEABLE_STOPPED_REASONS`), and
+    synced all tables in `docs/chain-corpus.md`.
+  - Added `entry_ids` to `error_on_regression` and `error_on_different_failure`
+    policy refusal objects in `corpus_policy_refusals()`.
+  - Unified `summary.chain_corpus.refused` to always be a list of structured
+    `{rule, reason, ...}` objects (including `CorpusSizeLimitError` refusals),
+    made top-level `retired` in corpus `--summary` JSON consistently hold
+    structured `{entry_id, reason, purposes}` objects (keeping `retired_ids`
+    for ID strings), wrapped standalone `corpus merge` without `--working` /
+    `--profile` in the same full `--summary` structure with `status`, made
+    exploration-only `publish-shard` stdout name the validated delta, removed
+    stale `.rejected.yaml` files on clean `publish-shard` / `corpus merge`
+    writes, and wrote a `status: "refused"` `--summary` for every
+    `corpus supersede` refusal.
 - **Rejudge state-mode/derived-field/summary parity and durable `fault_snapshot_file` materialization:**
   - Updated `scripts/rejudge_report.py` to support state-mode reports
     (evaluating `vtor_in_slot` and `pc_in_slot` from `signals.vector_base`,

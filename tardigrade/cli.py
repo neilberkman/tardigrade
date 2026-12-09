@@ -1125,6 +1125,7 @@ def main(argv=None):
                 CorpusPublishRefused,
                 CorpusSizeLimitError,
                 annotate_publish_output_summary,
+                build_merge_publication_summary,
                 corpus_inventory,
                 gather_compatible_sibling_deltas,
                 load_corpus,
@@ -1229,8 +1230,8 @@ def main(argv=None):
                         raise ValueError(
                             "--summary must use a different path from --working and --output"
                         )
-                keys = load_key_chain_spec(args.by_keys)
                 try:
+                    keys = load_key_chain_spec(args.by_keys)
                     updated, summary = supersede_corpus_entry(
                         load_corpus(working),
                         args.entry,
@@ -1242,6 +1243,20 @@ def main(argv=None):
                     if args.summary:
                         _write_json_atomic(args.summary, exc.report)
                     _print_corpus_refusal(exc.report)
+                    return 1
+                except ChainCorpusError as exc:
+                    report = {
+                        "status": "refused",
+                        "added": [],
+                        "retired": [],
+                        "retired_ids": [],
+                        "superseded": [],
+                        "kept": [],
+                        "refused": [{"rule": "invalid_supersession", "reason": str(exc)}],
+                    }
+                    if args.summary:
+                        _write_json_atomic(args.summary, report)
+                    _print_corpus_refusal(report)
                     return 1
                 write_corpus_atomic(output, updated)
                 if args.summary:
@@ -1370,9 +1385,15 @@ def main(argv=None):
                         if args.summary:
                             _write_json_atomic(args.summary, summary)
                         kept_count = len(working_corpus.get("entries") or ())
+                        disc_count = len(summary.get("discoveries") or ())
+                        delta_label = (
+                            str(delta_paths[0])
+                            if len(delta_paths) == 1
+                            else "{} deltas (primary {})".format(len(delta_paths), delta_paths[0])
+                        )
                         print(
-                            "published {} (exploration-only; no write): added 0, kept {}, retired 0".format(
-                                working_path, kept_count
+                            "validated {} (exploration-only; no write): discoveries {}, kept {}, retired 0".format(
+                                delta_label, disc_count, kept_count
                             )
                         )
                         return 0
@@ -1406,6 +1427,9 @@ def main(argv=None):
                             )
                         else:
                             write_corpus_atomic(output_path, merged)
+                        output_path.with_name(
+                            output_path.stem + ".rejected.yaml"
+                        ).unlink(missing_ok=True)
                     except OSError as exc:
                         report = {
                             "status": "refused",
@@ -1413,6 +1437,7 @@ def main(argv=None):
                             "discoveries": [],
                             "rekeyed": [],
                             "retired": [],
+                            "retired_ids": [],
                             "kept": [],
                             "refused": [{"rule": "write_failed", "reason": str(exc)}],
                         }
@@ -1448,6 +1473,7 @@ def main(argv=None):
                         "discoveries": [],
                         "rekeyed": [],
                         "retired": [],
+                        "retired_ids": [],
                         "kept": [],
                         "refused": [{"rule": "invalid_delta", "reason": str(exc)}],
                     }
@@ -1571,11 +1597,19 @@ def main(argv=None):
                             **provenance_options,
                         )
                     else:
-                        merged, summary = merge_deltas(
+                        merged, raw_merge_summary = merge_deltas(
                             deltas,
                             retain_not_found_runs=args.retain_not_found_runs,
                             max_entries=args.max_entries,
                             **provenance_options,
+                        )
+                        base_for_summary = (
+                            deltas[0].get("base") or {}
+                            if deltas
+                            else {}
+                        )
+                        summary = build_merge_publication_summary(
+                            base_for_summary, merged, raw_merge_summary
                         )
                     if args.summary:
                         _write_json_atomic(args.summary, summary)
@@ -1588,6 +1622,9 @@ def main(argv=None):
                         )
                     else:
                         write_corpus_atomic(args.output, merged)
+                    args.output.with_name(
+                        args.output.stem + ".rejected.yaml"
+                    ).unlink(missing_ok=True)
                 except (CorpusPublishRefused, CorpusSizeLimitError) as exc:
                     if args.summary:
                         _write_json_atomic(args.summary, exc.report)
@@ -1598,6 +1635,7 @@ def main(argv=None):
                         "status": "refused",
                         "added": [],
                         "retired": [],
+                        "retired_ids": [],
                         "kept": [],
                         "refused": [{
                             "rule": "invalid_delta",

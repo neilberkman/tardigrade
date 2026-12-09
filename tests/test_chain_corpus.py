@@ -2515,6 +2515,7 @@ def test_publish_classifies_completed_replay_with_final_row():
         )
     assert refused.value.report["refused"] == [{
         "rule": "error_on_regression",
+        "entry_ids": [entry["id"]],
         "reason": "fails again after passing",
     }]
 
@@ -3281,7 +3282,13 @@ def test_corpus_publish_command_prints_retirement_details(tmp_path, capsys):
     assert capsys.readouterr().out.splitlines() == [
         "retired {} (failure): not_found_for_1_runs".format(entry["id"])
     ]
-    assert json.loads(summary_path.read_text())["retired"] == [entry["id"]]
+    published_summary = json.loads(summary_path.read_text())
+    assert published_summary["retired"] == [{
+        "entry_id": entry["id"],
+        "reason": "not_found_for_1_runs",
+        "purposes": ["failure"],
+    }]
+    assert published_summary["retired_ids"] == [entry["id"]]
     assert load_corpus(output)["entries"] == []
 
 
@@ -4133,7 +4140,10 @@ def test_corpus_merge_command_reports_retired_entries_and_refusal(tmp_path, caps
     assert yaml.safe_load(output.read_text()) == written
     assert cli.main([*command, "--summary", str(summary_path)]) == 0
     assert capsys.readouterr().out == ""
-    assert "retired" not in json.loads(summary_path.read_text())
+    clean_summary = json.loads(summary_path.read_text())
+    assert clean_summary["status"] == "published"
+    assert clean_summary["retired"] == []
+    assert clean_summary["retired_ids"] == []
 
 
 def test_unsharded_audit_refuses_corpus_update_and_leaves_file(tmp_path):
@@ -4159,7 +4169,9 @@ def test_unsharded_audit_refuses_corpus_update_and_leaves_file(tmp_path):
 
     assert error is not None
     assert error.startswith("merge refused: 3 protected entries exceed max_entries 2")
-    assert report["refused"] == error
+    assert isinstance(report["refused"], list) and len(report["refused"]) == 1
+    assert report["refused"][0]["rule"] == "protected_entries_exceed_max_entries"
+    assert report["refused"][0]["reason"] == error
     assert report["policy"]["error_on_regression"] is True
     assert report["policy"]["error_on_different_failure"] is True
     assert "retired" not in report["summary"]

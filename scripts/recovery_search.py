@@ -42,6 +42,22 @@ class RecoverySearchError(ValueError):
 
 
 SUPPORTED_SEARCH_ORDERS = ("breadth_first", "coverage_guided", "best_first", "write_site")
+DEFERRED_REPLAY_REASONS = ("replay_entry_limit", "replay_wall_time_limit")
+STOPPED_REASONS = (
+    "complete",
+    "replay_complete",
+    "plan_complete",
+    "max_wall_time_s",
+    "max_new_states",
+    "coverage_plateau",
+    "determinism_preflight",
+    "in_progress",
+    "recovery_state_cross_check_mismatch",
+    "recovery_state_read_set_mismatch",
+    "recovery_state_determinism_preflight",
+    "recovery_coverage_parity",
+    "recovery_state_cross_check_cut_not_reached",
+)
 # Orders that may boot a deeper state before a shallower one.
 GENERATION_INTERLEAVING_ORDERS = ("best_first", "write_site")
 REGION_TIERS = ("metadata", "boundary", "bulk")
