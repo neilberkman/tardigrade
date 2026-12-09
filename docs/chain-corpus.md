@@ -304,7 +304,14 @@ names the missing shard.
 both replay shards and exploration-only shards), verifying that the
 `.shard-N.delta.yaml` filename matches `provenance.shard_index`, distinguishing
 `summary.discoveries` from `summary.rekeyed` and `added`, and removing any stale
-`.rejected.yaml` file on a clean write.
+`.rejected.yaml` file on a clean write. Passing `--siblings` with one delta
+discovers every `<corpus>.shard-N.delta.yaml` beside it whose audit passed,
+whose filename index matches `provenance.shard_index`, and whose firmware
+identity, campaign identity, shard count, and canonical base match the given
+delta, then publishes the gathered set together. Excluded siblings are recorded
+under `summary.skipped_siblings` with each delta `path` and its `reason`
+(`audit_not_passed`, `firmware_mismatch`, `campaign_mismatch`, `base_mismatch`,
+`shard_count_mismatch`, or `filename_shard_mismatch`).
 
 `corpus merge` requires completed audit provenance in every mode. Pending,
 failed, malformed, tampered, and legacy deltas are refused before any output

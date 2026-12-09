@@ -2773,3 +2773,169 @@ def corpus_inventory(
     if prefix is not None:
         result["prefix"] = prefix
     return result
+
+
+_SHARD_DELTA_FULL_RE = re.compile(
+    r"^(?P<prefix>.+)\.shard-(?P<shard>\d+)\.delta\.ya?ml$"
+)
+_HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def gather_compatible_sibling_deltas(
+    delta_path: Path | str,
+    delta: Mapping[str, Any],
+) -> Tuple[List[Path], List[Dict[str, Any]], List[Dict[str, str]]]:
+    """Discover compatible passed sibling shard deltas beside ``delta_path``.
+
+    Returns ``(delta_paths, deltas, skipped_siblings)`` where ``delta_paths``
+    and ``deltas`` contain the given delta plus every compatible sibling in
+    deterministic shard-index order, and ``skipped_siblings`` lists excluded
+    sibling files with ``{"path": str, "reason": str}``.
+    """
+    source_path = Path(delta_path)
+    match = _SHARD_DELTA_FULL_RE.match(source_path.name)
+    if not match:
+        return [source_path], [dict(delta)], []
+    ref_prefix = match.group("prefix")
+    ref_resolved = source_path.expanduser().resolve()
+    ref_prov = delta.get("provenance")
+    if not isinstance(ref_prov, Mapping):
+        return [source_path], [dict(delta)], []
+    ref_firmware = ref_prov.get("firmware_sha256")
+    ref_campaign = ref_prov.get("campaign_sha256")
+    ref_shard_count = ref_prov.get("shard_count")
+    ref_shard_index = ref_prov.get("shard_index")
+    if (
+        not isinstance(ref_firmware, str)
+        or not isinstance(ref_campaign, str)
+        or isinstance(ref_shard_count, bool)
+        or not isinstance(ref_shard_count, int)
+        or isinstance(ref_shard_index, bool)
+        or not isinstance(ref_shard_index, int)
+    ):
+        return [source_path], [dict(delta)], []
+    try:
+        ref_base_canonical = canonical(normalize_corpus(dict(delta.get("base") or {})))
+    except (ChainCorpusError, TypeError, ValueError):
+        return [source_path], [dict(delta)], []
+
+    parent = source_path.parent
+    candidates: List[Tuple[int, str, Path]] = []
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.is_file():
+            continue
+        sib_match = _SHARD_DELTA_FULL_RE.match(entry.name)
+        if not sib_match or sib_match.group("prefix") != ref_prefix:
+            continue
+        try:
+            if entry.expanduser().resolve() == ref_resolved:
+                continue
+        except OSError:
+            continue
+        candidates.append((int(sib_match.group("shard")), entry.name, entry))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    accepted: List[Tuple[int, str, Path, Dict[str, Any]]] = [
+        (ref_shard_index, source_path.name, source_path, dict(delta))
+    ]
+    seen_shards = {ref_shard_index}
+    skipped: List[Dict[str, str]] = []
+
+    for filename_shard, name, candidate in candidates:
+        try:
+            sib_delta = load_delta(candidate)
+        except (ChainCorpusError, OSError):
+            skipped.append({"path": str(candidate), "reason": "invalid_delta"})
+            continue
+
+        sib_prov = sib_delta.get("provenance")
+        if not isinstance(sib_prov, Mapping):
+            skipped.append({"path": str(candidate), "reason": "audit_not_passed"})
+            continue
+
+        audit = sib_prov.get("audit")
+        audit_status = audit.get("status") if isinstance(audit, Mapping) else None
+        if audit_status != "passed":
+            skipped.append({"path": str(candidate), "reason": "audit_not_passed"})
+            continue
+        report_sha256 = audit.get("report_sha256")
+        delta_sha256 = audit.get("delta_sha256")
+        if (
+            not isinstance(report_sha256, str)
+            or not _HEX_SHA256_RE.fullmatch(report_sha256)
+            or not isinstance(delta_sha256, str)
+            or not _HEX_SHA256_RE.fullmatch(delta_sha256)
+            or delta_sha256 != delta_payload_sha256(sib_delta)
+        ):
+            skipped.append({"path": str(candidate), "reason": "audit_not_passed"})
+            continue
+
+        sib_shard_index = sib_prov.get("shard_index")
+        sib_shard_count = sib_prov.get("shard_count")
+        if (
+            isinstance(sib_shard_index, bool)
+            or not isinstance(sib_shard_index, int)
+            or filename_shard != sib_shard_index
+        ):
+            skipped.append({
+                "path": str(candidate),
+                "reason": "filename_shard_mismatch",
+            })
+            continue
+
+        if (
+            isinstance(sib_shard_count, bool)
+            or not isinstance(sib_shard_count, int)
+            or sib_shard_count != ref_shard_count
+            or sib_shard_index < 0
+            or sib_shard_index >= sib_shard_count
+        ):
+            skipped.append({
+                "path": str(candidate),
+                "reason": "shard_count_mismatch",
+            })
+            continue
+
+        if sib_shard_index in seen_shards:
+            skipped.append({
+                "path": str(candidate),
+                "reason": "duplicate_shard_index",
+            })
+            continue
+
+        if sib_prov.get("firmware_sha256") != ref_firmware:
+            skipped.append({
+                "path": str(candidate),
+                "reason": "firmware_mismatch",
+            })
+            continue
+
+        try:
+            sib_base_canonical = canonical(
+                normalize_corpus(dict(sib_delta.get("base") or {}))
+            )
+        except (ChainCorpusError, TypeError, ValueError):
+            skipped.append({"path": str(candidate), "reason": "base_mismatch"})
+            continue
+        if sib_base_canonical != ref_base_canonical:
+            skipped.append({"path": str(candidate), "reason": "base_mismatch"})
+            continue
+
+        if sib_prov.get("campaign_sha256") != ref_campaign:
+            skipped.append({
+                "path": str(candidate),
+                "reason": "campaign_mismatch",
+            })
+            continue
+
+        seen_shards.add(sib_shard_index)
+        accepted.append((sib_shard_index, name, candidate, sib_delta))
+
+    accepted.sort(key=lambda item: (item[0], item[1]))
+    out_paths = [item[2] for item in accepted]
+    out_deltas = [item[3] for item in accepted]
+    return out_paths, out_deltas, skipped

@@ -481,6 +481,11 @@ def main(argv=None):
         help="validate exploration-only shard delta(s) without requiring the replay shard",
     )
     corpus_publish_shard.add_argument(
+        "--siblings",
+        action="store_true",
+        help="gather compatible passed sibling shard deltas beside the given delta",
+    )
+    corpus_publish_shard.add_argument(
         "--ignore-replay-policy",
         action="store_true",
         help="publish despite profile replay completeness policy failures",
@@ -758,6 +763,7 @@ def main(argv=None):
                 CorpusPublishRefused,
                 CorpusSizeLimitError,
                 corpus_inventory,
+                gather_compatible_sibling_deltas,
                 load_corpus,
                 load_corpus_snapshot,
                 load_delta,
@@ -917,8 +923,20 @@ def main(argv=None):
                         raise ValueError(
                             "--summary must use a different path from --working and --output"
                         )
+                if args.siblings and len(args.deltas) != 1:
+                    raise ValueError("--siblings requires exactly one input delta")
+                skipped_siblings = None
                 try:
-                    deltas = [load_delta(path) for path in args.deltas]
+                    delta_paths = list(args.deltas)
+                    deltas = [load_delta(path) for path in delta_paths]
+                    if args.siblings:
+                        (
+                            delta_paths,
+                            deltas,
+                            skipped_siblings,
+                        ) = gather_compatible_sibling_deltas(
+                            delta_paths[0], deltas[0]
+                        )
                     working_corpus, working_snapshot = load_corpus_snapshot(working_path)
                     delta_shards = {
                         (delta.get("provenance") or {}).get("shard_index")
@@ -937,8 +955,10 @@ def main(argv=None):
                             deltas,
                             seeds=seeds,
                             expected_shard_count=expected_shard_count,
-                            delta_paths=args.deltas,
+                            delta_paths=delta_paths,
                         )
+                        if skipped_siblings is not None:
+                            summary["skipped_siblings"] = skipped_siblings
                         if args.summary:
                             _write_json_atomic(args.summary, summary)
                         return 0
@@ -952,8 +972,10 @@ def main(argv=None):
                         require_provenance=True,
                         expected_shard_count=expected_shard_count,
                         expected_replay_shard=expected_replay_shard,
-                        delta_paths=args.deltas,
+                        delta_paths=delta_paths,
                     )
+                    if skipped_siblings is not None:
+                        summary["skipped_siblings"] = skipped_siblings
                     try:
                         output_path.parent.mkdir(parents=True, exist_ok=True)
                         if output_path.resolve() == working_path.resolve():
@@ -972,6 +994,8 @@ def main(argv=None):
                             "kept": [],
                             "refused": [{"rule": "write_failed", "reason": str(exc)}],
                         }
+                        if skipped_siblings is not None:
+                            report["skipped_siblings"] = skipped_siblings
                         if args.summary:
                             _write_json_atomic(args.summary, report)
                         _print_corpus_refusal(report)
@@ -980,9 +1004,12 @@ def main(argv=None):
                         _write_json_atomic(args.summary, summary)
                     return 0
                 except (CorpusPublishRefused, CorpusSizeLimitError) as exc:
+                    report = dict(exc.report)
+                    if skipped_siblings is not None:
+                        report["skipped_siblings"] = skipped_siblings
                     if args.summary:
-                        _write_json_atomic(args.summary, exc.report)
-                    _print_corpus_refusal(exc.report)
+                        _write_json_atomic(args.summary, report)
+                    _print_corpus_refusal(report)
                     return 1
                 except ChainCorpusError as exc:
                     report = {
@@ -994,6 +1021,8 @@ def main(argv=None):
                         "kept": [],
                         "refused": [{"rule": "invalid_delta", "reason": str(exc)}],
                     }
+                    if skipped_siblings is not None:
+                        report["skipped_siblings"] = skipped_siblings
                     if args.summary:
                         _write_json_atomic(args.summary, report)
                     _print_corpus_refusal(report)
