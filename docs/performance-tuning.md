@@ -353,10 +353,15 @@ When to enable vs skip:
   that case, snapshot save/load serialization plus periodic cold verification
   boots (`snapshot_capture_s` + `snapshot_verification_s` in
   `tardigrade perf analyze`) can outweigh the saved ROM prefix.
-- **Fail-closed fallback:** The first snapshot-started boot and every
-  `verify_every` boots thereafter are cross-checked against a cold boot. Any
-  disagreement immediately uses the cold result and switches the rest of the
-  session to cold boots (`fallback_to_cold: true`).
+- **Sampled verification and fail-closed verdict:** Verification is sampled: the
+  first snapshot-started boot and every `verify_every` boots thereafter are
+  cross-checked against a cold boot. On any disagreement, the harness uses the
+  cold result for that boot and switches remaining boots to cold
+  (`fallback_to_cold: true`), **and** marks the campaign verdict `INCONCLUSIVE`
+  and fails `--require-complete-state-search`
+  (`snapshot_start.verifications_failed`) because up to `verify_every - 1`
+  earlier snapshot-started boots between the last passing check and the
+  mismatch were not verified cold.
 
 See [Snapshot-before-first-persistent-read boot starts](writing-profiles.md#snapshot-before-first-persistent-read-boot-starts-snapshot_start)
 for safety-gate details.

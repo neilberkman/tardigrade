@@ -260,11 +260,18 @@ def complete_state_search_policy_reason(
                 "recovery_state_search.snapshot_start.verifications_failed "
                 "must be a non-negative integer, got {!r}"
             ).format(snap_failed)
-        if snap_failed > 0 and not bool(snapshot_report.get("fallback_to_cold")):
+        if snap_failed > 0:
+            if not bool(snapshot_report.get("fallback_to_cold")):
+                return (
+                    "recovery_state_search.snapshot_start.verifications_failed "
+                    "must be zero, got {!r} (recorded verification failure "
+                    "without falling back to cold boots)"
+                ).format(snap_failed)
             return (
-                "recovery_state_search.snapshot_start recorded verification "
-                "failure without falling back to cold boots"
-            )
+                "recovery_state_search.snapshot_start.verifications_failed "
+                "must be zero, got {!r} (earlier snapshot-started boots are "
+                "unverified)"
+            ).format(snap_failed)
         fu_failed = snapshot_report.get("followup_verifications_failed", 0)
         if (
             not isinstance(fu_failed, int)
@@ -275,11 +282,18 @@ def complete_state_search_policy_reason(
                 "recovery_state_search.snapshot_start.followup_verifications_failed "
                 "must be a non-negative integer, got {!r}"
             ).format(fu_failed)
-        if fu_failed > 0 and not bool(snapshot_report.get("followup_fallback_to_cold")):
+        if fu_failed > 0:
+            if not bool(snapshot_report.get("followup_fallback_to_cold")):
+                return (
+                    "recovery_state_search.snapshot_start.followup_verifications_failed "
+                    "must be zero, got {!r} (recorded follow-up verification "
+                    "failure without falling back follow-up cycles to cold boots)"
+                ).format(fu_failed)
             return (
-                "recovery_state_search.snapshot_start recorded follow-up verification "
-                "failure without falling back follow-up cycles to cold boots"
-            )
+                "recovery_state_search.snapshot_start.followup_verifications_failed "
+                "must be zero, got {!r} (earlier follow-up snapshot-started "
+                "boots are unverified)"
+            ).format(fu_failed)
     if "workers" in search:
         worker_count, error = _count(search, "workers", "recovery_state_search")
         if error:
@@ -4534,6 +4548,31 @@ def control_exhibits_finding(
     return control_summary.get("control_semantic_assertions_passed") is True
 
 
+def _snapshot_start_mismatch_reason(sweep_summary: Dict[str, Any]) -> Optional[str]:
+    """Return an INCONCLUSIVE reason when sampled snapshot verification disagreed."""
+    search = sweep_summary.get("recovery_state_search")
+    if not isinstance(search, dict):
+        return None
+    snapshot_report = search.get("snapshot_start")
+    if not isinstance(snapshot_report, dict):
+        return None
+    snap_failed = int(snapshot_report.get("verifications_failed", 0) or 0)
+    if snap_failed > 0:
+        return (
+            "snapshot_start verification mismatch "
+            "(snapshot_start.verifications_failed={}): earlier snapshot-started "
+            "boots are unverified"
+        ).format(snap_failed)
+    fu_failed = int(snapshot_report.get("followup_verifications_failed", 0) or 0)
+    if fu_failed > 0:
+        return (
+            "snapshot_start follow-up verification mismatch "
+            "(snapshot_start.followup_verifications_failed={}): earlier "
+            "follow-up snapshot-started boots are unverified"
+        ).format(fu_failed)
+    return None
+
+
 def compute_verdict(
     sweep_summary: Dict[str, Any],
     profile_expect: Any,
@@ -4624,6 +4663,7 @@ def compute_verdict(
     partial_staging_integrity_reason = _partial_staging_integrity_gate_reason(
         partial_staging_summary
     )
+    snapshot_mismatch_reason = _snapshot_start_mismatch_reason(sweep_summary)
     campaign_integrity = sweep_summary.get("campaign_integrity") or {}
     intentional_control_only_campaign = bool(
         isinstance(campaign_integrity, dict)
@@ -4704,6 +4744,8 @@ def compute_verdict(
         verdict = "FAIL \u2014 {}".format(partial_staging_integrity_reason)
     elif sweep_summary.get("per_mode_findings_error"):
         verdict = "FAIL \u2014 {}".format(sweep_summary["per_mode_findings_error"])
+    elif snapshot_mismatch_reason:
+        verdict = "INCONCLUSIVE \u2014 {}".format(snapshot_mismatch_reason)
     elif (
         coverage_gate_reason
         and not found_issues

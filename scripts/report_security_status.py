@@ -185,6 +185,24 @@ def _runtime_incomplete_reasons(
                 source, _nonnegative_int(runtime, "candidate_findings", context=source)
             )
         )
+    search = runtime.get("recovery_state_search")
+    if isinstance(search, Mapping):
+        snap = search.get("snapshot_start")
+        if isinstance(snap, Mapping):
+            snap_failed = int(snap.get("verifications_failed", 0) or 0)
+            if snap_failed > 0:
+                reasons.append(
+                    "{} reports snapshot_start.verifications_failed={}".format(
+                        source, snap_failed
+                    )
+                )
+            fu_failed = int(snap.get("followup_verifications_failed", 0) or 0)
+            if fu_failed > 0:
+                reasons.append(
+                    "{} reports snapshot_start.followup_verifications_failed={}".format(
+                        source, fu_failed
+                    )
+                )
     return reasons
 
 
