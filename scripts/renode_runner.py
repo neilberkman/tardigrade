@@ -883,6 +883,7 @@ def load_partial_batch_checkpoint(
     if not ck_path.is_file():
         return []
     parsed: List[Dict[str, Any]] = []
+    row_read_fault_summaries: List[Optional[Dict[str, Any]]] = []
     try:
         raw_text = ck_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -898,7 +899,11 @@ def load_partial_batch_checkpoint(
             break
         if not isinstance(row, dict):
             break
+        row_rf = row.pop("_checkpoint_read_fault_summary", None)
         parsed.append(row)
+        row_read_fault_summaries.append(
+            row_rf if isinstance(row_rf, dict) else None
+        )
         if len(parsed) >= len(expected_fault_points):
             break
     if not parsed:
@@ -913,13 +918,32 @@ def load_partial_batch_checkpoint(
             else None
         )
         try:
-            return _validate_batch_results(
+            validated = _validate_batch_results(
                 candidate,
                 prefix_points,
                 fault_types_list=prefix_types,
             )
         except Exception:
             continue
+        if validated and isinstance(validated[0], dict):
+            summary_payload: Optional[Dict[str, Any]] = None
+            for idx in range(count - 1, -1, -1):
+                candidate_rf = row_read_fault_summaries[idx]
+                if isinstance(candidate_rf, dict):
+                    summary_payload = candidate_rf
+                    break
+            if summary_payload is None:
+                sidecar = Path(str(result_file) + ".read_fault_summary.json")
+                if sidecar.is_file():
+                    try:
+                        loaded = json.loads(sidecar.read_text(encoding="utf-8"))
+                    except (OSError, ValueError, TypeError):
+                        loaded = None
+                    if isinstance(loaded, dict):
+                        summary_payload = loaded
+            if summary_payload is not None:
+                validated[0].setdefault("read_fault_summary", summary_payload)
+        return validated
     return []
 
 
