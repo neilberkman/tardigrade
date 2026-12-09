@@ -645,8 +645,8 @@ class TestConcurrentStateSearch(unittest.TestCase):
             "first_cuts_out_of_range": 0,
             "first_cut_programs_out_of_range": 0,
             "first_cut_erases_out_of_range": 0,
-            "cross_checks_run": 0,
-            "cross_checks_passed": 0,
+            "cross_checks_run": 1,
+            "cross_checks_passed": 1,
             "workers": 4,
             "worker_utilization": {
                 "workers": 4,

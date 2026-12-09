@@ -451,6 +451,48 @@ def complete_state_search_policy_reason(
         return "unclassified_findings must be a non-negative integer"
     if unclassified:
         return "unclassified_findings must be zero, got {}".format(unclassified)
+
+    preflight = search.get("determinism_preflight")
+    preflight_passed = False
+    if isinstance(preflight, list) and preflight:
+        preflight_passed = all(
+            isinstance(item, dict)
+            and item.get("matched", True) is not False
+            and item.get("ok", True) is not False
+            for item in preflight
+        )
+    elif isinstance(preflight, dict):
+        preflight_samples = int(
+            preflight.get(
+                "passed",
+                preflight.get("samples_passed", preflight.get("samples", 0)),
+            )
+            or 0
+        )
+        preflight_failed = int(preflight.get("failed", 0) or 0)
+        preflight_passed = preflight_samples > 0 and preflight_failed == 0
+    if not preflight_passed and isinstance(read_set_report, dict):
+        preflight_passed = read_set_report.get("determinism_verified") is True
+    deeper_booted_raw = search.get("deeper_cut_states_booted")
+    if isinstance(deeper_booted_raw, int) and not isinstance(deeper_booted_raw, bool):
+        deeper_booted = deeper_booted_raw
+    else:
+        deeper_booted = max(0, states_booted - computed)
+    cross_check_every_cfg = search.get("cross_check_every")
+    cross_checks_disabled = (
+        isinstance(cross_check_every_cfg, int)
+        and not isinstance(cross_check_every_cfg, bool)
+        and cross_check_every_cfg == 0
+    )
+    if (
+        checks_run == 0
+        and not preflight_passed
+        and (deeper_booted > 0 or cross_checks_disabled)
+    ):
+        return (
+            "recovery_state_search.cross_checks_run must be at least 1 "
+            "(or a passing determinism_preflight must run)"
+        )
     return None
 
 
