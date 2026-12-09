@@ -496,6 +496,9 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Linear fault planning, bisect-indexed failure-explanation attribution, and cached DWARF line indexes:**
+  - Replaced list-membership checks in `scripts/fault_plan.py` (`sample_operation_cuts()` and `assign_operation_cut_modes()`) with set lookups, reducing 40,000-candidate-per-kind planning from quadratic to linear time.
+  - Added `OperationIndex` and `build_operation_index()` in `scripts/recovery_search.py` using size-bucketed `bisect` overlap queries, reused a single calibration `OperationIndex` across rows in `scripts/recovery_explanation.py` and `scripts/recovery_search.py`, and cached `SourceLocations.index` on disk keyed by ELF SHA-256 under `XDG_CACHE_HOME/tardigrade/dwarf_index` (declaring `XDG_CACHE_HOME` in `scripts/env_options.py`).
 - **Generated CLI reference (`docs/cli-reference.md`), complete parser help coverage, option-role checks, and docs CLI lint:**
   - Added `scripts/cli_option_specs.py` providing a single shared help table (`SHARED_AUDIT_OPTION_HELP`) for the 18 options defined on both `tardigrade audit` and `scripts/audit_bootloader.py`, uniform exit-status/environment-variable `--help` epilogs across every `tardigrade` subcommand and `./demo`, and cross-parser option-role consistency enforcement (`input_path`, `output_path`, `flag`, `count`, `value`).
   - Added `tardigrade.cli.build_arg_parser()` and populated help text (stating defaults, ranges/choices, and units) for every previously undocumented option and positional argument across all 12 `tardigrade` subcommands; corrected `--fault-end`, `--evaluation-mode`, and `--keep-run-artifacts` help text in `scripts/audit_bootloader.py`; and removed the broken `scripts/audit_bootloader.py` epilog fallback.

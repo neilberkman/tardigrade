@@ -477,6 +477,7 @@ Boolean variables accept `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`
 | `TARDIGRADE_CGROUP_DIR` | `path` | `auto (/proc/self/cgroup)` | `audit` | Explicit cgroup v2 directory read for memory-aware worker sizing (disables ancestor walk). |
 | `TARDIGRADE_CALIBRATION_HMAC_KEY_FILE` | `path` | `XDG_STATE_HOME/tardigrade/calibration_cache.key` | `audit` | Path to the HMAC key file used to authenticate reusable calibration cache files. |
 | `XDG_STATE_HOME` | `path` | `~/.local/state` | `audit` | Base directory for default calibration cache HMAC key storage. |
+| `XDG_CACHE_HOME` | `path` | `~/.cache` | `audit`, `report`, `debug`, `export-repro` | Base directory for per-user caches (including DWARF line-index caches). |
 | `TARDIGRADE_RUNNER_IMAGE` | `string` | `tardigrade-runner:1.17.1` | `demo` | Docker image tag built and run by ./demo --docker. |
 | `TARDIGRADE_DEMO_IMAGE` | `string` | `TARDIGRADE_RUNNER_IMAGE` | `demo` | Override Docker image name used by ./demo --docker. |
 | `TARDIGRADE_DEMO_CONTAINER_PREFIX` | `string` | `tardigrade-demo` | `demo` | Docker container name prefix for ./demo --docker runs. |
