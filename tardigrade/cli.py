@@ -469,9 +469,36 @@ def main(argv=None):
 
     parser = argparse.ArgumentParser(prog="tardigrade", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
-    check = commands.add_parser("doctor", help="check the local execution environment", allow_abbrev=False)
+    doctor_cmd = commands.add_parser("doctor", help="check the local execution environment", allow_abbrev=False)
     runner = os.environ.get("RENODE_TEST", "renode-test")
-    check.add_argument("--renode-test", default=runner)
+    doctor_cmd.add_argument("--renode-test", default=runner)
+    check_cmd = commands.add_parser(
+        "check",
+        help="validate one or more profiles without launching Renode",
+        allow_abbrev=False,
+    )
+    check_cmd.add_argument(
+        "--profile",
+        action="append",
+        required=True,
+        type=Path,
+        help="profile YAML path to validate (repeat to check multiple profiles)",
+    )
+    check_cmd.add_argument(
+        "--strict-profile",
+        action="store_true",
+        help="enable strict profile validation (asset containment and observable criteria)",
+    )
+    check_cmd.add_argument(
+        "--allow-unknown-keys",
+        action="store_true",
+        help="allow unknown profile keys during local migration (ignored with --strict-profile)",
+    )
+    check_cmd.add_argument(
+        "--repo-root",
+        type=Path,
+        help="target checkout used by profile paths",
+    )
     init = commands.add_parser("init", help="derive a starter profile from build artifacts", allow_abbrev=False)
     init.add_argument("--bootloader", required=True, type=Path)
     init.add_argument("--primary", required=True, type=Path)
@@ -850,6 +877,43 @@ def main(argv=None):
         parser.error(f"unrecognized arguments: {' '.join(unknown)}")
     if args.command == "doctor":
         return doctor(args)
+    if args.command == "check":
+        sys.path.insert(0, str(RUNTIME / "scripts"))
+        import audit_bootloader
+        from profile_loader import ProfileError
+
+        explicit_repo_root = (
+            args.repo_root.expanduser().resolve()
+            if args.repo_root is not None
+            else None
+        )
+        any_failed = False
+        for raw_profile in args.profile:
+            resolved_profile = raw_profile.expanduser().resolve()
+            workdir = _audit_workdir(resolved_profile, repo_root=explicit_repo_root)
+            try:
+                loaded = audit_bootloader.check_profile(
+                    resolved_profile,
+                    repo_root=workdir,
+                    strict=bool(args.strict_profile),
+                    strict_root=workdir,
+                    allow_unknown_keys=bool(args.allow_unknown_keys),
+                )
+            except ProfileError as exc:
+                print(
+                    f"PROFILE ERROR ({raw_profile}): {exc}",
+                    file=sys.stderr,
+                )
+                any_failed = True
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(
+                    f"PROFILE ERROR ({raw_profile}): {exc}",
+                    file=sys.stderr,
+                )
+                any_failed = True
+            else:
+                print(f"OK {loaded.name}")
+        return 2 if any_failed else 0
     if args.command == "export-repro":
         sys.path.insert(0, str(RUNTIME / "scripts"))
         import export_repro as export_repro_mod

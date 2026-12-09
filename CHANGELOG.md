@@ -32,6 +32,10 @@ or a `Changelog: none` line in the PR description or commit message).
   HTML, JUnit XML, and SARIF reports directly as documented in
   `docs/installed-command.md`.
 - Additional installed `tardigrade` subcommands and audit options:
+  - `tardigrade check`: validates one or more profiles (`--profile`,
+    repeatable, with optional `--strict-profile`, `--allow-unknown-keys`, and
+    `--repo-root`) using the audit's exact loader and pre-Renode runtime-input
+    checks without launching Renode or writing files.
   - `tardigrade bisect`: finds a change in a repeated point verdict across
     builds (`tardigrade/verdict_bisect.py`).
   - `tardigrade demo`: runs the one-command demo workflow.
@@ -486,6 +490,19 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Profile validation (`shard_partition`, `evaluation_mode`, `invariant_config`, `writeback.barriers`):**
+  - `state_search.shard_partition` now defaults to `state_identity` only when
+    absent and refuses present falsy/empty/non-string values (`""`, `null`, `0`,
+    `false`) with `ProfileError`.
+  - `fault_sweep.evaluation_mode` is now parsed, case-normalized, and validated
+    once (`execute` or `state`, refusing unknown values such as `banana` or
+    `exec` and empty/non-string values) before any execute-only or platform
+    compatibility checks run, unifying default/strict/component mode checks.
+  - Added strict built-in key validation for `invariant_config` (when
+    `invariant_providers` is empty), load-time shape validation and required
+    config enforcement for `atomic_state_groups` and `monotonic_state_fields`,
+    and load-time validation and ELF symbol resolution for
+    `fault_sweep.writeback.barriers[]` (`{address}` or `{symbol}`).
 - **Chain-corpus replay preflight and resolution accuracy:**
   - `state_search.replay_only: true` (and `--replay-only`) now refuses a
     configured corpus whose active entry count (after importing `seed_chains`)

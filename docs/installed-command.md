@@ -75,10 +75,19 @@ publication. A completed profile passes the strict loader before any boot.
 ## Run the commands
 
 ```sh
+tardigrade check --profile audit/starter.yaml --strict-profile
 tardigrade audit --profile audit/starter.yaml --output audit/control.json
 tardigrade report --input audit/control.json --output audit/control.html
 tardigrade demo --output-dir results/demo
 ```
+
+`check` validates one or more profile YAML files (repeatable `--profile`,
+optional `--strict-profile`, `--allow-unknown-keys`, and `--repo-root`) using
+the exact loader and pre-Renode runtime-input, `.repl`, slot, and
+evaluation-mode checks that `tardigrade audit` runs at startup, without
+requiring Renode or writing any files. It prints `OK <profile.name>` for each
+valid profile and exits `0` when all pass or `2` with the refusal message on
+stderr when any profile fails.
 
 `audit` runs the profile-driven audit runtime (`scripts/audit_bootloader.py`,
 `scripts/run_runtime_fault_sweep.py`, `tests/ota_fault_point.robot` and the
