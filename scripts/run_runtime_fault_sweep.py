@@ -37625,8 +37625,33 @@ def _execute_main_dispatch():
         if results:
             results[0]['image_loads'] = image_load_provenance()
         if batch_mode:
-            with open(result_file, 'w') as f:
-                f.write(_json_dump_text(results))
+            _rf_tmp_path = str(result_file) + '.tmp'
+            _rf_text = _json_dump_text(results)
+            try:
+                with open(_rf_tmp_path, 'w') as f:
+                    f.write(_rf_text)
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except Exception:
+                        pass
+                if hasattr(os, 'replace'):
+                    os.replace(_rf_tmp_path, result_file)
+                else:
+                    try:
+                        if os.path.exists(result_file):
+                            os.remove(result_file)
+                    except Exception:
+                        pass
+                    os.rename(_rf_tmp_path, result_file)
+            except Exception:
+                try:
+                    if os.path.exists(_rf_tmp_path):
+                        os.remove(_rf_tmp_path)
+                except Exception:
+                    pass
+                with open(result_file, 'w') as f:
+                    f.write(_rf_text)
             if _batch_ck_path:
                 try:
                     if os.path.exists(_batch_ck_path):

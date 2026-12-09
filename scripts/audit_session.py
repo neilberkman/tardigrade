@@ -36,6 +36,7 @@ from renode_runner import (
     configured_renode_control_budget,
     configured_renode_point_budget,
     externalize_large_runtime_payloads,
+    load_complete_batch_result_file,
     load_partial_batch_checkpoint,
     merge_robot_vars,
     parse_renode_point_timeout,
@@ -680,6 +681,14 @@ class PersistentAuditSession:
                 req, timeout_s=float(timeout_s), progress_file=progress_file
             )
         except RenodeTimeoutError as exc:
+            complete_rows = load_complete_batch_result_file(
+                batch_result_file,
+                [int(x) for x in fault_points],
+                expected_fault_types=normalized_fault_types,
+            )
+            if complete_rows is not None:
+                self.commands_run.append("batch")
+                return complete_rows
             partial_rows = load_partial_batch_checkpoint(
                 batch_result_file,
                 [int(x) for x in fault_points],

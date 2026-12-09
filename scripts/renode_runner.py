@@ -897,6 +897,47 @@ def batch_checkpoint_path(result_file: Path) -> Path:
     return Path(str(result_file) + ".partial.jsonl")
 
 
+def _attach_read_fault_sidecar_if_present(
+    result_file: Path, target: Dict[str, Any]
+) -> None:
+    sidecar = Path(str(result_file) + ".read_fault_summary.json")
+    if not sidecar.is_file():
+        return
+    try:
+        loaded = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return
+    if isinstance(loaded, dict):
+        target.setdefault("read_fault_summary", loaded)
+
+
+def load_complete_batch_result_file(
+    result_file: Path,
+    expected_fault_points: List[int],
+    expected_fault_types: Optional[List[str]] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """Validate and return a completed batch result file written before timeout, or None."""
+    if not result_file.is_file():
+        return None
+    try:
+        data = json.loads(result_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, list):
+        return None
+    try:
+        validated = _validate_batch_results(
+            data,
+            expected_fault_points,
+            fault_types_list=expected_fault_types,
+        )
+    except Exception:
+        return None
+    if validated and isinstance(validated[0], dict):
+        _attach_read_fault_sidecar_if_present(result_file, validated[0])
+    return validated
+
+
 def load_partial_batch_checkpoint(
     result_file: Path,
     expected_fault_points: List[int],
@@ -2109,6 +2150,23 @@ def run_batch(
         except subprocess.TimeoutExpired as exc:
             out = _relative_tool_diagnostic(exc.stdout or "")
             err = _relative_tool_diagnostic(exc.stderr or "")
+            complete_rows = load_complete_batch_result_file(
+                result_file,
+                fault_points,
+                expected_fault_types=fault_types_list,
+            )
+            if complete_rows is not None:
+                if state_search_batch and complete_rows and isinstance(complete_rows[0], dict):
+                    summary = complete_rows[0].get("recovery_state_search_summary")
+                    if summary and summary.get("stopped_reason") in (
+                        "complete", "max_wall_time_s", "max_new_states", "coverage_plateau",
+                    ):
+                        if partial is not None:
+                            partial.unlink(missing_ok=True)
+                        if summary.get("complete") and checkpoint is not None and checkpoint.exists():
+                            if had_checkpoint:
+                                checkpoint.unlink(missing_ok=True)
+                return complete_rows
             partial_rows = load_partial_batch_checkpoint(
                 result_file,
                 fault_points,
