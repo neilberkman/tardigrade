@@ -865,16 +865,22 @@ def test_explicit_zero_point_control_does_not_require_calibration_activity() -> 
 
 
 def test_control_only_expectation_opt_in_remains_supported() -> None:
-    expect = _expect(should_find_issues=True, allow_control_only=True)
+    expect = _expect(
+        should_find_issues=True,
+        allow_control_only=True,
+    )
+    expect.control_outcome = "wrong_image"
     profile = SimpleNamespace(
         expect=expect,
         fault_sweep=None,
         metadata_fault_regions=[],
     )
-    summary = summarize_runtime_sweep([_control()], profile=profile)
+    control = _control()
+    control["boot_outcome"] = "wrong_image"
+    summary = summarize_runtime_sweep([control], profile=profile)
 
     assert summary["campaign_intentionally_control_only"] is True
-    assert compute_verdict(summary, expect) == "PASS \u2014 control exhibits expected success"
+    assert compute_verdict(summary, expect) == "PASS \u2014 control exhibits expected wrong_image"
 
 
 def test_timed_out_control_cannot_validate_control_only_campaign() -> None:

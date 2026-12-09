@@ -661,6 +661,19 @@
               "x-stability": "stable",
               "minimum": 0
             },
+            "control_semantic_assertions_passed": {
+              "type": "boolean",
+              "description": "True when configured semantic_assertions.control evaluated and passed on the clean control.",
+              "x-stability": "diagnostic"
+            },
+            "finding_codes": {
+              "type": "array",
+              "description": "Finding codes recorded on the clean control.",
+              "x-stability": "diagnostic",
+              "items": {
+                "type": "string"
+              }
+            },
             "control_only_issue_baseline": {
               "type": "boolean",
               "description": "True when allow_control_only_issues permitted non-zero control issues as expected.",

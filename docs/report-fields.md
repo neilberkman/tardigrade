@@ -326,6 +326,8 @@ Unfaulted clean-control baseline summary.
 | `fault_class` | string \\| null | `stable` | no | `boot_count_exhausted`, `boot_count_suppressed`, `candidate`, `config_crash`, `config_lost`, `defense_in_depth`, `harness_artifact`, `incomplete`, `infrastructure_error`, `low_confidence`, `memory_checks_unmet`, `metadata_delta_violation`, `previous_image`, `recoverable`, `resilient_rollback`, `rollback_accepted`, `rollback_floor_decreased`, `safe_dos`, `self_healed`, `silent_corruption`, `skipped`, `toctou_corruption`, `unrecoverable`, `writeback_buffer_loss`, `wrong_image`, `checkpoint_pending`, `checkpoint_snapshot`, `pending_shard_merge`, `null` | Classification of the control boot. |
 | `status` | string \\| null | `stable` | no | `cut_and_judged`, `not_cut`, `infrastructure_failure`, `skipped`, `null` | Execution status of the clean control row. |
 | `issue_count` | integer | `stable` | no | — | Number of issue reasons observed on the clean control. |
+| `control_semantic_assertions_passed` | boolean | `diagnostic` | no | — | True when configured semantic_assertions.control evaluated and passed on the clean control. |
+| `finding_codes` | array | `diagnostic` | no | — | Finding codes recorded on the clean control. |
 | `control_only_issue_baseline` | boolean | `diagnostic` | no | — | True when allow_control_only_issues permitted non-zero control issues as expected. |
 | `hard_fault_reason` | string \\| null | `stable` | no | — | Decoded hard-fault signal summary appended to control-check failure verdicts. |
 | `effective_failed_checks` | array | `stable` | no | — | Checks that failed on the effective boot cycle. |

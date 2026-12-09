@@ -1056,7 +1056,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("should_find_issues", "bool", "`false`", "always", "Whether the audit is expected to find issues."),
             _f("control_outcome", "string", "`success`", "always", "Expected outcome of the clean control boot."),
             _f("allow_semantic_only_issues", "bool", "`false`", "always", "Allow semantic-only findings to satisfy `should_find_issues: true`."),
-            _f("allow_control_only_issues", "bool", "`false`", "always", "Allow control-only findings without faulted-point findings."),
+            _f("allow_control_only_issues", "bool", "`false`", "always", "Allow control-only findings without faulted-point findings; when `control_outcome` is `success`, still requires a control finding (such as non-zero `control.issue_count`, failed control checks, finding codes, or passing `semantic_assertions.control`)."),
             _f("allow_followup_timeout", "bool", "`false`", "always", "Allow follow-up boot cycles to time out."),
             _f("required_issue_reasons", "list<string>", "`[]`", "always", "Specific issue reason substrings that must appear in findings."),
             _f("ignored_issue_fault_types", "list<string>", "`[]`", "always", "Fault types whose findings are excluded from verdict gating."),

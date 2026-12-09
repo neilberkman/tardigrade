@@ -2951,7 +2951,7 @@ expect:
   allow_control_only_issues: true
 ```
 
-When `allow_control_only_issues: true` and the control boot matches `control_outcome`, tardigrade treats the profile as having found issues even if the fault sweep itself produces no additional issue points. Without this flag, a sweep with zero fault-induced issues would fail the `should_find_issues: true` assertion.
+When `allow_control_only_issues: true` and the control boot matches `control_outcome`, tardigrade treats the profile as having found issues even if the fault sweep itself produces no additional issue points — subject to the clean-verdict calibration coverage gate (unless the campaign is intentionally control-only) and concrete control-finding evidence. When `control_outcome` is a failure outcome (such as `wrong_image`, `hard_fault`, or `previous_image`), matching that outcome is itself the control finding. When `control_outcome` is `success`, `allow_control_only_issues: true` does not pass a completely clean control: it requires a control finding (`control.issue_count > 0`, failed control checks, control finding codes, or passing `semantic_assertions.control` assertions such as a state-probe check). Without this flag, a sweep with zero fault-induced issues would fail the `should_find_issues: true` assertion.
 
 Additional `expect` controls:
 
@@ -7302,7 +7302,7 @@ Renode emulation clock settings.
 | `should_find_issues` | bool | `false` | always | Whether the audit is expected to find issues. |
 | `control_outcome` | string | `success` | always | Expected outcome of the clean control boot. |
 | `allow_semantic_only_issues` | bool | `false` | always | Allow semantic-only findings to satisfy `should_find_issues: true`. |
-| `allow_control_only_issues` | bool | `false` | always | Allow control-only findings without faulted-point findings. |
+| `allow_control_only_issues` | bool | `false` | always | Allow control-only findings without faulted-point findings; when `control_outcome` is `success`, still requires a control finding (such as non-zero `control.issue_count`, failed control checks, finding codes, or passing `semantic_assertions.control`). |
 | `allow_followup_timeout` | bool | `false` | always | Allow follow-up boot cycles to time out. |
 | `required_issue_reasons` | list<string> | `[]` | always | Specific issue reason substrings that must appear in findings. |
 | `ignored_issue_fault_types` | list<string> | `[]` | always | Fault types whose findings are excluded from verdict gating. |

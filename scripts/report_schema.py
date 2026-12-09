@@ -352,6 +352,17 @@ def _control_summary_schema() -> Dict[str, Any]:
                 nullable=True,
             ),
             "issue_count": _nonneg_int("Number of issue reasons observed on the clean control.", stability="stable"),
+            "control_semantic_assertions_passed": _prop(
+                "boolean",
+                "True when configured semantic_assertions.control evaluated and passed on the clean control.",
+                stability="diagnostic",
+            ),
+            "finding_codes": _prop(
+                "array",
+                "Finding codes recorded on the clean control.",
+                stability="diagnostic",
+                items={"type": "string"},
+            ),
             "control_only_issue_baseline": _prop(
                 "boolean",
                 "True when allow_control_only_issues permitted non-zero control issues as expected.",

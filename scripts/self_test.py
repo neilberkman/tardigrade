@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from report_formats import add_report_options, child_report_args, collect_child_reports, validate_report_paths
 from profile_loader import load_profile_raw
+from audit_report import control_exhibits_finding
 from fault_types import TRACE_COVERAGE_FAULT_TYPES, _fault_type_label
 from verdicts import expectation_requires_findings, is_exploratory_expectation
 
@@ -705,6 +706,7 @@ def check_verdict(
     control_only_issue = (
         (allow_control_only_issues or intentional_control_only)
         and control_outcome == expected_control_outcome
+        and control_exhibits_finding(control, expected_control_outcome)
     )
 
     # A fault finding cannot compensate for a missing or bad clean baseline.
