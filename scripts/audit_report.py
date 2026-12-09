@@ -1192,14 +1192,31 @@ def summarize_known_findings(
             candidate_states.add(identity)
 
     def add_codes_and_checks(
-        row: Dict[str, Any], codes: set[str], checks: set[str]
+        row: Dict[str, Any],
+        codes: set[str],
+        checks: set[str],
+        memory_checks: Optional[set[str]] = None,
     ) -> None:
+        from result_checks import _failed_memory_check_items, _memory_check_name
+
         codes.update(str(value) for value in (row.get("finding_codes") or ()))
+        saw_memory_in_effective = False
         for failed in row.get("effective_failed_checks") or ():
-            if isinstance(failed, dict) and failed.get("name"):
-                checks.add(str(failed["name"]))
+            if isinstance(failed, dict):
+                kind = str(failed.get("kind") or "").strip().lower()
+                name = failed.get("name")
+                if kind == "memory_check":
+                    saw_memory_in_effective = True
+                    if memory_checks is not None and name:
+                        memory_checks.add(str(name))
+                    continue
+                if name:
+                    checks.add(str(name))
             elif failed:
                 checks.add(str(failed))
+        if memory_checks is not None and not saw_memory_in_effective:
+            for idx, item in enumerate(_failed_memory_check_items(row)):
+                memory_checks.add(_memory_check_name(item, idx))
         for field in (
             "invariant_violations",
             "semantic_assertion_failures",
@@ -2421,14 +2438,20 @@ def summarize_known_findings(
     ) -> bool:
         codes: set[str] = set()
         checks: set[str] = set()
-        add_codes_and_checks(row, codes, checks)
+        memory_checks: set[str] = set()
+        add_codes_and_checks(row, codes, checks, memory_checks)
         legacy_codes = {str(value) for value in item.get("finding_codes") or ()}
         legacy_checks = {str(value) for value in item.get("failed_checks") or ()}
+        legacy_memory_checks = {
+            str(value) for value in item.get("failed_memory_checks") or ()
+        }
         loose_codes = set(codes)
         if row.get("finding_class"):
             loose_codes.add(str(row["finding_class"]))
-        if (legacy_codes or legacy_checks) and not (
-            loose_codes.intersection(legacy_codes) or checks.intersection(legacy_checks)
+        if (legacy_codes or legacy_checks or legacy_memory_checks) and not (
+            loose_codes.intersection(legacy_codes)
+            or checks.intersection(legacy_checks)
+            or memory_checks.intersection(legacy_memory_checks)
         ):
             return False
         exact_codes = {str(value) for value in item.get("exactly_finding_codes") or ()}
@@ -2460,6 +2483,19 @@ def summarize_known_findings(
             return False
         forbidden_checks = {str(value) for value in item.get("none_failed_checks") or ()}
         if checks.intersection(forbidden_checks):
+            return False
+        exact_memory_checks = {
+            str(value) for value in item.get("exactly_failed_memory_checks") or ()
+        }
+        if (
+            "exactly_failed_memory_checks" in item
+            and memory_checks != exact_memory_checks
+        ):
+            return False
+        forbidden_memory_checks = {
+            str(value) for value in item.get("none_failed_memory_checks") or ()
+        }
+        if memory_checks.intersection(forbidden_memory_checks):
             return False
         ranges = item.get("cut_index_ranges") or {}
         if ranges and not row_cut_range_match(row, ranges):
@@ -2526,10 +2562,12 @@ def summarize_known_findings(
         def evidence(row: Dict[str, Any]) -> Dict[str, Any]:
             codes: set[str] = set()
             checks: set[str] = set()
-            add_codes_and_checks(row, codes, checks)
+            memory_checks: set[str] = set()
+            add_codes_and_checks(row, codes, checks, memory_checks)
             return {
                 "codes": codes,
                 "checks": checks,
+                "memory_checks": memory_checks,
                 "finding_class": row.get("finding_class"),
                 "fault_class": row.get("fault_class"),
                 "boot_outcomes": cycle_outcomes(row),
@@ -2595,8 +2633,9 @@ def summarize_known_findings(
         rows = rows_by_state.get(identity) or []
         codes: set[str] = set()
         checks: set[str] = set()
+        memory_checks: set[str] = set()
         for row in rows:
-            add_codes_and_checks(row, codes, checks)
+            add_codes_and_checks(row, codes, checks, memory_checks)
         matches = [
             str(item["name"])
             for item in classes
@@ -2616,13 +2655,16 @@ def summarize_known_findings(
         if reason is None:
             counts[matches[0]] += 1
         else:
-            unclassified.append({
+            unclassified_entry: Dict[str, Any] = {
                 "state": identity,
                 "reason": reason,
                 "matches": matches,
                 "finding_codes": sorted(codes),
                 "failed_checks": sorted(checks),
-            })
+            }
+            if memory_checks:
+                unclassified_entry["failed_memory_checks"] = sorted(memory_checks)
+            unclassified.append(unclassified_entry)
     return {
         "counts": counts,
         "unclassified": len(unclassified),

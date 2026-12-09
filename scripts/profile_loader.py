@@ -12732,6 +12732,11 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
             "exactly_failed_checks", "exact_failed_checks", "failed_checks_exact",
             "failed_checks_exactly",
             "none_failed_checks", "excluded_failed_checks", "failed_checks_none",
+            "failed_memory_checks",
+            "exactly_failed_memory_checks", "exact_failed_memory_checks",
+            "failed_memory_checks_exact", "failed_memory_checks_exactly",
+            "none_failed_memory_checks", "excluded_failed_memory_checks",
+            "failed_memory_checks_none",
             "cut_index_ranges", "cut_index_range", "cut_ranges", "cut_indices",
             "cut_chain", "cut_chain_matcher", "chain_matcher", "chain_cuts",
             "chain_length", "cut_chain_length", "stable_chain_ids", "chain_ids",
@@ -12790,6 +12795,47 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
                 matchers[canonical] = _known_finding_string_list(
                     supplied[0], context + "." + canonical
                 )
+        failed_memory_checks_value = entry.get("failed_memory_checks")
+        structured_failed_memory_checks: Dict[str, Any] = {}
+        if isinstance(failed_memory_checks_value, dict):
+            mem_unknown = sorted(
+                set(failed_memory_checks_value) - {"any", "exact", "exactly", "none"}
+            )
+            if mem_unknown:
+                raise ProfileError(
+                    context + ".failed_memory_checks: unknown field(s): "
+                    + ", ".join(mem_unknown)
+                )
+            structured_failed_memory_checks = failed_memory_checks_value
+            failed_memory_checks_value = structured_failed_memory_checks.get("any")
+        matchers["failed_memory_checks"] = _known_finding_string_list(
+            failed_memory_checks_value, context + ".failed_memory_checks"
+        )
+        for canonical, aliases in (
+            ("exactly_failed_memory_checks", (
+                "exactly_failed_memory_checks", "exact_failed_memory_checks",
+                "failed_memory_checks_exact", "failed_memory_checks_exactly",
+            )),
+            ("none_failed_memory_checks", (
+                "none_failed_memory_checks", "excluded_failed_memory_checks",
+                "failed_memory_checks_none",
+            )),
+        ):
+            structured_keys = (
+                ("exact", "exactly")
+                if canonical == "exactly_failed_memory_checks" else ("none",)
+            )
+            supplied = [entry[key] for key in aliases if key in entry]
+            supplied.extend(
+                structured_failed_memory_checks[key]
+                for key in structured_keys if key in structured_failed_memory_checks
+            )
+            if len(supplied) > 1:
+                raise ProfileError(context + ": duplicate " + canonical + " matcher")
+            if supplied:
+                matchers[canonical] = _known_finding_string_list(
+                    supplied[0], context + "." + canonical
+                )
         fault_class_values = [
             entry[key] for key in ("fault_class", "fault_classes") if key in entry
         ]
@@ -12832,6 +12878,47 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
             supplied.extend(
                 structured_failed_checks[key]
                 for key in structured_keys if key in structured_failed_checks
+            )
+            if len(supplied) > 1:
+                raise ProfileError(context + ": duplicate " + canonical + " matcher")
+            if supplied:
+                matchers[canonical] = _known_finding_string_list(
+                    supplied[0], context + "." + canonical
+                )
+        failed_memory_checks_value = entry.get("failed_memory_checks")
+        structured_failed_memory_checks: Dict[str, Any] = {}
+        if isinstance(failed_memory_checks_value, dict):
+            mem_unknown = sorted(
+                set(failed_memory_checks_value) - {"any", "exact", "exactly", "none"}
+            )
+            if mem_unknown:
+                raise ProfileError(
+                    context + ".failed_memory_checks: unknown field(s): "
+                    + ", ".join(mem_unknown)
+                )
+            structured_failed_memory_checks = failed_memory_checks_value
+            failed_memory_checks_value = structured_failed_memory_checks.get("any")
+        matchers["failed_memory_checks"] = _known_finding_string_list(
+            failed_memory_checks_value, context + ".failed_memory_checks"
+        )
+        for canonical, aliases in (
+            ("exactly_failed_memory_checks", (
+                "exactly_failed_memory_checks", "exact_failed_memory_checks",
+                "failed_memory_checks_exact", "failed_memory_checks_exactly",
+            )),
+            ("none_failed_memory_checks", (
+                "none_failed_memory_checks", "excluded_failed_memory_checks",
+                "failed_memory_checks_none",
+            )),
+        ):
+            structured_keys = (
+                ("exact", "exactly")
+                if canonical == "exactly_failed_memory_checks" else ("none",)
+            )
+            supplied = [entry[key] for key in aliases if key in entry]
+            supplied.extend(
+                structured_failed_memory_checks[key]
+                for key in structured_keys if key in structured_failed_memory_checks
             )
             if len(supplied) > 1:
                 raise ProfileError(context + ": duplicate " + canonical + " matcher")
@@ -13017,13 +13104,16 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
                 raise ProfileError(context + ".boot_outcomes: expected list or mapping")
         precise_matcher_keys = {
             "exactly_finding_codes", "none_finding_codes", "fault_classes",
-            "exactly_failed_checks", "none_failed_checks", "cut_index_ranges",
+            "exactly_failed_checks", "none_failed_checks",
+            "exactly_failed_memory_checks", "none_failed_memory_checks",
+            "cut_index_ranges",
             "cut_chain",
             "paths_after_cut", "paths_after_repeat", "written_values",
             "written_path_values", "boot_outcomes",
         }
         if not (
             matchers["finding_codes"] or matchers["failed_checks"]
+            or matchers["failed_memory_checks"]
             or precise_matcher_keys.intersection(matchers)
         ):
             raise ProfileError(context + ": requires at least one matcher")

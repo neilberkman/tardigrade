@@ -13,6 +13,11 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `known_findings` memory-check matchers (`exactly_failed_memory_checks`,
+  `none_failed_memory_checks`, and `failed_memory_checks`) in
+  `scripts/profile_loader.py` and `scripts/audit_report.py` to match unmet
+  effective-boot `success_criteria.memory_checks` explicitly by check
+  `name`/`symbol`.
 - Shared lightweight Docker runner image (`docker/runner.Dockerfile`, built as
   `tardigrade-runner:1.17.1` with Renode 1.17.1 and hash-locked Python packages
   only, no Arm build toolchain), used by `./demo --docker`, `--renode-test
@@ -952,6 +957,21 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Scoped `_failed_memory_check_items()` in `scripts/result_checks.py` to the
+  effective boot cycle (matching `fault_classification._effective_boot_signals()`)
+  so multi-boot rows that fault on cycle 0 and recover cleanly on their final
+  boot keep `effective_outcome: "success"` instead of `"checks_failed"`, while
+  retaining per-cycle memory check failures in `failed_checks_detail` tagged
+  with their integer `cycle` index (`cycle: 0`, etc.); aligned
+  `scripts/check_report_formats.py` and `docs/writing-profiles.md`.
+- Kept `kind: "memory_check"` entries in `effective_failed_checks` out of
+  `known_findings` `exactly_failed_checks` / `none_failed_checks` /
+  `failed_checks` comparisons (`scripts/audit_report.py`) so fault-crash
+  classes with `exactly_failed_checks: []` continue matching rows whose faulted
+  boot exited before liveness `memory_checks` were satisfied, while exposing
+  `exactly_failed_memory_checks` / `none_failed_memory_checks` for explicit
+  memory-check matching and documenting the separation in
+  `docs/writing-profiles.md`.
 - Replaced BuildKit-only `ARG TARGETARCH` and `COPY --chmod=` directives in
   `docker/runner.Dockerfile`, `docker/demo.Dockerfile`, and
   `docker/oss-validation.Dockerfile` with `dpkg --print-architecture` and

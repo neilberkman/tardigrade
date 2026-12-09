@@ -14,7 +14,11 @@ from boot_cycle_analysis import (
     cycle_has_concrete_terminal_outcome,
     cycle_has_unresolved_timeout,
 )
-from fault_classification import _effective_boot_result
+from fault_classification import (
+    _effective_boot_cycle_is_final,
+    _effective_boot_result,
+    _effective_boot_signals,
+)
 from fault_inject import FaultResult, decode_multi_fault_sequence
 from fault_types import operation_kind_for_fault_type
 from invariants import resolve_invariants, run_invariants
@@ -263,15 +267,30 @@ def _memory_check_name(item: Any, index: int) -> str:
     return str(item or "memory_checks[{}]".format(index))
 
 
-def _failed_memory_check_items(result: Dict[str, Any]) -> List[Any]:
+def _failed_memory_check_items_from_signals(signals: Any) -> List[Any]:
+    if not isinstance(signals, dict):
+        return []
+    sig_items = signals.get("failed_memory_checks")
+    if isinstance(sig_items, list) and sig_items:
+        return sig_items
+    success_checks = signals.get("success_checks")
+    if isinstance(success_checks, dict):
+        mc_list = success_checks.get("memory_checks")
+        if isinstance(mc_list, list):
+            return [
+                entry for entry in mc_list
+                if isinstance(entry, dict) and entry.get("ok") is False
+            ]
+    return []
+
+
+def _top_level_failed_memory_check_items(result: Dict[str, Any]) -> List[Any]:
     items = result.get("failed_memory_checks")
     if isinstance(items, list) and items:
         return items
-    signals = result.get("signals")
-    if isinstance(signals, dict):
-        sig_items = signals.get("failed_memory_checks")
-        if isinstance(sig_items, list) and sig_items:
-            return sig_items
+    sig_items = _failed_memory_check_items_from_signals(result.get("signals"))
+    if sig_items:
+        return sig_items
     success_checks = result.get("success_checks")
     if isinstance(success_checks, dict):
         mc_list = success_checks.get("memory_checks")
@@ -281,6 +300,72 @@ def _failed_memory_check_items(result: Dict[str, Any]) -> List[Any]:
                 if isinstance(entry, dict) and entry.get("ok") is False
             ]
     return []
+
+
+def _failed_memory_check_items(result: Dict[str, Any]) -> List[Any]:
+    """Return failed memory checks belonging to the effective boot cycle."""
+    if _effective_boot_cycle_is_final(result):
+        boot_cycles = result.get("boot_cycles")
+        if isinstance(boot_cycles, list) and len(boot_cycles) >= 2:
+            final_cycle = boot_cycles[-1]
+            if isinstance(final_cycle, dict):
+                direct = final_cycle.get("failed_memory_checks")
+                if isinstance(direct, list) and direct:
+                    return direct
+            return _failed_memory_check_items_from_signals(
+                _effective_boot_signals(result)
+            )
+        return _failed_memory_check_items_from_signals(
+            _effective_boot_signals(result)
+        )
+    boot_cycles = result.get("boot_cycles")
+    if isinstance(boot_cycles, list) and boot_cycles:
+        first_cycle = boot_cycles[0]
+        if isinstance(first_cycle, dict):
+            direct = first_cycle.get("failed_memory_checks")
+            if isinstance(direct, list) and direct:
+                return direct
+            first_sig = _failed_memory_check_items_from_signals(
+                first_cycle.get("signals")
+            )
+            if first_sig:
+                return first_sig
+    return _top_level_failed_memory_check_items(result)
+
+
+def _all_cycle_failed_memory_check_items(
+    result: Dict[str, Any],
+) -> List[Tuple[Optional[int], Any]]:
+    """Return (cycle_index_or_None, item) pairs for failed_checks_detail.
+
+    On multi-boot rows (two or more recorded boot_cycles), each cycle's failed
+    memory checks are retained and tagged with their integer cycle index so
+    non-effective cycles (e.g. cycle 0 after a follow-up recovery) remain
+    visible without changing effective_outcome or effective_failed_checks.
+    """
+    boot_cycles = result.get("boot_cycles")
+    if isinstance(boot_cycles, list) and len(boot_cycles) >= 2:
+        tagged: List[Tuple[Optional[int], Any]] = []
+        for idx, cycle in enumerate(boot_cycles):
+            if not isinstance(cycle, dict):
+                continue
+            raw_cycle = cycle.get("cycle", idx)
+            cycle_num = int(raw_cycle) if isinstance(raw_cycle, int) and not isinstance(raw_cycle, bool) else idx
+            direct = cycle.get("failed_memory_checks")
+            if isinstance(direct, list) and direct:
+                cycle_items = direct
+            elif "signals" in cycle:
+                cycle_items = _failed_memory_check_items_from_signals(
+                    cycle.get("signals")
+                )
+            elif cycle_num == 0:
+                cycle_items = _top_level_failed_memory_check_items(result)
+            else:
+                cycle_items = []
+            for item in cycle_items:
+                tagged.append((cycle_num, item))
+        return tagged
+    return [(None, item) for item in _failed_memory_check_items(result)]
 
 
 def _failed_check_list(result: Dict[str, Any]) -> List[Dict[str, str]]:
@@ -353,22 +438,27 @@ def _failed_checks_detail(result: Dict[str, Any]) -> List[Dict[str, Optional[str
                     "finding_code": code,
                     "kind": kind,
                 })
-    for index, item in enumerate(_failed_memory_check_items(result)):
+    for index, (cycle_num, item) in enumerate(
+        _all_cycle_failed_memory_check_items(result)
+    ):
         check_name = _memory_check_name(item, index)
         code = None
         if isinstance(item, dict):
             top_code = item.get("finding_code") or item.get("finding")
             if top_code is not None:
                 code = str(top_code)
-        dedup_key = (check_name, code, "memory_check")
+        dedup_key = (check_name, code, "memory_check", cycle_num)
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
-        details_out.append({
+        entry: Dict[str, Any] = {
             "check": check_name,
             "finding_code": code,
             "kind": "memory_check",
-        })
+        }
+        if cycle_num is not None:
+            entry["cycle"] = cycle_num
+        details_out.append(entry)
     return details_out
 
 
@@ -407,9 +497,13 @@ def _finalize_result_status(
     failed_checks = _failed_check_list(result)
     if failed_checks:
         result["effective_failed_checks"] = failed_checks
+    else:
+        result.pop("effective_failed_checks", None)
     failed_checks_detail = _failed_checks_detail(result)
     if failed_checks_detail:
         result["failed_checks_detail"] = failed_checks_detail
+    else:
+        result.pop("failed_checks_detail", None)
     _normalize_row_closest_image(result)
     finding_codes = list(result.get("finding_codes") or ())
     for code in _invariant_finding_codes(result):

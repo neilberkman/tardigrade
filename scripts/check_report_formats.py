@@ -5,26 +5,62 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.request import urlopen
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from fault_classification import _effective_boot_cycle_is_final, _effective_boot_signals  # noqa: E402
 
 JUNIT_XSD = ("https://raw.githubusercontent.com/jenkinsci/xunit-plugin/master/"
              "src/main/resources/org/jenkinsci/plugins/xunit/types/model/xsd/junit-10.xsd")
 
 
-def _row_has_check_failures(row: Mapping[str, Any]) -> bool:
+def _signals_have_failed_memory_checks(signals: Any) -> bool:
+    if not isinstance(signals, Mapping):
+        return False
+    if signals.get("failed_memory_checks"):
+        return True
+    success_checks = signals.get("success_checks")
+    if isinstance(success_checks, Mapping):
+        mc = success_checks.get("memory_checks")
+        if isinstance(mc, list) and any(
+            isinstance(item, Mapping) and item.get("ok") is False for item in mc
+        ):
+            return True
+    return False
+
+
+def _row_has_non_memory_check_failures(row: Mapping[str, Any]) -> bool:
     for field in (
         "invariant_violations",
         "semantic_assertion_failures",
         "semantic_observation_failures",
         "metadata_delta_violations",
-        "failed_memory_checks",
     ):
         if row.get(field):
             return True
-    signals = row.get("signals")
-    if isinstance(signals, Mapping) and signals.get("failed_memory_checks"):
+    return False
+
+
+def _row_has_effective_check_failures(row: Mapping[str, Any]) -> bool:
+    if _row_has_non_memory_check_failures(row):
+        return True
+    row_dict = dict(row)
+    if _effective_boot_cycle_is_final(row_dict):
+        boot_cycles = row.get("boot_cycles")
+        if isinstance(boot_cycles, list) and len(boot_cycles) >= 2:
+            final_cycle = boot_cycles[-1]
+            if isinstance(final_cycle, Mapping) and final_cycle.get("failed_memory_checks"):
+                return True
+        return _signals_have_failed_memory_checks(_effective_boot_signals(row_dict))
+    if row.get("failed_memory_checks"):
+        return True
+    if _signals_have_failed_memory_checks(row.get("signals")):
         return True
     success_checks = row.get("success_checks")
     if isinstance(success_checks, Mapping):
@@ -33,6 +69,21 @@ def _row_has_check_failures(row: Mapping[str, Any]) -> bool:
             isinstance(item, Mapping) and item.get("ok") is False for item in mc
         ):
             return True
+    return False
+
+
+def _row_has_check_failures(row: Mapping[str, Any]) -> bool:
+    if _row_has_effective_check_failures(row):
+        return True
+    boot_cycles = row.get("boot_cycles")
+    if isinstance(boot_cycles, list) and len(boot_cycles) >= 2:
+        for cycle in boot_cycles:
+            if not isinstance(cycle, Mapping):
+                continue
+            if cycle.get("failed_memory_checks"):
+                return True
+            if _signals_have_failed_memory_checks(cycle.get("signals")):
+                return True
     return False
 
 
@@ -61,7 +112,10 @@ def _assert_failed_check_fields(
     context: str,
     *,
     required: bool,
+    detail_required: bool | None = None,
 ) -> None:
+    if detail_required is None:
+        detail_required = required
     if required or "effective_failed_checks" in mapping:
         failed = mapping.get("effective_failed_checks")
         assert isinstance(failed, list) and failed, (
@@ -77,7 +131,7 @@ def _assert_failed_check_fields(
             assert isinstance(item.get("name"), str) and item["name"], (
                 f"{context}.effective_failed_checks[{idx}].name must be a non-empty string"
             )
-    if required or "failed_checks_detail" in mapping:
+    if detail_required or "failed_checks_detail" in mapping:
         detail = mapping.get("failed_checks_detail")
         assert isinstance(detail, list) and detail, (
             f"{context}.failed_checks_detail must be a non-empty list"
@@ -96,6 +150,11 @@ def _assert_failed_check_fields(
             assert isinstance(item.get("kind"), str) and item["kind"], (
                 f"{context}.failed_checks_detail[{idx}].kind must be a non-empty string"
             )
+            if "cycle" in item:
+                cycle = item["cycle"]
+                assert type(cycle) is int and cycle >= 0, (
+                    f"{context}.failed_checks_detail[{idx}].cycle must be a non-negative integer"
+                )
 
 
 def validate_report_json(report: Mapping[str, Any]) -> None:
@@ -106,11 +165,12 @@ def validate_report_json(report: Mapping[str, Any]) -> None:
         for idx, row in enumerate(rows):
             context = f"runtime_sweep_results[{idx}]"
             assert isinstance(row, Mapping), f"{context} must be a mapping"
-            has_failures = _row_has_check_failures(row)
+            has_effective_failures = _row_has_effective_check_failures(row)
+            has_detail_failures = _row_has_check_failures(row)
             is_failing_cut = (
                 not row.get("is_control")
                 and (
-                    has_failures
+                    has_effective_failures
                     or str(row.get("effective_outcome") or row.get("boot_outcome") or "")
                     not in ("", "success", "skipped")
                 )
@@ -120,7 +180,12 @@ def validate_report_json(report: Mapping[str, Any]) -> None:
                 assert isinstance(eff, str) and eff, (
                     f"{context}.effective_outcome must be a non-empty string"
                 )
-            _assert_failed_check_fields(row, context, required=has_failures)
+            _assert_failed_check_fields(
+                row,
+                context,
+                required=has_effective_failures,
+                detail_required=has_detail_failures,
+            )
             has_image, has_diff = _row_has_snapshot_comparison(row)
             if has_image or "closest_declared_image" in row:
                 closest = row.get("closest_declared_image")

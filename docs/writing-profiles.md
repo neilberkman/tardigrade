@@ -5295,7 +5295,16 @@ known_findings:
 any-overlap behavior. Use `exactly_finding_codes` to require equality with the
 full observed code set and `none_finding_codes` to reject listed codes.
 `fault_class` accepts one value or a list of accepted values. The corresponding
-failed-check matchers are `exactly_failed_checks` and `none_failed_checks`.
+failed-check matchers are `exactly_failed_checks` and `none_failed_checks`,
+which compare only invariant, semantic assertion, semantic observation, and
+metadata delta failures (`kind` in `invariant`, `semantic_assertion`,
+`semantic_observation`, `metadata_delta`). Unmet `success_criteria.memory_checks`
+are intentionally excluded from `exactly_failed_checks` and `none_failed_checks`
+so fault-crash classes with `exactly_failed_checks: []` do not stop matching
+when a faulted boot exits before liveness variables are written; use
+`exactly_failed_memory_checks`, `none_failed_memory_checks`, or
+`failed_memory_checks` to match unmet effective-boot memory checks by check
+`name` (or `symbol`, or `summary` / `memory_check[i] @ addr`).
 Finding codes in `invariant_violations[*].details.finding_code` participate
 automatically. `finding_class` remains available only to the legacy loose
 `finding_codes` matcher; it is not an observed finding code for an exact-code
@@ -5607,9 +5616,9 @@ runtime_sweep_results[]                 -- per-point detail
   .operation_kind                       -- "program" or "erase" (carried on every per-point structure with fault_at)
   .point_id                             -- point label used by the reports, such as "w[0]" or "e[0]"
   .boot_outcome                         -- success/previous_image/wrong_image/no_boot/...
-  .effective_outcome                    -- (string, always present on finalized rows) final per-row verdict outcome; "checks_failed" when boot_outcome is "success" but checks fail, otherwise the effective boot outcome
-  .effective_failed_checks              -- (list[{kind: string, name: string}], present when checks fail) failed invariant, semantic assertion, semantic observation, metadata delta, or memory checks; omitted when all checks pass
-  .failed_checks_detail                 -- (list[{check: string, finding_code: string | null, kind: string}], present when checks fail) deduplicated per-check failure records pairing check names with finding codes (or null); omitted when all checks pass
+  .effective_outcome                    -- (string, always present on finalized rows) final per-row verdict outcome; "checks_failed" when the effective boot outcome (the final boot on promoted multi-boot rows, or cycle 0 otherwise) is "success" and checks for that boot/row fail, otherwise the effective boot outcome
+  .effective_failed_checks              -- (list[{kind: string, name: string}], present when effective checks fail) failed invariant, semantic assertion, semantic observation, metadata delta, or effective-boot memory checks; omitted when all effective checks pass
+  .failed_checks_detail                 -- (list[{check: string, finding_code: string | null, kind: string, cycle?: int}], present when checks fail) deduplicated per-check failure records pairing check names with finding codes (or null); multi-boot rows tag memory check failures with their integer cycle index (retaining earlier cycles such as cycle 0 after a follow-up recovery); omitted when all checks pass
   .closest_declared_image               -- (string, present when snapshot image comparison ran) declared image name closest to the fault snapshot, copied from fault_snapshot.closest_declared_image.name or signals.fault_snapshot_closest_image
   .differing_bytes                      -- (integer, present when snapshot byte-difference count was recorded) byte count differing from closest_declared_image, copied from fault_snapshot.closest_declared_image.differing_bytes or signals.fault_snapshot_differing_bytes
   .fault_class                          -- recoverable/previous_image/wrong_image/unrecoverable
