@@ -52,6 +52,11 @@ def _make_fake_ipc_worker_script(
             #!{sys.executable}
             import json, os, pathlib, signal, sys, time
 
+            def publish(path, text):
+                tmp = path.with_name(f".{{path.name}}.{{os.getpid()}}.tmp")
+                tmp.write_text(text, encoding="utf-8")
+                os.replace(tmp, path)
+
             ipc_dir = pathlib.Path(sys.argv[1])
             ready_file = ipc_dir / "ready.json"
             ready_payload = {{
@@ -62,7 +67,7 @@ def _make_fake_ipc_worker_script(
                 "backend_kind": "flash",
                 "image_loads": [],
             }}
-            ready_file.write_text(json.dumps(ready_payload), encoding="utf-8")
+            publish(ready_file, json.dumps(ready_payload))
 
             boots_served = 0
             crash_after = {crash_after_boots!r}
@@ -86,7 +91,7 @@ def _make_fake_ipc_worker_script(
                 cmd = req.get("cmd")
                 resp_path = ipc_dir / f"resp_{{seq}}.json"
                 if cmd == "shutdown":
-                    resp_path.write_text(json.dumps({{"seq": seq, "ok": True}}), encoding="utf-8")
+                    publish(resp_path, json.dumps({{"seq": seq, "ok": True}}))
                     raise SystemExit(0 if clean_shutdown else 17)
                 if cmd == "boot":
                     if boot_delay > 0:
@@ -104,11 +109,10 @@ def _make_fake_ipc_worker_script(
                         }},
                         "operations": [],
                     }}
-                    resp_path.write_text(json.dumps(resp), encoding="utf-8")
+                    publish(resp_path, json.dumps(resp))
                     if crash_after is not None and boots_served >= crash_after:
                         if oom_events is not None:
-                            p = pathlib.Path(oom_events)
-                            p.write_text("oom 1\\noom_kill 1\\n", encoding="utf-8")
+                            publish(pathlib.Path(oom_events), "oom 1\\noom_kill 1\\n")
                         os.kill(os.getpid(), crash_sig)
             """
         ),
@@ -288,14 +292,18 @@ def test_item239_inflight_sigkill_still_raises_oom_infrastructure_error(
             f"""\
             #!{sys.executable}
             import json, os, pathlib, sys, time
+            def publish(path, text):
+                tmp = path.with_name(f".{{path.name}}.{{os.getpid()}}.tmp")
+                tmp.write_text(text, encoding="utf-8")
+                os.replace(tmp, path)
             ipc_dir = pathlib.Path(sys.argv[1])
-            (ipc_dir / "ready.json").write_text(json.dumps({{"ok": True, "flash_base": 0x08000000, "startup_s": 0.01}}), encoding="utf-8")
+            publish(ipc_dir / "ready.json", json.dumps({{"ok": True, "flash_base": 0x08000000, "startup_s": 0.01}}))
             while True:
                 reqs = sorted(ipc_dir.glob("req_*.json"))
                 if not reqs:
                     time.sleep(0.01)
                     continue
-                pathlib.Path({str(events_file)!r}).write_text("oom 1\\noom_kill 1\\n", encoding="utf-8")
+                publish(pathlib.Path({str(events_file)!r}), "oom 1\\noom_kill 1\\n")
                 os.kill(os.getpid(), 9)
             """
         ),
@@ -355,6 +363,10 @@ def test_item239_run_concurrent_state_search_fails_and_preserves_per_worker_on_i
                 f"""\
                 #!{sys.executable}
                 import json, os, pathlib, sys, time
+                def publish(path, text):
+                    tmp = path.with_name(f".{{path.name}}.{{os.getpid()}}.tmp")
+                    tmp.write_text(text, encoding="utf-8")
+                    os.replace(tmp, path)
                 ipc_dir = pathlib.Path(sys.argv[1])
                 ready = {{
                     "ok": True,
@@ -389,7 +401,7 @@ def test_item239_run_concurrent_state_search_fails_and_preserves_per_worker_on_i
                     "renode_version": "1.17.1",
                     "image_loads": [],
                 }}
-                (ipc_dir / "ready.json").write_text(json.dumps(ready), encoding="utf-8")
+                publish(ipc_dir / "ready.json", json.dumps(ready))
                 boots = 0
                 while True:
                     reqs = sorted(ipc_dir.glob("req_*.json"))
@@ -406,7 +418,7 @@ def test_item239_run_concurrent_state_search_fails_and_preserves_per_worker_on_i
                     cmd = req.get("cmd")
                     resp_path = ipc_dir / f"resp_{{seq}}.json"
                     if cmd == "shutdown":
-                        resp_path.write_text(json.dumps({{"seq": seq, "ok": True}}), encoding="utf-8")
+                        publish(resp_path, json.dumps({{"seq": seq, "ok": True}}))
                         raise SystemExit(0)
                     if cmd == "boot":
                         if {boot_delay_s} > 0:
@@ -425,9 +437,9 @@ def test_item239_run_concurrent_state_search_fails_and_preserves_per_worker_on_i
                             "recovery_operations": [],
                             "trace_base_same_as_input": True,
                         }}
-                        resp_path.write_text(json.dumps(resp), encoding="utf-8")
+                        publish(resp_path, json.dumps(resp))
                         if {crash_after!r} is not None and boots >= {crash_after or 0}:
-                            pathlib.Path({oom_repr}).write_text("oom 1\\noom_kill 1\\n", encoding="utf-8")
+                            publish(pathlib.Path({oom_repr}), "oom 1\\noom_kill 1\\n")
                             os.kill(os.getpid(), 9)
                 """
             ),

@@ -53,6 +53,7 @@ def _write_killable_fake_renode(
     inc_flag = "True" if increment_oom_kill else "False"
     peer_marker_str = str(peer_ready_marker) if peer_ready_marker is not None else ""
     code = f"""#!{sys.executable}
+import fcntl
 import hashlib
 import json
 import os
@@ -81,19 +82,31 @@ def parse_robot_vars(argv):
     return variables
 
 
+def publish(path: Path, text: str) -> None:
+    # Polled IPC files are parsed immediately once visible, so publish them
+    # atomically via a same-directory temp file and rename.
+    tmp = path.with_name(f".{{path.name}}.{{os.getpid()}}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def simulate_sigkill():
     if INCREMENT_OOM:
         ev = CGROUP_DIR / "memory.events"
-        current = 0
-        if ev.is_file():
-            for line in ev.read_text(encoding="utf-8").splitlines():
-                parts = line.strip().split()
-                if len(parts) == 2 and parts[0] == "oom_kill":
-                    current = int(parts[1])
-        ev.write_text(
-            f"low 0\\nhigh 0\\nmax 5\\noom {{current + 1}}\\noom_kill {{current + 1}}\\n",
-            encoding="utf-8",
-        )
+        lock = CGROUP_DIR / "memory.events.lock"
+        # Serialize read-modify-write when multiple workers die concurrently.
+        with open(lock, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            current = 0
+            if ev.is_file():
+                for line in ev.read_text(encoding="utf-8").splitlines():
+                    parts = line.strip().split()
+                    if len(parts) == 2 and parts[0] == "oom_kill":
+                        current = int(parts[1])
+            publish(
+                ev,
+                f"low 0\\nhigh 0\\nmax 5\\noom {{current + 1}}\\noom_kill {{current + 1}}\\n",
+            )
     os.kill(os.getpid(), signal.SIGKILL)
 
 
@@ -144,7 +157,8 @@ def run_rs_worker_loop(ipc_dir: Path, *, die_on_boot: bool):
         wait_deadline = time.monotonic() + 10.0
         while not PEER_READY_MARKER.is_file() and time.monotonic() < wait_deadline:
             time.sleep(0.01)
-    (ipc_dir / "ready.json").write_text(
+    publish(
+        ipc_dir / "ready.json",
         json.dumps({{
             "ok": True,
             "startup_s": 0.05,
@@ -171,10 +185,9 @@ def run_rs_worker_loop(ipc_dir: Path, *, die_on_boot: bool):
             "image_loads": [],
             "backend_kind": "mram",
         }}),
-        encoding="utf-8",
     )
     if die_on_boot and PEER_READY_MARKER is not None:
-        PEER_READY_MARKER.write_text("ready", encoding="utf-8")
+        publish(PEER_READY_MARKER, "ready")
     seq = 0
     while True:
         seq += 1
@@ -185,7 +198,7 @@ def run_rs_worker_loop(ipc_dir: Path, *, die_on_boot: bool):
         req = json.loads(req_path.read_text(encoding="utf-8"))
         cmd = req.get("cmd")
         if cmd == "shutdown":
-            resp_path.write_text(json.dumps({{"ok": True, "seq": seq}}), encoding="utf-8")
+            publish(resp_path, json.dumps({{"ok": True, "seq": seq}}))
             return
         if cmd == "boot":
             if die_on_boot:
@@ -194,7 +207,8 @@ def run_rs_worker_loop(ipc_dir: Path, *, die_on_boot: bool):
                 time.sleep(0.08)
             else:
                 time.sleep(0.05)
-            resp_path.write_text(
+            publish(
+                resp_path,
                 json.dumps({{
                     "ok": True,
                     "seq": seq,
@@ -212,7 +226,6 @@ def run_rs_worker_loop(ipc_dir: Path, *, die_on_boot: bool):
                     "recovery_operations": [],
                     "trace_base_same_as_input": True,
                 }}),
-                encoding="utf-8",
             )
 
 
@@ -221,7 +234,7 @@ def main():
     if v.get("AUDIT_SESSION_DIR"):
         session_dir = Path(v["AUDIT_SESSION_DIR"])
         session_dir.mkdir(parents=True, exist_ok=True)
-        (session_dir / "ready.json").write_text(json.dumps({{"ok": True, "startup_s": 0.05}}), encoding="utf-8")
+        publish(session_dir / "ready.json", json.dumps({{"ok": True, "startup_s": 0.05}}))
         seq = 0
         while True:
             seq += 1
@@ -232,13 +245,14 @@ def main():
             req = json.loads(req_path.read_text(encoding="utf-8"))
             cmd = req.get("cmd")
             if cmd == "shutdown":
-                resp_path.write_text(json.dumps({{"ok": True}}), encoding="utf-8")
+                publish(resp_path, json.dumps({{"ok": True}}))
                 return 0
             if cmd == "calibrate":
                 write_calibration(Path(req["result_file"]))
-                resp_path.write_text(json.dumps({{"ok": True}}), encoding="utf-8")
+                publish(resp_path, json.dumps({{"ok": True}}))
             elif cmd == "control":
-                Path(req["result_file"]).write_text(
+                publish(
+                    Path(req["result_file"]),
                     json.dumps({{
                         "fault_at": int(req.get("fault_at", -1)),
                         "fault_requested": int(req.get("fault_at", -1)),
@@ -249,12 +263,11 @@ def main():
                         "vtor": "0x10100000",
                         "signals": {{"marker_ok": True, "marker_actual": "0x50325041"}},
                     }}),
-                    encoding="utf-8",
                 )
-                resp_path.write_text(json.dumps({{"ok": True}}), encoding="utf-8")
+                publish(resp_path, json.dumps({{"ok": True}}))
             elif cmd == "rs_worker":
                 run_rs_worker_loop(Path(req["worker_dir"]), die_on_boot=False)
-                resp_path.write_text(json.dumps({{"ok": True}}), encoding="utf-8")
+                publish(resp_path, json.dumps({{"ok": True}}))
         return 0
 
     if v.get("CALIBRATION_MODE", "").lower() == "true":
