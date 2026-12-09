@@ -150,11 +150,20 @@ def _entry_seed_ids(entry: Mapping[str, Any]) -> set[str]:
     return set()
 
 
-def _validate_key(key: Any, context: str) -> Dict[str, Any]:
+def _validate_key(
+    key: Any,
+    context: str,
+    *,
+    require_index_hint: bool = True,
+) -> Dict[str, Any]:
     if not isinstance(key, dict):
         raise ChainCorpusError(context + " must be a mapping")
-    required = {"kind", "function", "call_chain", "target", "occurrence", "index_hint"}
+    required = {"kind", "function", "call_chain", "target", "occurrence"}
     optional = {"group_size_hint", "call_chain_occurrence_hint"}
+    if require_index_hint:
+        required.add("index_hint")
+    else:
+        optional.add("index_hint")
     missing = sorted(required - set(key))
     unknown = sorted(set(key) - required - optional)
     if missing or unknown:
@@ -175,9 +184,15 @@ def _validate_key(key: Any, context: str) -> Dict[str, Any]:
     target = key["target"]
     if not isinstance(target, dict) or set(target) not in ({"address"}, {"range", "offset"}):
         raise ChainCorpusError(context + ".target must contain address or range and offset")
+    if "address" in target and (type(target["address"]) is not int or target["address"] < 0):
+        raise ChainCorpusError(context + ".target.address must be a non-negative integer")
+    if "range" in target and (not isinstance(target["range"], str) or not target["range"]):
+        raise ChainCorpusError(context + ".target.range must be non-empty text")
+    if "offset" in target and (type(target["offset"]) is not int or target["offset"] < 0):
+        raise ChainCorpusError(context + ".target.offset must be a non-negative integer")
     if type(key["occurrence"]) is not int or key["occurrence"] < 1:
         raise ChainCorpusError(context + ".occurrence must be a positive integer")
-    if type(key["index_hint"]) is not int or key["index_hint"] < 0:
+    if "index_hint" in key and (type(key["index_hint"]) is not int or key["index_hint"] < 0):
         raise ChainCorpusError(context + ".index_hint must be a non-negative integer")
     for field in ("group_size_hint", "call_chain_occurrence_hint"):
         if field in key and (
@@ -2596,3 +2611,69 @@ def load_key_chain_spec(value: str | Path) -> List[Dict[str, Any]]:
         _validate_key(key, "successor_keys[{}]".format(index))
         for index, key in enumerate(raw)
     ]
+
+
+def load_keys_file(path: Path | str) -> List[Dict[str, Any]]:
+    """Load and validate an ordered key list from a YAML/JSON file.
+
+    Hint fields (``index_hint``, ``group_size_hint``, ``call_chain_occurrence_hint``)
+    are optional because they do not affect canonical chain IDs, and are validated
+    when present.
+    """
+    source = Path(path).expanduser()
+    try:
+        text = source.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ChainCorpusError(
+            "cannot read keys file {}: {}".format(source, exc)
+        ) from exc
+    try:
+        raw = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ChainCorpusError(
+            "cannot parse keys file {}: {}".format(source, exc)
+        ) from exc
+    if isinstance(raw, Mapping) and "keys" in raw:
+        raw = raw["keys"]
+    if not isinstance(raw, list) or not raw:
+        raise ChainCorpusError(
+            "keys file {} must contain a non-empty list of keys or a mapping with a 'keys' list".format(
+                source
+            )
+        )
+    return [
+        _validate_key(
+            key,
+            "keys[{}]".format(index),
+            require_index_hint=False,
+        )
+        for index, key in enumerate(raw)
+    ]
+
+
+def corpus_inventory(
+    corpus: Mapping[str, Any],
+    *,
+    prefix: int | None = None,
+) -> Dict[str, Any]:
+    """Return active-entry IDs, key counts, optional prefix IDs, and entries_available."""
+    if prefix is not None and (type(prefix) is not int or prefix < 1):
+        raise ChainCorpusError("prefix must be a positive integer")
+    normalized = normalize_corpus(dict(corpus))
+    entries: List[Dict[str, Any]] = []
+    for entry in normalized["entries"]:
+        keys = entry.get("keys") or []
+        item: Dict[str, Any] = {
+            "id": entry["id"],
+            "key_count": len(keys),
+        }
+        if prefix is not None:
+            item["prefix_id"] = entry_id(keys[:prefix]) if len(keys) >= prefix else None
+        entries.append(item)
+    result: Dict[str, Any] = {
+        "entries_available": len(entries),
+        "entries": entries,
+    }
+    if prefix is not None:
+        result["prefix"] = prefix
+    return result
