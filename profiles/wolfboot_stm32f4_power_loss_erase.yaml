@@ -1,5 +1,6 @@
 schema_version: 1
 name: wolfboot_stm32f4_power_loss_erase
+requires_build: "python3 scripts/build_wolfboot.py --target stm32f4"
 description: >
   Sample flash programming cuts and exercise every sector erase during the
   scratch swap and trailer finalization. Verify the running image after recovery.

@@ -1,5 +1,6 @@
 base_profile: profile.yaml
 name: deliberate_crash_report_fault_forges_checks
+requires_build: "make -C examples/deliberate_crash_report"
 description: Negative variant whose firmware faults before its memory success checks hold, then writes the check addresses from inside the fault handler.
 images:
   exec: examples/deliberate_crash_report/fault_forges_checks.bin

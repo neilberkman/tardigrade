@@ -1,5 +1,6 @@
 base_profile: profile_oscillating.yaml
 name: two_cycle_recovery_oscillating_4cycle
+requires_build: "make -C examples/two_cycle_recovery"
 description: >
   Four-cycle alternating companion whose torn-record fault points alternate
   hard_fault -> success -> hard_fault -> success (status=oscillating). Because

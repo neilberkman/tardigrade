@@ -1,5 +1,6 @@
 base_profile: profile.yaml
 name: runtime_self_update_hung_update
+requires_build: "make -C examples/runtime_self_update"
 description: Negative reset-gated terminal fixture whose updated image never establishes liveness.
 images:
   exec: examples/runtime_self_update/old.bin

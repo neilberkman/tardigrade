@@ -1,5 +1,6 @@
 schema_version: 1
 name: reset_cause_stm32f4
+requires_build: "make -C examples/reset_cause"
 description: Observe the reset-cause register and retained bytes over three boots.
 platform: platforms/stm32f4.repl
 flash_backend: faultFlash

@@ -14625,14 +14625,19 @@ def collect_recovery_execution_evidence(
             evidence['error_peripheral'] = p2_status['error_peripheral']
 
     active_exception = 0
+    ipsr_known = False
     _cpu_obs = None
     try:
         _cpu_obs = monitor.Machine['sysbus.cpu']
-        _xpsr = as_int(getattr(_cpu_obs, 'XProgramStatusRegister', 0)) & 0xFFFFFFFF
-        active_exception = _xpsr & 0x1FF
-        evidence['ipsr'] = active_exception
+        if _cpu_obs is not None and hasattr(_cpu_obs, 'XProgramStatusRegister'):
+            _xpsr = as_int(getattr(_cpu_obs, 'XProgramStatusRegister', 0)) & 0xFFFFFFFF
+            active_exception = _xpsr & 0x1FF
+            evidence['ipsr'] = active_exception
+            ipsr_known = True
     except Exception:
         active_exception = 0
+        ipsr_known = False
+    evidence['ipsr_readable'] = bool(ipsr_known)
     fault_exception_active = active_exception in (2, 3, 4, 5, 6)
     evidence['fault_exception_active'] = fault_exception_active
 
@@ -14762,24 +14767,40 @@ def collect_recovery_execution_evidence(
             hardfault_vector = as_int(bus.ReadDoubleWord(vector_base + 12)) & 0xFFFFFFFF
             busfault_vector = as_int(bus.ReadDoubleWord(vector_base + 20)) & 0xFFFFFFFF
             reset_pc = reset_vector & ~1
+            hardfault_pc = hardfault_vector & ~1
+            busfault_pc = busfault_vector & ~1
+            pc_aligned = int(pc_value) & ~1
             reset_vector_valid = bool(
                 sram_start <= initial_sp <= sram_end
                 and (reset_vector & 1) == 1
                 and any(lo <= reset_pc < hi for lo, hi in slot_ranges.values())
             )
+            at_hardfault_entry = bool(
+                hardfault_vector != 0
+                and (hardfault_vector & 1) == 1
+                and pc_aligned == hardfault_pc
+            )
+            at_busfault_entry = bool(
+                busfault_vector != 0
+                and (busfault_vector & 1) == 1
+                and pc_aligned == busfault_pc
+            )
+            hardfault_shares_reset = bool(
+                reset_vector != 0
+                and hardfault_vector != 0
+                and hardfault_pc == reset_pc
+            )
+            busfault_shares_reset = bool(
+                reset_vector != 0
+                and busfault_vector != 0
+                and busfault_pc == reset_pc
+            )
+            pc_at_distinct_fault_vector = bool(
+                (at_hardfault_entry and not hardfault_shares_reset)
+                or (at_busfault_entry and not busfault_shares_reset)
+            )
             hardfault_handler_active = bool(
-                (
-                    not suppress_post_success_fault
-                    and hardfault_vector != 0
-                    and (hardfault_vector & 1) == 1
-                    and (int(pc_value) & ~1) == (hardfault_vector & ~1)
-                )
-                or (
-                    not suppress_post_success_fault
-                    and busfault_vector != 0
-                    and (busfault_vector & 1) == 1
-                    and (int(pc_value) & ~1) == (busfault_vector & ~1)
-                )
+                (not suppress_post_success_fault and pc_at_distinct_fault_vector)
                 or fault_exception_fatal
             )
             evidence.update({
@@ -14787,6 +14808,10 @@ def collect_recovery_execution_evidence(
                 'reset_vector': fmt_u32(reset_vector),
                 'reset_vector_valid': reset_vector_valid,
                 'hardfault_vector': fmt_u32(hardfault_vector),
+                'hardfault_shares_reset_vector': hardfault_shares_reset,
+                'pc_at_shared_reset_hardfault_vector': bool(
+                    at_hardfault_entry and hardfault_shares_reset and not fault_exception_active
+                ),
                 'hardfault_handler_active': hardfault_handler_active,
             })
         except Exception as exc:

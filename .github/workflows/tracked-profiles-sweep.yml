@@ -1,0 +1,134 @@
+name: tracked-profiles-sweep
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    - cron: '0 7 * * 0'
+  workflow_dispatch:
+    inputs:
+      max_profiles:
+        description: Optional limit on profiles to run (0 = all)
+        required: false
+        default: "0"
+
+concurrency:
+  group: tracked-profiles-sweep-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sweep:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      RENODE_URL: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux.tar.gz
+      RENODE_SHA256: d47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install .NET for Renode
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Cache pinned Renode
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/tardigrade-ci/renode-${{ env.RENODE_SHA256 }}
+          key: renode-${{ runner.os }}-${{ env.RENODE_SHA256 }}
+
+      - name: Install Renode
+        run: |
+          set -euxo pipefail
+          cache_dir="$HOME/.cache/tardigrade-ci/renode-${RENODE_SHA256}"
+          if [ ! -x "${cache_dir}/renode-test" ]; then
+            tarball="${RUNNER_TEMP}/renode.tar.gz"
+            python3 scripts/action_helpers.py download-renode \
+              --url "${RENODE_URL}" --sha256 "${RENODE_SHA256}" --output "${tarball}"
+            rm -rf "${cache_dir}"
+            mkdir -p "${cache_dir}"
+            tar -xzf "${tarball}" -C "${cache_dir}" --strip-components=1
+          fi
+          ln -sfn "${cache_dir}" "${RUNNER_TEMP}/renode"
+          python3 -m pip install --user \
+            -c requirements-renode-constraints.txt \
+            -r "${RUNNER_TEMP}/renode/tests/requirements.txt"
+          echo "${RUNNER_TEMP}/renode" >> "${GITHUB_PATH}"
+
+      - name: Install Python dependencies
+        run: python3 -m pip install --user -r requirements.txt
+
+      - name: Run unmarked tracked profiles shard ${{ matrix.shard }}/4
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: "4"
+          MAX_PROFILES: ${{ github.event.inputs.max_profiles || '0' }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+          import yaml
+
+          root = Path(".").resolve()
+          shard_idx = int(os.environ["SHARD_INDEX"]) - 1
+          shard_total = int(os.environ["SHARD_TOTAL"])
+          max_profiles = int(os.environ.get("MAX_PROFILES", "0") or "0")
+
+          tracked = subprocess.check_output(
+              ["git", "ls-files", "profiles/*.yaml", "examples/**/*.yaml", "examples/*.yaml"],
+              text=True,
+          ).splitlines()
+          runnable = []
+          for rel in sorted(tracked):
+              raw = yaml.safe_load((root / rel).read_text(encoding="utf-8"))
+              if not isinstance(raw, dict):
+                  continue
+              if not any(k in raw for k in ("platform", "base_profile", "multi_component")):
+                  continue
+              if raw.get("requires_build"):
+                  continue
+              runnable.append(rel)
+
+          selected = [rel for i, rel in enumerate(runnable) if i % shard_total == shard_idx]
+          if max_profiles > 0:
+              selected = selected[:max_profiles]
+
+          out_dir = Path("results/tracked_sweep")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          failures = []
+          for rel in selected:
+              out_file = out_dir / (rel.replace("/", "__") + ".json")
+              cmd = [
+                  sys.executable,
+                  "scripts/audit_bootloader.py",
+                  "--profile",
+                  rel,
+                  "--renode-test",
+                  os.path.join(os.environ["RUNNER_TEMP"], "renode", "renode-test"),
+                  "--output",
+                  str(out_file),
+                  "--quick",
+                  "--workers",
+                  "2",
+              ]
+              print(f"::group::{rel}", flush=True)
+              proc = subprocess.run(cmd)
+              print("::endgroup::", flush=True)
+              if proc.returncode != 0:
+                  failures.append((rel, proc.returncode))
+          if failures:
+              print("Failed tracked profiles:", failures, file=sys.stderr)
+              raise SystemExit(1)
+          print(f"All {len(selected)} profiles in shard {shard_idx + 1}/{shard_total} passed.")
+          PY

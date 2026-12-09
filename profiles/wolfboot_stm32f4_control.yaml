@@ -1,5 +1,6 @@
 schema_version: 1
 name: wolfboot_stm32f4_control
+requires_build: "python3 scripts/build_wolfboot.py --target stm32f4"
 description: >
   Verify that an uninterrupted scratch swap installs signed v2 in the boot
   partition and starts it with the expected vector table and version marker.

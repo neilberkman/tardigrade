@@ -1,5 +1,6 @@
 base_profile: profile.yaml
 name: deliberate_crash_report_followup_fault_before_checks
+requires_build: "make -C examples/deliberate_crash_report"
 description: Variant that boots cleanly on cycle 0, then faults on follow-up boot cycles before its memory success checks hold; must classify as hard_fault even with allow_fault_after_success enabled.
 images:
   exec: examples/deliberate_crash_report/followup_fault_before_checks.bin

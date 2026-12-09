@@ -1,5 +1,6 @@
 schema_version: 1
 name: per_image_success
+requires_build: "make -C examples/per_image_success"
 description: An untouched erase cut preserves the old image with its original RAM layout.
 platform: examples/per_image_success/platform.repl
 bootloader:

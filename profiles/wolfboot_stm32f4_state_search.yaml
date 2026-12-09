@@ -1,5 +1,6 @@
 schema_version: 1
 name: wolfboot_stm32f4_state_search
+requires_build: "python3 scripts/build_wolfboot.py --target stm32f4"
 description: >
   Explore two-cut recovery after erases of the dedicated boot and update
   trailer sectors. Cross-check each generated recovery state by live execution.

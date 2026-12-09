@@ -1086,10 +1086,12 @@ liveness).
 ### Deliberate fault after success
 
 By default, an active Cortex-M fault exception (`IPSR` 3–6) or a CPU stopped at
-the `HardFault`/`BusFault` vector entry classifies the boot as `hard_fault` on
-every cycle, even if the profile's success checks had already held before the
-fault. This catches delayed crashes from lazy data reads or post-boot
-corruption.
+a distinct `HardFault`/`BusFault` vector entry (one that does not share the
+`Reset` vector entry) classifies the boot as `hard_fault` on every cycle, even
+if the profile's success checks had already held before the fault. Idling in a
+handler shared by both `Reset` and `HardFault` with no active fault exception
+is not classified as `hard_fault`. This catches delayed crashes from lazy data
+reads or post-boot corruption without false-positiving on minimal vector tables.
 
 If a firmware deliberately enters a fault handler after its success checks have
 held (for example to write a persistent crash record and spin), opt in
@@ -6510,6 +6512,7 @@ Root keys of a profile YAML document.
 | `residual_image` | mapping | none | always | Pre-existing residual firmware image seeded into a slot before the sweep. |
 | `scenario` | string | `runtime` | always | Profile scenario kind (`runtime` or `freshness_oracle`). |
 | `skip_self_test` | bool | `false` | always | Exclude this profile from automated self-test runs. |
+| `requires_build` | string | none | always | Optional build command or preparation instructions printed when declared runtime inputs are missing. |
 | `strict_validation` | bool | `false` | always | Opt the profile into strict validation on every load. |
 | `persistent_state_layout` | mapping | none | always | Security-state erase regions and field layout for write-order and cutpoint analysis. |
 | `ownership_manifest_complete` | bool | `false` | always | Assert that declared slots, partitions, and regions completely map durable memory. |

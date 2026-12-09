@@ -1,5 +1,6 @@
 base_profile: profile.yaml
 name: two_cycle_recovery_oscillating
+requires_build: "make -C examples/two_cycle_recovery"
 description: Three-cycle variant whose torn-record recovery alternates between hard_fault and success across reboots.
 images:
   exec: examples/two_cycle_recovery/oscillating.bin

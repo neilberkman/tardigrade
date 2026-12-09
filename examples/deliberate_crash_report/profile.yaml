@@ -1,5 +1,6 @@
 schema_version: 1
 name: deliberate_crash_report
+requires_build: "make -C examples/deliberate_crash_report"
 description: Firmware that satisfies its scheduler/tick success checks, then deliberately takes a fault to write a persistent MRAM crash record and spins in the handler.
 platform: platforms/cortex_m0_self_update.repl
 bootloader:

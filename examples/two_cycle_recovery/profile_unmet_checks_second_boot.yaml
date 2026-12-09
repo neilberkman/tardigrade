@@ -1,5 +1,6 @@
 base_profile: profile.yaml
 name: two_cycle_recovery_unmet_checks_second_boot
+requires_build: "make -C examples/two_cycle_recovery"
 description: >
   Two-cycle companion whose torn-record fault points boot cleanly on cycle 0
   and stay alive in exec on cycle 1 without satisfying memory_checks

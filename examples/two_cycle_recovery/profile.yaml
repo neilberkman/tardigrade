@@ -1,5 +1,6 @@
 schema_version: 1
 name: two_cycle_recovery
+requires_build: "make -C examples/two_cycle_recovery"
 description: Record-updating firmware with non-zero tracking_start_address whose recovery writes MRAM to scrub a torn record, faults on cycle 0, and boots cleanly on cycle 1.
 platform: platforms/cortex_m0_self_update.repl
 bootloader:
