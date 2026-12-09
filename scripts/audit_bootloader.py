@@ -2082,6 +2082,7 @@ def _resolve_effective_workers_decision(
     cpu_count: Optional[int] = None,
     available_memory_bytes: Optional[int] = None,
     reused_worker_resident_bytes: Optional[int] = None,
+    missing_calibration_peak: bool = False,
 ) -> WorkerSizingDecision:
     mode, requested, profile_max, profile_headroom, profile_growth = (
         _resolve_worker_sizing_policy(args, profile)
@@ -2099,7 +2100,48 @@ def _resolve_effective_workers_decision(
         cpu_count=cpu_count,
         available_memory_bytes=available_memory_bytes,
         reused_worker_resident_bytes=reused_worker_resident_bytes,
+        missing_calibration_peak=missing_calibration_peak,
     )
+
+
+def _should_recalibrate_peakless_cache(
+    args: argparse.Namespace,
+    profile: ProfileConfig,
+    cal: Any,
+    cache_path: str,
+) -> Tuple[bool, bool]:
+    """Decide how to handle a reused calibration cache that lacks ``peak_rss_bytes``.
+
+    Returns ``(should_recalibrate, missing_peak_fallback)``.
+    - Only applies when ``workers: auto`` is active and a memory limit is known.
+    - When unpinned (no ``--reuse-calibration-sha256``) and the cache path is
+      writable, recalibrate so the refreshed cache records ``peak_rss_bytes``.
+    - When pinned or unwritable, keep the cached traces and signal
+      ``missing_peak_fallback=True`` so ``resolve_worker_count`` sizes safely
+      to 1 worker with an explicit warning.
+    """
+    if cal is None:
+        return False, False
+    peak = getattr(cal, "peak_rss_bytes", None)
+    if isinstance(peak, int) and not isinstance(peak, bool) and peak > 0:
+        return False, False
+    mode, _req, _prof_max, _hr, _gf = _resolve_worker_sizing_policy(args, profile)
+    if mode != "auto":
+        return False, False
+    limit_bytes, _limit_src = resolve_memory_limit()
+    if limit_bytes is None:
+        return False, False
+    if getattr(args, "reuse_calibration_sha256", ""):
+        return False, True
+    target = Path(cache_path).resolve()
+    writable = (
+        os.access(str(target), os.W_OK)
+        if target.exists()
+        else os.access(str(target.parent), os.W_OK)
+    )
+    if writable:
+        return True, False
+    return False, True
 
 
 def _resolve_effective_workers(
@@ -4792,6 +4834,7 @@ def _main_single(
             audit_session.start()
             return audit_session
 
+        calibration_cache_missing_peak = False
         if max_writes == "auto":
             if zero_point_execute_request:
                 max_writes = int(profile.fault_sweep.max_writes_cap)
@@ -4827,8 +4870,22 @@ def _main_single(
                         args, profile, repo_root, renode_test, robot_vars, work_dir,
                     )
                     if cal is not None:
-                        calibration_source_override = "cache"
-                        calibration_performed = False
+                        _recal_peak, _peak_fallback = _should_recalibrate_peakless_cache(
+                            args, profile, cal, _cal_cache_path
+                        )
+                        if _recal_peak:
+                            print(
+                                "Reused calibration cache {} has no peak_rss_bytes for workers: auto; "
+                                "recalibrating to measure per-worker peak memory and refresh cache.".format(
+                                    _cal_cache_path
+                                ),
+                                file=sys.stderr,
+                            )
+                            cal = None
+                        else:
+                            calibration_cache_missing_peak = _peak_fallback
+                            calibration_source_override = "cache"
+                            calibration_performed = False
 
                 if cal is None:
                     print("Calibrating write count for '{}'...".format(profile.name), file=sys.stderr)
@@ -4939,8 +4996,22 @@ def _main_single(
                         args, profile, repo_root, renode_test, robot_vars, work_dir,
                     )
                     if cal is not None:
-                        calibration_source_override = "cache"
-                        calibration_performed = False
+                        _recal_peak, _peak_fallback = _should_recalibrate_peakless_cache(
+                            args, profile, cal, _cal_cache_path
+                        )
+                        if _recal_peak:
+                            print(
+                                "Reused calibration cache {} has no peak_rss_bytes for workers: auto; "
+                                "recalibrating to measure per-worker peak memory and refresh cache.".format(
+                                    _cal_cache_path
+                                ),
+                                file=sys.stderr,
+                            )
+                            cal = None
+                        else:
+                            calibration_cache_missing_peak = _peak_fallback
+                            calibration_source_override = "cache"
+                            calibration_performed = False
 
                 if cal is None:
                     print(
@@ -5252,6 +5323,7 @@ def _main_single(
             profile,
             per_worker_peak_bytes=cal_peak_rss_for_workers,
             reused_worker_resident_bytes=reused_worker_resident_bytes,
+            missing_calibration_peak=calibration_cache_missing_peak,
         )
         effective_workers = worker_sizing_decision.effective_workers
         if worker_sizing_decision.warning:
@@ -6185,6 +6257,19 @@ def _main_single(
                 "artifacts_dir": report_artifacts_dir,
                 "workers": effective_workers,
                 "worker_sizing": worker_sizing_decision.to_dict(),
+                **(
+                    {
+                        "worker_utilization": copy.deepcopy(
+                            sweep_summary["recovery_state_search"]["worker_utilization"]
+                        )
+                    }
+                    if isinstance(sweep_summary.get("recovery_state_search"), dict)
+                    and isinstance(
+                        sweep_summary["recovery_state_search"].get("worker_utilization"),
+                        dict,
+                    )
+                    else {}
+                ),
                 "not_requested_expected_points": list(
                     not_requested_expected_points
                 ),

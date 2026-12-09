@@ -59,6 +59,7 @@ CACHE_FIELDS = {
     "wall_time_breakdown",
     "boot_time_breakdown",
     "peak_rss_bytes",
+    "has_peak_rss",
     "setup_writes",
     "total_i2c_transactions",
     "total_otp_blows",
@@ -87,6 +88,7 @@ OPTIONAL_CACHE_FIELDS = {
     "wall_time_breakdown",
     "boot_time_breakdown",
     "peak_rss_bytes",
+    "has_peak_rss",
 }
 
 
@@ -506,6 +508,10 @@ def _validate_cache_payload(payload: Any) -> Dict[str, Any]:
         raise ValueError(
             "peak_rss_bytes must be a bounded positive integer or null"
         )
+    has_peak_rss = payload.get("has_peak_rss")
+    if has_peak_rss is not None and not isinstance(has_peak_rss, bool):
+        raise ValueError("has_peak_rss must be a boolean or null")
+    payload["has_peak_rss"] = peak_rss_bytes is not None
     validate_barrier_audit(payload["barrier_audit"])
 
     trace_csv = _decode_artifact(payload, "trace_file_b64")
@@ -907,6 +913,11 @@ def save_calibration(
         "wall_time_breakdown": cal.wall_time_breakdown,
         "boot_time_breakdown": cal.boot_time_breakdown,
         "peak_rss_bytes": cal.peak_rss_bytes,
+        "has_peak_rss": bool(
+            isinstance(cal.peak_rss_bytes, int)
+            and not isinstance(cal.peak_rss_bytes, bool)
+            and cal.peak_rss_bytes > 0
+        ),
         "setup_writes": cal.setup_writes,
         "total_i2c_transactions": cal.total_i2c_transactions,
         "total_otp_blows": cal.total_otp_blows,
