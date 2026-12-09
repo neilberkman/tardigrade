@@ -11,7 +11,8 @@ STATE_OFFSET = 0x18
 OTADATA_ENTRY_BASES = (0x000F8000, 0x000F9000)
 
 
-if previous_record.get("boot_slot") == success_vtor_slot:
+target_slot = "staging" if success_vtor_slot == "any" else success_vtor_slot
+if previous_record.get("boot_slot") == target_slot:
     for base in OTADATA_ENTRY_BASES:
         current = int(bus.ReadDoubleWord(base + STATE_OFFSET))
         if current == PENDING_VERIFY:

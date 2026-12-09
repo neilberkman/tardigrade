@@ -4038,6 +4038,18 @@ def _main_single(
             raise ProfileError("flash wear requires an execute control")
         _preflight_nonempty_chain_corpus(args, profile, repo_root, previous)
         validate_profile_runtime_inputs(profile, repo_root)
+        if eval_mode == "state":
+            print(
+                "Evaluation mode: state (models a direct staging-to-exec copy; "
+                "the bootloader is not run after the cut).",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "Evaluation mode: {} (resets and runs the bootloader CPU on each "
+                "faulted state).".format(eval_mode),
+                file=sys.stderr,
+            )
         renode_test = ensure_tool(args.renode_test)
 
         # Stall timeout: CLI overrides profile, profile overrides default.

@@ -122,7 +122,7 @@ checkout or running via Docker.
 
 ## Your first sweep
 
-Tardigrade ships with a deliberately vulnerable bootloader under `examples/vulnerable_ota/`. The profile `profiles/naive_bare_copy.yaml` describes a worst-case OTA: direct copy from staging to exec with no validation or recovery. Power loss during the copy bricks the device.
+Tardigrade ships with a deliberately vulnerable bootloader profile, `profiles/naive_bare_copy.yaml`, which runs in `state` mode (`fault_sweep.evaluation_mode: state`) to model a worst-case direct staging-to-exec copy with no validation or recovery. Power loss during the copy bricks the device.
 
 Run it with `--quick` for a 3-point smoke test:
 
@@ -138,11 +138,13 @@ Replace `/path/to/renode-test` with the actual path to your Renode test runner.
 
 ### What happens
 
-1. **Calibration** -- tardigrade loads the bootloader ELF and firmware images into emulated NVM, runs the bootloader once without faults, and records every NVM write. This establishes the total write count and produces a write trace.
+Every audit prints its active evaluation mode in the run banner:
 
-2. **Fault injection** -- for each fault point (with `--quick`, just three: first, middle, last), tardigrade replays the write trace up to that point, then simulates a power loss that truncates the write. The device is reset and the bootloader runs again from the faulted NVM state.
-
-3. **Verdict** -- tardigrade checks whether the device booted to the correct slot with the correct firmware image. If the bootloader fails to recover, that fault point is classified as a brick.
+- **`state` mode** (`profiles/naive_bare_copy.yaml`): models a direct staging-to-exec copy cut after `N` writes without running the bootloader CPU after the cut, and judges the `exec` slot vector table directly. With `--quick`, Tardigrade tests three points (first, middle, last) and classifies corrupted vector tables as bricks.
+- **`execute` mode** (the default on executable platforms, e.g. `profiles/demo_mcuboot_offset_upgrade.yaml`):
+  1. **Calibration** -- Tardigrade loads the bootloader ELF and firmware images into emulated NVM, runs the bootloader once without faults, and records every NVM write to establish the write trace.
+  2. **Fault injection** -- for each fault point, Tardigrade replays the trace up to that cut, injects the fault, resets the device, and executes the bootloader again from the faulted NVM state.
+  3. **Verdict** -- Tardigrade checks the configured `success_criteria` (vector table, PC, image hash, markers, invariants) after recovery boot.
 
 Because `naive_bare_copy` has `expect.should_find_issues: true`, tardigrade expects to find bricks. A PASS verdict here means "yes, we found the issues we expected."
 
@@ -273,12 +275,13 @@ expect:
 
 Common platform `.repl` files (see [Writing Profiles](writing-profiles.md#choosing-a-platform) for the full matrix with backend details and write granularity):
 
-| Platform file                         | NVM type          | Use for                         |
-| ------------------------------------- | ----------------- | ------------------------------- |
-| `platforms/cortex_m4_flash_fast.repl` | NOR flash (NVMC)  | nRF52, generic Cortex-M4 flash  |
-| `platforms/stm32f4.repl`              | STM32F4 NOR flash | STM32F4xx parts                 |
-| `platforms/stm32h743_tardigrade.repl` | STM32H7 dual-bank | STM32H7xx parts                 |
-| `platforms/cortex_m0_nvm.repl`        | Generic NVM       | Custom NVM or MRAM-like storage |
+| Platform file                         | Execute mode    | `flash_backend` | NVM type              | Use for                         |
+| ------------------------------------- | --------------- | --------------- | --------------------- | ------------------------------- |
+| `platforms/cortex_m4_flash_fast.repl` | Yes             | `faultFlash`    | NOR flash (NVMC)      | nRF52, generic Cortex-M4 flash  |
+| `platforms/stm32f4.repl`              | Yes             | `faultFlash`    | STM32F4 NOR flash     | STM32F4xx parts                 |
+| `platforms/stm32h743_tardigrade.repl` | Yes             | `faultFlash`    | STM32H7 dual-bank     | STM32H7xx parts                 |
+| `platforms/cortex_m0_mram_tracked.repl` | Yes           | `mramTracker`   | Tracked MRAM          | Direct-write Cortex-M0+ MRAM    |
+| `platforms/cortex_m0_nvm.repl`        | No (state only) | `nvm_ctrl`      | Generic NVMemory      | State-mode direct-copy modeling |
 
 See [Writing Profiles -- Choosing a platform](writing-profiles.md#choosing-a-platform) for the full table.
 

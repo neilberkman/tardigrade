@@ -1120,7 +1120,7 @@ def test_nxboot_controller_profile_plans_nine_state_mode_two_cut_points() -> Non
     ]
 
     assert profile.flash_backend == "nvm_ctrl"
-    assert profile.fault_sweep.evaluation_mode is None
+    assert profile.fault_sweep.evaluation_mode == "state"
     assert len(phase2_types) == 9
     for fault_type in phase2_types:
         _, p1_raw, p2_raw, p1_type, p2_type = fault_type.split(":")

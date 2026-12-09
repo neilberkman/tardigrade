@@ -17,10 +17,9 @@ images:
 pre_boot_state: []
 success_criteria:
   vtor_in_slot: exec
-  image_hash: true
-  expected_image: staging
 fault_sweep:
   mode: runtime
+  evaluation_mode: state
   max_writes: 28672
   max_writes_cap: 1000
   run_duration: "0.01"

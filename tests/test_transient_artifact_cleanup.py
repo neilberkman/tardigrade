@@ -572,6 +572,7 @@ def test_audit_bootloader_main_cleans_transient_dirs_on_failure_too(tmp_path: Pa
         "--results-dir", str(results_dir),
         "--keep-run-artifacts",
         "--output", str(report_path),
+        "--evaluation-mode", "state",
         "--fault-start", "1",
         "--fault-end", "2",
         "--no-trace-replay",
