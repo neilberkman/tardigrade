@@ -309,3 +309,34 @@ def test_custom_memory_fault_tracker_binds_per_unit_rewritten_hooks() -> None:
     )
     for forbidden in ("ITardigradeFaultInjectable", "CustomMemoryFaultTracker", "FaultTracker"):
         assert forbidden not in fixture_code
+
+
+def test_custom_memory_fault_tracker_synchronizes_sub_unit_torn_writes_and_binds_offset_hooks() -> None:
+    """Item 475: CustomMemoryFaultTracker synchronizes outer torn bytes for sub-unit writes and binds offset-returning hooks."""
+    src = (ROOT / "peripherals" / "CustomMemoryFaultTracker.cs").read_text(encoding="utf-8")
+    for token in (
+        "public long LastOperationEffectiveOffset",
+        "public byte[] LastOperationEffectiveBytes",
+        "public bool LastOperationSubUnitExpanded",
+        "public int SubUnitOuterSyncWarnings",
+        "TryInterceptProgramSpan(",
+        "ValueTuple<long, byte[]>",
+        "Tuple<long, byte[]>",
+        "ValueTuple<long, byte[], bool>",
+        "Tuple<long, byte[], bool>",
+        "ValueTuple<long, byte[], bool, bool[]>",
+        "Tuple<long, byte[], bool, bool[]>",
+        "SubUnitOuterBytesChanged(",
+        "OnTargetProgramWithOffset(",
+        "OnTargetProgramWithOffsetAndUnitStatus(",
+    ):
+        assert token in src
+
+    fixture = ROOT / "tests" / "fixtures" / "custom_memory_tracker" / "OffsetSpanCustomMemory.cs"
+    fixture_code = "\n".join(
+        line for line in fixture.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("//")
+    )
+    for forbidden in ("ITardigradeFaultInjectable", "CustomMemoryFaultTracker", "FaultTracker"):
+        assert forbidden not in fixture_code
+
