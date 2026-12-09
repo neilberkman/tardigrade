@@ -225,3 +225,173 @@ def test_item420_control_scope_absent_path_preserves_control_handling_and_timeou
 
     # Timed-out faulted row is not turned into a semantic_observation issue.
     assert result_issue_reasons(timed_out, "success") == []
+
+
+# ---------------------------------------------------------------------------
+# Item 421: allow_control_only_issues requires a control finding on success
+# ---------------------------------------------------------------------------
+
+
+def test_item421_clean_success_control_with_no_findings_fails(tmp_path: Path) -> None:
+    profile = load_profile(
+        _write_profile(
+            tmp_path,
+            """
+            schema_version: 1
+            name: r69_item421_clean_control
+            description: clean control cannot pass allow_control_only_issues
+            platform: platforms/cortex_m4_flash_fast.repl
+            bootloader:
+              elf: examples/vulnerable_ota/firmware.elf
+              entry: 0x10000000
+            memory:
+              sram: { start: 0x20000000, end: 0x20020000 }
+              write_granularity: 4
+              slots:
+                exec: { base: 0x10000000, size: 0x1000 }
+                staging: { base: 0x10001000, size: 0x1000 }
+            images:
+              staging: examples/vulnerable_ota/firmware.bin
+            success_criteria:
+              vtor_in_slot: exec
+            expect:
+              should_find_issues: true
+              control_outcome: success
+              allow_control_only_issues: true
+            """,
+        )
+    )
+    rows = [_clean_control()] + [_faulted_row(i) for i in range(8)]
+    annotate_result_checks(rows, profile)
+    summary = summarize_runtime_sweep(
+        rows,
+        total_writes=8,
+        expected_fault_points=8,
+        profile=profile,
+        calibration_coverage={"status": "slot_activity", "reason": "ok"},
+    )
+    verdict = compute_verdict(summary, profile.expect)
+    assert verdict == "FAIL \u2014 expected to find issues but found none"
+
+    st_passed, st_reason = check_verdict(
+        Path("profiles/synthetic.yaml"),
+        {
+            "expect": {
+                "should_find_issues": True,
+                "control_outcome": "success",
+                "allow_control_only_issues": True,
+            }
+        },
+        {"verdict": verdict, "summary": {"runtime_sweep": summary}},
+        1,
+    )
+    assert st_passed is False
+    assert st_reason == "Expected issues but found none"
+
+
+def test_item421_control_probe_stuck_state_passes_and_coverage_gate_runs_first(tmp_path: Path) -> None:
+    profile = load_profile(
+        _write_profile(
+            tmp_path,
+            """
+            schema_version: 1
+            name: r69_item421_probe_control
+            description: control probe finding passes when coverage holds
+            platform: platforms/cortex_m4_flash_fast.repl
+            bootloader:
+              elf: examples/vulnerable_ota/firmware.elf
+              entry: 0x10000000
+            memory:
+              sram: { start: 0x20000000, end: 0x20020000 }
+              write_granularity: 4
+              slots:
+                exec: { base: 0x10000000, size: 0x1000 }
+                staging: { base: 0x10001000, size: 0x1000 }
+            images:
+              staging: examples/vulnerable_ota/firmware.bin
+            success_criteria:
+              vtor_in_slot: exec
+            semantic_assertions:
+              control:
+                semantic_state.slots.exec.magic_state: good
+            expect:
+              should_find_issues: true
+              control_outcome: success
+              allow_control_only_issues: true
+            """,
+        )
+    )
+    ctrl = _clean_control()
+    ctrl["semantic_state"] = {"slots": {"exec": {"magic_state": "good"}}}
+    rows = [ctrl] + [_faulted_row(i) for i in range(4)]
+    annotate_result_checks(rows, profile)
+
+    summary_covered = summarize_runtime_sweep(
+        rows,
+        total_writes=4,
+        expected_fault_points=4,
+        profile=profile,
+        calibration_coverage={"status": "slot_activity", "reason": "ok"},
+    )
+    assert summary_covered["control"]["control_semantic_assertions_passed"] is True
+    assert (
+        compute_verdict(summary_covered, profile.expect)
+        == "PASS \u2014 control exhibits expected success"
+    )
+
+    # Coverage gate runs BEFORE control-only PASS when campaign is not intentionally control-only.
+    summary_uncovered = summarize_runtime_sweep(
+        rows,
+        total_writes=4,
+        expected_fault_points=4,
+        profile=profile,
+        calibration_coverage={
+            "status": "no_nvm_activity",
+            "reason": "Calibration produced no NVM writes or erases.",
+        },
+    )
+    verdict_uncovered = compute_verdict(summary_uncovered, profile.expect)
+    assert verdict_uncovered == "FAIL \u2014 Calibration produced no NVM writes or erases."
+
+
+def test_item421_wrong_image_control_outcome_still_passes(tmp_path: Path) -> None:
+    profile = load_profile(
+        _write_profile(
+            tmp_path,
+            """
+            schema_version: 1
+            name: r69_item421_wrong_image_control
+            description: broken control outcome wrong_image passes
+            platform: platforms/cortex_m4_flash_fast.repl
+            bootloader:
+              elf: examples/vulnerable_ota/firmware.elf
+              entry: 0x10000000
+            memory:
+              sram: { start: 0x20000000, end: 0x20020000 }
+              write_granularity: 4
+              slots:
+                exec: { base: 0x10000000, size: 0x1000 }
+                staging: { base: 0x10001000, size: 0x1000 }
+            images:
+              staging: examples/vulnerable_ota/firmware.bin
+            success_criteria:
+              vtor_in_slot: exec
+            expect:
+              should_find_issues: true
+              control_outcome: wrong_image
+              allow_control_only_issues: true
+            """,
+        )
+    )
+    ctrl = _clean_control()
+    ctrl["boot_outcome"] = "wrong_image"
+    summary = summarize_runtime_sweep(
+        [ctrl],
+        total_writes=0,
+        expected_fault_points=0,
+        profile=profile,
+    )
+    assert (
+        compute_verdict(summary, profile.expect)
+        == "PASS \u2014 control exhibits expected wrong_image"
+    )

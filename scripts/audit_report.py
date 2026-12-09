@@ -3778,6 +3778,17 @@ def summarize_runtime_sweep(
             if hf_detail:
                 control_summary["hard_fault_reason"] = hf_detail
         control_summary["issue_count"] = len(result_issue_reasons(ctrl, expected_outcome))
+        if ctrl.get("finding_codes"):
+            control_summary["finding_codes"] = list(ctrl.get("finding_codes") or ())
+        profile_sa = getattr(profile, "semantic_assertions", None) if profile is not None else None
+        control_sa = profile_sa.get("control") if isinstance(profile_sa, dict) else None
+        if (
+            isinstance(control_sa, dict)
+            and bool(control_sa)
+            and not ctrl.get("semantic_assertion_failures")
+            and not ctrl.get("semantic_observation_failures")
+        ):
+            control_summary["control_semantic_assertions_passed"] = True
         if ctrl.get("semantic_assertion_failures"):
             control_summary["semantic_assertion_failures"] = ctrl.get(
                 "semantic_assertion_failures"
@@ -4095,39 +4106,42 @@ def _coverage_gate_reason(sweep_summary: Dict[str, Any]) -> Optional[str]:
     if not isinstance(coverage, dict):
         return None
     status = str(coverage.get("status") or "").strip()
-    if status == "unavailable":
-        configured = sweep_summary.get("configured_fault_types")
-        # Current reports carry selector metadata.  Preserve the historical
-        # fail-closed behavior for imported reports that do not, while allowing
-        # explicitly unrelated selectors to treat calibration coverage as an
-        # optional diagnostic.
-        coverage_required = configured is None
-        if isinstance(configured, list):
-            coverage_required = bool(
-                {
-                    _fault_type_label(value).strip().lower()
-                    for value in configured
-                    if isinstance(value, str) and value.strip()
-                }
-                & TRACE_COVERAGE_FAULT_TYPES
-            )
-        elif configured is not None:
-            coverage_required = True
-        if coverage_required:
-            return str(coverage.get("reason") or "").strip() or (
-                "Calibration trace coverage is unavailable."
-            )
+    if status not in {
+        "unavailable",
+        "metadata_only",
+        "outside_slots_only",
+        "no_nvm_activity",
+    }:
         return None
-    if status in {"metadata_only", "outside_slots_only", "no_nvm_activity"}:
-        reason = str(coverage.get("reason") or "").strip()
-        if reason:
-            return reason
-        if status == "metadata_only":
-            return "Calibration touched slot trailers/metadata but never moved slot data."
-        if status == "outside_slots_only":
-            return "Calibration touched flash but never touched declared slots."
-        return "Calibration produced no NVM writes or erases."
-    return None
+    configured = sweep_summary.get("configured_fault_types")
+    # Current reports carry selector metadata.  Preserve the historical
+    # fail-closed behavior for imported reports that do not, while allowing
+    # explicitly non-NVM selectors (such as instruction_skip or read_bit_flip)
+    # to treat NVM trace coverage as an optional diagnostic.
+    coverage_required = configured is None
+    if isinstance(configured, list):
+        coverage_required = bool(
+            {
+                _fault_type_label(value).strip().lower()
+                for value in configured
+                if isinstance(value, str) and value.strip()
+            }
+            & TRACE_COVERAGE_FAULT_TYPES
+        )
+    elif configured is not None:
+        coverage_required = True
+    if not coverage_required:
+        return None
+    reason = str(coverage.get("reason") or "").strip()
+    if reason:
+        return reason
+    if status == "unavailable":
+        return "Calibration trace coverage is unavailable."
+    if status == "metadata_only":
+        return "Calibration touched slot trailers/metadata but never moved slot data."
+    if status == "outside_slots_only":
+        return "Calibration touched flash but never touched declared slots."
+    return "Calibration produced no NVM writes or erases."
 
 
 STATE_SEARCH_STOPPED_REASON_OPTIONS = {
@@ -4342,6 +4356,36 @@ def git_metadata(repo_root: Path) -> Dict[str, str]:
     }
 
 
+def control_exhibits_finding(
+    control_summary: Dict[str, Any],
+    expected_control_outcome: str,
+) -> bool:
+    """Return True when the control summary carries concrete finding evidence.
+
+    Matching a non-``success`` expected control outcome (such as
+    ``wrong_image``, ``hard_fault``, or ``previous_image``) is itself a control
+    finding.  When ``expected_control_outcome`` is ``"success"``, require
+    explicit control finding evidence (non-zero ``issue_count``, failed checks,
+    finding codes, or passing ``semantic_assertions.control`` assertions) so a
+    completely clean control cannot satisfy ``allow_control_only_issues: true``.
+    """
+    if str(expected_control_outcome or "success").strip().lower() != "success":
+        return True
+    if not isinstance(control_summary, dict):
+        return False
+    if int(control_summary.get("issue_count", 0) or 0) > 0:
+        return True
+    if (
+        control_summary.get("effective_failed_checks")
+        or control_summary.get("failed_checks_detail")
+        or control_summary.get("semantic_assertion_failures")
+        or control_summary.get("invariant_violations")
+        or control_summary.get("finding_codes")
+    ):
+        return True
+    return control_summary.get("control_semantic_assertions_passed") is True
+
+
 def compute_verdict(
     sweep_summary: Dict[str, Any],
     profile_expect: Any,
@@ -4365,6 +4409,7 @@ def compute_verdict(
     control_only_issue = (
         allow_control_only_issues
         and control_outcome == expected_control_outcome
+        and control_exhibits_finding(control_summary, expected_control_outcome)
     )
     found_issues = int(
         sweep_summary.get("issue_points", sweep_summary["bricks"])
@@ -4490,6 +4535,12 @@ def compute_verdict(
         verdict = "FAIL \u2014 {}".format(partial_staging_integrity_reason)
     elif sweep_summary.get("per_mode_findings_error"):
         verdict = "FAIL \u2014 {}".format(sweep_summary["per_mode_findings_error"])
+    elif (
+        coverage_gate_reason
+        and not found_issues
+        and not intentional_control_only_campaign
+    ):
+        verdict = "FAIL \u2014 {}".format(coverage_gate_reason)
     elif control_only_issue and not found_issues:
         verdict = "PASS \u2014 control exhibits expected {}".format(control_outcome)
     elif control_issue_count:
@@ -4500,12 +4551,6 @@ def compute_verdict(
             )
         else:
             verdict = "FAIL \u2014 control checks failed"
-    elif (
-        coverage_gate_reason
-        and not found_issues
-        and not intentional_control_only_campaign
-    ):
-        verdict = "FAIL \u2014 {}".format(coverage_gate_reason)
     elif expectation_requires_findings(profile_expect) and not found_issues:
         verdict = "FAIL \u2014 expected to find issues but found none"
     elif (

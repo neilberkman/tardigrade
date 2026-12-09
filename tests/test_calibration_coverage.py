@@ -915,6 +915,15 @@ def test_compute_verdict_fails_closed_for_legacy_unavailable_calibration() -> No
 
 def test_compute_verdict_preserves_control_only_opt_in() -> None:
     summary = _base_summary()
+    summary["campaign_integrity"] = {
+        "complete": True,
+        "requested": 0,
+        "returned": 0,
+        "injected": 0,
+        "control_points": 1,
+        "expected_control_points": 1,
+        "intentional_control_only": True,
+    }
     summary["control"] = {
         "boot_outcome": "wrong_image",
         "effective_outcome": "wrong_image",
@@ -934,6 +943,29 @@ def test_compute_verdict_preserves_control_only_opt_in() -> None:
         ),
     )
     assert verdict == "PASS — control exhibits expected wrong_image"
+
+    # Without intentional_control_only, a non-exempt NVM sweep still hits the
+    # coverage gate before control_only_issue can pass.
+    non_intentional = dict(summary)
+    non_intentional["campaign_integrity"] = {
+        "complete": True,
+        "requested": 10,
+        "returned": 10,
+        "injected": 10,
+        "control_points": 1,
+        "expected_control_points": 1,
+        "intentional_control_only": False,
+    }
+    non_intentional["configured_fault_types"] = ["power_loss"]
+    verdict_blocked = compute_verdict(
+        non_intentional,
+        SimpleNamespace(
+            should_find_issues=True,
+            control_outcome="wrong_image",
+            allow_control_only_issues=True,
+        ),
+    )
+    assert verdict_blocked == "FAIL — Calibration produced no NVM writes or erases."
 
 
 def test_self_test_rejects_clean_profile_when_calibration_never_exercised_slot_data() -> None:

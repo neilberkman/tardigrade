@@ -96,6 +96,7 @@ def test_item303_allow_control_only_issues_verdict_and_security_aggregate_agree(
             "boot_outcome": "success",
             "effective_outcome": "success",
             "issue_count": 0,
+            "control_semantic_assertions_passed": True,
         },
     }
     expect_cfg = ExpectConfig(
