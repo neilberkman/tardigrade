@@ -37,10 +37,16 @@ must equal the required `security_state` field. A rejected mutant is reported
 only when this explicit transition changes state. This avoids treating the
 accepted base's new absolute state versus a rejected mutant's unchanged old
 state as a finding. Existing v2 harnesses without transition evidence remain
-valid, but cannot establish rejected side effects. The ordinary rejection value
+valid when rejected mutants leave `security_state` unchanged, but cannot
+establish rejected side effects; if a rejected mutant reports a different
+`security_state` than the base without `security_state_before` and
+`security_state_after`, the campaign fails closed so a potential persistent
+state mutation is not silently reported as `PASS`. The ordinary rejection value
 of `rollback_outcome` is not compared on rejection because it commonly changes
 from the baseline's successful outcome to a rejection label; any persistent
-rollback effect belongs in the explicit state transition or `security_state`.
+rollback effect belongs in the explicit `security_state_before`/`security_state_after`
+transition; `security_state` alone is not compared as a finding for a rejected
+mutant.
 Accepted mutants compare every canonical semantic outcome, including the
 rollback result.
 
@@ -110,7 +116,9 @@ The example's `mode` can be changed from `vulnerable` to `fixed`; the former
 produces a duplicate-payload finding, while the latter safely rejects that
 mutant and passes. Mutation IDs are stable (`m0001`, `m0002`, ...) and reports
 use sorted JSON keys for reproducible postmortems. Reports include the
-normalized campaign configuration, configured harness argv (with `{input}`
+normalized campaign configuration, `mutations_available`, `mutations_run`, and
+`truncated` (true when legacy `duplicate_types`/`reorder_types` generation
+exceeded `mutations.max_mutants`), configured harness argv (with `{input}`
 left as a placeholder), and each mutant's exact input SHA-256 and byte size;
 runtime temporary paths are not recorded. Retain the report, configuration,
 and harness executable/source together so a result can be reproduced.
