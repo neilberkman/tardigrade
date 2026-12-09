@@ -73,7 +73,7 @@ tardigrade audit --profile my_bootloader.yaml --output report.json
 tardigrade report --input report.json --output report.html
 ```
 
-Pick the platform that matches your chip from [Choosing a platform](docs/writing-profiles.md#choosing-a-platform). If your chip is not listed, point `platform` at your own Renode description and use one of the generic memory models. [Writing profiles](docs/writing-profiles.md) documents every field, and `profiles/` has about 240 working profiles to copy from.
+Pick the platform that matches your chip from [Choosing a platform](docs/writing-profiles.md#choosing-a-platform). If your chip is not listed, point `platform` at your own Renode description and use one of the generic memory models. [Writing profiles](docs/writing-profiles.md) documents every field, `profiles/` contains over 240 runnable profiles checked in CI (`scripts/self_test.py` runs the self-test subset on every PR; profiles that require a local build step declare `requires_build` and print the build command if their artifacts are absent).
 
 If your bootloader is MCUboot built with Zephyr, or NuttX nxboot, `tardigrade init` writes the profile from your build output and boots one clean update to check it:
 

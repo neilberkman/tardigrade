@@ -13,6 +13,12 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- Top-level `requires_build` profile metadata field (`scripts/profile_schema.py`,
+  `scripts/profile_loader.py`) so profiles whose target binaries require a local
+  build step (such as `examples/*` Makefile fixtures and `profiles/wolfboot_*`)
+  print the exact build instruction when declared runtime inputs are absent,
+  enforced across all tracked profiles in CI alongside a weekly scheduled
+  tracked-profile sweep workflow (`.github/workflows/tracked-profiles-sweep.yml`).
 - Optional `tolerance_pct` (top-level or per-metric `{"value", "tolerance_pct"}`)
   in `scripts/performance_budget.py` (`tardigrade perf check`) for percentage
   tolerance gating on metrics such as
@@ -1205,6 +1211,15 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Stopped classifying a CPU idling at a handler shared by both `Reset` and
+  `HardFault` with no active fault exception (`IPSR == 0`) as `hard_fault` in
+  `scripts/run_runtime_fault_sweep.py`, surfaced `ipsr` and distinct-vector
+  context in `describe_hard_fault_signal()` (`scripts/audit_report.py`),
+  regenerated `examples/nxboot_style` images with a separate fault handler,
+  switched `profiles/nxboot_style_update.yaml` to execute mode on
+  `platforms/cortex_m0_nxboot_tracked.repl`, and moved
+  `profiles/security_toctou_{no,with}_protection.yaml` to execute mode on
+  `platforms/cortex_m0_mapped_faultctrl.repl`.
 - Unified audit-start chain-corpus preflight checks between `check_profile()`
   (`tardigrade check`) and `scripts/audit_bootloader.py`, raising `ProfileError`
   (`PROFILE ERROR:` single-line stderr, exit `2`, without `--keep-run-artifacts`)

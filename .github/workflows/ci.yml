@@ -358,6 +358,32 @@ jobs:
             --renode-test "${RUNNER_TEMP}/renode/renode-test" \
             --workers 2
 
+      - name: Verify nxboot_style execute-mode profiles
+        if: matrix.shard == 5
+        run: |
+          python3 scripts/audit_bootloader.py \
+            --profile profiles/nxboot_style_instruction_skip.yaml \
+            --renode-test "${RUNNER_TEMP}/renode/renode-test" \
+            --output results/nxboot_style_instruction_skip.json \
+            --quick --workers 2 --no-assert-verdict
+          python3 -c '
+          import json
+          r = json.load(open("results/nxboot_style_instruction_skip.json"))
+          ctrl = [x for x in r["runtime_sweep_results"] if x.get("is_control")][0]
+          assert ctrl["boot_outcome"] == "success", ctrl
+          assert not ctrl["signals"]["recovery_execution"]["hardfault_observed"], ctrl
+          '
+          python3 scripts/audit_bootloader.py \
+            --profile profiles/nxboot_style_update.yaml \
+            --renode-test "${RUNNER_TEMP}/renode/renode-test" \
+            --output results/nxboot_style_update.json \
+            --quick --workers 2
+          python3 -c '
+          import json
+          r = json.load(open("results/nxboot_style_update.json"))
+          assert r["verdict"].startswith("PASS"), r["verdict"]
+          '
+
       - name: Upload self-test results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

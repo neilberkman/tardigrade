@@ -39,27 +39,28 @@ def make_vector_table(slot_base: int, header_size: int) -> bytes:
     """Create a minimal valid ARM Cortex-M0+ vector table.
 
     The vector table must be valid when loaded at slot_base + header_size.
+    Uses distinct Reset and fault-handler entries so idling in the Reset
+    handler cannot be confused with entering HardFault.
     """
     img_base = slot_base + header_size
     initial_sp = SRAM_END
     # Reset handler = img_base + 0x40 + 1 (thumb bit)
     reset_handler = img_base + 0x41
+    # Distinct fault handler = img_base + 0x44 + 1 (thumb bit)
+    fault_handler = img_base + 0x45
 
     # 16 entries: SP, Reset, 14 exception handlers
     entries = [initial_sp, reset_handler]
-    # Fill remaining vectors with the same handler address
     for _ in range(14):
-        entries.append(reset_handler)
+        entries.append(fault_handler)
 
     return struct.pack("<16I", *entries)
 
 
 def make_reset_handler() -> bytes:
-    """Minimal Cortex-M0+ reset handler: infinite loop (0xe7fe)."""
-    # Pad to offset 0x40 then place the handler
-    padding = b"\x00" * (0x40 - 0x40)  # vectors are 0x40 bytes
-    handler = struct.pack("<H", 0xE7FE)  # b .  (infinite loop)
-    return padding + handler
+    """Minimal Cortex-M0+ Reset handler (+0x40) and separate fault handler (+0x44)."""
+    # Offset 0x40: b . (reset idle loop), 0x42: nop, 0x44: b . (fault loop)
+    return struct.pack("<HHH", 0xE7FE, 0xBF00, 0xE7FE)
 
 
 def make_firmware_payload(slot_base: int, header_size: int, size: int) -> bytes:

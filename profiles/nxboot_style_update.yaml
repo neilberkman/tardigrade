@@ -4,18 +4,20 @@ skip_self_test: true
 description: >
   Standalone nxboot-style three-partition bootloader (correct implementation).
   Loads a confirmed primary image plus a newer external-magic update image and
-  expects the update to copy into the primary slot.
-platform: platforms/cortex_m0_nvm.repl
-flash_backend: nvm_ctrl
+  verifies that interrupted updates recover cleanly in execute mode.
+platform: platforms/cortex_m0_nxboot_tracked.repl
+flash_backend: mramTracker
 bootloader:
   elf: examples/nxboot_style/bootloader_nxboot_none.elf
   entry: 0x10000000
 memory:
   sram: { start: 0x20000000, end: 0x20020000 }
   write_granularity: 4
+  erase_fill: 0xFF
   slots:
     exec: { base: 0x10002000, size: 0x23000 }
     staging: { base: 0x10025000, size: 0x23000 }
+    tertiary: { base: 0x10048000, size: 0x23000 }
 images:
   exec: examples/nxboot_style/nxboot_primary.bin
   staging: examples/nxboot_style/nxboot_update.bin
@@ -24,8 +26,11 @@ success_criteria:
   vector_table_offset: 0x200
 fault_sweep:
   mode: runtime
-  evaluation_mode: state
-  run_duration: "0.5"
-  max_writes: 2048
+  evaluation_mode: execute
+  run_duration: "2.0"
+  max_writes: auto
+  max_writes_cap: 100000
+  calibration_stop:
+    success_criteria: true
 expect:
   should_find_issues: false

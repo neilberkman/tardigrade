@@ -14,6 +14,7 @@
 
 schema_version: 1
 name: bootloader_self_update_example
+requires_build: "replace placeholder path/to/bootloader.elf and path/to/new_bootloader.bin with your target artifacts"
 description: >
   Fault injection targeting bootloader self-update: power loss during writes
   to the bootloader's own code region.

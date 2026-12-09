@@ -508,14 +508,23 @@ def describe_hard_fault_signal(signals: Any) -> str:
         if exec_ev.get("hardfault_observed"):
             detail = "recovery_execution.hardfault_observed=True"
             extras = []
-            for reg in ("cfsr", "hfsr", "exception_number"):
+            for reg in ("cfsr", "hfsr", "ipsr", "exception_number"):
                 val = exec_ev.get(reg)
                 if val not in (None, 0, "0", "0x0", "0x00000000", ""):
                     extras.append("{}={}".format(reg, val))
             if exec_ev.get("fault_exception_active"):
                 extras.append("fault_exception_active=True")
             if exec_ev.get("hardfault_handler_active"):
-                extras.append("hardfault_handler_active=True")
+                if exec_ev.get("fault_exception_active"):
+                    extras.append("hardfault_handler_active=True")
+                elif exec_ev.get("hardfault_shares_reset_vector"):
+                    extras.append(
+                        "hardfault_handler_active=True (PC at HardFault entry sharing Reset entry; no exception active)"
+                    )
+                else:
+                    extras.append(
+                        "hardfault_handler_active=True (PC at distinct HardFault/BusFault vector entry)"
+                    )
             if extras:
                 detail += " ({})".format(", ".join(extras))
             _add(detail)

@@ -133,6 +133,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("residual_image", "mapping", "none", "always", "Pre-existing residual firmware image seeded into a slot before the sweep."),
             _f("scenario", "string", "`runtime`", "always", "Profile scenario kind (`runtime` or `freshness_oracle`)."),
             _f("skip_self_test", "bool", "`false`", "always", "Exclude this profile from automated self-test runs.", raw_reader="self_test"),
+            _f("requires_build", "string", "none", "always", "Optional build command or preparation instructions printed when declared runtime inputs are missing."),
             _f("strict_validation", "bool", "`false`", "always", "Opt the profile into strict validation on every load."),
             _f("persistent_state_layout", "mapping", "none", "always", "Security-state erase regions and field layout for write-order and cutpoint analysis."),
             _f("ownership_manifest_complete", "bool", "`false`", "always", "Assert that declared slots, partitions, and regions completely map durable memory."),

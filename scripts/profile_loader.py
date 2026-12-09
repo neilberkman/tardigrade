@@ -5334,6 +5334,7 @@ class ProfileConfig:
                     )
                 )
         self.profile_path = profile_path
+        self.requires_build: Optional[str] = None
         self.resolved_base_profiles: List[Dict[str, str]] = [
             dict(item) for item in (resolved_base_profiles or ())
         ]
@@ -5597,6 +5598,7 @@ class ProfileConfig:
         resolved.unknown_profile_keys = list(
             getattr(self, "unknown_profile_keys", None) or ()
         )
+        resolved.requires_build = getattr(self, "requires_build", None)
         return resolved
 
     def effective_image_load_addresses(self) -> Dict[str, int]:
@@ -8914,6 +8916,24 @@ def _validate_component_runtime_inputs(
     ctx_prefix: str = "",
 ) -> List[Dict[str, str]]:
     """Validate input paths, .repl flash_backend/memory regions, and fault-type compatibility."""
+    global _ACTIVE_REQUIRES_BUILD
+    prev_requires_build = _ACTIVE_REQUIRES_BUILD
+    _ACTIVE_REQUIRES_BUILD = getattr(profile, "requires_build", None)
+    try:
+        return _validate_component_runtime_inputs_inner(
+            profile, repo_root, ctx_prefix=ctx_prefix
+        )
+    finally:
+        _ACTIVE_REQUIRES_BUILD = prev_requires_build
+
+
+def _validate_component_runtime_inputs_inner(
+    profile: ProfileConfig,
+    repo_root: Path,
+    *,
+    ctx_prefix: str = "",
+) -> List[Dict[str, str]]:
+    """Validate input paths, .repl flash_backend/memory regions, and fault-type compatibility."""
     def _ctx(name: str) -> str:
         return "{}.{}".format(ctx_prefix, name) if ctx_prefix else name
 
@@ -11422,12 +11442,16 @@ def _resolve_profile_input_path(
     return candidates[0]
 
 
+_ACTIVE_REQUIRES_BUILD: Optional[str] = None
+
+
 def _resolve_existing_profile_path(
     value: str,
     *,
     repo_root: Optional[Path] = None,
     profile_path: Optional[Path],
     ctx: str,
+    requires_build: Optional[str] = None,
 ) -> Path:
     candidates = _profile_input_path_candidates(
         value,
@@ -11444,11 +11468,18 @@ def _resolve_existing_profile_path(
         tried.append(str(path_candidate))
         if path_candidate.is_file():
             return path_candidate
+    build_hint = requires_build if requires_build is not None else _ACTIVE_REQUIRES_BUILD
+    suffix = (
+        "; build required artifacts first: {}".format(build_hint)
+        if build_hint
+        else ""
+    )
     raise ProfileError(
-        "{}: could not resolve path {!r}; tried {}".format(
+        "{}: could not resolve path {!r}; tried {}{}".format(
             ctx,
             value,
             ", ".join(tried),
+            suffix,
         )
     )
 
@@ -18048,6 +18079,44 @@ def _load_profile(
         description = ""
     if "skip_self_test" in data:
         _parse_bool(data["skip_self_test"], "skip_self_test")
+    requires_build: Optional[str] = None
+    if "requires_build" in data and data["requires_build"] is not None:
+        requires_build = _parse_non_empty_str(data["requires_build"], "requires_build")
+    global _ACTIVE_REQUIRES_BUILD
+    prev_requires_build = _ACTIVE_REQUIRES_BUILD
+    _ACTIVE_REQUIRES_BUILD = requires_build
+    try:
+        return _load_profile_after_header(
+            data=data,
+            path=path,
+            strict=strict,
+            strict_value=strict_value,
+            resolved_bases=resolved_bases,
+            schema_version=schema_version,
+            name=name,
+            description=description,
+            requires_build=requires_build,
+            validate_runtime=validate_runtime,
+            unknown_profile_keys=unknown_profile_keys,
+        )
+    finally:
+        _ACTIVE_REQUIRES_BUILD = prev_requires_build
+
+
+def _load_profile_after_header(
+    *,
+    data: Dict[str, Any],
+    path: Path,
+    strict: bool,
+    strict_value: bool,
+    resolved_bases: List[Dict[str, str]],
+    schema_version: int,
+    name: str,
+    description: str,
+    requires_build: Optional[str],
+    validate_runtime: bool,
+    unknown_profile_keys: Sequence[Dict[str, Any]] = (),
+) -> ProfileConfig:
     for lic_key in ("license", "license_spdx"):
         if lic_key in data and data[lic_key] is not None:
             _parse_non_empty_str(data[lic_key], lic_key)
@@ -18940,6 +19009,7 @@ def _load_profile(
 
     )
     profile.auto_update_trigger = auto_update_trigger
+    profile.requires_build = requires_build
 
     # If update_trigger is set and pre_boot_state is empty, expand the trigger.
     if update_trigger and not profile.pre_boot_state:

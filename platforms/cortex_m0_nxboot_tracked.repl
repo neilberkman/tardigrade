@@ -1,0 +1,33 @@
+// Execute-mode Cortex-M0+ platform for three-slot nxboot-style bootloaders.
+//
+// Bootloader code executes from MappedMemory at 0x10000000 and writes directly
+// to memory-mapped slots (primary 0x10002000, secondary 0x10025000, tertiary
+// 0x10048000, confirm flag 0x1006B000). MappedMRAMTracker intercepts, traces,
+// and injects faults on every 4-byte write to the persistent slot range while
+// both bootloader and application execute at MappedMemory speed.
+
+cpu: CPU.CortexM @ sysbus
+    cpuType: "cortex-m0+"
+    nvic: nvic
+
+nvic: IRQControllers.NVIC @ sysbus 0xE000E000
+    -> cpu@0
+
+boot: Memory.MappedMemory @ sysbus 0x10000000
+    size: 0x2000
+
+flash_boot_alias: Memory.MappedMemory @ sysbus 0x00000000
+    size: 0x2000
+
+flashStorage: Memory.MappedMemory @ sysbus 0x10002000
+    size: 0x6A000
+
+mramTracker: Miscellaneous.MappedMRAMTracker @ sysbus 0x40000000
+    BackingMemory: flashStorage
+    FlashBaseAddress: 0x10002000
+    FlashSize: 0x6A000
+    ProgramUnitSize: 4
+    EraseFill: 0xFF
+
+sram: Memory.MappedMemory @ sysbus 0x20000000
+    size: 0x20000

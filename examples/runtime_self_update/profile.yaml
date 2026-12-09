@@ -1,5 +1,6 @@
 schema_version: 1
 name: runtime_self_update
+requires_build: "make -C examples/runtime_self_update"
 description: Reset-gated success terminal for an application that updates itself in place.
 platform: platforms/cortex_m0_self_update.repl
 bootloader:

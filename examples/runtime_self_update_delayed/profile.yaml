@@ -1,5 +1,6 @@
 schema_version: 1
 name: runtime_self_update_delayed
+requires_build: "make -C examples/runtime_self_update_delayed"
 description: Self-updating application whose SYSRESETREQ restarts directly from the app vector table and raises a progress counter after a start-up delay.
 platform: platforms/cortex_m0_self_update_direct_reset.repl
 bootloader:

@@ -420,7 +420,7 @@ class SecurityProfileLoadTests(unittest.TestCase):
         self.assertTrue(profile.security_policy.toctou_protection)
         self.assertIn("bit_corruption", profile.fault_sweep.fault_types)
 
-    def test_toctou_profiles_fail_fast_in_state_mode_on_pure_nvm(self):
+    def test_toctou_profiles_validate_in_execute_mode_and_pure_nvm_state_still_refuses_bit_corruption(self):
         for name in (
             "security_toctou_no_protection.yaml",
             "security_toctou_with_protection.yaml",
@@ -428,7 +428,11 @@ class SecurityProfileLoadTests(unittest.TestCase):
             path = ROOT / "profiles" / name
             if not path.exists():
                 self.skipTest("profile not found")
-            profile = load_profile(path)
+            profile = load_profile(path, repo_root=ROOT, validate_runtime=True)
+            self.assertEqual(profile.fault_sweep.evaluation_mode, "execute")
+            validate_runtime_fault_mode_compat(profile, "execute")
+            # Switching to pure NVMemory in state mode still refuses bit_corruption.
+            profile.platform = "platforms/cortex_m0_nvm.repl"
             with self.assertRaisesRegex(RuntimeError, "does not support fault type"):
                 validate_runtime_fault_mode_compat(profile, "state")
 
