@@ -47,6 +47,7 @@ def _yaml_safe_load(stream: str | bytes) -> Any:
 
 SCHEMA_VERSION = 1
 DELTA_SCHEMA_VERSION = 2
+SIGNATURE_VERSION = 2
 
 # Canonical corpus enumeration constants (items 309, 310).
 REPLAY_CLASSIFICATIONS = (
@@ -177,6 +178,7 @@ _RETIREMENT_FIELDS = frozenset({
 _REPLAY_HISTORY_FIELDS = frozenset({
     "last_outcome", "last_classification", "last_resolution",
     "not_found_runs", "ever_passed", "pass_streak", "failure_streak",
+    "signature_version",
 })
 
 
@@ -352,7 +354,8 @@ def _normalize_entry(raw: Any, context: str) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         raise ChainCorpusError(context + " must be a mapping")
     allowed = {
-        "id", "keys", "point_ids", "signature", "state_identity", "purposes",
+        "id", "keys", "point_ids", "signature", "signature_version",
+        "state_identity", "purposes",
         "last_outcome", "last_classification", "last_resolution", "not_found_runs",
         "ever_passed", "pass_streak", "failure_streak", "retired_reason",
         "coverage_signature", "seed_ids", "superseded_by",
@@ -411,6 +414,10 @@ def _normalize_entry(raw: Any, context: str) -> Dict[str, Any]:
         and type(entry["supersession_forced"]) is not bool
     ):
         raise ChainCorpusError(context + ".supersession_forced must be a boolean")
+    if "signature_version" in entry:
+        sig_ver = entry["signature_version"]
+        if type(sig_ver) is not int or sig_ver < 1:
+            raise ChainCorpusError(context + ".signature_version must be a positive integer")
     for field, default in (("not_found_runs", 0), ("pass_streak", 0), ("failure_streak", 0)):
         value = entry.get(field, default)
         if type(value) is not int or value < 0:
@@ -880,8 +887,15 @@ def _result_affected_paths(row: Mapping[str, Any]) -> List[str]:
     return sorted(paths)
 
 
-def result_signature(row: Mapping[str, Any], expected_outcome: str = "success") -> Dict[str, Any]:
-    findings = set(_result_finding_codes(row.get("finding_codes"), "row.finding_codes"))
+def result_signature(
+    row: Mapping[str, Any],
+    expected_outcome: str = "success",
+    *,
+    signature_version: int = SIGNATURE_VERSION,
+) -> Dict[str, Any]:
+    findings = set()
+    if int(signature_version) >= 2:
+        findings.update(_result_finding_codes(row.get("finding_codes"), "row.finding_codes"))
     failed_checks = set()
     for evidence in row.get("fault_evidence") or ():
         if not isinstance(evidence, dict):
@@ -944,8 +958,14 @@ def result_outcome(row: Mapping[str, Any], expected_outcome: str = "success") ->
     return "fail" if result_has_issues(dict(row), expected_outcome) else "pass"
 
 
-def replay_classification(previous: Mapping[str, Any], current_outcome: str,
-                          current_signature: Mapping[str, Any]) -> str:
+def replay_classification(
+    previous: Mapping[str, Any],
+    current_outcome: str,
+    current_signature: Mapping[str, Any],
+    *,
+    current_row: Mapping[str, Any] | None = None,
+    expected_outcome: str = "success",
+) -> str:
     prior_outcome = previous.get("last_outcome")
     prior_signature = previous.get("signature")
     ever_passed = bool(previous.get("ever_passed"))
@@ -957,18 +977,38 @@ def replay_classification(previous: Mapping[str, Any], current_outcome: str,
         return "fails_again_after_passing"
     if prior_signature:
         compared_current = current_signature
+        prior_version = previous.get("signature_version")
+        is_legacy_signature = (
+            prior_version is None
+            or (
+                type(prior_version) is int
+                and prior_version < SIGNATURE_VERSION
+            )
+        )
         if (
-            isinstance(prior_signature, Mapping)
-            and "affected_paths" not in prior_signature
+            is_legacy_signature
+            and isinstance(prior_signature, Mapping)
             and isinstance(current_signature, Mapping)
-            and "affected_paths" in current_signature
         ):
-            # Preserve backward compatibility when upgrading a legacy v1 corpus
-            # entry whose stored signature predates affected_paths tracking; the
-            # refreshed corpus entry will store affected_paths for future runs.
-            compared_current = {
-                k: v for k, v in current_signature.items() if k != "affected_paths"
-            }
+            # When comparing against an older signature derivation, restrict
+            # the current signature to the components that older derivation
+            # computed (affected_paths and row-level finding_codes). The
+            # refreshed entry stores SIGNATURE_VERSION so later runs compare
+            # in full.
+            adjusted = dict(current_signature)
+            if "affected_paths" not in prior_signature:
+                adjusted.pop("affected_paths", None)
+            if current_row is not None:
+                legacy_sig = result_signature(
+                    current_row, expected_outcome, signature_version=1
+                )
+                if "finding_codes" in legacy_sig:
+                    adjusted["finding_codes"] = legacy_sig["finding_codes"]
+                else:
+                    adjusted.pop("finding_codes", None)
+            elif "finding_codes" not in prior_signature:
+                adjusted.pop("finding_codes", None)
+            compared_current = adjusted
         if canonical(prior_signature) != canonical(compared_current):
             return "fails_differently"
     return "fails_the_same_way"
@@ -1001,6 +1041,7 @@ def _candidate(row: Mapping[str, Any], expected_outcome: str, purposes: Sequence
         "id": entry_id(keys),
         "keys": keys,
         "signature": signature,
+        "signature_version": SIGNATURE_VERSION,
         "state_identity": str((row.get("recovery_state_search") or {}).get("state_identity") or ""),
         "purposes": sorted(set(purposes)),
         "last_outcome": outcome,
@@ -1409,7 +1450,11 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             retained_replay_row_ids.add(id(row))
             completed_updates.setdefault(target_id, []).append(entry)
             classification = replay_classification(
-                committed_entry, outcome, signature
+                committed_entry,
+                outcome,
+                signature,
+                current_row=row,
+                expected_outcome=expected_outcome,
             )
             classifications[classification] = classifications.get(
                 classification, 0
@@ -1427,7 +1472,13 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             committed_active.get(target_id) or retired_history.get(target_id)
         )
         history = recorded_entry or committed_entry
-        classification = replay_classification(history, outcome, signature)
+        classification = replay_classification(
+            history,
+            outcome,
+            signature,
+            current_row=row,
+            expected_outcome=expected_outcome,
+        )
         if recorded_entry is not None:
             resolved = copy.deepcopy(recorded_entry)
             for field in _RETIREMENT_FIELDS:
@@ -1438,6 +1489,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             entry = copy.deepcopy(committed_entry)
         entry["last_resolution"] = resolutions
         entry["signature"] = signature
+        entry["signature_version"] = SIGNATURE_VERSION
         entry["last_outcome"] = outcome
         entry["last_classification"] = classification
         entry["not_found_runs"] = 0

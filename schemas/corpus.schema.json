@@ -92,6 +92,15 @@
             "x-stability": "stable",
             "additionalProperties": true
           },
+          "signature_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Signature derivation version used when recording signature (omitted on legacy v1 entries).",
+            "x-stability": "stable",
+            "minimum": 1
+          },
           "last_outcome": {
             "type": [
               "string",
@@ -255,6 +264,15 @@
             "description": "Recorded failure signature (fault_class, boot_outcome, failed_checks, affected_paths).",
             "x-stability": "stable",
             "additionalProperties": true
+          },
+          "signature_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Signature derivation version used when recording signature (omitted on legacy v1 entries).",
+            "x-stability": "stable",
+            "minimum": 1
           },
           "last_outcome": {
             "type": [

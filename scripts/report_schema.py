@@ -1173,6 +1173,7 @@ def build_corpus_schema() -> Dict[str, Any]:
         "not_found_runs": _nonneg_int("Consecutive runs where this chain's keys were not found.", stability="stable"),
         "ever_passed": _prop("boolean", "True once this chain has passed on a replay (monotonically protected).", stability="stable"),
         "signature": _prop("object", "Recorded failure signature (fault_class, boot_outcome, failed_checks, affected_paths).", stability="stable", nullable=True, additionalProperties=True),
+        "signature_version": _prop("integer", "Signature derivation version used when recording signature (omitted on legacy v1 entries).", stability="stable", minimum=1, nullable=True),
         "last_outcome": _prop("string", "Last observed effective outcome.", stability="stable", nullable=True),
         "last_classification": _enum_prop(
             chain_corpus.ENTRY_CLASSIFICATIONS,
