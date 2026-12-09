@@ -888,7 +888,7 @@ class TestActionSourceBoundaries(unittest.TestCase):
         self.assertNotIn('>> "${GITHUB_PATH}"', source)
         self.assertIn('export PATH="$(dirname "${TARDIGRADE_VENV_PYTHON}")', source)
         self.assertIn("validate-runner", source)
-        self.assertIn('if [ "${QUICK}" = "true" ]', source)
+        self.assertIn("build-audit-args", source)
         self.assertNotIn('if [ "${QUICK_INPUT,,}" = "true" ]', source)
 
     def test_action_smoke_uses_caller_only_asset_names(self):

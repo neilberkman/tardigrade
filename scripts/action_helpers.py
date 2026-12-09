@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import urllib.parse
 import urllib.request
@@ -78,13 +79,144 @@ def parse_bool(value: str, *, name: str) -> bool:
 
 
 def parse_workers(value: str, *, maximum: int = 64) -> int:
-    """Parse a bounded worker count."""
+    """Parse a bounded integer worker count."""
     if not re.fullmatch(r"[0-9]+", value.strip()):
         raise ValueError("workers must be an integer")
     workers = int(value)
     if workers < 1 or workers > maximum:
         raise ValueError("workers must be between 1 and {}".format(maximum))
     return workers
+
+
+def normalize_workers_input(value: str, *, maximum: int = 64) -> str:
+    """Validate the GitHub Action ``workers`` input.
+
+    Accepts ``""`` (defer to profile), ``"profile"`` (defer to profile),
+    ``"auto"`` (memory-aware auto worker sizing), or a positive decimal integer
+    in ``1..maximum`` (including ``"1"`` to force serial execution).
+    Returns ``""`` when the profile setting should be used, otherwise the
+    normalized ``--workers`` argument value.
+    """
+    normalized = str(value or "").strip().lower()
+    if normalized in ("", "profile"):
+        return ""
+    if normalized == "auto":
+        return "auto"
+    if not re.fullmatch(r"[0-9]+", normalized):
+        raise ValueError(
+            "workers must be empty, 'profile', 'auto', or a positive integer between 1 and {}".format(
+                maximum
+            )
+        )
+    parsed = int(normalized)
+    if parsed < 1 or parsed > maximum:
+        raise ValueError("workers must be between 1 and {}".format(maximum))
+    return str(parsed)
+
+
+def build_audit_args(
+    *,
+    profile: str,
+    output: str,
+    renode_test: str,
+    repo_root: str,
+    robot_suite: str,
+    strict_profile: bool = True,
+    quick: str = "false",
+    workers: str = "",
+    junit: str = "false",
+    sarif: str = "false",
+    html: str = "false",
+    formats_dir: str = "",
+    max_workers: int = 64,
+) -> list[str]:
+    """Build validated ``audit_bootloader.py`` CLI arguments for the GitHub Action."""
+    quick_enabled = parse_bool(quick, name="quick")
+    workers_value = normalize_workers_input(workers, maximum=max_workers)
+    args: list[str] = [
+        "--profile",
+        profile,
+        "--output",
+        output,
+        "--renode-test",
+        renode_test,
+        "--repo-root",
+        repo_root,
+        "--robot-suite",
+        robot_suite,
+    ]
+    if strict_profile:
+        args.append("--strict-profile")
+    for fmt, raw_flag, ext in (
+        ("junit", junit, "xml"),
+        ("sarif", sarif, "sarif"),
+        ("html", html, "html"),
+    ):
+        if parse_bool(raw_flag, name=fmt):
+            if not formats_dir:
+                raise ValueError("--formats-dir is required when {} is true".format(fmt))
+            args.extend(["--" + fmt, str(Path(formats_dir) / ("report." + ext))])
+    if quick_enabled:
+        args.append("--quick")
+    if workers_value:
+        args.extend(["--workers", workers_value])
+    return args
+
+
+NO_REPORT_OUTPUT_FALLBACKS: dict[str, str] = {
+    "verdict": "`FAIL`",
+    "assertion-status": "`FAIL`",
+    "security-status": "`INCONCLUSIVE`",
+    "issue-points": "`0`",
+    "security-bypass-points": "`0`",
+    "brick-rate": "`-1`",
+    "point-counts-json": "`{}`",
+    "junit-path": "unset (empty)",
+    "sarif-path": "unset (empty)",
+    "html-path": "unset (empty)",
+    "report-path": "empty string (`\"\"`)",
+}
+
+
+def render_action_reference_markdown(action_path: Path) -> str:
+    """Render Markdown tables for all inputs and outputs declared in ``action.yml``."""
+    import yaml
+
+    data = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+    inputs = data.get("inputs") or {}
+    outputs = data.get("outputs") or {}
+
+    lines: list[str] = [
+        "### Inputs",
+        "",
+        "| Input | Required | Default | Description |",
+        "| --- | --- | --- | --- |",
+    ]
+    for name, spec in inputs.items():
+        req = "yes" if spec.get("required") else "no"
+        default = spec.get("default")
+        if default is None:
+            default_cell = "—"
+        elif default == "":
+            default_cell = '`""` (use profile)'
+        else:
+            default_cell = f"`{default}`"
+        desc = " ".join(str(spec.get("description") or "").split())
+        lines.append(f"| `{name}` | {req} | {default_cell} | {desc} |")
+
+    lines.extend([
+        "",
+        "### Outputs",
+        "",
+        "| Output | Description | When no report is written |",
+        "| --- | --- | --- |",
+    ])
+    for name, spec in outputs.items():
+        desc = " ".join(str(spec.get("description") or "").split())
+        fallback = NO_REPORT_OUTPUT_FALLBACKS.get(name, "unset")
+        lines.append(f"| `{name}` | {desc} | {fallback} |")
+
+    return "\n".join(lines) + "\n"
 
 
 def parse_positive_int(value: str, *, name: str, maximum: int) -> int:
@@ -726,55 +858,73 @@ def require_bounded_state_search_report(
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    download = subparsers.add_parser("download-renode")
+    download = subparsers.add_parser("download-renode", allow_abbrev=False)
     download.add_argument("--url", required=True)
     download.add_argument("--sha256", required=True)
     download.add_argument("--output", required=True)
 
-    latest = subparsers.add_parser("download-latest-github-release")
+    latest = subparsers.add_parser("download-latest-github-release", allow_abbrev=False)
     latest.add_argument("--repository", required=True)
     latest.add_argument("--asset-suffix", required=True)
     latest.add_argument("--output", required=True)
 
-    resolve = subparsers.add_parser("resolve")
+    resolve = subparsers.add_parser("resolve", allow_abbrev=False)
     resolve.add_argument("--workspace", required=True)
     resolve.add_argument("--path", required=True)
     resolve.add_argument("--kind", choices=("file", "directory"), required=True)
 
-    validate = subparsers.add_parser("validate-run-inputs")
+    validate = subparsers.add_parser("validate-run-inputs", allow_abbrev=False)
     validate.add_argument("--quick", required=True)
     validate.add_argument("--workers", required=True)
 
-    normalize_bool = subparsers.add_parser("normalize-bool")
+    normalize_bool = subparsers.add_parser("normalize-bool", allow_abbrev=False)
     normalize_bool.add_argument("--name", required=True)
     normalize_bool.add_argument("--value", required=True)
 
-    normalize_int = subparsers.add_parser("normalize-positive-int")
+    normalize_int = subparsers.add_parser("normalize-positive-int", allow_abbrev=False)
     normalize_int.add_argument("--name", required=True)
     normalize_int.add_argument("--value", required=True)
     normalize_int.add_argument("--maximum", required=True, type=int)
 
-    normalize_ref = subparsers.add_parser("normalize-git-ref")
+    normalize_workers = subparsers.add_parser("normalize-workers", allow_abbrev=False)
+    normalize_workers.add_argument("--value", required=True)
+    normalize_workers.add_argument("--maximum", default=64, type=int)
+
+    build_args = subparsers.add_parser("build-audit-args", allow_abbrev=False)
+    build_args.add_argument("--profile", required=True)
+    build_args.add_argument("--output", required=True)
+    build_args.add_argument("--renode-test", required=True)
+    build_args.add_argument("--repo-root", required=True)
+    build_args.add_argument("--robot-suite", required=True)
+    build_args.add_argument("--strict-profile", action="store_true")
+    build_args.add_argument("--quick", default="false")
+    build_args.add_argument("--workers", default="")
+    build_args.add_argument("--junit", default="false")
+    build_args.add_argument("--sarif", default="false")
+    build_args.add_argument("--html", default="false")
+    build_args.add_argument("--formats-dir", default="")
+
+    normalize_ref = subparsers.add_parser("normalize-git-ref", allow_abbrev=False)
     normalize_ref.add_argument("--name", required=True)
     normalize_ref.add_argument("--value", required=True)
 
-    runner = subparsers.add_parser("validate-runner")
+    runner = subparsers.add_parser("validate-runner", allow_abbrev=False)
     runner.add_argument("--os", required=True)
     runner.add_argument("--arch", required=True)
 
-    report = subparsers.add_parser("publish-report")
+    report = subparsers.add_parser("publish-report", allow_abbrev=False)
     report.add_argument("--report", required=True)
     report.add_argument("--github-output", required=True)
     report.add_argument("--audit-exit", required=True, type=int)
     report.add_argument("--regression-mode", action="store_true")
 
-    conclusive = subparsers.add_parser("require-conclusive-runtime-report")
+    conclusive = subparsers.add_parser("require-conclusive-runtime-report", allow_abbrev=False)
     conclusive.add_argument("--report", required=True)
 
-    bounded = subparsers.add_parser("require-bounded-state-search-report")
+    bounded = subparsers.add_parser("require-bounded-state-search-report", allow_abbrev=False)
     bounded.add_argument("--report", required=True)
     bounded.add_argument("--max-new-states", type=int)
     bounded.add_argument("--corpus-replay-max-entries", type=int)
@@ -809,6 +959,24 @@ def main() -> int:
             print("true" if parse_bool(args.value, name=args.name) else "false")
         elif args.command == "normalize-positive-int":
             print(parse_positive_int(args.value, name=args.name, maximum=args.maximum))
+        elif args.command == "normalize-workers":
+            print(normalize_workers_input(args.value, maximum=args.maximum))
+        elif args.command == "build-audit-args":
+            argv = build_audit_args(
+                profile=args.profile,
+                output=args.output,
+                renode_test=args.renode_test,
+                repo_root=args.repo_root,
+                robot_suite=args.robot_suite,
+                strict_profile=bool(args.strict_profile),
+                quick=args.quick,
+                workers=args.workers,
+                junit=args.junit,
+                sarif=args.sarif,
+                html=args.html,
+                formats_dir=args.formats_dir,
+            )
+            sys.stdout.buffer.write(b"".join(arg.encode("utf-8") + b"\x00" for arg in argv))
         elif args.command == "normalize-git-ref":
             print(validate_git_ref(args.value, name=args.name))
         elif args.command == "validate-runner":

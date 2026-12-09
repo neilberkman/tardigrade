@@ -207,9 +207,9 @@ def _should_reuse_single_worker_audit_session(
             return False
     if getattr(args, "explain_multi_fault_plan", False):
         return False
-    if os.environ.get("TARDIGRADE_DISABLE_SESSION_REUSE", "").strip().lower() in (
-        "1", "true", "yes"
-    ):
+    from env_options import parse_env_bool
+
+    if parse_env_bool("TARDIGRADE_DISABLE_SESSION_REUSE", default=False):
         return False
     if (
         run_calibration is not _ORIG_RUN_CALIBRATION
@@ -1401,9 +1401,13 @@ def _write_geometry_preflight_failure(
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
+    from env_options import format_command_env_epilog
+
     parser = argparse.ArgumentParser(
         description="Profile-driven bootloader fault-injection audit.",
         allow_abbrev=False,
+        epilog=format_command_env_epilog("audit"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--profile", required=True,
@@ -1440,8 +1444,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="renode-test executable path, or docker://IMAGE to run inside Docker.",
     )
     parser.add_argument(
-        "--renode-remote-server-dir", default="",
-        help="Optional directory containing the renode remote-server binary.",
+        "--renode-remote-server-dir", default=None,
+        help=(
+            "Optional directory containing the renode remote-server binary "
+            "(default from RENODE_REMOTE_SERVER_DIR if set)."
+        ),
     )
     parser.add_argument("--robot-suite", help="Robot suite path. Defaults to the bundled OTA suite.")
     parser.add_argument(
@@ -1645,9 +1652,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-batch-points",
         type=int,
-        default=int(os.environ.get("OTA_MAX_BATCH_POINTS", "0")),
+        default=None,
         help=(
-            "Maximum fault points per Renode batch session (0 = auto). "
+            "Maximum fault points per Renode batch session (0 = auto; "
+            "default from OTA_MAX_BATCH_POINTS or 0). "
             "For execute mode without trace replay, auto defaults to 4."
         ),
     )
@@ -1670,10 +1678,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--progress-stall-timeout-s",
         type=float,
-        default=float(os.environ.get("OTA_PROGRESS_STALL_TIMEOUT_S", "20")),
+        default=None,
         help=(
             "No-progress timeout forwarded to runtime .resc. "
-            "Set <=0 to disable. Default from OTA_PROGRESS_STALL_TIMEOUT_S or 20."
+            "Set <=0 to disable. Overrides profile fault_sweep.progress_stall_timeout_s; "
+            "otherwise falls back to OTA_PROGRESS_STALL_TIMEOUT_S or 20."
         ),
     )
     parser.add_argument(
@@ -1800,6 +1809,36 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         parser.error("--shard-index must be less than --shard-count")
     if args.fault_step < 1:
         parser.error("--fault-step must be at least 1")
+    from env_options import (
+        EnvOptionError,
+        parse_env_float,
+        parse_env_int,
+        validate_command_env,
+    )
+    from renode_runner import (
+        parse_sweep_deadline_reserve_seconds,
+        parse_sweep_deadline_seconds,
+        validate_sweep_deadline_budget,
+    )
+
+    try:
+        validate_command_env("audit")
+        if args.max_batch_points is None:
+            args.max_batch_points = parse_env_int(
+                "OTA_MAX_BATCH_POINTS", default=0, min_value=0
+            )
+        args._progress_stall_explicit = args.progress_stall_timeout_s is not None
+        if args.progress_stall_timeout_s is None:
+            args.progress_stall_timeout_s = parse_env_float(
+                "OTA_PROGRESS_STALL_TIMEOUT_S", default=20.0
+            )
+        if args.renode_remote_server_dir is None:
+            args.renode_remote_server_dir = os.environ.get(
+                "RENODE_REMOTE_SERVER_DIR", ""
+            )
+    except (EnvOptionError, RuntimeError, ValueError) as exc:
+        parser.error(str(exc))
+
     if args.max_batch_points < 0 or args.max_batch_points > 100000:
         parser.error("--max-batch-points must be between 0 and 100000")
     if args.fault_start is not None and args.fault_start < 0:
@@ -1825,12 +1864,6 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         or args.sweep_deadline_reserve_s < 0
     ):
         parser.error("--sweep-deadline-reserve-s must be a finite non-negative number")
-    from renode_runner import (
-        parse_sweep_deadline_reserve_seconds,
-        parse_sweep_deadline_seconds,
-        validate_sweep_deadline_budget,
-    )
-
     try:
         effective_deadline_s = (
             float(args.sweep_deadline_s)
@@ -1843,7 +1876,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
             else parse_sweep_deadline_reserve_seconds()
         )
         validate_sweep_deadline_budget(effective_deadline_s, effective_reserve_s)
-    except (RuntimeError, ValueError) as exc:
+    except (EnvOptionError, RuntimeError, ValueError) as exc:
         parser.error(str(exc))
     if not math.isfinite(args.progress_stall_timeout_s):
         parser.error("--progress-stall-timeout-s must be a finite number")
@@ -4152,10 +4185,11 @@ def _main_single(
             )
         renode_test = ensure_tool(args.renode_test)
 
-        # Stall timeout: CLI overrides profile, profile overrides default.
+        # Stall timeout: CLI overrides profile, profile overrides env/default.
         stall_timeout = args.progress_stall_timeout_s
-        cli_explicitly_set = any(
-            a.startswith("--progress-stall-timeout") for a in sys.argv
+        cli_explicitly_set = bool(
+            getattr(args, "_progress_stall_explicit", False)
+            or any(a.startswith("--progress-stall-timeout") for a in sys.argv)
         )
         if not cli_explicitly_set and profile.fault_sweep.progress_stall_timeout_s is not None:
             stall_timeout = profile.fault_sweep.progress_stall_timeout_s
@@ -5585,11 +5619,10 @@ def _main_single(
                     executed_cut_keys.add((op_kind, int(row.get("fault_at"))))
                 except (TypeError, ValueError):
                     continue
-            full_tables_env = (
-                str(os.environ.get("TARDIGRADE_FULL_FIRST_CUT_STATES", "") or "")
-                .strip()
-                .lower()
-                in ("1", "true", "yes")
+            from env_options import parse_env_bool
+
+            full_tables_env = parse_env_bool(
+                "TARDIGRADE_FULL_FIRST_CUT_STATES", default=False
             )
             include_full_tables = bool(
                 getattr(args, "full_first_cut_states", False) or full_tables_env
