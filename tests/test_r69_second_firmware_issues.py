@@ -598,3 +598,276 @@ def test_item_473_busy_loop_in_expected_range_still_hits_point_budget_timeout() 
     assert outcome == "timeout"
 
 
+# ---------------------------------------------------------------------------
+# Item 474: Missing named phase records reported by semantic_assertions & stimulus_completion
+# ---------------------------------------------------------------------------
+
+
+def _make_item_474_profile(*, include_stimulus_completion: bool = False) -> Any:
+    from profile_loader import (
+        ExpectConfig,
+        FaultSweepConfig,
+        MemoryConfig,
+        SecurityPolicyConfig,
+        SuccessCriteria,
+    )
+
+    return SimpleNamespace(
+        name="test_474",
+        expect=ExpectConfig(
+            should_find_issues=False,
+            control_outcome="success",
+        ),
+        fault_sweep=FaultSweepConfig(
+            boot_cycles=2,
+        ),
+        invariants=["stimulus_completion"] if include_stimulus_completion else [],
+        invariant_config=(
+            {
+                "stimulus_completion": {
+                    "scopes": {
+                        "clean_phases": {
+                            "require_stimulus_present": True,
+                            "require_exchanges": ["seed_state"],
+                        }
+                    }
+                }
+            }
+            if include_stimulus_completion
+            else {}
+        ),
+        semantic_assertions={
+            "phases": {
+                "seeded": {"records.table": "verifies", "records.log": "verifies"},
+            },
+            "all_cycles": {"records.table": "absent"},
+        },
+        state_probe=None,
+        update_sequence=[
+            SimpleNamespace(name="seeded", fault_injection=False),
+            SimpleNamespace(name="operation", fault_injection=True),
+        ],
+        success_criteria=SuccessCriteria(),
+        security_policy=SecurityPolicyConfig(),
+        memory=MemoryConfig(
+            sram_start=0x20000000,
+            sram_end=0x20004000,
+            write_granularity=4,
+            page_size=4096,
+            slots={},
+        ),
+        partitions=[],
+        write_ordering=[],
+        chain_corpus=None,
+        state_search=None,
+        performance_budget=None,
+        profile_path=None,
+        source_path=None,
+    )
+
+
+def _make_item_474_control_row(phase_records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    return {
+        "is_control": True,
+        "fault_at": 0,
+        "fault_type": "control",
+        "fault_injected": False,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "fault_class": "control",
+        "signals": {},
+        "semantic_state": {"records": {"table": "absent"}},
+        "boot_cycles": [
+            {
+                "cycle": 0,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "semantic_state": {"records": {"table": "absent"}},
+            },
+            {
+                "cycle": 1,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "semantic_state": {"records": {"table": "absent"}},
+            },
+        ],
+        "update_sequence": {
+            "fault_phase": "operation",
+            "phases": ["seeded", "operation"],
+            "clean_phases": ["seeded"],
+            "phase_records": phase_records,
+        },
+    }
+
+
+def test_item_474_missing_named_phase_record_reported_on_control_and_rejudge() -> None:
+    """AT1: Control row with empty phase_records fails semantic_observation naming 'seeded', including via rejudge."""
+    from rejudge_report import rejudge_report
+    from result_checks import annotate_result_checks
+
+    profile = _make_item_474_profile()
+    ctrl = _make_item_474_control_row(phase_records=[])
+    annotate_result_checks([ctrl], profile)
+    assert ctrl["effective_failed_checks"] == [
+        {"kind": "semantic_observation", "name": "phases.seeded"}
+    ]
+    obs = ctrl["semantic_observation_failures"]
+    assert len(obs) == 1
+    assert obs[0]["phase_name"] == "seeded"
+    assert obs[0]["path"] == "phases.seeded"
+    assert obs[0]["actual"] == "<missing phase record>"
+    assert obs[0]["reason"] == "missing_phase_record"
+    assert any(
+        d.get("kind") == "semantic_observation" and "seeded" in str(d)
+        for d in ctrl.get("failed_checks_detail", [])
+    )
+
+    # Also verify through rejudge_report end-to-end.
+    saved_report = {
+        "profile": "test_474",
+        "runtime_sweep_results": [_make_item_474_control_row(phase_records=[])],
+        "summary": {},
+        "verdict": "PASS",
+    }
+    rejudged = rejudge_report(saved_report, profile)
+    rejudged_ctrl = rejudged["runtime_sweep_results"][0]
+    assert {
+        "kind": "semantic_observation",
+        "name": "phases.seeded",
+    } in rejudged_ctrl["effective_failed_checks"]
+    assert any(
+        f.get("phase_name") == "seeded" and f.get("actual") == "<missing phase record>"
+        for f in rejudged_ctrl.get("semantic_observation_failures", [])
+    )
+
+
+def test_item_474_renamed_phase_record_reports_missing_named_phase() -> None:
+    """AT2: Control row whose phase record is named 'configured' fails semantic_observation naming 'seeded'."""
+    from result_checks import annotate_result_checks
+
+    profile = _make_item_474_profile()
+    ctrl = _make_item_474_control_row(
+        phase_records=[
+            {
+                "phase_name": "configured",
+                "fault_injection": False,
+                "semantic_state": {"records": {"table": "verifies", "log": "verifies"}},
+            }
+        ]
+    )
+    annotate_result_checks([ctrl], profile)
+    assert ctrl["effective_failed_checks"] == [
+        {"kind": "semantic_observation", "name": "phases.seeded"}
+    ]
+    obs = ctrl["semantic_observation_failures"]
+    assert len(obs) == 1
+    assert obs[0]["phase_name"] == "seeded"
+    assert obs[0]["path"] == "phases.seeded"
+    assert obs[0]["actual"] == "<missing phase record>"
+
+
+def test_item_474_present_matching_phase_record_passes_cleanly() -> None:
+    """AT3: Control row carrying a valid 'seeded' phase record has no failed checks."""
+    from result_checks import annotate_result_checks
+
+    profile = _make_item_474_profile()
+    ctrl = _make_item_474_control_row(
+        phase_records=[
+            {
+                "phase_name": "seeded",
+                "fault_injection": False,
+                "semantic_state": {"records": {"table": "verifies", "log": "verifies"}},
+            }
+        ]
+    )
+    annotate_result_checks([ctrl], profile)
+    assert ctrl.get("effective_failed_checks", []) == []
+    assert ctrl.get("semantic_observation_failures", []) == []
+    assert ctrl.get("semantic_assertion_failures", []) == []
+
+
+def test_item_474_stimulus_completion_requires_clean_phase_records() -> None:
+    """stimulus_completion clean_phases scope fails closed when a clean update_sequence phase record is missing or renamed."""
+    from result_checks import annotate_result_checks
+
+    profile = _make_item_474_profile(include_stimulus_completion=True)
+    ok_stim = {
+        "has_stimulus": True,
+        "expected": 1,
+        "completed": 1,
+        "pending": 0,
+        "rejected": 0,
+        "timed_out": 0,
+        "cancelled": 0,
+        "intentionally_cancelled": 0,
+        "producer_failed": 0,
+        "all_completed": True,
+        "failed": False,
+        "errors": [],
+        "exchanges": [{"label": "seed_state", "status": "completed"}],
+    }
+
+    # Missing phase record -> invariant violation naming seeded.
+    ctrl_empty = _make_item_474_control_row(phase_records=[])
+    ctrl_empty["stimulus_status"] = dict(ok_stim)
+    for c in ctrl_empty["boot_cycles"]:
+        c["stimulus_status"] = dict(ok_stim)
+    annotate_result_checks([ctrl_empty], profile)
+    assert {
+        "kind": "invariant",
+        "name": "stimulus_completion",
+    } in ctrl_empty["effective_failed_checks"]
+    inv_v = ctrl_empty["invariant_violations"]
+    assert any(
+        v["name"] == "stimulus_completion"
+        and v["details"].get("phase_name") == "seeded"
+        and v["details"].get("reason") == "missing_phase_record"
+        for v in inv_v
+    )
+
+    # Renamed phase record ('configured') -> invariant violation naming seeded.
+    ctrl_renamed = _make_item_474_control_row(
+        phase_records=[
+            {
+                "phase_name": "configured",
+                "fault_injection": False,
+                "semantic_state": {"records": {"table": "verifies", "log": "verifies"}},
+                "stimulus_status": dict(ok_stim),
+            }
+        ]
+    )
+    ctrl_renamed["stimulus_status"] = dict(ok_stim)
+    for c in ctrl_renamed["boot_cycles"]:
+        c["stimulus_status"] = dict(ok_stim)
+    annotate_result_checks([ctrl_renamed], profile)
+    assert {
+        "kind": "invariant",
+        "name": "stimulus_completion",
+    } in ctrl_renamed["effective_failed_checks"]
+    assert any(
+        v["name"] == "stimulus_completion"
+        and v["details"].get("phase_name") == "seeded"
+        and v["details"].get("reason") == "missing_phase_record"
+        for v in ctrl_renamed["invariant_violations"]
+    )
+
+    # Present matching 'seeded' phase record -> passes both semantic and stimulus checks.
+    ctrl_ok = _make_item_474_control_row(
+        phase_records=[
+            {
+                "phase_name": "seeded",
+                "fault_injection": False,
+                "semantic_state": {"records": {"table": "verifies", "log": "verifies"}},
+                "stimulus_status": dict(ok_stim),
+            }
+        ]
+    )
+    ctrl_ok["stimulus_status"] = dict(ok_stim)
+    for c in ctrl_ok["boot_cycles"]:
+        c["stimulus_status"] = dict(ok_stim)
+    annotate_result_checks([ctrl_ok], profile)
+    assert ctrl_ok.get("effective_failed_checks", []) == []
+    assert ctrl_ok.get("invariant_violations", []) == []
+
+
+
