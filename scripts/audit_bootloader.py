@@ -3161,6 +3161,47 @@ def _chain_corpus_file_sha256(path):
         return None
 
 
+def _check_nonempty_required_corpus(args, path: Path, corpus: Mapping[str, Any]) -> None:
+    """Refuse an empty configured corpus when complete state search requires one."""
+    if (
+        bool(getattr(args, "require_complete_state_search", False))
+        and not bool(getattr(args, "allow_empty_corpus", False))
+        and not (corpus.get("entries") or ())
+    ):
+        raise ValueError(
+            "recovery_state_search.corpus.entries_available must be nonzero "
+            "when corpus.configured is true (corpus: {})".format(path)
+        )
+
+
+def _preflight_nonempty_chain_corpus(args, profile, repo_root, previous=None) -> None:
+    """Fail fast before calibration when a required-complete audit has an empty corpus."""
+    if (
+        profile.is_multi_component
+        or not bool(getattr(args, "require_complete_state_search", False))
+        or bool(getattr(args, "allow_empty_corpus", False))
+    ):
+        return
+    search = profile.fault_sweep.phase2_fault.state_search
+    configured = search.corpus
+    raw_path = args.corpus if args.corpus is not None else configured.path
+    if raw_path is None or not search.enabled:
+        return
+    path = (
+        Path(raw_path).expanduser().resolve()
+        if args.corpus is not None
+        else Path(profile.resolve_path(repo_root, str(raw_path))).resolve()
+    )
+    checkpoint_write = (
+        previous.get("chain_corpus_write") if previous is not None else None
+    )
+    if checkpoint_write is not None:
+        corpus = checkpoint_write["base"]
+    else:
+        corpus = load_corpus(path, seeds=configured.seed_chains)
+    _check_nonempty_required_corpus(args, path, corpus)
+
+
 def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
     search = profile.fault_sweep.phase2_fault.state_search
     configured = search.corpus
@@ -3201,6 +3242,7 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
         # Replay rows in the saved search describe this original corpus. Apply
         # them once to that base even when the previous leg already wrote YAML.
         corpus = checkpoint_write["base"]
+    _check_nonempty_required_corpus(args, path, corpus)
     named_ranges = []
     seen_range_names = set()
     for region in getattr(profile, "metadata_fault_regions", ()) or ():
@@ -3734,6 +3776,7 @@ def _main_single() -> int:
         validate_runtime_fault_mode_compat(profile, eval_mode)
         if profile.memory.flash_wear and (eval_mode != "execute" or args.no_control):
             raise ProfileError("flash wear requires an execute control")
+        _preflight_nonempty_chain_corpus(args, profile, repo_root, previous)
         renode_test = ensure_tool(args.renode_test)
 
         # Stall timeout: CLI overrides profile, profile overrides default.
