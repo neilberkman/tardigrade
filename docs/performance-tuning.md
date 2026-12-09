@@ -509,9 +509,12 @@ phase-1 polling than the 1.0 s default.
 ## Per-point budgets, setup reuse, and search scoping
 
 - **Per-point wall budget (`--point-budget-s` / `OTA_RENODE_POINT_TIMEOUT_S`)**:
-  Caps wall-clock time per fault point inside batch runners so one pathologically
-  slow or hung point records `wall_timeout` cleanly without blowing the entire
-  batch budget or forcing recursive bisection across healthy neighbors.
+  `OTA_RENODE_POINT_TIMEOUT_S` defaults to `300` seconds per `renode-test`
+  invocation (`<= 0` disables the timeout). When explicitly set (or via
+  `--point-budget-s`), it also caps wall-clock time per fault point inside
+  batch runners so one pathologically slow or hung point records `wall_timeout`
+  cleanly without blowing the entire batch budget or forcing recursive
+  bisection across healthy neighbors.
 - **Peripheral compilation controls**: by default Tardigrade compiles only the
   needed C# peripheral sources into one cached assembly per work directory. Set
   `TARDIGRADE_DISABLE_PERIPHERAL_CACHE=1` to disable on-disk assembly caching,

@@ -30,9 +30,12 @@ inputs:
     required: false
     default: "."
   workers:
-    description: Number of parallel Renode workers for sweep
+    description: >-
+      Parallel Renode worker count: positive integer 1-64 (including 1 to force
+      serial execution), 'auto', 'profile', or empty to defer to the profile
+      setting (default: empty).
     required: false
-    default: "2"
+    default: ""
   junit:
     description: Write a JUnit XML report
     required: false
@@ -67,7 +70,7 @@ outputs:
     description: Instruction-skip points classified as security bypasses
     value: ${{ steps.run.outputs.security_bypass_points }}
   brick-rate:
-    description: Fraction of reliable evaluated injected points that bricked the device across the security aggregate
+    description: Fraction of reliable evaluated injected points that bricked the device across the security aggregate (-1 when no report was written)
     value: ${{ steps.run.outputs.brick_rate }}
   point-counts-json:
     description: JSON point accounting by kind, including requested, run, evaluated, skipped, infrastructure-error, timeout, reused, missing, and issue counts plus calibration coverage
@@ -153,10 +156,6 @@ runs:
         REPORT="${RUNNER_TEMP}/tardigrade_report.json"
         export PATH="$(dirname "${TARDIGRADE_VENV_PYTHON}"):${TARDIGRADE_RENODE_DIR}:${PATH}"
 
-        QUICK="$("${TARDIGRADE_VENV_PYTHON}" "${helper}" normalize-bool \
-          --name quick --value "${QUICK_INPUT}")"
-        WORKERS="$("${TARDIGRADE_VENV_PYTHON}" "${helper}" normalize-positive-int \
-          --name workers --value "${WORKERS_INPUT}" --maximum 64)"
         REGRESSION_MODE="$("${TARDIGRADE_VENV_PYTHON}" "${helper}" normalize-bool \
           --name regression-mode --value "${REGRESSION_MODE_INPUT}")"
         PROFILE="$("${TARDIGRADE_VENV_PYTHON}" "${helper}" resolve \
@@ -171,30 +170,24 @@ runs:
         # Remove stale report from prior invocation.
         rm -f "${REPORT}"
 
-        args=(
-          --profile "${PROFILE}"
-          --output "${REPORT}"
-          --renode-test "${TARDIGRADE_RENODE_DIR}/renode-test"
-          --repo-root "${ASSET_ROOT}"
-          --robot-suite "${TARDIGRADE}/tests/ota_fault_point.robot"
-          --strict-profile
-        )
         formats_dir="$(mktemp -d "${RUNNER_TEMP}/tardigrade-formats.XXXXXX")"
-        for format in junit sarif html; do
-          input_name="${format^^}_INPUT"
-          enabled="$("${TARDIGRADE_VENV_PYTHON}" "${helper}" normalize-bool --name "${format}" --value "${!input_name}")"
-          if [ "${enabled}" = true ]; then
-            extension="${format}"
-            if [ "${format}" = junit ]; then extension=xml; fi
-            args+=("--${format}" "${formats_dir}/report.${extension}")
-          fi
-        done
-        if [ "${QUICK}" = "true" ]; then
-          args+=(--quick)
-        fi
-        if [ "${WORKERS}" != "1" ]; then
-          args+=(--workers "${WORKERS}")
-        fi
+        args_file="${RUNNER_TEMP}/tardigrade-audit-args.nul"
+        "${TARDIGRADE_VENV_PYTHON}" "${helper}" build-audit-args \
+          --profile "${PROFILE}" \
+          --output "${REPORT}" \
+          --renode-test "${TARDIGRADE_RENODE_DIR}/renode-test" \
+          --repo-root "${ASSET_ROOT}" \
+          --robot-suite "${TARDIGRADE}/tests/ota_fault_point.robot" \
+          --strict-profile \
+          --quick "${QUICK_INPUT}" \
+          --workers "${WORKERS_INPUT}" \
+          --junit "${JUNIT_INPUT}" \
+          --sarif "${SARIF_INPUT}" \
+          --html "${HTML_INPUT}" \
+          --formats-dir "${formats_dir}" \
+          > "${args_file}"
+        mapfile -d '' args < "${args_file}"
+        rm -f "${args_file}"
 
         set +e
         "${TARDIGRADE_VENV_PYTHON}" "${TARDIGRADE}/scripts/audit_bootloader.py" "${args[@]}"

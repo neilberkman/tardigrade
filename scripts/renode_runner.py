@@ -80,9 +80,9 @@ PERIPHERAL_COMPILE_ROBOT_VARS = frozenset((
 
 def peripheral_cache_disabled(env: Optional[Dict[str, str]] = None) -> bool:
     """Return True when peripheral assembly caching is explicitly disabled."""
-    source = env if env is not None else os.environ
-    raw = str(source.get(PERIPHERAL_CACHE_DISABLE_ENV, "")).strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    from env_options import parse_env_bool
+
+    return parse_env_bool(PERIPHERAL_CACHE_DISABLE_ENV, default=False, env=env)
 
 
 def peripheral_batch_compile_disabled(env: Optional[Dict[str, str]] = None) -> bool:
@@ -92,9 +92,9 @@ def peripheral_batch_compile_disabled(env: Optional[Dict[str, str]] = None) -> b
     per-file ``include`` for bundled and extra peripherals instead of compiling
     a single merged peripheral assembly.
     """
-    source = env if env is not None else os.environ
-    raw = str(source.get(PERIPHERAL_BATCH_COMPILE_DISABLE_ENV, "")).strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    from env_options import parse_env_bool
+
+    return parse_env_bool(PERIPHERAL_BATCH_COMPILE_DISABLE_ENV, default=False, env=env)
 
 
 def attach_peripheral_compile_vars(
@@ -491,20 +491,10 @@ def parse_renode_point_timeout(env: Dict[str, str]) -> Optional[float]:
       - >0 seconds: enforce timeout
       - <=0: disable timeout
     """
-    raw = env.get("OTA_RENODE_POINT_TIMEOUT_S", "300")
-    try:
-        value = float(raw)
-    except ValueError:
-        raise RuntimeError(
-            "Invalid OTA_RENODE_POINT_TIMEOUT_S='{}' (must be numeric)".format(raw)
-        )
-    if not math.isfinite(value):
-        raise RuntimeError(
-            "Invalid OTA_RENODE_POINT_TIMEOUT_S='{}' (must be a finite number)".format(
-                raw
-            )
-        )
-    if value <= 0:
+    from env_options import parse_env_float
+
+    value = parse_env_float("OTA_RENODE_POINT_TIMEOUT_S", default=300.0, env=env)
+    if value is None or value <= 0:
         return None
     return value
 
@@ -518,24 +508,12 @@ def configured_renode_point_budget(env: Dict[str, str]) -> Optional[float]:
 
 def configured_renode_control_budget(env: Dict[str, str]) -> Optional[float]:
     """Return explicit clean-control wall-clock budget when set via CLI or env."""
+    from env_options import parse_env_float
+
     if "OTA_RENODE_CONTROL_TIMEOUT_S" not in env:
         return None
-    raw = env.get("OTA_RENODE_CONTROL_TIMEOUT_S", "")
-    if not str(raw).strip():
-        return None
-    try:
-        value = float(raw)
-    except ValueError:
-        raise RuntimeError(
-            "Invalid OTA_RENODE_CONTROL_TIMEOUT_S='{}' (must be numeric)".format(raw)
-        )
-    if not math.isfinite(value):
-        raise RuntimeError(
-            "Invalid OTA_RENODE_CONTROL_TIMEOUT_S='{}' (must be a finite number)".format(
-                raw
-            )
-        )
-    if value <= 0:
+    value = parse_env_float("OTA_RENODE_CONTROL_TIMEOUT_S", default=None, env=env)
+    if value is None or value <= 0:
         return None
     return value
 
@@ -550,21 +528,10 @@ def parse_sweep_deadline_seconds(env: Optional[Dict[str, str]] = None) -> Option
       - >0 seconds: enforce shared deadline across chunks and fallback retries
       - unset or <=0: unbounded (legacy behavior)
     """
-    source = os.environ if env is None else env
-    raw = str(source.get("OTA_SWEEP_DEADLINE_S", "") or "").strip()
-    if not raw:
-        return None
-    try:
-        value = float(raw)
-    except ValueError:
-        raise RuntimeError(
-            "Invalid OTA_SWEEP_DEADLINE_S='{}' (must be numeric)".format(raw)
-        )
-    if not math.isfinite(value):
-        raise RuntimeError(
-            "Invalid OTA_SWEEP_DEADLINE_S='{}' (must be a finite number)".format(raw)
-        )
-    if value <= 0:
+    from env_options import parse_env_float
+
+    value = parse_env_float("OTA_SWEEP_DEADLINE_S", default=None, env=env)
+    if value is None or value <= 0:
         return None
     return value
 
@@ -573,29 +540,15 @@ def parse_sweep_deadline_reserve_seconds(
     env: Optional[Dict[str, str]] = None,
 ) -> float:
     """Read optional report-serialization reserve (seconds) for the shared deadline."""
-    source = os.environ if env is None else env
-    raw = str(source.get("OTA_SWEEP_DEADLINE_RESERVE_S", "") or "").strip()
-    if not raw:
-        return DEFAULT_SWEEP_DEADLINE_RESERVE_S
-    try:
-        value = float(raw)
-    except ValueError:
-        raise RuntimeError(
-            "Invalid OTA_SWEEP_DEADLINE_RESERVE_S='{}' (must be numeric)".format(raw)
-        )
-    if not math.isfinite(value):
-        raise RuntimeError(
-            "Invalid OTA_SWEEP_DEADLINE_RESERVE_S='{}' (must be a finite number)".format(
-                raw
-            )
-        )
-    if value < 0:
-        raise RuntimeError(
-            "Invalid OTA_SWEEP_DEADLINE_RESERVE_S='{}' (must be non-negative)".format(
-                raw
-            )
-        )
-    return value
+    from env_options import parse_env_float
+
+    value = parse_env_float(
+        "OTA_SWEEP_DEADLINE_RESERVE_S",
+        default=DEFAULT_SWEEP_DEADLINE_RESERVE_S,
+        min_value=0.0,
+        env=env,
+    )
+    return DEFAULT_SWEEP_DEADLINE_RESERVE_S if value is None else float(value)
 
 
 def validate_sweep_deadline_budget(
@@ -639,18 +592,10 @@ def remaining_deadline_seconds(
 
 def parse_renode_robot_timeout_minutes(env: Dict[str, str]) -> Optional[int]:
     """Read optional Robot per-suite timeout override from environment."""
-    raw = str(env.get("OTA_RENODE_ROBOT_TIMEOUT_MINUTES", "") or "").strip()
-    if not raw:
-        return None
-    try:
-        value = float(raw)
-    except ValueError:
-        raise RuntimeError(
-            "Invalid OTA_RENODE_ROBOT_TIMEOUT_MINUTES='{}' (must be numeric)".format(
-                raw
-            )
-        )
-    if value <= 0:
+    from env_options import parse_env_float
+
+    value = parse_env_float("OTA_RENODE_ROBOT_TIMEOUT_MINUTES", default=None, env=env)
+    if value is None or value <= 0:
         return None
     return int(math.ceil(value))
 

@@ -53,4 +53,39 @@ request or artifact.
     path: ${{ steps.tardigrade.outputs.report-path }}
 ```
 
+## Inputs and outputs
+
+<!-- BEGIN GENERATED ACTION REFERENCE -->
+### Inputs
+
+| Input | Required | Default | Description |
+| --- | --- | --- | --- |
+| `profile` | yes | — | Path to profile YAML (relative to caller's workspace) |
+| `quick` | no | `false` | Run a quick smoke test instead of the full configured sweep (default: false). When true, selects first/middle/last per enabled fault family unless the profile sets quick_use_heuristic, which uses its configured heuristic set and skips ordinary three-point reductions on other enabled families. |
+| `renode-url` | no | `https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz` | Renode portable tarball URL |
+| `renode-sha256` | no | `ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c` | SHA-256 of the Renode portable tarball |
+| `asset-root` | no | `.` | Directory, relative to the caller workspace, used to resolve profile assets |
+| `workers` | no | `""` (use profile) | Parallel Renode worker count: positive integer 1-64 (including 1 to force serial execution), 'auto', 'profile', or empty to defer to the profile setting (default: empty). |
+| `junit` | no | `false` | Write a JUnit XML report |
+| `sarif` | no | `false` | Write a SARIF 2.1.0 report |
+| `html` | no | `false` | Write a HTML report |
+| `regression-mode` | no | `false` | Allow expected-finding profiles to pass their regression assertion |
+
+### Outputs
+
+| Output | Description | When no report is written |
+| --- | --- | --- |
+| `verdict` | PASS only when the default security gate, or explicit regression gate, passes | `FAIL` |
+| `assertion-status` | PASS when observed results match the profile expect block | `FAIL` |
+| `security-status` | CLEAN, FINDINGS, or INCONCLUSIVE independent of regression expectations | `INCONCLUSIVE` |
+| `issue-points` | Security issue points across reliable evaluated report components; per-kind denominators are in point-counts-json | `0` |
+| `security-bypass-points` | Instruction-skip points classified as security bypasses | `0` |
+| `brick-rate` | Fraction of reliable evaluated injected points that bricked the device across the security aggregate (-1 when no report was written) | `-1` |
+| `point-counts-json` | JSON point accounting by kind, including requested, run, evaluated, skipped, infrastructure-error, timeout, reused, missing, and issue counts plus calibration coverage | `{}` |
+| `junit-path` | Path to the optional JUnit XML report | unset (empty) |
+| `sarif-path` | Path to the optional SARIF 2.1.0 report | unset (empty) |
+| `html-path` | Path to the optional HTML report | unset (empty) |
+| `report-path` | Path to JSON report for artifact upload | empty string (`""`) |
+<!-- END GENERATED ACTION REFERENCE -->
+
 See [`action.yml`](../action.yml) for all inputs and outputs.

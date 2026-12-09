@@ -11393,7 +11393,7 @@ def _embed_mram_evidence_write_trace():
         return False
     return str(
         _os_mod.environ.get('TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE', '') or ''
-    ).strip().lower() in ('1', 'true', 'yes')
+    ).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
 def collect_mram_fault_evidence(selected_write_index, expected_backend_index, operation_kind=None):

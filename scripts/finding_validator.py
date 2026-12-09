@@ -875,10 +875,10 @@ def validate_runtime_findings(
     # Parallelize instruction-skip validation.  Each validation spawns
     # 2 Renode processes (NOP + branch_invert) via subprocesses, so
     # threads are fine (GIL released during subprocess I/O).
-    import os
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    from env_options import parse_env_int
 
-    max_workers = int(os.environ.get("OTA_VALIDATION_WORKERS", "8"))
+    max_workers = parse_env_int("OTA_VALIDATION_WORKERS", default=8, min_value=1) or 8
 
     def _validate_one(item):
         _idx, _result = item

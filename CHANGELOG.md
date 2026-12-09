@@ -496,6 +496,25 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Single-source environment variable declarations (`scripts/env_options.py`) and GitHub Action `workers` / arg-builder cleanup:**
+  - Added `scripts/env_options.py` declaring every Tardigrade environment
+    variable (including `TARDIGRADE_DISABLE_PERIPHERAL_BATCH_COMPILE` and
+    `RENODE_REMOTE_SERVER_DIR`) with type, default, command scope, effect, and
+    internal flags, plus unified strict boolean (`1/true/yes/on` vs
+    `0/false/no/off`) and numeric parsers.
+  - Removed parser-build-time environment reads (`OTA_MAX_BATCH_POINTS`,
+    `OTA_PROGRESS_STALL_TIMEOUT_S`) from `audit_bootloader.build_arg_parser()`
+    so `--help` exits `0` under bad env values, validated audit env vars once
+    after argument parsing with exit `2` naming the variable, wired
+    `RENODE_REMOTE_SERVER_DIR` into `audit_bootloader.py`, added the audit
+    environment-variable epilog, and documented `OTA_RENODE_POINT_TIMEOUT_S`'s
+    300 s default and `<= 0` disable behavior in `docs/performance-tuning.md`.
+  - Updated `action.yml` so `workers` defaults to `""` (deferring to the
+    profile) and accepts `1..64` (including explicit `1`), `auto`, or `profile`;
+    moved audit argument assembly into `scripts/action_helpers.py`
+    (`normalize-workers`, `build-audit-args`); and generated the complete
+    inputs/outputs reference table (including `junit`/`sarif`/`html` and
+    no-report fallback values) in `docs/github-action.md`.
 - **Versioned report and corpus JSON Schemas, generated field reference (`docs/report-fields.md`), and offline schema validation:**
   - Added `REPORT_SCHEMA_VERSION = 1` in `scripts/report_enums.py` and emitted top-level `report_schema_version` alongside profile `schema_version` across `scripts/audit_bootloader.py`, `scripts/rejudge_report.py`, `scripts/merge_state_search.py`, and `scripts/merge_runtime_sweep_reports.py`, and set `point_counts.sources` in `scripts/merge_runtime_sweep_reports.py`.
   - Added `scripts/report_schema.py` and `scripts/generate_report_reference.py` (`--write`/`--check`) to ship Draft-07 JSON Schemas (`schemas/audit-report.schema.json`, `schemas/corpus-summary.schema.json`, `schemas/corpus.schema.json`) with descriptions, canonical enums, and `additionalProperties: false` on documented contract objects, and generate `docs/report-fields.md` with explicit `stable` vs `diagnostic` commitments.
