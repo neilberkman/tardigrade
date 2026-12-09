@@ -274,7 +274,26 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
         )
         default_cost_s, profile_costs = load_runtime_manifest(ROOT)
         estimated_costs = shard_costs_s(shards, profile_costs, default_cost_s)
-        self.assertLessEqual(max(estimated_costs) - min(estimated_costs), default_cost_s)
+        # Each CI shard also runs its share of 'Examples to study' and any
+        # shard-specific extra steps, while self-test runs with --jobs 2.
+        import check_examples_to_study
+
+        rows = check_examples_to_study.parse_examples_to_study()
+        manifest = json.loads(
+            (ROOT / "scripts/self_test_runtime_manifest.json").read_text(encoding="utf-8")
+        )
+        example_costs = manifest.get("example_costs_s", {})
+        extra_costs = manifest.get("extra_ci_shard_costs_s") or [0.0] * len(estimated_costs)
+        joint_costs = [
+            cost / 2
+            + sum(
+                float(example_costs.get(name, check_examples_to_study.DEFAULT_EXAMPLE_COST_S))
+                for name, _ in check_examples_to_study.select_shard(rows, "{}/5".format(index))
+            )
+            + float(extra_costs[index - 1])
+            for index, cost in enumerate(estimated_costs, start=1)
+        ]
+        self.assertLessEqual(max(joint_costs) - min(joint_costs), default_cost_s)
 
     def test_ci_shard_manifest_rejects_duplicates_and_omissions(self):
         cases = (

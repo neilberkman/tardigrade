@@ -371,15 +371,16 @@ jobs:
             --renode-test "${RUNNER_TEMP}/renode/renode-test" \
             --output results/self_test_shard_${{ matrix.shard }}.json
 
-      - name: Verify 'Examples to study' profiles
-        if: matrix.shard == 5
+      - name: Verify 'Examples to study' profiles (shard ${{ matrix.shard }}/5)
         run: |
           python3 scripts/check_examples_to_study.py \
             --renode-test "${RUNNER_TEMP}/renode/renode-test" \
-            --workers 2
+            --workers 2 \
+            --shard "${{ matrix.shard }}/5" \
+            --timings-output "results/examples_timings_shard_${{ matrix.shard }}.json"
 
-      - name: Verify nxboot_style execute-mode profiles
-        if: matrix.shard == 5
+      - name: Verify nxboot_style execute-mode instruction-skip profile
+        if: matrix.shard == 4
         run: |
           python3 scripts/audit_bootloader.py \
             --profile profiles/nxboot_style_instruction_skip.yaml \
@@ -393,6 +394,10 @@ jobs:
           assert ctrl["boot_outcome"] == "success", ctrl
           assert not ctrl["signals"]["recovery_execution"]["hardfault_observed"], ctrl
           '
+
+      - name: Verify nxboot_style execute-mode update profile
+        if: matrix.shard == 5
+        run: |
           python3 scripts/audit_bootloader.py \
             --profile profiles/nxboot_style_update.yaml \
             --renode-test "${RUNNER_TEMP}/renode/renode-test" \

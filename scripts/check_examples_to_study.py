@@ -4,16 +4,20 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import List, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 WRITING_PROFILES = ROOT / "docs/writing-profiles.md"
+RUNTIME_MANIFEST = ROOT / "scripts/self_test_runtime_manifest.json"
+DEFAULT_EXAMPLE_COST_S = 60.0
 
 
 def parse_examples_to_study(doc_path: Path = WRITING_PROFILES) -> List[Tuple[str, List[str]]]:
@@ -44,6 +48,53 @@ def parse_examples_to_study(doc_path: Path = WRITING_PROFILES) -> List[Tuple[str
     return entries
 
 
+def select_shard(
+    entries: List[Tuple[str, List[str]]],
+    shard: str,
+    manifest_path: Path = RUNTIME_MANIFEST,
+) -> List[Tuple[str, List[str]]]:
+    """Return the table entries assigned to shard K/N.
+
+    Uses the manifest's explicit ``examples_ci_shards`` partition when it has
+    N shards; otherwise distributes entries longest-first by ``example_costs_s``.
+    """
+    parts = shard.split("/")
+    if len(parts) != 2 or not all(part.isdigit() for part in parts):
+        raise ValueError("--shard must be K/N, got {!r}".format(shard))
+    index, total = int(parts[0]), int(parts[1])
+    if not 1 <= index <= total:
+        raise ValueError("--shard {} out of range".format(shard))
+    names = [profile for profile, _ in entries]
+    payload = (
+        json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest_path.is_file()
+        else {}
+    )
+    explicit = payload.get("examples_ci_shards")
+    if isinstance(explicit, list) and len(explicit) == total:
+        flat = [name for bucket in explicit for name in bucket]
+        if sorted(flat) != sorted(names):
+            raise ValueError(
+                "examples_ci_shards must list every 'Examples to study' profile exactly once"
+            )
+        chosen = set(explicit[index - 1])
+    else:
+        costs = payload.get("example_costs_s", {})
+        buckets: List[List[str]] = [[] for _ in range(total)]
+        totals = [0.0] * total
+        for name in sorted(
+            names,
+            key=lambda item: (-float(costs.get(item, DEFAULT_EXAMPLE_COST_S)), item),
+        ):
+            target = min(
+                range(total), key=lambda idx: (totals[idx], len(buckets[idx]), idx)
+            )
+            buckets[target].append(name)
+            totals[target] += float(costs.get(name, DEFAULT_EXAMPLE_COST_S))
+        chosen = set(buckets[index - 1])
+    return [entry for entry in entries if entry[0] in chosen]
+
+
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run every profile under '## Examples to study' and assert its expect block holds."
@@ -55,14 +106,37 @@ def main(argv: List[str] | None = None) -> int:
         default=2,
         help="Worker count passed to audit_bootloader.py (default: 2).",
     )
+    parser.add_argument(
+        "--shard",
+        default=None,
+        help="Run only shard K/N of the table (e.g. 2/5), as listed in the runtime manifest.",
+    )
+    parser.add_argument(
+        "--timings-output",
+        type=Path,
+        default=None,
+        help="Write each profile's wall time in seconds as JSON (input for the runtime manifest).",
+    )
     args = parser.parse_args(argv)
 
     entries = parse_examples_to_study()
     if not entries:
         print("ERROR: no profiles found under '## Examples to study'", file=sys.stderr)
         return 1
+    if args.shard:
+        entries = select_shard(entries, args.shard)
+        if not entries:
+            print(
+                "No 'Examples to study' profiles in shard {}.".format(args.shard),
+                flush=True,
+            )
+            if args.timings_output is not None:
+                args.timings_output.parent.mkdir(parents=True, exist_ok=True)
+                args.timings_output.write_text("{}\n", encoding="utf-8")
+            return 0
 
     failures: List[str] = []
+    timings = {}
     with tempfile.TemporaryDirectory(prefix="examples_to_study_") as td:
         out_dir = Path(td)
         for profile_rel, flags in entries:
@@ -81,9 +155,18 @@ def main(argv: List[str] | None = None) -> int:
                 *flags,
             ]
             print(f"=== Running {profile_rel} ({' '.join(flags)}) ===", flush=True)
+            started = time.monotonic()
             res = subprocess.run(cmd, cwd=str(ROOT))
+            timings[profile_rel] = round(time.monotonic() - started, 1)
+            print(f"=== {profile_rel} took {timings[profile_rel]}s ===", flush=True)
             if res.returncode != 0:
                 failures.append(f"{profile_rel} exited {res.returncode}")
+
+    if args.timings_output is not None:
+        args.timings_output.parent.mkdir(parents=True, exist_ok=True)
+        args.timings_output.write_text(
+            json.dumps(timings, indent=2) + "\n", encoding="utf-8"
+        )
 
     if failures:
         print("FAILURES in Examples to study:", file=sys.stderr)
