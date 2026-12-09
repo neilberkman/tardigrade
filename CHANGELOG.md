@@ -3,142 +3,135 @@
 All notable changes to this project will be documented in this file.
 
 The format follows [common-changelog](https://common-changelog.org/).
+Pull requests that add or change a command, option, default, refusal, report
+field, or setup/hook interface add their entry under `## [Unreleased]` in the
+same PR (CI checks CLI option-set changes via `scripts/check_changelog_cli.py`;
+PRs with no user-visible change can opt out with the `no-changelog` PR label
+or a `Changelog: none` line in the PR description or commit message).
 
 ## [Unreleased]
 
-### Changed
-
-- `scripts/self_test.py` now supports `--jobs N` to evaluate multiple profiles
-  concurrently (longest-estimated-cost-first while preserving deterministic
-  output ordering), and GitHub Actions CI runs `ci/self-test` with `--jobs 2`
-  and caches verified Renode archives, the pinned Arm GNU toolchain, and pip
-  wheels across workflow jobs.
-
-### Fixed
-
-- `run_concurrent_state_search()` now tracks each worker as it starts and
-  `RenodeStateSearchWorker.start()` closes log handles on exception, so a
-  partial multi-worker launch failure terminates all already-started workers
-  (including aborting a reused `audit_session` placed into `rs_worker` mode)
-  and leaks no open stdout/stderr log handles.
-- Concurrent state search (`workers > 1`) with `recovery_coverage` now
-  propagates the qualified `selected_mechanism` from worker 0's parity
-  preflight to every worker via an acknowledged `configure_coverage` IPC
-  command (and carries `coverage_mechanism` on `boot` requests), failing closed
-  with `WorkerInfrastructureError` if any worker refuses or fails to apply the
-  selected mechanism.
-- `_merge_read_set_segments()` in `scripts/run_runtime_fault_sweep.py` now
-  tracks cumulative `written_spans` from earlier boot cycles and subtracts them
-  (via `read_set_reuse.subtract_byte_spans()`) from each subsequent cycle's
-  `read_spans`, restoring `read_set_reuse` hits on multi-cycle recovery
-  campaigns where cycle 0 overwrites storage unread and later cycles read it
-  back while preserving soundness for untouched bytes first read on later
-  cycles.
-- `_structured_checks_hold_mid_slice()` in `scripts/run_runtime_fault_sweep.py`
-  now reads the single observations `dict` returned by
-  `evaluate_structured_success_checks()` / `evaluate_success_checks()` without
-  tuple-unpacking it (which previously raised `ValueError` caught as `False`),
-  allowing `fault_sweep.stimulus_early_stop: immediate` to halt the CPU
-  mid-slice when configured `memory_checks`, `config_checks`, or
-  `bootloader_integrity` hold and reporting the mid-slice virtual halt timestamp
-  in `stopped_at_emulated_s`.
-- `RecoveryStateExplorer._corpus_boot()` now strips internal
-  `_read_set_observation` payloads from corpus-replay result rows (and skips
-  recording read-set observations during corpus replay in both single-worker
-  and concurrent state search), preventing `TypeError: Object of type bytes is
-  not JSON serializable` in `write_audit_report()` under `workers > 1` with
-  `read_set_reuse: true` and eliminating leaked internal blobs under
-  `workers: 1`.
-- `fault_sweep.stimulus_early_stop` now evaluates configured `memory_checks`,
-  `config_checks`, `bootloader_integrity`, and markers before mid-slice halt in
-  `immediate` mode (and never halts mid-slice on fire-and-forget frame delivery
-  without a `response_predicate`), remains active during clean
-  `update_sequence` setup and follow-up cycles run under calibration, and stops
-  deferring early stop once the CPU enters a Cortex-M fault exception (`IPSR`
-  3–6) or lockup instead of looping until `max_step_limit`.
-- `state_search.snapshot_start` now proactively refuses `ArrayMemory` XIP
-  regions that break Renode `Save`/`Load`, tears down deserialized `Machine`
-  instances and recreates a clean cold-boot `Machine` from the `.repl` platform
-  (restoring volatile-region bindings, peripheral hooks, and observer targets)
-  whenever verification falls back to cold boots or runs a cold reference check
-  after loading a snapshot, runs ordinal-1 cold-boot verification on the
-  pristine `.repl` machine first, and re-attaches `ReadSetTracker` on freshly
-  loaded follow-up snapshot machines when combined with `read_set_reuse: true`.
-- Exported standalone reproducer bundles (`reproduce_recovery.py`) now honor
-  `success_criteria.allow_fault_after_success` across cycle 0 and follow-up
-  boot cycles using the same interrupt-begin and slice-poll fault-timing rules
-  as `scripts/run_runtime_fault_sweep.py` (`checks_held_before_fault`,
-  `uncorrectable_read_triggered_fault`), reproducing intentional post-success
-  fault exceptions as `success` while still classifying pre-success,
-  uncorrectable-read, lockup, or post-fault check-breaking exceptions as
-  `hard_fault`/`bus_fault`.
-- `reference_state_atomicity` now validates worker clean setup
-  `update_sequence.phase_records` (`control.baseline`, `control.clean_state`,
-  and `forbidden_reference_paths`) before returning early on non-`"success"`
-  final boot outcomes, so corrupted worker baselines fail closed even on
-  terminal-fault rows while still skipping post-fault boot-cycle comparisons.
-- `state_search.workers > 1` now runs true concurrent multi-worker search on
-  sharded state searches (`shard_count > 1`) via `ShardedRecoveryStateExplorer`
-  with shard-aware frontier prefetching (avoiding speculative boots of foreign
-  shards) and reuses the persistent emulator session across calibration, clean
-  control, and Worker 0 when `workers > 1` (preventing extra calibration and
-  control emulator startups).
-- `state_search.snapshot_start` now holds `stimulus` delivery across
-  `load_machine_snapshot()` and persistent-memory overlay, re-queues
-  fault-phase declarative stimulus frames, re-runs the active recovery
-  `setup_script` (re-attaching IronPython peripheral listeners and per-boot
-  host stimulus frames on the freshly deserialized `Machine`), and calls
-  `stimulus.after_machine_reset()` before starting execution; capture also
-  refuses snapshots if stimulus fired before the snapshot point or if snapshot
-  serialization fails.
-- `state_search.snapshot_start` now gates capture with the same multi-region,
-  OTP, secondary persistent peripheral (`OTPMemory`, secondary `NVMemory`,
-  `SPINORFlash`, `I2CEEPROM`, `CFIFlash`), multi-CPU, and non-CPU DMA bus
-  master safety checks as `read_set_reuse`, restores pending OTP snapshots
-  during overlay defense-in-depth, and records `verification_wall_s` in
-  `recovery_state_search.snapshot_start` (merged across workers and shards and
-  reconciled in `tardigrade perf analyze` under
-  `campaign_wall_time_breakdown.phases_s.snapshot_verification_s` and
-  `boot_time_breakdown.snapshot_overhead`).
-- `tardigrade perf analyze` now reports unit-consistent boot counts under
-  `audit.boots` instead of mixing control `boot_cycles` with state-search
-  `states_booted` or dropping sharded corpus-replay boots when
-  `replay_boots_counted_in_states_booted` is `false`: `outcome` and
-  `total_observed` (`boot_cycles` / `total_boot_cycles`, `unit: "boot_cycles"`)
-  count physical boot cycles across control, fault, exploration, and
-  corpus-replay rows, while `booted_states`, `total_booted_states`,
-  `state_search`, `state_search_cycles`, and `corpus_replay` expose state and
-  cycle counts separately and exclude reused rows.
-- `tardigrade perf check` fails closed on `pre_first_persistent_read` budgets
-  whenever `first_persistent_read.unobservable_states > 0` (or calibration
-  first-read observation is unobservable), and `summarize_boot_time_breakdowns`
-  emits `null` rather than `0.0` for `totals_s.pre_first_persistent_read_s`,
-  `shares.pre_first_persistent_read`, and
-  `percentiles_s.pre_first_persistent_read_s` when any booted state lacked
-  first-read observation.
-
-### Changed
-
-- Single-worker (`workers: 1`) execute-mode state-search audits reuse one
-  persistent Renode process (`PersistentAuditSession`) across calibration,
-  clean control (with hash bypass disabled and fail-closed control validation
-  before fault dispatch), and state search, avoiding redundant `.NET`/Renode
-  cold starts, `extra_peripherals` compilations, and multi-phase setup reruns.
-- Periodic state-search checkpoints write append-only incremental deltas
-  (`IncrementalCheckpointWriter`, reusing a persistent `SnapshotWriter` so
-  already-encoded NVM chunks, result rows, and recovery traces are never
-  re-serialized inside IronPython) and compact cleanly into a canonical
-  version-1 JSON checkpoint on the CPython host after the sweep finishes, while
-  keeping uncompacted crash-interrupted journals directly resumable.
-- Recovery-search corpus replay suppresses unused recovery-trace capture and
-  export on terminal cuts (`depth == max_cuts` when not needed for deeper
-  entries or `best_first` shallow promotion) and deduplicates shared
-  intermediate `(state_identity, prefix_chain)` boots once determinism
-  preflight has passed, reporting saved prefix boots under
-  `recovery_state_search.corpus.prefix_boots_reused`.
-
 ### Added
 
+- `tardigrade corpus ids` (`--keys`, `--corpus`, `--seed-chain`, `--prefix`,
+  `--json`) and corpus inventory helpers in `scripts/chain_corpus.py`: computes
+  canonical chain IDs from ordered key lists (and optional N-key prefixes) and
+  inventories active corpus entries as the audit loads them.
+- `tardigrade report --rejudge` (`--profile`, `--repo-root`,
+  `--fail-on-unclassified-findings`, `--require-complete-state-search`,
+  `--allow-empty-corpus`, `--require-expected-points`, implemented in
+  `scripts/rejudge_report.py`): re-evaluates saved audit report rows against a
+  profile without booting Renode; `tardigrade report --markdown-summary` (with
+  `--fail-on-error`) renders a Markdown summary table across one or more reports
+  or directories.
+- `tardigrade corpus publish-shard` (including `--siblings` to gather compatible
+  passed sibling shard deltas beside the given delta, `--exploration-only`,
+  `--working`, `--output`, `--summary`/`--report`, and `--ignore-replay-policy`)
+  and non-mutating corpus output via `state_search.corpus.output_path` /
+  `--corpus-output` so `corpus.path` / `--corpus` can stay read-only.
+- Clean control and shared sweep wall-clock budget options: `--control-budget-s`
+  (`OTA_RENODE_CONTROL_TIMEOUT_S`) to bound the clean control boot independently
+  from `--point-budget-s`, plus `--sweep-deadline-s` (`OTA_SWEEP_DEADLINE_S`)
+  and `--sweep-deadline-reserve-s` (`OTA_SWEEP_DEADLINE_RESERVE_S`, default
+  `30s`) to clamp chunk and fallback timeouts and emit synthetic
+  `sweep_deadline_exceeded` rows so `report.json` writes cleanly before an
+  external CI timeout.
+- `--recalibrate-on-unauthenticated-cache` on `scripts/audit_bootloader.py`
+  (with `TARDIGRADE_CALIBRATION_HMAC_KEY_FILE` container documentation): warns,
+  discards unauthenticated `--reuse-calibration` caches when
+  `--reuse-calibration-sha256` is not set, runs a fresh calibration, and writes
+  a newly signed cache without ever trusting unverified cache contents.
+- Additional CLI options and overrides: `--repo-root` on `tardigrade audit`,
+  `tardigrade corpus merge`, `tardigrade corpus publish-shard`,
+  `tardigrade debug`, `tardigrade export-repro`, and `tardigrade report --rejudge`;
+  `--workers=profile` and `--workers=auto`; `--torn-word-mode`, `--shard-count`,
+  `--shard-index`, `--replay-only`, and `--plan-only` on
+  `scripts/audit_bootloader.py`; `--full-first-cut-states`
+  (`TARDIGRADE_FULL_FIRST_CUT_STATES`) for full sampled `first_cut_states`
+  tables; and `--allow-renode-version` on `scripts/export_repro.py` and
+  `tardigrade export-repro`.
+- Keyed `on_reset` and `on_boot` stimulus callbacks with removal handles in
+  `scripts/stimulus.py` (`StimulusAPI`), allowing setup scripts and hooks to
+  register, replace by key, and unregister callbacks cleanly; also adds managed
+  UART stimulus transport (`UartSession`, `stimulus.uart_session()`,
+  `stimulus.queue_exchange()`, `stimulus.on_snapshot_restore()`,
+  `stimulus.status()`, `stimulus.exchange_status()`, `stimulus.fail_exchange()`
+  / `StimulusExchangeFailure`, configurable `response_timeout_s`, skippable
+  callable frames under `skip_empty=True`, and intentional cancellation via
+  `cancel_pending(..., intentional=True)`).
+- `resolve_symbol` and `resolve_symbols` helpers exposed in `setup_script`,
+  `boot_cycle_hook`, and exported standalone reproducer namespaces for ELF
+  symbol address resolution.
+- Native `.py` `setup_script` support with `setup_phases` / `setup_on_recovery`
+  filters and transitive local helper export in standalone reproducers,
+  top-level declarative `machine_properties` (alias `peripheral_properties`)
+  applied across machine creation, resets, snapshot restores, follow-up cycles,
+  and reproducers, and read-only `boot_cycle_hook` metadata (`mutates_state`,
+  `skip_on_terminal_fault`).
+- New report fields across fault rows, control summaries, provenance, memory
+  telemetry, and replay cross-checks:
+  - `recovery_skipped_reason` (on `p2_status`, result rows, `signals`, and
+    summary projections) and `failure_category: "recovery_skipped_point_budget"`
+    when `--point-budget-s` expires before Phase 2 recovery starts.
+  - `reused_worker_resident_bytes` in `execution.worker_sizing` (recorded when
+    the `host_available` fallback includes an open reused worker 0 session's
+    live process-tree RSS), alongside `execution.worker_sizing` (`mode`,
+    `profile_max_workers`, `base_workers`, `effective_workers`, `headroom`,
+    `growth_factor`, `adjusted_per_worker_peak_bytes`, `memory_cap_workers`,
+    `capped_by_memory`, `projected_peak_bytes`, `projected_overrun`, `warning`)
+    and peak memory fields (`memory.run_peak_rss_bytes`,
+    `memory.worker_peak_rss_bytes`, `memory.max_worker_peak_rss_bytes`,
+    `memory.cgroup_memory_peak_bytes`, `memory.memory_limit_bytes`,
+    `memory.memory_limit_source`, `calibration.peak_rss_bytes`).
+  - `failed_checks_detail` mirrored on the clean control summary
+    (`summary.runtime_sweep.control.failed_checks_detail`), per-cut row fields
+    (`closest_declared_image`, `differing_bytes`, `failure_category`,
+    `failed_checks_detail`), and top-level `summary.verdict_status`,
+    `summary.has_warnings`, `summary.unclassified_findings`,
+    `summary.chain_corpus.entries_approximate` / `entries_not_found`, and
+    `summary.tolerated_followup_timeouts`.
+  - `resolved_base_profiles` recorded separately in report provenance while
+    keeping `base_profile` path metadata out of profile digests.
+  - `report["trace_replay_cross_check"]` and
+    `summary.runtime_sweep.trace_replay_cross_check` (`selected`, `checked`,
+    `matched`, `status`, `deadline_skipped_cuts`, and
+    `trace_replay_cross_check_checked_indices`).
+- Bounded memory-aware auto worker sizing knobs on `state_search` and
+  `fault_sweep`: `max_workers`, `worker_memory_headroom`, and
+  `worker_memory_growth_factor` (or inline
+  `workers: {mode: auto, max, headroom, growth_factor}`).
+- Built-in `stimulus_completion` invariant and `stimulus.require_completion`
+  supporting scoped `require_stimulus_present` and `require_exchanges` rules
+  (`clean_phases`, `control_cycle_0`, `control_repeat_cycles`,
+  `faulted_cycle_0`, `faulted_repeat_cycles`, plus group shorthands `control`,
+  `faulted`, `cycle_0`, `repeat_cycles`, `all`) and faulted outcome filters
+  (`only_on_success_boots`, `ignore_boot_outcomes`).
+- `reference_state_atomicity` and `semantic_assertions` extensions:
+  `repeat.<path>` `append_once` `expected_delta`, `expected_cycle_deltas`,
+  `compare_fields`, and `ignore_fields` (while keeping already-persisted prefix
+  elements whole-element exact); direct leaf predicates (`valid_pattern`,
+  `valid_values`, `invalid_values`) on `verify_only`; field-masked and predicate
+  (`$any`, `$ignore`, `$pattern`, `$in`, `$not_in`) matching on
+  `control.baseline` / `control.cycle_states` / `control.clean_state`; symbolic
+  `control.fault_site` (`{symbol}` or `{file, line}`); and prefix-scoped
+  `allowed_keys_under` / `forbidden_prefix_except` in `semantic_assertions`.
+- `known_findings` `cut_chain` `replay_positions: observed` and
+  `observed_or_recorded` matchers, `fault_sweep.trace_replay_cross_check`
+  position-based selection (`first`, `last`, `every_sampled`, `every`), and
+  `fault_sweep.require_evaluated_points_per_kind`.
+- `CustomMemoryFaultTracker` C# peripheral helper
+  (`peripherals/CustomMemoryFaultTracker.cs`) with auto-armed
+  `CutCpu`/`HaltOnCut`/`TraceWrites`/`TraceWritePc`, `OperationInterruptedHook`
+  (`LastOperationInterrupted`), `QueryUncorrectableReadHook` /
+  `CheckAndRecordUncorrectableRead` / `RaiseBusErrorOnUncorrectableRead`, and
+  3-tuple per-unit `rewrittenUnits` program/erase hook signatures
+  (`LastOperationRewrittenUnits`); `PersistentReadSetTracker` `blindWriteMask`
+  and unmasked read tracking.
+- Performance tuning guide (`docs/performance-tuning.md`) and CI changelog gate
+  (`scripts/check_changelog_cli.py`, wired as `changelog-check` in
+  `.github/workflows/ci.yml`) that fails pull requests changing the CLI option
+  set without updating `CHANGELOG.md` unless marked with the `no-changelog` PR
+  label or a `Changelog: none` line in the PR description or commit message.
 - `invariant_config.reference_state_atomicity` now supports
   `control.require_initial_cycle_change: true` and `control.cycle_states` to
   reject missed writes on earlier control boot cycles, plus structured
@@ -455,6 +448,187 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Changed
 
+- **Refusal — abbreviated CLI flags (`allow_abbrev=False`):** `tardigrade`
+  (`tardigrade/cli.py`) and `scripts/audit_bootloader.py` disable `argparse`
+  prefix abbreviation and refuse abbreviated flags cleanly instead of matching
+  an unrelated option.
+- **Refusal — non-finite and invalid timeout/budget settings:**
+  `--point-budget-s`, `--control-budget-s`, `--sweep-deadline-s`,
+  `--sweep-deadline-reserve-s`, `--progress-stall-timeout-s`, their environment
+  variables (`OTA_RENODE_POINT_TIMEOUT_S`, `OTA_RENODE_CONTROL_TIMEOUT_S`,
+  `OTA_SWEEP_DEADLINE_S`, `OTA_SWEEP_DEADLINE_RESERVE_S`,
+  `OTA_PROGRESS_STALL_TIMEOUT_S`), and `fault_sweep.progress_stall_timeout_s`
+  refuse non-finite values (`nan`, `inf`, `-inf`), positive-only budgets refuse
+  `<= 0`, and `--sweep-deadline-reserve-s` refuses `< 0` with a usage or config
+  error naming the setting.
+- **Refusal — `--sweep-deadline-reserve-s` at or above `--sweep-deadline-s`:**
+  whenever the effective reserve (`--sweep-deadline-reserve-s` /
+  `OTA_SWEEP_DEADLINE_RESERVE_S`, default `30s`) is greater than or equal to the
+  effective sweep deadline (`--sweep-deadline-s` / `OTA_SWEEP_DEADLINE_S`),
+  `scripts/audit_bootloader.py` refuses the run at startup before calibration
+  runs, exiting with a usage error naming both flags and both values.
+- **Clean control decoupled from `--point-budget-s`:** `--point-budget-s`
+  (`OTA_RENODE_POINT_TIMEOUT_S`) no longer bounds the clean control boot, which
+  is now bounded separately by `--control-budget-s`
+  (`OTA_RENODE_CONTROL_TIMEOUT_S`) or a calibration-derived limit with margin
+  when `--point-budget-s` is set without an explicit control budget; clean
+  control failures write `report.json` with `verdict_status: "error"` naming the
+  failure and budget and exit non-zero cleanly without a traceback.
+- **Refusal — empty chain corpus before calibration under
+  `--require-complete-state-search`:** when `--require-complete-state-search` is
+  set without `--allow-empty-corpus` and a configured chain corpus is missing or
+  contains zero active entries, `scripts/audit_bootloader.py` refuses the run
+  before calibration starts.
+- **Refusal — one replay record per active corpus entry on replaying shards:**
+  on shards responsible for replaying the chain corpus, `chain_corpus`
+  publication (`tardigrade corpus publish-shard` / `merge`),
+  `scripts/merge_state_search.py`, and `--require-complete-state-search` refuse
+  runs where any active corpus entry has `0` (missing, `missing_replay_record`)
+  or more than `1` (duplicate, tracked in `entry_cut_counts`) replay records;
+  `--require-complete-state-search` also refuses nonzero
+  `summary.chain_corpus.entries_approximate` or `entries_not_found`.
+- **Refusal — stricter corpus replay and shard publication checks:**
+  `state_search.corpus.error_on_deferred` now defaults to `true` under
+  `replay_only` (`--replay-only`), refusing `plan_requires_recovery_trace` and
+  incomplete replay records during publication; shard publication refuses
+  `.shard-N.delta.yaml` filenames that disagree with `provenance.shard_index`,
+  refuses `publish-shard --siblings` when given more than one input delta or
+  incompatible sibling deltas, writes the output corpus before `--summary`
+  (emitting `status: "refused"` on `OSError` or concurrent working-corpus
+  modification), removes stale `.rejected.yaml` on clean write, and unlinks
+  stale `report.json` at run start.
+- **Refusal — unauthenticated `--reuse-calibration` caches:** local calibration
+  caches are authenticated with a per-user private HMAC companion
+  (`TARDIGRADE_CALIBRATION_HMAC_KEY_FILE`) and refused when tampered or
+  unauthenticated unless `--reuse-calibration-sha256` matches,
+  `--trust-unsigned-calibration-cache` is passed, or
+  `--recalibrate-on-unauthenticated-cache` is passed (which discards
+  unauthenticated caches and recalibrates without overriding
+  `--reuse-calibration-sha256`; passing `--recalibrate-on-unauthenticated-cache`
+  without `--reuse-calibration` is refused). Calibration cache keys are now
+  scoped strictly to calibration-affecting inputs.
+- **Refusal — explicit `determinism_preflight: 0` with requiring features:**
+  explicitly setting `state_search.determinism_preflight: 0` when
+  `read_set_reuse` or `recovery_coverage` is enabled now raises `ProfileError`
+  naming the requiring feature instead of silently overriding it to `1`
+  (omitting it still auto-enables `1`, and `plan_only` / `replay_only` no longer
+  run surprise preflight boots). Explicit `fault_sweep.calibration_time_slice`
+  is now honored in Calibration Phase 1 even when `calibration_stop` is omitted.
+- **Refusal — follow-up boot cycle timeouts fail closed by default:**
+  unresolved timeouts on follow-up `boot_cycles` after a passing cycle 0 now
+  mark the row unverified (`verified: false`, `status: "infrastructure_failure"`,
+  `error_kind: "followup_timeout"`), count toward `timeout_points`, and fail the
+  verdict instead of reporting passing `cut_and_judged`, unless explicitly opted
+  in via `expect.allow_followup_timeout` or
+  `fault_sweep.allow_followup_timeout`.
+- **Refusal — configured trace-replay live cross-checks enforced:** whenever
+  trace replay runs or any cross-check result exists, every selected cross-check
+  cut must record `checked: true` and match (including interrupted write/erase
+  offset, width, intended value, and erase size, failing closed with
+  `interrupted_operation_diverged`), failing the verdict with
+  `trace_replay_cross_check_missing`,
+  `trace_replay_cross_check_point_budget_exceeded`, or
+  `trace_replay_cross_check_deadline_exceeded` otherwise. Under default interval
+  selection, sampled sweeps with planned cuts after index `0` automatically
+  include the final planned cut `> 0` when none matches `cut_index % every == 0`.
+- **Refusal — partial checkpoint prefixes rejected as complete state-search
+  results on timeout:** `load_partial_batch_checkpoint()` now refuses partial
+  checkpoint prefixes for recovery state search (`rs`) batches on timeout so an
+  interrupted search is never reported as complete (complete validated batch
+  result files are still recovered via `load_complete_batch_result_file()`).
+- **Refusal — `semantic_assertions.all_cycles` requires complete distinct
+  `boot_cycles`:** when `semantic_assertions.all_cycles` is evaluated with
+  `fault_sweep.boot_cycles >= 2` (or `all_cycles.min_cycles >= 2`), missing,
+  empty, truncated, malformed, or duplicate `boot_cycles` records now fail
+  closed with `semantic_observation_failures` instead of falling back to
+  top-level state.
+- **Refusal — missing per-cycle `stimulus_status` and producer errors in
+  `stimulus_completion`:** non-skipped boot cycles that omit `stimulus_status`
+  when presence or `require_exchanges` rules apply now fail closed with
+  `missing_stimulus_status`, and `stimulus.fail_exchange()` /
+  `StimulusExchangeFailure` from callable frame producers fail closed with their
+  reported reason.
+- **Refusal — follow-up skip checks Phase-2 `recovery_writes` and fails closed
+  when absent:** `fault_sweep.skip_followup_on_terminal_fault` now evaluates
+  Phase-2 `recovery_writes` rather than Phase-1 `actual_writes` and treats
+  absent `recovery_writes` fail-closed as non-zero so follow-up cycles are not
+  skipped.
+- **Refusal — invalid worker-sizing profiles, CLI conflicts, and zero evaluated
+  fault kinds:** `max_workers` outside `1..64`, `max_workers` paired with
+  explicit integer `workers` or disabled `state_search`, conflicting inline and
+  sibling `workers` keys, or out-of-range `worker_memory_headroom` /
+  `worker_memory_growth_factor` raise `ProfileError`; CLI startup refuses
+  `--workers` outside `1..64` (other than `profile`/`auto`), invalid
+  `--shard-count`/`--shard-index` bounds, `--replay-only` combined with
+  `--plan-only`, `--output` colliding with `--corpus-output`, invalid
+  `tardigrade report --rejudge` flag combinations (`--rejudge` with
+  `--markdown-summary`, missing `--profile`/`--output`, or `!= 1` report path),
+  and invalid `tardigrade corpus ids` combinations (neither or both of
+  `--keys`/`--corpus`, non-positive `--prefix`, or `--seed-chain` without
+  `--corpus`); `fault_sweep.require_evaluated_points_per_kind` fails the verdict
+  when any configured fault kind has zero evaluated points.
+- **Refusal — cgroup OOM kills classified as worker infrastructure failures:**
+  worker `SIGKILL` exits coinciding with a cgroup v2 `memory.events` `oom_kill`
+  increment fail closed as `error_kind: "worker_oom_kill"`
+  (`security_aggregate.status: "INCONCLUSIVE"`), never as a security finding or
+  unclassified crash.
+- **Memory-aware `workers: auto` and single-counted reused worker 0 on
+  `host_available`:** `workers: auto` now caps workers to
+  `min(base, floor(limit * headroom / adjusted_per_worker_peak))` from cgroup v2
+  `memory.max` or host available memory and logs warnings on capping or explicit
+  worker overruns. Without a bounded cgroup `memory.max`, when the open
+  calibration `PersistentAuditSession` is reused as worker 0 for a recovery
+  state search, host-available worker sizing now adds that session's live
+  process-tree resident memory (`reused_worker_resident_bytes`) to the available
+  figure before dividing (naming it in capping/overrun warnings) so worker 0 is
+  budgeted once rather than twice, matching bounded `memory.max`.
+- **Profile derivation, execution, and report compaction defaults:**
+  `state_search.address_ranges` defaults from `memory.persistent_ranges` and
+  erase fault-point settings auto-derive when `fault_sweep.fault_types` requests
+  `interrupted_erase`; `driver_functions` frames are stripped from chain keys by
+  default (`state_search.chain_keys.strip_driver_functions: false` opts out);
+  `chain_corpus.result_signature` includes sorted `affected_paths`;
+  `PersistentAuditSession` reuse extends to ordinary execute-mode sweeps and
+  `plan_only`/`replay_only` state searches; peripheral C# sources compile only
+  needed files in one cached batch per work directory; peer state-search worker
+  startup overlaps with preflight/early exploration and independent chain corpus
+  replay dispatches across all ready workers; `collect_mram_fault_evidence()`
+  omits O(N) `write_trace` and `erase_trace` prefix arrays by default
+  (`TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE` opts in);
+  `failure_explanation.state_comparison.ranges` is bounded to 64 runs / 64-byte
+  hex previews and omitted from `summary.runtime_sweep.failures`; sampled
+  `first_cut_states` in reports drops the duplicate `selected_representatives`
+  copy and restricts tables to executed cuts unless `--full-first-cut-states` is
+  set; `base_profile` path metadata is excluded from profile digests;
+  `CustomMemoryFaultTracker` raises synchronous `BusAccessException` on
+  uncorrectable reads by default (`RaiseBusErrorOnUncorrectableRead: false` opts
+  out) and binds read hooks only when active consumers exist; `verify_bundle()`
+  compares structured custom invariant evidence; PyYAML uses `CSafeLoader` /
+  `CSafeDumper` when libyaml is available; `pyproject.toml` relaxes exact `==`
+  dependency pins to compatible ranges; and heavy MCUboot OSS state-search
+  profiles default to `state_search.workers: 2`.
+- `scripts/self_test.py` now supports `--jobs N` to evaluate multiple profiles
+  concurrently (longest-estimated-cost-first while preserving deterministic
+  output ordering), and GitHub Actions CI runs `ci/self-test` with `--jobs 2`
+  and caches verified Renode archives, the pinned Arm GNU toolchain, and pip
+  wheels across workflow jobs.
+- Single-worker (`workers: 1`) execute-mode state-search audits reuse one
+  persistent Renode process (`PersistentAuditSession`) across calibration,
+  clean control (with hash bypass disabled and fail-closed control validation
+  before fault dispatch), and state search, avoiding redundant `.NET`/Renode
+  cold starts, `extra_peripherals` compilations, and multi-phase setup reruns.
+- Periodic state-search checkpoints write append-only incremental deltas
+  (`IncrementalCheckpointWriter`, reusing a persistent `SnapshotWriter` so
+  already-encoded NVM chunks, result rows, and recovery traces are never
+  re-serialized inside IronPython) and compact cleanly into a canonical
+  version-1 JSON checkpoint on the CPython host after the sweep finishes, while
+  keeping uncompacted crash-interrupted journals directly resumable.
+- Recovery-search corpus replay suppresses unused recovery-trace capture and
+  export on terminal cuts (`depth == max_cuts` when not needed for deeper
+  entries or `best_first` shallow promotion) and deduplicates shared
+  intermediate `(state_identity, prefix_chain)` boots once determinism
+  preflight has passed, reporting saved prefix boots under
+  `recovery_state_search.corpus.prefix_boots_reused`.
 - CI now runs `pytest` across four duration-balanced shards, splits
   `renode-tests` between peripheral suites and repro-bundle verification, and
   splits `runtime-self-update-e2e` between reset-gated/MRAM campaigns and
@@ -577,6 +751,143 @@ The format follows [common-changelog](https://common-changelog.org/).
 
 ### Fixed
 
+- Enforced `--point-budget-s` per point inside batch runners, added per-batch
+  `.partial.jsonl` checkpoint recovery on timeout (recovering complete validated
+  batch result files first, preserving cumulative `read_fault_summary`, and
+  retrying a single remaining unreported cut when deadline budget allows), and
+  checked point budget before `live_cut_not_injected` on over-budget live
+  cross-checks.
+- Preserved uncorrectable marks on untouched power-loss program cuts, cleared
+  volatile memory in `prepare_clean_phase1_state()`, restored `update_sequence`
+  baselines in Calibration Phase 2, preserved `update_sequence` Phase-1 reset
+  kind in trace replay, and emitted `mram_fault_evidence` in Python trace replay
+  when tracking from reset.
+- Aligned sampled multi-mode `first_cut_states` with executed torn-word modes,
+  restricted `executed_cuts_only` `first_cut_states` to injected cuts without
+  mutating candidate counts, and preserved full span length on `hex_truncated`
+  state-comparison ranges.
+- Classified unmapped instruction fetches as boot faults and verified vectors on
+  Cortex-M lockups; auto-loaded `symbols_elf` in `scripts/debug_point.py` and
+  `scripts/report_formats.py`, kept `--stop-at first-fault` active across the
+  boot window when paired with image/stimulus checks, and latched interactive
+  GDB auto-pauses after user resume.
+- Measured `stimulus` `response_timeout_s` per delivered handoff step, mirrored
+  `stimulus_early_stop` and response deadlines in exported standalone
+  reproducers, preserved clean-phase `stimulus_status` in
+  `update_sequence.phase_records`, and exempted pre-reset sub-boots in
+  `stimulus_status.by_boot` from `require_exchanges`.
+- Excluded verified `verify_only` and tolerated paths from
+  `reference_state_atomicity` non-atomic cut violations and judged `append_once`
+  repeat cycles against unexpected cut prefixes
+  (`rewritten_after_unexpected_cut`).
+- Resolved built-in Tardigrade peripherals from `REPO_ROOT` in
+  `scripts/export_repro.py` under external `--repo-root`, externalized oversized
+  `setup_args` / `stimulus_frames` / `state_probe_config` payloads via
+  SHA-256-verified file transport, calibrated execute auto-batching from
+  measured calibration speed while honoring `program_trace_file`, preserved
+  worker chunks under `--keep-run-artifacts` while always cleaning transient
+  `.tmp` / `.dotnet_bundle` directories, and kept parallel corpus replay prefix
+  ownership deterministic when later final cuts finish first.
+- `run_concurrent_state_search()` now tracks each worker as it starts and
+  `RenodeStateSearchWorker.start()` closes log handles on exception, so a
+  partial multi-worker launch failure terminates all already-started workers
+  (including aborting a reused `audit_session` placed into `rs_worker` mode)
+  and leaks no open stdout/stderr log handles.
+- Concurrent state search (`workers > 1`) with `recovery_coverage` now
+  propagates the qualified `selected_mechanism` from worker 0's parity
+  preflight to every worker via an acknowledged `configure_coverage` IPC
+  command (and carries `coverage_mechanism` on `boot` requests), failing closed
+  with `WorkerInfrastructureError` if any worker refuses or fails to apply the
+  selected mechanism.
+- `_merge_read_set_segments()` in `scripts/run_runtime_fault_sweep.py` now
+  tracks cumulative `written_spans` from earlier boot cycles and subtracts them
+  (via `read_set_reuse.subtract_byte_spans()`) from each subsequent cycle's
+  `read_spans`, restoring `read_set_reuse` hits on multi-cycle recovery
+  campaigns where cycle 0 overwrites storage unread and later cycles read it
+  back while preserving soundness for untouched bytes first read on later
+  cycles.
+- `_structured_checks_hold_mid_slice()` in `scripts/run_runtime_fault_sweep.py`
+  now reads the single observations `dict` returned by
+  `evaluate_structured_success_checks()` / `evaluate_success_checks()` without
+  tuple-unpacking it (which previously raised `ValueError` caught as `False`),
+  allowing `fault_sweep.stimulus_early_stop: immediate` to halt the CPU
+  mid-slice when configured `memory_checks`, `config_checks`, or
+  `bootloader_integrity` hold and reporting the mid-slice virtual halt timestamp
+  in `stopped_at_emulated_s`.
+- `RecoveryStateExplorer._corpus_boot()` now strips internal
+  `_read_set_observation` payloads from corpus-replay result rows (and skips
+  recording read-set observations during corpus replay in both single-worker
+  and concurrent state search), preventing `TypeError: Object of type bytes is
+  not JSON serializable` in `write_audit_report()` under `workers > 1` with
+  `read_set_reuse: true` and eliminating leaked internal blobs under
+  `workers: 1`.
+- `fault_sweep.stimulus_early_stop` now evaluates configured `memory_checks`,
+  `config_checks`, `bootloader_integrity`, and markers before mid-slice halt in
+  `immediate` mode (and never halts mid-slice on fire-and-forget frame delivery
+  without a `response_predicate`), remains active during clean
+  `update_sequence` setup and follow-up cycles run under calibration, and stops
+  deferring early stop once the CPU enters a Cortex-M fault exception (`IPSR`
+  3–6) or lockup instead of looping until `max_step_limit`.
+- `state_search.snapshot_start` now proactively refuses `ArrayMemory` XIP
+  regions that break Renode `Save`/`Load`, tears down deserialized `Machine`
+  instances and recreates a clean cold-boot `Machine` from the `.repl` platform
+  (restoring volatile-region bindings, peripheral hooks, and observer targets)
+  whenever verification falls back to cold boots or runs a cold reference check
+  after loading a snapshot, runs ordinal-1 cold-boot verification on the
+  pristine `.repl` machine first, and re-attaches `ReadSetTracker` on freshly
+  loaded follow-up snapshot machines when combined with `read_set_reuse: true`.
+- Exported standalone reproducer bundles (`reproduce_recovery.py`) now honor
+  `success_criteria.allow_fault_after_success` across cycle 0 and follow-up
+  boot cycles using the same interrupt-begin and slice-poll fault-timing rules
+  as `scripts/run_runtime_fault_sweep.py` (`checks_held_before_fault`,
+  `uncorrectable_read_triggered_fault`), reproducing intentional post-success
+  fault exceptions as `success` while still classifying pre-success,
+  uncorrectable-read, lockup, or post-fault check-breaking exceptions as
+  `hard_fault`/`bus_fault`.
+- `reference_state_atomicity` now validates worker clean setup
+  `update_sequence.phase_records` (`control.baseline`, `control.clean_state`,
+  and `forbidden_reference_paths`) before returning early on non-`"success"`
+  final boot outcomes, so corrupted worker baselines fail closed even on
+  terminal-fault rows while still skipping post-fault boot-cycle comparisons.
+- `state_search.workers > 1` now runs true concurrent multi-worker search on
+  sharded state searches (`shard_count > 1`) via `ShardedRecoveryStateExplorer`
+  with shard-aware frontier prefetching (avoiding speculative boots of foreign
+  shards) and reuses the persistent emulator session across calibration, clean
+  control, and Worker 0 when `workers > 1` (preventing extra calibration and
+  control emulator startups).
+- `state_search.snapshot_start` now holds `stimulus` delivery across
+  `load_machine_snapshot()` and persistent-memory overlay, re-queues
+  fault-phase declarative stimulus frames, re-runs the active recovery
+  `setup_script` (re-attaching IronPython peripheral listeners and per-boot
+  host stimulus frames on the freshly deserialized `Machine`), and calls
+  `stimulus.after_machine_reset()` before starting execution; capture also
+  refuses snapshots if stimulus fired before the snapshot point or if snapshot
+  serialization fails.
+- `state_search.snapshot_start` now gates capture with the same multi-region,
+  OTP, secondary persistent peripheral (`OTPMemory`, secondary `NVMemory`,
+  `SPINORFlash`, `I2CEEPROM`, `CFIFlash`), multi-CPU, and non-CPU DMA bus
+  master safety checks as `read_set_reuse`, restores pending OTP snapshots
+  during overlay defense-in-depth, and records `verification_wall_s` in
+  `recovery_state_search.snapshot_start` (merged across workers and shards and
+  reconciled in `tardigrade perf analyze` under
+  `campaign_wall_time_breakdown.phases_s.snapshot_verification_s` and
+  `boot_time_breakdown.snapshot_overhead`).
+- `tardigrade perf analyze` now reports unit-consistent boot counts under
+  `audit.boots` instead of mixing control `boot_cycles` with state-search
+  `states_booted` or dropping sharded corpus-replay boots when
+  `replay_boots_counted_in_states_booted` is `false`: `outcome` and
+  `total_observed` (`boot_cycles` / `total_boot_cycles`, `unit: "boot_cycles"`)
+  count physical boot cycles across control, fault, exploration, and
+  corpus-replay rows, while `booted_states`, `total_booted_states`,
+  `state_search`, `state_search_cycles`, and `corpus_replay` expose state and
+  cycle counts separately and exclude reused rows.
+- `tardigrade perf check` fails closed on `pre_first_persistent_read` budgets
+  whenever `first_persistent_read.unobservable_states > 0` (or calibration
+  first-read observation is unobservable), and `summarize_boot_time_breakdowns`
+  emits `null` rather than `0.0` for `totals_s.pre_first_persistent_read_s`,
+  `shares.pre_first_persistent_read`, and
+  `percentiles_s.pre_first_persistent_read_s` when any booted state lacked
+  first-read observation.
 - Exported standalone reproducer bundles now record per-cycle
   `signals.uncorrectable_read` (`read_observed`, `word_addresses`, clearing the
   read log between boot cycles) and `signals.uncorrectable_words_at_fault` in
