@@ -496,6 +496,27 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **JUnit XSD conformance, pinned offline report schemas, SARIF `executionSuccessful`, and coverage-incomplete verdict option names:**
+  - Moved per-testcase metadata (`fault_at`, `fault_type`, `operation_kind`,
+    `fault_evidence`, `marginal_operations`, `fault_snapshot`) in
+    `scripts/report_junit.py` out of non-standard `<testcase>` attributes into
+    structured JSON in `<testcase><system-out>` so every generated JUnit XML
+    report validates against Jenkins `junit-10.xsd`.
+  - Pinned `schemas/junit-10.xsd` and `schemas/sarif-schema-2.1.0.json` in the
+    repository and wheel package data and updated `scripts/check_report_formats.py`
+    to validate offline (using `lxml`/`jsonschema` when installed or
+    `xmllint`/built-in XSD checks and `fastjsonschema` otherwise), accepting
+    `--junit` and `--sarif` independently or together.
+  - Updated `scripts/report_sarif.py` so `runs[0].invocations[0].executionSuccessful`
+    reflects campaign execution health (no runner/infrastructure errors,
+    missing results, or setup/control aborts) instead of turning `false` on
+    passing audits with non-fatal `security_aggregate.inconclusive_reasons`,
+    which are emitted as `level: "note"` `toolExecutionNotifications` and
+    mirrored in `runs[0].properties.inconclusive_reasons`.
+  - Fixed `STATE_SEARCH_STOPPED_REASON_OPTIONS` in `scripts/audit_report.py` so
+    `coverage_plateau` names `fault_sweep.phase2_fault.state_search.max_boots_without_new_coverage`
+    and removed nonexistent `max_cuts`, `max_depth`, and `max_total_boots`
+    mappings.
 - **Sharded corpus identity, undecodable delta handling, owner-scoped stimulus cancellation, `tardigrade check` corpus preflight, and ancestor cgroup memory limits:**
   - Excluded `corpus.output_path` from `_state_search_shard_inputs()` campaign
     digests alongside `corpus.path` and `base_profile` so shards written for

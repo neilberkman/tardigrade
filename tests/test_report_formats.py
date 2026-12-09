@@ -195,8 +195,8 @@ def test_marginal_operation_evidence_is_identical_in_all_report_formats(tmp_path
     report = run([row])
 
     suite = ET.fromstring(junit_report([report]))
-    encoded = suite.find(".//testcase").get("marginal_operations")
-    assert json.loads(encoded) == evidence
+    meta = json.loads(suite.find(".//testcase/system-out").text)
+    assert meta["marginal_operations"] == evidence
 
     sarif = sarif_report([report], ROOT)
     sarif_point = sarif["runs"][0]["results"][0]["properties"]["points"][0]

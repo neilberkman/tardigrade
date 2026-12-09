@@ -494,29 +494,35 @@ def test_mixed_sweep_same_index_keeps_evidence_apart_across_all_formats(tmp_path
         ("erase", 0),
     }
 
-    # 3. JUnit XML keeps w[0] and e[0] distinct on <testcase> attributes and suite properties.
+    # 3. JUnit XML keeps w[0] and e[0] distinct in XSD-valid <testcase><system-out> metadata and suite properties.
     junit_xml = junit_report([run])
     root = ET.fromstring(junit_xml)
     suite = root.find("testsuite")
     assert suite is not None
-    cases = {
-        (tc.attrib["operation_kind"], int(tc.attrib["fault_at"])): tc
-        for tc in suite.findall("testcase")
-        if "operation_kind" in tc.attrib and "fault_at" in tc.attrib
-    }
+    cases = {}
+    case_meta = {}
+    for tc in suite.findall("testcase"):
+        sys_out = tc.findtext("system-out")
+        if not sys_out:
+            continue
+        meta = json.loads(sys_out)
+        if "operation_kind" in meta and "fault_at" in meta:
+            key = (meta["operation_kind"], int(meta["fault_at"]))
+            cases[key] = tc
+            case_meta[key] = meta
     assert set(cases.keys()) == {("program", 0), ("erase", 0)}
     assert cases[("program", 0)].attrib["name"].endswith("w[0]")
-    assert cases[("program", 0)].attrib["fault_type"] == "w"
-    w_ev = json.loads(cases[("program", 0)].attrib["fault_evidence"])
+    assert case_meta[("program", 0)]["fault_type"] == "w"
+    w_ev = case_meta[("program", 0)]["fault_evidence"]
     assert w_ev["operation_kind"] == "program"
-    assert json.loads(cases[("program", 0)].attrib["fault_snapshot"])["sha256"] == "11" * 32
+    assert case_meta[("program", 0)]["fault_snapshot"]["sha256"] == "11" * 32
 
     assert cases[("erase", 0)].attrib["name"].endswith("e[0]")
-    assert cases[("erase", 0)].attrib["fault_type"] == "e"
-    e_ev = json.loads(cases[("erase", 0)].attrib["fault_evidence"])
+    assert case_meta[("erase", 0)]["fault_type"] == "e"
+    e_ev = case_meta[("erase", 0)]["fault_evidence"]
     assert e_ev["operation_kind"] == "erase"
     assert e_ev["erase_size"] == 1024
-    assert json.loads(cases[("erase", 0)].attrib["fault_snapshot"])["sha256"] == "22" * 32
+    assert case_meta[("erase", 0)]["fault_snapshot"]["sha256"] == "22" * 32
 
     # 4. HTML report renders both w[0] and e[0] with distinct evidence rows.
     html_text, _ = render_audit_card(Path("mixed_same_index.json"), payload)

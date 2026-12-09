@@ -4060,6 +4060,13 @@ def _coverage_gate_reason(sweep_summary: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+STATE_SEARCH_STOPPED_REASON_OPTIONS = {
+    "max_new_states": "fault_sweep.phase2_fault.state_search.max_new_states",
+    "max_wall_time_s": "fault_sweep.phase2_fault.state_search.max_wall_time_s",
+    "coverage_plateau": "fault_sweep.phase2_fault.state_search.max_boots_without_new_coverage",
+}
+
+
 def _campaign_integrity_gate_reason(
     sweep_summary: Dict[str, Any],
     *,
@@ -4186,15 +4193,7 @@ def _campaign_integrity_gate_reason(
             else ""
         )
         if stopped_reason and stopped_reason != "complete":
-            option_map = {
-                "max_new_states": "fault_sweep.phase2_fault.state_search.max_new_states",
-                "max_wall_time_s": "fault_sweep.phase2_fault.state_search.max_wall_time_s",
-                "max_cuts": "fault_sweep.phase2_fault.state_search.max_cuts (or --max-cuts)",
-                "max_depth": "fault_sweep.phase2_fault.state_search.max_cuts (or --max-cuts)",
-                "coverage_plateau": "fault_sweep.phase2_fault.state_search.stop_after_no_new_coverage_states",
-                "max_total_boots": "fault_sweep.phase2_fault.state_search.max_total_boots",
-            }
-            raise_opt = option_map.get(stopped_reason)
+            raise_opt = STATE_SEARCH_STOPPED_REASON_OPTIONS.get(stopped_reason)
             if raise_opt:
                 return (
                     "campaign result coverage is incomplete "

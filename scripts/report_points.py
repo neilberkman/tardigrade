@@ -315,7 +315,7 @@ class ReportRun:
             yield from self.saved_component_points(diagnostics=diagnostics)
         if not any(key in self.data for key in (*CAMPAIGNS, "combined_results")) and not self.components:
             verdict = str(self.data.get("verdict", ""))
-            if self.data.get("error") or verdict.startswith("INCONCLUSIVE"):
+            if self.data.get("error") or verdict.startswith(("INCONCLUSIVE", "ERROR")):
                 message = str(self.data.get("error") or verdict)
                 yield Point("infrastructure", "audit setup", {}, "error", message, [])
 

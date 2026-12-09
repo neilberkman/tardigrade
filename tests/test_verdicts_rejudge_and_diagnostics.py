@@ -167,8 +167,7 @@ def test_point_budget_timeout_verdict_names_point_budget_option() -> None:
     [
         ("max_new_states", "fault_sweep.phase2_fault.state_search.max_new_states"),
         ("max_wall_time_s", "fault_sweep.phase2_fault.state_search.max_wall_time_s"),
-        ("max_cuts", "fault_sweep.phase2_fault.state_search.max_cuts"),
-        ("coverage_plateau", "fault_sweep.phase2_fault.state_search.stop_after_no_new_coverage_states"),
+        ("coverage_plateau", "fault_sweep.phase2_fault.state_search.max_boots_without_new_coverage"),
     ],
 )
 def test_incomplete_state_search_verdict_names_stopped_reason_and_option(

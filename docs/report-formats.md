@@ -56,7 +56,7 @@ Each profile run has a suite. Each returned runtime record has a case, including
 
 A later timeout preserves a concrete finding from the initial boot. With no finding, an incomplete follow-up is skipped. A profile can expect findings and pass its regression assertion while its affected cases still show failures. The suite's `verdict` property and the audit exit status preserve the profile-level assertion, including coverage gates.
 
-Case `time` is wall time in seconds from the point's timing fields, rounded to milliseconds. Suite `time` uses the report's recorded campaign wall time, or sums the timed cases when suite wall time is absent. If a suite or case has no timing data in the report, its `time` attribute is omitted. A setup failure before any records are available produces an error case.
+Case `time` is wall time in seconds from the point's timing fields, rounded to milliseconds. Suite `time` uses the report's recorded campaign wall time, or sums the timed cases when suite wall time is absent. If a suite or case has no timing data in the report, its `time` attribute is omitted. A setup failure before any records are available produces an error case. Per-point metadata (`fault_at`, `fault_type`, `operation_kind`, `fault_evidence`, `marginal_operations`, `fault_snapshot`) is written as JSON in the testcase `<system-out>` element rather than non-standard `<testcase>` attributes so every JUnit report validates against Jenkins `junit-10.xsd`.
 
 ## SARIF 2.1.0
 
@@ -64,7 +64,7 @@ When first-cut state accounting is available, each SARIF run carries it in `prop
 
 When the audit discovered the update trigger for a profile with `update_trigger: auto`, each SARIF run carries the selected strategy, its trigger fields, image load addresses and any slot rewrite in `properties.update_trigger`. `tardigrade debug` and `tardigrade export-repro` read it to replay a point from the initial state that the sweep used.
 
-The driver registers each observed finding class once. A result groups affected points by class, check or outcome, component and source location. Named invariants and metadata fields retain their identity when they share a profile location. The writer uses the runtime's effective boot outcome and issue classification, including the exclusions for timed-out initial boots and dismissed findings. Inconclusive campaign diagnostics also appear in the invocation record.
+The driver registers each observed finding class once. A result groups affected points by class, check or outcome, component and source location. Named invariants and metadata fields retain their identity when they share a profile location. The writer uses the runtime's effective boot outcome and issue classification, including the exclusions for timed-out initial boots and dismissed findings. `invocations[0].executionSuccessful` reflects whether the campaign itself executed without runner/infrastructure errors, missing results, or setup/control aborts; non-fatal inconclusive coverage diagnostics (such as unassessed whole-device ownership or unavailable geometry preflight) appear in `toolExecutionNotifications` with `level: "note"` and in `runs[].properties.inconclusive_reasons` without marking execution failed.
 
 Each result lists its points and reproductions under `properties.points`. Use the original profile, firmware, calibration and seed. For a single point, the reproduction gives the existing Renode Robot point variables. For a pair or chain, replace the profile's `fault_sweep.phase2_fault` with the supplied block, and apply the indicated first-erase setting if present. For state search these selectors identify the operations in the evaluated path. The auxiliary staging, fuzz and authorization-review campaigns retain their own selectors. Pass a SARIF report (`--report results/audit.sarif --point ...`) or an individual `reproduction` block (`--reproduction '...' --profile ...`) to `tardigrade debug` (`scripts/debug_point.py`) to rebuild the persistent state and open the point in Renode's GDB server.
 
@@ -100,7 +100,7 @@ Use `steps.audit.outputs.junit-path` with your JUnit publisher and `steps.audit.
 
 ## Schema validation
 
-With `jsonschema` and `lxml` installed in the checking environment, run the following command. It fetches the published SARIF 2.1.0 JSON schema and the Jenkins xUnit plugin's JUnit XSD on demand.
+Run the following command to validate JUnit XML and SARIF 2.1.0 files offline against the pinned schemas in `schemas/junit-10.xsd` and `schemas/sarif-schema-2.1.0.json` (uses `lxml`/`jsonschema` when installed, or `xmllint`/`fastjsonschema` otherwise):
 
 ```sh
 python3 scripts/check_report_formats.py --sarif results/audit.sarif --junit results/audit.xml
