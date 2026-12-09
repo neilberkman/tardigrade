@@ -757,3 +757,100 @@ def test_cli_record_refuses_stale_or_missing_audit_report(tmp_path):
     assert fresh.returncode == 0, fresh.stderr
     saved = json.loads(measurement.read_text(encoding="utf-8"))
     assert saved["audit"]["profile"] == "perf_fixture"
+
+
+def test_pre_first_persistent_read_budget_with_tolerance_fails_on_regression(
+    tmp_path: Path,
+) -> None:
+    """Item 228 AT2: budget check enforces pre_first_persistent_read_s within tolerance."""
+    import performance_budget
+    from boot_time_breakdown import build_boot_time_breakdown
+
+    def _make_measurement(pre_read_values: list[float]) -> dict:
+        rows = []
+        for idx, pre_s in enumerate(pre_read_values):
+            cut_s = 1.0
+            bd = build_boot_time_breakdown(
+                measured_boot_wall_s=pre_s + cut_s + 0.05,
+                components={
+                    "emulator_start_and_load_s": 0.02,
+                    "pre_first_persistent_read_s": pre_s,
+                    "cut_boot_s": cut_s,
+                    "followup_boots_s": 0.0,
+                    "state_probe_s": 0.01,
+                    "harness_and_stimulus_waits_s": 0.02,
+                },
+                first_persistent_read={
+                    "observable": True,
+                    "observed": True,
+                    "status": "observed",
+                    "wall_s": pre_s,
+                },
+                details={"emulator_start_s": 0.0},
+            )
+            rows.append({
+                "point_id": f"w[{idx}]",
+                "fault_at": idx,
+                "fault_type": "w",
+                "fault_injected": True,
+                "boot_outcome": "success",
+                "boot_time_breakdown": bd,
+            })
+        report = {
+            "profile": {"name": "pre_read_budget_fixture", "evaluation_mode": "execute"},
+            "verdict": "PASS",
+            "summary": {
+                "runtime_sweep": {
+                    "calibration": {"total_writes": 10},
+                }
+            },
+            "runtime_sweep_results": rows,
+        }
+        return {
+            "schema_version": 1,
+            "process": None,
+            "audit": performance_budget.analyze_audit_report(report),
+        }
+
+    # Recorded baseline: 4 states x 1.0s = 4.0s total, p95 = 1.0s; allow 5% tolerance.
+    budget = {
+        "schema_version": 1,
+        "tolerance_pct": 5.0,
+        "max": {
+            "audit.boot_time_breakdown.totals_s.pre_first_persistent_read_s": 4.0,
+            "audit.boot_time_breakdown.percentiles_s.pre_first_persistent_read_s.p95": {
+                "value": 1.0,
+                "tolerance_pct": 5.0,
+            },
+        },
+    }
+
+    # Within +5% (4.16s total, 1.04s p95): passes.
+    within = _make_measurement([1.04, 1.04, 1.04, 1.04])
+    res_ok = performance_budget.check_budget(within, budget)
+    assert res_ok["passed"] is True
+    assert res_ok["checked"] == 2
+    assert res_ok["violations"] == []
+
+    # Exceeds +5% (+40% regression: 5.60s total, 1.40s p95): fails with both violations.
+    regressed = _make_measurement([1.40, 1.40, 1.40, 1.40])
+    res_fail = performance_budget.check_budget(regressed, budget)
+    assert res_fail["passed"] is False
+    assert len(res_fail["violations"]) == 2
+    by_metric = {v["metric"]: v for v in res_fail["violations"]}
+    tot_v = by_metric["audit.boot_time_breakdown.totals_s.pre_first_persistent_read_s"]
+    assert tot_v["reason"] == "budget exceeded"
+    assert tot_v["expected"] == 4.0
+    assert tot_v["tolerance_pct"] == 5.0
+    assert tot_v["effective_limit"] == pytest.approx(4.2)
+    assert tot_v["actual"] == pytest.approx(5.6)
+
+    # CLI exits non-zero on regression and 0 within tolerance.
+    m_ok_path = tmp_path / "m_ok.json"
+    m_fail_path = tmp_path / "m_fail.json"
+    b_path = tmp_path / "budget.json"
+    m_ok_path.write_text(json.dumps(within), encoding="utf-8")
+    m_fail_path.write_text(json.dumps(regressed), encoding="utf-8")
+    b_path.write_text(json.dumps(budget), encoding="utf-8")
+    assert performance_budget.main(["check", "--measurement", str(m_ok_path), "--budget", str(b_path)]) == 0
+    assert performance_budget.main(["check", "--measurement", str(m_fail_path), "--budget", str(b_path)]) == 1

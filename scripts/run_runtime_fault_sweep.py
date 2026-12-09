@@ -37441,6 +37441,8 @@ def _execute_main_dispatch():
                 except Exception:
                     pass
 
+        _last_rf_sidecar_state = [None]
+
         def _current_read_fault_summary_payload():
             # `requested` must reflect whether the sweep plan actually asked for
             # read faults, NOT whether read_fault_regions happened to be configured.
@@ -37459,6 +37461,20 @@ def _execute_main_dispatch():
                 'stats': read_fault_stats.as_dict(),
                 'requested': bool(_rf_req),
             }
+
+        def _rf_sidecar_needs_write(payload):
+            if not isinstance(payload, dict):
+                return False
+            stats = payload.get('stats') if isinstance(payload.get('stats'), dict) else {}
+            has_activity = bool(payload.get('requested')) or any(
+                bool(v) for v in stats.values()
+            )
+            if not has_activity:
+                return False
+            if _last_rf_sidecar_state[0] == payload:
+                return False
+            _last_rf_sidecar_state[0] = payload
+            return True
 
         # Select run function: trace replay eliminates Phase 1 emulation.
         import os as _os
@@ -37522,7 +37538,8 @@ def _execute_main_dispatch():
                                 read_fault_summary=_rf_ck_payload,
                             )
                             try:
-                                _write_read_fault_sidecar(result_file, _rf_ck_payload)
+                                if _rf_sidecar_needs_write(_rf_ck_payload):
+                                    _write_read_fault_sidecar(result_file, _rf_ck_payload)
                             except Exception:
                                 pass
                     continue
@@ -37544,7 +37561,8 @@ def _execute_main_dispatch():
                         read_fault_summary=_rf_ck_payload,
                     )
                     try:
-                        _write_read_fault_sidecar(result_file, _rf_ck_payload)
+                        if _rf_sidecar_needs_write(_rf_ck_payload):
+                            _write_read_fault_sidecar(result_file, _rf_ck_payload)
                     except Exception:
                         pass
             finally:

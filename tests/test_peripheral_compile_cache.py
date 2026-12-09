@@ -490,3 +490,26 @@ def test_renode_live_extra_peripheral_edit_invalidates_and_recompiles(
     assert "[tardigrade-peripherals] compiled:" in out2
     assert "[tardigrade-peripherals] cache hit:" not in out2
     assert "0x55667788" in out2
+
+
+def test_disable_peripheral_batch_compile_env_omits_peripheral_sources(tmp_path: Path) -> None:
+    """Item 228: TARDIGRADE_DISABLE_PERIPHERAL_BATCH_COMPILE=1 opts out to per-file include."""
+    import renode_runner
+
+    repl = REPO_ROOT / "platforms/cortex_m4_flash_fast.repl"
+    base_vars = [f"PLATFORM_REPL:{repl}"]
+
+    default_vars = renode_runner.attach_peripheral_compile_vars(
+        base_vars, profile=None, repo_root=REPO_ROOT, work_dir=tmp_path, env={}
+    )
+    assert any(v.startswith("PERIPHERAL_SOURCES:") for v in default_vars)
+
+    opt_out_vars = renode_runner.attach_peripheral_compile_vars(
+        base_vars,
+        profile=None,
+        repo_root=REPO_ROOT,
+        work_dir=tmp_path,
+        env={"TARDIGRADE_DISABLE_PERIPHERAL_BATCH_COMPILE": "1"},
+    )
+    assert opt_out_vars == base_vars
+    assert not any(v.startswith("PERIPHERAL_SOURCES:") for v in opt_out_vars)

@@ -860,15 +860,27 @@ def _pre_first_read_unobservable(measurement: Mapping[str, Any], dotted: str) ->
     return isinstance(unobs, int) and not isinstance(unobs, bool) and unobs > 0
 
 
+def _parse_tolerance_pct(value: Any, label: str) -> float:
+    parsed = _finite_number(value, label)
+    if parsed < 0.0:
+        raise PerformanceError("{} must be a non-negative number".format(label))
+    return parsed
+
+
 def check_budget(measurement: Mapping[str, Any], budget: Mapping[str, Any]) -> Dict[str, Any]:
     if measurement.get("schema_version") != SCHEMA_VERSION:
         raise PerformanceError("performance measurement schema_version must be 1")
     if budget.get("schema_version") != SCHEMA_VERSION:
         raise PerformanceError("performance budget schema_version must be 1")
-    unknown = set(budget) - {"schema_version", "equals", "min", "max"}
+    unknown = set(budget) - {"schema_version", "equals", "min", "max", "tolerance_pct"}
     if unknown:
         raise PerformanceError(
             "performance budget has unknown keys: {}".format(", ".join(sorted(unknown)))
+        )
+    default_tolerance_pct: Optional[float] = None
+    if "tolerance_pct" in budget and budget["tolerance_pct"] is not None:
+        default_tolerance_pct = _parse_tolerance_pct(
+            budget["tolerance_pct"], "budget tolerance_pct"
         )
 
     violations = []
@@ -921,18 +933,55 @@ def check_budget(measurement: Mapping[str, Any], budget: Mapping[str, Any]) -> D
                     passed = False
                 else:
                     passed = actual == expected
+                if not passed:
+                    violations.append({
+                        "metric": dotted,
+                        "operator": operator,
+                        "expected": expected,
+                        "actual": actual,
+                        "reason": "budget mismatch",
+                    })
             else:
-                expected_number = _finite_number(expected, "budget {} {}".format(operator, dotted))
+                metric_tol_pct = default_tolerance_pct
+                raw_expected = expected
+                if isinstance(expected, dict):
+                    unknown_entry = set(expected) - {"value", "tolerance_pct"}
+                    if unknown_entry or "value" not in expected:
+                        raise PerformanceError(
+                            "budget {} {} object must specify 'value' and optional 'tolerance_pct'".format(
+                                operator, dotted
+                            )
+                        )
+                    raw_expected = expected["value"]
+                    if "tolerance_pct" in expected and expected["tolerance_pct"] is not None:
+                        metric_tol_pct = _parse_tolerance_pct(
+                            expected["tolerance_pct"],
+                            "budget {} {}.tolerance_pct".format(operator, dotted),
+                        )
+                expected_number = _finite_number(raw_expected, "budget {} {}".format(operator, dotted))
                 actual_number = _finite_number(actual, "measurement {}".format(dotted))
-                passed = actual_number >= expected_number if operator == "min" else actual_number <= expected_number
-            if not passed:
-                violations.append({
-                    "metric": dotted,
-                    "operator": operator,
-                    "expected": expected,
-                    "actual": actual,
-                    "reason": "budget exceeded" if operator == "max" else "budget mismatch",
-                })
+                if metric_tol_pct is not None:
+                    if operator == "max":
+                        effective_limit = expected_number * (1.0 + metric_tol_pct / 100.0)
+                        passed = actual_number <= effective_limit
+                    else:
+                        effective_limit = expected_number * (1.0 - metric_tol_pct / 100.0)
+                        passed = actual_number >= effective_limit
+                else:
+                    effective_limit = expected_number
+                    passed = actual_number >= expected_number if operator == "min" else actual_number <= expected_number
+                if not passed:
+                    violation: Dict[str, Any] = {
+                        "metric": dotted,
+                        "operator": operator,
+                        "expected": expected_number,
+                        "actual": actual,
+                        "reason": "budget exceeded" if operator == "max" else "budget mismatch",
+                    }
+                    if metric_tol_pct is not None:
+                        violation["tolerance_pct"] = metric_tol_pct
+                        violation["effective_limit"] = effective_limit
+                    violations.append(violation)
             checked += 1
     return {"passed": not violations, "checked": checked, "violations": violations}
 

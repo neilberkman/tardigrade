@@ -114,7 +114,13 @@ tardigrade perf analyze \
 ## Protect coverage while checking resources
 
 Budgets have no defaults. A checked metric must be named explicitly under
-`equals`, `min`, or `max`:
+`equals`, `min`, or `max`. Numeric `min`/`max` entries also accept an optional
+top-level `tolerance_pct` (or a per-metric `{"value": <number>,
+"tolerance_pct": <pct>}` object) to allow a bounded percentage margin around a
+recorded baseline (for example, gating
+`audit.boot_time_breakdown.totals_s.pre_first_persistent_read_s` or
+`audit.boot_time_breakdown.percentiles_s.pre_first_persistent_read_s.p95`
+within 5% of a recorded baseline):
 
 ```json
 {
