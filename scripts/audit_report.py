@@ -4411,22 +4411,33 @@ def compute_verdict(
         and control_outcome == expected_control_outcome
         and control_exhibits_finding(control_summary, expected_control_outcome)
     )
-    found_issues = int(
-        sweep_summary.get("issue_points", sweep_summary["bricks"])
-    ) > 0
-    if multi_fault_summary is not None:
-        found_issues = found_issues or (
-            int(
-                multi_fault_summary.get(
-                    "issue_points", multi_fault_summary["bricks"]
-                )
+    sweep_issues = int(
+        sweep_summary.get("issue_points", sweep_summary.get("bricks", 0)) or 0
+    )
+    sweep_bricks = int(sweep_summary.get("bricks", 0) or 0)
+    mf_issues = (
+        int(
+            multi_fault_summary.get(
+                "issue_points", multi_fault_summary.get("bricks", 0)
             )
-            > 0
+            or 0
         )
-    if partial_staging_summary is not None:
-        found_issues = found_issues or (
-            int(partial_staging_summary.get("issue_count", 0)) > 0
-        )
+        if multi_fault_summary is not None
+        else 0
+    )
+    mf_bricks = (
+        int(multi_fault_summary.get("bricks", 0) or 0)
+        if multi_fault_summary is not None
+        else 0
+    )
+    ps_issues = (
+        int(partial_staging_summary.get("issue_count", 0) or 0)
+        if partial_staging_summary is not None
+        else 0
+    )
+    total_issues = sweep_issues + mf_issues + ps_issues
+    total_bricks = sweep_bricks + mf_bricks
+    found_issues = total_issues > 0
     control_issue_count = int(
         control_summary.get("issue_count", 0)
     )
@@ -4558,25 +4569,6 @@ def compute_verdict(
         and not profile_expect.should_find_issues
         and found_issues
     ):
-        sweep_issues = int(
-            sweep_summary.get("issue_points", sweep_summary.get("bricks", 0)) or 0
-        )
-        mf_issues = (
-            int(
-                multi_fault_summary.get(
-                    "issue_points", multi_fault_summary.get("bricks", 0)
-                )
-                or 0
-            )
-            if multi_fault_summary
-            else 0
-        )
-        ps_issues = (
-            int(partial_staging_summary.get("issue_count", 0) or 0)
-            if partial_staging_summary
-            else 0
-        )
-        total_issues = sweep_issues + mf_issues + ps_issues
         non_instruction_issues = max(0, int(total_issues) - int(security_bypass_points))
         if security_bypass_points > 0 and non_instruction_issues == 0:
             verdict = "FAIL \u2014 found {} security bypass points".format(
@@ -4673,14 +4665,28 @@ def compute_verdict(
         verdict = (
             "FAIL \u2014 found {} issue points ({})"
         ).format(total_issues, ", ".join(parts_fmt))
-    elif resilient_rollbacks > 0:
+    elif found_issues:
+        if is_exploratory_expectation(profile_expect):
+            verdict = "PASS \u2014 exploratory: {} issue points ({} bricks)".format(
+                total_issues, total_bricks
+            )
+        elif total_bricks > 0:
+            verdict = "PASS \u2014 found {} issue points ({} bricks, expected)".format(
+                total_issues, total_bricks
+            )
+        else:
+            verdict = "PASS \u2014 found {} issue points (expected)".format(
+                total_issues
+            )
+    elif not found_issues and resilient_rollbacks > 0:
         # All fault points recovered or rolled back correctly — no real issues.
         parts = ["0 bricks", "{} resilient rollbacks".format(resilient_rollbacks)]
         if invariant_observations > 0:
             parts.append("{} invariant observations".format(invariant_observations))
         verdict = "PASS \u2014 " + ", ".join(parts)
     elif (
-        instruction_skip_points > 0
+        not found_issues
+        and instruction_skip_points > 0
         and security_bypass_points == 0
         and (dos_crash_points > 0 or dos_recovery_points > 0)
     ):
