@@ -13,6 +13,14 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- Per-boot emulation rate and wall-to-emulated ratio fields
+  (`executed_instructions`, `emulated_s`, `emulation_host_s`,
+  `instructions_per_host_s`, and `host_to_emulated_ratio`) on
+  `boot_time_breakdown` (and follow-up cycle breakdowns), plus campaign
+  percentiles under `boot_time_breakdown.emulation_rate` and
+  `boot_time_breakdown.followup_boot_cycles.emulation_rate`, along with
+  guidance in `docs/performance-tuning.md` on diagnosing host-paced vs
+  compute-bound boots for `emulation.advance_immediately`.
 - `scripts/check_ci_shard_balance.py` (`check`, `refresh-pytest`,
   `refresh-self-test`, `plan-self-test`) and `--shard` / `--timings-output`
   on `scripts/check_examples_to_study.py` to shard "Examples to study" and

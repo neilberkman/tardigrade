@@ -935,6 +935,24 @@ def test_e2e_item370_idle_is_fast_opt_out_and_measured_saving(tmp_path: Path) ->
         f"expected measured_boot_wall_s to fall by >=1/3: fast={fast_measured}s vs slow={slow_measured}s"
     )
 
+    # Item 400: per-boot and campaign emulation rate telemetry reflects idle vs paced boots.
+    fast_bd = ctrl_fast["boot_time_breakdown"]
+    slow_bd = ctrl_slow["boot_time_breakdown"]
+    assert fast_bd["host_to_emulated_ratio"] is not None
+    assert fast_bd["host_to_emulated_ratio"] < 0.2, (
+        f"expected idle boot host_to_emulated_ratio < 0.2 with immediate advance, got {fast_bd}"
+    )
+    assert slow_bd["host_to_emulated_ratio"] is not None
+    assert slow_bd["host_to_emulated_ratio"] >= 0.9, (
+        f"expected paced boot host_to_emulated_ratio >= 0.9 with advance_immediately=false, got {slow_bd}"
+    )
+    assert fast_bd["instructions_per_host_s"] is not None and fast_bd["instructions_per_host_s"] >= 0.0
+    fast_agg = rep_fast["summary"]["runtime_sweep"]["boot_time_breakdown"]
+    assert fast_agg["emulation_rate"]["booted_states_with_rate"] == fast_agg["booted_states"]
+    assert fast_agg["emulation_rate"]["booted_states_with_ratio"] == fast_agg["booted_states"]
+    assert fast_agg["emulation_rate"]["host_to_emulated_ratio"]["count"] == fast_agg["booted_states"]
+    assert fast_agg["emulation_rate"]["instructions_per_host_s"]["count"] == fast_agg["booted_states"]
+
 
 @pytest.mark.skipif(
     not _renode_e2e_available(),

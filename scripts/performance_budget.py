@@ -324,6 +324,15 @@ def _validate_boot_time_breakdown_entry(breakdown: Mapping[str, Any], context: s
     for key in BOOT_TIME_COMPONENT_KEYS:
         if key in components:
             _finite_number(components.get(key), "{}.components.{}".format(context, key))
+    for field in (
+        "executed_instructions",
+        "emulated_s",
+        "emulation_host_s",
+        "instructions_per_host_s",
+        "host_to_emulated_ratio",
+    ):
+        if field in breakdown and breakdown.get(field) is not None:
+            _finite_number(breakdown.get(field), "{}.{}".format(context, field))
     followup = breakdown.get("followup_boots")
     if followup is not None:
         if not isinstance(followup, list):

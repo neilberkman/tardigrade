@@ -78,7 +78,12 @@ every second, `audit.boot_time_breakdown` also reports:
 - `steady_state`: `totals_s`, `shares`, and `percentiles_s` computed after
   subtracting `details.emulator_start_s` from each row's `measured_boot_wall_s`
   and `emulator_start_and_load_s`, so per-boot `p95`/`max` budgets stay
-  independent of campaign size and cold-start overhead.
+  independent of campaign size and cold-start overhead;
+- `emulation_rate`: campaign percentiles for per-boot `instructions_per_host_s`
+  and `host_to_emulated_ratio` (alongside `booted_states_with_rate`,
+  `booted_states_with_ratio`, `total_executed_instructions`,
+  `total_emulated_s`, and `total_emulation_host_s`), letting you distinguish
+  host-paced idle boots from compute-bound boots directly from reports.
 
 `tardigrade perf analyze` also emits `audit.campaign_wall_time_breakdown`,
 which reconciles campaign-level wall time across non-row and row phases:
