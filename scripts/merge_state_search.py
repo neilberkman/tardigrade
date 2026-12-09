@@ -1342,7 +1342,7 @@ def merge_reports(reports):
         if sweep.get("expected_points_error"):
             verdict += " (chain corpus: {})".format(corpus_error)
         else:
-            verdict = "FAIL -- chain corpus " + corpus_error
+            verdict = "FAIL \u2014 chain corpus " + corpus_error
     if context.get("require_complete_state_search") is True:
         verdict = apply_complete_state_search_policy(
             verdict,

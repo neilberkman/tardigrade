@@ -1915,8 +1915,11 @@ def describe_zero_op_calibration(
             "not a stateless/XIP updater."
         ).format(details)
     return (
-        "WARNING: Calibration found 0 NVM operations — bootloader is stateless "
-        "(e.g., XIP bootloader). No fault points to test."
+        "WARNING: Calibration found 0 NVM operations — no flash writes or erases "
+        "were recorded by the configured flash_backend. Common causes: "
+        "flash_backend does not record this bootloader's writes, no update was "
+        "triggered (missing/misplaced staging image or update_trigger), or "
+        "bootloader.entry is wrong. No fault points to test."
     )
 
 

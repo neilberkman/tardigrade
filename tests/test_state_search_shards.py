@@ -1265,7 +1265,7 @@ def test_shard_replay_fails_policy_locally_and_once_after_merge(tmp_path):
     output = tmp_path / "merged.json"
     assert main(["merge-state-search", "--output", str(output), *paths]) == 1
     merged = json.loads(output.read_text())
-    assert merged["verdict"].startswith("FAIL -- chain corpus fails again after passing")
+    assert merged["verdict"].startswith("FAIL — chain corpus fails again after passing")
     assert merged["summary"]["chain_corpus"]["summary"]["classifications"] == {
         "fails_again_after_passing": 1,
     }
@@ -1288,7 +1288,7 @@ def test_selected_replay_shard_enforces_policy_and_keeps_one_combined_delta(tmp_
 
     merged = merge_reports(reports)
     corpus = merged["summary"]["chain_corpus"]
-    assert merged["verdict"].startswith("FAIL -- chain corpus fails again after passing")
+    assert merged["verdict"].startswith("FAIL — chain corpus fails again after passing")
     assert corpus["summary"]["classifications"] == {"fails_again_after_passing": 1}
     assert len(corpus["summary"]["entries"]) == 1
 
@@ -1332,7 +1332,7 @@ def test_merged_shards_enforce_replay_record_policies(
 
     merged = merge_reports(reports)
 
-    assert merged["verdict"].startswith("FAIL -- chain corpus")
+    assert merged["verdict"].startswith("FAIL — chain corpus")
     assert expected in merged["verdict"]
     assert record["entry_id"] in merged["verdict"]
 
@@ -1354,7 +1354,7 @@ def test_all_replay_shards_enforce_approximate_policy_from_every_shard(tmp_path)
 
     merged = merge_reports(reports)
 
-    assert merged["verdict"].startswith("FAIL -- chain corpus")
+    assert merged["verdict"].startswith("FAIL — chain corpus")
     assert "shard 1" in merged["verdict"]
     assert "approximate resolution" in merged["verdict"]
 

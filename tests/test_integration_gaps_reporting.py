@@ -40,7 +40,7 @@ def test_unclassified_policy_never_weakens_a_verdict() -> None:
     )
     assert apply_unclassified_finding_policy("PASS", 0) == "PASS"
     assert apply_unclassified_finding_policy("PASS", 2) == (
-        "FAIL -- 2 unclassified finding state(s)"
+        "FAIL — 2 unclassified finding state(s)"
     )
 
 

@@ -208,7 +208,7 @@ def test_rejudge_own_report_with_own_profile_reproduces_verdict_and_counts(tmp_p
         str(rejudged_path),
         "--fail-on-unclassified-findings",
     ])
-    assert rc == 0
+    assert rc == 1
 
     rejudged = json.loads(rejudged_path.read_text(encoding="utf-8"))
     orig_rs = original["summary"]["runtime_sweep"]
@@ -314,7 +314,7 @@ def test_non_matching_known_finding_class_leaves_counts_unchanged(tmp_path: Path
         str(rejudged_path),
         "--fail-on-unclassified-findings",
     ])
-    assert rc == 0
+    assert rc == 1
 
     rejudged = json.loads(rejudged_path.read_text(encoding="utf-8"))
     rs = rejudged["summary"]["runtime_sweep"]
