@@ -152,6 +152,13 @@ class OTPFaultPointGenerationTest(unittest.TestCase):
                     - otp_read_disturb
                     - otp_overblow
             """))
+            path.write_text(
+                path.read_text(encoding="utf-8").replace(
+                    "platforms/cortex_m4_flash_fast.repl",
+                    "platforms/cortex_m0_otp.repl",
+                ),
+                encoding="utf-8",
+            )
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 profile = load_profile(path)

@@ -830,7 +830,7 @@ def test_zero_point_check_rejects_alternate_profile_keys(tmp_path, key):
     )
 
     for strict in (False, True):
-        with pytest.raises(ProfileError, match=rf"^fault_sweep: unknown field\(s\): {key}$"):
+        with pytest.raises(ProfileError, match=rf"^fault_sweep: unknown field\(s\): {key}(?:;|$)"):
             load_profile(profile, strict=strict)
 
 

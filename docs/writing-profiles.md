@@ -1192,13 +1192,30 @@ fault_sweep:
 learned from calibration. It prevents a fixed-write campaign from silently
 planning zero OTP points.
 
-### Strict profile validation
+### Unknown keys and strict profile validation
+
+Profile loading rejects unknown keys by default and suggests the closest known
+key when a field is misspelled (for example,
+`profile: unknown field(s): sucess_criteria; did you mean 'success_criteria'?`).
+Pass `--allow-unknown-keys` to `audit_bootloader.py` / `tardigrade audit` to
+allow unknown fields during local migration (ignored when `--strict-profile` or
+`strict_validation: true` is active).
+
+Before starting Renode, `audit_bootloader.py` also validates that declared
+input files (`platform`, `bootloader.elf`, `images.*`, `setup_script`, etc.)
+exist (listing every candidate path checked), that `flash_backend` names a
+supported fault-injection peripheral on the platform `.repl`, that declared
+slots lie within the platform's memory regions, that `success_criteria` slot
+names exist in `memory.slots`, and that configured `fault_types` have the
+required platform peripherals (`OTPMemory`, `I2CFaultProxy`,
+`GenericNvmController`, or an erase-capable flash backend).
 
 Use `audit_bootloader.py --strict-profile` or set `strict_validation: true` in
-the YAML for CI-facing profiles. Strict validation rejects unknown core fields,
-requires at least one observable success criterion, and requires platform,
-firmware, image, setup, probe, provider, hook, component, and phase asset paths
-to be relative and remain beneath the selected repository root.
+the YAML for CI-facing profiles. In addition to rejecting unknown fields,
+strict validation requires at least one observable success criterion and
+requires platform, firmware, image, setup, probe, provider, hook, component,
+and phase asset paths to be relative and remain beneath the selected repository
+root.
 
 For `base_profile`, strict validation rejects empty or absolute paths and checks that the resolved target stays within the active directory boundary. `load_profile` accepts an optional `strict_root` boundary and defaults to the directory containing the child profile when `strict_root` is `None`. Relative `base_profile` paths may use `..` segments when the resolved target remains inside that boundary. `audit_bootloader.py` passes `--repo-root` as `strict_root` only when `--repo-root` is given on the command line, which allows a profile in a subdirectory to inherit from a base profile higher in the same repository tree.
 

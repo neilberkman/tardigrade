@@ -4201,6 +4201,20 @@ def compute_verdict(
         rf_warning = (sweep_summary.get("read_fault") or {}).get("warning")
         if rf_warning:
             out += " (WARNING: {})".format(rf_warning)
+        dropped_ft = sweep_summary.get("dropped_fault_types") or []
+        if dropped_ft:
+            dropped_desc = ", ".join(
+                "{} (missing {})".format(
+                    item.get("fault_type", "unknown"),
+                    item.get("missing_peripheral", "required peripheral"),
+                )
+                if isinstance(item, dict)
+                else str(item)
+                for item in dropped_ft
+            )
+            out += " (WARNING: dropped unsupported fault type(s): {})".format(
+                dropped_desc
+            )
         return out
 
     verdict = "PASS"

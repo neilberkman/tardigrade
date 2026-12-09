@@ -19,6 +19,7 @@ Usage as CLI (for debugging)::
 from __future__ import annotations
 
 import base64
+import difflib
 import fnmatch
 import hashlib
 import json
@@ -44,6 +45,13 @@ from fault_types import (
 from thumb_instructions import enumerate_instruction_skip_addresses, make_elf_halfword_reader
 from boot_outcomes import DEVICE_BOOT_OUTCOMES
 from layout_validation import LayoutValidationError, validate_ownership_plan
+from platform_repl import (
+    ParsedPlatformRepl,
+    SUPPORTED_FLASH_BACKEND_TYPES,
+    backend_supports_erase,
+    extra_fault_backend_types,
+    parse_platform_repl,
+)
 from verdicts import EXPECTATION_MODES, expectation_mode
 from update_protocol_analyzer import (
     UpdateProtocolError,
@@ -5249,6 +5257,7 @@ class ProfileConfig:
                 )
             )
         self.ownership_manifest_complete = ownership_manifest_complete
+        self.dropped_fault_types: List[Dict[str, str]] = []
         if self.multi_component is None:
             _validate_mram_torn_word_backend(
                 self.fault_sweep,
@@ -7820,6 +7829,73 @@ def _validate_approved_image_running_slot(
         )
 
 
+def _format_unknown_slot_error(
+    field_ctx: str,
+    slot_name: str,
+    slots: Dict[str, SlotConfig],
+) -> str:
+    available = sorted(slots)
+    matches = difflib.get_close_matches(slot_name, available, n=1, cutoff=0.6)
+    hint = "; did you mean '{}'?".format(matches[0]) if matches else ""
+    return (
+        "{}={!r} is not a declared slot in memory.slots (declared: {}){}".format(
+            field_ctx,
+            slot_name,
+            ", ".join(available) if available else "none",
+            hint,
+        )
+    )
+
+
+def _validate_success_criteria_slot_names(
+    criteria: SuccessCriteria,
+    slots: Dict[str, SlotConfig],
+    context: str,
+    overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> None:
+    """Validate that every slot name referenced in success criteria exists in memory.slots."""
+    for field_name, allow_any in (
+        ("vtor_in_slot", True),
+        ("pc_in_slot", True),
+        ("image_hash_slot", True),
+    ):
+        slot_name = getattr(criteria, field_name, None)
+        if not slot_name:
+            continue
+        if allow_any and slot_name == "any":
+            continue
+        if slot_name not in slots:
+            raise ProfileError(
+                _format_unknown_slot_error(
+                    "{}.{}".format(context, field_name),
+                    str(slot_name),
+                    slots,
+                )
+            )
+    if overrides:
+        for fault_type, override in overrides.items():
+            if not isinstance(override, dict):
+                continue
+            ov_ctx = "success_criteria_overrides.{}".format(fault_type)
+            for field_name, allow_any in (
+                ("vtor_in_slot", True),
+                ("image_hash_slot", True),
+            ):
+                slot_name = override.get(field_name)
+                if not slot_name:
+                    continue
+                if allow_any and slot_name == "any":
+                    continue
+                if not isinstance(slot_name, str) or slot_name not in slots:
+                    raise ProfileError(
+                        _format_unknown_slot_error(
+                            "{}.{}".format(ov_ctx, field_name),
+                            str(slot_name),
+                            slots,
+                        )
+                    )
+
+
 def _validate_image_scoped_checks(
     criteria: SuccessCriteria,
     slots: Dict[str, SlotConfig],
@@ -8038,6 +8114,8 @@ def _warn_fault_backend_compat(
     flash_backend: Optional[str],
     nvm_controller: Optional[str] = None,
     otp_peripheral: Optional[str] = None,
+    *,
+    repl_checked: bool = False,
 ) -> None:
     """Emit warnings when fault_types are likely incompatible with the backend.
 
@@ -8095,9 +8173,10 @@ def _warn_fault_backend_compat(
             )
 
     # interrupted_erase / multi_sector_atomicity: warn on MRAM platforms unless
-    # include_erase_fault_points explicitly opts into cutting NVM erase operations.
+    # include_erase_fault_points explicitly opts into cutting NVM erase operations
+    # (or the .repl compatibility checker already handled it).
     erase_types = {"interrupted_erase", "multi_sector_atomicity"}
-    if (all_types & erase_types) and not (
+    if not repl_checked and (all_types & erase_types) and not (
         getattr(fs, "include_erase_fault_points", False)
         and getattr(fs, "include_erase_fault_points_explicit", True)
     ):
@@ -8132,7 +8211,7 @@ def _warn_fault_backend_compat(
         non_hook_types.update(fs.phase2_fault.fault_types)
     if fs.metadata_fault:
         non_hook_types.update(fs.metadata_fault.fault_types)
-    if "command_drop" in non_hook_types:
+    if not repl_checked and "command_drop" in non_hook_types:
         looks_gfc = (
             nvm_controller is not None
             or "gfc" in platform_lower or "gfc" in backend_lower
@@ -8191,7 +8270,7 @@ def _warn_fault_backend_compat(
 
     # OTP fault types require an OTPMemory peripheral on the platform.
     otp_types = {"otp_partial_program", "otp_stuck_bit", "otp_read_disturb", "otp_overblow", "otp_blow_nop"}
-    if all_types & otp_types:
+    if not repl_checked and (all_types & otp_types):
         has_otp = (
             otp_peripheral is not None
             or "otp" in platform_lower
@@ -8208,6 +8287,417 @@ def _warn_fault_backend_compat(
                     flash_backend or "(not set)",
                 )
             )
+
+
+def _fault_type_missing_peripheral(
+    fault_type: str,
+    parsed: ParsedPlatformRepl,
+    *,
+    platform: str,
+    flash_backend: Optional[str],
+    nvm_controller: Optional[str],
+    otp_peripheral: Optional[str],
+    fs: FaultSweepConfig,
+) -> Optional[str]:
+    """Return the missing peripheral/capability description if ``fault_type`` cannot run on ``parsed``."""
+    if fault_type in OTP_FAULT_TYPE_CODES:
+        if otp_peripheral:
+            otp_name = otp_peripheral.strip()
+            if otp_name.startswith("sysbus."):
+                otp_name = otp_name[len("sysbus."):]
+            p = parsed.peripherals.get(otp_name)
+            if p is not None and p.short_type == "OTPMemory":
+                return None
+        if parsed.has_peripheral_type({"OTPMemory"}):
+            return None
+        return "OTPMemory peripheral"
+
+    if fault_type in I2C_FAULT_TYPE_CODES:
+        if parsed.has_peripheral_type({"I2CFaultProxy"}):
+            return None
+        return "I2CFaultProxy peripheral"
+
+    if fault_type == "command_drop":
+        if nvm_controller:
+            ctrl_name = nvm_controller.strip()
+            if ctrl_name.startswith("sysbus."):
+                ctrl_name = ctrl_name[len("sysbus."):]
+            p = parsed.peripherals.get(ctrl_name)
+            if p is not None and p.short_type == "GenericNvmController":
+                return None
+        if parsed.has_peripheral_type({"GenericNvmController"}):
+            return None
+        return "GenericNvmController peripheral"
+
+    if fault_type in {"interrupted_erase", "multi_sector_atomicity"}:
+        if (
+            getattr(fs, "include_erase_fault_points", False)
+            and getattr(fs, "include_erase_fault_points_explicit", False)
+        ):
+            return None
+        if backend_supports_erase(parsed, flash_backend, platform):
+            return None
+        return "erase-capable flash backend (platform uses an erase-less MRAM backend)"
+
+    return None
+
+
+def check_fault_platform_compatibility(
+    fs: FaultSweepConfig,
+    parsed: ParsedPlatformRepl,
+    *,
+    platform: str,
+    flash_backend: Optional[str] = None,
+    nvm_controller: Optional[str] = None,
+    otp_peripheral: Optional[str] = None,
+    has_other_campaigns: bool = False,
+    emit_warning: bool = True,
+) -> List[Dict[str, str]]:
+    """Validate configured fault types against the peripherals in ``parsed``.
+
+    Refuses with ``ProfileError`` when every configured fault type lacks its
+    required peripheral on the platform. When some fault types still run, emits
+    a warning (if ``emit_warning``) and returns records describing the dropped
+    fault types.
+    """
+    if parsed.has_unresolved_using or not parsed.peripherals:
+        return []
+
+    configured = list(fs.fault_types)
+    if not configured:
+        return []
+
+    unsupported: List[Dict[str, str]] = []
+    supported: List[str] = []
+    for ft in configured:
+        missing = _fault_type_missing_peripheral(
+            ft,
+            parsed,
+            platform=platform,
+            flash_backend=flash_backend,
+            nvm_controller=nvm_controller,
+            otp_peripheral=otp_peripheral,
+            fs=fs,
+        )
+        if missing is not None:
+            unsupported.append(
+                {
+                    "fault_type": ft,
+                    "missing_peripheral": missing,
+                    "reason": "fault_type '{}' requires {} (not declared in '{}')".format(
+                        ft, missing, platform
+                    ),
+                }
+            )
+        else:
+            supported.append(ft)
+
+    if not unsupported:
+        return []
+
+    other_active = has_other_campaigns or any(
+        (
+            bool(fs.hook_fault and fs.hook_fault.enabled),
+            bool(fs.confirm_cycle and fs.confirm_cycle.enabled),
+            bool(
+                fs.partial_staging
+                and (
+                    fs.partial_staging.get("enabled", True)
+                    if isinstance(fs.partial_staging, dict)
+                    else getattr(fs.partial_staging, "enabled", False)
+                )
+            ),
+            bool(fs.nvs_corruption and fs.nvs_corruption.enabled),
+            bool(fs.multi_fault and fs.multi_fault.enabled),
+            bool(fs.metadata_fault and fs.metadata_fault.enabled),
+        )
+    )
+
+    if not supported and not other_active:
+        details = "; ".join(
+            "'{}' requires {}".format(item["fault_type"], item["missing_peripheral"])
+            for item in unsupported
+        )
+        raise ProfileError(
+            "fault_sweep.fault_types: none of the configured fault type(s) can be "
+            "injected on platform '{}': {}".format(platform, details)
+        )
+
+    if emit_warning:
+        import warnings
+
+        details = "; ".join(
+            "'{}' requires {}".format(item["fault_type"], item["missing_peripheral"])
+            for item in unsupported
+        )
+        warnings.warn(
+            "fault_sweep.fault_types: unsupported fault type(s) on platform '{}' "
+            "will be skipped ({})".format(platform, details)
+        )
+    return unsupported
+
+
+def _validate_component_runtime_inputs(
+    profile: ProfileConfig,
+    repo_root: Path,
+    *,
+    ctx_prefix: str = "",
+) -> List[Dict[str, str]]:
+    """Validate input paths, .repl flash_backend/memory regions, and fault-type compatibility."""
+    def _ctx(name: str) -> str:
+        return "{}.{}".format(ctx_prefix, name) if ctx_prefix else name
+
+    resolved_platform = _resolve_existing_profile_path(
+        profile._raw_input_path(profile.platform),
+        repo_root=repo_root,
+        profile_path=profile.profile_path,
+        ctx=_ctx("platform"),
+    )
+    _resolve_existing_profile_path(
+        profile._raw_input_path(profile.bootloader_elf),
+        repo_root=repo_root,
+        profile_path=profile.profile_path,
+        ctx=_ctx("bootloader.elf"),
+    )
+    if profile.symbols_elf:
+        _resolve_existing_profile_path(
+            profile._raw_input_path(profile.symbols_elf),
+            repo_root=repo_root,
+            profile_path=profile.profile_path,
+            ctx=_ctx("symbols_elf"),
+        )
+    if profile.firmware_elf:
+        _resolve_existing_profile_path(
+            profile._raw_input_path(profile.firmware_elf),
+            repo_root=repo_root,
+            profile_path=profile.profile_path,
+            ctx=_ctx("firmware_elf"),
+        )
+    for slot_name, image_path in profile.images.items():
+        _resolve_existing_profile_path(
+            profile._raw_input_path(image_path),
+            repo_root=repo_root,
+            profile_path=profile.profile_path,
+            ctx=_ctx("images.{}".format(slot_name)),
+        )
+    if profile.setup_script:
+        _resolve_existing_profile_path(
+            profile._raw_input_path(profile.setup_script),
+            repo_root=repo_root,
+            profile_path=profile.profile_path,
+            ctx=_ctx("setup_script"),
+        )
+    if profile.state_probe is not None and profile.state_probe.script:
+        _resolve_existing_profile_path(
+            profile._raw_input_path(profile.state_probe.script),
+            repo_root=repo_root,
+            profile_path=profile.profile_path,
+            ctx=_ctx("state_probe.script"),
+        )
+    resolved_extras: List[Path] = []
+    for index, extra_path in enumerate(profile.extra_peripherals or ()):
+        resolved_extras.append(
+            _resolve_existing_profile_path(
+                profile._raw_input_path(extra_path),
+                repo_root=repo_root,
+                profile_path=profile.profile_path,
+                ctx=_ctx("extra_peripherals[{}]".format(index)),
+            )
+        )
+    if profile.nvs_region is not None and profile.nvs_region.snapshot:
+        _resolve_existing_profile_path(
+            profile._raw_input_path(profile.nvs_region.snapshot),
+            repo_root=repo_root,
+            profile_path=profile.profile_path,
+            ctx=_ctx("nvs_region.snapshot"),
+        )
+    if profile.residual_image is not None and profile.residual_image.prior_image:
+        _resolve_existing_profile_path(
+            profile._raw_input_path(profile.residual_image.prior_image),
+            repo_root=repo_root,
+            profile_path=profile.profile_path,
+            ctx=_ctx("residual_image.prior_image"),
+        )
+    ps = profile.fault_sweep.partial_staging
+    if ps is not None:
+        ps_enabled = (
+            ps.get("enabled", True)
+            if isinstance(ps, dict)
+            else getattr(ps, "enabled", False)
+        )
+        ps_staging_image = (
+            ps.get("staging_image")
+            if isinstance(ps, dict)
+            else getattr(ps, "staging_image", None)
+        )
+        if ps_enabled and ps_staging_image:
+            _resolve_existing_profile_path(
+                profile._raw_input_path(ps_staging_image),
+                repo_root=repo_root,
+                profile_path=profile.profile_path,
+                ctx=_ctx("fault_sweep.partial_staging.staging_image"),
+            )
+    for index, phase in enumerate(profile.update_sequence):
+        for slot_name, image_path in phase.images.items():
+            _resolve_existing_profile_path(
+                profile._raw_input_path(image_path),
+                repo_root=repo_root,
+                profile_path=profile.profile_path,
+                ctx=_ctx("update_sequence[{}].images.{}".format(index, slot_name)),
+            )
+        if phase.setup_script:
+            _resolve_existing_profile_path(
+                profile._raw_input_path(phase.setup_script),
+                repo_root=repo_root,
+                profile_path=profile.profile_path,
+                ctx=_ctx("update_sequence[{}].setup_script".format(index)),
+            )
+    for index, state in enumerate(profile.initial_states):
+        if state.setup_script:
+            _resolve_existing_profile_path(
+                profile._raw_input_path(state.setup_script),
+                repo_root=repo_root,
+                profile_path=profile.profile_path,
+                ctx=_ctx("initial_states[{}].setup_script".format(index)),
+            )
+
+    parsed = parse_platform_repl(resolved_platform, repo_root)
+    supported_types = set(SUPPORTED_FLASH_BACKEND_TYPES) | extra_fault_backend_types(resolved_extras)
+    supported_backends = parsed.peripherals_of_types(supported_types)
+    supported_desc = (
+        ", ".join("{} ({})".format(p.name, p.short_type) for p in supported_backends)
+        if supported_backends
+        else "none declared"
+    )
+
+    if profile.flash_backend:
+        fb_raw = profile.flash_backend.strip()
+        fb_name = fb_raw[len("sysbus."):] if fb_raw.startswith("sysbus.") else fb_raw
+        periph = parsed.peripherals.get(fb_name)
+        if periph is not None:
+            if periph.short_type not in supported_types:
+                raise ProfileError(
+                    "{}: peripheral {!r} on platform '{}' has type '{}', which is not a "
+                    "supported fault-injection backend. Supported fault-backend peripherals "
+                    "on this platform: {}".format(
+                        _ctx("flash_backend"),
+                        profile.flash_backend,
+                        profile.platform,
+                        periph.type_name,
+                        supported_desc,
+                    )
+                )
+        elif not parsed.has_unresolved_using:
+            candidates = sorted(parsed.peripherals)
+            matches = difflib.get_close_matches(fb_name, candidates, n=1, cutoff=0.6)
+            hint = "; did you mean '{}'?".format(matches[0]) if matches else ""
+            raise ProfileError(
+                "{}: peripheral {!r} was not found on platform '{}'{} "
+                "(supported fault-backend peripherals on this platform: {})".format(
+                    _ctx("flash_backend"),
+                    profile.flash_backend,
+                    profile.platform,
+                    hint,
+                    supported_desc,
+                )
+            )
+
+    if profile.nvm_controller and not parsed.has_unresolved_using:
+        ctrl_raw = profile.nvm_controller.strip()
+        ctrl_name = ctrl_raw[len("sysbus."):] if ctrl_raw.startswith("sysbus.") else ctrl_raw
+        if ctrl_name not in parsed.peripherals:
+            matches = difflib.get_close_matches(ctrl_name, sorted(parsed.peripherals), n=1, cutoff=0.6)
+            hint = "; did you mean '{}'?".format(matches[0]) if matches else ""
+            raise ProfileError(
+                "{}: peripheral {!r} was not found on platform '{}'{}".format(
+                    _ctx("nvm_controller"),
+                    profile.nvm_controller,
+                    profile.platform,
+                    hint,
+                )
+            )
+
+    if profile.otp_peripheral and not parsed.has_unresolved_using:
+        otp_raw = profile.otp_peripheral.strip()
+        otp_name = otp_raw[len("sysbus."):] if otp_raw.startswith("sysbus.") else otp_raw
+        otp_periph = parsed.peripherals.get(otp_name)
+        if otp_periph is None:
+            matches = difflib.get_close_matches(otp_name, sorted(parsed.peripherals), n=1, cutoff=0.6)
+            hint = "; did you mean '{}'?".format(matches[0]) if matches else ""
+            raise ProfileError(
+                "{}: peripheral {!r} was not found on platform '{}'{}".format(
+                    _ctx("otp_peripheral"),
+                    profile.otp_peripheral,
+                    profile.platform,
+                    hint,
+                )
+            )
+        if otp_periph.short_type != "OTPMemory":
+            raise ProfileError(
+                "{}: peripheral {!r} on platform '{}' has type '{}', expected OTPMemory".format(
+                    _ctx("otp_peripheral"),
+                    profile.otp_peripheral,
+                    profile.platform,
+                    otp_periph.type_name,
+                )
+            )
+
+    if not parsed.has_unresolved_using and parsed.memory_regions:
+        for slot_name, slot in profile.memory.slots.items():
+            if not parsed.covers_range(slot.base, slot.size):
+                regions_str = ", ".join(
+                    "[0x{:X}, 0x{:X})".format(start, end)
+                    for start, end in parsed.memory_regions
+                )
+                raise ProfileError(
+                    "{}: slot {!r} [0x{:X}, 0x{:X}) lies outside every memory region "
+                    "of platform '{}' (platform memory regions: {})".format(
+                        _ctx("memory.slots.{}".format(slot_name)),
+                        slot_name,
+                        slot.base,
+                        slot.base + slot.size,
+                        profile.platform,
+                        regions_str,
+                    )
+                )
+
+    has_other_campaigns = bool(
+        (profile.state_fuzzer and profile.state_fuzzer.enabled)
+        or profile.boundary_campaigns
+    )
+    return check_fault_platform_compatibility(
+        profile.fault_sweep,
+        parsed,
+        platform=profile.platform,
+        flash_backend=profile.flash_backend,
+        nvm_controller=profile.nvm_controller,
+        otp_peripheral=profile.otp_peripheral,
+        has_other_campaigns=has_other_campaigns,
+        emit_warning=False,
+    )
+
+
+def validate_profile_runtime_inputs(
+    profile: ProfileConfig,
+    repo_root: Path | str,
+) -> List[Dict[str, str]]:
+    """Validate all runtime input paths, platform .repl backend/memory, and fault compatibility."""
+    root = Path(repo_root)
+    if profile.is_multi_component:
+        dropped: List[Dict[str, str]] = []
+        for component in profile.multi_component.components:
+            comp_profile = component.to_profile_config(profile)
+            comp_dropped = _validate_component_runtime_inputs(
+                comp_profile,
+                root,
+                ctx_prefix="multi_component.{}".format(component.name),
+            )
+            dropped.extend(comp_dropped)
+        profile.dropped_fault_types = dropped
+        return dropped
+    dropped = _validate_component_runtime_inputs(profile, root)
+    profile.dropped_fault_types = dropped
+    return dropped
 
 
 def _resolve_boundary_symbol(
@@ -15431,6 +15921,7 @@ _STRICT_TOP_LEVEL_KEYS = frozenset(
         "terminal_error_paths",
         "boundary_campaigns",
         "target_source",
+        "license",
         "known_findings",
         "driver_functions",
     }
@@ -15541,9 +16032,22 @@ def _reject_unknown_keys(
         raise ProfileError("{}: expected mapping".format(context))
     unknown = sorted(str(key) for key in set(value) - allowed)
     if unknown:
-        raise ProfileError(
-            "{}: unknown field(s): {}".format(context, ", ".join(unknown))
-        )
+        allowed_sorted = sorted(allowed)
+        suggestions: List[Tuple[str, str]] = []
+        for key in unknown:
+            matches = difflib.get_close_matches(key, allowed_sorted, n=1, cutoff=0.6)
+            if matches:
+                suggestions.append((key, matches[0]))
+        msg = "{}: unknown field(s): {}".format(context, ", ".join(unknown))
+        if len(unknown) == 1 and len(suggestions) == 1:
+            msg += "; did you mean '{}'?".format(suggestions[0][1])
+        elif suggestions:
+            hints = "; ".join(
+                "did you mean '{}' for '{}'?".format(match, key)
+                for key, match in suggestions
+            )
+            msg += " ({})".format(hints)
+        raise ProfileError(msg)
 
 
 def _validate_strict_bootloader(raw: Any, context: str) -> None:
@@ -15554,7 +16058,12 @@ def _validate_strict_bootloader(raw: Any, context: str) -> None:
         _parse_driver_functions(raw.get("driver_functions"), "{}.driver_functions".format(context))
 
 
-def _validate_strict_memory(raw: Any, context: str) -> None:
+def _validate_strict_memory(
+    raw: Any,
+    context: str,
+    *,
+    enforce_strict_rules: bool = True,
+) -> None:
     _reject_unknown_keys(
         raw,
         frozenset(
@@ -15567,20 +16076,25 @@ def _validate_strict_memory(raw: Any, context: str) -> None:
         ),
         context,
     )
-    _reject_unknown_keys(
-        raw.get("sram"),
-        frozenset({"start", "end"}),
-        "{}.sram".format(context),
-    )
-    slots = raw.get("slots")
-    if not isinstance(slots, dict):
-        raise ProfileError("{}.slots: expected mapping".format(context))
-    for slot_name, slot in slots.items():
+    if enforce_strict_rules or raw.get("sram") is not None:
         _reject_unknown_keys(
-            slot,
-            frozenset({"base", "size", "compiled_offset"}),
-            "{}.slots.{}".format(context, slot_name),
+            raw.get("sram"),
+            frozenset({"start", "end"}),
+            "{}.sram".format(context),
         )
+    slots = raw.get("slots")
+    if slots is None:
+        if enforce_strict_rules:
+            raise ProfileError("{}.slots: expected mapping".format(context))
+    else:
+        if not isinstance(slots, dict):
+            raise ProfileError("{}.slots: expected mapping".format(context))
+        for slot_name, slot in slots.items():
+            _reject_unknown_keys(
+                slot,
+                frozenset({"base", "size", "compiled_offset"}),
+                "{}.slots.{}".format(context, slot_name),
+            )
     for field_name in ("erase_regions", "postmortem_partitions", "volatile_regions", "retained_regions"):
         regions = raw.get(field_name)
         if regions is None:
@@ -15773,16 +16287,37 @@ def _strict_success_criteria_is_meaningful(raw: Dict[str, Any]) -> bool:
     )
 
 
-def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
-    """Reject ignored fields and profiles with no observable success check."""
+def _validate_strict_profile_data(
+    data: Dict[str, Any],
+    *,
+    enforce_strict_rules: bool = True,
+) -> None:
+    """Reject unknown fields and (when strict) profiles with no observable success check or unsafe paths."""
+    if "state_probe_script" in data:
+        raise ProfileError(
+            "state_probe_script is no longer supported; use state_probe.script"
+        )
+    raw_fs_for_rename = data.get("fault_sweep")
+    if isinstance(raw_fs_for_rename, dict) and "hash_bypass_symbols" in raw_fs_for_rename:
+        raise ProfileError(
+            "fault_sweep.hash_bypass_symbols was renamed to "
+            "fault_sweep.sweep_hash_bypass_symbols"
+        )
     _reject_unknown_keys(data, _STRICT_TOP_LEVEL_KEYS, "profile")
-    _validate_strict_bootloader(data.get("bootloader"), "bootloader")
+    if enforce_strict_rules or data.get("bootloader") is not None:
+        _validate_strict_bootloader(data.get("bootloader"), "bootloader")
 
     memory = data.get("memory")
-    _validate_strict_memory(memory, "memory")
+    if enforce_strict_rules or memory is not None:
+        _validate_strict_memory(memory, "memory", enforce_strict_rules=enforce_strict_rules)
 
     criteria = data.get("success_criteria")
-    _validate_strict_success_criteria(criteria, "success_criteria")
+    if enforce_strict_rules or criteria is not None:
+        _validate_strict_success_criteria(
+            criteria,
+            "success_criteria",
+            require_meaningful=enforce_strict_rules,
+        )
     _validate_strict_terminal_error_paths(
         data.get("terminal_error_paths"), "terminal_error_paths"
     )
@@ -15794,29 +16329,30 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
             "target_source",
         )
 
-    if "fault_sweep" in data:
+    if "fault_sweep" in data and (enforce_strict_rules or data.get("fault_sweep") is not None):
         _reject_unknown_keys(
             data.get("fault_sweep"),
             _STRICT_FAULT_SWEEP_KEYS,
             "fault_sweep",
         )
         fault_sweep = data.get("fault_sweep")
-        if (
-            "max_heuristic_points" in fault_sweep
-            and str(fault_sweep.get("sweep_strategy", "heuristic")) != "heuristic"
-        ):
-            raise ProfileError(
-                "fault_sweep.max_heuristic_points is only valid when "
-                "fault_sweep.sweep_strategy is 'heuristic'"
-            )
-        if (
-            "max_distinct_states" in fault_sweep
-            and str(fault_sweep.get("sweep_strategy", "heuristic")) != "distinct_states"
-        ):
-            raise ProfileError(
-                "fault_sweep.max_distinct_states is only valid when "
-                "fault_sweep.sweep_strategy is 'distinct_states'"
-            )
+        if enforce_strict_rules:
+            if (
+                "max_heuristic_points" in fault_sweep
+                and str(fault_sweep.get("sweep_strategy", "heuristic")) != "heuristic"
+            ):
+                raise ProfileError(
+                    "fault_sweep.max_heuristic_points is only valid when "
+                    "fault_sweep.sweep_strategy is 'heuristic'"
+                )
+            if (
+                "max_distinct_states" in fault_sweep
+                and str(fault_sweep.get("sweep_strategy", "heuristic")) != "distinct_states"
+            ):
+                raise ProfileError(
+                    "fault_sweep.max_distinct_states is only valid when "
+                    "fault_sweep.sweep_strategy is 'distinct_states'"
+                )
         nested_fault_schemas = {
             "phase2_fault": {
                 "enabled", "first_fault_types", "fault_types", "max_points",
@@ -16041,6 +16577,12 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                 )
                 trigger = pair.get("trigger")
                 if isinstance(trigger, dict):
+                    if "symbol" in trigger:
+                        raise ProfileError(
+                            "{}.trigger.symbol is not supported; use an explicit address".format(
+                                context
+                            )
+                        )
                     _reject_unknown_keys(
                         trigger,
                         frozenset({"address"}),
@@ -16086,7 +16628,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                 frozenset({"base", "size"}),
                 "bootloader_region",
             )
-    if "nvs_region" in data:
+    if "nvs_region" in data and data.get("nvs_region") is not None:
         _reject_unknown_keys(
             data.get("nvs_region"),
             frozenset({"address", "size", "snapshot", "parent"}),
@@ -16129,7 +16671,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
     for fault_type, overrides in criteria_overrides.items():
         _reject_unknown_keys(
             overrides,
-            frozenset({"vtor_in_slot", "image_hash", "image_hash_slot"}),
+            frozenset({"vtor_in_slot", "image_hash", "image_hash_slot", "memory_checks", "config_checks"}),
             "success_criteria_overrides.{}".format(fault_type),
         )
 
@@ -16188,16 +16730,18 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
             "state_probe",
         )
 
-    _validate_strict_relative_path(data.get("platform"), "platform")
-    _validate_strict_relative_path(data.get("bootloader", {}).get("elf"), "bootloader.elf")
+    if enforce_strict_rules:
+        _validate_strict_relative_path(data.get("platform"), "platform")
+        _validate_strict_relative_path(data.get("bootloader", {}).get("elf"), "bootloader.elf")
     images = data.get("images") or {}
     if not isinstance(images, dict):
         raise ProfileError("images: expected mapping")
-    for slot_name, image_path in images.items():
-        _validate_strict_relative_path(
-            image_path,
-            "images.{}".format(slot_name),
-        )
+    if enforce_strict_rules:
+        for slot_name, image_path in images.items():
+            _validate_strict_relative_path(
+                image_path,
+                "images.{}".format(slot_name),
+            )
     raw_setup_script = data.get("setup_script")
     if isinstance(raw_setup_script, dict):
         _reject_unknown_keys(
@@ -16205,56 +16749,60 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
             frozenset({"path", "phases", "on_recovery"}),
             "setup_script",
         )
-        if raw_setup_script.get("path"):
+        if enforce_strict_rules and raw_setup_script.get("path"):
             _validate_strict_relative_path(
                 raw_setup_script.get("path"), "setup_script.path"
             )
-    elif raw_setup_script:
+    elif enforce_strict_rules and raw_setup_script:
         _validate_strict_relative_path(raw_setup_script, "setup_script")
-    for field_name in ("firmware_elf", "symbols_elf", "fuzz_corpus"):
-        if data.get(field_name):
-            _validate_strict_relative_path(data.get(field_name), field_name)
-    _validate_strict_path_list(data.get("extra_peripherals"), "extra_peripherals")
-    _validate_strict_path_list(data.get("invariant_providers"), "invariant_providers")
-    _validate_strict_path_list(data.get("bundle_support_files"), "bundle_support_files")
+    if enforce_strict_rules:
+        for field_name in ("firmware_elf", "symbols_elf", "fuzz_corpus"):
+            if data.get(field_name):
+                _validate_strict_relative_path(data.get(field_name), field_name)
+        _validate_strict_path_list(data.get("extra_peripherals"), "extra_peripherals")
+        _validate_strict_path_list(data.get("invariant_providers"), "invariant_providers")
+        _validate_strict_path_list(data.get("bundle_support_files"), "bundle_support_files")
     if "invariant_config" in data and isinstance(data.get("invariant_config"), dict):
-        if "success_implies_effect" in data["invariant_config"]:
+        if "success_implies_effect" in data["invariant_config"] and (
+            enforce_strict_rules or data["invariant_config"].get("success_implies_effect") is not None
+        ):
             _validate_success_implies_effect_config(
                 data["invariant_config"].get("success_implies_effect")
             )
 
-    state_probe = data.get("state_probe")
-    if isinstance(state_probe, dict) and state_probe.get("script"):
-        _validate_strict_relative_path(state_probe.get("script"), "state_probe.script")
-    nvs_region = data.get("nvs_region")
-    if isinstance(nvs_region, dict) and nvs_region.get("snapshot"):
-        _validate_strict_relative_path(nvs_region.get("snapshot"), "nvs_region.snapshot")
-    residual = data.get("residual_image")
-    if isinstance(residual, dict) and residual.get("prior_image"):
-        _validate_strict_relative_path(
-            residual.get("prior_image"),
-            "residual_image.prior_image",
-        )
+    if enforce_strict_rules:
+        state_probe = data.get("state_probe")
+        if isinstance(state_probe, dict) and state_probe.get("script"):
+            _validate_strict_relative_path(state_probe.get("script"), "state_probe.script")
+        nvs_region = data.get("nvs_region")
+        if isinstance(nvs_region, dict) and nvs_region.get("snapshot"):
+            _validate_strict_relative_path(nvs_region.get("snapshot"), "nvs_region.snapshot")
+        residual = data.get("residual_image")
+        if isinstance(residual, dict) and residual.get("prior_image"):
+            _validate_strict_relative_path(
+                residual.get("prior_image"),
+                "residual_image.prior_image",
+            )
 
     fault_sweep = data.get("fault_sweep") or {}
-    if fault_sweep.get("boot_cycle_hook") is not None:
+    if isinstance(fault_sweep, dict) and fault_sweep.get("boot_cycle_hook") is not None:
         raw_bch = fault_sweep.get("boot_cycle_hook")
         if isinstance(raw_bch, dict):
             _reject_unknown_keys(
                 raw_bch, _BOOT_CYCLE_HOOK_MAPPING_KEYS, "fault_sweep.boot_cycle_hook"
             )
             bch_path = raw_bch.get("path") if "path" in raw_bch else raw_bch.get("script")
-            if bch_path:
+            if enforce_strict_rules and bch_path:
                 _validate_strict_relative_path(
                     bch_path,
                     "fault_sweep.boot_cycle_hook",
                 )
-        elif raw_bch:
+        elif enforce_strict_rules and raw_bch:
             _validate_strict_relative_path(
                 raw_bch,
                 "fault_sweep.boot_cycle_hook",
             )
-    partial_staging = fault_sweep.get("partial_staging")
+    partial_staging = fault_sweep.get("partial_staging") if isinstance(fault_sweep, dict) else None
     partial_staging_enabled = True
     if isinstance(partial_staging, dict):
         partial_staging_enabled = _parse_bool(
@@ -16262,7 +16810,8 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
             "fault_sweep.partial_staging.enabled",
         )
     if (
-        partial_staging_enabled
+        enforce_strict_rules
+        and partial_staging_enabled
         and isinstance(partial_staging, dict)
         and partial_staging.get("staging_image")
     ):
@@ -16300,7 +16849,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                 _EXPECT_KEYS,
                 "{}.expect".format(context),
             )
-        if state.get("setup_script"):
+        if enforce_strict_rules and state.get("setup_script"):
             _validate_strict_relative_path(
                 state.get("setup_script"),
                 "{}.setup_script".format(context),
@@ -16315,11 +16864,12 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
         phase_images = phase.get("images") or {}
         if not isinstance(phase_images, dict):
             raise ProfileError("{}.images: expected mapping".format(context))
-        for slot_name, image_path in phase_images.items():
-            _validate_strict_relative_path(
-                image_path,
-                "{}.images.{}".format(context, slot_name),
-            )
+        if enforce_strict_rules:
+            for slot_name, image_path in phase_images.items():
+                _validate_strict_relative_path(
+                    image_path,
+                    "{}.images.{}".format(context, slot_name),
+                )
         _validate_strict_pre_boot_state(
             phase.get("pre_boot_state"),
             "{}.pre_boot_state".format(context),
@@ -16328,6 +16878,7 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
             _validate_strict_success_criteria(
                 phase.get("success_criteria"),
                 "{}.success_criteria".format(context),
+                require_meaningful=enforce_strict_rules,
             )
         phase_ss = phase.get("setup_script")
         if isinstance(phase_ss, dict):
@@ -16336,12 +16887,12 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                 frozenset({"path", "phases", "on_recovery"}),
                 "{}.setup_script".format(context),
             )
-            if phase_ss.get("path"):
+            if enforce_strict_rules and phase_ss.get("path"):
                 _validate_strict_relative_path(
                     phase_ss.get("path"),
                     "{}.setup_script.path".format(context),
                 )
-        elif phase_ss:
+        elif enforce_strict_rules and phase_ss:
             _validate_strict_relative_path(
                 phase_ss,
                 "{}.setup_script".format(context),
@@ -16356,12 +16907,12 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
             phase_bch_path = (
                 phase_bch.get("path") if "path" in phase_bch else phase_bch.get("script")
             )
-            if phase_bch_path:
+            if enforce_strict_rules and phase_bch_path:
                 _validate_strict_relative_path(
                     phase_bch_path,
                     "{}.boot_cycle_hook".format(context),
                 )
-        elif phase_bch:
+        elif enforce_strict_rules and phase_bch:
             _validate_strict_relative_path(
                 phase_bch,
                 "{}.boot_cycle_hook".format(context),
@@ -16403,19 +16954,24 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
     for index, component in enumerate(components):
         context = "multi_component.components[{}]".format(index)
         _reject_unknown_keys(component, _STRICT_COMPONENT_KEYS, context)
-        _validate_strict_bootloader(
-            component.get("bootloader"),
-            "{}.bootloader".format(context),
-        )
-        _validate_strict_memory(
-            component.get("memory"),
-            "{}.memory".format(context),
-        )
+        if enforce_strict_rules or component.get("bootloader") is not None:
+            _validate_strict_bootloader(
+                component.get("bootloader"),
+                "{}.bootloader".format(context),
+            )
+        if enforce_strict_rules or component.get("memory") is not None:
+            _validate_strict_memory(
+                component.get("memory"),
+                "{}.memory".format(context),
+                enforce_strict_rules=enforce_strict_rules,
+            )
         component_criteria = component.get("success_criteria")
-        _validate_strict_success_criteria(
-            component_criteria,
-            "{}.success_criteria".format(context),
-        )
+        if enforce_strict_rules or component_criteria is not None:
+            _validate_strict_success_criteria(
+                component_criteria,
+                "{}.success_criteria".format(context),
+                require_meaningful=enforce_strict_rules,
+            )
         _validate_strict_pre_boot_state(
             component.get("pre_boot_state"),
             "{}.pre_boot_state".format(context),
@@ -16438,34 +16994,38 @@ def _validate_strict_profile_data(data: Dict[str, Any]) -> None:
                 "fault_sweep": component.get("fault_sweep"),
             }
             try:
-                _validate_strict_profile_data(component_view)
+                _validate_strict_profile_data(
+                    component_view,
+                    enforce_strict_rules=enforce_strict_rules,
+                )
             except ProfileError as exc:
                 raise ProfileError("{}: {}".format(context, exc)) from exc
-        _validate_strict_relative_path(
-            component.get("platform"),
-            "{}.platform".format(context),
-        )
-        _validate_strict_relative_path(
-            (component.get("bootloader") or {}).get("elf"),
-            "{}.bootloader.elf".format(context),
-        )
         component_images = component.get("images") or {}
         if not isinstance(component_images, dict):
             raise ProfileError("{}.images: expected mapping".format(context))
-        for slot_name, image_path in component_images.items():
+        if enforce_strict_rules:
             _validate_strict_relative_path(
-                image_path,
-                "{}.images.{}".format(context, slot_name),
+                component.get("platform"),
+                "{}.platform".format(context),
             )
-        if component.get("setup_script"):
             _validate_strict_relative_path(
-                component.get("setup_script"),
-                "{}.setup_script".format(context),
+                (component.get("bootloader") or {}).get("elf"),
+                "{}.bootloader.elf".format(context),
             )
-        _validate_strict_path_list(
-            component.get("extra_peripherals"),
-            "{}.extra_peripherals".format(context),
-        )
+            for slot_name, image_path in component_images.items():
+                _validate_strict_relative_path(
+                    image_path,
+                    "{}.images.{}".format(context, slot_name),
+                )
+            if component.get("setup_script"):
+                _validate_strict_relative_path(
+                    component.get("setup_script"),
+                    "{}.setup_script".format(context),
+                )
+            _validate_strict_path_list(
+                component.get("extra_peripherals"),
+                "{}.extra_peripherals".format(context),
+            )
 
 
 def load_profile(
@@ -16474,6 +17034,8 @@ def load_profile(
     strict: bool = False,
     strict_root: Optional[str | Path] = None,
     repo_root: Optional[str | Path] = None,
+    allow_unknown_keys: bool = False,
+    validate_runtime: bool = False,
 ) -> ProfileConfig:
     """Load and validate a YAML profile; see _load_profile for arguments.
 
@@ -16485,7 +17047,13 @@ def load_profile(
     previous = _LOAD_REPO_ROOT
     _LOAD_REPO_ROOT = Path(repo_root) if repo_root is not None else None
     try:
-        return _load_profile(path, strict=strict, strict_root=strict_root)
+        return _load_profile(
+            path,
+            strict=strict,
+            strict_root=strict_root,
+            allow_unknown_keys=allow_unknown_keys,
+            validate_runtime=validate_runtime,
+        )
     finally:
         _LOAD_REPO_ROOT = previous
 
@@ -16495,6 +17063,8 @@ def _load_profile(
     *,
     strict: bool = False,
     strict_root: Optional[str | Path] = None,
+    allow_unknown_keys: bool = False,
+    validate_runtime: bool = False,
 ) -> ProfileConfig:
     """Load and validate a YAML profile.
 
@@ -16572,7 +17142,9 @@ def _load_profile(
                         base_rel, resolved_strict_root, base_path
                     )
                 ) from exc
-        _validate_strict_profile_data(data)
+        _validate_strict_profile_data(data, enforce_strict_rules=True)
+    elif not allow_unknown_keys:
+        _validate_strict_profile_data(data, enforce_strict_rules=False)
 
     # Schema version validation.
     schema_version = _parse_int(
@@ -16814,6 +17386,12 @@ def _load_profile(
     success_criteria_overrides = _parse_success_criteria_overrides(
         data.get("success_criteria_overrides")
     )
+    _validate_success_criteria_slot_names(
+        success_criteria,
+        memory.slots,
+        "success_criteria",
+        overrides=success_criteria_overrides,
+    )
     resolve_override_check_symbols(
         success_criteria_overrides,
         symbol_source=symbol_source,
@@ -16914,6 +17492,11 @@ def _load_profile(
         "success_criteria",
     )
     for index, phase in enumerate(update_sequence):
+        _validate_success_criteria_slot_names(
+            phase.success_criteria,
+            memory.slots,
+            "update_sequence[{}].success_criteria".format(index),
+        )
         resolve_image_check_symbols(
             phase.success_criteria,
             phase.start_images,
@@ -17143,6 +17726,11 @@ def _load_profile(
     )
     if multi_component is not None:
         for component in multi_component.components:
+            _validate_success_criteria_slot_names(
+                component.success_criteria,
+                component.memory.slots,
+                "multi_component.{}.success_criteria".format(component.name),
+            )
             resolve_image_check_symbols(
                 component.success_criteria,
                 component.images,
@@ -17195,13 +17783,49 @@ def _load_profile(
             "Use evaluation_mode 'state' or switch to a MappedMemory/hybrid platform.".format(platform)
         )
 
-    # Warn when fault_types require a specific backend that the profile hints
-    # it doesn't have.  The actual Renode peripheral class is only known at
-    # runtime (determined by the .repl/.resc files), so this is best-effort
-    # based on the ``platform`` and ``flash_backend`` strings.  A definitive
-    # check would require querying Renode's sysbus after machine creation,
-    # which is outside the scope of the profile loader.
-    _warn_fault_backend_compat(fault_sweep, platform, flash_backend, nvm_controller, otp_peripheral)
+    # Check configured fault types against the actual .repl platform peripherals
+    # whenever the platform file exists on disk; fall back to heuristic name
+    # warnings otherwise.
+    dropped_fault_types: List[Dict[str, str]] = []
+    repl_checked = False
+    effective_load_root = (
+        _LOAD_REPO_ROOT
+        if _LOAD_REPO_ROOT is not None
+        else Path(__file__).resolve().parent.parent
+    )
+    resolved_repl_candidate = _resolve_profile_input_path(
+        platform,
+        repo_root=effective_load_root,
+        profile_path=path,
+    )
+    if resolved_repl_candidate.is_file():
+        parsed_repl = parse_platform_repl(resolved_repl_candidate, effective_load_root)
+        if not parsed_repl.has_unresolved_using and parsed_repl.peripherals:
+            repl_checked = True
+            has_other_campaigns = bool(
+                (state_fuzzer and state_fuzzer.enabled)
+                or boundary_campaigns
+                or multi_component is not None
+            )
+            dropped_fault_types = check_fault_platform_compatibility(
+                fault_sweep,
+                parsed_repl,
+                platform=platform,
+                flash_backend=flash_backend,
+                nvm_controller=nvm_controller,
+                otp_peripheral=otp_peripheral,
+                has_other_campaigns=has_other_campaigns,
+                emit_warning=True,
+            )
+
+    _warn_fault_backend_compat(
+        fault_sweep,
+        platform,
+        flash_backend,
+        nvm_controller,
+        otp_peripheral,
+        repl_checked=repl_checked,
+    )
 
     # image_hash is only evaluated when the bootloader executes.  State mode
     # copies the staging slot itself and judges the vector table alone, so a
@@ -17404,6 +18028,10 @@ def _load_profile(
         raise ProfileError(
             "success_criteria.bootloader_integrity requires bootloader_region"
         )
+
+    profile.dropped_fault_types = dropped_fault_types
+    if validate_runtime:
+        validate_profile_runtime_inputs(profile, effective_load_root)
 
     return profile
 

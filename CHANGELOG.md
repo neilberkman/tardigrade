@@ -13,6 +13,10 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `--allow-unknown-keys` on `scripts/audit_bootloader.py` (and
+  `allow_unknown_keys=True` on `load_profile()`) to opt out of default
+  unknown-key rejection during local migration (ignored when `--strict-profile`
+  or `strict_validation: true` is active).
 - `tardigrade corpus ids` (`--keys`, `--corpus`, `--seed-chain`, `--prefix`,
   `--json`) and corpus inventory helpers in `scripts/chain_corpus.py`: computes
   canonical chain IDs from ordered key lists (and optional N-key prefixes) and
@@ -448,6 +452,24 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Refusal — unknown profile fields by default:** `load_profile()` now rejects
+  unknown top-level, nested, and list-item profile keys by default (not only
+  under `--strict-profile`) and suggests the closest known field name via
+  `did you mean '...'?`. Strict-only asset path containment and observable
+  success-criteria requirements remain opt-in via `--strict-profile` /
+  `strict_validation: true`.
+- **Refusal — pre-Renode input, `.repl`, slot, and fault-type compatibility
+  checks:** `load_profile()` now validates `success_criteria` /
+  `success_criteria_overrides` slot names against `memory.slots` and checks
+  configured `fault_types` against the platform `.repl`'s peripherals
+  (`OTPMemory`, `I2CFaultProxy`, `GenericNvmController`, and erase capability),
+  refusing at load when every configured fault type is unsupported on the
+  platform and surfacing dropped fault types in `summary.runtime_sweep.dropped_fault_types`
+  and the verdict warning when some fault types still run. Before launching
+  Renode, `scripts/audit_bootloader.py` also resolves all declared input paths
+  (listing every candidate checked), validates `flash_backend` against the
+  platform `.repl` (listing supported fault-backend peripherals), and verifies
+  declared `memory.slots` lie within platform memory regions (`scripts/platform_repl.py`).
 - `pyproject.toml` now pins `robotframework==6.1` (and constrains
   `robotframework-retryfailed>=0.2.0,<0.3` and `telnetlib3>=2.0,<2.1`) to
   match Renode 1.17.1's Robot Framework listeners instead of installing
