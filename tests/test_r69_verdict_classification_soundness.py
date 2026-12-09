@@ -1,0 +1,227 @@
+# Copyright (c) 2026 Neil Berkman
+# SPDX-License-Identifier: Apache-2.0
+
+"""Acceptance tests for Round 69 items 420, 421, 422, 428, and 429."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import textwrap
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+from audit_report import compute_verdict, summarize_runtime_sweep
+from fault_classification import (
+    classify_failure_class,
+    is_resilient_rollback,
+    result_has_issues,
+    result_is_recovery,
+    result_issue_reasons,
+)
+from profile_loader import ExpectConfig, load_profile
+from report_security_status import build_security_aggregate
+from result_checks import annotate_result_checks
+from self_test import check_verdict
+
+
+def _write_profile(tmp_path: Path, body: str) -> Path:
+    path = tmp_path / "profile.yaml"
+    path.write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
+    return path
+
+
+def _clean_control() -> dict:
+    return {
+        "is_control": True,
+        "fault_injected": False,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "semantic_state": {},
+    }
+
+
+def _faulted_row(fault_at: int, *, semantic_state: dict | None = None, boot_outcome: str = "success") -> dict:
+    return {
+        "is_control": False,
+        "fault_at": fault_at,
+        "fault_requested": fault_at,
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": boot_outcome,
+        "boot_slot": "exec",
+        "semantic_state": semantic_state if semantic_state is not None else {},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Item 420: Faulted semantic assertion with absent path is an issue point
+# ---------------------------------------------------------------------------
+
+
+def test_item420_absent_faulted_semantic_path_fails_verdict_and_counts_in_security_aggregate(tmp_path: Path) -> None:
+    profile = load_profile(
+        _write_profile(
+            tmp_path,
+            """
+            schema_version: 1
+            name: r69_item420_absent
+            description: absent semantic path test
+            platform: platforms/cortex_m4_flash_fast.repl
+            bootloader:
+              elf: examples/vulnerable_ota/firmware.elf
+              entry: 0x10000000
+            memory:
+              sram: { start: 0x20000000, end: 0x20020000 }
+              write_granularity: 4
+              slots:
+                exec: { base: 0x10000000, size: 0x1000 }
+                staging: { base: 0x10001000, size: 0x1000 }
+            images:
+              staging: examples/vulnerable_ota/firmware.bin
+            success_criteria:
+              vtor_in_slot: exec
+            semantic_assertions:
+              faulted:
+                semantic_state.records.key1: 1
+            expect:
+              should_find_issues: false
+            """,
+        )
+    )
+    rows = [_clean_control()] + [_faulted_row(i, semantic_state={}) for i in range(8)]
+    annotate_result_checks(rows, profile)
+    summary = summarize_runtime_sweep(
+        rows,
+        total_writes=8,
+        expected_fault_points=8,
+        profile=profile,
+        calibration_coverage={"status": "slot_activity", "reason": "ok"},
+    )
+    verdict = compute_verdict(summary, profile.expect)
+    aggregate = build_security_aggregate(
+        {
+            "summary": {"runtime_sweep": summary},
+            "verdict": verdict,
+            "expect": {
+                "should_find_issues": False,
+                "control_outcome": "success",
+            },
+        }
+    )
+
+    assert summary["issue_points"] == 8
+    assert summary["semantic_observation_points"] == 8
+    assert summary["issue_reasons"]["semantic_observation"] == 8
+    assert summary["issue_breakdown"]["semantic"] == 8
+    assert verdict.startswith("FAIL")
+    assert "8 issue points" in verdict
+    assert aggregate["status"] == "FINDINGS"
+
+
+def test_item420_list_index_out_of_range_affects_only_missing_row(tmp_path: Path) -> None:
+    profile = load_profile(
+        _write_profile(
+            tmp_path,
+            """
+            schema_version: 1
+            name: r69_item420_list_index
+            description: list index out of range test
+            platform: platforms/cortex_m4_flash_fast.repl
+            bootloader:
+              elf: examples/vulnerable_ota/firmware.elf
+              entry: 0x10000000
+            memory:
+              sram: { start: 0x20000000, end: 0x20020000 }
+              write_granularity: 4
+              slots:
+                exec: { base: 0x10000000, size: 0x1000 }
+                staging: { base: 0x10001000, size: 0x1000 }
+            images:
+              staging: examples/vulnerable_ota/firmware.bin
+            success_criteria:
+              vtor_in_slot: exec
+            semantic_assertions:
+              faulted:
+                semantic_state.items[1]: ok
+            expect:
+              should_find_issues: false
+            """,
+        )
+    )
+    rows = [
+        _clean_control(),
+        _faulted_row(0, semantic_state={"items": ["a", "ok"]}),
+        _faulted_row(1, semantic_state={"items": ["a"]}),
+        _faulted_row(2, semantic_state={"items": ["a", "ok"]}),
+    ]
+    annotate_result_checks(rows, profile)
+    summary = summarize_runtime_sweep(
+        rows,
+        total_writes=3,
+        expected_fault_points=3,
+        profile=profile,
+        calibration_coverage={"status": "slot_activity", "reason": "ok"},
+    )
+    verdict = compute_verdict(summary, profile.expect)
+
+    assert summary["issue_points"] == 1
+    assert summary["semantic_observation_points"] == 1
+    assert summary["issue_reasons"] == {"semantic_observation": 1}
+    assert result_issue_reasons(rows[1], "success") == []
+    assert result_issue_reasons(rows[2], "success") == ["semantic_observation"]
+    assert result_issue_reasons(rows[3], "success") == []
+    assert verdict.startswith("FAIL")
+
+
+def test_item420_control_scope_absent_path_preserves_control_handling_and_timeout_not_issue(tmp_path: Path) -> None:
+    profile = load_profile(
+        _write_profile(
+            tmp_path,
+            """
+            schema_version: 1
+            name: r69_item420_control_and_timeout
+            description: control scope and timeout test
+            platform: platforms/cortex_m4_flash_fast.repl
+            bootloader:
+              elf: examples/vulnerable_ota/firmware.elf
+              entry: 0x10000000
+            memory:
+              sram: { start: 0x20000000, end: 0x20020000 }
+              write_granularity: 4
+              slots:
+                exec: { base: 0x10000000, size: 0x1000 }
+                staging: { base: 0x10001000, size: 0x1000 }
+            images:
+              staging: examples/vulnerable_ota/firmware.bin
+            success_criteria:
+              vtor_in_slot: exec
+            semantic_assertions:
+              control:
+                semantic_state.records.key1: 1
+              faulted:
+                semantic_state.records.key1: 1
+            expect:
+              should_find_issues: false
+            """,
+        )
+    )
+    ctrl = _clean_control()
+    timed_out = _faulted_row(0, semantic_state={}, boot_outcome="timeout")
+    timed_out["timeout"] = True
+    rows = [ctrl, timed_out]
+    annotate_result_checks(rows, profile)
+
+    # Control scope keeps existing control handling: checks_failed + observation failure, not a faulted issue reason.
+    assert ctrl["effective_outcome"] == "checks_failed"
+    assert len(ctrl.get("semantic_observation_failures", [])) == 1
+    assert result_issue_reasons(ctrl, "success") == []
+
+    # Timed-out faulted row is not turned into a semantic_observation issue.
+    assert result_issue_reasons(timed_out, "success") == []

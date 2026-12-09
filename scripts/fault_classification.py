@@ -811,6 +811,8 @@ def result_issue_reasons(result: Dict[str, Any], expected_outcome: str) -> List[
         reasons.append("recovered_after_failure")
     if result.get("semantic_assertion_failures"):
         reasons.append("semantic_assertion")
+    if result.get("semantic_observation_failures") and not result.get("is_control"):
+        reasons.append("semantic_observation")
     if result.get("invariant_violations"):
         reasons.append("invariant")
     if result.get("metadata_delta_violations"):
@@ -860,7 +862,7 @@ def classify_issue_category(
         return "boot_mismatch"
     if "recovered_after_failure" in reason_set:
         return "recovered_after_failure"
-    if "semantic_assertion" in reason_set:
+    if "semantic_assertion" in reason_set or "semantic_observation" in reason_set:
         return "semantic"
     if "invariant" in reason_set:
         return "invariant"
