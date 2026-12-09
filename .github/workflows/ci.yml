@@ -521,7 +521,7 @@ jobs:
           python3 -m pip install --user \
             -c requirements-renode-constraints.txt \
             -r "${RUNNER_TEMP}/renode/tests/requirements.txt"
-          python3 -m pip install --user -r requirements.txt
+          python3 -m pip install --user -r requirements-test.txt
           echo "${RUNNER_TEMP}/renode" >> "${GITHUB_PATH}"
 
       - name: Load STM32H7 platforms and check RNG and DMA on Renode 1.17.1
@@ -570,6 +570,13 @@ jobs:
           python3 tests/run_debug_reset_entry.py \
             --renode-test "${RUNNER_TEMP}/renode/renode-test" \
             --output-dir results/debug_reset_entry
+
+      - name: Verify interrupted_erase trace replay parity and speedup on Renode 1.17.1
+        if: matrix.shard == 'debug-reset-entry'
+        run: |
+          set -euxo pipefail
+          RENODE_TEST="${RUNNER_TEMP}/renode/renode-test" \
+            python3 -m pytest -q tests/test_r68_interrupted_erase_trace_replay.py
 
       - name: Upload runtime self-update evidence
         if: always()

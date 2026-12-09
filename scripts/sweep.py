@@ -953,11 +953,19 @@ def _is_trace_replay_execute_batch(
     trace_file_bin: Optional[str],
     fault_types_list: Optional[List[str]],
     program_trace_file: Optional[str] = None,
+    erase_trace_file: Optional[str] = None,
+    erase_trace_file_bin: Optional[str] = None,
 ) -> bool:
     # Writeback power-loss points use Python trace reconstruction followed by
     # recovery/follow-up boots.  They remain trace-replay batches, but their
     # expensive runtime is handled explicitly by the planner below.
-    if not (trace_file or trace_file_bin or program_trace_file):
+    if not (
+        trace_file
+        or trace_file_bin
+        or program_trace_file
+        or erase_trace_file
+        or erase_trace_file_bin
+    ):
         return False
     if not fault_types_list:
         return True
@@ -974,6 +982,8 @@ def _auto_execute_batch_points(
     trace_file: Optional[str],
     trace_file_bin: Optional[str],
     program_trace_file: Optional[str] = None,
+    erase_trace_file: Optional[str] = None,
+    erase_trace_file_bin: Optional[str] = None,
     calibration_elapsed_s: Optional[float] = None,
     calibration_total_writes: Optional[int] = None,
     calibration_total_erases: Optional[int] = None,
@@ -1021,6 +1031,8 @@ def _auto_execute_batch_points(
         trace_file=trace_file,
         trace_file_bin=trace_file_bin,
         program_trace_file=program_trace_file,
+        erase_trace_file=erase_trace_file,
+        erase_trace_file_bin=erase_trace_file_bin,
         fault_types_list=fault_types_list,
     ) and not has_full_execute_only_points:
         platform = str(getattr(profile, "platform", "") or "").lower()
@@ -1179,6 +1191,8 @@ def _auto_execute_batch_points_by_type(
     trace_file: Optional[str],
     trace_file_bin: Optional[str],
     program_trace_file: Optional[str] = None,
+    erase_trace_file: Optional[str] = None,
+    erase_trace_file_bin: Optional[str] = None,
     calibration_elapsed_s: Optional[float] = None,
     calibration_total_writes: Optional[int] = None,
     calibration_total_erases: Optional[int] = None,
@@ -1199,6 +1213,8 @@ def _auto_execute_batch_points_by_type(
             trace_file=trace_file,
             trace_file_bin=trace_file_bin,
             program_trace_file=program_trace_file,
+            erase_trace_file=erase_trace_file,
+            erase_trace_file_bin=erase_trace_file_bin,
             calibration_elapsed_s=calibration_elapsed_s,
             calibration_total_writes=calibration_total_writes,
             calibration_total_erases=calibration_total_erases,
@@ -2437,6 +2453,8 @@ def _run_runtime_sweep_body(
         trace_file=trace_file,
         trace_file_bin=trace_file_bin,
         program_trace_file=program_trace_file,
+        erase_trace_file=erase_trace_file,
+        erase_trace_file_bin=erase_trace_file_bin,
         calibration_elapsed_s=calibration_elapsed_s,
         calibration_total_writes=calibration_total_writes,
         calibration_total_erases=calibration_total_erases,
@@ -2451,6 +2469,8 @@ def _run_runtime_sweep_body(
             trace_file=trace_file,
             trace_file_bin=trace_file_bin,
             program_trace_file=program_trace_file,
+            erase_trace_file=erase_trace_file,
+            erase_trace_file_bin=erase_trace_file_bin,
             calibration_elapsed_s=calibration_elapsed_s,
             calibration_total_writes=calibration_total_writes,
             calibration_total_erases=calibration_total_erases,

@@ -22832,18 +22832,27 @@ def _replay_cross_check_expected_traces():
         if (
             backend.get('kind') == 'mram'
             and program_trace_file_path
+            and os.path.exists(program_trace_file_path)
         ):
             trace_data_loaded = _mram_program_trace_events_for_replay(
                 program_trace_file_path
             )
-        else:
+        elif trace_file_path and os.path.exists(trace_file_path):
             trace_data_loaded = load_trace_data(trace_file_path)
-    writes = _validated_writeback_trace(trace_data_loaded)
+        else:
+            trace_data_loaded = []
+    writes = _validated_writeback_trace(trace_data_loaded) if trace_data_loaded else []
     if erase_trace_loaded is None:
         if erase_trace_file_path and os.path.exists(erase_trace_file_path):
             erase_trace_loaded = load_erase_trace_data(
                 erase_trace_file_path,
                 require_replay_metadata=writeback_active(),
+            )
+        elif globals().get('erase_trace_file_bin_path') and os.path.exists(
+            globals().get('erase_trace_file_bin_path')
+        ):
+            erase_trace_loaded = _load_erase_trace_bin_data(
+                globals().get('erase_trace_file_bin_path')
             )
         else:
             erase_trace_loaded = []
@@ -28146,7 +28155,7 @@ def decode_multi_fault_stages_local(encoded):
     return points, codes
 
 _TRACE_REPLAY_WRITE_FAULT_TYPES = frozenset(('b', 's', 'r', 'd', 'l'))
-_TRACE_REPLAY_SUPPORTED_FAULT_TYPES = frozenset(('w',))
+_TRACE_REPLAY_SUPPORTED_FAULT_TYPES = frozenset(('w', 'e'))
 
 
 def to_clr_bytes(raw):
@@ -28218,10 +28227,8 @@ def _trace_replay_erase_region(image, offset, size, erase_fill):
     if start < 0 or start > len(image) or size > len(image) - start:
         raise ValueError('trace erase event is outside the replay image')
     fill = int(erase_fill) & 0xFF
-    # Keep this compatible with Renode's IronPython 2 runtime, where
-    # list-to-bytes construction is not a one-byte sequence.
-    for index in range(start, start + size):
-        image[index] = fill
+    # bytearray([fill]) * size works identically in IronPython 2.7 and CPython 3.
+    image[start:start + size] = bytearray([fill]) * size
 
 
 def _corrupt_mram_torn_bytes(intended_bytes, write_index, offset, seed=0):
@@ -28596,6 +28603,264 @@ def _build_trace_replay_write_fault_snapshot(fault_at, fault_type, flash_base_ad
 
     return to_clr_bytes(flash_bytes), fault_injected, fault_address, writes_applied, fault_snapshot_word
 
+def _load_erase_trace_bin_data(path):
+    import struct as _struct
+    entries = []
+    with open(path, 'rb') as f:
+        raw = f.read()
+    if len(raw) % 12 != 0:
+        raise ValueError(
+            'binary erase trace length {} is not a multiple of 12'.format(len(raw))
+        )
+    for off in range(0, len(raw), 12):
+        writes_at, flash_off, erase_sz = _struct.unpack_from('<III', raw, off)
+        entries.append((int(flash_off), int(writes_at), int(erase_sz)))
+    return entries
+
+
+def _deferred_mram_erase_replay_fault_evidence(
+    selected_erase_index,
+    flash_offset,
+    erase_size,
+    erase_fill,
+    pre_erase_bytes,
+    post_erase_bytes,
+    erase_trace_count,
+    uncorrectable_addresses=(),
+):
+    """Build exact MRAM erase-cut evidence from calibration erase traces."""
+    if backend.get('kind') != 'mram':
+        return None
+    bus_base = int(backend.get('bus_base') or 0)
+    erase_addr = fmt_u32(bus_base + int(flash_offset))
+    intended = bytearray([int(erase_fill) & 0xFF]) * int(erase_size)
+    evidence = {
+        'contract_version': 1,
+        'operation_kind': 'erase',
+        'selected_erase_index': int(selected_erase_index),
+        'backend_erase_index': int(selected_erase_index) + 1,
+        'erase_address': erase_addr,
+        'program_address': erase_addr,
+        'offset': int(flash_offset),
+        'erase_size': int(erase_size),
+        'program_width': int(erase_size),
+        'intended_bytes': _program_bytes_hex(intended),
+        'pre_erase_bytes': _program_bytes_hex(pre_erase_bytes),
+        'pre_program_bytes': _program_bytes_hex(pre_erase_bytes),
+        'post_fault_bytes': _program_bytes_hex(post_erase_bytes),
+        'post_erase_bytes': _program_bytes_hex(post_erase_bytes),
+        'erase_trace_count': int(erase_trace_count),
+        'exact': True,
+    }
+    _cal_pc_fn = globals().get('_get_calibration_op_pc')
+    cal_pc = _cal_pc_fn('e', selected_erase_index) if callable(_cal_pc_fn) else None
+    if cal_pc:
+        evidence['fault_pc'] = cal_pc
+    _cal_ctx_fn = globals().get('_get_calibration_op_call_context')
+    cal_ctx = _cal_ctx_fn('e', selected_erase_index) if callable(_cal_ctx_fn) else None
+    if cal_ctx:
+        evidence['fault_call_context'] = cal_ctx
+    if uncorrectable_addresses:
+        evidence['word_marked_uncorrectable'] = True
+        evidence['uncorrectable_word_address'] = uncorrectable_addresses[0]
+        evidence['uncorrectable_word_addresses'] = list(uncorrectable_addresses)
+    return evidence
+
+
+def _build_trace_replay_erase_snapshot(
+    fault_at,
+    fault_type,
+    flash_base_addr,
+    flash_size,
+    page_size,
+    erase_fill,
+):
+    """Build the persistent storage snapshot for an interrupted_erase cut from traces."""
+    if '_replay_storage_read_bytes' in globals():
+        initial_bytes = _replay_storage_read_bytes(0, int(flash_size))
+    else:
+        initial_bytes = backend['data'].Flash.ReadBytes(0, int(flash_size))
+    flash_bytes = bytearray(to_py_bytes(initial_bytes))
+    fill_byte = int(erase_fill) & 0xFF
+    erases = list(erase_trace_loaded or ())
+    prev_wap = -1
+    for item in erases:
+        e_wap = int(item[1])
+        if e_wap < prev_wap:
+            raise ValueError('erase trace write positions must be monotonic')
+        prev_wap = e_wap
+
+    if trace_data_loaded:
+        if '_validated_writeback_trace' in globals():
+            trace_events = _validated_writeback_trace(trace_data_loaded)
+        elif 'validate_write_trace_width' in globals():
+            trace_events = validate_write_trace_width(trace_data_loaded)
+        else:
+            trace_events = [normalise_write_event(ev) for ev in trace_data_loaded]
+    else:
+        trace_events = []
+
+    target_erase_idx = int(fault_at)
+    writes_applied = 0
+    erase_cursor = 0
+
+    if 0 <= target_erase_idx < len(erases):
+        target_off, target_wap, target_raw_sz = erases[target_erase_idx]
+        target_off = int(target_off)
+        target_wap = int(target_wap)
+        target_sz = int(target_raw_sz) if int(target_raw_sz) > 0 else int(page_size)
+
+        for write_idx, flash_off, value, width in trace_events:
+            if write_idx > target_wap:
+                break
+            while erase_cursor < target_erase_idx and int(erases[erase_cursor][1]) < write_idx:
+                e_off, _e_wap, e_raw_sz = erases[erase_cursor]
+                e_sz = int(e_raw_sz) if int(e_raw_sz) > 0 else int(page_size)
+                _trace_replay_erase_region(flash_bytes, int(e_off), e_sz, fill_byte)
+                erase_cursor += 1
+            _trace_replay_write_value(flash_bytes, int(flash_off), int(value), int(width))
+            writes_applied += 1
+
+        while erase_cursor < target_erase_idx:
+            e_off, _e_wap, e_raw_sz = erases[erase_cursor]
+            e_sz = int(e_raw_sz) if int(e_raw_sz) > 0 else int(page_size)
+            _trace_replay_erase_region(flash_bytes, int(e_off), e_sz, fill_byte)
+            erase_cursor += 1
+
+        pre_erase_bytes = bytearray(flash_bytes[target_off:target_off + target_sz])
+        inherited_uncorr = ()
+        _snap_uncorr_fn = globals().get('_snapshot_mram_uncorrectable_offsets')
+        if callable(_snap_uncorr_fn):
+            try:
+                _live_uncorr = set(int(off) for off in (_snap_uncorr_fn() or ()))
+                if _live_uncorr:
+                    for _w_idx, _w_off, _w_val, _w_width in trace_events:
+                        if _w_idx > target_wap:
+                            break
+                        _w_end = int(_w_off) + int(_w_width)
+                        _live_uncorr = set(
+                            u for u in _live_uncorr if not (int(_w_off) <= u < _w_end)
+                        )
+                    for _e_item in erases[:target_erase_idx]:
+                        _e_start = int(_e_item[0])
+                        _e_len = int(_e_item[2]) if int(_e_item[2]) > 0 else int(page_size)
+                        _live_uncorr = set(
+                            u for u in _live_uncorr if not (_e_start <= u < _e_start + _e_len)
+                        )
+                inherited_uncorr = tuple(('nvm', int(off)) for off in sorted(_live_uncorr))
+            except Exception:
+                inherited_uncorr = ()
+
+        if torn_word_explicit and backend.get('kind') != 'mram':
+            expected_torn_word = torn_word
+            expected_torn_word_seed = torn_word_seed
+        else:
+            expected_torn_word = mram_torn_word
+            expected_torn_word_seed = mram_torn_word_seed
+        program_unit = int(
+            getattr(backend.get('data'), 'ProgramUnitSize', 4) or 4
+        )
+        prefix_state = PersistentState.from_bytes(
+            flash_bytes,
+            name='nvm',
+            base_address=int(flash_base_addr),
+            uncorrectable_words=inherited_uncorr,
+        )
+        target_op = {
+            'kind': 'erase',
+            'erase_index': target_erase_idx + 1,
+            'operation_index': target_erase_idx,
+            'offset': target_off,
+            'writes_at_this_point': target_wap,
+            'erase_size': target_sz,
+        }
+        cut_state = apply_interrupted_operation(
+            prefix_state,
+            target_op,
+            fault_type=fault_type,
+            backend_kind=backend.get('kind'),
+            torn_word_mode=expected_torn_word,
+            erase_fill=fill_byte,
+            corruption_seed=expected_torn_word_seed,
+            page_size=int(page_size),
+            program_unit=program_unit,
+        )
+        result_bytes = bytearray(cut_state.region('nvm').materialize())
+        uncorr_offsets = sorted(int(off) for _reg, off in cut_state.uncorrectable_words)
+        uncorr_addrs = [
+            fmt_u32(int(flash_base_addr) + int(off)) for off in uncorr_offsets
+        ]
+        if uncorr_offsets and expected_torn_word == 'uncorrectable':
+            if backend.get('kind') == 'mram':
+                _req_mram = globals().get('_require_mram_uncorrectable_support')
+                if callable(_req_mram):
+                    _req_mram()
+            elif torn_word_explicit:
+                _req_flash = globals().get('_require_torn_word_support')
+                if callable(_req_flash):
+                    _req_flash()
+        post_erase_bytes = bytearray(result_bytes[target_off:target_off + target_sz])
+        faulted_flash = to_clr_bytes(result_bytes)
+        if '_replay_storage_write_bytes' in globals():
+            _replay_storage_write_bytes(0, faulted_flash)
+        else:
+            backend['data'].Flash.WriteBytes(0, faulted_flash)
+        mram_evidence = None
+        if backend.get('kind') == 'mram':
+            mram_evidence = _deferred_mram_erase_replay_fault_evidence(
+                target_erase_idx,
+                target_off,
+                target_sz,
+                fill_byte,
+                pre_erase_bytes,
+                post_erase_bytes,
+                len(erases),
+                uncorrectable_addresses=uncorr_addrs,
+            )
+        return (
+            faulted_flash,
+            result_bytes,
+            True,
+            int(target_off) + int(flash_base_addr),
+            target_erase_idx,
+            uncorr_offsets,
+            uncorr_addrs,
+            mram_evidence,
+            writes_applied,
+        )
+
+    # Erase index out of range: replay all completed operations cleanly.
+    for write_idx, flash_off, value, width in trace_events:
+        while erase_cursor < len(erases) and int(erases[erase_cursor][1]) < write_idx:
+            e_off, _e_wap, e_raw_sz = erases[erase_cursor]
+            e_sz = int(e_raw_sz) if int(e_raw_sz) > 0 else int(page_size)
+            _trace_replay_erase_region(flash_bytes, int(e_off), e_sz, fill_byte)
+            erase_cursor += 1
+        _trace_replay_write_value(flash_bytes, int(flash_off), int(value), int(width))
+        writes_applied += 1
+    while erase_cursor < len(erases):
+        e_off, _e_wap, e_raw_sz = erases[erase_cursor]
+        e_sz = int(e_raw_sz) if int(e_raw_sz) > 0 else int(page_size)
+        _trace_replay_erase_region(flash_bytes, int(e_off), e_sz, fill_byte)
+        erase_cursor += 1
+    faulted_flash = to_clr_bytes(flash_bytes)
+    if '_replay_storage_write_bytes' in globals():
+        _replay_storage_write_bytes(0, faulted_flash)
+    else:
+        backend['data'].Flash.WriteBytes(0, faulted_flash)
+    return (
+        faulted_flash,
+        flash_bytes,
+        False,
+        0,
+        len(erases),
+        [],
+        [],
+        None,
+        writes_applied,
+    )
+
+
 def run_trace_replay_fault_native(fault_at, fault_type='w'):
     import os as _os_native
 
@@ -28609,7 +28874,7 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
         return None
 
     fault_base = _base_fault_type_code(fault_type)
-    if fault_base not in _TRACE_REPLAY_SUPPORTED_FAULT_TYPES:
+    if fault_base not in _TRACE_REPLAY_SUPPORTED_FAULT_TYPES or fault_base == 'e':
         return None
 
     # Writeback mode requires Python-level buffer simulation — the native
@@ -28966,22 +29231,30 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
             return _writeback_trace_validation_result(fault_at, fault_type, _trace_error)
     if fault_base not in _TRACE_REPLAY_SUPPORTED_FAULT_TYPES:
         return run_execute_fault(fault_at, fault_type=fault_type)
-    if writeback_active() and fault_base in _TRACE_REPLAY_WRITE_FAULT_TYPES:
+    if writeback_active() and (
+        fault_base in _TRACE_REPLAY_WRITE_FAULT_TYPES or fault_base == 'e'
+    ):
         log('fp={} trace_replay_fallback writeback active for {}'.format(fault_at, fault_type))
         return run_execute_fault(fault_at, fault_type=fault_type)
     native_result = run_trace_replay_fault_native(fault_at, fault_type=fault_type)
     if native_result is not None:
         return native_result
 
+    import os as _os2
     if trace_data_loaded is None:
         try:
             if (
                 backend.get('kind') == 'mram'
                 and program_trace_file_path
+                and _os2.path.exists(program_trace_file_path)
             ):
                 trace_data_loaded = _mram_program_trace_events_for_replay(
                     program_trace_file_path
                 )
+            elif trace_file_path and _os2.path.exists(trace_file_path):
+                trace_data_loaded = load_trace_data(trace_file_path)
+            elif fault_base == 'e':
+                trace_data_loaded = []
             else:
                 trace_data_loaded = load_trace_data(trace_file_path)
         except Exception as exc:
@@ -28993,23 +29266,23 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
             return run_execute_fault(fault_at, fault_type=fault_type)
         log('trace_replay: loaded {} write entries from {}'.format(
             len(trace_data_loaded), trace_file_path))
-    if not trace_data_loaded:
+    if not trace_data_loaded and fault_base != 'e':
         if writeback_active():
             _writeback_snapshot_reconstruction_status = {
                 'status': 'disabled', 'reason': 'empty_write_trace'
             }
         return run_execute_fault(fault_at, fault_type=fault_type)
-    try:
-        _validated_writeback_trace(trace_data_loaded)
-    except Exception:
-        if writeback_active():
-            _writeback_snapshot_reconstruction_status = {
-                'status': 'disabled', 'reason': 'width_ambiguous_trace'
-            }
-        return run_execute_fault(fault_at, fault_type=fault_type)
-    if erase_trace_loaded is None and erase_trace_file_path:
-        import os as _os2
-        if _os2.path.exists(erase_trace_file_path):
+    if trace_data_loaded:
+        try:
+            _validated_writeback_trace(trace_data_loaded)
+        except Exception:
+            if writeback_active():
+                _writeback_snapshot_reconstruction_status = {
+                    'status': 'disabled', 'reason': 'width_ambiguous_trace'
+                }
+            return run_execute_fault(fault_at, fault_type=fault_type)
+    if erase_trace_loaded is None:
+        if erase_trace_file_path and _os2.path.exists(erase_trace_file_path):
             try:
                 erase_trace_loaded = load_erase_trace_data(
                     erase_trace_file_path,
@@ -29023,10 +29296,19 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
                 return run_execute_fault(fault_at, fault_type=fault_type)
             log('trace_replay: loaded {} erase entries from {}'.format(
                 len(erase_trace_loaded), erase_trace_file_path))
+        elif globals().get('erase_trace_file_bin_path') and _os2.path.exists(globals().get('erase_trace_file_bin_path')):
+            _erase_bin_p = globals().get('erase_trace_file_bin_path')
+            try:
+                erase_trace_loaded = _load_erase_trace_bin_data(_erase_bin_p)
+            except Exception as exc:
+                log('trace_replay: failed to load binary erase trace ({}); falling back to execute'.format(exc))
+                return run_execute_fault(fault_at, fault_type=fault_type)
+            log('trace_replay: loaded {} binary erase entries from {}'.format(
+                len(erase_trace_loaded), _erase_bin_p))
         else:
             erase_trace_loaded = []
-    if erase_trace_loaded is None:
-        erase_trace_loaded = []
+    if fault_base == 'e' and not erase_trace_loaded:
+        return run_execute_fault(fault_at, fault_type=fault_type)
 
     fp_t0 = _time.time()
     cpu_ref = monitor.Machine['sysbus.cpu']
@@ -29075,6 +29357,7 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
     mram_power_loss_width = 4
     fault_uncorrectable_offsets = []
     fault_uncorrectable_addresses = []
+    erase_mram_fault_evidence = None
 
     if is_non_power_write_fault:
         faulted_flash, fault_injected, fault_address, writes_applied, fault_snapshot_word = \
@@ -29088,6 +29371,25 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
             )
         fault_snapshot_bytes = None
         actual_writes = max(0, int(fault_at)) if fault_injected else writes_applied
+    elif fault_base == 'e':
+        (
+            faulted_flash,
+            fault_snapshot_bytes,
+            fault_injected,
+            fault_address,
+            actual_writes,
+            fault_uncorrectable_offsets,
+            fault_uncorrectable_addresses,
+            erase_mram_fault_evidence,
+            writes_applied,
+        ) = _build_trace_replay_erase_snapshot(
+            fault_at,
+            fault_type,
+            flash_base_addr,
+            flash_size,
+            page_size,
+            erase_fill,
+        )
     elif writeback_active():
         if mram_torn_word == 'uncorrectable':
             raise Exception(
@@ -29153,8 +29455,9 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
             while erase_idx < len(pending_erases) and pending_erases[erase_idx][0] < write_idx:
                 e_wap, e_off, e_sz = pending_erases[erase_idx]
                 erase_buf = System.Array.CreateInstance(System.Byte, e_sz)
+                _ef_byte = int(erase_fill) & 0xFF
                 for bi in range(e_sz):
-                    erase_buf[bi] = 0xFF
+                    erase_buf[bi] = _ef_byte
                 _replay_storage_write_bytes(int(e_off), erase_buf)
                 erase_idx += 1
 
@@ -29238,8 +29541,9 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
         while erase_idx < len(pending_erases) and pending_erases[erase_idx][0] <= fault_at:
             e_wap, e_off, e_sz = pending_erases[erase_idx]
             erase_buf = System.Array.CreateInstance(System.Byte, e_sz)
+            _ef_byte = int(erase_fill) & 0xFF
             for bi in range(e_sz):
-                erase_buf[bi] = 0xFF
+                erase_buf[bi] = _ef_byte
             _replay_storage_write_bytes(int(e_off), erase_buf)
             erase_idx += 1
         actual_writes = (
@@ -29253,7 +29557,9 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
         faulted_flash = _replay_storage_read_bytes(0, flash_size)
         fault_snapshot_bytes = to_py_bytes(faulted_flash)
 
-    if backend.get('kind') == 'mram' or _mram_uncorrectable_target() is not None:
+    if fault_base != 'e' and (
+        backend.get('kind') == 'mram' or _mram_uncorrectable_target() is not None
+    ):
         inherited_marks = set(_snapshot_mram_uncorrectable_offsets())
         inherited_marks.update(
             int(offset) for offset in fault_uncorrectable_offsets
@@ -29264,9 +29570,10 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
             for offset in fault_uncorrectable_offsets
         ]
 
-    mram_fault_evidence = None
+    mram_fault_evidence = erase_mram_fault_evidence
     if (
-        fault_injected
+        mram_fault_evidence is None
+        and fault_injected
         and mram_power_loss_torn
         and backend.get('kind') == 'mram'
     ):
@@ -29367,7 +29674,7 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
         )
         _replay_cut_info = {
             'cut': 1,
-            'operation': 'write',
+            'operation': 'erase' if fault_base == 'e' else 'write',
             'operation_index': int(fault_at),
             'fault_at': int(fault_at),
             'fault_type': fault_type,
@@ -37511,6 +37818,8 @@ def _execute_main_dispatch():
                 program_trace_file_path
                 and _os.path.exists(program_trace_file_path)
             )
+            or (erase_trace_file_bin_path and _os.path.exists(erase_trace_file_bin_path))
+            or (erase_trace_file_path and _os.path.exists(erase_trace_file_path))
         )
         use_trace_replay = (
             backend['kind'] in ('fast', 'mram')

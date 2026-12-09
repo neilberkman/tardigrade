@@ -13,6 +13,14 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- Added `interrupted_erase` (`e`) to execute-mode trace replay
+  (`TRACE_REPLAY_FAULT_TYPES` in `scripts/fault_types.py`,
+  `_TRACE_REPLAY_SUPPORTED_FAULT_TYPES` and `_build_trace_replay_erase_snapshot`
+  in `scripts/run_runtime_fault_sweep.py`, and erase-only trace support in
+  `scripts/sweep.py` and `scripts/renode_runner.py`), reconstructing persistent
+  storage at erase cuts from calibration write and erase traces with the same
+  interrupted-operation model used by first-cut accounting while retaining live
+  `trace_replay_cross_check` verification for selected erase cuts.
 - `--quick`, `--fault-start`, and `--fault-end` options on
   `scripts/run_scenario.py`, plus `SIGINT`/`SIGTERM` child process-group
   teardown and temporary directory cleanup.
