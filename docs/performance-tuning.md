@@ -359,7 +359,7 @@ When to enable vs skip:
   cold result for that boot and switches remaining boots to cold
   (`fallback_to_cold: true`), **and** marks the campaign verdict `INCONCLUSIVE`
   and fails `--require-complete-state-search`
-  (`snapshot_start.verifications_failed`) because up to `verify_every - 1`
+  (`recovery_state_search.snapshot_start.verifications_failed`) because up to `verify_every - 1`
   earlier snapshot-started boots between the last passing check and the
   mismatch were not verified cold.
 

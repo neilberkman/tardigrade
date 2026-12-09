@@ -263,6 +263,7 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `total_differing_bytes` | integer | `diagnostic` | no | — | Sum of differing bytes across snapshot comparisons. |
 | `total_ranges` | integer | `diagnostic` | no | — | Total differing byte ranges across snapshot comparisons. |
 | `total_writes` | integer | `diagnostic` | no | — | Total calibrated writes when recorded in summary. |
+| `writes_cap` | object \\| null | `diagnostic` | no | — | Recorded when fault_sweep.max_writes_cap truncated calibrated writes ({calibrated, cap}). |
 | `trace_replay_cross_check` | object \\| null | `diagnostic` | no | — | Trace-replay cross-check diagnostic summary. |
 | `trace_replay_cross_check_checked_indices` | object \\| null | `diagnostic` | no | — | Write/erase indices verified by trace-replay cross-checks ({program: [...], erase: [...]}). |
 | `truncated` | boolean | `diagnostic` | no | — | True when a diagnostic list was truncated. |

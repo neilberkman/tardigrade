@@ -468,7 +468,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("mode", "string", "`runtime`", "always", "Sweep execution mode (only `runtime` is supported)."),
             _f("max_writes", "int | `auto`", "`auto`", "always", "Maximum write points to plan (`0` for control-only, or `auto` from calibration)."),
             _f("max_otp_blows", "int (> 0)", "none", "OTP platforms", "Cap on planned OTP fuse-blow fault points."),
-            _f("max_writes_cap", "int (> 0)", "`100000`", "always", "Upper bound when `max_writes: auto`."),
+            _f("max_writes_cap", "int (> 0)", "`100000`", "always", "Upper bound when `max_writes: auto`. Writes after `max_writes_cap` are not cut; when truncation occurs, the report records `summary.runtime_sweep.writes_cap`, sets `has_warnings: true`, and appends a warning to the verdict."),
             _f("max_step_limit", "int (> 0)", "none", "always", "Maximum CPU instructions per boot before timeout."),
             _f("run_duration", "float | string (> 0)", "`\"0.5\"`", "always", "Emulated virtual-time budget per boot in seconds."),
             _f("calibration_time_slice", "float | string (> 0)", "none", "always", "Emulated polling interval during calibration in seconds."),

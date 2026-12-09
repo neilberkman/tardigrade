@@ -1149,7 +1149,7 @@ fault_sweep:
   max_step_limit: 20000000 # optional explicit CPU instruction limit
 ```
 
-In `evaluation_mode: execute`, `max_writes: auto` runs the firmware once during calibration and counts NVM writes. In `evaluation_mode: state`, `max_writes: auto` derives the write count from slot geometry (`exec.size // write_granularity`) without running the firmware. Set a fixed number if you know it. `max_writes_cap` (default 100000) is a safety limit.
+In `evaluation_mode: execute`, `max_writes: auto` runs the firmware once during calibration and counts NVM writes. In `evaluation_mode: state`, `max_writes: auto` derives the write count from slot geometry (`exec.size // write_granularity`) without running the firmware. Set a fixed number if you know it. `max_writes_cap` (default 100000) is a safety limit: writes after `max_writes_cap` are not cut, and when truncation occurs the report names it in `summary.runtime_sweep.writes_cap`, sets `summary.has_warnings: true`, and appends a warning suffix to the verdict.
 
 When `max_step_limit` is omitted, Tardigrade derives it at runtime from
 `run_duration` and the emulated CPU's `PerformanceInMips`, with two-times
@@ -4044,8 +4044,8 @@ fault_sweep:
   passing check were not verified cold, the audit verdict becomes
   `INCONCLUSIVE`, `security_aggregate` marks the run inconclusive, and
   `--require-complete-state-search` fails naming
-  `snapshot_start.verifications_failed` (or
-  `snapshot_start.followup_verifications_failed`).
+  `recovery_state_search.snapshot_start.verifications_failed` (or
+  `recovery_state_search.snapshot_start.followup_verifications_failed`).
   `recovery_state_search.snapshot_start` records both `capture_wall_s` and
   `verification_wall_s` (the wall time of discarded verification boots), which
   `tardigrade perf analyze` reconciles under
@@ -6821,7 +6821,7 @@ Renode emulation clock settings.
 | `mode` | string | `runtime` | always | Sweep execution mode (only `runtime` is supported). |
 | `max_writes` | int \| `auto` | `auto` | always | Maximum write points to plan (`0` for control-only, or `auto` from calibration). |
 | `max_otp_blows` | int (> 0) | none | OTP platforms | Cap on planned OTP fuse-blow fault points. |
-| `max_writes_cap` | int (> 0) | `100000` | always | Upper bound when `max_writes: auto`. |
+| `max_writes_cap` | int (> 0) | `100000` | always | Upper bound when `max_writes: auto`. Writes after `max_writes_cap` are not cut; when truncation occurs, the report records `summary.runtime_sweep.writes_cap`, sets `has_warnings: true`, and appends a warning to the verdict. |
 | `max_step_limit` | int (> 0) | none | always | Maximum CPU instructions per boot before timeout. |
 | `run_duration` | float \| string (> 0) | `"0.5"` | always | Emulated virtual-time budget per boot in seconds. |
 | `calibration_time_slice` | float \| string (> 0) | none | always | Emulated polling interval during calibration in seconds. |

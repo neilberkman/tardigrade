@@ -584,6 +584,18 @@ def _runtime_sweep_summary_schema() -> Dict[str, Any]:
             "total_differing_bytes": _nonneg_int("Sum of differing bytes across snapshot comparisons.", stability="diagnostic"),
             "total_ranges": _nonneg_int("Total differing byte ranges across snapshot comparisons.", stability="diagnostic"),
             "total_writes": _nonneg_int("Total calibrated writes when recorded in summary.", stability="diagnostic"),
+            "writes_cap": _prop(
+                "object",
+                "Recorded when fault_sweep.max_writes_cap truncated calibrated writes ({calibrated, cap}).",
+                stability="diagnostic",
+                nullable=True,
+                additionalProperties=False,
+                properties={
+                    "calibrated": _nonneg_int("Calibrated write count before applying max_writes_cap.", stability="diagnostic"),
+                    "cap": _nonneg_int("Applied fault_sweep.max_writes_cap limit.", stability="diagnostic"),
+                },
+                required=["calibrated", "cap"],
+            ),
             "trace_replay_cross_check": _prop("object", "Trace-replay cross-check diagnostic summary.", stability="diagnostic", nullable=True, additionalProperties=True),
             "trace_replay_cross_check_checked_indices": _prop("object", "Write/erase indices verified by trace-replay cross-checks ({program: [...], erase: [...]}).", stability="diagnostic", nullable=True, additionalProperties=True),
             "truncated": _prop("boolean", "True when a diagnostic list was truncated.", stability="diagnostic"),

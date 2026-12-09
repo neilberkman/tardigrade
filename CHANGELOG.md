@@ -1258,6 +1258,33 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Instruction-skip finding validation (`scripts/finding_validator.py`) no
+  longer dismisses a finding as `defense_in_depth` when skip-model replay fails
+  in infrastructure or times out (keeping it reportable as `stage: validated`,
+  `disposition: replay_infrastructure_error`), and `candidate_findings > 0` now
+  marks `security_aggregate.status` as `INCONCLUSIVE` when no validated
+  findings exist (with invalidated `candidate`/`dismissed` rows excluded from
+  `security_bypass_points`).
+- Fixed `fault_sweep.phase2_fault.state_search.first_cuts` reference docs to
+  document its actual `mapping` type and `quick` default, recorded
+  `first_cut_mode` in `recovery_state_search` summaries and console output, and
+  rejected `first_cut_mode: quick` under `--require-complete-state-search`.
+- Generation-two+ recovery state searches with `cross_check_every > 0` now
+  cross-check the first generation-two state in addition to every
+  `cross_check_every`th boot so small searches run at least one live check, and
+  `--require-complete-state-search` now rejects zero live cross-checks without
+  a passing `determinism_preflight` when generation-two+ states were booted or
+  `cross_check_every: 0`.
+- Sampled `snapshot_start` verification mismatches (`verifications_failed > 0`
+  or `followup_verifications_failed > 0`) now fail closed: verdicts become
+  `INCONCLUSIVE`, `security_aggregate` marks the run inconclusive, and
+  `--require-complete-state-search` rejects non-zero mismatch counts even after
+  cold-boot fallback because earlier snapshot-started boots were unverified.
+- When `fault_sweep.max_writes_cap` truncates calibrated writes, the report now
+  records `summary.runtime_sweep.writes_cap: {calibrated, cap}`, sets
+  `summary.has_warnings: true`, appends
+  `(WARNING: writes M..N-1 not cut: max_writes_cap)` to the verdict, and
+  preserves `writes_cap` across `tardigrade report --rejudge`.
 - Non-timed-out faulted rows with `semantic_observation_failures` (such as an
   absent semantic assertion path or out-of-range list index) now record the
   `semantic_observation` issue reason and count in `issue_points` and

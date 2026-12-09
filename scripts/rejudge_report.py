@@ -790,7 +790,7 @@ def rejudge_report(
             expected_control_points=mf_expected_ctrl,
             repo_root=repo_root,
         )
-        for preserve_key in ("wall_time_s", "memory", "dropped_fault_types"):
+        for preserve_key in ("wall_time_s", "memory", "dropped_fault_types", "writes_cap"):
             if preserve_key in orig_mf and preserve_key not in rejudged_mf_summary:
                 rejudged_mf_summary[preserve_key] = copy.deepcopy(orig_mf[preserve_key])
 
@@ -864,7 +864,7 @@ def rejudge_report(
     )
 
     # Preserve non-verdict telemetry and merged state-search metadata from the saved report.
-    for preserve_key in ("wall_time_s", "memory", "dropped_fault_types", "control_error"):
+    for preserve_key in ("wall_time_s", "memory", "dropped_fault_types", "writes_cap", "control_error"):
         if preserve_key in orig_rs and preserve_key not in sweep_summary:
             sweep_summary[preserve_key] = copy.deepcopy(orig_rs[preserve_key])
     if (
