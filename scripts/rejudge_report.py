@@ -1,0 +1,788 @@
+# Copyright (c) 2026 Neil Berkman
+# SPDX-License-Identifier: Apache-2.0
+
+"""Re-evaluate saved audit report rows against a profile without booting Renode."""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from audit_report import (
+    apply_complete_state_search_policy,
+    apply_unclassified_finding_policy,
+    compute_verdict,
+    ownership_plan_for_report,
+    qualify_ownership_verdict,
+    summarize_runtime_sweep,
+)
+from fault_classification import (
+    result_has_initial_timeout,
+    result_is_infrastructure_error,
+    result_is_skipped,
+)
+from profile_loader import ExpectConfig, ProfileConfig, load_profile
+from report_security_status import attach_security_aggregate
+from result_checks import (
+    UNCORRECTABLE_CUT_WORD_FINDING,
+    _invariant_finding_codes,
+    annotate_result_checks,
+)
+
+
+class RejudgeError(ValueError):
+    """Raised when a saved report lacks the evidence required for rejudging."""
+
+
+_BOOTED_OUTCOMES = frozenset({
+    "success",
+    "previous_image",
+    "wrong_image",
+    "checks_failed",
+    "memory_checks_unmet",
+})
+
+_SEMANTIC_INVARIANTS = frozenset({
+    "state_relations",
+    "durable_records",
+    "durable_monotonic",
+    "durable_sequence",
+    "atomic_commit",
+    "no_partial_record",
+    "state_continuity",
+    "key_value_integrity",
+})
+
+_STALE_DERIVED_ROW_FIELDS = (
+    "effective_outcome",
+    "effective_failed_checks",
+    "failed_checks_detail",
+    "invariant_violations",
+    "invariant_evaluation_errors",
+    "semantic_assertion_failures",
+    "semantic_observation_failures",
+    "metadata_delta_violations",
+    "known_finding",
+    "known_findings",
+    "known_finding_class",
+    "known_finding_classes",
+)
+
+
+def _row_label(row: Any, index: int, *, section: str = "runtime_sweep_results") -> str:
+    base = "{}[{}]".format(section, index)
+    if not isinstance(row, Mapping):
+        return base
+    tags: List[str] = []
+    point_id = row.get("point_id")
+    if point_id:
+        tags.append(str(point_id))
+    elif row.get("is_control"):
+        tags.append("control")
+    elif row.get("fault_at") is not None:
+        ft = str(row.get("fault_type") or "w")
+        tags.append("{}[{}]".format(ft, row.get("fault_at")))
+    state_id = row.get("state_identity")
+    if not state_id and isinstance(row.get("recovery_state_search"), Mapping):
+        state_id = row["recovery_state_search"].get("state_identity")
+    if state_id:
+        tags.append("state={}".format(str(state_id)[:12]))
+    if tags:
+        return "{} ({})".format(base, ", ".join(tags))
+    return base
+
+
+def _parse_int_value(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(text, 0)
+        except ValueError:
+            return None
+    return None
+
+
+def _row_has_semantic_state(row: Mapping[str, Any]) -> bool:
+    if isinstance(row.get("semantic_state"), Mapping):
+        return True
+    if isinstance(row.get("fault_semantic_state"), Mapping):
+        return True
+    cycles = row.get("boot_cycles")
+    if isinstance(cycles, list):
+        for cycle in cycles:
+            if isinstance(cycle, Mapping) and isinstance(cycle.get("semantic_state"), Mapping):
+                return True
+    return False
+
+
+def _memory_check_holds(actual: int, op: str, expected: Optional[int], mask: int) -> bool:
+    masked = int(actual) & int(mask)
+    if op == "nonzero":
+        return masked != 0
+    if expected is None:
+        return False
+    target = int(expected) & int(mask)
+    if op == "eq":
+        return masked == target
+    if op == "ne":
+        return masked != target
+    if op == "ge":
+        return masked >= target
+    if op == "le":
+        return masked <= target
+    return False
+
+
+def _match_observed_memory_check(
+    check: Any,
+    check_index: int,
+    observed_list: List[Mapping[str, Any]],
+) -> Optional[Mapping[str, Any]]:
+    # Prefer exact address or symbol match; fall back to index match.
+    target_addr = getattr(check, "address", None)
+    target_sym = getattr(check, "symbol", None)
+    for item in observed_list:
+        if not isinstance(item, Mapping):
+            continue
+        if target_sym is not None and item.get("symbol") == target_sym:
+            return item
+        if target_addr is not None:
+            obs_addr = _parse_int_value(item.get("address"))
+            if obs_addr is not None and obs_addr == int(target_addr):
+                return item
+    for item in observed_list:
+        if isinstance(item, Mapping) and item.get("index") == check_index:
+            return item
+    if 0 <= check_index < len(observed_list) and isinstance(observed_list[check_index], Mapping):
+        return observed_list[check_index]
+    return None
+
+
+def _validate_and_reapply_row(
+    row: Dict[str, Any],
+    index: int,
+    profile: ProfileConfig,
+    *,
+    section: str = "runtime_sweep_results",
+    had_original_observation_failures: bool = False,
+) -> None:
+    label = _row_label(row, index, section=section)
+    if not isinstance(row, dict):
+        raise RejudgeError("cannot rejudge {}: row must be a mapping".format(label))
+    if "signals" not in row or not isinstance(row.get("signals"), dict):
+        raise RejudgeError(
+            "cannot rejudge {}: missing required field 'signals'".format(label)
+        )
+    if (
+        result_is_skipped(row)
+        or result_has_initial_timeout(row)
+        or result_is_infrastructure_error(row)
+    ):
+        return
+
+    boot_outcome = row.get("boot_outcome")
+    if not isinstance(boot_outcome, str) or not boot_outcome.strip():
+        raise RejudgeError(
+            "cannot rejudge {}: missing required field 'boot_outcome'".format(label)
+        )
+    outcome_norm = boot_outcome.strip().lower()
+    booted = outcome_norm in _BOOTED_OUTCOMES
+    signals = row["signals"]
+    sc = profile.success_criteria
+
+    # Re-apply success_criteria against recorded signals and refuse when required
+    # evidence for an enabled criterion is absent.
+    criteria_flipped_fail: List[str] = []
+    criteria_checked: List[Tuple[str, bool, Optional[bool]]] = []
+
+    if sc.marker_address is not None:
+        has_marker_actual = "marker_actual" in signals and signals.get("marker_actual") is not None
+        has_marker_ok = "marker_ok" in signals and signals.get("marker_ok") is not None
+        if not has_marker_actual and not has_marker_ok:
+            raise RejudgeError(
+                "cannot rejudge {}: missing required field 'signals.marker_ok' "
+                "(or 'signals.marker_actual') for success_criteria.marker_address".format(
+                    label
+                )
+            )
+        prev_ok = bool(signals["marker_ok"]) if has_marker_ok else None
+        if has_marker_actual and sc.marker_value is not None:
+            actual_val = _parse_int_value(signals.get("marker_actual"))
+            if actual_val is None:
+                raise RejudgeError(
+                    "cannot rejudge {}: invalid 'signals.marker_actual' value {!r}".format(
+                        label, signals.get("marker_actual")
+                    )
+                )
+            new_ok = actual_val == int(sc.marker_value)
+            signals["marker_ok"] = new_ok
+        else:
+            new_ok = bool(signals["marker_ok"])
+        criteria_checked.append(("marker", new_ok, prev_ok))
+        if not new_ok:
+            criteria_flipped_fail.append("marker")
+
+    if sc.vtor_in_slot:
+        has_vtor = (
+            ("vtor_final" in signals and signals.get("vtor_final") is not None)
+            or ("vtor" in signals and signals.get("vtor") is not None)
+        )
+        has_vtor_ok = "vtor_ok" in signals and signals.get("vtor_ok") is not None
+        if not has_vtor and not has_vtor_ok:
+            raise RejudgeError(
+                "cannot rejudge {}: missing required field 'signals.vtor_ok' "
+                "(or 'signals.vtor') for success_criteria.vtor_in_slot".format(label)
+            )
+        prev_ok = bool(signals["vtor_ok"]) if has_vtor_ok else None
+        if has_vtor:
+            raw_vtor = signals.get("vtor_final")
+            if raw_vtor is None:
+                raw_vtor = signals.get("vtor")
+            vtor_val = _parse_int_value(raw_vtor)
+            if vtor_val is None:
+                raise RejudgeError(
+                    "cannot rejudge {}: invalid 'signals.vtor' value {!r}".format(
+                        label, raw_vtor
+                    )
+                )
+            slots = getattr(getattr(profile, "memory", None), "slots", {}) or {}
+            if sc.vtor_in_slot == "any":
+                new_ok = any(
+                    slot.base <= vtor_val < slot.base + slot.size
+                    for slot in slots.values()
+                )
+            elif sc.vtor_in_slot in slots:
+                slot = slots[sc.vtor_in_slot]
+                new_ok = slot.base <= vtor_val < slot.base + slot.size
+                if new_ok and sc.vector_table_offset:
+                    new_ok = (vtor_val - slot.base) == int(sc.vector_table_offset)
+            else:
+                new_ok = bool(signals.get("vtor_ok", False))
+            signals["vtor_ok"] = new_ok
+        else:
+            new_ok = bool(signals["vtor_ok"])
+        criteria_checked.append(("vtor", new_ok, prev_ok))
+        if not new_ok:
+            criteria_flipped_fail.append("vtor")
+
+    if sc.pc_in_slot:
+        has_pc = "pc" in signals and signals.get("pc") is not None
+        has_pc_ok = "pc_ok" in signals and signals.get("pc_ok") is not None
+        if not has_pc and not has_pc_ok:
+            raise RejudgeError(
+                "cannot rejudge {}: missing required field 'signals.pc_ok' "
+                "(or 'signals.pc') for success_criteria.pc_in_slot".format(label)
+            )
+        prev_ok = bool(signals["pc_ok"]) if has_pc_ok else None
+        if has_pc:
+            pc_val = _parse_int_value(signals.get("pc"))
+            slots = getattr(getattr(profile, "memory", None), "slots", {}) or {}
+            if pc_val is not None and sc.pc_in_slot in slots:
+                slot = slots[sc.pc_in_slot]
+                new_ok = slot.base <= pc_val < slot.base + slot.size
+                signals["pc_ok"] = new_ok
+            else:
+                new_ok = bool(signals.get("pc_ok", False))
+        else:
+            new_ok = bool(signals["pc_ok"])
+        criteria_checked.append(("pc", new_ok, prev_ok))
+        if not new_ok:
+            criteria_flipped_fail.append("pc")
+
+    if sc.memory_checks:
+        success_checks = signals.get("success_checks")
+        if not isinstance(success_checks, dict):
+            success_checks = row.get("success_checks")
+        observed_mc = (
+            success_checks.get("memory_checks")
+            if isinstance(success_checks, dict)
+            and isinstance(success_checks.get("memory_checks"), list)
+            else None
+        )
+        has_mc_ok = "memory_checks_ok" in signals and signals.get("memory_checks_ok") is not None
+        has_failed_mc = isinstance(signals.get("failed_memory_checks"), list) or isinstance(
+            row.get("failed_memory_checks"), list
+        )
+        if observed_mc is None and not has_mc_ok and not has_failed_mc:
+            raise RejudgeError(
+                "cannot rejudge {}: missing required field 'signals.memory_checks_ok' "
+                "(or 'success_checks.memory_checks') for success_criteria.memory_checks".format(
+                    label
+                )
+            )
+        prev_mc_ok = bool(signals["memory_checks_ok"]) if has_mc_ok else None
+        if observed_mc is not None:
+            recomputed_checks = []
+            failed_mc = []
+            for mc_idx, check in enumerate(sc.memory_checks):
+                matched_obs = _match_observed_memory_check(check, mc_idx, observed_mc)
+                if matched_obs is None or "actual" not in matched_obs or matched_obs.get("actual") is None:
+                    raise RejudgeError(
+                        "cannot rejudge {}: missing required field "
+                        "'success_checks.memory_checks[{}].actual' for configured memory_check".format(
+                            label, mc_idx
+                        )
+                    )
+                actual_int = _parse_int_value(matched_obs.get("actual"))
+                if actual_int is None:
+                    raise RejudgeError(
+                        "cannot rejudge {}: invalid 'success_checks.memory_checks[{}].actual' value {!r}".format(
+                            label, mc_idx, matched_obs.get("actual")
+                        )
+                    )
+                ok = _memory_check_holds(
+                    actual_int,
+                    str(check.op),
+                    check.expected_value,
+                    int(check.mask),
+                )
+                entry = dict(matched_obs)
+                entry["index"] = mc_idx
+                entry["op"] = str(check.op)
+                entry["mask"] = int(check.mask)
+                if check.expected_value is not None:
+                    entry["expected"] = int(check.expected_value)
+                entry["ok"] = ok
+                recomputed_checks.append(entry)
+                if not ok:
+                    failed_mc.append(entry)
+            if isinstance(success_checks, dict):
+                success_checks["memory_checks"] = recomputed_checks
+            signals["memory_checks_ok"] = len(failed_mc) == 0
+            if failed_mc:
+                signals["failed_memory_checks"] = failed_mc
+                row["failed_memory_checks"] = failed_mc
+            else:
+                signals.pop("failed_memory_checks", None)
+                row.pop("failed_memory_checks", None)
+            new_mc_ok = len(failed_mc) == 0
+        else:
+            new_mc_ok = bool(signals.get("memory_checks_ok", not has_failed_mc))
+        criteria_checked.append(("memory_checks", new_mc_ok, prev_mc_ok))
+        if not new_mc_ok:
+            criteria_flipped_fail.append("memory_checks")
+
+    if sc.config_checks:
+        success_checks = signals.get("success_checks") or row.get("success_checks")
+        if (
+            "config_checks_ok" not in signals
+            and not (isinstance(success_checks, dict) and "config_checks" in success_checks)
+        ):
+            raise RejudgeError(
+                "cannot rejudge {}: missing required field 'signals.config_checks_ok' "
+                "(or 'success_checks.config_checks') for success_criteria.config_checks".format(
+                    label
+                )
+            )
+
+    if sc.boot_register_values:
+        success_checks = signals.get("success_checks") or row.get("success_checks")
+        if (
+            "boot_register_values_ok" not in signals
+            and not (
+                isinstance(success_checks, dict)
+                and "boot_register_values" in success_checks
+            )
+        ):
+            raise RejudgeError(
+                "cannot rejudge {}: missing required field 'signals.boot_register_values_ok' "
+                "for success_criteria.boot_register_values".format(label)
+            )
+
+    if sc.bootloader_integrity and booted:
+        success_checks = signals.get("success_checks") or row.get("success_checks")
+        if (
+            "bootloader_integrity_ok" not in signals
+            and not (
+                isinstance(success_checks, dict)
+                and "bootloader_integrity" in success_checks
+            )
+        ):
+            raise RejudgeError(
+                "cannot rejudge {}: missing required field 'signals.bootloader_integrity_ok' "
+                "for success_criteria.bootloader_integrity".format(label)
+            )
+
+    if (sc.image_hash or sc.allowed_images) and booted:
+        image_keys = (
+            "image_hash_actual",
+            "image_hash_match",
+            "matched_image",
+            "matched_allowed_image",
+            "content_criteria_ok",
+        )
+        if not any(signals.get(k) is not None for k in image_keys):
+            raise RejudgeError(
+                "cannot rejudge {}: missing required field 'signals.image_hash_match' "
+                "(or 'signals.matched_image') for success_criteria.image_hash".format(
+                    label
+                )
+            )
+        matched_name = signals.get("matched_image") or signals.get("image_hash_match")
+        if matched_name is not None and sc.allowed_images:
+            allowed_set = set(sc.allowed_images)
+            if sc.expected_image:
+                allowed_set.add(sc.expected_image)
+            matched_str = str(matched_name)
+            if matched_str in allowed_set:
+                signals["matched_allowed_image"] = matched_str
+                signals["content_criteria_ok"] = True
+                if outcome_norm in ("previous_image", "wrong_image"):
+                    row["boot_outcome"] = "success"
+                    outcome_norm = "success"
+            else:
+                signals.pop("matched_allowed_image", None)
+                signals["content_criteria_ok"] = False
+                if outcome_norm == "success":
+                    prev_img = sc.previous_image or "exec"
+                    row["boot_outcome"] = (
+                        "previous_image" if matched_str == prev_img else "wrong_image"
+                    )
+                    outcome_norm = row["boot_outcome"]
+
+    if sc.approved_image_running is not None and booted:
+        if (
+            signals.get("approved_image_running") is None
+            and row.get("approved_image_running") is None
+        ):
+            raise RejudgeError(
+                "cannot rejudge {}: missing required field 'signals.approved_image_running' "
+                "for success_criteria.approved_image_running".format(label)
+            )
+
+    if sc.otadata_expect and booted and "otadata_expect_ok" not in signals:
+        raise RejudgeError(
+            "cannot rejudge {}: missing required field 'signals.otadata_expect_ok' "
+            "for success_criteria.otadata_expect".format(label)
+        )
+
+    if getattr(profile.security_policy, "anti_rollback", False) and booted:
+        if "anti_rollback_ok" not in signals and "anti_rollback" not in signals:
+            raise RejudgeError(
+                "cannot rejudge {}: missing required field 'signals.anti_rollback_ok' "
+                "for security_policy.anti_rollback".format(label)
+            )
+
+    # Check metadata_delta evidence if configured on profile.
+    md = getattr(getattr(profile, "memory", None), "metadata_delta", None)
+    if md is not None and getattr(md, "fields", None) and booted:
+        if not isinstance(signals.get("metadata_delta"), dict):
+            raise RejudgeError(
+                "cannot rejudge {}: missing required field 'signals.metadata_delta' "
+                "for memory.metadata_delta".format(label)
+            )
+
+    # Check semantic_state evidence when semantic checks/invariants are configured
+    # and the original report had no observation failures recorded for this row.
+    needs_semantic = bool(profile.semantic_assertions) or any(
+        inv in _SEMANTIC_INVARIANTS for inv in (profile.invariants or ())
+    )
+    if (
+        needs_semantic
+        and outcome_norm == "success"
+        and not had_original_observation_failures
+        and not _row_has_semantic_state(row)
+    ):
+        raise RejudgeError(
+            "cannot rejudge {}: missing required field 'semantic_state' "
+            "for configured semantic checks/invariants".format(label)
+        )
+
+    # Reconcile boot_outcome only when a re-evaluated criterion actually flipped.
+    any_flipped = any(
+        prev is not None and new != prev
+        for _name, new, prev in criteria_checked
+    )
+    if any_flipped:
+        if criteria_flipped_fail:
+            if criteria_flipped_fail == ["memory_checks"] and outcome_norm == "success":
+                row["boot_outcome"] = "memory_checks_unmet"
+            elif outcome_norm == "success":
+                row["boot_outcome"] = "criteria_unmet"
+        elif outcome_norm in ("memory_checks_unmet", "criteria_unmet"):
+            row["boot_outcome"] = "success"
+
+
+def _clear_stale_row_annotations(row: Dict[str, Any]) -> None:
+    if not isinstance(row, dict):
+        return
+    # Collect finding codes previously added by invariants or cut-word attribution
+    # so re-running annotate_result_checks recomputes them cleanly without duplicates
+    # or stale leftovers, while preserving any runtime-emitted codes.
+    prior_derived_codes = set(_invariant_finding_codes(row))
+    prior_derived_codes.add(UNCORRECTABLE_CUT_WORD_FINDING)
+    if isinstance(row.get("finding_codes"), list):
+        kept_codes = [
+            code for code in row["finding_codes"]
+            if str(code) not in prior_derived_codes
+        ]
+        if kept_codes:
+            row["finding_codes"] = kept_codes
+        else:
+            row.pop("finding_codes", None)
+    for field in _STALE_DERIVED_ROW_FIELDS:
+        row.pop(field, None)
+
+
+def rejudge_report(
+    report_data: Mapping[str, Any],
+    profile: ProfileConfig,
+    *,
+    repo_root: Optional[Path] = None,
+    fail_on_unclassified_findings: bool = False,
+    require_complete_state_search: bool = False,
+    allow_empty_corpus: bool = False,
+    require_expected_points: bool = False,
+) -> Dict[str, Any]:
+    """Re-apply profile criteria, invariants, known findings, and policies to a saved report."""
+    if not isinstance(report_data, Mapping):
+        raise RejudgeError("report must be a JSON object")
+    raw_rows = report_data.get("runtime_sweep_results")
+    if not isinstance(raw_rows, list):
+        raise RejudgeError("report is missing required list field 'runtime_sweep_results'")
+
+    rejudged = copy.deepcopy(dict(report_data))
+    rows: List[Dict[str, Any]] = rejudged["runtime_sweep_results"]
+
+    orig_summary = report_data.get("summary") if isinstance(report_data.get("summary"), Mapping) else {}
+    orig_rs = (
+        orig_summary.get("runtime_sweep")
+        if isinstance(orig_summary.get("runtime_sweep"), Mapping)
+        else {}
+    )
+
+    # Track optional separate top-level control_result if not already present in rows.
+    separate_control = None
+    if isinstance(rejudged.get("control_result"), dict) and not any(
+        isinstance(r, Mapping) and r.get("is_control") for r in rows
+    ):
+        separate_control = rejudged["control_result"]
+        _validate_and_reapply_row(
+            separate_control,
+            0,
+            profile,
+            section="control_result",
+            had_original_observation_failures=bool(
+                separate_control.get("semantic_observation_failures")
+            ),
+        )
+        _clear_stale_row_annotations(separate_control)
+
+    for idx, row in enumerate(rows):
+        had_obs_failures = bool(
+            isinstance(row, Mapping) and row.get("semantic_observation_failures")
+        )
+        _validate_and_reapply_row(
+            row,
+            idx,
+            profile,
+            section="runtime_sweep_results",
+            had_original_observation_failures=had_obs_failures,
+        )
+        _clear_stale_row_annotations(row)
+
+    annotation_targets = ([separate_control] + rows) if separate_control is not None else rows
+    annotate_result_checks(
+        annotation_targets,
+        profile,
+        repo_root=repo_root,
+    )
+
+    # Determine expected counts and plan metadata from the saved report so
+    # summarize_runtime_sweep matches the audit's exact accounting.
+    sweep_plan = rejudged.get("runtime_sweep_plan")
+    planned_fault_types: Optional[List[str]] = None
+    planned_torn_word_modes: Optional[List[Any]] = None
+    if isinstance(sweep_plan, list) and sweep_plan:
+        planned_fault_types = [
+            str(item.get("fault_type") or "w")
+            for item in sweep_plan
+            if isinstance(item, Mapping)
+        ]
+        modes = [
+            item.get("torn_word_mode")
+            for item in sweep_plan
+            if isinstance(item, Mapping)
+        ]
+        if any(m is not None for m in modes):
+            planned_torn_word_modes = modes
+
+    orig_ci = (
+        orig_rs.get("campaign_integrity")
+        if isinstance(orig_rs.get("campaign_integrity"), Mapping)
+        else {}
+    )
+    if isinstance(sweep_plan, list):
+        expected_fault_points = len(sweep_plan)
+    elif isinstance(rejudged.get("fault_points_tested"), int):
+        expected_fault_points = int(rejudged["fault_points_tested"])
+    elif isinstance(orig_ci.get("expected_fault_points"), int):
+        expected_fault_points = int(orig_ci["expected_fault_points"])
+    else:
+        expected_fault_points = sum(
+            1 for r in rows if isinstance(r, Mapping) and not r.get("is_control")
+        )
+
+    has_control_row = any(
+        isinstance(r, Mapping) and r.get("is_control") for r in annotation_targets
+    )
+    if isinstance(orig_ci.get("expected_control_points"), int):
+        expected_control_points = int(orig_ci["expected_control_points"])
+    else:
+        expected_control_points = 1 if has_control_row else 0
+
+    total_writes = rejudged.get("calibrated_writes")
+    if total_writes is None:
+        total_writes = orig_rs.get("total_writes")
+
+    execution = rejudged.get("execution") if isinstance(rejudged.get("execution"), Mapping) else {}
+    not_requested_expected_points = execution.get("not_requested_expected_points")
+    effective_require_expected = bool(
+        require_expected_points or execution.get("require_expected_points", False)
+    )
+
+    sweep_summary = summarize_runtime_sweep(
+        annotation_targets,
+        total_writes=total_writes,
+        profile=profile,
+        calibration_coverage=orig_rs.get("calibration_coverage"),
+        expected_fault_points=expected_fault_points,
+        expected_control_points=expected_control_points,
+        planned_fault_types=planned_fault_types,
+        planned_torn_word_modes=planned_torn_word_modes,
+        calibration_point_coverage=orig_rs.get("calibration_point_coverage"),
+        repo_root=repo_root,
+        not_requested_expected_points=not_requested_expected_points,
+        require_expected_points=effective_require_expected,
+    )
+
+    # Preserve non-verdict telemetry and merged state-search metadata from the saved report.
+    for preserve_key in ("wall_time_s", "memory", "compatibility_field_scopes"):
+        if preserve_key in orig_rs and preserve_key not in sweep_summary:
+            sweep_summary[preserve_key] = copy.deepcopy(orig_rs[preserve_key])
+    if (
+        isinstance(orig_rs.get("recovery_state_search"), Mapping)
+        and "recovery_state_search" not in sweep_summary
+    ):
+        sweep_summary["recovery_state_search"] = copy.deepcopy(
+            dict(orig_rs["recovery_state_search"])
+        )
+    elif isinstance(orig_rs.get("recovery_state_search"), Mapping) and isinstance(
+        sweep_summary.get("recovery_state_search"), dict
+    ):
+        orig_rss = orig_rs["recovery_state_search"]
+        new_rss = sweep_summary["recovery_state_search"]
+        if isinstance(orig_rss.get("corpus"), Mapping) and isinstance(
+            new_rss.get("corpus"), dict
+        ):
+            for k, v in orig_rss["corpus"].items():
+                new_rss["corpus"].setdefault(k, copy.deepcopy(v))
+        for k, v in orig_rss.items():
+            new_rss.setdefault(k, copy.deepcopy(v))
+    if (
+        isinstance(orig_rs.get("trace_replay_cross_check"), Mapping)
+        and "trace_replay_cross_check" not in sweep_summary
+    ):
+        sweep_summary["trace_replay_cross_check"] = copy.deepcopy(
+            dict(orig_rs["trace_replay_cross_check"])
+        )
+
+    # Always expose known_finding_counts (empty dict when no classes configured).
+    sweep_summary.setdefault("known_finding_counts", {})
+
+    multi_fault_summary = (
+        orig_summary.get("multi_fault")
+        if isinstance(orig_summary.get("multi_fault"), Mapping)
+        else None
+    )
+    partial_staging_summary = (
+        orig_summary.get("partial_staging")
+        if isinstance(orig_summary.get("partial_staging"), Mapping)
+        else None
+    )
+
+    verdict = compute_verdict(
+        sweep_summary,
+        profile.expect,
+        multi_fault_summary=dict(multi_fault_summary) if multi_fault_summary else None,
+        partial_staging_summary=dict(partial_staging_summary) if partial_staging_summary else None,
+    )
+    if fail_on_unclassified_findings:
+        unclassified = int(
+            sweep_summary.get(
+                "unclassified_findings",
+                sweep_summary.get("issue_points", 0),
+            )
+            or 0
+        )
+        verdict = apply_unclassified_finding_policy(verdict, unclassified)
+    if require_complete_state_search:
+        verdict = apply_complete_state_search_policy(
+            verdict,
+            sweep_summary,
+            allow_empty_corpus=bool(allow_empty_corpus),
+        )
+    chain_corpus_block = orig_summary.get("chain_corpus")
+    if isinstance(chain_corpus_block, Mapping) and chain_corpus_block.get("policy_failure"):
+        verdict = "FAIL -- chain corpus " + str(chain_corpus_block["policy_failure"])
+    ownership_plan = ownership_plan_for_report(getattr(profile, "ownership_plan", None))
+    verdict = qualify_ownership_verdict(verdict, ownership_plan)
+
+    new_summary = copy.deepcopy(dict(orig_summary))
+    new_summary["runtime_sweep"] = sweep_summary
+    rejudged["profile"] = profile.name
+    if profile.profile_path is not None:
+        rejudged["profile_path"] = str(profile.profile_path)
+    rejudged["verdict"] = verdict
+    rejudged["expect"] = {
+        "should_find_issues": profile.expect.should_find_issues,
+        "mode": profile.expect.mode,
+        "control_outcome": profile.expect.control_outcome,
+        "findings_per_mode": profile.expect.findings_per_mode,
+        "points": profile.expect.points,
+    }
+    rejudged["summary"] = new_summary
+
+    attach_security_aggregate(rejudged)
+    return rejudged
+
+
+def rejudge_report_file(
+    report_path: Path | str,
+    profile_path: Path | str,
+    *,
+    repo_root: Optional[Path] = None,
+    fail_on_unclassified_findings: bool = False,
+    require_complete_state_search: bool = False,
+    allow_empty_corpus: bool = False,
+    require_expected_points: bool = False,
+) -> Dict[str, Any]:
+    """Load a saved audit report JSON and profile YAML and return the rejudged report dict."""
+    import json
+
+    src = Path(report_path).expanduser().resolve()
+    try:
+        report_data = json.loads(src.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RejudgeError("cannot read report {}: {}".format(src, exc)) from exc
+
+    profile = load_profile(
+        Path(profile_path).expanduser().resolve(),
+        repo_root=repo_root,
+    )
+    return rejudge_report(
+        report_data,
+        profile,
+        repo_root=repo_root,
+        fail_on_unclassified_findings=fail_on_unclassified_findings,
+        require_complete_state_search=require_complete_state_search,
+        allow_empty_corpus=allow_empty_corpus,
+        require_expected_points=require_expected_points,
+    )
