@@ -92,7 +92,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("memory", "mapping", "required", "always", "SRAM, slot layout, write granularity, page size, erase/retained/volatile regions, and flash timing/wear."),
             _f("images", "mapping<slot, path>", "`{}`", "always", "Mapping of slot name to firmware binary path."),
             _f("pre_boot_state", "list<mapping>", "`[]`", "always", "Explicit 32-bit memory writes applied before the first boot."),
-            _f("update_trigger", "string | mapping", "none", "always", "Named trigger preset or MCUboot/custom trailer configuration."),
+            _f("update_trigger", "string | mapping", "none", "always", "Named trigger preset (`auto` opts into automatic trigger discovery in `execute` mode when `pre_boot_state` and `update_sequence` are absent; omitting `update_trigger` does not enable discovery) or MCUboot/custom trailer configuration."),
             _f("setup_script", "string | mapping", "none", "always", "Python setup hook executed before booting (or `{path, phases, on_recovery}`)."),
             _f("setup_phases", "list<string>", "none", "with `setup_script`", "Phases in which `setup_script` runs (`calibration`, `sweep`, `recovery`)."),
             _f("setup_on_recovery", "bool", "`false`", "with `setup_script`", "Whether `setup_script` also runs before recovery boots."),
@@ -1054,7 +1054,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
         fields=(
             _f("mode", "string", "`regression`", "always", "Expectation mode: `regression` (strict expected findings) or `exploratory` (zero findings still passes)."),
             _f("should_find_issues", "bool", "`false`", "always", "Whether the audit is expected to find issues."),
-            _f("control_outcome", "string", "`success`", "always", "Expected outcome of the clean control boot."),
+            _f("control_outcome", "string", "`success`", "always", "Expected outcome of the clean control boot, and the outcome every faulted point is compared against: a faulted point whose effective outcome differs from it is a `boot_outcome` issue, including `success` when `control_outcome` is `wrong_image`."),
             _f("allow_semantic_only_issues", "bool", "`false`", "always", "Self-test only (`scripts/self_test.py`): allow semantic-only findings (0 bricks) to satisfy `should_find_issues: true`; `tardigrade audit` verdicts ignore this key."),
             _f("allow_control_only_issues", "bool", "`false`", "always", "Allow control-only findings without faulted-point findings; when `control_outcome` is `success`, still requires a control finding (such as non-zero `control.issue_count`, failed control checks, finding codes, or passing `semantic_assertions.control`)."),
             _f("allow_followup_timeout", "bool", "`false`", "always", "Allow follow-up boot cycles to time out."),

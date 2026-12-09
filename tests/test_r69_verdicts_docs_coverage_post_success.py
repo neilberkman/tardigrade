@@ -132,3 +132,110 @@ def test_item434_pass_still_downgrades_to_inconclusive_on_auxiliary_incompletene
         "authorization review evidence incomplete",
     )
     assert v_auth == "INCONCLUSIVE \u2014 authorization review evidence incomplete"
+
+
+# ---------------------------------------------------------------------------
+# Items 435, 436, 439, 440: Concept docs aligned with runtime verdict & gates
+# ---------------------------------------------------------------------------
+
+
+def test_item435_timeout_docs_match_campaign_incomplete_verdict() -> None:
+    """Item 435: docs/how-it-works.md matches the FAIL campaign-incomplete verdict on timeout."""
+    control = {
+        "is_control": True,
+        "fault_at": 0,
+        "fault_type": "none",
+        "fault_injected": False,
+        "boot_outcome": "success",
+        "fault_class": "clean",
+    }
+    timed_out = {
+        "fault_at": 1,
+        "fault_type": "p",
+        "fault_injected": True,
+        "boot_outcome": "timeout",
+        "timeout": True,
+        "fault_class": "timeout",
+    }
+    summary = audit_report.summarize_runtime_sweep([control, timed_out], expected_fault_points=1)
+    verdict = audit_report.compute_verdict(
+        summary,
+        profile_loader.ExpectConfig(should_find_issues=False, control_outcome="success"),
+    )
+    assert verdict.startswith("FAIL \u2014 campaign incomplete: 1 fault point(s) timed out")
+    assert summary["bricks"] == 0
+    assert summary["issue_points"] == 0
+
+    how_it_works = (ROOT / "docs" / "how-it-works.md").read_text(encoding="utf-8")
+    assert "Timeouts\nare not failures" not in how_it_works
+    assert "not counted as a failure" not in how_it_works
+    assert "FAIL \u2014 campaign incomplete: N fault point(s) timed out" in how_it_works
+
+
+def test_item436_control_outcome_is_expected_outcome_for_fault_points_and_documented() -> None:
+    """Item 436: under control_outcome='wrong_image', a 'success' fault point has reason 'boot_outcome'."""
+    success_row = {
+        "fault_at": 1,
+        "fault_type": "p",
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "fault_class": "clean",
+    }
+    wrong_row = {
+        "fault_at": 2,
+        "fault_type": "p",
+        "fault_injected": True,
+        "boot_outcome": "wrong_image",
+        "fault_class": "wrong_image",
+    }
+    assert "boot_outcome" in fault_classification.result_issue_reasons(
+        success_row, expected_outcome="wrong_image"
+    )
+    assert "boot_outcome" not in fault_classification.result_issue_reasons(
+        wrong_row, expected_outcome="wrong_image"
+    )
+
+    writing = (ROOT / "docs" / "writing-profiles.md").read_text(encoding="utf-8")
+    assert "every faulted point is compared against" in writing
+
+
+def test_item439_named_metadata_only_documented_across_concept_docs() -> None:
+    """Item 439: docs explain explicitly declared metadata_fault_regions (named_metadata_only)."""
+    how_it_works = (ROOT / "docs" / "how-it-works.md").read_text(encoding="utf-8")
+    writing = (ROOT / "docs" / "writing-profiles.md").read_text(encoding="utf-8")
+    assert "named_metadata_only" in how_it_works
+    assert "named_metadata_only" in writing
+    assert "metadata_only" in how_it_works
+
+
+def test_item440_omitted_update_trigger_does_not_enable_discovery_and_docs_match() -> None:
+    """Item 440: omitted update_trigger never enables discovery, and docs reflect auto-only rule."""
+    omitted_profile = SimpleNamespace(
+        auto_update_trigger=False,
+        pre_boot_state=None,
+        update_trigger=None,
+        update_sequence=None,
+        memory=SimpleNamespace(slots={"exec": object(), "staging": object()}),
+        images={"staging": "staging.bin"},
+        fault_sweep=SimpleNamespace(evaluation_mode="execute"),
+    )
+    auto_profile = SimpleNamespace(
+        auto_update_trigger=True,
+        pre_boot_state=None,
+        update_trigger=None,
+        update_sequence=None,
+        memory=SimpleNamespace(slots={"exec": object(), "staging": object()}),
+        images={"staging": "staging.bin"},
+        fault_sweep=SimpleNamespace(evaluation_mode="execute"),
+    )
+    assert trigger_discovery.should_auto_discover_trigger(omitted_profile, "execute") is False
+    assert trigger_discovery.should_auto_discover_trigger(auto_profile, "execute") is True
+    assert trigger_discovery.should_auto_discover_trigger(auto_profile, "state") is False
+
+    how_it_works = (ROOT / "docs" / "how-it-works.md").read_text(encoding="utf-8")
+    writing = (ROOT / "docs" / "writing-profiles.md").read_text(encoding="utf-8")
+    assert "either omit `update_trigger` or set `update_trigger: auto`" not in how_it_works
+    assert "omit `update_trigger` or set it to `auto`" not in writing
+    assert "treats `update_trigger: auto` and a missing `update_trigger` the same way" not in writing
+    assert "an omitted `update_trigger` does not enable discovery" in how_it_works
+    assert "an omitted `update_trigger` does not enable discovery" in writing

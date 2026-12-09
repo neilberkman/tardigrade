@@ -601,13 +601,13 @@ Default is 8. The value must fit in a 16-bit field (max 65535). When set, tardig
 
 ### Automatic trigger discovery
 
-If you do not want to hand-seed trailer bytes, omit `update_trigger` or set it to `auto`:
+If you do not want to hand-seed trailer bytes, set `update_trigger: auto` (execute mode only):
 
 ```yaml
 update_trigger: auto
 ```
 
-When `pre_boot_state` is empty, tardigrade treats `update_trigger: auto` and a missing `update_trigger` the same way. Before the real calibration run, it tries a short trigger cascade until one strategy produces real slot data movement:
+Automatic trigger discovery runs only when `update_trigger: auto` is set, `evaluation_mode: execute` is active, and neither `pre_boot_state` nor `update_sequence` is configured; an omitted `update_trigger` does not enable discovery. Before the real calibration run, it tries a short trigger cascade until one strategy produces real slot data movement (or writes to explicitly declared `metadata_fault_regions`):
 
 1. No trigger
 2. Trailer magic only
@@ -625,7 +625,7 @@ If every strategy fails, the audit reports
 [Replay of discovered triggers](installed-command.md#profiles-with-update_trigger-auto)
 for the evidence needed to reconstruct the chosen setup.
 
-Use explicit `pre_boot_state` or an explicit `update_trigger:` mapping when you need a specific seeded state (for example, a resume-from-interrupted-swap scenario). Those explicit seeds disable auto-discovery.
+Use explicit `pre_boot_state`, an explicit `update_trigger:` mapping, or omit `update_trigger` when you need a specific seeded state or no auto-discovery (for example, a resume-from-interrupted-swap scenario).
 
 ## Success criteria
 
@@ -2918,10 +2918,10 @@ The `expect` block tells the self-test harness whether this profile _should_ fin
 expect:
   should_find_issues: false # resilient bootloader: expect no bricks
   mode: regression # strict expectation; use exploratory for a hunt
-  control_outcome: success # unfaulted run should boot successfully
+  control_outcome: success # expected outcome for both the clean control boot and every faulted point
 ```
 
-For known-vulnerable code (differential testing), set `should_find_issues: true`. The self-test fails if the sweep doesn't find issues. Set `mode: exploratory` (or its `hunt` alias) for an explicit exploratory campaign where a complete zero-finding sweep is successful; findings remain useful evidence. Reports serialize both spellings as `exploratory`. The default `regression` mode preserves the strict requirement for profiles that genuinely require findings.
+`expect.control_outcome` is both the expected outcome of the clean control boot and the expected outcome every faulted point is compared against: a faulted point whose effective outcome differs from `control_outcome` records a `boot_outcome` issue, including a faulted point that boots `success` when `control_outcome` is `wrong_image`. For known-vulnerable code (differential testing), set `should_find_issues: true`. The self-test fails if the sweep doesn't find issues. Set `mode: exploratory` (or its `hunt` alias) for an explicit exploratory campaign where a complete zero-finding sweep is successful; findings remain useful evidence. Reports serialize both spellings as `exploratory`. The default `regression` mode preserves the strict requirement for profiles that genuinely require findings.
 
 Both PR #2214 swap-offset pairs (`mcuboot_pr2214_offset_{broken,fixed}` on
 nRF52840 sector+1 and `mcuboot_pr2214_offset_geom_{broken,fixed}` on STM32F429
@@ -5375,7 +5375,7 @@ optional coverage that was not configured does not turn an otherwise complete
 security result inconclusive. Missing coverage for an enabled selector, and
 all runtime or infrastructure failures, remain fail-closed.
 
-For write/erase-style campaigns, a clean `PASS` also requires calibration coverage. If calibration never shows slot data movement, tardigrade treats the run as a failed setup rather than evidence that the bootloader is clean. The report records the authoritative coverage representation in `calibration.coverage.write_trace_source`; exact-only MRAM calibration reports `exact_mram_program_trace` instead of declaring coverage unavailable.
+For write/erase-style campaigns, a clean `PASS` also requires calibration coverage. If calibration shows undeclared trailer-only writes (`metadata_only`), traffic outside declared slots (`outside_slots_only`), or no NVM activity (`no_nvm_activity`), tardigrade treats the run as a failed setup rather than evidence that the bootloader is clean; explicitly declared `metadata_fault_regions` (`named_metadata_only`, used by partition-selection bootloaders such as ESP-IDF `otadata`) count as valid coverage for trace-coverage fault types. The report records the authoritative coverage representation in `calibration.coverage.write_trace_source`; exact-only MRAM calibration reports `exact_mram_program_trace` instead of declaring coverage unavailable.
 
 ### Known finding classes
 
@@ -6502,7 +6502,7 @@ Root keys of a profile YAML document.
 | `memory` | mapping | required | always | SRAM, slot layout, write granularity, page size, erase/retained/volatile regions, and flash timing/wear. |
 | `images` | mapping<slot, path> | `{}` | always | Mapping of slot name to firmware binary path. |
 | `pre_boot_state` | list<mapping> | `[]` | always | Explicit 32-bit memory writes applied before the first boot. |
-| `update_trigger` | string \| mapping | none | always | Named trigger preset or MCUboot/custom trailer configuration. |
+| `update_trigger` | string \| mapping | none | always | Named trigger preset (`auto` opts into automatic trigger discovery in `execute` mode when `pre_boot_state` and `update_sequence` are absent; omitting `update_trigger` does not enable discovery) or MCUboot/custom trailer configuration. |
 | `setup_script` | string \| mapping | none | always | Python setup hook executed before booting (or `{path, phases, on_recovery}`). |
 | `setup_phases` | list<string> | none | with `setup_script` | Phases in which `setup_script` runs (`calibration`, `sweep`, `recovery`). |
 | `setup_on_recovery` | bool | `false` | with `setup_script` | Whether `setup_script` also runs before recovery boots. |
@@ -7321,7 +7321,7 @@ Renode emulation clock settings.
 | --- | --- | --- | --- | --- |
 | `mode` | string | `regression` | always | Expectation mode: `regression` (strict expected findings) or `exploratory` (zero findings still passes). |
 | `should_find_issues` | bool | `false` | always | Whether the audit is expected to find issues. |
-| `control_outcome` | string | `success` | always | Expected outcome of the clean control boot. |
+| `control_outcome` | string | `success` | always | Expected outcome of the clean control boot, and the outcome every faulted point is compared against: a faulted point whose effective outcome differs from it is a `boot_outcome` issue, including `success` when `control_outcome` is `wrong_image`. |
 | `allow_semantic_only_issues` | bool | `false` | always | Self-test only (`scripts/self_test.py`): allow semantic-only findings (0 bricks) to satisfy `should_find_issues: true`; `tardigrade audit` verdicts ignore this key. |
 | `allow_control_only_issues` | bool | `false` | always | Allow control-only findings without faulted-point findings; when `control_outcome` is `success`, still requires a control finding (such as non-zero `control.issue_count`, failed control checks, finding codes, or passing `semantic_assertions.control`). |
 | `allow_followup_timeout` | bool | `false` | always | Allow follow-up boot cycles to time out. |

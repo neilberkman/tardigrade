@@ -958,7 +958,7 @@ def build_audit_report_schema() -> Dict[str, Any]:
                 properties={
                     "should_find_issues": _prop("boolean", "Whether findings are expected by this regression profile.", stability="stable"),
                     "mode": _enum_prop(["regression", "exploratory", "hunt"], "Expectation mode.", stability="stable", nullable=True),
-                    "control_outcome": _prop("string", "Expected clean-control boot outcome (default: 'success').", stability="stable", nullable=True),
+                    "control_outcome": _prop("string", "Expected clean-control boot outcome and per-fault-point expected outcome (default: 'success').", stability="stable", nullable=True),
                     "allow_control_only_issues": _prop("boolean", "Whether control-only issues satisfy should_find_issues without fault cuts.", stability="stable"),
                     "required_issue_reasons": _prop("array", "Exact issue_reasons keys required to appear when should_find_issues is true.", stability="stable", items={"type": "string"}),
                     "ignored_issue_fault_types": _prop("array", "Fault types whose issue points are excluded from verdict gating.", stability="stable", items={"type": "string"}),

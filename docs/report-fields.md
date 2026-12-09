@@ -103,7 +103,7 @@ Profile expectation settings serialized into the report for rejudging and securi
 | --- | --- | --- | :---: | --- | --- |
 | `should_find_issues` | boolean | `stable` | no | — | Whether findings are expected by this regression profile. |
 | `mode` | string \\| null | `stable` | no | `regression`, `exploratory`, `hunt`, `null` | Expectation mode. |
-| `control_outcome` | string \\| null | `stable` | no | — | Expected clean-control boot outcome (default: 'success'). |
+| `control_outcome` | string \\| null | `stable` | no | — | Expected clean-control boot outcome and per-fault-point expected outcome (default: 'success'). |
 | `allow_control_only_issues` | boolean | `stable` | no | — | Whether control-only issues satisfy should_find_issues without fault cuts. |
 | `required_issue_reasons` | array | `stable` | no | — | Exact issue_reasons keys required to appear when should_find_issues is true. |
 | `ignored_issue_fault_types` | array | `stable` | no | — | Fault types whose issue points are excluded from verdict gating. |
