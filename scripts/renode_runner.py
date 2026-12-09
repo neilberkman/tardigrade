@@ -32,6 +32,12 @@ from memory_telemetry import (
     get_active_memory_tracker,
     read_cgroup_oom_kill_count,
 )
+from process_cleanup import (
+    format_robot_failure_summary,
+    register_child_pgid,
+    terminate_process_group,
+    unregister_child_pgid,
+)
 from peripheral_sources import (
     PeripheralSourceError,
     resolve_runtime_peripheral_sources,
@@ -862,6 +868,7 @@ def run_renode_subprocess(
         env=env,
         start_new_session=True,
     )
+    register_child_pgid(proc.pid)
     sampler = ProcessTreeSampler(proc.pid)
     sampler.start()
     try:
@@ -878,7 +885,15 @@ def run_renode_subprocess(
             output=stdout,
             stderr=stderr,
         )
+    except BaseException:
+        terminate_process_group(proc.pid, grace_s=2.0)
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+        raise
     finally:
+        unregister_child_pgid(proc.pid)
         peak_rss_bytes = sampler.stop()
         active_tracker = get_active_memory_tracker()
         if active_tracker is not None and peak_rss_bytes > 0:
@@ -1643,6 +1658,7 @@ def run_single_point(
         )
     process_timeout_s = _renode_process_timeout(timeout_s)
 
+    run_succeeded = False
     try:
         try:
             proc = run_renode_subprocess(
@@ -1679,9 +1695,11 @@ def run_single_point(
                     oom_kill_delta=delta,
                     num_workers=1,
                 )
+            rf_summary = format_robot_failure_summary(rf_results)
+            rf_block = (rf_summary + "\n") if rf_summary else ""
             raise RuntimeError(
-                "renode-test failed for {} fault_at={}\nSTDOUT:\n{}\nSTDERR:\n{}".format(
-                    label, fault_at, _relative_tool_diagnostic(proc.stdout),
+                "renode-test failed for {} fault_at={}\n{}STDOUT:\n{}\nSTDERR:\n{}".format(
+                    label, fault_at, rf_block, _relative_tool_diagnostic(proc.stdout),
                     _relative_tool_diagnostic(proc.stderr),
                 )
             )
@@ -1724,9 +1742,10 @@ def run_single_point(
                 payload = None
             if payload:
                 result.setdefault("read_fault_summary", payload)
+        run_succeeded = True
         return result
     finally:
-        if not keep_run_artifacts and rf_results.exists():
+        if not keep_run_artifacts and run_succeeded and rf_results.exists():
             shutil.rmtree(rf_results, ignore_errors=True)
         if temp_root.exists():
             shutil.rmtree(temp_root, ignore_errors=True)
@@ -2271,6 +2290,7 @@ def run_batch(
         except OSError:
             pass
 
+    batch_succeeded = False
     try:
         try:
             proc = run_renode_subprocess(
@@ -2330,8 +2350,11 @@ def run_batch(
                     returncode=proc.returncode,
                     oom_kill_delta=delta,
                 )
+            rf_summary = format_robot_failure_summary(rf_results)
+            rf_block = (rf_summary + "\n") if rf_summary else ""
             raise RuntimeError(
-                "renode-test batch failed\nSTDOUT:\n{}\nSTDERR:\n{}".format(
+                "renode-test batch failed\n{}STDOUT:\n{}\nSTDERR:\n{}".format(
+                    rf_block,
                     _relative_tool_diagnostic(proc.stdout),
                     _relative_tool_diagnostic(proc.stderr),
                 )
@@ -2363,8 +2386,19 @@ def run_batch(
                     partial.unlink(missing_ok=True)
                 if summary.get("complete") and checkpoint is not None and checkpoint.exists():
                     checkpoint.unlink(missing_ok=True)
+        batch_succeeded = True
         return results_list
     finally:
+        if not batch_succeeded and not keep_run_artifacts and rf_results.exists():
+            failure_logs = work_dir / "failure_logs" / batch_dir.name
+            for fname in ("robot_output.xml", "output.xml", "log.html", "report.html"):
+                src = rf_results / fname
+                if src.is_file():
+                    try:
+                        failure_logs.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src, failure_logs / fname)
+                    except OSError:
+                        pass
         if not keep_run_artifacts and rf_results.exists():
             shutil.rmtree(rf_results, ignore_errors=True)
         if temp_root.exists():
