@@ -22,11 +22,27 @@ transition in the selected history. See `bisect.log` for Git's decisions.
 The build command runs in a fresh detached worktree. It writes all files
 needed by the test into the empty directory named by `BISECT_OUT`. Each trial
 starts in a fresh copy of those files. The trial executable takes two
-arguments, the absolute profile path and the point. Points use zero-based
-write or erase indices, such as `w1`, `w1,e2` or `w1,e2,w0`. The test
-executable interprets them for its application and checks that the selected
-point actually ran. On successful execution, it writes one JSON object to the path in
-`BISECT_RESULT`. A passing test writes the following verdict.
+arguments, the absolute profile path and the point. Points passed to `--point`
+are **raw zero-based write or erase indices** (`w1`, `w1,e2`, or `w1,e2,w0`).
+If an intermediate revision adds or removes an earlier write or erase, a raw
+index refers to a different operation in that revision: the built-in runner
+records each revision's observed cut identity (`fault_address`, `fault_pc`,
+`function`, `call_chain`) and the bisect report sets `point_moved: true` with a
+warning under `warnings` and `point_moved_commits` whenever an intermediate
+revision shifts away from the baseline cut.
+
+To track the same logical operation across revisions that add or remove earlier
+writes, pass a chain key (the same format used by [chain corpora](chain-corpus.md))
+via `--keys <json-or-yaml-file>` (`BISECT_POINT_KEYS`), or supply a custom
+`--trial` that locates the write by target address or call chain. With
+`--keys`, the built-in runner resolves the key against each revision's clean
+calibration trace, injects the cut at the resolved index, records
+`resolved_point` on each step, and reports `point_moved: true` when the index
+differs from the recorded `index_hint`.
+
+The test executable interprets the point for its application and checks that
+the selected point actually ran. On successful execution, it writes one JSON
+object to the path in `BISECT_RESULT`. A passing test writes the following verdict.
 
 ```json
 {"verdict": "pass"}
