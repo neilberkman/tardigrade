@@ -2509,6 +2509,12 @@ def _run_runtime_sweep_body(
                 error_kind=error_kind,
                 oom_kill_workers=num_workers if is_oom_kill else None,
             )
+            worker_util = getattr(exc, "worker_utilization", None)
+            if isinstance(worker_util, dict) and batch_results:
+                batch_results[0]["recovery_state_search_summary"] = {
+                    "workers": int(worker_util.get("workers", num_workers) or num_workers),
+                    "worker_utilization": copy.deepcopy(worker_util),
+                }
     elif (
         audit_session is not None
         and execute_fault_points

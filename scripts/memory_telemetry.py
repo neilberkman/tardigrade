@@ -553,6 +553,7 @@ class WorkerSizingDecision:
     growth_factor: float = DEFAULT_MEMORY_GROWTH_FACTOR
     adjusted_per_worker_peak_bytes: Optional[int] = None
     reused_worker_resident_bytes: Optional[int] = None
+    fallback_reason: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -576,6 +577,8 @@ class WorkerSizingDecision:
         }
         if self.reused_worker_resident_bytes is not None:
             out["reused_worker_resident_bytes"] = self.reused_worker_resident_bytes
+        if self.fallback_reason is not None:
+            out["fallback_reason"] = self.fallback_reason
         return out
 
 
@@ -591,6 +594,7 @@ def resolve_worker_count(
     cpu_count: Optional[int] = None,
     available_memory_bytes: Optional[int] = None,
     reused_worker_resident_bytes: Optional[int] = None,
+    missing_calibration_peak: bool = False,
     max_workers: int = MAX_WORKERS,
 ) -> WorkerSizingDecision:
     """Resolve effective worker count with memory-aware capping or overrun warning.
@@ -714,6 +718,7 @@ def resolve_worker_count(
     warning: Optional[str] = None
     capped_by_memory = False
     projected_overrun = False
+    fallback_reason: Optional[str] = None
 
     if norm_mode == "auto":
         base = req_int if req_int is not None else detected_cpus
@@ -721,11 +726,24 @@ def resolve_worker_count(
             base = min(base, prof_max_int)
         if memory_cap is not None:
             effective = max(1, min(base, memory_cap))
+        elif missing_calibration_peak and limit_bytes is not None:
+            effective = 1
+            memory_cap = 1
+            fallback_reason = "missing_calibration_peak"
         else:
             effective = base
         capped_by_memory = memory_cap is not None and effective < base
         projected = effective * adjusted_peak if adjusted_peak is not None else None
-        if capped_by_memory and limit_bytes is not None and adjusted_peak is not None:
+        if fallback_reason == "missing_calibration_peak" and limit_bytes is not None:
+            warning = (
+                "WARNING: sizing workers to 1 (from {}) because the reused calibration "
+                "cache has no peak_rss_bytes measurement under memory limit {} ({})."
+            ).format(
+                base,
+                format_bytes_gib(limit_bytes),
+                _limit_source_label(),
+            )
+        elif capped_by_memory and limit_bytes is not None and adjusted_peak is not None:
             warning = (
                 "WARNING: capping workers from {} to {} based on memory limit {} "
                 "({}) with {:.0%} headroom and {}."
@@ -796,6 +814,7 @@ def resolve_worker_count(
         growth_factor=norm_growth,
         adjusted_per_worker_peak_bytes=adjusted_peak,
         reused_worker_resident_bytes=added_reused_bytes,
+        fallback_reason=fallback_reason,
     )
 
 

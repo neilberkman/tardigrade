@@ -86,10 +86,16 @@ class WorkerInfrastructureError(RuntimeError):
         *,
         worker_id: Optional[int] = None,
         error_kind: str = "worker_crash",
+        exit_status: Optional[int] = None,
+        exited_while_idle: bool = False,
+        worker_utilization: Optional[Dict[str, Any]] = None,
     ) -> None:
         super().__init__(message)
         self.worker_id = worker_id
         self.error_kind = error_kind
+        self.exit_status = exit_status
+        self.exited_while_idle = exited_while_idle
+        self.worker_utilization = worker_utilization
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -425,6 +431,18 @@ class StateSearchWorkerInterface:
         """
         raise NotImplementedError
 
+    def poll_idle_exit(self) -> Optional[Dict[str, Any]]:
+        """Check whether an idle worker process has exited unexpectedly."""
+        return None
+
+    def exit_info(self) -> Optional[Dict[str, Any]]:
+        """Return recorded exit status / OOM classification metadata, if observed."""
+        return None
+
+    def exit_error(self) -> Optional[WorkerInfrastructureError]:
+        """Return the classified WorkerInfrastructureError for an unexpected exit, if any."""
+        return None
+
     def shutdown(self) -> Optional[Dict[str, Any]]:
         return None
 
@@ -520,6 +538,22 @@ class ConcurrentBootCoordinator:
             except Exception:
                 pass
 
+    def record_worker_exit(self, worker_id: int, info: Mapping[str, Any]) -> None:
+        """Record observed exit status and OOM classification for ``worker_id``."""
+        st = self._per_worker.get(int(worker_id))
+        if st is None:
+            return
+        if "exit_status" in info:
+            st["exit_status"] = info["exit_status"]
+        if "exited_while_idle" in info:
+            st["exited_while_idle"] = bool(info["exited_while_idle"])
+        if "oom_killed" in info:
+            st["oom_killed"] = bool(info["oom_killed"])
+        if info.get("oom_kill_delta"):
+            st["oom_kill_delta"] = int(info["oom_kill_delta"])
+        if info.get("error_kind"):
+            st["error_kind"] = str(info["error_kind"])
+
     def _poll_all(self) -> None:
         if self._first_error is not None:
             raise self._first_error
@@ -530,9 +564,16 @@ class ConcurrentBootCoordinator:
                 self._first_error = exc
                 self._abort_all_workers()
                 raise
-        for worker in self.workers:
+        dead_idle_workers: List[StateSearchWorkerInterface] = []
+        for worker in list(self.workers):
             wid = worker.worker_id
             if wid not in self._in_flight:
+                if wid not in self._in_flight_cc:
+                    poll_idle = getattr(worker, "poll_idle_exit", None)
+                    idle_exit = poll_idle() if callable(poll_idle) else None
+                    if idle_exit is not None:
+                        self.record_worker_exit(wid, idle_exit)
+                        dead_idle_workers.append(worker)
                 continue
             try:
                 done = worker.poll_boot()
@@ -566,6 +607,20 @@ class ConcurrentBootCoordinator:
             stats["active_s"] += active_add
             self._completed[key] = (wid, result, ops, trace_base)
             self._completed_boot_s[key] = active_add
+        for dead in dead_idle_workers:
+            if dead in self.workers:
+                self.workers.remove(dead)
+        if dead_idle_workers and not self.workers and (self._in_flight or self._in_flight_cc):
+            get_err = getattr(dead_idle_workers[0], "exit_error", None)
+            err = (get_err() if callable(get_err) else None) or WorkerInfrastructureError(
+                "worker {} exited unexpectedly while idle".format(dead_idle_workers[0].worker_id),
+                worker_id=dead_idle_workers[0].worker_id,
+                error_kind="worker_crash",
+                exited_while_idle=True,
+            )
+            self._first_error = err
+            self._abort_all_workers()
+            raise err
         for worker in self.workers:
             wid = worker.worker_id
             if wid not in self._in_flight_cc:
@@ -1393,7 +1448,7 @@ class ConcurrentBootCoordinator:
             total_boots += int(st["boots_completed"])
             total_committed += int(st["boots_committed"])
             total_discarded += int(st["speculative_boots_discarded"])
-            per_worker_report.append({
+            entry = {
                 "worker_id": int(st["worker_id"]),
                 "startup_s": round(float(st["startup_s"]), 6),
                 "boots_completed": int(st["boots_completed"]),
@@ -1403,7 +1458,18 @@ class ConcurrentBootCoordinator:
                 "active_s": round(active_s, 6),
                 "idle_s": round(idle_s, 6),
                 "utilization": round(util, 4),
-            })
+            }
+            if "exit_status" in st:
+                entry["exit_status"] = st["exit_status"]
+            if st.get("exited_while_idle") is not None:
+                entry["exited_while_idle"] = bool(st["exited_while_idle"])
+            if st.get("oom_killed") is not None:
+                entry["oom_killed"] = bool(st["oom_killed"])
+            if st.get("oom_kill_delta"):
+                entry["oom_kill_delta"] = int(st["oom_kill_delta"])
+            if st.get("error_kind"):
+                entry["error_kind"] = str(st["error_kind"])
+            per_worker_report.append(entry)
         denom = len(self._all_workers) * wall_s
         agg_util = (total_active_s / denom) if denom > 0 else 0.0
         return {
@@ -1553,6 +1619,8 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         self.ready_info: Optional[Dict[str, Any]] = None
         self.flash_base: int = 0
         self.startup_s: float = 0.0
+        self._exit_info: Optional[Dict[str, Any]] = None
+        self._exit_error: Optional[WorkerInfrastructureError] = None
         self._launch_t: float = 0.0
         self._ready_t: float = 0.0
         self.launch_epoch_s: float = 0.0
@@ -2133,36 +2201,139 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                 on_wait()
             time.sleep(0.01)
 
+    def _record_process_exit(
+        self,
+        rc: int,
+        *,
+        phase: str,
+        while_idle: bool,
+    ) -> Dict[str, Any]:
+        if self._exit_info is not None:
+            return dict(self._exit_info)
+        oom_killed, oom_delta = detect_cgroup_oom_kill(rc, self._oom_kill_baseline)
+        info: Dict[str, Any] = {
+            "exit_status": int(rc),
+            "exited_while_idle": bool(while_idle),
+            "oom_killed": bool(oom_killed),
+        }
+        if oom_killed:
+            if oom_delta > 0:
+                info["oom_kill_delta"] = int(oom_delta)
+            info["error_kind"] = "worker_oom_kill"
+            tail = self._read_tail_logs()
+            rf_dir = getattr(self, "rf_results", None)
+            rf_summary = format_robot_failure_summary(rf_dir) if rf_dir is not None else ""
+            detail = "{}\n{}".format(rf_summary, tail) if rf_summary and tail else (rf_summary or tail)
+            self._exit_error = WorkerInfrastructureError(
+                format_oom_kill_error(
+                    context=phase,
+                    returncode=rc,
+                    oom_kill_delta=oom_delta,
+                    num_workers=self.num_workers,
+                    worker_id=self.worker_id,
+                    tail_logs=detail,
+                ),
+                worker_id=self.worker_id,
+                error_kind="worker_oom_kill",
+                exit_status=int(rc),
+                exited_while_idle=bool(while_idle),
+            )
+        elif rc != 0:
+            info["error_kind"] = "worker_crash"
+            tail = self._read_tail_logs()
+            rf_dir = getattr(self, "rf_results", None)
+            rf_summary = format_robot_failure_summary(rf_dir) if rf_dir is not None else ""
+            detail = "{}\n{}".format(rf_summary, tail) if rf_summary and tail else (rf_summary or tail)
+            self._exit_error = WorkerInfrastructureError(
+                "worker {} {} (rc={})\n{}".format(self.worker_id, phase, rc, detail),
+                worker_id=self.worker_id,
+                error_kind="worker_crash",
+                exit_status=int(rc),
+                exited_while_idle=bool(while_idle),
+            )
+        self._exit_info = info
+        return dict(info)
+
+    def poll_idle_exit(self) -> Optional[Dict[str, Any]]:
+        if self._exit_info is not None:
+            return dict(self._exit_info) if self._exit_info.get("exited_while_idle") else None
+        if self._proc is None:
+            return None
+        rc = self._proc.poll()
+        if rc is None:
+            return None
+        return self._record_process_exit(
+            rc,
+            phase="exited unexpectedly while idle",
+            while_idle=True,
+        )
+
+    def exit_info(self) -> Optional[Dict[str, Any]]:
+        return dict(self._exit_info) if self._exit_info is not None else None
+
+    def exit_error(self) -> Optional[WorkerInfrastructureError]:
+        return self._exit_error
+
     def shutdown(self) -> Optional[Dict[str, Any]]:
         snap_summary = None
-        if self._proc is not None and self._proc.poll() is None:
-            try:
-                seq = self._next_seq()
-                req_file = self.ipc_dir / "req_{}.json".format(seq)
-                _atomic_write_json(req_file, {"cmd": "shutdown", "seq": seq})
-                resp_file = self.ipc_dir / "resp_{}.json".format(seq)
-                deadline = time.monotonic() + 30.0
-                while time.monotonic() < deadline:
-                    if resp_file.is_file():
-                        resp = json.loads(resp_file.read_text(encoding="utf-8"))
-                        snap_summary = resp.get("snapshot_start")
-                        try:
-                            resp_file.unlink()
-                        except OSError:
-                            pass
-                        break
-                    if self._proc.poll() is not None:
-                        break
-                    time.sleep(0.02)
-                if self._audit_session is not None:
-                    if self._session_worker_seq is not None:
-                        self._audit_session.finish_rs_worker(
-                            self._session_worker_seq, timeout_s=30.0
+        if self._proc is not None:
+            pre_rc = self._proc.poll()
+            if pre_rc is not None:
+                if self._exit_info is None:
+                    self._record_process_exit(
+                        pre_rc,
+                        phase="exited unexpectedly while idle before shutdown",
+                        while_idle=True,
+                    )
+            else:
+                try:
+                    seq = self._next_seq()
+                    req_file = self.ipc_dir / "req_{}.json".format(seq)
+                    _atomic_write_json(req_file, {"cmd": "shutdown", "seq": seq})
+                    resp_file = self.ipc_dir / "resp_{}.json".format(seq)
+                    deadline = time.monotonic() + 30.0
+                    while time.monotonic() < deadline:
+                        if resp_file.is_file():
+                            resp = json.loads(resp_file.read_text(encoding="utf-8"))
+                            snap_summary = resp.get("snapshot_start")
+                            try:
+                                resp_file.unlink()
+                            except OSError:
+                                pass
+                            break
+                        if self._proc.poll() is not None:
+                            break
+                        time.sleep(0.02)
+                    if self._audit_session is not None:
+                        if self._session_worker_seq is not None:
+                            self._audit_session.finish_rs_worker(
+                                self._session_worker_seq, timeout_s=30.0
+                            )
+                        post_rc = self._proc.poll()
+                        if post_rc is None or post_rc == 0:
+                            self._record_process_exit(0, phase="shutdown", while_idle=False)
+                        else:
+                            self._record_process_exit(
+                                post_rc,
+                                phase="exited unexpectedly during shutdown",
+                                while_idle=False,
+                            )
+                    else:
+                        post_rc = self._proc.wait(timeout=15.0)
+                        self._record_process_exit(
+                            post_rc,
+                            phase="exited unexpectedly during shutdown",
+                            while_idle=False,
                         )
-                else:
-                    self._proc.wait(timeout=15.0)
-            except Exception:
-                self.terminate()
+                except Exception:
+                    post_rc = self._proc.poll()
+                    if post_rc is not None and self._exit_info is None:
+                        self._record_process_exit(
+                            post_rc,
+                            phase="exited unexpectedly during shutdown",
+                            while_idle=False,
+                        )
+                    self.terminate()
         self._close_logs()
         return snap_summary
 
@@ -2887,6 +3058,13 @@ def run_concurrent_state_search(
 
         # Shut down workers cleanly and collect snapshot_start summaries before report finalize.
         search_memory.sample_once()
+        unexpected_exit_errors: List[WorkerInfrastructureError] = []
+        unexpected_exit_records: List[Dict[str, Any]] = []
+        per_worker_by_id = {
+            int(entry["worker_id"]): entry
+            for entry in worker_util.get("per_worker", [])
+            if isinstance(entry, dict) and "worker_id" in entry
+        }
         for w in workers:
             search_memory.unregister_worker(w.worker_id)
             stub_peak = getattr(w, "peak_rss_bytes", None)
@@ -2897,8 +3075,48 @@ def run_concurrent_state_search(
             else:
                 w.terminate()
                 snapshot_summaries.append(None)
+            get_exit_info = getattr(w, "exit_info", None)
+            einfo = get_exit_info() if callable(get_exit_info) else None
+            if einfo is not None:
+                coordinator.record_worker_exit(w.worker_id, einfo)
+                pw_entry = per_worker_by_id.get(int(w.worker_id))
+                if pw_entry is not None:
+                    pw_entry["exit_status"] = einfo["exit_status"]
+                    pw_entry["exited_while_idle"] = bool(einfo.get("exited_while_idle", False))
+                    pw_entry["oom_killed"] = bool(einfo.get("oom_killed", False))
+                    if einfo.get("oom_kill_delta"):
+                        pw_entry["oom_kill_delta"] = int(einfo["oom_kill_delta"])
+                    if einfo.get("error_kind"):
+                        pw_entry["error_kind"] = str(einfo["error_kind"])
+                if einfo.get("exit_status", 0) != 0:
+                    unexpected_exit_records.append(
+                        {"worker_id": int(w.worker_id), **einfo}
+                    )
+                    get_exit_err = getattr(w, "exit_error", None)
+                    err = get_exit_err() if callable(get_exit_err) else None
+                    if err is None:
+                        err = WorkerInfrastructureError(
+                            "worker {} exited unexpectedly (rc={})".format(
+                                w.worker_id, einfo["exit_status"]
+                            ),
+                            worker_id=w.worker_id,
+                            error_kind=str(einfo.get("error_kind") or "worker_crash"),
+                            exit_status=int(einfo["exit_status"]),
+                            exited_while_idle=bool(einfo.get("exited_while_idle", False)),
+                        )
+                    unexpected_exit_errors.append(err)
             if w in started_workers:
                 started_workers.remove(w)
+
+        if unexpected_exit_records:
+            worker_util["unexpected_worker_exits"] = unexpected_exit_records
+            # Prefer reporting an OOM kill over a generic crash when multiple peers died.
+            chosen_err = next(
+                (e for e in unexpected_exit_errors if e.error_kind == "worker_oom_kill"),
+                unexpected_exit_errors[0],
+            )
+            chosen_err.worker_utilization = copy.deepcopy(worker_util)
+            raise chosen_err
 
         merged_snapshot_start = _merge_worker_snapshot_summaries(snapshot_summaries)
         if merged_snapshot_start is not None:
