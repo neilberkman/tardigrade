@@ -219,3 +219,16 @@ def test_export_repro_run_sh_reuses_shared_runner_image_and_runs_as_non_root() -
     assert "--platform linux/amd64" in run_sh
     assert "--entrypoint /opt/renode/renode" in run_sh
     assert "--entrypoint python3" in run_sh
+
+
+
+def test_demo_script_reuses_loaded_runner_image_as_cache_source() -> None:
+    demo_script = (ROOT / "demo").read_text(encoding="utf-8")
+    assert 'if docker image inspect "$image" >/dev/null 2>&1; then' in demo_script
+    assert 'cache_from=(--cache-from "$image")' in demo_script
+    assert '${cache_from[@]+"${cache_from[@]}"}' in demo_script
+
+    ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "runner-image-${{ runner.os }}-${{ steps.week.outputs.stamp }}-" in ci_yml
+    assert "--cache-from tardigrade-runner:1.17.1" in ci_yml
+    assert 'DOCKER_BUILDKIT: "0"' in ci_yml
