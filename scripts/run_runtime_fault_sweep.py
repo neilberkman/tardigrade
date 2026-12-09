@@ -20233,6 +20233,43 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     cpu_ref.IsHalted = False
                 except Exception:
                     pass
+        # On last-slice budget exhaustion with stimulus_early_stop active, expire
+        # every remaining pending frame so a boot whose success criteria already
+        # held is released for normal classification (with stimulus_incomplete)
+        # instead of turning into a budget timeout.
+        if (
+            not point_budget_exceeded
+            and reason == 'budget'
+            and _ses_active
+            and _stimulus_blocks_early_stop(emulated_s)
+            and hasattr(_stimulus_api_for_stop, 'expire_overdue_responses')
+        ):
+            _expired_at_budget = _stimulus_api_for_stop.expire_overdue_responses(
+                now_s=_stimulus_deadline_clock_s(emulated_s),
+                default_timeout_s=0.0,
+                criteria_held_since_s=stimulus_early_stop_state.get(
+                    'criteria_held_since_s'
+                ),
+                force=True,
+                include_undelivered=True,
+            )
+            if _expired_at_budget:
+                stimulus_early_stop_state['timed_out_frames'].extend(
+                    _expired_at_budget
+                )
+            if (
+                stimulus_early_stop_state.get('criteria_held_since_s') is not None
+                and not _stimulus_blocks_early_stop(emulated_s)
+            ):
+                _stimulus_note_triggered(iters, emulated_s)
+                try:
+                    cpu_ref.IsHalted = True
+                except Exception:
+                    pass
+                reason = str(
+                    stimulus_early_stop_state.get('deferred_stop_reason')
+                    or 'success_terminal'
+                )
         # If we hit max_iters while mid-settle, finalize the VTOR capture.
         if (
             approved_dwell_state is not None

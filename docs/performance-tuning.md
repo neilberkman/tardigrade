@@ -97,7 +97,7 @@ Look at two blocks in `perf.json`:
 | High `cut_boot_s` across many `state_search` states | `state_search.workers` / `--workers N` and `state_search.read_set_reuse: true` | Concurrent workers scale linearly on multi-core hosts with byte-identical commit order. `read_set_reuse` skips boots whose read set is unchanged. |
 | High `cut_boot_s` spent inside SHA-256 / signature checks | `fault_sweep.sweep_hash_bypass_symbols` | Applies only to faulted runs (never calibration or control). Automatically disabled when `instruction_skip` is active. |
 | High `followup_boots_s` (`boot_cycles > 1`) | `fault_sweep.skip_followup_on_terminal_fault: true` and `snapshot_start.followup_cycles: true` | Only enable `skip_followup_on_terminal_fault` when cycle 1 cannot recover from a cycle-0 terminal fault. |
-| High `harness_and_stimulus_waits_s` | `fault_sweep.stimulus_early_stop`, `fault_sweep.fault_handler_early_stop: true`, `fault_sweep.setup_once_per_machine: true` | Stops recovery boots as soon as stimulus exchanges finish or the CPU enters a fault handler instead of waiting for `run_duration`. |
+| High `harness_and_stimulus_waits_s` | `fault_sweep.stimulus_early_stop`, `fault_sweep.fault_handler_early_stop: true`, `fault_sweep.setup_once_per_machine: true` | With `stimulus_early_stop: off`, a recovery boot stops at its first success signal even when frames are queued (so they may never be delivered). With `slice` or `immediate`, success stops wait for queued stimulus and stop once exchanges finish. |
 | Slow tail / hung fault points | `--point-budget-s`, `fault_sweep.phase2_wall_timeout_s`, `fault_sweep.progress_stall_timeout_s`, `fault_sweep.max_step_limit` | Bounds worst-case point runtime cleanly without killing the entire batch or losing earlier point results. |
 | Large state space exceeding single-runner budget | `state_search.address_ranges`, `state_search.first_cuts`, `state_search.order`, `--shard-count` / `--shard-index`, `state_search.corpus` | Narrow to mutable persistent regions, prioritize high-value cuts, or fan out shards across CI runners and merge with `tardigrade merge-state-search`. |
 | Many profiles in a self-test suite | `python3 scripts/self_test.py --jobs N` | Runs independent profiles concurrently while respecting manifest runtime estimates. |
@@ -478,8 +478,15 @@ BusFault / UsageFault or locks up, instead of spinning until `run_duration` or
 
 ### `stimulus_early_stop`
 
-For firmware driven by host UART/bus stimulus exchanges, stop the boot as soon
-as all queued stimulus frames finish and configured success checks hold:
+`stimulus_early_stop` controls both whether success stops wait for queued
+stimulus and when a boot halts once exchanges finish:
+
+- With `off` (the default), a recovery boot stops at its first success signal
+  even when stimulus frames are still queued, so queued frames may never be
+  delivered.
+- With `slice` or `immediate`, success stops wait for queued stimulus frames
+  and unmatched `response_predicate` entries before ending the boot, then stop
+  as soon as all queued stimulus finishes and configured success checks hold:
 
 ```yaml
 fault_sweep:
@@ -488,12 +495,14 @@ fault_sweep:
     response_timeout_s: 0.5 # optional emulated-time deadline for unanswered replies
 ```
 
-- When a frame awaits a `response_predicate` and firmware stalls or never
-  replies, `response_timeout_s` (bounded below the boot's slice budget by
-  default when omitted) expires the overdue exchange cleanly, records a
-  structured `status: "response_timeout"` event, cancels dependent
-  `handoff: "response"` frames, and releases the boot for normal classification
-  and invariant checks (including `stimulus_completion`).
+- When `response_timeout_s` is omitted, the default response deadline is half
+  the boot's slice budget (or the full slice on a single-slice boot), measured
+  from each frame's own delivery. When a frame stalls past its deadline—or is
+  still pending on the final slice—Tardigrade expires every remaining pending
+  item (`status: "response_timeout"`), cancels dependent `handoff: "response"`
+  frames, and releases a boot whose success checks already held for normal
+  classification (reporting `stimulus_incomplete` when `stimulus_completion`
+  is enabled rather than turning the boot into `timeout`).
 - Dynamic callable frames that return `None` (or empty bytes with
   `skip_empty=True`) skip delivery cleanly without leaving a dangling response
   wait.

@@ -1153,6 +1153,7 @@ class StimulusAPI:
         criteria_held_since_s=None,
         boot_index=None,
         force=False,
+        include_undelivered=False,
     ):
         """Expire response-matched frames past their deadline and cancel dependent handoffs."""
         self._enter_timing()
@@ -1207,10 +1208,12 @@ class StimulusAPI:
                     self._cancel_dependent_handoff_items(item, "response timeout")
                 elif (
                     not item.get("delivered")
-                    and not force
-                    and criteria_held_since_s is not None
+                    and (
+                        (force and include_undelivered)
+                        or (not force and criteria_held_since_s is not None)
+                    )
                 ):
-                    if not is_queue_head:
+                    if not (force and include_undelivered) and not is_queue_head:
                         # A predecessor in this FIFO queue is still actively
                         # awaiting delivery or response; do not expire queued
                         # followers against the boot-wide criteria anchor.
@@ -1222,7 +1225,11 @@ class StimulusAPI:
                         eff_timeout = float(default_timeout_s)
                     if eff_timeout is None and not force:
                         continue
-                    anchor_s = float(criteria_held_since_s)
+                    anchor_s = (
+                        float(criteria_held_since_s)
+                        if criteria_held_since_s is not None
+                        else now_val
+                    )
                     last_prog = self._last_progress_at_s.get(queue_key)
                     if (
                         last_prog is not None
