@@ -205,7 +205,11 @@ After calibration finishes, Tardigrade sizes workers automatically:
    `max_workers` prevents oversubscription on high-vCPU containers.
 3. **Reads the active memory limit** — Reads cgroup v2 `memory.max` when
    bounded, falling back to currently available host memory when `memory.max` is
-   `max` or outside cgroup v2.
+   `max` or outside cgroup v2. When falling back to host available memory while
+   an open calibration session will be reused as worker 0 for a recovery state
+   search, Tardigrade adds that session's current process-tree resident memory
+   (`reused_worker_resident_bytes`) to the available figure so worker 0 is
+   budgeted once rather than twice.
 4. **Applies the ceiling and headroom cap** — Computes
    `base = min(requested or CPU count, max_workers)` and runs
    `min(base, floor(limit * headroom / adjusted_per_worker_peak))` workers,
@@ -245,7 +249,7 @@ Every search and sweep report records sampled peak memory under top-level
 | `memory.calibration_peak_rss_bytes` / `calibration.peak_rss_bytes` | Peak RSS measured for one worker during calibration (used by `workers: auto`). |
 | `memory.cgroup_memory_peak_bytes` | Value read from cgroup v2 `memory.peak` in bytes when readable, otherwise `null`. |
 | `memory.memory_limit_bytes` / `memory.memory_limit_source` | Active memory limit (`cgroup_memory_max`, `host_available`, or `unavailable`). |
-| `execution.worker_sizing` | Full sizing record: `mode` (`auto` or `explicit`), `base_workers`, `effective_workers`, `headroom` (`0.85`), `memory_cap_workers`, `capped_by_memory`, `projected_peak_bytes`, `projected_overrun`, and any `warning`. |
+| `execution.worker_sizing` | Full sizing record: `mode` (`auto` or `explicit`), `base_workers`, `effective_workers`, `headroom` (`0.85`), `memory_cap_workers`, `capped_by_memory`, `projected_peak_bytes`, `projected_overrun`, `reused_worker_resident_bytes` (when the `host_available` fallback includes a reused worker 0 session), and any `warning`. |
 
 Use `memory.max_worker_peak_rss_bytes` and `memory.run_peak_rss_bytes` (or
 `memory.cgroup_memory_peak_bytes` inside Linux containers) to pick CI runner

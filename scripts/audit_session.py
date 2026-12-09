@@ -26,6 +26,7 @@ from memory_telemetry import (
     format_oom_kill_error,
     get_active_memory_tracker,
     read_cgroup_oom_kill_count,
+    tree_rss_bytes,
 )
 from renode_runner import (
     CalibrationResult,
@@ -269,6 +270,16 @@ class PersistentAuditSession:
             and self._proc is not None
             and self._proc.poll() is None
         )
+
+    def current_rss_bytes(self) -> int:
+        """Return current process-tree resident memory (RSS) in bytes."""
+        if not self.is_alive:
+            return 0
+        proc = self._proc
+        pid = getattr(proc, "pid", None)
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return 0
+        return int(tree_rss_bytes(pid))
 
     def __enter__(self) -> "PersistentAuditSession":
         self.start()
