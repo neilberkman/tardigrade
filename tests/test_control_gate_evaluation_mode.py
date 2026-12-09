@@ -55,13 +55,44 @@ class ControlGateEvaluationModeTest(unittest.TestCase):
         self.assertIn("image_hash was not confirmed", str(ctx.exception))
 
     def test_loader_warns_when_image_hash_is_declared_outside_execute_mode(self) -> None:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            load_profile(ROOT / "profiles" / "nxboot_style_no_recovery.yaml")
-        messages = [str(w.message) for w in caught]
-        self.assertTrue(
-            any("image_hash is only evaluated" in m for m in messages), messages
-        )
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            state_prof = Path(td) / "state_with_hash.yaml"
+            state_prof.write_text(
+                "\n".join([
+                    "schema_version: 1",
+                    "name: state_with_hash",
+                    "platform: platforms/cortex_m0_nvm.repl",
+                    "flash_backend: nvm_ctrl",
+                    "bootloader:",
+                    "  elf: examples/vulnerable_ota/firmware.elf",
+                    "  entry: 0x10000000",
+                    "memory:",
+                    "  sram: { start: 0x20000000, end: 0x20020000 }",
+                    "  write_granularity: 8",
+                    "  slots:",
+                    "    exec: { base: 0x10000000, size: 0x38000 }",
+                    "    staging: { base: 0x10038000, size: 0x38000 }",
+                    "images:",
+                    "  staging: examples/vulnerable_ota/firmware.bin",
+                    "success_criteria:",
+                    "  vtor_in_slot: exec",
+                    "  image_hash: true",
+                    "  expected_image: staging",
+                    "fault_sweep:",
+                    "  mode: runtime",
+                    "  evaluation_mode: state",
+                    "  max_writes: 10",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                load_profile(state_prof)
+            messages = [str(w.message) for w in caught]
+            self.assertTrue(
+                any("image_hash is only evaluated" in m for m in messages), messages
+            )
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             load_profile(ROOT / "profiles" / "mcuboot_head_upgrade.yaml")

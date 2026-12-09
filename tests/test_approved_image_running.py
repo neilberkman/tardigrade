@@ -983,7 +983,7 @@ def test_state_mode_rejects_approved_image_running_everywhere(tmp_path: Path):
     with pytest.raises((ProfileError, ValueError), match="evaluation_mode 'execute'"):
         load_profile(p_state)
 
-    # 2. Omitted evaluation_mode (defaults to state) at profile load
+    # 2. Omitted evaluation_mode on a non-executable NVMemory platform (defaults to state)
     p_default_state = _write_test_profile(
         tmp_path,
         exec_blob=exec_blob,
@@ -993,6 +993,9 @@ def test_state_mode_rejects_approved_image_running_everywhere(tmp_path: Path):
             "approved_image_running": {"slot": "exec", "images": ["staging"]}
         },
     )
+    p_default_state_data = yaml.safe_load(p_default_state.read_text(encoding="utf-8"))
+    p_default_state_data["platform"] = "platforms/cortex_m0_nvm.repl"
+    p_default_state.write_text(yaml.safe_dump(p_default_state_data), encoding="utf-8")
     with pytest.raises((ProfileError, ValueError), match="evaluation_mode 'execute'"):
         load_profile(p_default_state)
 

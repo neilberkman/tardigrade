@@ -351,6 +351,13 @@ jobs:
             --renode-test "${RUNNER_TEMP}/renode/renode-test" \
             --output results/self_test_shard_${{ matrix.shard }}.json
 
+      - name: Verify 'Examples to study' profiles
+        if: matrix.shard == 5
+        run: |
+          python3 scripts/check_examples_to_study.py \
+            --renode-test "${RUNNER_TEMP}/renode/renode-test" \
+            --workers 2
+
       - name: Upload self-test results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

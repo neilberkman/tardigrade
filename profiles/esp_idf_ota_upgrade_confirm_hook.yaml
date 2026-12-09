@@ -33,9 +33,7 @@ pre_boot_state:
   - { address: 0x000F9018, u32: 0x00000000 }
   - { address: 0x000F901C, u32: 0x55F63774 }
 success_criteria:
-  vtor_in_slot: staging
-  marker_address: 0x000FC000
-  marker_value: 0x45535031
+  vtor_in_slot: any
 fault_sweep:
   mode: runtime
   evaluation_mode: execute

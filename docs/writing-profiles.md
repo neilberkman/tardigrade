@@ -296,26 +296,30 @@ candidate path it checked.
 
 ## Choosing a platform
 
-Tardigrade ships several platform backends. Pick the one that matches your NVM technology:
+Tardigrade ships several platform backends. Pick the one that matches your MCU and NVM technology:
 
-| Platform file                               | Backend                                           | NVM type                               | Write granularity |
-| ------------------------------------------- | ------------------------------------------------- | -------------------------------------- | ----------------- |
-| `platforms/cortex_m4_flash_fast.repl`       | `faultFlash` (NVMC)                               | NOR flash                              | 4 bytes           |
-| `platforms/cortex_m4_flash.repl`            | `faultFlash` (NVMC) + `nvm_ctrl` (NVMemory)       | NOR flash (NVMemory for slot data)     | 4 bytes           |
-| `platforms/cortex_m0_nvm.repl`              | `nvm_ctrl` (NVMemory)                             | Generic NVM                            | 8 bytes           |
-| `platforms/cortex_m0_nvm_flash.repl`        | `nvm_ctrl` (NVMemoryController)                   | NVMemory with flash controller         | 4 bytes           |
-| `platforms/cortex_m0_nvm_generic_ctrl.repl` | `nvm_ctrl` (GenericNvmController)                 | NVMemory with command-register ctrl    | 8 bytes           |
-| `platforms/cortex_m0_mapped.repl`           | `flash` (MappedMemory)                            | MappedMemory (no fault controller)     | N/A               |
-| `platforms/cortex_m0_mapped_faultctrl.repl` | `faultFlash` (NVMC)                               | MappedMemory + NVMC fault controller   | 4 bytes           |
-| `platforms/cortex_m0_hybrid.repl`           | `flash` (MappedMemory) + `nvm_sidecar` (NVMemory) | Hybrid MappedMemory + NVMemory         | 8 bytes           |
-| `platforms/stm32f103.repl`                  | `faultFlash` (STM32F1FlashController)             | STM32F103 NOR flash (1 KiB pages)      | 2 bytes           |
-| `platforms/stm32f4.repl`                    | STM32F4 flash                                     | NOR flash                              | 4 bytes           |
-| `platforms/stm32l476.repl`                  | `faultFlash` (STM32L4FlashController)             | STM32L476 dual-bank ECC NOR flash      | 8 bytes           |
-| `platforms/stm32h743_tardigrade.repl`       | `faultFlash` (STM32H7FlashController)             | STM32H743 dual-bank NOR flash          | 4 bytes           |
-| `platforms/stm32h753_tardigrade.repl`       | `faultFlash` (STM32H7FlashController)             | STM32H753 dual-bank NOR flash + crypto | 4 bytes           |
-| `platforms/nucleo_h753zi_tardigrade.repl`   | STM32H7 flash                                     | NOR flash                              | 4 bytes           |
-| `platforms/nrf52840_nvmc_psel.repl`         | Built-in nRF52840 NVMC                            | nRF52840 NOR flash                     | 4 bytes           |
-| `platforms/cortex_m0_otp.repl`              | OTPMemory                                         | OTP fuses                              | 4 bytes           |
+| Platform file                               | Execute mode    | `flash_backend` | Backend class                              | NVM type                               | Write granularity |
+| ------------------------------------------- | --------------- | --------------- | ------------------------------------------ | -------------------------------------- | ----------------- |
+| `platforms/cortex_m4_flash_fast.repl`       | Yes             | `faultFlash`    | `NRF52NVMC`                                | NOR flash                              | 4 bytes           |
+| `platforms/cortex_m4_flash.repl`            | Yes             | `faultFlash`    | `NRF52NVMC` (plus `nvm_ctrl` for slot NVM) | NOR flash (NVMemory for slot data)     | 4 bytes           |
+| `platforms/cortex_m0_hybrid_nvm.repl`       | Yes             | `nvm_ctrl`      | `NVMemoryController`                       | Mapped boot ROM + NVMemory data        | 4 bytes           |
+| `platforms/cortex_m0_mram_tracked.repl`     | Yes             | `mramTracker`   | `MappedMRAMTracker`                        | Executable MappedMemory + MRAM tracker | 8 bytes           |
+| `platforms/cortex_m0_mapped_faultctrl.repl` | Yes             | `faultFlash`    | `NRF52NVMC` (NVMC / instruction-skip only) | MappedMemory + NVMC fault controller   | 4 bytes           |
+| `platforms/nrf52840_external_nvm.repl`      | Yes             | `spiNor`        | `SPINORFlash` (also `faultFlash`, `i2cEeprom`) | External JEDEC SPI NOR / I2C EEPROM | 4 bytes           |
+| `platforms/stm32f103.repl`                  | Yes             | `faultFlash`    | `STM32F1FlashController`                   | STM32F103 NOR flash (1 KiB pages)      | 2 bytes           |
+| `platforms/stm32f4.repl`                    | Yes             | `faultFlash`    | `STM32F4FlashController`                   | STM32F4 NOR flash                      | 4 bytes           |
+| `platforms/stm32f4_fast.repl`               | Yes             | `faultFlash`    | `STM32F4FastFlash`                         | STM32F4 fast NOR flash                 | 4 bytes           |
+| `platforms/stm32l476.repl`                  | Yes             | `faultFlash`    | `STM32L4FlashController`                   | STM32L476 dual-bank ECC NOR flash      | 8 bytes           |
+| `platforms/stm32h743_tardigrade.repl`       | Yes             | `faultFlash`    | `STM32H7FlashController`                   | STM32H743 dual-bank NOR flash          | 4 bytes           |
+| `platforms/stm32h743_fast.repl`             | Yes             | `faultFlash`    | `STM32H7FastFlash`                         | STM32H743 fast dual-bank NOR flash     | 4 bytes           |
+| `platforms/stm32h753_tardigrade.repl`       | Yes             | `faultFlash`    | `STM32H7FlashController`                   | STM32H753 dual-bank NOR flash + crypto | 4 bytes           |
+| `platforms/nucleo_h753zi_tardigrade.repl`   | Yes             | `faultFlash`    | `STM32H7FlashController`                   | NUCLEO-H753ZI dual-bank NOR flash      | 4 bytes           |
+| `platforms/cortex_m0_nvm.repl`              | No (state only) | `nvm_ctrl`      | `NVMemoryController`                       | Generic NVMemory                       | 8 bytes           |
+| `platforms/cortex_m0_nvm_flash.repl`        | No (state only) | `nvm_ctrl`      | `NVMemoryController`                       | NVMemory with flash controller         | 4 bytes           |
+| `platforms/cortex_m0_nvm_generic_ctrl.repl` | No (state only) | `nvm_ctrl`      | `GenericNvmController`                     | NVMemory with command-register ctrl    | 8 bytes           |
+| `platforms/cortex_m0_otp.repl`              | No (state only) | `nvm_ctrl`      | `NVMemoryController` + `otp` (`OTPMemory`) | NVMemory + OTP fuses                   | 4 bytes           |
+
+Internal test fixtures without a Tardigrade fault-injection backend (`platforms/cortex_m0_hybrid.repl`, `platforms/cortex_m0_mapped.repl`, `platforms/nrf52840_nvmc_psel.repl`) are omitted from this table and are not intended for user profiles. Note also that `platforms/cortex_m0_mapped_faultctrl.repl` tracks NVMC register writes and `instruction_skip`, not direct memory-mapped CPU stores (use `platforms/cortex_m0_mram_tracked.repl` for direct-write bootloaders).
 
 The STM32H7, STM32F4, STM32F1, and STM32L4 platforms use dedicated flash controller peripherals (`STM32H7FlashController.cs`, `STM32F4FlashController.cs`, `STM32F1FlashController.cs`, `STM32L4FlashController.cs`). `STM32F1FlashController` models STM32F1 half-word (`ProgramUnitSize = 2` bytes) programming and 1 KiB / 2 KiB page erases (`FLASH_CR.PER`/`MER`/`STRT`, `PGERR` on non-zero writes to non-erased half-words while permitting `0x0000`, and bus errors on non-half-word writes in `PG` mode or wrong key sequences). `STM32L4FlashController` models STM32L4 64-bit double-word (`ProgramUnitSize = 8` bytes) programming across two 32-bit word writes, 32-double-word fast row programming (`FSTPG`), dual-bank 2 KiB page and bank erases (`BKER`, `PNB`, `MER1`, `MER2`), `EOP` gated on `EOPIE = 1`, and 64-bit ECC (`FLASH_ECCR.ECCD` + Cortex-M NMI on double-bit errors, `FLASH_ECCR.ECCC` + Flash IRQ when `ECCIE = 1` on single-bit errors). Both STM32F1 and STM32L4 models make five intentional simplifications relative to silicon: `FLASH_SR.BSY` always reads `0` (programs and erases complete synchronously), `WRP`/`PCROP` write and readout protection are not enforced, option-byte register writes are not persisted across external cold snapshot reloads, dual-bank `BFB2` boot-bank swap remapping is not modeled, and on STM32L4 an uncorrectable ECC read pends NMI from the post-access memory hook so the NMI is taken after the faulting load instruction completes. The OTP platform enables OTP fuse-blow fault types.
 
@@ -933,7 +937,7 @@ When an image binary is shorter than the slot's hash extent, image digests (in t
 2. Otherwise, MRAM backends (`mram`, `mramTracker`, or any platform/peripheral resolved as MRAM) pad with `0x00` (the bundled MRAM peripherals' default), and all other backends pad with `0xFF`.
 3. At runtime, before images load, `run_runtime_fault_sweep.py` compares the active padding byte against the live backend's `EraseFill` and stops with an error naming `memory.erase_fill` and both values if they differ.
 
-`image_hash` is evaluated only in `fault_sweep.evaluation_mode: execute`. State mode, the default, performs the staging-to-exec copy itself and judges the result by its vector table alone, so a digest declared there produces no evidence. The loader warns about that combination, and the clean-control gate requires hash evidence only from execute-mode controls.
+`image_hash` is evaluated only in `fault_sweep.evaluation_mode: execute`. When `evaluation_mode` is omitted, executable platforms default to `execute` and pure-NVMemory platforms default to `state`. State mode models a two-slot direct staging-to-exec copy without running the bootloader after the cut and judges the result by its vector table alone, so a digest declared there produces no evidence (and multi-slot layouts are rejected in state mode). The loader warns about `image_hash` in state mode, and the clean-control gate requires hash evidence only from execute-mode controls.
 
 ### Approved image running
 
@@ -1135,7 +1139,7 @@ fault_sweep:
   max_step_limit: 20000000 # optional explicit CPU instruction limit
 ```
 
-`max_writes: auto` runs the firmware once and counts NVM writes. Set a fixed number if you know it. `max_writes_cap` (default 100000) is a safety limit.
+In `evaluation_mode: execute`, `max_writes: auto` runs the firmware once during calibration and counts NVM writes. In `evaluation_mode: state`, `max_writes: auto` derives the write count from slot geometry (`exec.size // write_granularity`) without running the firmware. Set a fixed number if you know it. `max_writes_cap` (default 100000) is a safety limit.
 
 When `max_step_limit` is omitted, Tardigrade derives it at runtime from
 `run_duration` and the emulated CPU's `PerformanceInMips`, with two-times
@@ -6203,17 +6207,17 @@ Guard profiles (e.g., `esp_idf_ota_crc_guard.yaml`) test that the correct implem
 
 ## Examples to study
 
-| Profile                                          | What it demonstrates                                                    |
-| ------------------------------------------------ | ----------------------------------------------------------------------- |
-| `profiles/fault_no_crc.yaml`                     | Minimal vulnerable-OTA profile                                          |
-| `profiles/mcuboot_head_upgrade.yaml`             | MCUboot upgrade with image hash, update trigger, sweep-only hash bypass |
-| `profiles/mcuboot_pr2100_broken_discovery.yaml`  | Differential testing (known bug, broken commit)                         |
-| `profiles/nxboot_style_update.yaml`              | Public nxboot-style update and recovery campaign                        |
-| `profiles/esp_idf_ota_upgrade.yaml`              | ESP-IDF upgrade with state probe and otadata invariants                 |
-| `profiles/esp_idf_ota_rollback.yaml`             | ESP-IDF rollback with semantic assertions on otadata state              |
-| `profiles/esp_idf_ota_upgrade_confirm_hook.yaml` | Boot-cycle hook for confirm-or-rollback                                 |
-| `profiles/zephyr_fcb_raw_internal_rotation_sweep.yaml` | Zephyr FCB sector rotation reproducing known upstream issue #121749 |
-| `profiles/zephyr_settings_fcb_spi_nor_compaction_sweep.yaml` | Zephyr settings-on-FCB compaction reproducing known upstream issues #121749 and #122446 |
+| Profile                                                      | Quick smoke flags | What it demonstrates                                                                      |
+| ------------------------------------------------------------ | ----------------- | ----------------------------------------------------------------------------------------- |
+| `profiles/fault_no_crc.yaml`                                 | `--quick`         | Minimal vulnerable-OTA state-mode profile                                                 |
+| `profiles/demo_mcuboot_offset_upgrade.yaml`                  | `--quick`         | Resilient MCUboot execute-mode upgrade with automatic trigger discovery                   |
+| `profiles/mcuboot_head_upgrade.yaml`                         | `--quick`         | MCUboot upgrade with image hash, update trigger, sweep-only hash bypass                   |
+| `profiles/mcuboot_pr2100_broken_discovery.yaml`              | `--fault-end 10`  | Differential testing (known bug, broken commit; fault points 3–5)                         |
+| `profiles/esp_idf_ota_upgrade.yaml`                          | `--quick`         | ESP-IDF upgrade with state probe and otadata invariants                                   |
+| `profiles/esp_idf_ota_rollback.yaml`                         | `--quick`         | ESP-IDF rollback with semantic assertions on otadata state                                |
+| `profiles/esp_idf_ota_upgrade_confirm_hook.yaml`             | `--quick`         | Boot-cycle hook for confirm-or-rollback                                                   |
+| `profiles/zephyr_fcb_raw_internal_rotation_sweep.yaml`       | `--fault-end 25`  | Zephyr FCB sector rotation reproducing known upstream issue #121749 (`w[17]`) |
+| `profiles/zephyr_settings_fcb_spi_nor_compaction_sweep.yaml` | `--fault-end 25`  | Zephyr settings-on-FCB compaction reproducing known upstream issues #121749 (`w[19]`) and #122446 (`w[59]`) |
 
 See [zephyr-fcb-settings.md](zephyr-fcb-settings.md) for the Zephyr FCB and
 settings-on-FCB targets (pinned at both `36940db938a8` / `v3.7.0` and current

@@ -518,6 +518,19 @@ or a `Changelog: none` line in the PR description or commit message).
     `.github/workflows/ci.yml`) to verify that every backticked repository
     path in `CHANGELOG.md` exists and every `tardigrade` subcommand appears in
     `CHANGELOG.md`.
+- **Evaluation mode default, banner, and multi-slot refusal:** Profiles that
+  omit `fault_sweep.evaluation_mode` now default to `execute` on executable
+  platforms and `state` only on pure-NVMemory/OTP platforms (including
+  `platforms/cortex_m0_otp.repl`, which is now also rejected in `execute`
+  mode); `evaluation_mode: state` refuses multi-slot (`>2` slots) layouts; and
+  `scripts/audit_bootloader.py` prints the resolved evaluation mode and its
+  meaning in the run banner. Updated `docs/getting-started.md`,
+  `docs/writing-profiles.md` (`max_writes: auto` in state mode, platform
+  tables with `Execute mode` and `flash_backend` columns and test-only
+  fixtures removed, and `Examples to study` replacing failing
+  `profiles/nxboot_style_update.yaml` with CI-verified examples), and removed
+  ineffective `image_hash` declarations from state-mode tracked profiles so
+  every tracked profile loads without warnings.
 - **Chain corpus DWARF warning, CLI ergonomics, and artifact hygiene:**
   - Configured chain-corpus runs now record
     `summary.chain_corpus.candidates_without_keys` and emit a stderr warning

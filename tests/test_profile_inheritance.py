@@ -162,6 +162,7 @@ class DeepMergeInheritanceTests(unittest.TestCase):
             child_path.write_text(textwrap.dedent("""\
                 base_profile: base.yaml
                 name: child_extra_slot
+                platform: platforms/cortex_m4_flash_fast.repl
                 memory:
                   slots:
                     scratch: { base: 0x10070000, size: 0x10000 }

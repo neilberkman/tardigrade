@@ -17405,6 +17405,24 @@ def _load_profile(
         profile_path=path,
         persistent_ranges=memory.persistent_ranges,
     )
+    platform_name = Path(platform).name.lower()
+    is_non_executable_nvm_platform = (
+        ("nvm" in platform_name or "otp" in platform_name)
+        and "flash_fast" not in platform_name
+        and "hybrid" not in platform_name
+        and "external_nvm" not in platform_name
+    )
+    if fault_sweep.evaluation_mode is None:
+        fault_sweep.evaluation_mode = (
+            "state" if is_non_executable_nvm_platform else "execute"
+        )
+    if fault_sweep.evaluation_mode == "state" and len(memory.slots) > 2:
+        raise ProfileError(
+            "fault_sweep.evaluation_mode 'state' models a two-slot direct "
+            "staging-to-exec copy and is not supported for multi-slot layouts "
+            "({} slots: {}); use evaluation_mode 'execute' on an executable "
+            "platform.".format(len(memory.slots), ", ".join(sorted(memory.slots)))
+        )
     if (
         fault_sweep.calibration_stop.enabled
         and str(fault_sweep.evaluation_mode or "").strip().lower() == "state"
@@ -17769,13 +17787,9 @@ def _load_profile(
     # Renode 1.17.1 faults before executing the first instruction fetched
     # from the dynamically compiled NVMemory peripheral. Hybrid platforms
     # (MappedMemory for code, NVMemory only for persistent data) are fine.
-    platform_name = Path(platform).name.lower()
     if (
         fault_sweep.evaluation_mode == "execute"
-        and "nvm" in platform_name
-        and "flash_fast" not in platform_name
-        and "hybrid" not in platform_name
-        and "external_nvm" not in platform_name
+        and is_non_executable_nvm_platform
     ):
         raise ProfileError(
             "evaluation_mode 'execute' is incompatible with NVMemory platform '{}'. "
