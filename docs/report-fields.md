@@ -580,7 +580,7 @@ Fields stored on active entries and retired history entries (`retired_reason` an
 | `ever_passed` | boolean | `stable` | no | — | True once this chain has passed on a replay (monotonically protected). |
 | `signature` | object \\| null | `stable` | no | — | Recorded failure signature (fault_class, boot_outcome, failed_checks, affected_paths). |
 | `last_outcome` | string \\| null | `stable` | no | — | Last observed effective outcome. |
-| `last_classification` | string \\| null | `stable` | no | `first_replay`, `fails_the_same_way`, `fails_differently`, `now_passes`, `fails_again_after_passing`, `still_passes`, `not_found`, `retired_not_found`, `approximate_replay`, `new`, `null` | Last corpus classification assigned to this entry. |
+| `last_classification` | string \\| null | `stable` | no | `first_replay`, `fails_the_same_way`, `fails_differently`, `now_passes`, `fails_again_after_passing`, `still_passes`, `not_found`, `retired_not_found`, `approximate_replay`, `incomplete_replay`, `new`, `null` | Last corpus classification assigned to this entry. |
 | `last_resolution` | array | `diagnostic` | no | — | Key resolution details from the latest replay. |
 | `last_seen` | string \\| integer \\| null | `diagnostic` | no | — | Timestamp or revision marker when last observed. |
 | `first_seen` | string \\| integer \\| null | `diagnostic` | no | — | Timestamp or revision marker when first observed. |

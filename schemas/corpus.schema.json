@@ -117,6 +117,7 @@
               "not_found",
               "retired_not_found",
               "approximate_replay",
+              "incomplete_replay",
               "new",
               null
             ]
@@ -280,6 +281,7 @@
               "not_found",
               "retired_not_found",
               "approximate_replay",
+              "incomplete_replay",
               "new",
               null
             ]

@@ -137,3 +137,58 @@ def test_item430_group_size_approximate_regression_fires_policy_and_refreshes_hi
     exact_trace = _same_target_trace(["stable"] * 3)
     exact_res = TraceKeys(exact_trace).resolve(updated["entries"][0]["keys"][0])
     assert exact_res["status"] == "exact"
+
+
+# ---------------------------------------------------------------------------
+# Item 431: Timed-out or invalidated corpus replay grades incomplete, not pass
+# ---------------------------------------------------------------------------
+
+
+def test_item431_timed_out_and_invalidated_replay_does_not_mark_ever_passed() -> None:
+    trace = _same_target_trace(["stable"])
+    key = trace[0]
+    eid = entry_id([key])
+    failing_entry = {
+        "id": eid,
+        "keys": [copy.deepcopy(key)],
+        "purposes": ["failure"],
+        "last_outcome": "fail",
+        "last_classification": "fails_the_same_way",
+        "ever_passed": False,
+        "pass_streak": 0,
+        "failure_streak": 2,
+        "not_found_runs": 0,
+        "signature": {"outcome": "hard_fault", "issue_reasons": ["boot_outcome"]},
+    }
+    base = dict(empty_corpus(), entries=[failing_entry])
+    record = {
+        "entry_id": eid,
+        "status": "replayed",
+        "previous_outcome": "fail",
+        "resolved_keys": [key],
+        "resolutions": [{"status": "exact", "observed_key": key}],
+    }
+
+    # Timed-out replay row.
+    timed_out_row = _replay_row([key], outcome="timeout", entry=eid, timeout=True)
+    updated_to, summary_to = update_corpus(base, [timed_out_row], [record])
+    assert summary_to["classifications"] == {"incomplete_replay": 1}
+    assert summary_to["fixed"] == 0
+    assert summary_to["incomplete"] == 1
+    assert updated_to["entries"][0]["ever_passed"] is False
+    assert updated_to["entries"][0]["last_outcome"] == "fail"
+    assert updated_to["entries"][0]["failure_streak"] == 2
+    assert updated_to["entries"][0]["signature"] == failing_entry["signature"]
+
+    # Invalidated finding replay row (e.g. dismissed by validator).
+    invalidated_row = _replay_row([key], outcome="wrong_image", entry=eid)
+    invalidated_row["finding_validation"] = {
+        "stage": "dismissed",
+        "disposition": "defense_in_depth",
+    }
+    updated_inv, summary_inv = update_corpus(base, [invalidated_row], [record])
+    assert summary_inv["classifications"] == {"incomplete_replay": 1}
+    assert summary_inv["fixed"] == 0
+    assert summary_inv["incomplete"] == 1
+    assert updated_inv["entries"][0]["ever_passed"] is False
+    assert updated_inv["entries"][0]["last_outcome"] == "fail"

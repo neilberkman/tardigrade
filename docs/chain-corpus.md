@@ -184,6 +184,7 @@ failure scope classifies as `fails_differently` and triggers
 | `not_found` | The entry could not be resolved in the current firmware trace (kept until `retain_not_found_runs` expires). |
 | `retired_not_found` | The entry exceeded `retain_not_found_runs` without resolving and was retired. |
 | `approximate_replay` | Legacy/ungraded approximate-resolution classification; approximate replays are now graded against committed history with `approximate: true` in `summary.chain_corpus.summary.entries[]`. |
+| `incomplete_replay` | The replayed row timed out, was invalidated by finding validation, was skipped, or hit an infrastructure error; committed history and `ever_passed` are left unchanged and counted in `incomplete`. |
 | `new` | Entry-level `last_classification` recorded on newly discovered corpus entries. |
 
 Every replay policy refusal (`error_on_regression`, `error_on_different_failure`,
@@ -195,9 +196,9 @@ corpus to `<corpus_stem>.rejected.yaml`, and sets
 `summary.chain_corpus.rejected_update` (rejected file basename).
 
 Update-summary counters (`summary.chain_corpus.summary` and `merge_summary`):
-`known_failing`, `fixed`, `regressed`, `new`, `not_found`, `classifications`,
-`entries`, `discoveries`, `rekeyed`, `retired`, `displaced_by_failure`,
-`entries_approximate`, and `entries_not_found`.
+`known_failing`, `fixed`, `regressed`, `new`, `not_found`, `incomplete`,
+`classifications`, `entries`, `discoveries`, `rekeyed`, `retired`,
+`displaced_by_failure`, `entries_approximate`, and `entries_not_found`.
 
 Deferred replay record `reason` values (`DEFERRED_REPLAY_REASONS`):
 `replay_entry_limit`, `replay_wall_time_limit`.
