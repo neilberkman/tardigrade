@@ -84,6 +84,9 @@ def test_check_report_formats_asserts_documented_fields_on_failing_cut_row(tmp_p
     rows = _reproduction_rows()
     sweep = summarize_runtime_sweep(rows, expected_fault_points=4, expected_control_points=1)
     report = {
+        "report_schema_version": 1,
+        "profile": "row_fields_test",
+        "verdict": "FAIL — expected 0 issues, found 1",
         "runtime_sweep_results": rows,
         "summary": {"runtime_sweep": sweep},
     }

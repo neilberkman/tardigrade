@@ -5748,6 +5748,8 @@ Per-row status and classification fields (`scripts/report_enums.py`):
 
 ### Report JSON structure
 
+See the generated [Report and Corpus Field Reference](report-fields.md) (built from `schemas/audit-report.schema.json`, `schemas/corpus-summary.schema.json`, and `schemas/corpus.schema.json`) for the complete field-by-field contract, `report_schema_version` vs profile `schema_version`, stability commitments (`stable` vs `diagnostic`), and enum sets.
+
 ```
 summary.runtime_sweep.point_counts
   .kinds.<kind>.requested               -- points selected or dynamically computed
@@ -5816,7 +5818,7 @@ when the concrete initial result meets the verdict's issue predicate. An
 initial timeout has no concrete observation, so it counts in `timeout` but not
 in `evaluated` or `issues`. Thus the status columns do not sum to `run`; for
 each kind, `issues <= evaluated <= run`, while `missing` is computed from
-`requested`, `run`, and `reused`.
+`requested`, `run`, `reused`, and `skipped`.
 
 Infrastructure errors remain point-wide. If any required boot cycle ends in an
 infrastructure error, including a follow-up after a concrete initial result,

@@ -261,10 +261,15 @@ def merge_runtime_sweep_payloads(
         else first.get("verdict")
     )
 
+    from report_enums import REPORT_SCHEMA_VERSION
+
+    if isinstance(summary.get("point_counts"), dict):
+        summary["point_counts"]["sources"] = ["runtime_sweep"]
     merged_payload: Dict[str, Any] = {
         "engine": first.get("engine"),
         "profile": first.get("profile"),
         "profile_path": first_profile_path,
+        "report_schema_version": REPORT_SCHEMA_VERSION,
         "schema_version": first.get("schema_version"),
         "calibrated_writes": calibrated_writes,
         "calibrated_erases": calibrated_erases,

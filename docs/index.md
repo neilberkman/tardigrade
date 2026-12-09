@@ -13,6 +13,7 @@
 - [Performance and speed tuning](performance-tuning.md)
 - [Performance measurement and budgets](performance-budgets.md)
 - [Audit reports for CI](report-formats.md)
+- [Report and corpus field reference](report-fields.md)
 - [GitHub Action](github-action.md)
 - [Software update clause evidence](software-update-clause-evidence.md)
 

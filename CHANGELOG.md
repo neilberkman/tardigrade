@@ -496,6 +496,10 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Versioned report and corpus JSON Schemas, generated field reference (`docs/report-fields.md`), and offline schema validation:**
+  - Added `REPORT_SCHEMA_VERSION = 1` in `scripts/report_enums.py` and emitted top-level `report_schema_version` alongside profile `schema_version` across `scripts/audit_bootloader.py`, `scripts/rejudge_report.py`, `scripts/merge_state_search.py`, and `scripts/merge_runtime_sweep_reports.py`, and set `point_counts.sources` in `scripts/merge_runtime_sweep_reports.py`.
+  - Added `scripts/report_schema.py` and `scripts/generate_report_reference.py` (`--write`/`--check`) to ship Draft-07 JSON Schemas (`schemas/audit-report.schema.json`, `schemas/corpus-summary.schema.json`, `schemas/corpus.schema.json`) with descriptions, canonical enums, and `additionalProperties: false` on documented contract objects, and generate `docs/report-fields.md` with explicit `stable` vs `diagnostic` commitments.
+  - Upgraded `scripts/check_report_formats.py` to validate `--report` against `schemas/audit-report.schema.json`, added `--corpus-summary` and `--corpus` schema validation flags, documented them in `docs/report-formats.md`, linked `docs/report-fields.md` from prose docs, and corrected `docs/writing-profiles.md` to include `skipped` in `point_counts` `missing` accounting.
 - **Unified verdict separator, canonical row-field enums, pre-first-record error reports, and failure-explanation docs:**
   - Added `scripts/report_enums.py` defining canonical enumeration constants for
     verdict prefixes/separators/statuses, `security_aggregate.status`,

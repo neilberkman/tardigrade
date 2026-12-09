@@ -26,9 +26,13 @@ JUNIT_XSD = ("https://raw.githubusercontent.com/jenkinsci/xunit-plugin/master/"
 SCHEMAS_DIR = _REPO_ROOT / "schemas"
 JUNIT_XSD_PATH = SCHEMAS_DIR / "junit-10.xsd"
 SARIF_SCHEMA_PATH = SCHEMAS_DIR / "sarif-schema-2.1.0.json"
+AUDIT_REPORT_SCHEMA_PATH = SCHEMAS_DIR / "audit-report.schema.json"
+CORPUS_SUMMARY_SCHEMA_PATH = SCHEMAS_DIR / "corpus-summary.schema.json"
+CORPUS_SCHEMA_PATH = SCHEMAS_DIR / "corpus.schema.json"
 
 _XSD_NS = {"xs": "http://www.w3.org/2001/XMLSchema"}
-_SARIF_VALIDATOR_CACHE: dict[Path, Any] = {}
+_JSON_SCHEMA_VALIDATOR_CACHE: dict[Path, Any] = {}
+_RESULT_ROW_VALIDATOR_CACHE: dict[Path, Any] = {}
 
 
 def _signals_have_failed_memory_checks(signals: Any) -> bool:
@@ -223,6 +227,9 @@ def validate_report_json(report: Mapping[str, Any]) -> None:
                         required=has_ctrl_failed,
                     )
 
+    if "profile" in report or "verdict" in report:
+        validate_audit_report_schema(report)
+
 
 def _load_xsd_element_rules(schema_path: Path) -> tuple[dict[str, dict[str, Any]], dict[str, re.Pattern[str]]]:
     """Parse element, attribute, child, and regex restrictions from junit-10.xsd."""
@@ -355,16 +362,16 @@ def validate_junit_xml(
     _validate_junit_against_xsd_stdlib(xml_text, schema_path=schema_path)
 
 
-def validate_sarif_json(
-    sarif_data: Mapping[str, Any],
+def _validate_json_schema(
+    data: Mapping[str, Any],
     *,
-    schema_path: Path = SARIF_SCHEMA_PATH,
+    schema_path: Path,
+    label: str,
 ) -> None:
-    """Validate a SARIF 2.1.0 JSON object against the pinned OASIS schema offline."""
     if not schema_path.is_file():
-        raise FileNotFoundError(f"Pinned SARIF schema not found: {schema_path}")
+        raise FileNotFoundError(f"Pinned {label} schema not found: {schema_path}")
     resolved = schema_path.resolve()
-    validator = _SARIF_VALIDATOR_CACHE.get(resolved)
+    validator = _JSON_SCHEMA_VALIDATOR_CACHE.get(resolved)
     if validator is None:
         schema = json.loads(resolved.read_text(encoding="utf-8"))
         try:
@@ -376,27 +383,114 @@ def validate_sarif_json(
             validator = ("fastjsonschema", compiled)
         else:
             validator = ("jsonschema", Draft7Validator(schema, format_checker=FormatChecker()))
-        _SARIF_VALIDATOR_CACHE[resolved] = validator
+        _JSON_SCHEMA_VALIDATOR_CACHE[resolved] = validator
 
     kind, impl = validator
     if kind == "jsonschema":
-        impl.validate(sarif_data)
+        impl.validate(data)
     else:
-        impl(sarif_data)
+        impl(data)
+
+
+def _validate_result_row_schema(
+    row: Mapping[str, Any],
+    *,
+    schema_path: Path = AUDIT_REPORT_SCHEMA_PATH,
+) -> None:
+    if not schema_path.is_file():
+        return
+    resolved = schema_path.resolve()
+    validator = _RESULT_ROW_VALIDATOR_CACHE.get(resolved)
+    if validator is None:
+        full_schema = json.loads(resolved.read_text(encoding="utf-8"))
+        row_schema = {
+            "$schema": full_schema.get("$schema", "http://json-schema.org/draft-07/schema#"),
+            "definitions": full_schema.get("definitions", {}),
+            "$ref": "#/definitions/result_row",
+        }
+        try:
+            from jsonschema import Draft7Validator, FormatChecker  # type: ignore[import-untyped]
+        except ImportError:
+            import fastjsonschema
+
+            validator = ("fastjsonschema", fastjsonschema.compile(row_schema))
+        else:
+            validator = ("jsonschema", Draft7Validator(row_schema, format_checker=FormatChecker()))
+        _RESULT_ROW_VALIDATOR_CACHE[resolved] = validator
+    kind, impl = validator
+    if kind == "jsonschema":
+        impl.validate(row)
+    else:
+        impl(row)
+
+
+def validate_audit_report_schema(
+    report_data: Mapping[str, Any],
+    *,
+    schema_path: Path = AUDIT_REPORT_SCHEMA_PATH,
+) -> None:
+    """Validate an audit report JSON object against schemas/audit-report.schema.json offline."""
+    _validate_json_schema(report_data, schema_path=schema_path, label="audit report")
+
+
+def validate_corpus_summary_json(
+    summary_data: Mapping[str, Any],
+    *,
+    schema_path: Path = CORPUS_SUMMARY_SCHEMA_PATH,
+) -> None:
+    """Validate a corpus --summary JSON object against schemas/corpus-summary.schema.json offline."""
+    _validate_json_schema(summary_data, schema_path=schema_path, label="corpus summary")
+
+
+def validate_corpus_data(
+    corpus_data: Mapping[str, Any],
+    *,
+    schema_path: Path = CORPUS_SCHEMA_PATH,
+) -> None:
+    """Validate a recovery-chain corpus YAML/JSON object against schemas/corpus.schema.json offline."""
+    _validate_json_schema(corpus_data, schema_path=schema_path, label="corpus")
+
+
+def validate_sarif_json(
+    sarif_data: Mapping[str, Any],
+    *,
+    schema_path: Path = SARIF_SCHEMA_PATH,
+) -> None:
+    """Validate a SARIF 2.1.0 JSON object against the pinned OASIS schema offline."""
+    _validate_json_schema(sarif_data, schema_path=schema_path, label="SARIF")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--junit", type=Path, help="JUnit XML report to validate against schemas/junit-10.xsd")
     parser.add_argument("--sarif", type=Path, help="SARIF 2.1.0 report to validate against schemas/sarif-schema-2.1.0.json")
-    parser.add_argument("--report", type=Path, help="audit JSON report to validate")
+    parser.add_argument("--report", type=Path, help="audit JSON report to validate against schemas/audit-report.schema.json and row-field contracts")
+    parser.add_argument("--corpus-summary", type=Path, help="corpus --summary JSON file to validate against schemas/corpus-summary.schema.json")
+    parser.add_argument("--corpus", type=Path, help="chain corpus YAML/JSON file to validate against schemas/corpus.schema.json")
     args = parser.parse_args()
-    if args.junit is None and args.sarif is None and args.report is None:
-        parser.error("provide --report, --junit, and/or --sarif")
+    if (
+        args.junit is None
+        and args.sarif is None
+        and args.report is None
+        and args.corpus_summary is None
+        and args.corpus is None
+    ):
+        parser.error("provide --report, --junit, --sarif, --corpus-summary, and/or --corpus")
     validated = []
     if args.report is not None:
-        validate_report_json(json.loads(args.report.read_text(encoding="utf-8")))
-        validated.append(f"{args.report} (audit report JSON)")
+        report_obj = json.loads(args.report.read_text(encoding="utf-8"))
+        validate_audit_report_schema(report_obj)
+        validate_report_json(report_obj)
+        validated.append(f"{args.report} (audit report JSON schema)")
+    if args.corpus_summary is not None:
+        validate_corpus_summary_json(json.loads(args.corpus_summary.read_text(encoding="utf-8")))
+        validated.append(f"{args.corpus_summary} (corpus summary JSON schema)")
+    if args.corpus is not None:
+        import yaml
+
+        corpus_obj = yaml.safe_load(args.corpus.read_text(encoding="utf-8"))
+        validate_corpus_data(corpus_obj)
+        validated.append(f"{args.corpus} (corpus schema)")
     if args.sarif is not None:
         validate_sarif_json(json.loads(args.sarif.read_text(encoding="utf-8")))
         validated.append(f"{args.sarif} (SARIF 2.1.0)")

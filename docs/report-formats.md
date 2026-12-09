@@ -109,11 +109,14 @@ Use `steps.audit.outputs.junit-path` with your JUnit publisher and `steps.audit.
 
 ## Schema validation
 
-Run the following command to validate JUnit XML and SARIF 2.1.0 files offline against the pinned schemas in `schemas/junit-10.xsd` and `schemas/sarif-schema-2.1.0.json` (uses `lxml`/`jsonschema` when installed, or `xmllint`/`fastjsonschema` otherwise):
+Run `scripts/check_report_formats.py` to validate audit JSON reports, corpus `--summary` JSON files, recovery-chain corpus YAML files, JUnit XML, and SARIF 2.1.0 files offline against the shipped schemas under `schemas/` (`audit-report.schema.json`, `corpus-summary.schema.json`, `corpus.schema.json`, `junit-10.xsd`, and `sarif-schema-2.1.0.json`; uses `lxml`/`jsonschema` when installed, or `xmllint`/built-in XSD checks and `fastjsonschema` otherwise):
 
 ```sh
-python3 scripts/check_report_formats.py --sarif results/audit.sarif --junit results/audit.xml
+python3 scripts/check_report_formats.py --report results/audit.json --sarif results/audit.sarif --junit results/audit.xml
+python3 scripts/check_report_formats.py --corpus-summary results/summary.json --corpus chains/corpus.yaml
 ```
+
+See the generated [Report and Corpus Field Reference](report-fields.md) for every field's type, enum values, `report_schema_version` compatibility rules, and stability commitment (`stable` vs `diagnostic`).
 
 ## Flash wear evidence
 

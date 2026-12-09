@@ -1,0 +1,331 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/neilberkman/tardigrade/schemas/corpus-summary.schema.json",
+  "title": "Tardigrade Corpus Command Summary",
+  "description": "JSON schema for --summary output written by tardigrade corpus merge, publish-shard, and supersede.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "refused"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "description": "Publication or validation outcome (published, refused, or validated_exploration_shard).",
+      "x-stability": "stable",
+      "enum": [
+        "published",
+        "refused",
+        "validated_exploration_shard"
+      ]
+    },
+    "added": {
+      "type": "array",
+      "description": "Entry IDs newly added to the corpus.",
+      "x-stability": "stable",
+      "items": {
+        "type": "string"
+      }
+    },
+    "discoveries": {
+      "type": "array",
+      "description": "Entry IDs discovered by the published delta(s).",
+      "x-stability": "stable",
+      "items": {
+        "type": "string"
+      }
+    },
+    "rekeyed": {
+      "type": "array",
+      "description": "Entries whose canonical IDs changed upon rekeying.",
+      "x-stability": "stable",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "rekeyed_seeds": {
+      "type": "array",
+      "description": "Seed entries resolved to firmware-keyed chains.",
+      "x-stability": "stable",
+      "items": {
+        "type": [
+          "string",
+          "object"
+        ]
+      }
+    },
+    "retired": {
+      "type": "array",
+      "description": "Structured objects describing entries retired during this operation.",
+      "x-stability": "stable",
+      "items": {
+        "type": "object",
+        "description": "Structured record for a retired corpus entry.",
+        "x-stability": "stable",
+        "additionalProperties": true,
+        "required": [
+          "entry_id",
+          "reason"
+        ],
+        "properties": {
+          "entry_id": {
+            "type": "string",
+            "description": "Retired corpus entry ID.",
+            "x-stability": "stable"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Canonical retirement reason.",
+            "x-stability": "stable",
+            "enum": [
+              "corpus_size_limit",
+              "displaced_by_failure",
+              "superseded",
+              "removed_by_merge"
+            ]
+          },
+          "purposes": {
+            "type": "array",
+            "description": "Purposes recorded on the retired entry.",
+            "x-stability": "stable",
+            "items": {
+              "type": "string"
+            }
+          },
+          "superseded_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Successor entry ID when retired by supersession.",
+            "x-stability": "stable"
+          },
+          "supersession_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Audit reason supplied to corpus supersede.",
+            "x-stability": "stable"
+          }
+        }
+      }
+    },
+    "retired_ids": {
+      "type": "array",
+      "description": "Sorted list of retired entry ID strings.",
+      "x-stability": "stable",
+      "items": {
+        "type": "string"
+      }
+    },
+    "superseded": {
+      "type": "array",
+      "description": "Supersession records emitted by corpus supersede.",
+      "x-stability": "stable",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "kept": {
+      "type": "array",
+      "description": "Active entry IDs retained from before the operation.",
+      "x-stability": "stable",
+      "items": {
+        "type": "string"
+      }
+    },
+    "refused": {
+      "type": "array",
+      "description": "Structured refusal diagnostics (empty on success).",
+      "x-stability": "stable",
+      "items": {
+        "type": "object",
+        "description": "Structured refusal diagnostic emitted when corpus publication or policy fails.",
+        "x-stability": "stable",
+        "additionalProperties": true,
+        "required": [
+          "rule",
+          "reason"
+        ],
+        "properties": {
+          "rule": {
+            "type": "string",
+            "description": "Canonical corpus refusal rule code.",
+            "x-stability": "stable",
+            "enum": [
+              "audit_delta_identity_missing",
+              "audit_failed",
+              "audit_incomplete",
+              "audit_report_identity_missing",
+              "campaign_identity_missing",
+              "complete_replay_listing",
+              "conflicting_final_replay_rows",
+              "corpus_refused",
+              "deferred_replay_manifest",
+              "delta_payload_mismatch",
+              "delta_provenance_missing",
+              "duplicate_replay_record",
+              "duplicate_shard_identity",
+              "error_on_approximate",
+              "error_on_deferred",
+              "error_on_different_failure",
+              "error_on_not_found",
+              "error_on_regression",
+              "ever_passed_history",
+              "filename_shard_mismatch",
+              "firmware_identity_missing",
+              "incompatible_campaign",
+              "incompatible_firmware",
+              "incompatible_shard_count",
+              "incomplete_replay_evidence",
+              "incomplete_replay_status",
+              "invalid_delta",
+              "invalid_supersession",
+              "missing_final_replay_row",
+              "missing_replay_record",
+              "missing_replay_shard",
+              "plan_requires_recovery_trace",
+              "protected_entries_exceed_max_entries",
+              "protected_purpose_history",
+              "recorded_key_history",
+              "resolved_seed_identity",
+              "shard_count_mismatch",
+              "shard_identity_invalid",
+              "working_base",
+              "working_corpus_changed",
+              "write_failed"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "description": "Human-readable refusal explanation.",
+            "x-stability": "stable"
+          },
+          "entry_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Single entry ID involved in the refusal, if applicable.",
+            "x-stability": "stable"
+          },
+          "entry_ids": {
+            "type": "array",
+            "description": "List of entry IDs involved in the refusal, if applicable.",
+            "x-stability": "stable",
+            "items": {
+              "type": "string"
+            }
+          },
+          "shard": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Shard index involved in the refusal, if applicable.",
+            "x-stability": "stable"
+          }
+        }
+      }
+    },
+    "skipped_siblings": {
+      "type": "array",
+      "description": "Sibling deltas skipped by publish-shard --siblings.",
+      "x-stability": "stable",
+      "items": {
+        "type": "object",
+        "description": "Sibling delta skipped during publish-shard --siblings.",
+        "x-stability": "stable",
+        "additionalProperties": true,
+        "required": [
+          "path",
+          "reason"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Filesystem path of the skipped sibling delta.",
+            "x-stability": "stable"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Canonical reason this sibling delta was skipped.",
+            "x-stability": "stable",
+            "enum": [
+              "audit_not_passed",
+              "firmware_mismatch",
+              "campaign_mismatch",
+              "base_mismatch",
+              "shard_count_mismatch",
+              "filename_shard_mismatch",
+              "invalid_delta",
+              "duplicate_shard_index"
+            ]
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional diagnostic detail.",
+            "x-stability": "diagnostic"
+          }
+        }
+      }
+    },
+    "output_before": {
+      "type": "array",
+      "description": "Active entry IDs present in --output before publication.",
+      "x-stability": "diagnostic",
+      "items": {
+        "type": "string"
+      }
+    },
+    "new_in_output": {
+      "type": "array",
+      "description": "Discovered entry IDs not already present in --output before publication.",
+      "x-stability": "stable",
+      "items": {
+        "type": "string"
+      }
+    },
+    "siblings": {
+      "type": "array",
+      "description": "Per-sibling discovery breakdown emitted by publish-shard --siblings.",
+      "x-stability": "diagnostic",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "merge_summary": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Detailed inner merge update counters and per-entry classifications.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "working_path": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Working corpus path when recorded.",
+      "x-stability": "diagnostic"
+    },
+    "output_path": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Published corpus output path when recorded.",
+      "x-stability": "diagnostic"
+    }
+  }
+}
