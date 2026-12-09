@@ -112,6 +112,18 @@ class StateID(str):
         return str(self)
 
 
+MERGEABLE_STOPPED_REASONS = (
+    "complete",
+    "max_new_states",
+    "max_wall_time_s",
+    "coverage_plateau",
+)
+
+
+def _mergeable_non_complete_reasons():
+    return tuple(r for r in MERGEABLE_STOPPED_REASONS if r != "complete")
+
+
 def collect_edges(target, edges, include_corpus_key=False):
     for cut, identity in edges:
         if not isinstance(identity, str) or not re.fullmatch("[0-9a-f]{64}", identity):
@@ -210,7 +222,7 @@ class RecordedSearch(RecoveryStateExplorer):
             if projection.get("complete") is False:
                 self.incomplete_frontier[index] = projection
             if reason != "complete":
-                if reason not in ("max_new_states", "max_wall_time_s", "coverage_plateau"):
+                if reason not in _mergeable_non_complete_reasons():
                     raise ValueError(f"shard {index} has unknown stopped_reason {reason}")
                 self.stops[index] = reason
             collect_edges(

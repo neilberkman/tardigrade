@@ -40,6 +40,125 @@ def _yaml_safe_load(stream: str | bytes) -> Any:
 
 SCHEMA_VERSION = 1
 DELTA_SCHEMA_VERSION = 2
+
+# Canonical corpus enumeration constants (items 309, 310).
+REPLAY_CLASSIFICATIONS = (
+    "first_replay",
+    "fails_the_same_way",
+    "fails_differently",
+    "now_passes",
+    "fails_again_after_passing",
+    "still_passes",
+    "not_found",
+    "retired_not_found",
+    "approximate_replay",
+)
+
+ENTRY_CLASSIFICATIONS = REPLAY_CLASSIFICATIONS + ("new",)
+
+UPDATE_SUMMARY_COUNTERS = (
+    "known_failing",
+    "fixed",
+    "regressed",
+    "new",
+    "not_found",
+    "classifications",
+    "entries",
+    "discoveries",
+    "rekeyed",
+    "retired",
+    "displaced_by_failure",
+    "entries_approximate",
+    "entries_not_found",
+)
+
+DEFERRED_REPLAY_REASONS = (
+    "replay_entry_limit",
+    "replay_wall_time_limit",
+)
+
+SKIPPED_SIBLING_REASONS = (
+    "audit_not_passed",
+    "firmware_mismatch",
+    "campaign_mismatch",
+    "base_mismatch",
+    "shard_count_mismatch",
+    "filename_shard_mismatch",
+    "invalid_delta",
+    "duplicate_shard_index",
+)
+
+RETIREMENT_REASONS = (
+    "corpus_size_limit",
+    "displaced_by_failure",
+    "superseded",
+    "removed_by_merge",
+)
+
+CORPUS_SUMMARY_STATUSES = (
+    "published",
+    "refused",
+    "validated_exploration_shard",
+)
+
+CORPUS_REFUSAL_RULES = (
+    "audit_delta_identity_missing",
+    "audit_failed",
+    "audit_incomplete",
+    "audit_report_identity_missing",
+    "campaign_identity_missing",
+    "complete_replay_listing",
+    "conflicting_final_replay_rows",
+    "corpus_refused",
+    "deferred_replay_manifest",
+    "delta_payload_mismatch",
+    "delta_provenance_missing",
+    "duplicate_replay_record",
+    "duplicate_shard_identity",
+    "error_on_approximate",
+    "error_on_deferred",
+    "error_on_different_failure",
+    "error_on_not_found",
+    "error_on_regression",
+    "ever_passed_history",
+    "filename_shard_mismatch",
+    "firmware_identity_missing",
+    "incompatible_campaign",
+    "incompatible_firmware",
+    "incompatible_shard_count",
+    "incomplete_replay_evidence",
+    "incomplete_replay_status",
+    "invalid_delta",
+    "invalid_supersession",
+    "missing_final_replay_row",
+    "missing_replay_record",
+    "missing_replay_shard",
+    "plan_requires_recovery_trace",
+    "protected_entries_exceed_max_entries",
+    "protected_purpose_history",
+    "recorded_key_history",
+    "resolved_seed_identity",
+    "shard_count_mismatch",
+    "shard_identity_invalid",
+    "working_base",
+    "working_corpus_changed",
+    "write_failed",
+)
+
+CORPUS_REPLAY_ROW_KEYS = (
+    "entry_id",
+    "prefix_entry_id",
+    "final",
+    "previous_outcome",
+    "previous_signature",
+    "resolutions",
+    "recorded_keys",
+    "recorded_point_ids",
+    "classification",
+    "current_outcome",
+    "key",
+)
+
 _POINT = re.compile(r"^\s*([we])\[(\d+)\]\s*$", re.IGNORECASE)
 _RETIREMENT_FIELDS = frozenset({
     "retired_reason", "superseded_by", "supersession_reason",
@@ -85,6 +204,7 @@ class CorpusSizeLimitError(ChainCorpusError):
             "status": "refused",
             "added": [],
             "retired": [],
+            "retired_ids": [],
             "kept": [],
             "refused": [{
                 "rule": "protected_entries_exceed_max_entries",
@@ -403,6 +523,7 @@ def supersede_corpus_entry(
             "status": "refused",
             "added": [],
             "retired": [],
+            "retired_ids": [],
             "kept": sorted(active),
             "superseded": [],
             "refused": guard["refused"],
@@ -411,6 +532,7 @@ def supersede_corpus_entry(
         "status": "published",
         "added": [],
         "retired": [],
+        "retired_ids": [],
         "kept": sorted(set(active) - {successor_id}),
         "superseded": [{
             "entry_id": source["id"],
@@ -1482,14 +1604,32 @@ def corpus_policy_refusals(
 ):
     classifications = summary["classifications"]
     refusals = []
+    detail_entries = [
+        item for item in (summary.get("entries") or ())
+        if isinstance(item, Mapping)
+    ]
     if policy.get("error_on_regression") and classifications.get("fails_again_after_passing"):
+        regressed_ids = sorted({
+            str(item["entry_id"])
+            for item in detail_entries
+            if item.get("classification") == "fails_again_after_passing"
+            and item.get("entry_id")
+        })
         refusals.append({
             "rule": "error_on_regression",
+            "entry_ids": regressed_ids,
             "reason": "fails again after passing",
         })
     if policy.get("error_on_different_failure") and classifications.get("fails_differently"):
+        diff_ids = sorted({
+            str(item["entry_id"])
+            for item in detail_entries
+            if item.get("classification") == "fails_differently"
+            and item.get("entry_id")
+        })
         refusals.append({
             "rule": "error_on_different_failure",
+            "entry_ids": diff_ids,
             "reason": "fails differently",
         })
     records = list(records or ())
@@ -2083,6 +2223,7 @@ def merge_deltas(
             "status": "refused",
             "added": [],
             "retired": [],
+            "retired_ids": [],
             "kept": [entry["id"] for entry in base["entries"]],
             "refused": refusals,
         })
@@ -2407,6 +2548,7 @@ def publish_deltas(
             "status": "refused",
             "added": [],
             "retired": [],
+            "retired_ids": [],
             "kept": [entry["id"] for entry in base["entries"]],
             "refused": refusals,
         })
@@ -2658,14 +2800,38 @@ def publish_deltas(
     discoveries = sorted(
         set(after) - set(before) - all_rekeyed_target_ids - superseded_target_ids
     )
+    retired_ids = sorted(
+        set(before) - set(after) - rekeyed_source_ids - superseded_ids
+    )
+    retired_details_by_id = {
+        str(item["entry_id"]): dict(item)
+        for item in (merge_summary.get("retired") or ())
+        if isinstance(item, Mapping) and item.get("entry_id")
+    }
+    retired_corpus_by_id = {
+        entry["id"]: entry for entry in normalize_corpus(dict(merged))["retired"]
+    }
+    retired_objects = [
+        retired_details_by_id.get(entry_id)
+        or {
+            "entry_id": entry_id,
+            "reason": str(
+                retired_corpus_by_id.get(entry_id, {}).get("retired_reason")
+                or "removed_by_merge"
+            ),
+            "purposes": list(
+                retired_corpus_by_id.get(entry_id, {}).get("purposes") or []
+            ),
+        }
+        for entry_id in retired_ids
+    ]
     report = {
         "status": "refused" if refusals else "published",
         "added": sorted(set(after) - set(before) - rekeyed_target_ids),
         "discoveries": discoveries,
         "rekeyed": all_rekeyed_pairs,
-        "retired": sorted(
-            set(before) - set(after) - rekeyed_source_ids - superseded_ids
-        ),
+        "retired": retired_objects,
+        "retired_ids": retired_ids,
         "superseded": supersessions,
         "kept": sorted(set(before) & set(after)),
         "rekeyed_seeds": [
@@ -2679,6 +2845,63 @@ def publish_deltas(
     if refusals:
         raise CorpusPublishRefused(report)
     return merged, report
+
+
+def build_merge_publication_summary(
+    base: Mapping[str, Any],
+    merged: Mapping[str, Any],
+    merge_summary: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Wrap a standalone ``merge_deltas`` result in the canonical publication summary shape."""
+    norm_base = normalize_corpus(dict(base))
+    norm_merged = normalize_corpus(dict(merged))
+    before = {entry["id"] for entry in norm_base["entries"]}
+    after = {entry["id"] for entry in norm_merged["entries"]}
+    rekeyed = [
+        dict(item)
+        for item in (merge_summary.get("rekeyed") or ())
+        if isinstance(item, Mapping)
+    ]
+    rekeyed_source_ids = {str(item.get("from_id") or "") for item in rekeyed if item.get("from_id")}
+    rekeyed_target_ids = {str(item.get("to_id") or "") for item in rekeyed if item.get("to_id")}
+    retired_from_summary = [
+        dict(item)
+        for item in (merge_summary.get("retired") or ())
+        if isinstance(item, Mapping) and item.get("entry_id")
+    ]
+    retired_by_id = {str(item["entry_id"]): item for item in retired_from_summary}
+    retired_corpus_by_id = {entry["id"]: entry for entry in norm_merged["retired"]}
+    retired_ids = sorted(
+        (set(before) - set(after) - rekeyed_source_ids) | set(retired_by_id)
+    )
+    retired_objects = [
+        retired_by_id.get(entry_id)
+        or {
+            "entry_id": entry_id,
+            "reason": str(
+                retired_corpus_by_id.get(entry_id, {}).get("retired_reason")
+                or "removed_by_merge"
+            ),
+            "purposes": list(
+                retired_corpus_by_id.get(entry_id, {}).get("purposes") or []
+            ),
+        }
+        for entry_id in retired_ids
+    ]
+    added = sorted(set(after) - set(before) - rekeyed_target_ids)
+    return {
+        "status": "published",
+        "added": added,
+        "discoveries": added,
+        "rekeyed": rekeyed,
+        "retired": retired_objects,
+        "retired_ids": retired_ids,
+        "superseded": [],
+        "kept": sorted(set(before) & set(after)),
+        "rekeyed_seeds": [],
+        "refused": [],
+        "merge_summary": copy.deepcopy(dict(merge_summary)),
+    }
 
 
 def validate_exploration_deltas(
@@ -2727,6 +2950,7 @@ def validate_exploration_deltas(
         "discoveries": sorted(discovered_ids),
         "rekeyed": [],
         "retired": [],
+        "retired_ids": [],
         "kept": sorted(before_ids),
         "refused": refusals,
     }

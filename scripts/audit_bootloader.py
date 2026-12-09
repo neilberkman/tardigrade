@@ -3746,6 +3746,7 @@ def _finish_chain_corpus(context, profile, rows):
             )
         except CorpusSizeLimitError as exc:
             refusal = str(exc)
+            structured_refusals = copy.deepcopy(list(exc.report.get("refused") or []))
             summary = exc.summary
         else:
             structured_refusals = corpus_history_refusals(
@@ -3794,7 +3795,9 @@ def _finish_chain_corpus(context, profile, rows):
         if target_corpus_path != context["path"]:
             report["output_file"] = target_corpus_path.name
         if refusal:
-            report["refused"] = structured_refusals or refusal
+            report["refused"] = structured_refusals or [
+                {"rule": "corpus_refused", "reason": refusal}
+            ]
         if policy_error:
             report["policy_failure"] = policy_error
             report["rejected_update"] = rejected_update

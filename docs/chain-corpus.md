@@ -173,6 +173,42 @@ failure scope classifies as `fails_differently` and triggers
 | `now_passes` | An entry whose prior outcome failed now passes. It remains as a regression check. |
 | `fails_again_after_passing` | An entry that passed on an earlier run fails again. |
 | `still_passes` | A passing regression check still passes. |
+| `not_found` | The entry could not be resolved in the current firmware trace (kept until `retain_not_found_runs` expires). |
+| `retired_not_found` | The entry exceeded `retain_not_found_runs` without resolving and was retired. |
+| `approximate_replay` | One or more cuts resolved only approximately (not exact match). |
+| `new` | Entry-level `last_classification` recorded on newly discovered corpus entries. |
+
+Every replay policy refusal (`error_on_regression`, `error_on_different_failure`,
+`error_on_not_found`, `error_on_deferred`, `error_on_approximate`) carries an
+`entry_ids` list naming the affected corpus entries. On an unsharded audit, a
+policy failure leaves the target corpus file unchanged, writes the candidate
+corpus to `<corpus_stem>.rejected.yaml`, and sets
+`summary.chain_corpus.policy_failure` (joined refusal reasons) and
+`summary.chain_corpus.rejected_update` (rejected file basename).
+
+Update-summary counters (`summary.chain_corpus.summary` and `merge_summary`):
+`known_failing`, `fixed`, `regressed`, `new`, `not_found`, `classifications`,
+`entries`, `discoveries`, `rekeyed`, `retired`, `displaced_by_failure`,
+`entries_approximate`, and `entries_not_found`.
+
+Deferred replay record `reason` values (`DEFERRED_REPLAY_REASONS`):
+`replay_entry_limit`, `replay_wall_time_limit`.
+
+State-search `stopped_reason` values (`STOPPED_REASONS` in
+`scripts/recovery_search.py`): `complete`, `replay_complete`, `plan_complete`,
+`max_wall_time_s`, `max_new_states`, `coverage_plateau`,
+`determinism_preflight`, `in_progress` (checkpoint partial reports), and
+cross-check mismatch kinds (`recovery_state_cross_check_mismatch`,
+`recovery_state_read_set_mismatch`, `recovery_state_determinism_preflight`,
+`recovery_coverage_parity`, `recovery_state_cross_check_cut_not_reached`).
+`tardigrade merge-state-search` (`MERGEABLE_STOPPED_REASONS`) accepts shards
+stopped with `complete`, `max_new_states`, `max_wall_time_s`, or
+`coverage_plateau`.
+
+Per-row `corpus_replay` keys (`CORPUS_REPLAY_ROW_KEYS`): `entry_id`,
+`prefix_entry_id`, `final`, `previous_outcome`, `previous_signature`,
+`resolutions`, `recorded_keys` or `recorded_point_ids`, `classification`,
+`current_outcome`, and `key` (when `not_found`).
 
 Set `error_on_regression` to make `fails_again_after_passing` fail the audit. Set `error_on_different_failure` to do the same for `fails_differently`. `error_on_not_found` and `error_on_deferred` require every selected entry to be replayed, while `error_on_approximate` requires a resolution mapping for every recorded cut and requires each mapping to be exact. Missing, non-list, short, long, or non-mapping resolution evidence fails that policy. Policy failures name the affected entry IDs and incomplete resolution counts. A shard that is not responsible for replay (`replayed_here: false`) records the policy but does not enforce it. The summary counts `now_passes` as `fixed` and reports initial outcomes separately in `classifications.first_replay`.
 
@@ -207,8 +243,9 @@ refused protected_entries_exceed_max_entries: merge refused: 6 protected entries
 unchanged. With `--summary` (or `--report`), it still writes a structured
 refusal containing the `protected_entries_exceed_max_entries` rule. An
 unsharded audit leaves the corpus file unchanged, sets
-`summary.chain_corpus.refused` to the message, and fails with `FAIL — chain
-corpus merge refused: ...`. A shard audit writes its delta even when its
+`summary.chain_corpus.refused` to a structured list of `{rule, reason, ...}`
+objects (for both size-limit and publication-history refusals), and fails with
+`FAIL — chain corpus merge refused: ...`. A shard audit writes its delta even when its
 replay-only summary exceeds the limit. The combined merge applies the limit.
 
 Protection grows with the number of seed and boundary entries kept in the corpus, not with the number of states one run explores. Each run's own boundary candidates compete for the free slots.
@@ -322,28 +359,58 @@ names the missing shard.
 `tardigrade corpus publish-shard` publishes a single shard's delta (supporting
 both replay shards and exploration-only shards), verifying that the
 `.shard-N.delta.yaml` filename matches `provenance.shard_index`, distinguishing
-`summary.discoveries` from `summary.rekeyed` and `added`, removing any stale
+top-level `discoveries` from `rekeyed` and `added` in the `--summary` JSON
+(with top-level `retired` holding `{entry_id, reason, purposes}` objects and
+`retired_ids` holding the retired entry ID strings), removing any stale
 `.rejected.yaml` file on a clean write, and printing a one-line summary
-(`published <path>: added N, kept N, retired N`) on success. Pass either
-`--profile` or `--working` (required in all modes, including with `--siblings`;
-when `--output` is omitted with `--working`, updates are written in place to
-`--working`). Because `summary.discoveries` and `summary.added` are computed
-against the deltas' common working base, `publish-shard` also records
-output-relative fields: `summary.output_before` (active IDs already in
-`--output` / `corpus.output_path` before this publication, or `[]` when the
-output does not exist yet) and `summary.new_in_output` (`discoveries` minus
-`output_before`). Passing `--siblings` with one delta
-discovers every `<corpus>.shard-N.delta.yaml` beside it whose audit passed,
-whose filename index matches `provenance.shard_index`, and whose firmware
-identity, campaign identity, shard count, and canonical base match the given
-delta, then publishes the gathered set together. Each gathered sibling is
-recorded under `summary.siblings` with its `path`, `shard_index`,
+(`published <path>: added N, kept N, retired N` on a write, or
+`validated <delta> (exploration-only; no write): discoveries N, kept N, retired 0`
+for an exploration-only shard). Pass either `--profile` or `--working`
+(required in all modes, including with `--siblings`; when `--output` is omitted
+with `--working`, updates are written in place to `--working`). Because
+`discoveries` and `added` are computed against the deltas' common working base,
+`publish-shard` also records top-level output-relative fields in the `--summary`
+JSON: `output_before` (active IDs already in `--output` / `corpus.output_path`
+before this publication, or `[]` when the output does not exist yet) and
+`new_in_output` (`discoveries` minus `output_before`). Passing `--siblings`
+with one delta discovers every `<corpus>.shard-N.delta.yaml` beside it whose
+audit passed, whose filename index matches `provenance.shard_index`, and whose
+firmware identity, campaign identity, shard count, and canonical base match the
+given delta, then publishes the gathered set together. Each gathered sibling is
+recorded under top-level `siblings` with its `path`, `shard_index`,
 `discoveries`, `new_in_output`, and `already_in_output` so callers can tell
 which discoveries were already present in the output corpus, while excluded
-siblings are recorded under `summary.skipped_siblings` with each delta `path`
-and its `reason` (`audit_not_passed`, `firmware_mismatch`, `campaign_mismatch`,
-`base_mismatch`, `shard_count_mismatch`, `filename_shard_mismatch`,
-`invalid_delta`, or `duplicate_shard_index`).
+siblings are recorded under top-level `skipped_siblings` with each delta `path`
+and its `reason` (`SKIPPED_SIBLING_REASONS`: `audit_not_passed`,
+`firmware_mismatch`, `campaign_mismatch`, `base_mismatch`,
+`shard_count_mismatch`, `filename_shard_mismatch`, `invalid_delta`, or
+`duplicate_shard_index`).
+
+Retirement reasons (`RETIREMENT_REASONS`) reported in `retired[].reason` and
+stdout lines are `corpus_size_limit`, `displaced_by_failure`, `superseded`,
+`not_found_for_<N>_runs`, and `removed_by_merge`.
+
+Refusal rules (`CORPUS_REFUSAL_RULES` in `scripts/chain_corpus.py`) recorded in
+`refused[].rule` across `corpus merge`, `corpus publish-shard`, `corpus supersede`,
+and unsharded audits: `audit_delta_identity_missing`, `audit_failed`,
+`audit_incomplete`, `audit_report_identity_missing`,
+`campaign_identity_missing`, `complete_replay_listing`,
+`conflicting_final_replay_rows`, `corpus_refused`, `deferred_replay_manifest`,
+`delta_payload_mismatch`, `delta_provenance_missing`, `duplicate_replay_record`,
+`duplicate_shard_identity`, `error_on_approximate`, `error_on_deferred`,
+`error_on_different_failure`, `error_on_not_found`, `error_on_regression`,
+`ever_passed_history`, `filename_shard_mismatch`, `firmware_identity_missing`,
+`incompatible_campaign`, `incompatible_firmware`, `incompatible_shard_count`,
+`incomplete_replay_evidence`, `incomplete_replay_status`, `invalid_delta`,
+`invalid_supersession`, `missing_final_replay_row`, `missing_replay_record`,
+`missing_replay_shard`, `plan_requires_recovery_trace`,
+`protected_entries_exceed_max_entries`, `protected_purpose_history`,
+`recorded_key_history`, `resolved_seed_identity`, `shard_count_mismatch`,
+`shard_identity_invalid`, `working_base`, `working_corpus_changed`, and
+`write_failed`. Every `corpus merge`, `publish-shard`, and `supersede` refusal
+(including invalid key specs or ineligible supersession sources) exits `1`,
+leaves `--output` unchanged, and writes a `status: "refused"` `--summary` JSON
+when `--summary` is provided.
 
 A shard's campaign identity (`provenance.campaign_sha256`) hashes the resolved
 profile's search, fault, memory, and check configuration, the resolved initial
@@ -390,11 +457,15 @@ corpus byte-for-byte unchanged, fails the audit, and appears as a structured
 list in `summary.chain_corpus.refused`.
 
 The delta merge applies the same selection, deduplication, retention, and
-ordering as an unsharded run. Without `--profile`, pass `--working` (which also
-serves as the default `--output` when `--output` is omitted, matching
-`publish-shard`), each `--seed-chain`, and any overridden `--max-entries` or
-`--retain-not-found-runs` values explicitly; the limit defaults remain 1,000
-and 3. Merge and guarded publication select one replay record per entry before
+ordering as an unsharded run. Without `--profile`, pass `--working` for guarded
+publication (which also serves as the default `--output` when `--output` is
+omitted, matching `publish-shard`) or `--output` alone to merge the deltas'
+common base directly; both forms write the same full `--summary` JSON structure
+(`status`, `added`, `discoveries`, `rekeyed`, `retired`, `retired_ids`,
+`superseded`, `kept`, `refused`, `merge_summary`) and remove any stale
+`.rejected.yaml` beside `--output` on a clean write. Pass each `--seed-chain`,
+and any overridden `--max-entries` or `--retain-not-found-runs` values
+explicitly; the limit defaults remain 1,000 and 3. Merge and guarded publication select one replay record per entry before
 applying either update or history checks. A complete replay outranks `not_found`, deferred, and
 budget-exhausted records regardless of delta order; contradictory complete
 key resolutions are rejected. Delta schema v2 records the explicit
