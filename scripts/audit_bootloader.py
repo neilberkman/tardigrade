@@ -125,6 +125,7 @@ from renode_runner import (
     parse_robot_vars,
     run_calibration,
     run_single_point,
+    set_debug_diagnostics,
 )
 from calibration_cache import (
     compute_cache_key,
@@ -1279,22 +1280,41 @@ def _write_trigger_discovery_failure(
     repo_root: Path,
     report_artifacts_dir: str,
     discovery: TriggerDiscoveryResult,
-) -> None:
-    verdict = "INCONCLUSIVE — could not trigger firmware update."
-    checks = [
-        "Is the staging image valid for this bootloader? (header, signature, version)",
-        "Do the declared slots match the bootloader's compiled flash map and erase-sector layout?",
-        "Does the bootloader require a different trigger mechanism?",
-    ]
+) -> bool:
+    uniform_err = discovery.uniform_infrastructure_error()
+    if uniform_err is not None:
+        print("ERROR: {}".format(uniform_err), file=sys.stderr)
+        verdict = "ERROR \u2014 {}".format(uniform_err)
+        checks: List[str] = []
+    else:
+        verdict = "INCONCLUSIVE — could not trigger firmware update."
+        checks = [
+            "Is the staging image valid for this bootloader? (header, signature, version)",
+            "Do the declared slots match the bootloader's compiled flash map and erase-sector layout?",
+            "Does the bootloader require a different trigger mechanism?",
+        ]
     payload: Dict[str, Any] = {
         "engine": "renode-test",
         "profile": profile.name,
         "profile_path": str(profile.profile_path) if profile.profile_path else None,
+        "project_root": str(Path(repo_root).resolve()),
         "report_schema_version": REPORT_SCHEMA_VERSION,
         "schema_version": profile.schema_version,
         "verdict": verdict,
+        **(
+            {
+                "error": {
+                    "message": uniform_err,
+                    "exit_status": None,
+                    "log_path": None,
+                }
+            }
+            if uniform_err is not None
+            else {}
+        ),
         "summary": {
             "trigger_discovery": discovery.to_summary(),
+            **({"verdict_status": "error"} if uniform_err is not None else {}),
         },
         "expect": {
             "should_find_issues": profile.expect.should_find_issues,
@@ -1331,6 +1351,7 @@ def _write_trigger_discovery_failure(
             "summary": payload["summary"],
         },
     )
+    return uniform_err is not None
 
 
 def _selected_trigger_target_boot_evidence(
@@ -1374,6 +1395,7 @@ def _write_geometry_preflight_failure(
         "engine": "renode-test",
         "profile": profile.name,
         "profile_path": str(profile.profile_path) if profile.profile_path else None,
+        "project_root": str(Path(repo_root).resolve()),
         "report_schema_version": REPORT_SCHEMA_VERSION,
         "schema_version": profile.schema_version,
         "verdict": verdict,
@@ -4210,6 +4232,7 @@ def _main_single(
     interrupted_signal: List[int] = []
     prev_sigterm = None
     installed_sigterm = False
+    prev_debug_diagnostics = set_debug_diagnostics(bool(getattr(args, "debug", False)))
 
     def _handle_sigterm(signum: int, _frame: Any) -> None:
         interrupted_signal.append(signum)
@@ -4530,6 +4553,7 @@ def _main_single(
                 "engine": "renode-test",
                 "profile": profile.name,
                 "profile_path": str(profile.profile_path) if profile.profile_path else None,
+                "project_root": str(Path(repo_root).resolve()),
                 "report_schema_version": REPORT_SCHEMA_VERSION,
                 "schema_version": profile.schema_version,
                 "multi_component": True,
@@ -4692,7 +4716,7 @@ def _main_single(
                 ),
             )
             if not discovery.succeeded:
-                _write_trigger_discovery_failure(
+                is_infra_error = _write_trigger_discovery_failure(
                     args=args,
                     profile=profile,
                     repo_root=repo_root,
@@ -4701,7 +4725,7 @@ def _main_single(
                 )
                 if args.no_assert_verdict:
                     return 0
-                return EXIT_ASSERTION_FAILURE
+                return EXIT_INFRA_FAILURE if is_infra_error else EXIT_ASSERTION_FAILURE
             profile = discovery.selected_profile or profile
             robot_vars = discovery.selected_robot_vars or robot_vars
             robot_vars = attach_peripheral_compile_vars(
@@ -6250,6 +6274,7 @@ def _main_single(
             "engine": "renode-test",
             "profile": profile.name,
             "profile_path": str(profile.profile_path) if profile.profile_path else None,
+            "project_root": str(Path(repo_root).resolve()),
             "report_schema_version": REPORT_SCHEMA_VERSION,
             "schema_version": profile.schema_version,
             **(
@@ -6772,6 +6797,7 @@ def _main_single(
                         if loaded_profile.profile_path
                         else None
                     ),
+                    "project_root": str(Path(repo_root).resolve()),
                     "report_schema_version": REPORT_SCHEMA_VERSION,
                     "schema_version": loaded_profile.schema_version,
                     "verdict": "ERROR \u2014 {}".format(first_line),
@@ -6815,6 +6841,7 @@ def _main_single(
                 )
         return EXIT_INFRA_FAILURE
     finally:
+        set_debug_diagnostics(prev_debug_diagnostics)
         if installed_sigterm:
             try:
                 signal.signal(signal.SIGTERM, prev_sigterm)
@@ -7251,6 +7278,7 @@ def _run_initial_state_matrix(
         "engine": "renode-test",
         "profile": profile.name,
         "profile_path": str(profile.profile_path) if profile.profile_path else None,
+        "project_root": str(Path(repo_root).resolve()),
         "report_schema_version": REPORT_SCHEMA_VERSION,
         "schema_version": profile.schema_version,
         "initial_states": True,

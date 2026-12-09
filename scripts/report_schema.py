@@ -895,6 +895,7 @@ def build_audit_report_schema() -> Dict[str, Any]:
             "engine": _prop("string", "Execution engine identifier (for example 'renode-test').", stability="stable", nullable=True),
             "profile": _prop("string", "Profile name from the input profile YAML.", stability="stable"),
             "profile_path": _prop("string", "Filesystem path to the input profile YAML.", stability="stable", nullable=True),
+            "project_root": _prop("string", "Resolved project root directory used during the audit.", stability="stable", nullable=True),
             "verdict": _prop(
                 "string",
                 "Top-level audit verdict string starting with PASS, FAIL, INCONCLUSIVE, or ERROR (separated by ' — ').",

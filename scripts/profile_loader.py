@@ -49,6 +49,7 @@ from layout_validation import LayoutValidationError, validate_ownership_plan
 from platform_repl import (
     ParsedPlatformRepl,
     SUPPORTED_FLASH_BACKEND_TYPES,
+    backend_erase_fill,
     backend_supports_erase,
     extra_fault_backend_types,
     parse_platform_repl,
@@ -806,6 +807,100 @@ def _format_resolved_base_path(
     return str(resolved)
 
 
+def _looks_like_project_root(
+    candidate: Path,
+    *,
+    allow_packaged_runtime: bool = False,
+) -> bool:
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    builtin_root = Path(__file__).resolve().parent.parent
+    is_packaged = (
+        builtin_root.name == "runtime"
+        and (builtin_root.parent / "cli.py").is_file()
+    )
+    if is_packaged and resolved == builtin_root:
+        return bool(allow_packaged_runtime)
+    if not is_packaged and resolved == builtin_root:
+        return True
+    return (
+        (resolved / "scripts" / "audit_bootloader.py").is_file()
+        or (resolved / "platforms").is_dir()
+        or (resolved / ".git").exists()
+    )
+
+
+def infer_profile_project_root(
+    profile_path: Path,
+    *,
+    allow_packaged_runtime: bool = False,
+) -> Optional[Path]:
+    """Return the enclosing checkout root for *profile_path*, or its parent directory.
+
+    Returns ``None`` when *profile_path* lies inside an installed wheel's
+    packaged runtime directory and ``allow_packaged_runtime`` is False so
+    user-writable outputs never land inside ``site-packages``.
+    """
+    resolved_profile = Path(profile_path).expanduser().resolve()
+    builtin_root = Path(__file__).resolve().parent.parent
+    is_packaged = (
+        builtin_root.name == "runtime"
+        and (builtin_root.parent / "cli.py").is_file()
+    )
+    if is_packaged:
+        try:
+            resolved_profile.relative_to(builtin_root)
+        except ValueError:
+            pass
+        else:
+            return builtin_root if allow_packaged_runtime else None
+
+    for ancestor in resolved_profile.parents:
+        if ancestor == ancestor.parent:
+            break
+        if _looks_like_project_root(
+            ancestor,
+            allow_packaged_runtime=allow_packaged_runtime,
+        ):
+            return ancestor.resolve()
+    return resolved_profile.parent.resolve()
+
+
+def _record_profile_value_sources(
+    node: Any,
+    source_path: Path,
+    field_sources: Dict[str, Path],
+    value_sources: Dict[str, Path],
+    prefix: str = "",
+) -> None:
+    """Record which profile YAML file declared each scalar field and string value."""
+    if isinstance(node, dict):
+        for raw_key, child in node.items():
+            key = str(raw_key)
+            if not prefix and key == "base_profile":
+                continue
+            child_ctx = "{}.{}".format(prefix, key) if prefix else key
+            _record_profile_value_sources(
+                child, source_path, field_sources, value_sources, child_ctx
+            )
+    elif isinstance(node, list):
+        if prefix:
+            field_sources[prefix] = source_path
+        for idx, item in enumerate(node):
+            item_ctx = "{}[{}]".format(prefix, idx) if prefix else "[{}]".format(idx)
+            _record_profile_value_sources(
+                item, source_path, field_sources, value_sources, item_ctx
+            )
+    elif isinstance(node, str):
+        if prefix:
+            field_sources[prefix] = source_path
+        stripped = node.strip()
+        if stripped:
+            value_sources[stripped] = source_path
+
+
 def _resolve_base_profile(
     data: Dict[str, Any],
     profile_path: Path,
@@ -815,6 +910,8 @@ def _resolve_base_profile(
     _base_chain: Optional[List[Tuple[str, Path]]] = None,
     _resolved_bases: Optional[List[Dict[str, str]]] = None,
     _repo_root: Optional[Path] = None,
+    _field_sources: Optional[Dict[str, Path]] = None,
+    _value_sources: Optional[Dict[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Resolve ``base_profile`` inheritance chain.
 
@@ -829,8 +926,13 @@ def _resolve_base_profile(
     ``_MAX_INHERITANCE_DEPTH`` are rejected to catch indirect cycles.
     """
     data = dict(data)
+    current_resolved = profile_path.resolve()
     base_rel = data.pop("base_profile", None)
     if base_rel is None:
+        if _field_sources is not None and _value_sources is not None:
+            _record_profile_value_sources(
+                data, current_resolved, _field_sources, _value_sources
+            )
         return data
 
     if yaml is None:
@@ -862,7 +964,6 @@ def _resolve_base_profile(
         )
 
     seen = set(_seen) if _seen else set()
-    current_resolved = profile_path.resolve()
     seen.add(current_resolved)
 
     if base_path in seen:
@@ -900,7 +1001,14 @@ def _resolve_base_profile(
         _base_chain=_base_chain,
         _resolved_bases=_resolved_bases,
         _repo_root=_repo_root,
+        _field_sources=_field_sources,
+        _value_sources=_value_sources,
     )
+
+    if _field_sources is not None and _value_sources is not None:
+        _record_profile_value_sources(
+            data, current_resolved, _field_sources, _value_sources
+        )
 
     child_criteria = data.get("success_criteria")
 
@@ -2936,6 +3044,12 @@ class ComponentConfig:
             parent,
             "resolved_initial_state_name",
             None,
+        )
+        resolved._input_field_sources = dict(
+            getattr(parent, "_input_field_sources", None) or {}
+        )
+        resolved._input_value_sources = dict(
+            getattr(parent, "_input_value_sources", None) or {}
         )
         return resolved
 
@@ -5599,6 +5713,12 @@ class ProfileConfig:
             getattr(self, "unknown_profile_keys", None) or ()
         )
         resolved.requires_build = getattr(self, "requires_build", None)
+        resolved._input_field_sources = dict(
+            getattr(self, "_input_field_sources", None) or {}
+        )
+        resolved._input_value_sources = dict(
+            getattr(self, "_input_value_sources", None) or {}
+        )
         return resolved
 
     def effective_image_load_addresses(self) -> Dict[str, int]:
@@ -5634,18 +5754,27 @@ class ProfileConfig:
                 return str(comp_fs._raw_boot_cycle_hook)
         return value
 
-    def resolve_input_path(self, repo_root: Path, value: str) -> str:
-        """Resolve a profile input path across repo_root, cwd, and profile directory."""
+    def resolve_input_path(
+        self,
+        repo_root: Path,
+        value: str,
+        *,
+        ctx: Optional[str] = None,
+    ) -> str:
+        """Resolve a profile input path across repo_root, declaring project root, cwd, and profile directory."""
         raw_value = self._raw_input_path(value)
         resolved = _resolve_profile_input_path(
             raw_value,
             repo_root=repo_root,
             profile_path=self.profile_path,
+            ctx=ctx,
+            field_sources=getattr(self, "_input_field_sources", None),
+            value_sources=getattr(self, "_input_value_sources", None),
         )
         return str(resolved)
 
     def resolve_path(self, repo_root: Path, value: str) -> str:
-        """Resolve a path relative to repo_root, cwd, or the profile directory."""
+        """Resolve a path relative to repo_root, declaring project root, cwd, or the profile directory."""
         return self.resolve_input_path(repo_root, value)
 
     def symbol_source_path(self, repo_root: Path) -> Optional[str]:
@@ -8937,77 +9066,41 @@ def _validate_component_runtime_inputs_inner(
     def _ctx(name: str) -> str:
         return "{}.{}".format(ctx_prefix, name) if ctx_prefix else name
 
-    resolved_platform = _resolve_existing_profile_path(
-        profile._raw_input_path(profile.platform),
-        repo_root=repo_root,
-        profile_path=profile.profile_path,
-        ctx=_ctx("platform"),
-    )
-    _resolve_existing_profile_path(
-        profile._raw_input_path(profile.bootloader_elf),
-        repo_root=repo_root,
-        profile_path=profile.profile_path,
-        ctx=_ctx("bootloader.elf"),
-    )
+    field_sources = getattr(profile, "_input_field_sources", None)
+    value_sources = getattr(profile, "_input_value_sources", None)
+
+    def _resolve_req(raw_value: str, name: str) -> Path:
+        return _resolve_existing_profile_path(
+            profile._raw_input_path(raw_value),
+            repo_root=repo_root,
+            profile_path=profile.profile_path,
+            ctx=_ctx(name),
+            field_sources=field_sources,
+            value_sources=value_sources,
+            source_field=name,
+        )
+
+    resolved_platform = _resolve_req(profile.platform, "platform")
+    _resolve_req(profile.bootloader_elf, "bootloader.elf")
     if profile.symbols_elf:
-        _resolve_existing_profile_path(
-            profile._raw_input_path(profile.symbols_elf),
-            repo_root=repo_root,
-            profile_path=profile.profile_path,
-            ctx=_ctx("symbols_elf"),
-        )
+        _resolve_req(profile.symbols_elf, "symbols_elf")
     if profile.firmware_elf:
-        _resolve_existing_profile_path(
-            profile._raw_input_path(profile.firmware_elf),
-            repo_root=repo_root,
-            profile_path=profile.profile_path,
-            ctx=_ctx("firmware_elf"),
-        )
+        _resolve_req(profile.firmware_elf, "firmware_elf")
     for slot_name, image_path in profile.images.items():
-        _resolve_existing_profile_path(
-            profile._raw_input_path(image_path),
-            repo_root=repo_root,
-            profile_path=profile.profile_path,
-            ctx=_ctx("images.{}".format(slot_name)),
-        )
+        _resolve_req(image_path, "images.{}".format(slot_name))
     if profile.setup_script:
-        _resolve_existing_profile_path(
-            profile._raw_input_path(profile.setup_script),
-            repo_root=repo_root,
-            profile_path=profile.profile_path,
-            ctx=_ctx("setup_script"),
-        )
+        _resolve_req(profile.setup_script, "setup_script")
     if profile.state_probe is not None and profile.state_probe.script:
-        _resolve_existing_profile_path(
-            profile._raw_input_path(profile.state_probe.script),
-            repo_root=repo_root,
-            profile_path=profile.profile_path,
-            ctx=_ctx("state_probe.script"),
-        )
+        _resolve_req(profile.state_probe.script, "state_probe.script")
     resolved_extras: List[Path] = []
     for index, extra_path in enumerate(profile.extra_peripherals or ()):
         resolved_extras.append(
-            _resolve_existing_profile_path(
-                profile._raw_input_path(extra_path),
-                repo_root=repo_root,
-                profile_path=profile.profile_path,
-                ctx=_ctx("extra_peripherals[{}]".format(index)),
-            )
+            _resolve_req(extra_path, "extra_peripherals[{}]".format(index))
         )
     if profile.nvs_region is not None and profile.nvs_region.snapshot:
-        _resolve_existing_profile_path(
-            profile._raw_input_path(profile.nvs_region.snapshot),
-            repo_root=repo_root,
-            profile_path=profile.profile_path,
-            ctx=_ctx("nvs_region.snapshot"),
-        )
+        _resolve_req(profile.nvs_region.snapshot, "nvs_region.snapshot")
     if profile.residual_image is not None and profile.residual_image.prior_image:
-        _resolve_existing_profile_path(
-            profile._raw_input_path(profile.residual_image.prior_image),
-            repo_root=repo_root,
-            profile_path=profile.profile_path,
-            ctx=_ctx("residual_image.prior_image"),
-        )
+        _resolve_req(profile.residual_image.prior_image, "residual_image.prior_image")
     ps = profile.fault_sweep.partial_staging
     if ps is not None:
         ps_enabled = (
@@ -9021,34 +9114,23 @@ def _validate_component_runtime_inputs_inner(
             else getattr(ps, "staging_image", None)
         )
         if ps_enabled and ps_staging_image:
-            _resolve_existing_profile_path(
-                profile._raw_input_path(ps_staging_image),
-                repo_root=repo_root,
-                profile_path=profile.profile_path,
-                ctx=_ctx("fault_sweep.partial_staging.staging_image"),
-            )
+            _resolve_req(ps_staging_image, "fault_sweep.partial_staging.staging_image")
     for index, phase in enumerate(profile.update_sequence):
         for slot_name, image_path in phase.images.items():
-            _resolve_existing_profile_path(
-                profile._raw_input_path(image_path),
-                repo_root=repo_root,
-                profile_path=profile.profile_path,
-                ctx=_ctx("update_sequence[{}].images.{}".format(index, slot_name)),
+            _resolve_req(
+                image_path,
+                "update_sequence[{}].images.{}".format(index, slot_name),
             )
         if phase.setup_script:
-            _resolve_existing_profile_path(
-                profile._raw_input_path(phase.setup_script),
-                repo_root=repo_root,
-                profile_path=profile.profile_path,
-                ctx=_ctx("update_sequence[{}].setup_script".format(index)),
+            _resolve_req(
+                phase.setup_script,
+                "update_sequence[{}].setup_script".format(index),
             )
     for index, state in enumerate(profile.initial_states):
         if state.setup_script:
-            _resolve_existing_profile_path(
-                profile._raw_input_path(state.setup_script),
-                repo_root=repo_root,
-                profile_path=profile.profile_path,
-                ctx=_ctx("initial_states[{}].setup_script".format(index)),
+            _resolve_req(
+                state.setup_script,
+                "initial_states[{}].setup_script".format(index),
             )
 
     parsed = parse_platform_repl(resolved_platform, repo_root)
@@ -9098,6 +9180,21 @@ def _validate_component_runtime_inputs_inner(
                     profile.platform,
                     hint,
                     supported_desc,
+                )
+            )
+
+    if profile.memory.erase_fill is not None and profile.flash_backend:
+        repl_erase_fill = backend_erase_fill(parsed, profile.flash_backend)
+        declared_erase_fill = int(profile.memory.erase_fill) & 0xFF
+        if repl_erase_fill is not None and declared_erase_fill != repl_erase_fill:
+            raise ProfileError(
+                "{}: memory.erase_fill (0x{:02X}) disagrees with platform backend {!r} "
+                "EraseFill (0x{:02X}) on platform '{}'".format(
+                    _ctx("memory.erase_fill"),
+                    declared_erase_fill,
+                    profile.flash_backend,
+                    repl_erase_fill,
+                    profile.platform,
                 )
             )
 
@@ -11383,9 +11480,33 @@ def _count_instruction_skip_fault_points(
     return len(range(start, stop, 2))
 
 
-# Repository root of the load_profile call in progress.  Load-time checks of
-# relative inputs try it first, the same order run-time resolution uses.
+# Repository root and declaring-profile source maps for the load_profile call
+# in progress.  Load-time checks of relative inputs try them in the same order
+# run-time resolution uses.
 _LOAD_REPO_ROOT: Optional[Path] = None
+_LOAD_FIELD_SOURCES: Optional[Dict[str, Path]] = None
+_LOAD_VALUE_SOURCES: Optional[Dict[str, Path]] = None
+
+
+def _declaring_profile_for_input(
+    value: str | Path,
+    *,
+    ctx: Optional[str] = None,
+    field_sources: Optional[Mapping[str, Path]] = None,
+    value_sources: Optional[Mapping[str, Path]] = None,
+) -> Optional[Path]:
+    f_map = field_sources if field_sources is not None else _LOAD_FIELD_SOURCES
+    v_map = value_sources if value_sources is not None else _LOAD_VALUE_SOURCES
+    if ctx and f_map:
+        matched = f_map.get(ctx)
+        if matched is not None:
+            return matched
+    raw_key = str(value).strip()
+    if raw_key and v_map:
+        matched = v_map.get(raw_key)
+        if matched is not None:
+            return matched
+    return None
 
 
 def _profile_input_path_candidates(
@@ -11393,6 +11514,9 @@ def _profile_input_path_candidates(
     *,
     repo_root: Optional[Path] = None,
     profile_path: Optional[Path] = None,
+    ctx: Optional[str] = None,
+    field_sources: Optional[Mapping[str, Path]] = None,
+    value_sources: Optional[Mapping[str, Path]] = None,
 ) -> List[Path]:
     candidate = Path(value)
     if candidate.is_absolute():
@@ -11406,17 +11530,62 @@ def _profile_input_path_candidates(
     )
     if not effective_repo_root.is_absolute():
         effective_repo_root = Path.cwd() / effective_repo_root
-    candidates: List[Path] = [effective_repo_root / candidate]
-    cwd_candidate = Path.cwd() / candidate
-    if cwd_candidate not in candidates:
-        candidates.append(cwd_candidate)
+
+    candidates: List[Path] = []
+
+    def _add(base_dir: Optional[Path]) -> None:
+        if base_dir is None:
+            return
+        resolved = base_dir / candidate
+        if resolved not in candidates:
+            candidates.append(resolved)
+
+    if repo_root is not None:
+        _add(effective_repo_root)
+
+    declaring_profile = _declaring_profile_for_input(
+        value,
+        ctx=ctx,
+        field_sources=field_sources,
+        value_sources=value_sources,
+    )
+    is_inherited = False
+    if declaring_profile is not None:
+        if profile_path is None:
+            is_inherited = True
+        else:
+            try:
+                is_inherited = declaring_profile.resolve() != Path(profile_path).resolve()
+            except OSError:
+                is_inherited = str(declaring_profile) != str(profile_path)
+
+    if declaring_profile is not None and is_inherited:
+        declaring_root = infer_profile_project_root(
+            declaring_profile,
+            allow_packaged_runtime=True,
+        )
+        _add(declaring_root)
+        _add(declaring_profile.parent)
+
+    if repo_root is None:
+        _add(effective_repo_root)
+
+    _add(Path.cwd())
+
+    if declaring_profile is not None and not is_inherited:
+        declaring_root = infer_profile_project_root(
+            declaring_profile,
+            allow_packaged_runtime=True,
+        )
+        _add(declaring_root)
+        _add(declaring_profile.parent)
+
     if profile_path is not None:
         profile_parent = Path(profile_path).parent
         if not profile_parent.is_absolute():
             profile_parent = Path.cwd() / profile_parent
-        profile_candidate = profile_parent / candidate
-        if profile_candidate not in candidates:
-            candidates.append(profile_candidate)
+        _add(infer_profile_project_root(profile_path, allow_packaged_runtime=True))
+        _add(profile_parent)
     return candidates
 
 
@@ -11425,11 +11594,17 @@ def _resolve_profile_input_path(
     *,
     repo_root: Optional[Path] = None,
     profile_path: Optional[Path] = None,
+    ctx: Optional[str] = None,
+    field_sources: Optional[Mapping[str, Path]] = None,
+    value_sources: Optional[Mapping[str, Path]] = None,
 ) -> Path:
     candidates = _profile_input_path_candidates(
         value,
         repo_root=repo_root,
         profile_path=profile_path,
+        ctx=ctx,
+        field_sources=field_sources,
+        value_sources=value_sources,
     )
     for path_candidate in candidates:
         if path_candidate.exists():
@@ -11452,11 +11627,17 @@ def _resolve_existing_profile_path(
     profile_path: Optional[Path],
     ctx: str,
     requires_build: Optional[str] = None,
+    field_sources: Optional[Mapping[str, Path]] = None,
+    value_sources: Optional[Mapping[str, Path]] = None,
+    source_field: Optional[str] = None,
 ) -> Path:
     candidates = _profile_input_path_candidates(
         value,
         repo_root=repo_root,
         profile_path=profile_path,
+        ctx=source_field or ctx,
+        field_sources=field_sources,
+        value_sources=value_sources,
     )
     candidate = Path(value)
     if not candidate.is_absolute():
@@ -11475,7 +11656,8 @@ def _resolve_existing_profile_path(
         else ""
     )
     raise ProfileError(
-        "{}: could not resolve path {!r}; tried {}{}".format(
+        "{}: could not resolve path {!r}; tried {}; "
+        "pass --repo-root <checkout> if these paths are relative to a checkout{}".format(
             ctx,
             value,
             ", ".join(tried),
@@ -18018,6 +18200,8 @@ def _load_profile(
     # Resolve base_profile inheritance before parsing fields.
     base_chain: List[Tuple[str, Path]] = []
     resolved_bases: List[Dict[str, str]] = []
+    field_sources: Dict[str, Path] = {}
+    value_sources: Dict[str, Path] = {}
     data = _resolve_base_profile(
         data,
         path,
@@ -18025,7 +18209,45 @@ def _load_profile(
         _base_chain=base_chain,
         _resolved_bases=resolved_bases,
         _repo_root=_LOAD_REPO_ROOT,
+        _field_sources=field_sources,
+        _value_sources=value_sources,
     )
+    global _LOAD_FIELD_SOURCES, _LOAD_VALUE_SOURCES
+    prev_field_sources = _LOAD_FIELD_SOURCES
+    prev_value_sources = _LOAD_VALUE_SOURCES
+    _LOAD_FIELD_SOURCES = field_sources
+    _LOAD_VALUE_SOURCES = value_sources
+    try:
+        return _load_profile_body(
+            data,
+            path=path,
+            strict=strict,
+            resolved_strict_root=resolved_strict_root,
+            base_chain=base_chain,
+            resolved_bases=resolved_bases,
+            field_sources=field_sources,
+            value_sources=value_sources,
+            allow_unknown_keys=allow_unknown_keys,
+            validate_runtime=validate_runtime,
+        )
+    finally:
+        _LOAD_FIELD_SOURCES = prev_field_sources
+        _LOAD_VALUE_SOURCES = prev_value_sources
+
+
+def _load_profile_body(
+    data: Dict[str, Any],
+    *,
+    path: Path,
+    strict: bool,
+    resolved_strict_root: Path,
+    base_chain: List[Tuple[str, Path]],
+    resolved_bases: List[Dict[str, str]],
+    field_sources: Dict[str, Path],
+    value_sources: Dict[str, Path],
+    allow_unknown_keys: bool,
+    validate_runtime: bool,
+) -> ProfileConfig:
 
     strict_value = data.get("strict_validation", False)
     if not isinstance(strict_value, bool):
@@ -18098,6 +18320,8 @@ def _load_profile(
             requires_build=requires_build,
             validate_runtime=validate_runtime,
             unknown_profile_keys=unknown_profile_keys,
+            field_sources=field_sources,
+            value_sources=value_sources,
         )
     finally:
         _ACTIVE_REQUIRES_BUILD = prev_requires_build
@@ -18116,6 +18340,8 @@ def _load_profile_after_header(
     requires_build: Optional[str],
     validate_runtime: bool,
     unknown_profile_keys: Sequence[Dict[str, Any]] = (),
+    field_sources: Optional[Mapping[str, Path]] = None,
+    value_sources: Optional[Mapping[str, Path]] = None,
 ) -> ProfileConfig:
     for lic_key in ("license", "license_spdx"):
         if lic_key in data and data[lic_key] is not None:
@@ -19010,6 +19236,8 @@ def _load_profile_after_header(
     )
     profile.auto_update_trigger = auto_update_trigger
     profile.requires_build = requires_build
+    profile._input_field_sources = dict(field_sources or {})
+    profile._input_value_sources = dict(value_sources or {})
 
     # If update_trigger is set and pre_boot_state is empty, expand the trigger.
     if update_trigger and not profile.pre_boot_state:

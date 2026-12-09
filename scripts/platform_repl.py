@@ -505,3 +505,65 @@ def backend_supports_erase(
         return True
     # Unknown custom backend (e.g. from extra_peripherals): conservatively allow.
     return periph.short_type not in SUPPORTED_FLASH_BACKEND_TYPES
+
+
+_DEFAULT_ERASE_FILL_BY_TYPE: Dict[str, int] = {
+    "An521NvmInterceptor": 0xFF,
+    "CFIFlash": 0xFF,
+    "CustomMemoryFaultTracker": 0xFF,
+    "I2CEEPROM": 0xFF,
+    "MappedMRAMTracker": 0x00,
+    "NRF52NVMC": 0xFF,
+    "NVMemory": 0x00,
+    "SPINORFlash": 0xFF,
+    "STM32F1FlashController": 0xFF,
+    "STM32F4FastFlash": 0xFF,
+    "STM32F4FlashController": 0xFF,
+    "STM32F4FlashInterceptor": 0xFF,
+    "STM32H7FastFlash": 0xFF,
+    "STM32H7FlashController": 0xFF,
+    "STM32L4FlashController": 0xFF,
+}
+
+
+def backend_erase_fill(
+    parsed: ParsedPlatformRepl,
+    flash_backend: Optional[str],
+) -> Optional[int]:
+    """Return the configured or default EraseFill byte (0x00..0xFF) for *flash_backend*.
+
+    Returns ``None`` if the platform has unresolved ``using`` includes, if the
+    backend peripheral cannot be located, or if it is an unknown custom type
+    that does not declare ``EraseFill`` in the ``.repl`` file.
+    """
+    if parsed.has_unresolved_using:
+        return None
+    name = (flash_backend or "").strip()
+    if name.startswith("sysbus."):
+        name = name[len("sysbus."):]
+    if not name:
+        return None
+    periph = parsed.peripherals.get(name)
+    if periph is None:
+        return None
+
+    explicit = _parse_int_literal(periph.properties.get("erasefill"))
+    if explicit is not None:
+        return explicit & 0xFF
+
+    if periph.short_type in ("GenericNvmController", "NVMemoryController"):
+        nvm_ref = periph.properties.get("nvm")
+        if nvm_ref:
+            nvm_name = nvm_ref.strip()
+            if nvm_name.startswith("sysbus."):
+                nvm_name = nvm_name[len("sysbus."):]
+            target = parsed.peripherals.get(nvm_name)
+            if target is not None:
+                target_explicit = _parse_int_literal(target.properties.get("erasefill"))
+                if target_explicit is not None:
+                    return target_explicit & 0xFF
+                if target.short_type in _DEFAULT_ERASE_FILL_BY_TYPE:
+                    return _DEFAULT_ERASE_FILL_BY_TYPE[target.short_type]
+        return 0xFF
+
+    return _DEFAULT_ERASE_FILL_BY_TYPE.get(periph.short_type)

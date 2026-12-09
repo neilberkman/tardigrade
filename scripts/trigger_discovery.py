@@ -85,6 +85,26 @@ class TriggerDiscoveryAttempt:
     skipped_reason: Optional[str] = None
 
 
+def _extract_primary_error_line(error_text: str) -> str:
+    """Return the first raising error line from a runner failure message."""
+    text = str(error_text or "").strip()
+    if not text:
+        return ""
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if line.strip() == "Robot failure:":
+            for next_line in lines[idx + 1:]:
+                stripped = next_line.strip()
+                if stripped and stripped not in ("STDOUT:", "STDERR:"):
+                    return stripped
+            break
+    for line in lines:
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
 @dataclass
 class TriggerDiscoveryResult:
     selected_profile: Optional[ProfileConfig]
@@ -100,6 +120,20 @@ class TriggerDiscoveryResult:
     @property
     def succeeded(self) -> bool:
         return self.selected_profile is not None
+
+    def uniform_infrastructure_error(self) -> Optional[str]:
+        """Return the shared error message when every attempted strategy failed with the same infra error."""
+        attempted = [a for a in self.attempts if a.skipped_reason is None]
+        if not attempted:
+            return None
+        if not all(bool(a.error) and not a.calibration for a in attempted):
+            return None
+        primaries = [_extract_primary_error_line(str(a.error)) for a in attempted]
+        if not primaries or not primaries[0]:
+            return None
+        if len(set(primaries)) == 1:
+            return primaries[0]
+        return None
 
     def to_summary(self) -> Dict[str, Any]:
         return {
@@ -2093,7 +2127,7 @@ def discover_update_trigger(
             )
         _cleanup_generated_robot_files(robot_vars)
 
-    return TriggerDiscoveryResult(
+    result = TriggerDiscoveryResult(
         selected_profile=None,
         selected_robot_vars=None,
         selected_calibration=None,
@@ -2104,3 +2138,7 @@ def discover_update_trigger(
         geometry_override=geometry_override,
         failure_reason="could not trigger firmware update",
     )
+    uniform_err = result.uniform_infrastructure_error()
+    if uniform_err is not None:
+        result.failure_reason = uniform_err
+    return result

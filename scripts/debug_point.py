@@ -1119,14 +1119,17 @@ def _load_profile_and_elf(
         raise DebugError(
             f"profile {profile.name!r} has no bootloader.elf; pass --elf FILE"
         )
-    resolved_elf = _resolve_profile_input_path(
+    resolved_elf = profile.resolve_input_path(
+        repo_root,
         profile.bootloader_elf,
-        repo_root=repo_root,
-        profile_path=profile_path,
+        ctx="bootloader.elf",
     )
     elf_path = Path(resolved_elf).resolve()
     if not elf_path.is_file():
-        raise DebugError(f"bootloader ELF not found: {elf_path}")
+        raise DebugError(
+            f"bootloader ELF not found: {elf_path}; "
+            "pass --repo-root <checkout> if these paths are relative to a checkout"
+        )
     return profile, elf_path
 
 
@@ -1145,10 +1148,10 @@ def _resolve_debug_symbols_elf(
         if not raw:
             continue
         resolved = Path(
-            _resolve_profile_input_path(
+            profile.resolve_input_path(
+                repo_root,
                 raw,
-                repo_root=repo_root,
-                profile_path=profile_path,
+                ctx=attr,
             )
         ).resolve()
         if resolved.is_file():
@@ -1906,6 +1909,19 @@ def _apply_sweep_update_trigger(
     return dataclasses.replace(target, profile=triggered)
 
 
+def _effective_report_repo_root(
+    repo_root: Path | None,
+    report_data: Any,
+) -> Path:
+    if repo_root is not None:
+        return Path(repo_root).expanduser().resolve()
+    if isinstance(report_data, dict):
+        recorded = report_data.get("project_root")
+        if isinstance(recorded, str) and recorded.strip():
+            return Path(recorded).expanduser().resolve()
+    return REPO_ROOT.resolve()
+
+
 def resolve_debug_target(
     *,
     report: Path | None = None,
@@ -1915,12 +1931,16 @@ def resolve_debug_target(
     profile: Path | None = None,
     elf: Path | None = None,
     stop_at: str = "recovery-reset",
-    repo_root: Path = REPO_ROOT,
+    repo_root: Path | None = None,
     _report_data: Any = _UNREAD_REPORT,
 ) -> DebugTarget:
     """Resolve the point to replay, with the initial state its sweep used."""
     if report is not None and _report_data is _UNREAD_REPORT:
         _report_data = _load_input_file(report)
+    effective_root = _effective_report_repo_root(
+        repo_root,
+        None if _report_data is _UNREAD_REPORT else _report_data,
+    )
     target = _resolve_debug_target(
         report=report,
         point=point,
@@ -1929,13 +1949,13 @@ def resolve_debug_target(
         profile=profile,
         elf=elf,
         stop_at=stop_at,
-        repo_root=repo_root,
+        repo_root=effective_root,
         _report_data=_report_data,
     )
     return _apply_sweep_update_trigger(
         target,
         None if _report_data is _UNREAD_REPORT else _report_data,
-        Path(repo_root).resolve(),
+        effective_root,
         report_path=report,
     )
 
@@ -2769,8 +2789,8 @@ def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser.add_argument(
         "--repo-root",
         type=Path,
-        default=REPO_ROOT,
-        help="Repository or runtime root directory.",
+        default=None,
+        help="Repository or runtime root directory (defaults to report project_root when present).",
     )
     return parser
 
@@ -2783,6 +2803,11 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
             raise DebugError("--timeout must be a finite positive number")
         validate_port(args.port)
         canonical_stop = normalize_stop_at(args.stop_at)
+        report_data = _load_input_file(args.report) if args.report is not None else _UNREAD_REPORT
+        effective_root = _effective_report_repo_root(
+            args.repo_root,
+            None if report_data is _UNREAD_REPORT else report_data,
+        )
         target = resolve_debug_target(
             report=args.report,
             point=args.point,
@@ -2791,7 +2816,8 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
             profile=args.profile,
             elf=args.elf,
             stop_at=canonical_stop,
-            repo_root=args.repo_root,
+            repo_root=effective_root,
+            _report_data=report_data,
         )
         run_debug(
             target,
@@ -2802,7 +2828,7 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
             timeout=args.timeout,
             output=args.output,
             gdb_ex=args.gdb_ex,
-            repo_root=args.repo_root,
+            repo_root=effective_root,
         )
         return 0
     except (DebugError, OSError, ValueError, RuntimeError) as exc:

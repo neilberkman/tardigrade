@@ -40,11 +40,12 @@ def test_installed_wheel_never_resolves_user_paths_under_site_packages(
     user_dir.mkdir()
     monkeypatch.chdir(user_dir)
 
-    # Profile outside any checkout -> resolves to user cwd, never fake_runtime.
+    # Standalone profile outside any checkout -> resolves to its own directory (independent of cwd), never fake_runtime.
     user_profile = tmp_path / "elsewhere" / "kv.yaml"
     user_profile.parent.mkdir()
     user_profile.write_text("schema_version: 1\n", encoding="utf-8")
-    assert cli._project_root(user_profile, None) == user_dir.resolve()
+    assert cli._project_root(user_profile, None) == user_profile.parent.resolve()
+    assert str(fake_runtime) not in str(cli._project_root(user_profile, None))
 
     # Profile inside packaged site-packages/tardigrade/runtime/profiles -> still resolves to user cwd!
     bundled_profile = fake_runtime / "profiles" / "demo.yaml"
