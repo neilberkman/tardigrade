@@ -580,7 +580,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("enabled", "bool", "`false`", "`evaluation_mode: execute`", "Enable stateful multi-cut recovery exploration."),
             _f("plan_only", "bool", "`false`", "always", "Stop after planning first cuts and printing shard/plan summaries."),
             _f("replay_only", "bool", "`false`", "with `corpus`", "Replay corpus chains only without exploring new states."),
-            _f("first_cuts", "string | mapping", "`all`", "always", "First-cut selection mode (`all`, `distinct_states`, or `{mode, ranges, keys}`)."),
+            _f("first_cuts", "mapping", "`{mode: quick}` (or `distinct_states` with `sweep_strategy: distinct_states`)", "always", "First-cut selection mapping (`{mode, ranges, keys}`). Defaults to `quick` (first, middle, and last operation per selected domain) when omitted, unless `fault_sweep.sweep_strategy: distinct_states` is set."),
             _f("max_cuts", "int (>= 2)", "`2`", "always", "Maximum chain depth (number of cuts)."),
             _f("max_new_states", "int (>= 1)", "`1000`", "always", "Maximum newly discovered persistent states before stopping."),
             _f("max_wall_time_s", "float (> 0)", "`900.0`", "always", "Wall-clock budget in seconds for the state search."),
@@ -609,7 +609,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
         path="fault_sweep.phase2_fault.state_search.first_cuts",
         title="`fault_sweep.phase2_fault.state_search.first_cuts`",
         fields=(
-            _f("mode", "string", "`all`", "always", "Selection mode (`all`, `distinct_states`, `ranges`, `keys`)."),
+            _f("mode", "string", "`quick`", "always", "Selection mode (`quick`, `all`, `distinct_states`, `ranges`, `keys`). Defaults to `quick` when omitted (or `distinct_states` when `sweep_strategy: distinct_states`)."),
             _f("ranges", "list<mapping>", "`[]`", "`mode: ranges`", "Index or address ranges restricting first cuts."),
             _f("keys", "list<mapping>", "`[]`", "`mode: keys`", "Stable chain keys selecting specific first cuts."),
         ),

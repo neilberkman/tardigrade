@@ -3136,12 +3136,15 @@ and [Recovery coverage](#recovery-coverage). The
 
 ##### Cut selection and persistent state
 
-The five first-cut modes select the normal first/middle/last quick set, all
-calibration operations, the union of the configured inclusive index ranges, or
-the distinct first-cut representative set (`distinct_states`, which is also the
-default when `fault_sweep.sweep_strategy: distinct_states` is configured and
-`first_cuts.mode` is omitted). `keys` selects configured build-independent
-call-context keys:
+The five first-cut modes (`quick`, `all`, `ranges`, `distinct_states`, and
+`keys`) select the normal first/middle/last quick set, all calibration
+operations, the union of the configured inclusive index ranges, or the distinct
+first-cut representative set (`distinct_states`). If `first_cuts` (or
+`first_cuts.mode`) is omitted, the search uses `quick` (first, middle, and last
+operation of each selected domain), unless `fault_sweep.sweep_strategy:
+distinct_states` is set (which defaults `first_cuts.mode` to `distinct_states`).
+`--require-complete-state-search` refuses `first_cut_mode: quick`. `keys`
+selects configured build-independent call-context keys:
 
 <!-- docs-test: context=state_search_nested -->
 ```yaml
@@ -6913,7 +6916,7 @@ Renode emulation clock settings.
 | `enabled` | bool | `false` | `evaluation_mode: execute` | Enable stateful multi-cut recovery exploration. |
 | `plan_only` | bool | `false` | always | Stop after planning first cuts and printing shard/plan summaries. |
 | `replay_only` | bool | `false` | with `corpus` | Replay corpus chains only without exploring new states. |
-| `first_cuts` | string \| mapping | `all` | always | First-cut selection mode (`all`, `distinct_states`, or `{mode, ranges, keys}`). |
+| `first_cuts` | mapping | `{mode: quick}` (or `distinct_states` with `sweep_strategy: distinct_states`) | always | First-cut selection mapping (`{mode, ranges, keys}`). Defaults to `quick` (first, middle, and last operation per selected domain) when omitted, unless `fault_sweep.sweep_strategy: distinct_states` is set. |
 | `max_cuts` | int (>= 2) | `2` | always | Maximum chain depth (number of cuts). |
 | `max_new_states` | int (>= 1) | `1000` | always | Maximum newly discovered persistent states before stopping. |
 | `max_wall_time_s` | float (> 0) | `900.0` | always | Wall-clock budget in seconds for the state search. |
@@ -6940,7 +6943,7 @@ Renode emulation clock settings.
 
 | Key | Type | Default | Condition | Description |
 | --- | --- | --- | --- | --- |
-| `mode` | string | `all` | always | Selection mode (`all`, `distinct_states`, `ranges`, `keys`). |
+| `mode` | string | `quick` | always | Selection mode (`quick`, `all`, `distinct_states`, `ranges`, `keys`). Defaults to `quick` when omitted (or `distinct_states` when `sweep_strategy: distinct_states`). |
 | `ranges` | list<mapping> | `[]` | `mode: ranges` | Index or address ranges restricting first cuts. |
 | `keys` | list<mapping> | `[]` | `mode: keys` | Stable chain keys selecting specific first cuts. |
 

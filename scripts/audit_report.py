@@ -194,6 +194,13 @@ def complete_state_search_policy_reason(
         ).format(computed, selected)
     if selected == 0:
         return "recovery_state_search.first_cuts_selected must be nonzero"
+    first_cut_mode = search.get("first_cut_mode")
+    if isinstance(first_cut_mode, str) and first_cut_mode.strip().lower() == "quick":
+        return (
+            "recovery_state_search.first_cut_mode is 'quick' "
+            "(first, middle, and last cuts only); configure first_cuts.mode "
+            "(for example 'all') for --require-complete-state-search"
+        )
 
     states_computed, error = _count(
         search, "states_computed", "recovery_state_search"

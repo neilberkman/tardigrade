@@ -3211,6 +3211,7 @@ def run_concurrent_state_search(
             summary["write_site"] = dict(summary["write_site"])
             summary["write_site"].update(r0.get("write_site_status") or {})
 
+        summary["first_cut_mode"] = first_cut_mode or "quick"
         summary["first_cut_programs_out_of_range"] = int(excluded.get("write", 0))
         summary["first_cut_erases_out_of_range"] = int(excluded.get("erase", 0))
         summary["first_cuts_out_of_range"] = sum(excluded.values())

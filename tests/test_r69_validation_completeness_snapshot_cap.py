@@ -179,3 +179,55 @@ def test_item423_candidate_finding_marks_security_aggregate_inconclusive() -> No
     )
     assert agg["status"] == "INCONCLUSIVE"
     assert any("candidate finding" in r for r in agg["inconclusive_reasons"])
+
+
+# ---------------------------------------------------------------------------
+# Item 424: Omitted first_cuts defaults to quick, documented and gated
+# ---------------------------------------------------------------------------
+
+
+def test_item424_profile_reference_matches_loader_default_quick() -> None:
+    from profile_loader import RecoveryStateSearchConfig
+
+    assert RecoveryStateSearchConfig().first_cut_mode == "quick"
+    writing_profiles = (ROOT / "docs" / "writing-profiles.md").read_text(encoding="utf-8")
+    assert "| `first_cuts` | mapping | `{mode: quick}`" in writing_profiles
+    assert "| `mode` | string | `quick` |" in writing_profiles
+
+
+def test_item424_complete_state_search_policy_refuses_quick_first_cuts() -> None:
+    summary = {
+        "campaign_integrity": {"complete": True},
+        "unclassified_findings": 0,
+        "recovery_state_search": {
+            "complete": True,
+            "stopped_reason": "complete",
+            "first_cut_mode": "quick",
+            "first_cut_states_computed": 3,
+            "first_cuts_selected": 3,
+            "states_computed": 5,
+            "states_booted": 5,
+            "states_reused": 0,
+            "first_cuts_out_of_range": 0,
+            "first_cut_programs_out_of_range": 0,
+            "first_cut_erases_out_of_range": 0,
+            "cross_checks_run": 1,
+            "cross_checks_passed": 1,
+            "corpus": {
+                "configured": False,
+                "entries_available": 0,
+                "entries_replayed": 0,
+                "entries_not_found": 0,
+                "entries_deferred": 0,
+                "replay_boots": 0,
+                "replay_boots_counted_in_states_booted": True,
+            },
+        },
+    }
+    err = complete_state_search_policy_reason(summary, allow_empty_corpus=True)
+    assert err is not None
+    assert "first_cut_mode" in err and "quick" in err
+
+    all_summary = copy.deepcopy(summary)
+    all_summary["recovery_state_search"]["first_cut_mode"] = "all"
+    assert complete_state_search_policy_reason(all_summary, allow_empty_corpus=True) is None

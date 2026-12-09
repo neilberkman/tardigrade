@@ -1226,7 +1226,7 @@ def merge_reports(reports):
     local = [r["summary"]["runtime_sweep"]["recovery_state_search"] for r in reports]
     for key, value in local[0].items():
         if (key.startswith("calibration_") or key.endswith(("_out_of_range", "_selected"))
-                or key in ("deferred_tracking_base", "recovery_tracking_start_address")):
+                or key in ("deferred_tracking_base", "recovery_tracking_start_address", "first_cut_mode")):
             if any(s.get(key) != value for s in local[1:]):
                 raise ValueError(f"shards disagree on {key}")
             summary[key] = value
