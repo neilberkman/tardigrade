@@ -2178,6 +2178,14 @@
       "description": "Filesystem path to the input profile YAML.",
       "x-stability": "stable"
     },
+    "project_root": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Resolved project root directory used during the audit.",
+      "x-stability": "stable"
+    },
     "verdict": {
       "type": "string",
       "description": "Top-level audit verdict string starting with PASS, FAIL, INCONCLUSIVE, or ERROR (separated by ' — ').",

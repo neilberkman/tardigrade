@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import signal
 import threading
 import time
@@ -159,11 +160,82 @@ def terminate_registered_process_groups(
     return len(live)
 
 
+_RAISING_EXCEPTION_LINE_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)\s*:\s*\S"
+)
+_PREAMBLE_DIAGNOSTIC_PATTERNS = (
+    re.compile(r"^\[resc\]"),
+    re.compile(r"^Traceback \(most recent call last\):$"),
+    re.compile(r'^File ".*", line \d+'),
+    re.compile(r"^There was an error executing command 'sysbus FindSymbolAt\b"),
+    re.compile(r"\bGetSymbolAddress\([^)]*\)\s+failed:"),
+    re.compile(r"\bcould not launch\b.*\bnm\b"),
+    re.compile(r"^There was an error executing command 'include\b.*':\s*$"),
+)
+
+
+def _is_resc_line(line: str) -> bool:
+    return line.lstrip().startswith("[resc]")
+
+
+def _is_preamble_diagnostic_line(line: str) -> bool:
+    stripped = line.strip()
+    return any(pattern.search(stripped) for pattern in _PREAMBLE_DIAGNOSTIC_PATTERNS)
+
+
+def strip_resc_diagnostics(text: str) -> str:
+    """Remove ``[resc]`` diagnostic lines from runner output unless debug mode is enabled."""
+    if not text:
+        return ""
+    kept = [line for line in str(text).splitlines() if not _is_resc_line(line)]
+    return "\n".join(kept)
+
+
+def _reorder_robot_failure_lines(
+    lines: List[str],
+    *,
+    include_resc: bool = False,
+) -> List[str]:
+    """Place the raising error line first and filter ``[resc]`` lines unless *include_resc*."""
+    non_empty = [line.rstrip() for line in lines if line.strip()]
+    if not non_empty:
+        return []
+
+    filtered = [line for line in non_empty if include_resc or not _is_resc_line(line)]
+    if not filtered:
+        filtered = list(non_empty)
+
+    # Prefer the last explicit exception line (for example "RuntimeError: ..."),
+    # else the last substantive non-preamble line.
+    raising_idx: Optional[int] = None
+    for idx in range(len(filtered) - 1, -1, -1):
+        if _RAISING_EXCEPTION_LINE_RE.match(filtered[idx].strip()):
+            raising_idx = idx
+            break
+    if raising_idx is None:
+        for idx in range(len(filtered) - 1, -1, -1):
+            if not _is_preamble_diagnostic_line(filtered[idx]):
+                raising_idx = idx
+                break
+    if raising_idx is None:
+        raising_idx = len(filtered) - 1
+
+    ordered: List[str] = [filtered[raising_idx]]
+    for idx, line in enumerate(filtered):
+        if idx == raising_idx:
+            continue
+        if not include_resc and _is_preamble_diagnostic_line(line):
+            continue
+        ordered.append(line)
+    return ordered
+
+
 def extract_robot_failure_messages(
     rf_results: Path,
     *,
     max_messages: int = 5,
     max_lines_per_message: int = 8,
+    include_resc: bool = False,
 ) -> List[str]:
     """Extract concise FAIL messages from Robot Framework ``robot_output.xml`` / ``output.xml``."""
     results_dir = Path(rf_results)
@@ -202,7 +274,10 @@ def extract_robot_failure_messages(
     seen: Set[str] = set()
     formatted: List[str] = []
     for text in raw_texts:
-        lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+        lines = _reorder_robot_failure_lines(
+            text.splitlines(),
+            include_resc=include_resc,
+        )
         if not lines:
             continue
         clipped = "\n".join(lines[:max_lines_per_message])
@@ -215,9 +290,13 @@ def extract_robot_failure_messages(
     return formatted
 
 
-def format_robot_failure_summary(rf_results: Path) -> str:
+def format_robot_failure_summary(
+    rf_results: Path,
+    *,
+    include_resc: bool = False,
+) -> str:
     """Return a formatted multi-line Robot failure excerpt, or empty string if none."""
-    messages = extract_robot_failure_messages(rf_results)
+    messages = extract_robot_failure_messages(rf_results, include_resc=include_resc)
     if not messages:
         return ""
     blocks = []

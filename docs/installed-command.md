@@ -118,9 +118,17 @@ optional `--timeout` total audit wall-clock timeout in seconds (separate from
 `--repo-root` is supported across `audit`, `check`, `corpus merge`,
 `corpus publish-shard`, `debug`, `export-repro`, `report --rejudge`, and
 `report --junit/--sarif/--html`. Paths on the command line are relative to the
-current directory. Paths inside the profile are relative to `--repo-root`, or
-to the project root inferred from `--profile`, and Tardigrade never writes user
-files under the installed package directory. Flag parsers set
+current directory. Project root resolution uses `--repo-root` if given;
+otherwise, for report-consuming commands (`export-repro`, `debug`, and
+`report`), the `project_root` recorded in the report (and `profile_path` when
+`--profile` is omitted); otherwise the project root inferred from `--profile`
+(the nearest enclosing checkout containing `.git`, `platforms/`, or
+`scripts/audit_bootloader.py`, or the profile's own directory for a standalone
+profile outside any checkout, or the current working directory for a profile
+bundled inside the installed package). Inputs inherited through `base_profile`
+resolve against the project containing the profile that declared them before
+falling back to the working directory, and Tardigrade never writes user files
+under the installed package directory. Flag parsers set
 `allow_abbrev=False` so misspelled or abbreviated flags fail cleanly instead of
 matching unrelated options. `init --control` runs the same clean-control path on
 the generated starter profile and writes `<stem>.control.json` (for example,
@@ -146,8 +154,9 @@ interrupt banner if the child does not exit in time.
 `tardigrade report` supports four distinct output modes, each accepting either
 positional report paths or repeatable `--input` paths:
 
-- `--rejudge --profile FILE --output FILE`: re-evaluates one saved audit report
-  against `--profile` without booting Renode (also accepts `--repo-root`,
+- `--rejudge [--profile FILE] --output FILE`: re-evaluates one saved audit
+  report without booting Renode, using the report's recorded `profile_path` and
+  `project_root` when `--profile` or `--repo-root` is omitted (also accepts
   `--fail-on-unclassified-findings`, `--require-complete-state-search`,
   `--allow-empty-corpus`, and `--require-expected-points`).
 - `--markdown-summary` (with optional `--output FILE` and `--fail-on-error`):

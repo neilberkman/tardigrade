@@ -37,6 +37,7 @@ Root keys emitted by `tardigrade audit`, `tardigrade report --rejudge`, `tardigr
 | `engine` | string \\| null | `stable` | no | — | Execution engine identifier (for example 'renode-test'). |
 | `profile` | string | `stable` | yes | — | Profile name from the input profile YAML. |
 | `profile_path` | string \\| null | `stable` | no | — | Filesystem path to the input profile YAML. |
+| `project_root` | string \\| null | `stable` | no | — | Resolved project root directory used during the audit. |
 | `verdict` | string | `stable` | yes | — | Top-level audit verdict string starting with PASS, FAIL, INCONCLUSIVE, or ERROR (separated by ' — '). |
 | `error` | object \\| string \\| null | `stable` | no | — | Structured pre-first-record failure object ({message, exit_status, log_path}) or legacy error string. |
 | `expect` | object | `stable` | no | — | Profile expectation contract serialized into the report for rejudging and security aggregation. |

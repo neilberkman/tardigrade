@@ -82,8 +82,10 @@ def test_audit_and_corpus_merge_resolve_generated_profile_against_repo_root(
     unrelated_cwd.mkdir()
     monkeypatch.chdir(unrelated_cwd)
 
-    # Without --repo-root, _audit_workdir must NOT misguess /.../out/corrupted as root.
-    assert cli._audit_workdir(profile_path) == unrelated_cwd.resolve()
+    # Without --repo-root, _audit_workdir must NOT misguess /.../out/corrupted as root;
+    # for a standalone profile outside any checkout it resolves to the profile's own directory.
+    assert cli._audit_workdir(profile_path) == profile_path.parent.resolve()
+    assert cli._audit_workdir(profile_path) != (tmp_path / "out" / "corrupted").resolve()
     assert cli._audit_workdir(profile_path, repo_root=repo) == repo.resolve()
 
     # 1. tardigrade audit --repo-root <repo> forwards --repo-root and uses cwd=<repo>.

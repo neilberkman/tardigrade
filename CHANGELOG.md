@@ -13,6 +13,19 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- Top-level `project_root` report field recording the resolved project root of
+  every audit report (and preserved across `rejudge` and `merge-state-search`);
+  `tardigrade export-repro`, `tardigrade debug`, and `tardigrade report
+  --rejudge` now read the report's recorded `project_root` and `profile_path`
+  when `--repo-root` or `--profile` is omitted, and inherited `base_profile`
+  inputs resolve against the declaring profile's project before the working
+  directory.
+- Pre-Renode `memory.erase_fill` validation against the platform `.repl`
+  backend's `EraseFill` property, uniform trigger-discovery infrastructure
+  error reporting as `ERROR — <cause>` (printed once on stderr,
+  `summary.verdict_status: "error"`, exit `3`), and `Robot failure:`
+  reordering that puts the raising error line first while hiding `[resc]`
+  diagnostics unless `--debug` is set.
 - Top-level `requires_build` profile metadata field (`scripts/profile_schema.py`,
   `scripts/profile_loader.py`) so profiles whose target binaries require a local
   build step (such as `examples/*` Makefile fixtures and `profiles/wolfboot_*`)

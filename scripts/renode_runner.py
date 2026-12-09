@@ -35,6 +35,7 @@ from memory_telemetry import (
 from process_cleanup import (
     format_robot_failure_summary,
     register_child_pgid,
+    strip_resc_diagnostics,
     terminate_process_group,
     unregister_child_pgid,
 )
@@ -232,6 +233,28 @@ def externalize_large_runtime_payloads(
 def _progress(message: str) -> None:
     stamp = dt.datetime.now().strftime("%H:%M:%S")
     print("[audit {}] {}".format(stamp, message), file=sys.stderr, flush=True)
+
+
+_DEBUG_DIAGNOSTICS = False
+
+
+def set_debug_diagnostics(enabled: bool) -> bool:
+    """Enable or disable verbose ``[resc]`` diagnostics in runner failure messages."""
+    global _DEBUG_DIAGNOSTICS
+    previous = _DEBUG_DIAGNOSTICS
+    _DEBUG_DIAGNOSTICS = bool(enabled)
+    return previous
+
+
+def _include_resc_diagnostics() -> bool:
+    return bool(_DEBUG_DIAGNOSTICS)
+
+
+def _format_failure_stream(text: str) -> str:
+    cleaned = _relative_tool_diagnostic(text)
+    if _include_resc_diagnostics():
+        return cleaned
+    return strip_resc_diagnostics(cleaned)
 
 
 def _relative_tool_diagnostic(message: str) -> str:
@@ -1669,12 +1692,15 @@ def run_single_point(
                     oom_kill_delta=delta,
                     num_workers=1,
                 )
-            rf_summary = format_robot_failure_summary(rf_results)
+            rf_summary = format_robot_failure_summary(
+                rf_results,
+                include_resc=_include_resc_diagnostics(),
+            )
             rf_block = (rf_summary + "\n") if rf_summary else ""
             err_exc = RuntimeError(
                 "renode-test failed for {} fault_at={}\n{}STDOUT:\n{}\nSTDERR:\n{}".format(
-                    label, fault_at, rf_block, _relative_tool_diagnostic(proc.stdout),
-                    _relative_tool_diagnostic(proc.stderr),
+                    label, fault_at, rf_block, _format_failure_stream(proc.stdout),
+                    _format_failure_stream(proc.stderr),
                 )
             )
             setattr(err_exc, "returncode", proc.returncode)
@@ -2329,13 +2355,16 @@ def run_batch(
                     returncode=proc.returncode,
                     oom_kill_delta=delta,
                 )
-            rf_summary = format_robot_failure_summary(rf_results)
+            rf_summary = format_robot_failure_summary(
+                rf_results,
+                include_resc=_include_resc_diagnostics(),
+            )
             rf_block = (rf_summary + "\n") if rf_summary else ""
             raise RuntimeError(
                 "renode-test batch failed\n{}STDOUT:\n{}\nSTDERR:\n{}".format(
                     rf_block,
-                    _relative_tool_diagnostic(proc.stdout),
-                    _relative_tool_diagnostic(proc.stderr),
+                    _format_failure_stream(proc.stdout),
+                    _format_failure_stream(proc.stderr),
                 )
             )
 

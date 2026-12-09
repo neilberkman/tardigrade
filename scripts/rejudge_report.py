@@ -959,6 +959,10 @@ def rejudge_report(
     rejudged["profile"] = profile.name
     if profile.profile_path is not None:
         rejudged["profile_path"] = str(profile.profile_path)
+    if repo_root is not None:
+        rejudged["project_root"] = str(Path(repo_root).expanduser().resolve())
+    elif isinstance(report.get("project_root"), str) and report["project_root"].strip():
+        rejudged["project_root"] = report["project_root"]
     rejudged["verdict"] = verdict
     rejudged["expect"] = {
         "should_find_issues": profile.expect.should_find_issues,
@@ -976,7 +980,7 @@ def rejudge_report(
 
 def rejudge_report_file(
     report_path: Path | str,
-    profile_path: Path | str,
+    profile_path: Optional[Path | str] = None,
     *,
     repo_root: Optional[Path] = None,
     fail_on_unclassified_findings: bool = False,
@@ -993,15 +997,41 @@ def rejudge_report_file(
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise RejudgeError("cannot read report {}: {}".format(src, exc)) from exc
 
+    effective_root = repo_root
+    if effective_root is None and isinstance(report_data, dict):
+        recorded_root = report_data.get("project_root")
+        if isinstance(recorded_root, str) and recorded_root.strip():
+            effective_root = Path(recorded_root).expanduser().resolve()
+
+    effective_profile: Optional[Path] = None
+    if profile_path is not None:
+        effective_profile = Path(profile_path).expanduser().resolve()
+    elif isinstance(report_data, dict):
+        recorded_profile = report_data.get("profile_path")
+        if isinstance(recorded_profile, str) and recorded_profile.strip():
+            cand = Path(recorded_profile).expanduser()
+            if not cand.is_absolute():
+                if effective_root is not None and (effective_root / cand).is_file():
+                    cand = effective_root / cand
+                elif (src.parent / cand).is_file():
+                    cand = src.parent / cand
+                elif effective_root is not None:
+                    cand = effective_root / cand
+            effective_profile = cand.resolve()
+    if effective_profile is None:
+        raise RejudgeError(
+            "report {} does not record profile_path; pass --profile FILE".format(src)
+        )
+
     with format_profile_warnings_as_lines():
         profile = load_profile(
-            Path(profile_path).expanduser().resolve(),
-            repo_root=repo_root,
+            effective_profile,
+            repo_root=effective_root,
         )
     return rejudge_report(
         report_data,
         profile,
-        repo_root=repo_root,
+        repo_root=effective_root,
         fail_on_unclassified_findings=fail_on_unclassified_findings,
         require_complete_state_search=require_complete_state_search,
         allow_empty_corpus=allow_empty_corpus,

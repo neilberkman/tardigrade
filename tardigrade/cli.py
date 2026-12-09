@@ -308,13 +308,69 @@ def _project_root(
         return repo_root.expanduser().resolve()
     if profile_path is not None:
         resolved_profile = profile_path.expanduser().resolve()
-        parent = resolved_profile.parent
-        if (
-            parent.name == "profiles"
-            and (parent.parent / "profiles").is_dir()
-            and _looks_like_project_root(parent.parent)
-        ):
-            return parent.parent.resolve()
+        if _is_packaged_runtime():
+            try:
+                resolved_profile.relative_to(RUNTIME.resolve())
+            except ValueError:
+                pass
+            else:
+                return Path.cwd().resolve()
+        for ancestor in resolved_profile.parents:
+            if ancestor == ancestor.parent:
+                break
+            if _looks_like_project_root(ancestor):
+                return ancestor.resolve()
+        return resolved_profile.parent.resolve()
+    return Path.cwd().resolve()
+
+
+def _report_recorded_context(
+    report_path: Path | None,
+) -> tuple[Path | None, Path | None]:
+    """Return ``(project_root, profile_path)`` recorded in a saved JSON report, if present."""
+    if report_path is None:
+        return None, None
+    resolved_report = report_path.expanduser().resolve()
+    try:
+        data = json.loads(resolved_report.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    recorded_root: Path | None = None
+    raw_root = data.get("project_root")
+    if isinstance(raw_root, str) and raw_root.strip():
+        recorded_root = Path(raw_root).expanduser().resolve()
+    recorded_profile: Path | None = None
+    raw_profile = data.get("profile_path")
+    if isinstance(raw_profile, str) and raw_profile.strip():
+        cand = Path(raw_profile).expanduser()
+        if not cand.is_absolute():
+            if recorded_root is not None and (recorded_root / cand).is_file():
+                cand = recorded_root / cand
+            elif (resolved_report.parent / cand).is_file():
+                cand = resolved_report.parent / cand
+            elif recorded_root is not None:
+                cand = recorded_root / cand
+        recorded_profile = cand.resolve()
+    return recorded_root, recorded_profile
+
+
+def _resolve_report_command_root(
+    *,
+    report_path: Path | None,
+    profile_path: Path | None,
+    repo_root: Path | None,
+) -> Path:
+    if repo_root is not None:
+        return repo_root.expanduser().resolve()
+    recorded_root, recorded_profile = _report_recorded_context(report_path)
+    if recorded_root is not None:
+        return recorded_root
+    if profile_path is not None:
+        return _project_root(profile_path, repo_root=None)
+    if recorded_profile is not None:
+        return _project_root(recorded_profile, repo_root=None)
     return Path.cwd().resolve()
 
 
@@ -1272,7 +1328,11 @@ def main(argv=None):
         if pos and args.output is None:
             args.output = Path(pos.pop(0))
 
-        target_root = _project_root(args.profile, repo_root=args.repo_root)
+        target_root = _resolve_report_command_root(
+            report_path=args.report,
+            profile_path=args.profile,
+            repo_root=args.repo_root,
+        )
         export_argv = [
             "--renode-test",
             _resolve_runner_arg(args.renode_test),
@@ -1310,7 +1370,11 @@ def main(argv=None):
         sys.path.insert(0, str(RUNTIME / "scripts"))
         import debug_point
 
-        target_root = _project_root(args.profile, repo_root=args.repo_root)
+        target_root = _resolve_report_command_root(
+            report_path=args.report,
+            profile_path=args.profile,
+            repo_root=args.repo_root,
+        )
         debug_argv = [
             "--stop-at",
             str(args.stop_at),
@@ -1361,8 +1425,6 @@ def main(argv=None):
                 report.error("--clause-map does not apply with --rejudge")
             if args.fail_on_error:
                 report.error("--fail-on-error applies only with --markdown-summary (not --rejudge)")
-            if args.profile is None:
-                report.error("report --rejudge requires --profile")
             if not args.output:
                 report.error("report --rejudge requires --output")
             candidates = [Path(p) for p in (args.paths or ())] + [
@@ -1370,15 +1432,23 @@ def main(argv=None):
             ]
             if len(candidates) != 1:
                 report.error("report --rejudge requires exactly one input report path")
+            recorded_root, recorded_profile = _report_recorded_context(candidates[0])
+            effective_profile = args.profile if args.profile is not None else recorded_profile
+            if effective_profile is None:
+                report.error("report --rejudge requires --profile")
             sys.path.insert(0, str(RUNTIME / "scripts"))
             from profile_loader import ProfileError
             from rejudge_report import rejudge_report_file
 
-            target_root = _project_root(args.profile, repo_root=args.repo_root)
+            target_root = _resolve_report_command_root(
+                report_path=candidates[0],
+                profile_path=effective_profile,
+                repo_root=args.repo_root,
+            )
             try:
                 rejudged = rejudge_report_file(
                     candidates[0],
-                    args.profile,
+                    effective_profile,
                     repo_root=target_root,
                     fail_on_unclassified_findings=bool(
                         args.fail_on_unclassified_findings
@@ -1445,7 +1515,11 @@ def main(argv=None):
                 rf_argv.extend(["--elf", str(args.elf.expanduser().resolve())])
             if args.clause_map is not None:
                 rf_argv.extend(["--clause-map", str(args.clause_map.expanduser().resolve())])
-            target_root = _project_root(args.profile, repo_root=args.repo_root)
+            target_root = _resolve_report_command_root(
+                report_path=Path(inputs[0]) if inputs else None,
+                profile_path=args.profile,
+                repo_root=args.repo_root,
+            )
             rf_argv.extend(["--repo-root", str(target_root)])
             if args.junit is not None:
                 rf_argv.extend(["--junit", str(args.junit)])

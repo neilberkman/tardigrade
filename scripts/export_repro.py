@@ -173,7 +173,7 @@ def resolve_export_target(
     reproduction: str | Path | None = None,
     profile: Path | None = None,
     elf: Path | None = None,
-    repo_root: Path = REPO_ROOT,
+    repo_root: Path | None = None,
 ) -> DebugTarget:
     import debug_point as _dp
 
@@ -196,7 +196,8 @@ def resolve_export_target(
         except DebugError as exc:
             msg = str(exc)
             if explicit_elf is None and msg.startswith("bootloader ELF not found: "):
-                missing_elf = Path(msg[len("bootloader ELF not found: ") :].strip())
+                raw_missing = msg[len("bootloader ELF not found: ") :].split(";", 1)[0].strip()
+                missing_elf = Path(raw_missing)
                 from profile_loader import format_profile_warnings_as_lines
 
                 with format_profile_warnings_as_lines():
@@ -212,6 +213,7 @@ def resolve_export_target(
     _dp._load_profile_and_elf = _export_load_profile_and_elf
     try:
         report_data = _load_input_file(report) if report is not None else None
+        effective_root = _dp._effective_report_repo_root(repo_root, report_data)
         target = resolve_debug_target(
             report=report,
             point=point,
@@ -220,7 +222,7 @@ def resolve_export_target(
             profile=profile,
             elf=elf,
             stop_at="recovery-reset",
-            repo_root=repo_root,
+            repo_root=effective_root,
             _report_data=report_data,
         )
     except DebugError as exc:
@@ -6079,7 +6081,7 @@ def export_reproducer(
     renode_version: str | None = None,
     allow_renode_version: str | bool | None = None,
     timeout: float = 300.0,
-    repo_root: Path = REPO_ROOT,
+    repo_root: Path | None = None,
 ) -> Path:
     if (
         timeout is None
@@ -6089,7 +6091,7 @@ def export_reproducer(
         or float(timeout) <= 0
     ):
         raise ExportReproError("--timeout must be a finite positive number")
-    repo_root = Path(repo_root).resolve()
+    import debug_point as _dp
 
     target = resolve_export_target(
         report=report,
@@ -6102,6 +6104,7 @@ def export_reproducer(
     )
 
     report_data = target._report_data
+    effective_root = _dp._effective_report_repo_root(repo_root, report_data)
 
     try:
         bundle_checks = prepare_bundle_checks(
@@ -6109,7 +6112,7 @@ def export_reproducer(
             profile=target.profile,
             report_data=report_data,
             point_name=target.point_name,
-            repo_root=repo_root,
+            repo_root=effective_root,
         )
     except BundleChecksError as exc:
         raise ExportReproError(str(exc)) from exc
@@ -6123,7 +6126,7 @@ def export_reproducer(
             renode_version=renode_version,
             allow_renode_version=allow_renode_version,
             timeout=timeout,
-            repo_root=repo_root,
+            repo_root=effective_root,
         )
     finally:
         bundle_checks.cleanup()
@@ -6580,8 +6583,8 @@ def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser.add_argument(
         "--repo-root",
         type=Path,
-        default=REPO_ROOT,
-        help="Repository or runtime root directory.",
+        default=None,
+        help="Repository or runtime root directory (defaults to report project_root when present).",
     )
     return parser
 
