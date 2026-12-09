@@ -33,12 +33,21 @@ tardigrade report --rejudge \
 `--rejudge` re-applies the profile's `success_criteria`, `invariants` and
 `invariant_config`, finding policies (including `--fail-on-unclassified-findings`,
 `--require-complete-state-search`, and `--require-expected-points`), and
-`known_findings` classification to the saved `runtime_sweep_results` rows. The
-output JSON writes the same verdict and summary fields as an audit (`verdict`,
-`summary.verdict_status`, `summary.unclassified_findings`, and
-`summary.runtime_sweep.{issue_points, known_finding_counts, unclassified_findings}`),
-prints the rejudged verdict line to stdout, and exits `0` when the verdict
-starts with `PASS` or `1` when it does not.
+`known_findings` classification to the saved `runtime_sweep_results` (and
+`multi_fault_results`, when present) for both execute-mode and state-mode
+reports. For state-mode reports, `vtor_in_slot` and `pc_in_slot` are evaluated
+from `signals.vector_base`, `signals.vector_reset`, and `signals.vector_valid`.
+When a re-evaluated `success_criteria` check flips a passing row to fail,
+`boot_outcome` (along with `initial_boot_outcome`, `final_boot_outcome`,
+`effective_outcome`, `fault_class`, and `summary.runtime_sweep.failure_outcomes`)
+updates to `memory_checks_unmet` (for `memory_checks`-only failures) or
+`criteria_unmet` (for other criteria such as `marker_value`, `vtor_in_slot`, or
+`pc_in_slot`). The output JSON writes the same verdict and summary fields as an
+audit (`verdict`, `summary.verdict_status`, `summary.unclassified_findings`,
+`summary.runtime_sweep.point_counts.sources`, `compatibility_field_scopes`,
+`issue_points`, `unclassified_findings`, and `known_finding_counts` when
+`known_findings` is configured), prints the rejudged verdict line to stdout, and
+exits `0` when the verdict starts with `PASS` or `1` when it does not.
 If any evaluated row lacks the evidence required by an enabled check (for
 example, a row stripped of `signals`), `--rejudge` refuses with exit status `2`
 naming the row and the missing field.

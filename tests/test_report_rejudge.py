@@ -217,7 +217,7 @@ def test_rejudge_own_report_with_own_profile_reproduces_verdict_and_counts(tmp_p
     assert rejudged["verdict"] == original["verdict"]
     assert rejudged["summary"]["verdict_status"] == original["summary"]["verdict_status"]
     assert new_rs["issue_points"] == orig_rs["issue_points"] == 1
-    assert new_rs["known_finding_counts"] == orig_rs.get("known_finding_counts", {}) == {}
+    assert new_rs.get("known_finding_counts") == orig_rs.get("known_finding_counts")
     assert new_rs["unclassified_findings"] == orig_rs["unclassified_findings"] == 1
     assert rejudged["summary"]["unclassified_findings"] == original["summary"]["unclassified_findings"] == 1
 

@@ -13,11 +13,13 @@ from audit_report import (
     apply_complete_state_search_policy,
     apply_unclassified_finding_policy,
     compute_verdict,
+    finalize_runtime_sweep_summary,
     ownership_plan_for_report,
     qualify_ownership_verdict,
     summarize_runtime_sweep,
 )
 from fault_classification import (
+    classify_failure_class,
     result_has_initial_timeout,
     result_is_infrastructure_error,
     result_is_skipped,
@@ -165,6 +167,43 @@ def _match_observed_memory_check(
     return None
 
 
+_PRESERVED_RUNTIME_FAULT_CLASSES = frozenset({
+    "writeback_buffer_loss",
+    "incomplete",
+    "infrastructure_error",
+    "skipped",
+})
+
+
+def _row_is_state_mode(
+    row: Mapping[str, Any],
+    *,
+    report_state_mode: bool = False,
+) -> bool:
+    if report_state_mode:
+        return True
+    signals = row.get("signals")
+    if not isinstance(signals, Mapping):
+        return False
+    has_state_keys = "vector_base" in signals and "vector_valid" in signals
+    has_exec_keys = any(
+        signals.get(k) is not None for k in ("vtor", "vtor_final", "vtor_ok", "pc", "pc_ok")
+    )
+    return has_state_keys and not has_exec_keys
+
+
+def _sync_rejudged_outcome_fields(row: Dict[str, Any], new_outcome: str) -> None:
+    """Propagate a rejudged ``boot_outcome`` to derived outcome fields on the row."""
+    row["boot_outcome"] = new_outcome
+    if "initial_boot_outcome" in row:
+        row["initial_boot_outcome"] = new_outcome
+    if "final_boot_outcome" in row:
+        row["final_boot_outcome"] = new_outcome
+    mba = row.get("multi_boot_analysis")
+    if isinstance(mba, dict) and "final_outcome" in mba:
+        mba["final_outcome"] = new_outcome
+
+
 def _validate_and_reapply_row(
     row: Dict[str, Any],
     index: int,
@@ -172,7 +211,8 @@ def _validate_and_reapply_row(
     *,
     section: str = "runtime_sweep_results",
     had_original_observation_failures: bool = False,
-) -> None:
+    report_state_mode: bool = False,
+) -> bool:
     label = _row_label(row, index, section=section)
     if not isinstance(row, dict):
         raise RejudgeError("cannot rejudge {}: row must be a mapping".format(label))
@@ -185,17 +225,19 @@ def _validate_and_reapply_row(
         or result_has_initial_timeout(row)
         or result_is_infrastructure_error(row)
     ):
-        return
+        return False
 
     boot_outcome = row.get("boot_outcome")
     if not isinstance(boot_outcome, str) or not boot_outcome.strip():
         raise RejudgeError(
             "cannot rejudge {}: missing required field 'boot_outcome'".format(label)
         )
-    outcome_norm = boot_outcome.strip().lower()
+    orig_outcome_norm = boot_outcome.strip().lower()
+    outcome_norm = orig_outcome_norm
     booted = outcome_norm in _BOOTED_OUTCOMES
     signals = row["signals"]
     sc = profile.success_criteria
+    state_mode = _row_is_state_mode(row, report_state_mode=report_state_mode)
 
     # Re-apply success_criteria against recorded signals and refuse when required
     # evidence for an enabled criterion is absent.
@@ -206,28 +248,30 @@ def _validate_and_reapply_row(
         has_marker_actual = "marker_actual" in signals and signals.get("marker_actual") is not None
         has_marker_ok = "marker_ok" in signals and signals.get("marker_ok") is not None
         if not has_marker_actual and not has_marker_ok:
-            raise RejudgeError(
-                "cannot rejudge {}: missing required field 'signals.marker_ok' "
-                "(or 'signals.marker_actual') for success_criteria.marker_address".format(
-                    label
-                )
-            )
-        prev_ok = bool(signals["marker_ok"]) if has_marker_ok else None
-        if has_marker_actual and sc.marker_value is not None:
-            actual_val = _parse_int_value(signals.get("marker_actual"))
-            if actual_val is None:
+            if not (state_mode and not booted):
                 raise RejudgeError(
-                    "cannot rejudge {}: invalid 'signals.marker_actual' value {!r}".format(
-                        label, signals.get("marker_actual")
+                    "cannot rejudge {}: missing required field 'signals.marker_ok' "
+                    "(or 'signals.marker_actual') for success_criteria.marker_address".format(
+                        label
                     )
                 )
-            new_ok = actual_val == int(sc.marker_value)
-            signals["marker_ok"] = new_ok
         else:
-            new_ok = bool(signals["marker_ok"])
-        criteria_checked.append(("marker", new_ok, prev_ok))
-        if not new_ok:
-            criteria_flipped_fail.append("marker")
+            prev_ok = bool(signals["marker_ok"]) if has_marker_ok else None
+            if has_marker_actual and sc.marker_value is not None:
+                actual_val = _parse_int_value(signals.get("marker_actual"))
+                if actual_val is None:
+                    raise RejudgeError(
+                        "cannot rejudge {}: invalid 'signals.marker_actual' value {!r}".format(
+                            label, signals.get("marker_actual")
+                        )
+                    )
+                new_ok = actual_val == int(sc.marker_value)
+                signals["marker_ok"] = new_ok
+            else:
+                new_ok = bool(signals["marker_ok"])
+            criteria_checked.append(("marker", new_ok, prev_ok))
+            if not new_ok:
+                criteria_flipped_fail.append("marker")
 
     if sc.vtor_in_slot:
         has_vtor = (
@@ -235,13 +279,19 @@ def _validate_and_reapply_row(
             or ("vtor" in signals and signals.get("vtor") is not None)
         )
         has_vtor_ok = "vtor_ok" in signals and signals.get("vtor_ok") is not None
-        if not has_vtor and not has_vtor_ok:
+        has_state_vector = (
+            state_mode
+            and signals.get("vector_base") is not None
+            and "vector_valid" in signals
+            and signals.get("vector_valid") is not None
+        )
+        if not has_vtor and not has_vtor_ok and not has_state_vector:
             raise RejudgeError(
                 "cannot rejudge {}: missing required field 'signals.vtor_ok' "
                 "(or 'signals.vtor') for success_criteria.vtor_in_slot".format(label)
             )
-        prev_ok = bool(signals["vtor_ok"]) if has_vtor_ok else None
         if has_vtor:
+            prev_ok = bool(signals["vtor_ok"]) if has_vtor_ok else None
             raw_vtor = signals.get("vtor_final")
             if raw_vtor is None:
                 raw_vtor = signals.get("vtor")
@@ -266,8 +316,34 @@ def _validate_and_reapply_row(
             else:
                 new_ok = bool(signals.get("vtor_ok", False))
             signals["vtor_ok"] = new_ok
+        elif has_vtor_ok:
+            prev_ok = bool(signals["vtor_ok"])
+            new_ok = prev_ok
         else:
-            new_ok = bool(signals["vtor_ok"])
+            # State mode records vector_base / vector_valid rather than CPU VTOR.
+            prev_ok = bool(signals.get("vector_valid"))
+            vtor_val = _parse_int_value(signals.get("vector_base"))
+            if vtor_val is None:
+                raise RejudgeError(
+                    "cannot rejudge {}: invalid 'signals.vector_base' value {!r}".format(
+                        label, signals.get("vector_base")
+                    )
+                )
+            slots = getattr(getattr(profile, "memory", None), "slots", {}) or {}
+            if not prev_ok:
+                new_ok = False
+            elif sc.vtor_in_slot == "any":
+                new_ok = any(
+                    slot.base <= vtor_val < slot.base + slot.size
+                    for slot in slots.values()
+                )
+            elif sc.vtor_in_slot in slots:
+                slot = slots[sc.vtor_in_slot]
+                new_ok = slot.base <= vtor_val < slot.base + slot.size
+                if new_ok and sc.vector_table_offset:
+                    new_ok = (vtor_val - slot.base) == int(sc.vector_table_offset)
+            else:
+                new_ok = False
         criteria_checked.append(("vtor", new_ok, prev_ok))
         if not new_ok:
             criteria_flipped_fail.append("vtor")
@@ -275,13 +351,19 @@ def _validate_and_reapply_row(
     if sc.pc_in_slot:
         has_pc = "pc" in signals and signals.get("pc") is not None
         has_pc_ok = "pc_ok" in signals and signals.get("pc_ok") is not None
-        if not has_pc and not has_pc_ok:
+        has_state_reset = (
+            state_mode
+            and signals.get("vector_reset") is not None
+            and "vector_valid" in signals
+            and signals.get("vector_valid") is not None
+        )
+        if not has_pc and not has_pc_ok and not has_state_reset:
             raise RejudgeError(
                 "cannot rejudge {}: missing required field 'signals.pc_ok' "
                 "(or 'signals.pc') for success_criteria.pc_in_slot".format(label)
             )
-        prev_ok = bool(signals["pc_ok"]) if has_pc_ok else None
         if has_pc:
+            prev_ok = bool(signals["pc_ok"]) if has_pc_ok else None
             pc_val = _parse_int_value(signals.get("pc"))
             slots = getattr(getattr(profile, "memory", None), "slots", {}) or {}
             if pc_val is not None and sc.pc_in_slot in slots:
@@ -290,8 +372,33 @@ def _validate_and_reapply_row(
                 signals["pc_ok"] = new_ok
             else:
                 new_ok = bool(signals.get("pc_ok", False))
+        elif has_pc_ok:
+            prev_ok = bool(signals["pc_ok"])
+            new_ok = prev_ok
         else:
-            new_ok = bool(signals["pc_ok"])
+            # State mode records the reset vector entry rather than live CPU PC.
+            prev_ok = bool(signals.get("vector_valid"))
+            reset_vec = _parse_int_value(signals.get("vector_reset"))
+            if reset_vec is None:
+                raise RejudgeError(
+                    "cannot rejudge {}: invalid 'signals.vector_reset' value {!r}".format(
+                        label, signals.get("vector_reset")
+                    )
+                )
+            reset_pc = reset_vec & ~1
+            slots = getattr(getattr(profile, "memory", None), "slots", {}) or {}
+            if not prev_ok:
+                new_ok = False
+            elif sc.pc_in_slot == "any":
+                new_ok = any(
+                    slot.base <= reset_pc < slot.base + slot.size
+                    for slot in slots.values()
+                )
+            elif sc.pc_in_slot in slots:
+                slot = slots[sc.pc_in_slot]
+                new_ok = slot.base <= reset_pc < slot.base + slot.size
+            else:
+                new_ok = False
         criteria_checked.append(("pc", new_ok, prev_ok))
         if not new_ok:
             criteria_flipped_fail.append("pc")
@@ -435,17 +542,16 @@ def _validate_and_reapply_row(
                 signals["matched_allowed_image"] = matched_str
                 signals["content_criteria_ok"] = True
                 if outcome_norm in ("previous_image", "wrong_image"):
-                    row["boot_outcome"] = "success"
+                    _sync_rejudged_outcome_fields(row, "success")
                     outcome_norm = "success"
             else:
                 signals.pop("matched_allowed_image", None)
                 signals["content_criteria_ok"] = False
                 if outcome_norm == "success":
                     prev_img = sc.previous_image or "exec"
-                    row["boot_outcome"] = (
-                        "previous_image" if matched_str == prev_img else "wrong_image"
-                    )
-                    outcome_norm = row["boot_outcome"]
+                    new_out = "previous_image" if matched_str == prev_img else "wrong_image"
+                    _sync_rejudged_outcome_fields(row, new_out)
+                    outcome_norm = new_out
 
     if sc.approved_image_running is not None and booted:
         if (
@@ -503,16 +609,21 @@ def _validate_and_reapply_row(
     if any_flipped:
         if criteria_flipped_fail:
             if criteria_flipped_fail == ["memory_checks"] and outcome_norm == "success":
-                row["boot_outcome"] = "memory_checks_unmet"
+                _sync_rejudged_outcome_fields(row, "memory_checks_unmet")
+                outcome_norm = "memory_checks_unmet"
             elif outcome_norm == "success":
-                row["boot_outcome"] = "criteria_unmet"
+                _sync_rejudged_outcome_fields(row, "criteria_unmet")
+                outcome_norm = "criteria_unmet"
         elif outcome_norm in ("memory_checks_unmet", "criteria_unmet"):
-            row["boot_outcome"] = "success"
+            _sync_rejudged_outcome_fields(row, "success")
+            outcome_norm = "success"
+    return outcome_norm != orig_outcome_norm
 
 
-def _clear_stale_row_annotations(row: Dict[str, Any]) -> None:
+def _clear_stale_row_annotations(row: Dict[str, Any], *, outcome_changed: bool = False) -> bool:
+    """Clear stale derived check annotations and return whether ``fault_class`` should be recomputed."""
     if not isinstance(row, dict):
-        return
+        return False
     # Collect finding codes previously added by invariants or cut-word attribution
     # so re-running annotate_result_checks recomputes them cleanly without duplicates
     # or stale leftovers, while preserving any runtime-emitted codes.
@@ -529,6 +640,12 @@ def _clear_stale_row_annotations(row: Dict[str, Any]) -> None:
             row.pop("finding_codes", None)
     for field in _STALE_DERIVED_ROW_FIELDS:
         row.pop(field, None)
+    had_fault_class = "fault_class" in row
+    raw_fc = str(row.get("fault_class") or "").strip().lower()
+    if outcome_changed or (had_fault_class and raw_fc not in _PRESERVED_RUNTIME_FAULT_CLASSES):
+        row.pop("fault_class", None)
+        return True
+    return False
 
 
 def rejudge_report(
@@ -558,13 +675,21 @@ def rejudge_report(
         else {}
     )
 
+    execution = rejudged.get("execution") if isinstance(rejudged.get("execution"), Mapping) else {}
+    report_state_mode = (
+        str(execution.get("evaluation_mode") or "").strip().lower() == "state"
+        or str(getattr(getattr(profile, "fault_sweep", None), "evaluation_mode", "") or "").strip().lower() == "state"
+    )
+
+    recompute_fc_ids: set[int] = set()
+
     # Track optional separate top-level control_result if not already present in rows.
     separate_control = None
     if isinstance(rejudged.get("control_result"), dict) and not any(
         isinstance(r, Mapping) and r.get("is_control") for r in rows
     ):
         separate_control = rejudged["control_result"]
-        _validate_and_reapply_row(
+        ctrl_changed = _validate_and_reapply_row(
             separate_control,
             0,
             profile,
@@ -572,21 +697,25 @@ def rejudge_report(
             had_original_observation_failures=bool(
                 separate_control.get("semantic_observation_failures")
             ),
+            report_state_mode=report_state_mode,
         )
-        _clear_stale_row_annotations(separate_control)
+        if _clear_stale_row_annotations(separate_control, outcome_changed=ctrl_changed):
+            recompute_fc_ids.add(id(separate_control))
 
     for idx, row in enumerate(rows):
         had_obs_failures = bool(
             isinstance(row, Mapping) and row.get("semantic_observation_failures")
         )
-        _validate_and_reapply_row(
+        row_changed = _validate_and_reapply_row(
             row,
             idx,
             profile,
             section="runtime_sweep_results",
             had_original_observation_failures=had_obs_failures,
+            report_state_mode=report_state_mode,
         )
-        _clear_stale_row_annotations(row)
+        if _clear_stale_row_annotations(row, outcome_changed=row_changed):
+            recompute_fc_ids.add(id(row))
 
     annotation_targets = ([separate_control] + rows) if separate_control is not None else rows
     annotate_result_checks(
@@ -594,6 +723,71 @@ def rejudge_report(
         profile,
         repo_root=repo_root,
     )
+    for row in annotation_targets:
+        if isinstance(row, dict) and id(row) in recompute_fc_ids:
+            row["fault_class"] = classify_failure_class(row)
+
+    # Also rejudge multi-fault rows when present in the saved report.
+    multi_fault_rows = rejudged.get("multi_fault_results")
+    rejudged_mf_summary: Optional[Dict[str, Any]] = None
+    if isinstance(multi_fault_rows, list) and multi_fault_rows:
+        mf_recompute_ids: set[int] = set()
+        for idx, row in enumerate(multi_fault_rows):
+            if not isinstance(row, dict):
+                continue
+            had_obs_failures = bool(row.get("semantic_observation_failures"))
+            row_changed = _validate_and_reapply_row(
+                row,
+                idx,
+                profile,
+                section="multi_fault_results",
+                had_original_observation_failures=had_obs_failures,
+                report_state_mode=report_state_mode,
+            )
+            if _clear_stale_row_annotations(row, outcome_changed=row_changed):
+                mf_recompute_ids.add(id(row))
+        annotate_result_checks(multi_fault_rows, profile, repo_root=repo_root)
+        for row in multi_fault_rows:
+            if isinstance(row, dict) and id(row) in mf_recompute_ids:
+                row["fault_class"] = classify_failure_class(row)
+        orig_mf = (
+            orig_summary.get("multi_fault_runtime_sweep")
+            if isinstance(orig_summary.get("multi_fault_runtime_sweep"), Mapping)
+            else orig_summary.get("multi_fault")
+            if isinstance(orig_summary.get("multi_fault"), Mapping)
+            else {}
+        )
+        orig_mf_ci = (
+            orig_mf.get("campaign_integrity")
+            if isinstance(orig_mf.get("campaign_integrity"), Mapping)
+            else {}
+        )
+        mf_expected_fault = (
+            int(orig_mf_ci["expected_fault_points"])
+            if isinstance(orig_mf_ci.get("expected_fault_points"), int)
+            else sum(1 for r in multi_fault_rows if isinstance(r, Mapping) and not r.get("is_control"))
+        )
+        mf_expected_ctrl = (
+            int(orig_mf_ci["expected_control_points"])
+            if isinstance(orig_mf_ci.get("expected_control_points"), int)
+            else (1 if any(isinstance(r, Mapping) and r.get("is_control") for r in multi_fault_rows) else 0)
+        )
+        mf_total_writes = orig_mf.get("total_writes")
+        if mf_total_writes is None:
+            mf_total_writes = rejudged.get("calibrated_writes")
+        if mf_total_writes is None:
+            mf_total_writes = 0
+        rejudged_mf_summary = summarize_runtime_sweep(
+            multi_fault_rows,
+            total_writes=int(mf_total_writes),
+            profile=profile,
+            expected_fault_points=mf_expected_fault,
+            expected_control_points=mf_expected_ctrl,
+            repo_root=repo_root,
+        )
+        for preserve_key in ("wall_time_s", "memory", "dropped_fault_types"):
+            if preserve_key in orig_mf and preserve_key not in rejudged_mf_summary:
+                rejudged_mf_summary[preserve_key] = copy.deepcopy(orig_mf[preserve_key])
 
     # Determine expected counts and plan metadata from the saved report so
     # summarize_runtime_sweep matches the audit's exact accounting.
@@ -641,8 +835,9 @@ def rejudge_report(
     total_writes = rejudged.get("calibrated_writes")
     if total_writes is None:
         total_writes = orig_rs.get("total_writes")
+    if total_writes is None:
+        total_writes = 0
 
-    execution = rejudged.get("execution") if isinstance(rejudged.get("execution"), Mapping) else {}
     not_requested_expected_points = execution.get("not_requested_expected_points")
     effective_require_expected = bool(
         require_expected_points or execution.get("require_expected_points", False)
@@ -664,7 +859,7 @@ def rejudge_report(
     )
 
     # Preserve non-verdict telemetry and merged state-search metadata from the saved report.
-    for preserve_key in ("wall_time_s", "memory", "compatibility_field_scopes"):
+    for preserve_key in ("wall_time_s", "memory", "dropped_fault_types", "control_error"):
         if preserve_key in orig_rs and preserve_key not in sweep_summary:
             sweep_summary[preserve_key] = copy.deepcopy(orig_rs[preserve_key])
     if (
@@ -694,18 +889,30 @@ def rejudge_report(
             dict(orig_rs["trace_replay_cross_check"])
         )
 
-    # Always expose known_finding_counts (empty dict when no classes configured).
-    sweep_summary.setdefault("known_finding_counts", {})
-
-    multi_fault_summary = (
-        orig_summary.get("multi_fault")
-        if isinstance(orig_summary.get("multi_fault"), Mapping)
-        else None
-    )
+    multi_fault_summary: Optional[Dict[str, Any]]
+    if rejudged_mf_summary is not None:
+        multi_fault_summary = rejudged_mf_summary
+    elif isinstance(orig_summary.get("multi_fault_runtime_sweep"), Mapping):
+        multi_fault_summary = copy.deepcopy(dict(orig_summary["multi_fault_runtime_sweep"]))
+    elif isinstance(orig_summary.get("multi_fault"), Mapping):
+        multi_fault_summary = copy.deepcopy(dict(orig_summary["multi_fault"]))
+    else:
+        multi_fault_summary = None
     partial_staging_summary = (
         orig_summary.get("partial_staging")
         if isinstance(orig_summary.get("partial_staging"), Mapping)
         else None
+    )
+
+    finalize_runtime_sweep_summary(
+        sweep_summary,
+        multi_fault_summary=multi_fault_summary,
+        terminal_error_results=(
+            rejudged.get("terminal_error_results")
+            if isinstance(rejudged.get("terminal_error_results"), list)
+            else None
+        ),
+        profile=profile,
     )
 
     verdict = compute_verdict(
@@ -737,6 +944,8 @@ def rejudge_report(
 
     new_summary = copy.deepcopy(dict(orig_summary))
     new_summary["runtime_sweep"] = sweep_summary
+    if rejudged_mf_summary is not None:
+        new_summary["multi_fault_runtime_sweep"] = rejudged_mf_summary
     rejudged["profile"] = profile.name
     if profile.profile_path is not None:
         rejudged["profile_path"] = str(profile.profile_path)

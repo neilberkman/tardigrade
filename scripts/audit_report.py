@@ -59,6 +59,7 @@ from profile_loader import ProfileConfig
 from point_counts import (
     _result_torn_word_mode,
     build_point_counts,
+    merge_point_counts,
     requested_point_kinds_for_profile,
 )
 from read_fault_translation import (
@@ -69,6 +70,66 @@ from read_fault_translation import (
 from recovery_coverage import summarize_recovery_coverage
 from report_points import annotate_point_ids, point_label
 from verdicts import expectation_requires_findings, is_exploratory_expectation
+
+
+MAIN_RUNTIME_COMPATIBILITY_FIELD_SCOPES = {
+    "total_fault_points": (
+        "injected points in the main runtime sweep across all configured "
+        "fault mechanisms; excludes controls and follow-on campaigns"
+    ),
+    "issue_points": (
+        "reportable issue points among injected main-runtime points; "
+        "excludes controls and follow-on campaigns"
+    ),
+    "brick_rate": (
+        "main-runtime bricks divided by injected main-runtime points"
+    ),
+    "fault_type_points": (
+        "injected main-runtime points grouped by fault type"
+    ),
+    "operation_kind_points": (
+        "injected main-runtime points grouped as program or erase"
+    ),
+}
+
+
+def finalize_runtime_sweep_summary(
+    sweep_summary: Dict[str, Any],
+    *,
+    multi_fault_summary: Optional[Dict[str, Any]] = None,
+    terminal_error_results: Optional[List[Dict[str, Any]]] = None,
+    terminal_types: Optional[List[str]] = None,
+    profile: Optional[ProfileConfig] = None,
+) -> Dict[str, Any]:
+    """Attach merged campaign ``point_counts.sources`` and canonical scope texts.
+
+    Shared by live audits and ``report --rejudge`` so both emit identical
+    summary key paths and ``compatibility_field_scopes`` descriptions.
+    """
+    point_count_blocks = [sweep_summary.get("point_counts")]
+    point_count_sources = ["runtime_sweep"]
+    if isinstance(multi_fault_summary, dict):
+        point_count_blocks.append(multi_fault_summary.get("point_counts"))
+        point_count_sources.append("multi_fault_runtime_sweep")
+    if isinstance(terminal_error_results, list):
+        terminal_point_counts = build_point_counts(
+            terminal_error_results,
+            planned_fault_types=terminal_types,
+            expected_control_points=1,
+            profile=profile,
+            issue_predicate=lambda result: bool(
+                isinstance(result.get("signals"), dict)
+                and result["signals"].get("terminal_error_escaped")
+            ),
+        )
+        point_count_blocks.append(terminal_point_counts)
+        point_count_sources.append("terminal_error_campaign")
+    sweep_summary["point_counts"] = merge_point_counts(*point_count_blocks)
+    sweep_summary["point_counts"]["sources"] = point_count_sources
+    sweep_summary["compatibility_field_scopes"] = dict(
+        MAIN_RUNTIME_COMPATIBILITY_FIELD_SCOPES
+    )
+    return sweep_summary
 
 
 def apply_unclassified_finding_policy(verdict: str, unclassified: int) -> str:
@@ -791,7 +852,7 @@ def categorize_failure(
             break
 
     # Swap phase based on position.
-    if total_writes > 0:
+    if total_writes and total_writes > 0:
         pct = fp / total_writes
     else:
         pct = 0.0
