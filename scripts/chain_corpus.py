@@ -598,20 +598,31 @@ def write_corpus_atomic_if_unchanged(
         _write_text_atomic_unlocked(target, corpus_text(corpus))
 
 
-def write_delta_atomic(path: Path | str, delta: Mapping[str, Any]) -> None:
+def write_delta_atomic(path: Path | str, delta: Mapping[str, Any]) -> bytes:
     target = Path(path)
+    rendered = delta_text(delta)
     with _target_lock(target):
-        _write_text_atomic_unlocked(target, delta_text(delta))
+        _write_text_atomic_unlocked(target, rendered)
+    return rendered.encode("utf-8")
 
 
 def write_delta_atomic_if_unchanged(
     path: Path | str,
     delta: Mapping[str, Any],
-    expected_delta: Mapping[str, Any],
-) -> None:
+    expected_delta: Mapping[str, Any] | bytes | None = None,
+    *,
+    expected_bytes: bytes | None = None,
+) -> bytes:
     """Advance a shard delta only if this run still owns the on-disk file."""
     target = Path(path)
-    expected = delta_text(expected_delta).encode("utf-8")
+    if expected_bytes is not None:
+        expected = bytes(expected_bytes)
+    elif isinstance(expected_delta, (bytes, bytearray)):
+        expected = bytes(expected_delta)
+    elif expected_delta is not None:
+        expected = delta_text(expected_delta).encode("utf-8")
+    else:
+        raise ValueError("expected_delta or expected_bytes is required")
     with _target_lock(target):
         try:
             current = target.read_bytes()
@@ -621,7 +632,9 @@ def write_delta_atomic_if_unchanged(
             raise ChainCorpusError(
                 "chain corpus shard delta was superseded by another run"
             )
-        _write_text_atomic_unlocked(target, delta_text(delta))
+        rendered = delta_text(delta)
+        _write_text_atomic_unlocked(target, rendered)
+    return rendered.encode("utf-8")
 
 
 def replay_order(entries: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:

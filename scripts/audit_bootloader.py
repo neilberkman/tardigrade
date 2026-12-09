@@ -3377,10 +3377,17 @@ def _write_owned_chain_corpus_delta(
             )
         )
     if claim:
-        write_delta_atomic(path, delta)
+        written = write_delta_atomic(path, delta)
     else:
-        write_delta_atomic_if_unchanged(path, delta, context["delta"])
+        expected_bytes = context.get("delta_bytes")
+        if expected_bytes is not None:
+            written = write_delta_atomic_if_unchanged(
+                path, delta, expected_bytes=expected_bytes
+            )
+        else:
+            written = write_delta_atomic_if_unchanged(path, delta, context["delta"])
     context["delta"] = delta
+    context["delta_bytes"] = written
     if next_phase is not None:
         context["delta_phase"] = next_phase
 
@@ -3577,7 +3584,7 @@ def _finish_chain_corpus(context, profile, rows):
             target_corpus_path.name + ".shard-{}.delta.yaml".format(search.shard_index)
         )
         if context.get("delta_path") is None:
-            write_delta_atomic(path, delta)
+            context["delta_bytes"] = write_delta_atomic(path, delta)
             context["delta"] = delta
         else:
             _write_owned_chain_corpus_delta(
