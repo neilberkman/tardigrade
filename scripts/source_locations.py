@@ -8,10 +8,13 @@ from __future__ import annotations
 from bisect import bisect_right
 import fnmatch
 from functools import cached_property
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import struct
+import tempfile
 from urllib.parse import quote
 
 from elftools.common.exceptions import ELFError
@@ -239,17 +242,141 @@ def _analyze_thumb_prologue(code: bytes, start_addr: int, target_pc: int):
             off += 2
     return pushed_bytes + sub_bytes, lr_offset_from_cfa
 
+_DWARF_INDEX_CACHE_VERSION = 1
+_DWARF_INDEX_MEM_CACHE: dict[tuple[str, str], tuple] = {}
+
+
+def _default_dwarf_cache_dir() -> Path:
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg_cache).expanduser() if xdg_cache else (Path.home() / ".cache")
+    return base / "tardigrade" / "dwarf_index"
+
+
+def _elf_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 class SourceLocations:
-    def __init__(self, elf, root):
-        self.elf = elf
-        self.root = root.resolve()
+    def __init__(self, elf, root, cache_dir=None):
+        self.elf = Path(elf) if elf is not None else None
+        self.root = Path(root).resolve()
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+
+    def _effective_cache_dir(self) -> Path:
+        return self.cache_dir if self.cache_dir is not None else _default_dwarf_cache_dir()
+
+    def _resolve_cached_source_path(self, raw_path: str, rel_name: str) -> Path:
+        path = Path(raw_path)
+        if (
+            self.elf is not None
+            and rel_name
+            and not path.is_file()
+            and (self.elf.parent / rel_name).is_file()
+        ):
+            return self.elf.parent / rel_name
+        return path
+
+    def _load_disk_cache(self, digest: str):
+        cache_file = self._effective_cache_dir() / f"dwarf-v{_DWARF_INDEX_CACHE_VERSION}-{digest}.json"
+        if not cache_file.is_file():
+            return None
+        try:
+            payload = json.loads(cache_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        if (
+            not isinstance(payload, dict)
+            or payload.get("version") != _DWARF_INDEX_CACHE_VERSION
+            or payload.get("elf_sha256") != digest
+        ):
+            return None
+        raw_ranges = payload.get("ranges")
+        symbols = payload.get("symbols")
+        raw_functions = payload.get("functions")
+        if (
+            not isinstance(raw_ranges, list)
+            or not isinstance(symbols, dict)
+            or not isinstance(raw_functions, list)
+        ):
+            return None
+        ranges = [
+            (
+                int(item[0]),
+                int(item[1]),
+                self._resolve_cached_source_path(str(item[2]), str(item[3])),
+                int(item[4]),
+                bool(item[5]),
+            )
+            for item in raw_ranges
+        ]
+        functions = [(int(item[0]), int(item[1]), str(item[2])) for item in raw_functions]
+        clean_symbols = {str(k): int(v) for k, v in symbols.items()}
+        return (
+            [r[0] for r in ranges],
+            ranges,
+            clean_symbols,
+            [f[0] for f in functions],
+            functions,
+        )
+
+    def _save_disk_cache(self, digest: str, raw_ranges, symbols, functions) -> None:
+        cache_dir = self._effective_cache_dir()
+        cache_file = cache_dir / f"dwarf-v{_DWARF_INDEX_CACHE_VERSION}-{digest}.json"
+        payload = {
+            "version": _DWARF_INDEX_CACHE_VERSION,
+            "elf_sha256": digest,
+            "ranges": raw_ranges,
+            "symbols": symbols,
+            "functions": [[start, end, name] for start, end, name in functions],
+        }
+        tmp_path = None
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{cache_file.name}.",
+                suffix=".tmp",
+                dir=str(cache_dir),
+            )
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, separators=(",", ":"))
+            os.replace(tmp_path, cache_file)
+            tmp_path = None
+        except OSError:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     @cached_property
     def index(self):
         ranges = []
+        raw_ranges = []
         symbols = {}
         functions = []
         if self.elf and self.elf.is_file():
+            digest = None
+            parent_key = str(self.elf.parent.resolve())
+            try:
+                digest = _elf_sha256(self.elf)
+            except OSError:
+                digest = None
+            if digest is not None:
+                mem_hit = _DWARF_INDEX_MEM_CACHE.get((digest, parent_key))
+                if mem_hit is not None:
+                    return mem_hit
+                disk_hit = self._load_disk_cache(digest)
+                if disk_hit is not None:
+                    _DWARF_INDEX_MEM_CACHE[(digest, parent_key)] = disk_hit
+                    return disk_hit
             try:
                 with self.elf.open("rb") as stream:
                     elf = ELFFile(stream)
@@ -269,9 +396,29 @@ class SourceLocations:
                             elif kind == "STT_OBJECT" and start and size:
                                 objects[symbol.name] = (start, size)
                     if elf.has_dwarf_info() and elf.get_section_by_name(".debug_line"):
-                        ranges = sorted(self._line_ranges(elf.get_dwarf_info(), objects))
+                        raw_entries = sorted(self._line_ranges_raw(elf.get_dwarf_info(), objects))
+                        raw_ranges = [
+                            [start, end, raw_path, rel_name, line, is_code]
+                            for start, end, raw_path, rel_name, line, is_code in raw_entries
+                        ]
+                        ranges = [
+                            (
+                                start,
+                                end,
+                                self._resolve_cached_source_path(raw_path, rel_name),
+                                line,
+                                is_code,
+                            )
+                            for start, end, raw_path, rel_name, line, is_code in raw_entries
+                        ]
             except (ELFError, OSError):
-                pass
+                digest = None
+            functions.sort()
+            result = ([r[0] for r in ranges], ranges, symbols, [f[0] for f in functions], functions)
+            if digest is not None:
+                self._save_disk_cache(digest, raw_ranges, symbols, functions)
+                _DWARF_INDEX_MEM_CACHE[(digest, parent_key)] = result
+            return result
         functions.sort()
         return [r[0] for r in ranges], ranges, symbols, [f[0] for f in functions], functions
 
@@ -715,7 +862,7 @@ class SourceLocations:
 
         return chain, select_caller_frame(chain)
 
-    def _line_ranges(self, dwarf, objects=()):
+    def _line_ranges_raw(self, dwarf, objects=()):
         for unit in dwarf.iter_CUs():
             program = dwarf.line_program_for_CU(unit)
             if program is None:
@@ -726,18 +873,16 @@ class SourceLocations:
             files = {}
             base = 0 if program["version"] >= 5 else 1
 
-            def source_file(file_id):
+            def source_file_spec(file_id):
                 if file_id not in files:
                     file = program["file_entry"][file_id - base]
                     folder = directory
                     if file.dir_index >= base:
                         folder /= os.fsdecode(program["include_directory"][file.dir_index - base])
                     name = Path(os.fsdecode(file.name))
-                    path = folder / name
-                    # A relocatable ELF may sit beside its original source.
-                    if not path.is_file() and not name.is_absolute() and (self.elf.parent / name).is_file():
-                        path = self.elf.parent / name
-                    files[file_id] = path
+                    raw_path = str(folder / name)
+                    rel_name = "" if name.is_absolute() else str(name)
+                    files[file_id] = (raw_path, rel_name)
                 return files[file_id]
 
             for entry in program.get_entries():
@@ -745,7 +890,8 @@ class SourceLocations:
                 if state is None:
                     continue
                 if previous and previous.line and previous.address < state.address:
-                    yield previous.address, state.address, source_file(previous.file), previous.line, True
+                    raw_path, rel_name = source_file_spec(previous.file)
+                    yield previous.address, state.address, raw_path, rel_name, previous.line, True
                 previous = None if state.end_sequence else state
             for die in (unit.iter_DIEs() if objects else ()):
                 attrs = die.attributes
@@ -753,7 +899,12 @@ class SourceLocations:
                 if (die.tag == "DW_TAG_variable" and name in objects
                         and "DW_AT_decl_file" in attrs and "DW_AT_decl_line" in attrs):
                     start, size = objects[name]
-                    yield start, start + size, source_file(attrs["DW_AT_decl_file"].value), attrs["DW_AT_decl_line"].value, False
+                    raw_path, rel_name = source_file_spec(attrs["DW_AT_decl_file"].value)
+                    yield start, start + size, raw_path, rel_name, attrs["DW_AT_decl_line"].value, False
+
+    def _line_ranges(self, dwarf, objects=()):
+        for start, end, raw_path, rel_name, line, is_code in self._line_ranges_raw(dwarf, objects):
+            yield start, end, self._resolve_cached_source_path(raw_path, rel_name), line, is_code
 
     def lookup(self, row):
         signals = row.get("signals") or {}

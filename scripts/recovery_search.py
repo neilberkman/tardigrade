@@ -10,7 +10,7 @@ import copy
 import hashlib
 import heapq
 from array import array
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 
 from recovery_trace_comparison import RecoveryTraceMismatch
@@ -625,17 +625,62 @@ def write_site_key(item):
     return (kind, "unknown", "", "")
 
 
-def attribute_ranges_to_operations(
-    ranges,
-    operations,
-    flash_base=0,
-    fail_cut=None,
-    pass_cut=None,
-):
-    """Map each differing byte range to the trace operation that produced it."""
-    if not ranges or not operations:
-        return
-    normalized_ops = []
+class OperationIndex(object):
+    """Pre-normalized, address-indexed operation trace for O(log N) range attribution."""
+
+    __slots__ = ("entries", "by_cut", "raw_by_cut", "buckets")
+
+    def __init__(self, entries, by_cut, raw_by_cut, buckets):
+        self.entries = entries
+        self.by_cut = by_cut
+        self.raw_by_cut = raw_by_cut
+        self.buckets = buckets
+
+    def __bool__(self):
+        return bool(self.entries)
+
+    __nonzero__ = __bool__
+
+    def lookup_seq(self, cut):
+        if cut is None:
+            return None
+        entry = self.by_cut.get((cut[0], int(cut[1])))
+        return entry["_seq"] if entry is not None else None
+
+    def lookup_raw(self, kind, op_index):
+        return self.raw_by_cut.get((kind, int(op_index)))
+
+    def find_overlapping(self, start, end):
+        overlapping = []
+        for exact_size, max_size, b_starts, b_ops in self.buckets:
+            if exact_size is not None:
+                lo = bisect_right(b_starts, start - exact_size)
+                hi = bisect_left(b_starts, end)
+                if lo < hi:
+                    overlapping.extend(b_ops[lo:hi])
+            else:
+                lo = bisect_right(b_starts, start - max_size)
+                hi = bisect_left(b_starts, end)
+                for idx in range(lo, hi):
+                    item = b_ops[idx]
+                    if start < item["_end"]:
+                        overlapping.append(item)
+        if len(overlapping) > 1:
+            overlapping.sort(key=lambda item: item["_ord"])
+        return overlapping
+
+
+def build_operation_index(operations, flash_base=0):
+    """Normalize trace operations once and index them by start address for bisect overlap queries."""
+    if isinstance(operations, OperationIndex):
+        return operations
+    entries = []
+    by_cut = {}
+    raw_by_cut = {}
+    if not operations:
+        return OperationIndex(entries, by_cut, raw_by_cut, ())
+
+    size_groups = {}
     for seq_idx, op in enumerate(operations):
         kind = str(op.get("kind") or op.get("operation") or "").lower()
         if not kind:
@@ -666,6 +711,7 @@ def attribute_ranges_to_operations(
             size = int(op.get("erase_size", op.get("size", 4096)) or 4096)
         if size <= 0:
             size = 4
+        ord_idx = len(entries)
         entry = {
             "operation": kind,
             "operation_index": op_index,
@@ -674,33 +720,64 @@ def attribute_ranges_to_operations(
             "_start": addr,
             "_end": addr + size,
             "_seq": int(op.get("sequence", seq_idx)),
+            "_ord": ord_idx,
         }
         if op.get("pc"):
             entry["pc"] = str(op["pc"])
         if op.get("call_context"):
             entry["call_context"] = str(op["call_context"])
-        normalized_ops.append(entry)
-    if not normalized_ops:
+        entries.append(entry)
+        cut_key = (kind, op_index)
+        if cut_key not in by_cut:
+            by_cut[cut_key] = entry
+            raw_by_cut[cut_key] = op
+        size_groups.setdefault(size, []).append(entry)
+
+    buckets = []
+    if len(size_groups) <= 32:
+        for size, group in size_groups.items():
+            group.sort(key=lambda item: (item["_start"], item["_ord"]))
+            starts = [item["_start"] for item in group]
+            buckets.append((size, size, starts, group))
+    else:
+        # Collapse arbitrary distinct sizes into <=32 power-of-two size classes
+        # so queries stay bounded by O(log N) even on synthetic varied widths.
+        pow_groups = {}
+        for size, group in size_groups.items():
+            max_sz = 1 << max(0, (size - 1).bit_length())
+            pow_groups.setdefault(max_sz, []).extend(group)
+        for max_sz, group in pow_groups.items():
+            group.sort(key=lambda item: (item["_start"], item["_ord"]))
+            starts = [item["_start"] for item in group]
+            buckets.append((None, max_sz, starts, group))
+
+    return OperationIndex(entries, by_cut, raw_by_cut, tuple(buckets))
+
+
+def attribute_ranges_to_operations(
+    ranges,
+    operations,
+    flash_base=0,
+    fail_cut=None,
+    pass_cut=None,
+    operation_index=None,
+):
+    """Map each differing byte range to the trace operation that produced it."""
+    if not ranges:
+        return
+    if operation_index is not None:
+        index = operation_index
+    elif isinstance(operations, OperationIndex):
+        index = operations
+    elif operations:
+        index = build_operation_index(operations, flash_base=flash_base)
+    else:
+        return
+    if not index:
         return
 
-    fail_seq = None
-    pass_seq = None
-    if fail_cut is not None:
-        for item in normalized_ops:
-            if (
-                item["operation"] == fail_cut[0]
-                and item["operation_index"] == fail_cut[1]
-            ):
-                fail_seq = item["_seq"]
-                break
-    if pass_cut is not None:
-        for item in normalized_ops:
-            if (
-                item["operation"] == pass_cut[0]
-                and item["operation_index"] == pass_cut[1]
-            ):
-                pass_seq = item["_seq"]
-                break
+    fail_seq = index.lookup_seq(fail_cut)
+    pass_seq = index.lookup_seq(pass_cut)
     lo_seq = (
         min(fail_seq, pass_seq)
         if fail_seq is not None and pass_seq is not None
@@ -727,11 +804,7 @@ def attribute_ranges_to_operations(
             else (len(str(span.get("failing_hex") or "")) // 2),
         )
         end = start + span_len
-        overlapping = [
-            item
-            for item in normalized_ops
-            if item["_start"] < end and start < item["_end"]
-        ]
+        overlapping = index.find_overlapping(start, end)
         if not overlapping:
             continue
         covering_start = [
@@ -4912,6 +4985,19 @@ class RecoveryStateExplorer(object):
                 if parent is None
                 else self._parent_trace(parent)
             )
+        cal_index = build_operation_index(self.calibration_operations, flash_base=self.flash_base)
+        op_index_cache = {}
+
+        def _index_for(ops):
+            if not ops:
+                return cal_index
+            key = id(ops)
+            cached = op_index_cache.get(key)
+            if cached is None:
+                cached = build_operation_index(ops, flash_base=self.flash_base)
+                op_index_cache[key] = cached
+            return cached
+
         for row, sibling, chosen_index in passing_siblings(records):
             if sibling is not None:
                 comparison = compare_persistent_states(states[id(row)], states[id(sibling)])
@@ -4924,23 +5010,28 @@ class RecoveryStateExplorer(object):
                     (row_chain[-1]["operation"], int(chosen_index))
                     if row_chain and chosen_index is not None else None
                 )
+                row_ops = parent_ops.get(id(row))
                 attribute_ranges_to_operations(
                     comparison.get("ranges"),
-                    parent_ops.get(id(row)) or self.calibration_operations,
+                    row_ops or self.calibration_operations,
                     flash_base=self.flash_base,
                     fail_cut=fail_cut,
                     pass_cut=pass_cut,
+                    operation_index=_index_for(row_ops),
                 )
                 if any("operation" not in r for r in comparison.get("ranges") or ()):
+                    sib_ops = parent_ops.get(id(sibling))
                     attribute_ranges_to_operations(
                         comparison.get("ranges"),
-                        parent_ops.get(id(sibling)) or self.calibration_operations,
+                        sib_ops or self.calibration_operations,
                         flash_base=self.flash_base,
+                        operation_index=_index_for(sib_ops),
                     )
                     attribute_ranges_to_operations(
                         comparison.get("ranges"),
                         self.calibration_operations,
                         flash_base=self.flash_base,
+                        operation_index=cal_index,
                     )
                 row["_sibling_snapshot_comparison"] = {
                     "sibling": sibling["recovery_state_search"]["state_identity"],

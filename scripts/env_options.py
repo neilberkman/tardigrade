@@ -209,6 +209,13 @@ ENV_OPTIONS: Tuple[EnvOption, ...] = (
         commands=("audit",),
     ),
     EnvOption(
+        name="XDG_CACHE_HOME",
+        value_type="path",
+        default="~/.cache",
+        effect="Base directory for per-user caches (including DWARF line-index caches).",
+        commands=("audit", "report", "debug", "export-repro"),
+    ),
+    EnvOption(
         name="TARDIGRADE_RUNNER_IMAGE",
         value_type="string",
         default="tardigrade-runner:1.17.1",

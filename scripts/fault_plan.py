@@ -431,31 +431,38 @@ def sample_operation_cuts(
     """Evenly bound operation cuts while retaining edges and configured pins."""
     if max_cuts is None:
         return list(entries)
-    candidates = [
-        index
-        for index, (_point, fault_type) in enumerate(entries)
-        if operation_kind_for_fault_type(fault_type) in {"program", "erase"}
-    ]
-    if len(candidates) <= max_cuts:
+    kind_cache: Dict[Any, Optional[str]] = {}
+    by_kind: Dict[str, List[int]] = {}
+    candidate_set: set[int] = set()
+    normalized_pins = (
+        {
+            (str(kind).strip().lower(), int(point))
+            for kind, point in pinned_cuts
+        }
+        if pinned_cuts
+        else None
+    )
+    required: set[int] = set()
+    for index, (point, fault_type) in enumerate(entries):
+        kind = kind_cache.get(fault_type)
+        if fault_type not in kind_cache:
+            kind = operation_kind_for_fault_type(fault_type)
+            kind_cache[fault_type] = kind
+        if kind == "program" or kind == "erase":
+            candidate_set.add(index)
+            kind_indices = by_kind.get(kind)
+            if kind_indices is None:
+                by_kind[kind] = [index]
+            else:
+                kind_indices.append(index)
+            if normalized_pins is not None and (kind, int(point)) in normalized_pins:
+                required.add(index)
+    if len(candidate_set) <= max_cuts:
         return list(entries)
 
-    by_kind: Dict[str, List[int]] = {}
-    for index in candidates:
-        kind = operation_kind_for_fault_type(entries[index][1])
-        by_kind.setdefault(str(kind), []).append(index)
-    required: set[int] = set()
-    normalized_pins = {
-        (str(kind).strip().lower(), int(point))
-        for kind, point in (pinned_cuts or set())
-    }
     for indices in by_kind.values():
         required.add(indices[0])
         required.add(indices[-1])
-    for index in candidates:
-        point, fault_type = entries[index]
-        kind = str(operation_kind_for_fault_type(fault_type))
-        if (kind, int(point)) in normalized_pins:
-            required.add(index)
     if max_cuts < len(required):
         raise ProfileError(
             "--max-cuts {} cannot include all operation edges and pinned "
@@ -514,7 +521,7 @@ def sample_operation_cuts(
     return [
         entry
         for index, entry in enumerate(entries)
-        if index not in candidates or index in selected
+        if index not in candidate_set or index in selected
     ]
 
 
@@ -557,26 +564,65 @@ def _interleaved_mode_schedule(
     """Return a deterministic smooth weighted prefix bounded by each quota."""
     if count <= 0:
         return []
-    remaining = {
-        mode: max(0, int(quotas.get(mode, 0))) for mode, _weight in ordered
-    }
-    total = sum(remaining.values())
+    modes = [mode for mode, _weight in ordered]
+    rem = [max(0, int(quotas.get(mode, 0))) for mode in modes]
+    quo = [int(quotas.get(mode, 0)) for mode in modes]
+    total = sum(rem)
     if total < count:
         raise ProfileError("torn-word mode allocation has too few remaining slots")
-    scores = {mode: 0 for mode, _weight in ordered}
+    n_modes = len(modes)
+    scores = [0] * n_modes
     schedule: List[str] = []
-    for _position in range(count):
-        active = [
-            mode for mode, _weight in ordered if remaining.get(mode, 0) > 0
-        ]
-        if not active:
+    append = schedule.append
+    if n_modes == 1:
+        if rem[0] < count:
             raise ProfileError("torn-word mode allocation exhausted early")
-        for mode in active:
-            scores[mode] += int(quotas.get(mode, 0))
-        chosen = max(active, key=lambda mode: scores[mode])
-        schedule.append(chosen)
-        scores[chosen] -= total
-        remaining[chosen] -= 1
+        return [modes[0]] * count
+    if n_modes == 2:
+        m0, m1 = modes[0], modes[1]
+        r0, r1 = rem[0], rem[1]
+        q0, q1 = quo[0], quo[1]
+        s0 = 0
+        s1 = 0
+        for _ in range(count):
+            if r0 > 0 and r1 > 0:
+                s0 += q0
+                s1 += q1
+                if s0 >= s1:
+                    append(m0)
+                    s0 -= total
+                    r0 -= 1
+                else:
+                    append(m1)
+                    s1 -= total
+                    r1 -= 1
+            elif r0 > 0:
+                append(m0)
+                s0 += q0 - total
+                r0 -= 1
+            elif r1 > 0:
+                append(m1)
+                s1 += q1 - total
+                r1 -= 1
+            else:
+                raise ProfileError("torn-word mode allocation exhausted early")
+        return schedule
+    mode_range = range(n_modes)
+    for _position in range(count):
+        best_idx = -1
+        best_score = 0
+        for idx in mode_range:
+            if rem[idx] > 0:
+                sc = scores[idx] + quo[idx]
+                scores[idx] = sc
+                if best_idx < 0 or sc > best_score:
+                    best_idx = idx
+                    best_score = sc
+        if best_idx < 0:
+            raise ProfileError("torn-word mode allocation exhausted early")
+        append(modes[best_idx])
+        scores[best_idx] = best_score - total
+        rem[best_idx] -= 1
     return schedule
 
 
@@ -611,18 +657,24 @@ def assign_operation_cut_modes(
             )
         )
 
-    unique_by_kind: Dict[str, List[int]] = {}
+    kind_cache: Dict[Any, Optional[str]] = {}
+    seen_by_kind: Dict[str, set[int]] = {}
     for point, fault_type in entries:
-        kind = operation_kind_for_fault_type(fault_type)
-        if kind in ("program", "erase"):
-            points = unique_by_kind.setdefault(str(kind), [])
-            if int(point) not in points:
-                points.append(int(point))
+        kind = kind_cache.get(fault_type)
+        if fault_type not in kind_cache:
+            kind = operation_kind_for_fault_type(fault_type)
+            kind_cache[fault_type] = kind
+        if kind == "program" or kind == "erase":
+            seen = seen_by_kind.get(kind)
+            if seen is None:
+                seen_by_kind[kind] = {int(point)}
+            else:
+                seen.add(int(point))
 
-    assignments: Dict[Tuple[str, int], str] = {}
+    assignments_by_kind: Dict[str, Dict[int, str]] = {}
     mask64 = 0xFFFFFFFFFFFFFFFF
-    for kind, points in unique_by_kind.items():
-        points.sort()
+    for kind, seen_points in seen_by_kind.items():
+        points = sorted(seen_points)
         mixed = ((int(seed) & mask64) + 0x9E3779B97F4A7C15) & mask64
         mixed = ((mixed ^ (mixed >> 30)) * 0xBF58476D1CE4E5B9) & mask64
         start = int(
@@ -632,28 +684,40 @@ def assign_operation_cut_modes(
         ordered = normalized_choices[start:] + normalized_choices[:start]
         targets = _weighted_mode_targets(len(points), normalized_choices, start=start)
 
-        for point in points:
-            key = (kind, point)
-            if key in point_overrides:
-                mode = point_overrides[key]
-                assignments[key] = mode
-                targets[mode] = max(0, targets.get(mode, 0) - 1)
-
-        remaining_points = [
-            point for point in points if (kind, point) not in assignments
-        ]
+        kind_assignments: Dict[int, str] = {}
+        if point_overrides:
+            for point in points:
+                mode = point_overrides.get((kind, point))
+                if mode is not None:
+                    kind_assignments[point] = mode
+                    targets[mode] = max(0, targets.get(mode, 0) - 1)
+            remaining_points = [
+                point for point in points if point not in kind_assignments
+            ]
+        else:
+            remaining_points = points
         schedule = _interleaved_mode_schedule(
             len(remaining_points), ordered, targets
         )
-        for point, mode in zip(remaining_points, schedule):
-            assignments[(kind, point)] = mode
+        if kind_assignments:
+            kind_assignments.update(zip(remaining_points, schedule))
+        else:
+            kind_assignments = dict(zip(remaining_points, schedule))
+        assignments_by_kind[kind] = kind_assignments
 
-    return [
-        assignments.get(
-            (str(operation_kind_for_fault_type(fault_type)), int(point))
-        )
-        for point, fault_type in entries
-    ]
+    prog_assign = assignments_by_kind.get("program")
+    erase_assign = assignments_by_kind.get("erase")
+    result: List[Optional[str]] = []
+    append = result.append
+    for point, fault_type in entries:
+        kind = kind_cache.get(fault_type)
+        if kind == "program" and prog_assign is not None:
+            append(prog_assign.get(int(point)))
+        elif kind == "erase" and erase_assign is not None:
+            append(erase_assign.get(int(point)))
+        else:
+            append(None)
+    return result
 
 
 def _configured_torn_word_plan(

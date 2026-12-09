@@ -19,8 +19,10 @@ from fault_classification import (
 from recovery_search import (
     DEFAULT_STATE_COMPARISON_MAX_PREVIEW_BYTES,
     DEFAULT_STATE_COMPARISON_MAX_RANGES,
+    OperationIndex,
     attribute_ranges_to_operations,
     bound_state_comparison,
+    build_operation_index,
     compare_persistent_states,
     passing_siblings,
 )
@@ -288,6 +290,8 @@ def _p2_merged_operations(p2_info):
 
 
 def _lookup_op_in_list(operations, kind, op_index):
+    if isinstance(operations, OperationIndex):
+        return operations.lookup_raw(kind, op_index)
     for op in operations or ():
         op_kind = str(op.get("kind") or op.get("operation") or "").lower()
         if not op_kind:
@@ -502,7 +506,16 @@ def _resolve_cuts(row, source, calibration_ops=(), flash_base=0, driver_function
     return cuts_out
 
 
-def _attribute_comparison_ranges(row, other, comparison, source, calibration_ops=(), flash_base=0, driver_functions=()):
+def _attribute_comparison_ranges(
+    row,
+    other,
+    comparison,
+    source,
+    calibration_ops=(),
+    flash_base=0,
+    driver_functions=(),
+    calibration_index=None,
+):
     bound_state_comparison(comparison)
     ranges = comparison.get("ranges") or []
     if not ranges:
@@ -533,7 +546,7 @@ def _attribute_comparison_ranges(row, other, comparison, source, calibration_ops
                 attribute_ranges_to_operations(
                     ranges, other_p2_ops, flash_base=flash_base, fail_cut=fail_cut, pass_cut=pass_cut,
                 )
-        if calibration_ops and any("operation" not in span for span in ranges):
+        if (calibration_index or calibration_ops) and any("operation" not in span for span in ranges):
             p1_fail = (
                 "erase" if str(p2.get("p1_fault_type")) in ("e", "a", "interrupted_erase") else "write",
                 int(p2.get("p1_fault_at", 0)),
@@ -547,7 +560,12 @@ def _attribute_comparison_ranges(row, other, comparison, source, calibration_ops
                 if "p1_fault_at" in other_p2 else None
             )
             attribute_ranges_to_operations(
-                ranges, calibration_ops, flash_base=flash_base, fail_cut=p1_fail, pass_cut=p1_pass,
+                ranges,
+                calibration_ops,
+                flash_base=flash_base,
+                fail_cut=p1_fail,
+                pass_cut=p1_pass,
+                operation_index=calibration_index,
             )
     else:
         candidate_ops = []
@@ -569,9 +587,14 @@ def _attribute_comparison_ranges(row, other, comparison, source, calibration_ops
             attribute_ranges_to_operations(
                 ranges, candidate_ops, flash_base=flash_base, fail_cut=fail_cut, pass_cut=pass_cut,
             )
-        if calibration_ops and any("operation" not in span for span in ranges):
+        if (calibration_index or calibration_ops) and any("operation" not in span for span in ranges):
             attribute_ranges_to_operations(
-                ranges, calibration_ops, flash_base=flash_base, fail_cut=fail_cut, pass_cut=pass_cut,
+                ranges,
+                calibration_ops,
+                flash_base=flash_base,
+                fail_cut=fail_cut,
+                pass_cut=pass_cut,
+                operation_index=calibration_index,
             )
 
     for span in ranges:
@@ -1294,8 +1317,9 @@ def explain_recovery_failures(
     selected=None,
     snapshot_for_row=None,
     calibration_operations=None,
+    dwarf_cache_dir=None,
 ):
-    source = SourceLocations(elf, root)
+    source = SourceLocations(elf, root, cache_dir=dwarf_cache_dir)
     if selected is not None:
         _prepare_report_row(selected, source, driver_functions)
         reasons = result_issue_reasons(selected, expected)
@@ -1333,46 +1357,49 @@ def explain_recovery_failures(
         records.append((row, paths, status))
 
     calibration_ops = calibration_operations
+    calibration_index = None
 
-    def get_calibration_ops():
-        nonlocal calibration_ops
-        if calibration_ops is None:
-            if trace_file or erase_trace_file or program_trace_file:
-                try:
-                    write_entries = (
-                        load_clean_write_trace(trace_file)
-                        if trace_file and os.path.isfile(trace_file)
-                        else []
-                    )
-                    if not write_entries and program_trace_file and os.path.isfile(program_trace_file):
-                        for prog in load_exact_program_trace(program_trace_file):
-                            entry = {
-                                "write_index": int(prog["write_index"]),
-                                "flash_offset": max(0, int(prog["program_address"]) - int(flash_base)),
-                                "value": int(prog["value"]),
-                                "width": int(prog.get("program_width", write_granularity) or write_granularity),
-                            }
-                            if prog.get("pc"):
-                                entry["pc"] = prog["pc"]
-                            if prog.get("call_context"):
-                                entry["call_context"] = prog["call_context"]
-                            write_entries.append(entry)
-                    erase_entries = (
-                        load_clean_erase_trace(erase_trace_file, page_size=page_size)
-                        if erase_trace_file and os.path.isfile(erase_trace_file)
-                        else []
-                    )
-                    calibration_ops = build_clean_operation_trace(
-                        write_entries=write_entries,
-                        erase_entries=erase_entries,
-                        flash_base=flash_base,
-                        trace_address_map=trace_address_map,
-                    )
-                except Exception:
+    def get_calibration_index():
+        nonlocal calibration_ops, calibration_index
+        if calibration_index is None:
+            if calibration_ops is None:
+                if trace_file or erase_trace_file or program_trace_file:
+                    try:
+                        write_entries = (
+                            load_clean_write_trace(trace_file)
+                            if trace_file and os.path.isfile(trace_file)
+                            else []
+                        )
+                        if not write_entries and program_trace_file and os.path.isfile(program_trace_file):
+                            for prog in load_exact_program_trace(program_trace_file):
+                                entry = {
+                                    "write_index": int(prog["write_index"]),
+                                    "flash_offset": max(0, int(prog["program_address"]) - int(flash_base)),
+                                    "value": int(prog["value"]),
+                                    "width": int(prog.get("program_width", write_granularity) or write_granularity),
+                                }
+                                if prog.get("pc"):
+                                    entry["pc"] = prog["pc"]
+                                if prog.get("call_context"):
+                                    entry["call_context"] = prog["call_context"]
+                                write_entries.append(entry)
+                        erase_entries = (
+                            load_clean_erase_trace(erase_trace_file, page_size=page_size)
+                            if erase_trace_file and os.path.isfile(erase_trace_file)
+                            else []
+                        )
+                        calibration_ops = build_clean_operation_trace(
+                            write_entries=write_entries,
+                            erase_entries=erase_entries,
+                            flash_base=flash_base,
+                            trace_address_map=trace_address_map,
+                        )
+                    except Exception:
+                        calibration_ops = []
+                else:
                     calibration_ops = []
-            else:
-                calibration_ops = []
-        return calibration_ops
+            calibration_index = build_operation_index(calibration_ops, flash_base=flash_base)
+        return calibration_index
 
     recent_states = OrderedDict()
 
@@ -1402,7 +1429,7 @@ def explain_recovery_failures(
         reference = None
         near = other
         comparison = {"status": "no_passing_sibling"}
-        cal_ops = get_calibration_ops()
+        cal_index = get_calibration_index()
         checks_failed = id(row) in check_failures
         # A later cut of a state search indexes its parent's recovery trace,
         # which only the search has. For the comparisons made here, the
@@ -1429,7 +1456,7 @@ def explain_recovery_failures(
             reference = {"kind": "passing_sibling", "reason": "nearest_passing_sibling"}
         if reference is not None and near is not None:
             reference["cuts"] = _resolve_cuts(
-                near, source, cal_ops, flash_base, driver_functions, annotate=False,
+                near, source, cal_index, flash_base, driver_functions, annotate=False,
             )
             identity = (near.get("recovery_state_search") or {}).get("state_identity")
             if identity:
@@ -1469,14 +1496,15 @@ def explain_recovery_failures(
                 other,
                 comparison,
                 source,
-                calibration_ops=cal_ops,
+                calibration_ops=cal_index,
                 flash_base=flash_base,
                 driver_functions=driver_functions,
+                calibration_index=cal_index,
             )
         cuts = _resolve_cuts(
             row,
             source,
-            calibration_ops=cal_ops,
+            calibration_ops=cal_index,
             flash_base=flash_base,
             driver_functions=driver_functions,
         )
