@@ -74,6 +74,7 @@ from audit_report import (
     summarize_runtime_sweep,
 )
 from recovery_checkpoint import (
+    cleanup_checkpoint_journal,
     compact_checkpoint_file,
     json_digest,
     validate_checkpoint,
@@ -86,6 +87,7 @@ from chain_corpus import (
     corpus_text,
     count_approximate_records,
     delta_payload_sha256,
+    discovery_candidates_with_stats,
     load_corpus,
     make_delta,
     replay_order,
@@ -3768,6 +3770,19 @@ def _finish_chain_corpus(context, profile, rows):
             report["rejected_update"] = rejected_update
     report["entries_approximate"] = entries_approximate
     report["entries_not_found"] = entries_not_found
+    _, candidates_without_keys = discovery_candidates_with_stats(
+        rows, expected_outcome=expected
+    )
+    report["candidates_without_keys"] = candidates_without_keys
+    if candidates_without_keys > 0:
+        noun = "candidate" if candidates_without_keys == 1 else "candidates"
+        print(
+            "WARNING: {} corpus {} had no call-context keys; "
+            "build the bootloader with debug info (-g).".format(
+                candidates_without_keys, noun
+            ),
+            file=sys.stderr,
+        )
     if isinstance(report.get("summary"), dict):
         report["summary"]["entries_approximate"] = entries_approximate
         report["summary"]["entries_not_found"] = entries_not_found
@@ -3786,6 +3801,38 @@ def _finish_chain_corpus(context, profile, rows):
             summary, policy, records, entries=base.get("entries") or ()
         )
     return report, refusal or policy_error
+
+
+def _cleanup_state_search_sidecars(args, sweep_summary: Optional[Dict[str, Any]]) -> None:
+    """Remove superseded partial report and completed state-search checkpoints."""
+    output_arg = getattr(args, "output", None)
+    if not output_arg:
+        return
+    report_out = Path(output_arg).resolve()
+    partial_path = report_out.with_name(report_out.stem + ".partial.json")
+    try:
+        partial_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    rs_summary = (
+        sweep_summary.get("recovery_state_search")
+        if isinstance(sweep_summary, dict)
+        else None
+    )
+    search_complete = isinstance(rs_summary, dict) and (
+        rs_summary.get("complete") is True
+        or rs_summary.get("stopped_reason") == "complete"
+    )
+    if search_complete and not getattr(args, "keep_run_artifacts", False):
+        checkpoint_path = report_out.with_name(report_out.stem + ".checkpoint.json")
+        try:
+            cleanup_checkpoint_journal(str(checkpoint_path))
+        except OSError:
+            pass
+        try:
+            checkpoint_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _clear_stale_output_report(output_path: Optional[Union[str, Path]]) -> None:
@@ -6104,6 +6151,7 @@ def _main_single() -> int:
 
         attach_security_aggregate(payload)
         write_audit_report(args, payload, profile, repo_root)
+        _cleanup_state_search_sidecars(args, sweep_summary)
         # A durable report alone is not publishable evidence. Mark it failed
         # until every assertion below has passed, then flip the same delta to
         # passed immediately before the successful return.

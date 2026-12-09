@@ -2933,7 +2933,10 @@ def run_concurrent_state_search(
                 summary["checkpoint"] = os.path.basename(checkpoint_path)
             elif os.path.isfile(checkpoint_path):
                 cleanup_checkpoint_journal(checkpoint_path)
-                _atomic_write_json(Path(checkpoint_path), {"version": 1, "final": True})
+                try:
+                    os.unlink(checkpoint_path)
+                except OSError:
+                    pass
             else:
                 cleanup_checkpoint_journal(checkpoint_path)
             summary["checkpoint_saves"] = cadence.report()

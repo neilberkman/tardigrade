@@ -33465,9 +33465,11 @@ def run_recovery_state_search():
             summary['checkpoint'] = os.path.basename(checkpoint_path)
             begin_work('report')
         elif guard_floor_s <= 0 and os.path.isfile(checkpoint_path):
-            # Reusing the report path replaces an old continuation atomically.
             cleanup_checkpoint_journal(checkpoint_path)
-            _write_state_search_json(checkpoint_path, {'version': 1, 'final': True})
+            try:
+                os.unlink(checkpoint_path)
+            except OSError:
+                pass
         elif checkpoint is None:
             cleanup_checkpoint_journal(checkpoint_path)
         summary['checkpoint_saves'] = cadence.report()

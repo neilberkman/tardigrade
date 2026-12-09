@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import os
 import re
+import secrets
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -546,9 +547,25 @@ def _target_lock(target: Path):
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
+def _create_umask_temp_file(directory: Path, prefix: str, suffix: str) -> tuple[int, str]:
+    """Create a unique temp file honoring the process umask (unlike mkstemp 0600)."""
+    for _ in range(100):
+        candidate = str(directory / f"{prefix}{secrets.token_hex(6)}{suffix}")
+        try:
+            fd = os.open(
+                candidate,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o666,
+            )
+            return fd, candidate
+        except FileExistsError:
+            continue
+    raise OSError(errno.EEXIST, "could not create unique temporary file", str(directory))
+
+
 def _write_text_atomic_unlocked(target: Path, text: str) -> None:
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix="." + target.name + ".", suffix=".tmp", dir=str(target.parent)
+    descriptor, temporary_name = _create_umask_temp_file(
+        target.parent, prefix="." + target.name + ".", suffix=".tmp"
     )
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
@@ -842,8 +859,15 @@ def _candidate(row: Mapping[str, Any], expected_outcome: str, purposes: Sequence
     return candidate
 
 
-def discovery_candidates(rows: Sequence[Mapping[str, Any]], expected_outcome: str = "success") -> List[Dict[str, Any]]:
-    """Select failures, first recovery coverage, and outcome-band boundaries."""
+def discovery_candidates_with_stats(
+    rows: Sequence[Mapping[str, Any]], expected_outcome: str = "success"
+) -> tuple[List[Dict[str, Any]], int]:
+    """Select failures, first recovery coverage, and outcome-band boundaries.
+
+    Returns ``(candidates, candidates_without_keys)``, where
+    ``candidates_without_keys`` counts selected rows that were dropped because
+    their cuts lacked DWARF call-context keys.
+    """
     search_rows = [
         row for row in rows
         if isinstance(row.get("recovery_state_search"), dict)
@@ -895,12 +919,21 @@ def discovery_candidates(rows: Sequence[Mapping[str, Any]], expected_outcome: st
         purposes[id(band[-1])].add("boundary")
 
     candidates = []
+    candidates_without_keys = 0
     for row in search_rows:
         if purposes[id(row)]:
             item = _candidate(row, expected_outcome, sorted(purposes[id(row)]))
             if item:
                 candidates.append(item)
-    return sorted(candidates, key=lambda item: item["id"])
+            else:
+                candidates_without_keys += 1
+    return sorted(candidates, key=lambda item: item["id"]), candidates_without_keys
+
+
+def discovery_candidates(rows: Sequence[Mapping[str, Any]], expected_outcome: str = "success") -> List[Dict[str, Any]]:
+    """Select failures, first recovery coverage, and outcome-band boundaries."""
+    candidates, _ = discovery_candidates_with_stats(rows, expected_outcome=expected_outcome)
+    return candidates
 
 
 # Transient marker for entries that the size limit must keep. It is set on
@@ -1881,8 +1914,13 @@ def _delta_provenance_refusals(
         for item in refusals
     )
     if expected_replay_shard is not None and shard_identity_usable:
+        effective_shard_count = (
+            int(expected_shard_count)
+            if expected_shard_count is not None
+            else (next(iter(shard_counts)) if len(shard_counts) == 1 else 0)
+        )
         required_shards = (
-            set(range(int(expected_shard_count or 0)))
+            set(range(effective_shard_count))
             if expected_replay_shard == "all"
             else {int(expected_replay_shard)}
         )
