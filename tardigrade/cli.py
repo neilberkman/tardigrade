@@ -385,18 +385,78 @@ def run_audit(
     ]
     env = os.environ.copy()
     env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
+    pgid_registry_dir = Path(tempfile.mkdtemp(prefix="tardigrade_pgids_"))
+    env["TARDIGRADE_PGID_REGISTRY_DIR"] = str(pgid_registry_dir)
     process = subprocess.Popen(command, cwd=str(workdir), env=env, start_new_session=True)
+    received_signal: list[int] = []
+    prev_sigterm = None
+    installed_sigterm = False
+
+    def _handle_sigterm(signum, _frame):
+        received_signal.append(signum)
+        raise KeyboardInterrupt()
+
     try:
-        return process.wait(timeout=timeout)
-    except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait()
-        if isinstance(exc, KeyboardInterrupt):
-            raise
-        raise ValueError(f"audit exceeded {timeout}s") from exc
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+        except (ValueError, OSError):
+            installed_sigterm = False
+        try:
+            return process.wait(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+            grace_sig = signal.SIGTERM
+            if isinstance(exc, KeyboardInterrupt) and not received_signal:
+                grace_sig = signal.SIGINT
+            try:
+                os.killpg(process.pid, grace_sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            exited_gracefully = False
+            try:
+                process.wait(timeout=5.0)
+                exited_gracefully = True
+            except subprocess.TimeoutExpired:
+                exited_gracefully = False
+            except TypeError:
+                process.wait()
+                exited_gracefully = True
+            except Exception:
+                exited_gracefully = False
+            if not exited_gracefully:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                try:
+                    process.wait()
+                except Exception:
+                    pass
+            scripts_dir = str(RUNTIME / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            from process_cleanup import terminate_registered_process_groups
+
+            stopped_extra = terminate_registered_process_groups(
+                pgid_registry_dir, grace_s=2.0
+            )
+            if isinstance(exc, KeyboardInterrupt):
+                if not exited_gracefully or stopped_extra > 0:
+                    noun = "process" if stopped_extra == 1 else "processes"
+                    print(
+                        f"interrupted; stopped {stopped_extra} Renode {noun}",
+                        file=sys.stderr,
+                    )
+                sig = received_signal[0] if received_signal else signal.SIGINT
+                return 128 + int(sig)
+            raise ValueError(f"audit exceeded {timeout}s") from exc
+    finally:
+        if installed_sigterm:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
+        shutil.rmtree(pgid_registry_dir, ignore_errors=True)
 
 
 def main(argv=None):

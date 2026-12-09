@@ -30,6 +30,8 @@ import os
 import re
 import secrets
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -224,10 +226,15 @@ from profile_loader import (
     HeuristicConfig,
     PreBootWrite,
     ProfileConfig,
+    ProfileError,
     TargetSourceConfig,
     load_profile,
     load_profile_raw,
     validate_profile_runtime_inputs,
+)
+from process_cleanup import (
+    PGID_REGISTRY_ENV,
+    terminate_registered_process_groups,
 )
 from terminal_error_escape import (
     discover_terminal_error_paths,
@@ -1306,16 +1313,15 @@ def _write_trigger_discovery_failure(
     }
     attach_security_aggregate(payload)
     write_audit_report(args, payload, profile, repo_root)
-    print(
-        json.dumps(
-            {
-                "profile": profile.name,
-                "verdict": verdict,
-                "summary": payload["summary"],
-            },
-            indent=2,
-            sort_keys=True,
-        )
+    _emit_audit_output(
+        args,
+        profile.name,
+        verdict,
+        {
+            "profile": profile.name,
+            "verdict": verdict,
+            "summary": payload["summary"],
+        },
     )
 
 
@@ -1377,16 +1383,15 @@ def _write_geometry_preflight_failure(
     }
     attach_security_aggregate(payload)
     write_audit_report(args, payload, profile, repo_root)
-    print(
-        json.dumps(
-            {
-                "profile": profile.name,
-                "verdict": verdict,
-                "summary": payload["summary"],
-            },
-            indent=2,
-            sort_keys=True,
-        )
+    _emit_audit_output(
+        args,
+        profile.name,
+        verdict,
+        {
+            "profile": profile.name,
+            "verdict": verdict,
+            "summary": payload["summary"],
+        },
     )
 
 
@@ -1551,6 +1556,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--keep-run-artifacts",
         action="store_true",
         help="Retain per-run Renode logs and Robot artifacts under results/audit_runs/.",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print full Python tracebacks on profile or infrastructure errors.",
+    )
+    parser.add_argument(
+        "--summary-json",
+        action="store_true",
+        help="Print the run summary JSON block to stdout after writing --output.",
     )
     parser.add_argument(
         "--no-control", action="store_true",
@@ -3853,9 +3868,60 @@ def _retained_audit_runs_dir(
     return root.resolve() / "audit_runs"
 
 
-def _main_single() -> int:
+def _emit_audit_output(
+    args: argparse.Namespace,
+    profile_name: str,
+    verdict: str,
+    summary_payload: Dict[str, Any],
+) -> None:
+    """Print concise verdict + report path by default, or full JSON with --summary-json."""
+    if getattr(args, "summary_json", False):
+        print(json.dumps(summary_payload, indent=2, sort_keys=True))
+        return
+    print("Verdict: {}".format(verdict))
+    print("Report: {}".format(args.output))
+
+
+def _preserve_failure_artifacts(
+    work_dir: Optional[Path],
+    args: argparse.Namespace,
+    repo_root: Path,
+) -> Optional[Path]:
+    """Copy non-transient failure logs out of a temporary work directory so they survive exit."""
+    if work_dir is None or not work_dir.is_dir():
+        return None
+    cleanup_transient_runtime_dirs(work_dir)
+    if args.keep_run_artifacts:
+        return work_dir
+    has_files = any(p.is_file() for p in work_dir.rglob("*"))
+    if not has_files:
+        return None
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest_name = "failed_{}_{}".format(stamp, os.getpid())
+    dest_dir: Optional[Path] = None
+    try:
+        runs_dir = _retained_audit_runs_dir(args.results_dir, repo_root)
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        candidate = runs_dir / dest_name
+        shutil.copytree(work_dir, candidate, dirs_exist_ok=True)
+        dest_dir = candidate
+    except OSError:
+        try:
+            fallback = Path(tempfile.mkdtemp(prefix="ota_audit_failed_"))
+            shutil.copytree(work_dir, fallback, dirs_exist_ok=True)
+            dest_dir = fallback
+        except OSError:
+            dest_dir = None
+    return dest_dir
+
+
+def _main_single(
+    parsed_args: Optional[argparse.Namespace] = None,
+    *,
+    preloaded_profile: Optional[ProfileConfig] = None,
+) -> int:
     run_started_monotonic = time.monotonic()
-    args = parse_args()
+    args = parsed_args if parsed_args is not None else parse_args()
     repo_root = Path(args.repo_root) if args.repo_root else REPO_ROOT
     strict_root = repo_root if args.repo_root else None
     temp_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
@@ -3863,16 +3929,39 @@ def _main_single() -> int:
     previous_point_budget_env = os.environ.get("OTA_RENODE_POINT_TIMEOUT_S")
     control_budget_env_was_set = "OTA_RENODE_CONTROL_TIMEOUT_S" in os.environ
     previous_control_budget_env = os.environ.get("OTA_RENODE_CONTROL_TIMEOUT_S")
+    pgid_registry_owned = False
+    pgid_registry_dir: Optional[Path] = None
+    if not os.environ.get(PGID_REGISTRY_ENV, "").strip():
+        pgid_registry_dir = Path(tempfile.mkdtemp(prefix="tardigrade_pgids_"))
+        os.environ[PGID_REGISTRY_ENV] = str(pgid_registry_dir)
+        pgid_registry_owned = True
+    else:
+        pgid_registry_dir = Path(os.environ[PGID_REGISTRY_ENV])
+    interrupted_signal: List[int] = []
+    prev_sigterm = None
+    installed_sigterm = False
+
+    def _handle_sigterm(signum: int, _frame: Any) -> None:
+        interrupted_signal.append(signum)
+        raise KeyboardInterrupt()
 
     try:
-        load_kwargs: Dict[str, Any] = {
-            "strict": args.strict_profile,
-            "strict_root": strict_root,
-            "repo_root": repo_root,
-        }
-        if args.allow_unknown_keys:
-            load_kwargs["allow_unknown_keys"] = True
-        profile = load_profile(args.profile, **load_kwargs)
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+        except (ValueError, OSError):
+            installed_sigterm = False
+        if preloaded_profile is not None:
+            profile = preloaded_profile
+        else:
+            load_kwargs: Dict[str, Any] = {
+                "strict": args.strict_profile,
+                "strict_root": strict_root,
+                "repo_root": repo_root,
+            }
+            if args.allow_unknown_keys:
+                load_kwargs["allow_unknown_keys"] = True
+            profile = load_profile(args.profile, **load_kwargs)
         if args.target_revision is not None:
             profile._target_revision_override = args.target_revision
         _apply_cli_profile_overrides(profile, args, repo_root)
@@ -3941,7 +4030,10 @@ def _main_single() -> int:
             a.startswith("--evaluation-mode") for a in sys.argv
         ):
             eval_mode = profile.fault_sweep.evaluation_mode
-        validate_runtime_fault_mode_compat(profile, eval_mode)
+        try:
+            validate_runtime_fault_mode_compat(profile, eval_mode)
+        except RuntimeError as exc:
+            raise ProfileError(str(exc)) from exc
         if profile.memory.flash_wear and (eval_mode != "execute" or args.no_control):
             raise ProfileError("flash wear requires an execute control")
         _preflight_nonempty_chain_corpus(args, profile, repo_root, previous)
@@ -4210,11 +4302,16 @@ def _main_single() -> int:
                 runs = [parent]
             write_audit_report(args, payload, profile, repo_root, runs)
 
-            print(json.dumps({
-                "profile": profile.name,
-                "verdict": mc_verdict,
-                "summary": payload["summary"],
-            }, indent=2, sort_keys=True))
+            _emit_audit_output(
+                args,
+                profile.name,
+                mc_verdict,
+                {
+                    "profile": profile.name,
+                    "verdict": mc_verdict,
+                    "summary": payload["summary"],
+                },
+            )
 
             if _assert_expected_points_failed(
                 args,
@@ -6164,12 +6261,17 @@ def _main_single() -> int:
             render_point_counts_text(sweep_summary["point_counts"]),
             file=sys.stderr,
         )
-        print(json.dumps({
-            "profile": profile.name,
-            "verdict": verdict,
-            "point_counts": sweep_summary["point_counts"],
-            "summary": payload["summary"],
-        }, indent=2, sort_keys=True))
+        _emit_audit_output(
+            args,
+            profile.name,
+            verdict,
+            {
+                "profile": profile.name,
+                "verdict": verdict,
+                "point_counts": sweep_summary["point_counts"],
+                "summary": payload["summary"],
+            },
+        )
 
         # -------------------------------------------------------------------
         # Assertions
@@ -6222,18 +6324,70 @@ def _main_single() -> int:
 
         return 0
 
+    except ProfileError as exc:
+        print("PROFILE ERROR: {}".format(exc), file=sys.stderr)
+        if getattr(args, "debug", False):
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+        return EXIT_INFRA_FAILURE
+    except KeyboardInterrupt:
+        active_session = locals().get("audit_session")
+        if active_session is not None:
+            try:
+                active_session.close(force=True)
+            except Exception:
+                pass
+        stopped = terminate_registered_process_groups(pgid_registry_dir, grace_s=2.0)
+        noun = "process" if stopped == 1 else "processes"
+        print(
+            "interrupted; stopped {} Renode {}".format(stopped, noun),
+            file=sys.stderr,
+        )
+        if getattr(args, "debug", False):
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+        sig = interrupted_signal[0] if interrupted_signal else signal.SIGINT
+        return 128 + int(sig)
     except Exception as exc:
         print("INFRASTRUCTURE FAILURE: {}".format(exc), file=sys.stderr)
-        import traceback
-        traceback.print_exc(file=sys.stderr)
+        active_work_dir_exc = locals().get("work_dir")
+        saved_logs = _preserve_failure_artifacts(
+            Path(active_work_dir_exc) if active_work_dir_exc is not None else None,
+            args,
+            repo_root,
+        )
+        if saved_logs is not None:
+            print(
+                "Run logs saved to: {} (rerun with --keep-run-artifacts to retain all run files)".format(
+                    saved_logs
+                ),
+                file=sys.stderr,
+            )
+        elif not args.keep_run_artifacts:
+            print(
+                "Rerun with --keep-run-artifacts to retain Renode and Robot logs.",
+                file=sys.stderr,
+            )
+        if getattr(args, "debug", False):
+            import traceback
+            traceback.print_exc(file=sys.stderr)
         return EXIT_INFRA_FAILURE
     finally:
+        if installed_sigterm:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
         active_session = locals().get("audit_session")
         if active_session is not None:
             try:
                 active_session.close()
             except Exception:
                 pass
+        terminate_registered_process_groups(pgid_registry_dir, grace_s=1.0)
+        if pgid_registry_owned and pgid_registry_dir is not None:
+            os.environ.pop(PGID_REGISTRY_ENV, None)
+            shutil.rmtree(pgid_registry_dir, ignore_errors=True)
         active_memory_ctx = locals().get("run_memory_ctx")
         if active_memory_ctx is not None:
             try:
@@ -6680,16 +6834,15 @@ def _run_initial_state_matrix(
     }
     attach_security_aggregate(payload)
     write_audit_report(args, payload, profile, repo_root, runs)
-    print(
-        json.dumps(
-            {
-                "profile": profile.name,
-                "verdict": verdict,
-                "summary": payload["summary"],
-            },
-            indent=2,
-            sort_keys=True,
-        )
+    _emit_audit_output(
+        args,
+        profile.name,
+        verdict,
+        {
+            "profile": profile.name,
+            "verdict": verdict,
+            "summary": payload["summary"],
+        },
     )
     if missing_or_infra or boundary_infra:
         return EXIT_INFRA_FAILURE
@@ -6708,7 +6861,7 @@ def _run_initial_state_matrix(
 def main() -> int:
     args = parse_args()
     if args.initial_state or args.resume_state_search:
-        return _main_single()
+        return _main_single(args)
     repo_root = Path(args.repo_root) if args.repo_root else REPO_ROOT
     strict_root = Path(args.repo_root) if args.repo_root else None
     try:
@@ -6720,10 +6873,16 @@ def main() -> int:
         if args.allow_unknown_keys:
             load_kwargs["allow_unknown_keys"] = True
         profile = load_profile(args.profile, **load_kwargs)
+    except ProfileError as exc:
+        print("PROFILE ERROR: {}".format(exc), file=sys.stderr)
+        if getattr(args, "debug", False):
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+        return EXIT_INFRA_FAILURE
     except Exception:
-        return _main_single()
+        return _main_single(args)
     if not getattr(profile, "initial_states", None):
-        return _main_single()
+        return _main_single(args, preloaded_profile=profile)
     search_profiles = profile.component_profiles() or [profile]
     per_state_reports = any(p.fault_sweep.phase2_fault.state_search.enabled for p in search_profiles)
     return _run_initial_state_matrix(args, profile, per_state_reports)

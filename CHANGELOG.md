@@ -13,6 +13,9 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `--debug` (print full Python tracebacks on profile or infrastructure errors)
+  and `--summary-json` (print the run summary JSON block to stdout after
+  writing `--output`) on `scripts/audit_bootloader.py`.
 - `tardigrade report` now supports `--junit`, `--sarif`, `--html`, and `--elf`
   (forwarding to `scripts/report_formats.py`) so the installed CLI renders
   HTML, JUnit XML, and SARIF reports directly as documented in
@@ -472,6 +475,21 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- Robot Framework failure messages (`robot_output.xml` / `output.xml` `FAIL`
+  lines) are now extracted and printed directly in infrastructure failure
+  diagnostics (`scripts/process_cleanup.py`, `scripts/renode_runner.py`,
+  `scripts/audit_session.py`, `scripts/concurrent_state_search.py`), and
+  infrastructure failures preserve non-transient run logs under
+  `results/audit_runs/` and print the saved path.
+- `SIGINT`, `SIGTERM`, and `tardigrade audit --timeout` now track and
+  terminate spawned Renode child process groups (`SIGTERM` -> grace ->
+  `SIGKILL`), clean up temporary audit directories, and print a single clean
+  interrupt line instead of a `KeyboardInterrupt` traceback.
+- `ProfileError` (and runtime mode/platform compatibility errors) now print a
+  single `PROFILE ERROR: <message>` line to stderr with exit status 2 and no
+  traceback unless `--debug` is passed; `scripts/audit_bootloader.py` now
+  prints concise `Verdict:` and `Report:` lines to stdout by default instead
+  of dumping summary JSON (opt in with `--summary-json`).
 - **GitHub Action default, sweep estimates, and documented command fixes:**
   - `action.yml` now defaults `quick` to `"false"` so copying the `README.md`
     CI snippet runs a full audit rather than a 3-point `--quick` smoke test;

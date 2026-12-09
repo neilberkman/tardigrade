@@ -34,6 +34,11 @@ from memory_telemetry import (
     format_oom_kill_error,
     read_cgroup_oom_kill_count,
 )
+from process_cleanup import (
+    format_robot_failure_summary,
+    register_child_pgid,
+    unregister_child_pgid,
+)
 from read_set_reuse import _deserialize_delta, compute_immutable_region_digest
 from compact_trace import compact_trace
 from compact_trace import configure_spill as configure_trace_spill
@@ -1589,6 +1594,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                 stderr=self._stderr_fp,
                 start_new_session=True,
             )
+            register_child_pgid(self._proc.pid)
         except BaseException:
             self._close_logs()
             raise
@@ -1607,6 +1613,9 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
     def _process_exit_error(self, phase: str) -> WorkerInfrastructureError:
         rc = self._proc.returncode if self._proc is not None else -1
         tail = self._read_tail_logs()
+        rf_dir = getattr(self, "rf_results", None)
+        rf_summary = format_robot_failure_summary(rf_dir) if rf_dir is not None else ""
+        detail = "{}\n{}".format(rf_summary, tail) if rf_summary and tail else (rf_summary or tail)
         oom_killed, oom_delta = detect_cgroup_oom_kill(rc, self._oom_kill_baseline)
         if oom_killed:
             return WorkerInfrastructureError(
@@ -1616,13 +1625,13 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                     oom_kill_delta=oom_delta,
                     num_workers=self.num_workers,
                     worker_id=self.worker_id,
-                    tail_logs=tail,
+                    tail_logs=detail,
                 ),
                 worker_id=self.worker_id,
                 error_kind="worker_oom_kill",
             )
         return WorkerInfrastructureError(
-            "worker {} {} (rc={})\n{}".format(self.worker_id, phase, rc, tail),
+            "worker {} {} (rc={})\n{}".format(self.worker_id, phase, rc, detail),
             worker_id=self.worker_id,
             error_kind="worker_crash",
         )
@@ -2185,6 +2194,8 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                         self._proc.kill()
                     except Exception:
                         pass
+        if self._proc is not None:
+            unregister_child_pgid(self._proc.pid)
         self._close_logs()
 
     def _close_logs(self) -> None:

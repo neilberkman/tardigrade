@@ -284,7 +284,9 @@ def test_audit_cli_propagates_authorization_verdict_to_exit_and_json(
     payload = json.loads(output_path.read_text(encoding="utf-8"))
     assert payload["authorization_review_analysis"]["verdict"] == expected_analysis
     assert payload["verdict"] == expected_verdict
-    assert json.loads(capsys.readouterr().out)["verdict"] == expected_verdict
+    out = capsys.readouterr().out
+    assert f"Verdict: {expected_verdict}" in out
+    assert str(output_path) in out
 
 
 def test_authorization_html_renders_semantic_findings_and_infrastructure_status():

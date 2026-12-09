@@ -28,6 +28,12 @@ from memory_telemetry import (
     read_cgroup_oom_kill_count,
     tree_rss_bytes,
 )
+from process_cleanup import (
+    format_robot_failure_summary,
+    register_child_pgid,
+    terminate_process_group,
+    unregister_child_pgid,
+)
 from renode_runner import (
     CalibrationResult,
     RenodeOomKillError,
@@ -299,27 +305,36 @@ class PersistentAuditSession:
                 pass
         return "\n".join(snippets)
 
-    def _terminate_proc(self) -> None:
+    def _terminate_proc(self, *, graceful: bool = False) -> None:
         self._stop_memory_sampler()
         proc = self._proc
         if proc is None:
             return
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
+        try:
+            if proc.poll() is None:
+                if graceful:
+                    terminate_process_group(proc.pid, grace_s=2.0)
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
                 try:
-                    proc.kill()
-                except OSError:
+                    proc.wait(timeout=5.0)
+                except Exception:
                     pass
-            try:
-                proc.wait(timeout=5.0)
-            except Exception:
-                pass
+        finally:
+            unregister_child_pgid(proc.pid)
 
     def _raise_exit_error(self, context: str) -> None:
         rc = self._proc.returncode if self._proc is not None else -1
         tail = self._read_tail_logs()
+        rf_dir = getattr(self, "rf_results", None)
+        rf_summary = format_robot_failure_summary(rf_dir) if rf_dir is not None else ""
+        detail = "{}\n{}".format(rf_summary, tail) if rf_summary and tail else (rf_summary or tail)
         oom_killed, oom_delta = detect_cgroup_oom_kill(rc, self._oom_kill_baseline)
         if oom_killed:
             raise RenodeOomKillError(
@@ -328,14 +343,14 @@ class PersistentAuditSession:
                     returncode=rc,
                     oom_kill_delta=oom_delta,
                     num_workers=self.num_workers,
-                    tail_logs=tail,
+                    tail_logs=detail,
                 ),
                 returncode=rc,
                 oom_kill_delta=oom_delta,
                 num_workers=self.num_workers,
             )
         raise RuntimeError(
-            "audit session exited {} (rc={})\n{}".format(context, rc, tail)
+            "audit session exited {} (rc={})\n{}".format(context, rc, detail)
         )
 
     def start(self) -> Dict[str, Any]:
@@ -351,6 +366,7 @@ class PersistentAuditSession:
             stderr=self._stderr_fp,
             start_new_session=True,
         )
+        register_child_pgid(self._proc.pid)
         self._memory_sampler = ProcessTreeSampler(self._proc.pid).start()
         active_tracker = get_active_memory_tracker()
         if active_tracker is not None:
@@ -794,20 +810,25 @@ class PersistentAuditSession:
                 return
             time.sleep(0.02)
 
-    def close(self) -> None:
+    def close(self, *, force: bool = False) -> None:
         if self._closed:
             return
         self._closed = True
         try:
             self._stop_memory_sampler()
             if self._proc is not None and self._proc.poll() is None:
-                try:
-                    self._seq += 1
-                    req_path = self.session_dir / "req_{}.json".format(self._seq)
-                    _atomic_write_json(req_path, {"cmd": "shutdown"})
-                    self._proc.wait(timeout=15.0)
-                except Exception:
-                    self._terminate_proc()
+                if force:
+                    self._terminate_proc(graceful=True)
+                else:
+                    try:
+                        self._seq += 1
+                        req_path = self.session_dir / "req_{}.json".format(self._seq)
+                        _atomic_write_json(req_path, {"cmd": "shutdown"})
+                        self._proc.wait(timeout=15.0)
+                    except BaseException:
+                        self._terminate_proc(graceful=True)
+            if self._proc is not None:
+                unregister_child_pgid(self._proc.pid)
         finally:
             for fp in (self._stdout_fp, self._stderr_fp):
                 if fp is not None:
