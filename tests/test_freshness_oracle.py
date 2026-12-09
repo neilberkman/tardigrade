@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 from pathlib import Path
 
@@ -45,8 +46,36 @@ def _config() -> dict:
     }
 
 
-def _output(state: oracle.State, *, metadata_used: bool) -> dict:
-    accepted = not (state.now >= state.metadata.expires_at and not metadata_used)
+def _state_from_path(path: Path) -> oracle.State:
+    raw = json.loads(path.read_text(encoding="utf-8"))["state"]
+    inst = raw["installed"]
+    meta = raw["metadata"]
+    return oracle.State(
+        now=int(raw["now"]),
+        installed=oracle.ChannelState(
+            version=int(inst["version"]),
+            target=str(inst["target"]),
+            payload_digest=str(inst["payload_digest"]),
+        ),
+        metadata=oracle.MetadataState(
+            authenticated_digest=str(meta["authenticated_digest"]),
+            version=int(meta["version"]),
+            target=str(meta["target"]),
+            payload_digest=str(meta["payload_digest"]),
+            expires_at=int(meta["expires_at"]),
+        ),
+        refresh_failed=bool(raw["refresh_failed"]),
+    )
+
+
+def _output(
+    state: oracle.State,
+    *,
+    metadata_used: bool,
+    expiry_comparison: str = "ge",
+) -> dict:
+    expired = oracle._is_expired(state.now, state.metadata.expires_at, expiry_comparison)
+    accepted = not (expired and not metadata_used)
     return {
         "accepted": accepted,
         "committed": accepted,
@@ -55,7 +84,7 @@ def _output(state: oracle.State, *, metadata_used: bool) -> dict:
         "target": state.installed.target if accepted else None,
         "size": 1 if accepted else None,
         "installed_payload_digest": state.installed.payload_digest,
-        "metadata": oracle._metadata_view(state),
+        "metadata": oracle._metadata_view(state, expiry_comparison),
         "metadata_used": metadata_used,
         "security_state": {"installed_version": state.installed.version},
     }
@@ -79,8 +108,8 @@ def test_digest_requires_ascii_lowercase_hex(digest: str) -> None:
 def test_expired_metadata_use_is_a_finding(monkeypatch: pytest.MonkeyPatch) -> None:
     config = oracle._parse_config(_config())
 
-    def fake_run(_config, _path, scenario_id, _index):
-        state = oracle.apply_events(config["initial_state"], next(s.events for s in config["scenarios"] if s.scenario_id == scenario_id))
+    def fake_run(_config, path, scenario_id, _index):
+        state = _state_from_path(path)
         output = _output(state, metadata_used=scenario_id == "expired_refresh_failure")
         if scenario_id == "expired_refresh_failure":
             output["version"] = 2
@@ -89,15 +118,21 @@ def test_expired_metadata_use_is_a_finding(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(oracle, "_run_harness", fake_run)
     report = oracle.run_campaign(config)
     assert report["status"] == "FINDINGS"
-    assert [item["scenario_id"] for item in report["findings"]] == ["expired_refresh_failure"]
-    assert report["findings"][0]["id"] == "EXPIRED_AUTHENTICATED_METADATA_USE"
+    assert [item["scenario_id"] for item in report["findings"]] == [
+        "expired_refresh_failure",
+        "expired_refresh_failure",
+    ]
+    assert [item["id"] for item in report["findings"]] == [
+        "EXPIRED_AUTHENTICATED_METADATA_USE",
+        "INSTALLED_STATE_REGRESSION",
+    ]
 
 
 def test_expired_metadata_rejection_is_not_a_finding(monkeypatch: pytest.MonkeyPatch) -> None:
     config = oracle._parse_config(_config())
 
-    def fake_run(_config, _path, scenario_id, _index):
-        state = oracle.apply_events(config["initial_state"], next(s.events for s in config["scenarios"] if s.scenario_id == scenario_id))
+    def fake_run(_config, path, _scenario_id, _index):
+        state = _state_from_path(path)
         return _output(state, metadata_used=False)
 
     monkeypatch.setattr(oracle, "_run_harness", fake_run)
@@ -109,8 +144,8 @@ def test_expired_metadata_rejection_is_not_a_finding(monkeypatch: pytest.MonkeyP
 def test_expired_metadata_read_for_rejection_is_not_a_finding(monkeypatch: pytest.MonkeyPatch) -> None:
     config = oracle._parse_config(_config())
 
-    def fake_run(_config, _path, scenario_id, _index):
-        state = oracle.apply_events(config["initial_state"], next(s.events for s in config["scenarios"] if s.scenario_id == scenario_id))
+    def fake_run(_config, path, _scenario_id, _index):
+        state = _state_from_path(path)
         output = _output(state, metadata_used=False)
         if state.now >= state.metadata.expires_at:
             output["metadata_used"] = True
@@ -142,11 +177,8 @@ def test_fresh_installed_channel_regression_is_a_distinct_finding(
         ),
     )
 
-    def fake_run(_config, _path, scenario_id, _index):
-        state = oracle.apply_events(
-            config["initial_state"],
-            next(s.events for s in config["scenarios"] if s.scenario_id == scenario_id),
-        )
+    def fake_run(_config, path, scenario_id, _index):
+        state = _state_from_path(path)
         output = _output(state, metadata_used=False)
         if scenario_id == "fresh_installed_channel_advances":
             output.update(
@@ -182,16 +214,13 @@ def test_fresh_installed_channel_regression_is_a_distinct_finding(
     assert finding["metadata"]["expired"] is False
 
 
-def test_expired_metadata_finding_owns_same_scenario_as_installed_regression(
+def test_expired_metadata_and_installed_regression_each_report_own_finding_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = oracle._parse_config(_config())
 
-    def fake_run(_config, _path, scenario_id, _index):
-        state = oracle.apply_events(
-            config["initial_state"],
-            next(s.events for s in config["scenarios"] if s.scenario_id == scenario_id),
-        )
+    def fake_run(_config, path, scenario_id, _index):
+        state = _state_from_path(path)
         output = _output(state, metadata_used=scenario_id == "installed_channel_advances")
         if scenario_id == "installed_channel_advances":
             output.update(
@@ -207,7 +236,8 @@ def test_expired_metadata_finding_owns_same_scenario_as_installed_regression(
     monkeypatch.setattr(oracle, "_run_harness", fake_run)
     report = oracle.run_campaign(config)
     assert [item["id"] for item in report["findings"]] == [
-        "EXPIRED_AUTHENTICATED_METADATA_USE"
+        "EXPIRED_AUTHENTICATED_METADATA_USE",
+        "INSTALLED_STATE_REGRESSION",
     ]
 
 
@@ -253,11 +283,8 @@ def test_baseline_must_be_first() -> None:
 def test_baseline_must_be_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     config = oracle._parse_config(_config())
 
-    def fake_run(_config, _path, scenario_id, _index):
-        state = oracle.apply_events(
-            config["initial_state"],
-            next(s.events for s in config["scenarios"] if s.scenario_id == scenario_id),
-        )
+    def fake_run(_config, path, scenario_id, _index):
+        state = _state_from_path(path)
         output = _output(state, metadata_used=False)
         if scenario_id == "baseline":
             output.update({"accepted": False, "committed": False, "version": None, "target": None, "size": None})
@@ -274,12 +301,9 @@ def test_baseline_must_not_report_regressed_installed_state(
     config = oracle._parse_config(_config())
     calls = []
 
-    def fake_run(_config, _path, scenario_id, _index):
+    def fake_run(_config, path, scenario_id, _index):
         calls.append(scenario_id)
-        state = oracle.apply_events(
-            config["initial_state"],
-            next(s.events for s in config["scenarios"] if s.scenario_id == scenario_id),
-        )
+        state = _state_from_path(path)
         output = _output(state, metadata_used=False)
         if scenario_id == "baseline":
             output["version"] = state.installed.version - 1
@@ -294,8 +318,8 @@ def test_baseline_must_not_report_regressed_installed_state(
 def test_committed_payload_digest_is_validated(monkeypatch: pytest.MonkeyPatch) -> None:
     config = oracle._parse_config(_config())
 
-    def fake_run(_config, _path, scenario_id, _index):
-        state = oracle.apply_events(config["initial_state"], next(s.events for s in config["scenarios"] if s.scenario_id == scenario_id))
+    def fake_run(_config, path, _scenario_id, _index):
+        state = _state_from_path(path)
         output = _output(state, metadata_used=False)
         output["committed"] = True
         output["installed_payload_digest"] = "not-a-digest"
@@ -349,11 +373,11 @@ def test_nonstandard_json_output_fails_closed(
 def test_installed_state_regression_does_not_require_security_state_echo(monkeypatch: pytest.MonkeyPatch) -> None:
     config = oracle._parse_config(_config())
 
-    def fake_run(_config, _path, scenario_id, _index):
-        state = oracle.apply_events(config["initial_state"], next(s.events for s in config["scenarios"] if s.scenario_id == scenario_id))
+    def fake_run(_config, path, scenario_id, _index):
+        state = _state_from_path(path)
         output = _output(state, metadata_used=scenario_id == "installed_channel_advances")
         output["security_state"] = {}
-        if scenario_id == "installed_channel_advances":
+        if scenario_id.startswith("installed_channel_advances"):
             output["version"] = 3
             output["installed_payload_digest"] = state.metadata.payload_digest
             output["committed"] = True
@@ -361,9 +385,13 @@ def test_installed_state_regression_does_not_require_security_state_echo(monkeyp
 
     monkeypatch.setattr(oracle, "_run_harness", fake_run)
     report = oracle.run_campaign(config)
-    finding = next(item for item in report["findings"] if item["scenario_id"] == "installed_channel_advances")
-    assert finding["differing_outcomes"] == {}
-    assert finding["installed_state_regression"]["version"] == {"installed": 4, "selected": 3}
+    findings = [
+        item for item in report["findings"]
+        if item["scenario_id"] == "installed_channel_advances"
+    ]
+    assert [item["id"] for item in findings] == ["INSTALLED_STATE_REGRESSION"]
+    assert findings[0]["differing_outcomes"] == {}
+    assert findings[0]["installed_state_regression"]["version"] == {"installed": 4, "selected": 3}
 
 
 def test_checked_in_example_runs_from_another_directory(

@@ -48,25 +48,29 @@ and must return:
 }
 ```
 
-`metadata` must exactly match the independent model. `metadata_used` is the
+`metadata` must exactly match the independent model. Top-level
+`expiry_comparison` selects the expiry predicate: `ge` (default, expired when
+`now >= expires_at`) or `gt` (expired when `now > expires_at`, treating
+`now == expires_at` as still valid). `metadata_used` is the
 harness's explicit statement that authenticated metadata participated in the
-security decision. A finding requires expired metadata to be used by an
-accepted or committed decision and for at least one canonical outcome (or the
-post-decision `security_state`) to differ from the fresh baseline. Merely
-reading expired metadata, rejecting it, or accepting an identical result is
-not a finding. The report records `EXPIRED_AUTHENTICATED_METADATA_USE` and
-includes any differences from the baseline in acceptance, commit, rollback,
-version, target, size, installed payload, or security state.
+security decision. For every expired scenario, the oracle also evaluates a
+fresh twin (the same post-event state with `metadata.expires_at` extended past
+`now`). A finding requires expired metadata to be used by an accepted or
+committed decision and for at least one canonical outcome (or the post-decision
+`security_state`) to differ from that fresh twin. Merely reading expired
+metadata, rejecting it, or accepting an identical result to the fresh twin is
+not a finding. The report records `EXPIRED_AUTHENTICATED_METADATA_USE` with
+`comparison_basis: "fresh_twin"` and includes any differences from the fresh
+twin in acceptance, commit, rollback, version, target, size, installed payload,
+or security state.
 
 The oracle also checks every accepted result against the installed channel
-itself, including scenarios whose metadata is still fresh. It records an
-`INSTALLED_STATE_REGRESSION` when an accepted selection is older than the
-installed version, changes the same-version target, or commits a different
-payload at an equal-or-older version. An expired scenario that already
-qualifies for `EXPIRED_AUTHENTICATED_METADATA_USE` keeps that finding ID and
-includes the installed-state regression as nested evidence, so one scenario
-does not produce duplicate findings. This check does not depend on the harness
-redundantly echoing `installed_version` in `security_state`.
+itself, including scenarios whose metadata is still fresh or expired. It
+always records an `INSTALLED_STATE_REGRESSION` under its own ID when an
+accepted selection is older than the installed version, changes the
+same-version target, or commits a different payload at an equal-or-older
+version. This check does not depend on the harness redundantly echoing
+`installed_version` in `security_state`.
 
 The declaration must match the real implementation's clock, expiry comparison,
 refresh behavior, persistence boundaries, and channel semantics. A clean

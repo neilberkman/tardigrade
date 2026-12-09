@@ -551,6 +551,16 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- Authenticated-equivalence campaigns (`scripts/authenticated_equivalence.py`)
+  now fail closed when a v2 rejected mutant reports a different
+  `security_state` than base without explicit
+  `security_state_before`/`security_state_after` transition evidence, and
+  record `mutations_available`, `mutations_run`, and `truncated` on reports.
+- Freshness oracle campaigns (`scripts/freshness_oracle.py`) now support
+  top-level `expiry_comparison: ge | gt` (default `ge`), evaluate expired
+  scenarios against a fresh twin (same post-event state with non-expired
+  metadata) rather than the empty baseline, and always report installed-state
+  regressions under `INSTALLED_STATE_REGRESSION`.
 - Chain corpus replay now grades approximate-resolution replays against
   committed history (allowing `error_on_regression` and
   `error_on_different_failure` to fire while leaving committed keys and
