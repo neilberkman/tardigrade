@@ -5543,6 +5543,9 @@ def _main_single() -> int:
                 "point_budget_skipped_cuts": list(
                     cc_eval_summary.get("point_budget_skipped_cuts") or ()
                 ),
+                "deadline_skipped_cuts": list(
+                    cc_eval_summary.get("deadline_skipped_cuts") or ()
+                ),
                 "error_kind": cc_eval_summary.get("error_kind"),
                 "error": cc_eval_summary.get("error"),
             }

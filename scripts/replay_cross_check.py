@@ -280,6 +280,27 @@ def summarize_checked_replay_cross_check_indices(results):
     return {"checked": checked, "not_run": not_run}
 
 
+def _not_run_infrastructure_reason(row):
+    """Return the not-run infrastructure reason for a synthetic unreached row, or None."""
+    if not isinstance(row, dict):
+        return None
+    error_kind = str(row.get("error_kind") or "").strip()
+    if error_kind == "sweep_deadline_exceeded":
+        return "sweep_deadline_exceeded"
+    if (
+        row.get("fault_injected") is False
+        and (
+            row.get("infrastructure_error") is True
+            or row.get("timeout") is True
+            or str(row.get("boot_outcome") or "").strip().lower()
+            in ("infra_error", "timeout")
+        )
+        and not isinstance(row.get("signals"), dict)
+    ):
+        return error_kind or str(row.get("boot_outcome") or "infra_error").strip()
+    return None
+
+
 def evaluate_replay_cross_check_summary(results, cross_check_plan=None):
     """Evaluate trace-replay cross-check counts and fail-closed completeness.
 
@@ -349,6 +370,7 @@ def evaluate_replay_cross_check_summary(results, cross_check_plan=None):
                         "matched": False,
                         "failed": False,
                         "point_budget_exceeded": False,
+                        "not_run_reason": None,
                         "skipped_reason": None,
                     }
                     observed_by_key[key] = entry
@@ -364,6 +386,9 @@ def evaluate_replay_cross_check_summary(results, cross_check_plan=None):
                         entry["skipped_reason"] = reason
                     if reason == "point_budget_exceeded":
                         entry["point_budget_exceeded"] = True
+                not_run_reason = _not_run_infrastructure_reason(row)
+                if not_run_reason and not entry["checked"]:
+                    entry["not_run_reason"] = not_run_reason
         elif row_idx is not None:
             key = (row_kind, row_idx)
             entry = observed_by_key.get(key)
@@ -373,11 +398,15 @@ def evaluate_replay_cross_check_summary(results, cross_check_plan=None):
                     "matched": False,
                     "failed": False,
                     "point_budget_exceeded": False,
+                    "not_run_reason": None,
                     "skipped_reason": None,
                 }
                 observed_by_key[key] = entry
             if row.get("point_budget_exceeded") is True:
                 entry["point_budget_exceeded"] = True
+            not_run_reason = _not_run_infrastructure_reason(row)
+            if not_run_reason and not entry["checked"]:
+                entry["not_run_reason"] = not_run_reason
 
     observed_indices = summarize_checked_replay_cross_check_indices(non_control)
     selected_program = []
@@ -392,11 +421,22 @@ def evaluate_replay_cross_check_summary(results, cross_check_plan=None):
 
     missing_cuts = []
     point_budget_skipped_cuts = []
+    deadline_skipped_cuts = []
     failed_cuts = []
     error_kind = None
     error = None
 
-    if replayed_cuts == 0 and checked_total == 0:
+    has_not_run_selected = bool(
+        isinstance(cross_check_plan, dict)
+        and selected_pairs
+        and any(
+            observed_by_key.get(pair) is not None
+            and observed_by_key[pair].get("not_run_reason")
+            for pair in selected_pairs
+        )
+    )
+
+    if replayed_cuts == 0 and checked_total == 0 and not has_not_run_selected:
         return {
             "applicable": False,
             "status": "not_applicable",
@@ -411,6 +451,7 @@ def evaluate_replay_cross_check_summary(results, cross_check_plan=None):
             "not_run_indices": observed_indices["not_run"],
             "missing_cuts": [],
             "point_budget_skipped_cuts": [],
+            "deadline_skipped_cuts": [],
             "failed_cuts": [],
             "error_kind": None,
             "error": None,
@@ -418,7 +459,7 @@ def evaluate_replay_cross_check_summary(results, cross_check_plan=None):
 
     if isinstance(cross_check_plan, dict):
         selected_count = len(selected_pairs)
-        if replayed_cuts > 0:
+        if replayed_cuts > 0 or has_not_run_selected:
             if selected_count == 0:
                 status = "disabled"
             else:
@@ -433,6 +474,14 @@ def evaluate_replay_cross_check_summary(results, cross_check_plan=None):
                                 "kind": kind,
                                 "index": idx,
                                 "reason": "point_budget_exceeded",
+                            }
+                        )
+                    elif obs is not None and obs["not_run_reason"]:
+                        deadline_skipped_cuts.append(
+                            {
+                                "kind": kind,
+                                "index": idx,
+                                "reason": obs["not_run_reason"],
                             }
                         )
                     else:
@@ -472,6 +521,33 @@ def evaluate_replay_cross_check_summary(results, cross_check_plan=None):
                         "trace-replay cross-check skipped due to exceeded point "
                         "budget for cut(s): {}".format(labels)
                     )
+                elif deadline_skipped_cuts:
+                    has_deadline = any(
+                        item.get("reason") == "sweep_deadline_exceeded"
+                        for item in deadline_skipped_cuts
+                    )
+                    labels = ", ".join(
+                        "{}:{}".format(item["kind"], item["index"])
+                        for item in deadline_skipped_cuts
+                    )
+                    if has_deadline:
+                        status = "sweep_deadline_exceeded"
+                        error_kind = "trace_replay_cross_check_sweep_deadline_exceeded"
+                        error = (
+                            "trace_replay_cross_check_sweep_deadline_exceeded: "
+                            "configured trace-replay cross-check did not run "
+                            "because the sweep deadline expired for cut(s): {}".format(
+                                labels
+                            )
+                        )
+                    else:
+                        status = "not_run_infrastructure_error"
+                        error_kind = "trace_replay_cross_check_not_run"
+                        error = (
+                            "trace_replay_cross_check_not_run: configured "
+                            "trace-replay cross-check did not run due to "
+                            "infrastructure error for cut(s): {}".format(labels)
+                        )
                 else:
                     status = "passed"
         else:
@@ -500,6 +576,7 @@ def evaluate_replay_cross_check_summary(results, cross_check_plan=None):
         "not_run_indices": observed_indices["not_run"],
         "missing_cuts": missing_cuts,
         "point_budget_skipped_cuts": point_budget_skipped_cuts,
+        "deadline_skipped_cuts": deadline_skipped_cuts,
         "failed_cuts": failed_cuts,
         "error_kind": error_kind,
         "error": error,
