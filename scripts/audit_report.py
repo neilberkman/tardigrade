@@ -31,6 +31,7 @@ from fault_classification import (
     result_has_issues,
     result_is_brick,
     result_is_infrastructure_error,
+    result_is_invalidated_finding,
     result_is_recovery,
     result_is_skipped,
     result_is_timeout,
@@ -3160,7 +3161,7 @@ def summarize_runtime_sweep(
             continue
         iskip = classify_instruction_skip_severity(r, expected_outcome=expected_outcome)
         if iskip is not None:
-            if iskip["severity"] == "security_bypass":
+            if iskip["severity"] == "security_bypass" and not result_is_invalidated_finding(r):
                 security_bypass_points += 1
             elif iskip["severity"] == "dos_crash":
                 dos_crash_points += 1

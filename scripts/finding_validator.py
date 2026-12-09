@@ -20,7 +20,9 @@ from fault_classification import (
     result_has_initial_timeout,
     result_has_issues,
     result_is_brick,
+    result_is_infrastructure_error,
     result_is_software_return_code_fault,
+    result_is_timeout,
 )
 from renode_runner import merge_robot_vars, run_single_point
 from result_checks import annotate_result_checks
@@ -112,8 +114,10 @@ def _model_status_from_result(
     result: Dict[str, Any],
     expected_outcome: str,
 ) -> str:
-    if not result:
+    if not result or result_is_infrastructure_error(result):
         return "infra_error"
+    if result_is_timeout(result):
+        return "timeout"
     if result.get("boot_outcome") == "skipped":
         return "unsupported"
     if result_is_brick(result) or result_has_issues(result, expected_outcome):
@@ -482,6 +486,16 @@ def _validate_instruction_skip(
                     model_name
                 )
             )
+        elif glitch_models[model_name] == "infra_error":
+            negative_evidence.append(
+                "{} replay returned an infrastructure error".format(model_name)
+            )
+        elif glitch_models[model_name] == "timeout":
+            negative_evidence.append(
+                "{} replay timed out before reaching a terminal boot outcome".format(
+                    model_name
+                )
+            )
         elif glitch_models[model_name] == "unsupported":
             negative_evidence.append(
                 "{} replay was unsupported for the target instruction".format(model_name)
@@ -524,6 +538,36 @@ def _validate_instruction_skip(
             ],
             reruns=reruns,
             skeptical_summary="Candidate only: the outcome did not survive the primary NOP skip model, but it did reproduce under a branch-inversion model.",
+            severity=(severity_info or {}).get("severity"),
+            severity_rationale=(severity_info or {}).get("severity_rationale"),
+        )
+
+    incomplete_models = [
+        model_name
+        for model_name in model_fault_types
+        if glitch_models.get(model_name) in {"infra_error", "timeout"}
+    ]
+    if incomplete_models:
+        reasons = ["replay_infrastructure_error"]
+        if any(glitch_models.get(m) == "timeout" for m in incomplete_models):
+            reasons.append("replay_timeout")
+        return _build_validation(
+            stage="validated",
+            disposition="replay_infrastructure_error",
+            fault_type=result.get("fault_type"),
+            expected_outcome=expected_outcome,
+            security_property=security_property,
+            glitch_models=glitch_models,
+            glitch_realism="plausible",
+            defense_in_depth="unknown",
+            counterfactuals=counterfactuals,
+            negative_evidence=negative_evidence,
+            reasons=reasons,
+            reruns=reruns,
+            skeptical_summary=(
+                "Validation incomplete: skip-model replay failed in infrastructure "
+                "or timed out ({}), so the finding was not dismissed and remains reportable."
+            ).format(", ".join(incomplete_models)),
             severity=(severity_info or {}).get("severity"),
             severity_rationale=(severity_info or {}).get("severity_rationale"),
         )
