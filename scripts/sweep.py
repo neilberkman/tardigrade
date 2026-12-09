@@ -1029,14 +1029,15 @@ def _auto_execute_batch_points(
         total_est_s = (len(fault_points) * point_cost_s) + (est_batches * update_sequence_overhead_s)
         _progress(
             "Execute mode with trace replay: ~{} batches, {} pts/batch "
-            "({}s budget, {:.0f}s total est, {} requested runtime plan entries).".format(
+            "({}s budget, {} total est, {} requested runtime plan entries).".format(
                 est_batches,
                 chosen,
                 int(batch_budget_s),
-                total_est_s,
+                format_duration_estimate(total_est_s),
                 len(fault_points),
             )
         )
+        _warn_if_long_sweep_estimate(total_est_s)
         return chosen
 
     # Full sweeps without trace replay are memory-heavy in long single Renode
@@ -1106,21 +1107,49 @@ def _auto_execute_batch_points(
         )
         print(
             "{}: ~{} batches, safe {} pts/batch "
-            "({}s budget, {:.0f}s total est, {} requested runtime plan entries, "
+            "({}s budget, {} total est, {} requested runtime plan entries, "
             "max fp={}).".format(
                 mode_label,
                 est_batches,
                 chosen,
                 int(batch_time_budget_s),
-                total_est_s,
+                format_duration_estimate(total_est_s),
                 len(fault_points),
                 max(fault_points) if fault_points else 0,
             ),
             file=sys.stderr,
         )
+        _warn_if_long_sweep_estimate(total_est_s)
         return chosen
 
     return max_batch_points
+
+
+def format_duration_estimate(seconds: float) -> str:
+    """Format an estimated sweep runtime in human-readable s / m / h / d units."""
+    total = max(0.0, float(seconds))
+    if total < 60.0:
+        return "{:.0f}s".format(total)
+    if total < 3600.0:
+        mins, secs = divmod(int(round(total)), 60)
+        return "{}m {}s".format(mins, secs) if secs else "{}m".format(mins)
+    if total < 86400.0:
+        total_mins = int(round(total / 60.0))
+        hours, mins = divmod(total_mins, 60)
+        return "{}h {}m".format(hours, mins) if mins else "{}h".format(hours)
+    days = total / 86400.0
+    hours = int(round(total / 3600.0))
+    return "{:.1f}d ({}h)".format(days, hours)
+
+
+def _warn_if_long_sweep_estimate(total_est_s: float) -> None:
+    if float(total_est_s) > 3600.0:
+        print(
+            "WARNING: Estimated sweep runtime ({}) exceeds 1 hour; consider "
+            "--workers N, --fault-start/--fault-end, --quick, or a heuristic "
+            "profile.".format(format_duration_estimate(total_est_s)),
+            file=sys.stderr,
+        )
 
 
 def _auto_execute_batch_points_by_type(

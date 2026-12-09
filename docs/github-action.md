@@ -7,9 +7,11 @@ Run a profile in CI with the reusable Action.
   uses: neilberkman/tardigrade@<reviewed-commit-sha>
   with:
     profile: path/to/your/profile.yaml
-    quick: false
     workers: 2
 ```
+
+By default, `quick` is `false`, so the Action runs the full configured sweep
+(pass `quick: true` for a three-point smoke test per enabled fault family).
 
 Outputs include `verdict` (PASS/FAIL), `security-status` (CLEAN/FINDINGS/
 INCONCLUSIVE), `assertion-status`, `issue-points`, `security-bypass-points`,

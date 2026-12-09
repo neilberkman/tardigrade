@@ -148,17 +148,19 @@ Because `naive_bare_copy` has `expect.should_find_issues: true`, tardigrade expe
 
 ### Full sweep
 
-Drop `--quick` to run the default heuristic sweep. Point count and runtime
-depend on the trace, enabled fault families, target, and worker count:
+`profiles/naive_bare_copy.yaml` runs in `state` mode, which has no write trace to classify with the heuristic (dropping `--quick` without bounds would test all 28,672 writes). To sweep a bounded range of writes in a couple of minutes across two workers:
 
 ```bash
 python3 scripts/audit_bootloader.py \
   --profile profiles/naive_bare_copy.yaml \
   --renode-test /path/to/renode-test \
-  --output /tmp/full_sweep.json
+  --fault-start 1 \
+  --fault-end 20 \
+  --workers 2 \
+  --output /tmp/bounded_sweep.json
 ```
 
-Add `--workers N` for parallelism across N Renode instances.
+This tests 20 power-loss points (about 1–2 minutes on 2 workers). Execute-mode profiles that record a write trace (such as `profiles/demo_mcuboot_offset_upgrade.yaml`) apply the heuristic sweep automatically when you drop `--quick`. Add `--workers N` to parallelize across N Renode instances.
 
 ## Understanding results
 

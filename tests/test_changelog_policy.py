@@ -374,3 +374,76 @@ def test_real_repo_cli_spec_extraction_and_ci_workflow_wiring() -> None:
     assert "BASE_SHA" in env
     assert "PR_LABELS_JSON" in env
     assert "PR_BODY" in env
+    assert "--check-integrity" in str(check_steps[0].get("run", ""))
+
+
+def test_changelog_paths_and_subcommands_integrity_real_repo() -> None:
+    """Item 268: every backticked repo path in CHANGELOG.md exists and every tardigrade subcommand appears."""
+    changelog_text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    missing_paths = check_changelog_cli.find_missing_changelog_paths(ROOT, changelog_text)
+    assert missing_paths == [], f"CHANGELOG.md references missing repo paths: {missing_paths}"
+
+    spec = check_changelog_cli.extract_cli_spec(ROOT)
+    undocumented = check_changelog_cli.find_undocumented_tardigrade_subcommands(spec, changelog_text)
+    assert undocumented == [], f"CHANGELOG.md omits tardigrade subcommands: {undocumented}"
+
+    for expected in (
+        "tardigrade merge-state-search",
+        "tardigrade bisect",
+        "tardigrade init",
+        "tardigrade demo",
+        "tardigrade corpus supersede",
+        "tardigrade perf record",
+        "--results-dir",
+        "--target-revision",
+    ):
+        assert expected in changelog_text, f"{expected!r} missing from CHANGELOG.md"
+    assert "profiles/mcuboot_head_nrf52_driver_faults.yaml" not in changelog_text
+
+
+def test_changelog_integrity_catches_missing_path_and_undocumented_subcommand(
+    tmp_path: Path,
+) -> None:
+    """Item 268: --check-integrity catches missing backticked paths and undocumented subcommands."""
+    repo = tmp_path / "repo_integrity"
+    base_sha = _init_sample_cli_repo(repo)
+    changelog = repo / "CHANGELOG.md"
+    changelog.write_text(
+        "# Changelog\n\n## [Unreleased]\n\n### Added\n\n"
+        "- Documented `tardigrade audit` and `profiles/does_not_exist.yaml`.\n",
+        encoding="utf-8",
+    )
+    _git(repo, "commit", "-am", "Reference missing profile path")
+
+    rc, res = _run_checker(repo, base_sha, extra_args=["--check-integrity"])
+    assert rc == 1
+    assert res["ok"] is False
+    assert res["status"] == "integrity_error"
+    assert any("profiles/does_not_exist.yaml" in p for p in res["missing_paths"])
+    assert res["undocumented_subcommands"] == []
+
+    # Fix path, omit subcommand -> fails on undocumented subcommand.
+    changelog.write_text(
+        "# Changelog\n\n## [Unreleased]\n\n### Added\n\n"
+        "- Updated `scripts/audit_bootloader.py` without naming the CLI subcommand.\n",
+        encoding="utf-8",
+    )
+    _git(repo, "commit", "-am", "Omit tardigrade subcommand")
+    rc2, res2 = _run_checker(repo, base_sha, extra_args=["--check-integrity"])
+    assert rc2 == 1
+    assert res2["status"] == "integrity_error"
+    assert res2["missing_paths"] == []
+    assert "tardigrade audit" in res2["undocumented_subcommands"]
+
+    # Document both validly -> passes.
+    changelog.write_text(
+        "# Changelog\n\n## [Unreleased]\n\n### Added\n\n"
+        "- Documented `tardigrade audit` and `scripts/audit_bootloader.py`.\n",
+        encoding="utf-8",
+    )
+    _git(repo, "commit", "-am", "Document path and subcommand")
+    rc3, res3 = _run_checker(repo, base_sha, extra_args=["--check-integrity"])
+    assert rc3 == 0
+    assert res3["ok"] is True
+    assert res3["missing_paths"] == []
+    assert res3["undocumented_subcommands"] == []
