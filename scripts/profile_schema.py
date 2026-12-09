@@ -516,7 +516,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("max_heuristic_points", "int (> 0) | `null`", "`2000`", "`sweep_strategy: heuristic`", "Maximum points selected by heuristic strategy (`null` disables the cap)."),
             _f("max_distinct_states", "int (> 0)", "none", "`sweep_strategy: distinct_states`", "Maximum distinct first-cut states selected by `distinct_states` strategy."),
             _f("quick_use_heuristic", "bool", "`false`", "always", "Use heuristic selection when `--quick` is requested."),
-            _f("reset_mode", "string", "`warm`", "always", "Reset type between fault and recovery (`warm` or `cold`)."),
+            _f("reset_mode", "string", "`warm`", "always", "Reset mode between fault and recovery (`warm` or `cold`). Both run `machine Reset` and clear `volatile_regions` without recreating peripherals; `cold` also saves and restores NVM around the reset."),
             _f("i2c_fault_config", "mapping", "none", "I2C fault type in fault types", "I2C proxy fault peripheral, address, fault types, transaction index, and seed."),
             _f("durability_model", "string", "`direct`", "`writeback` requires `evaluation_mode: execute`", "Persistence model: `direct` (write-through) or `writeback` (buffered)."),
             _f("writeback", "mapping", "defaults", "`durability_model: writeback`", "Writeback buffer capacity, domains, explicit flush barriers, and erase-flush behavior."),
