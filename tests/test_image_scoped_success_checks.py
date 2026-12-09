@@ -421,7 +421,7 @@ def test_two_workers_reload_detached_per_image_profile_from_target_root(
             return self.value
 
     class ImmediatePool:
-        def __init__(self, max_workers):
+        def __init__(self, max_workers, **_pool_options):
             assert max_workers == 2
 
         def __enter__(self):

@@ -691,7 +691,7 @@ def test_run_runtime_sweep_closes_ordinary_session_before_parallel_workers(tmp_p
             return self._result
 
     class FakePool:
-        def __init__(self, max_workers):
+        def __init__(self, max_workers, **_pool_options):
             events.append(("pool_open", max_workers))
 
         def __enter__(self):
