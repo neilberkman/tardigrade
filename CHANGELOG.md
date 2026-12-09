@@ -496,6 +496,29 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Profile schema single source of truth, generated key reference, and docs YAML verification:**
+  - Added `scripts/profile_schema.py` holding canonical key, type, default,
+    condition, alias, and raw-reader metadata for every profile section;
+    derived `scripts/profile_loader.py` strict key tables (dropping the
+    internal `rc_injection_config_explicit` flag and accepting `license` /
+    `license_spdx` at top level, `bootloader`, and `target_source`, plus
+    `target_source.build_command`) and `scripts/export_repro.py` license
+    lookup paths from it, and named the accepted license keys in
+    `docs/installed-command.md`.
+  - Added `scripts/generate_profile_reference.py` (`--write` / `--check`) to
+    generate and verify the complete profile key reference appendix in
+    `docs/writing-profiles.md`, fixed documented-but-refused dotted keys
+    (`read_fault_config.target_regions`, `bootloader_region`,
+    `writeback.barriers`), and added `tests/test_profile_schema_and_docs_lint.py`
+    to verify reference freshness, key-table coverage, exporter license-key
+    loading, and backticked dotted profile keys across `docs/*.md`.
+  - Fixed broken and incomplete YAML examples across `docs/writing-profiles.md`,
+    `docs/performance-tuning.md`, and `docs/rustboot-target.md`, documented
+    per-component `multi_component.components[].flash_backend` and inheritance,
+    annotated deliberate partial/non-profile YAML snippets with explicit
+    `docs-test:` markers, and added `tests/test_docs_yaml_examples.py` to load
+    every profile YAML block across `docs/*.md` under both `strict=True` and
+    `validate_runtime=True`.
 - **Profile scalar typing, defaults, and conditional-block validation:**
   - Routed scalar profile keys through typed parsers (`_parse_int`, `_parse_seed`,
     `_parse_probability`, `_parse_positive_duration_str`, `_parse_non_empty_str`)

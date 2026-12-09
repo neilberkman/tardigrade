@@ -67,6 +67,7 @@ Another fault-injection or formal verification tool can consume the same
 `benchmark/*/entry.yaml` manifests to produce directly comparable results. Every
 manifest uses `schema_version: 1` and validates against the following schema:
 
+<!-- docs-test: skip=true reason="powerloss-benchmark entry.yaml manifest schema, not a profile" -->
 ```yaml
 schema_version: 1
 id: mcuboot-pr3011-move

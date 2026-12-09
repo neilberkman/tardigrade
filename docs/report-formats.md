@@ -74,6 +74,7 @@ When firmware debug line tables cover a reported code address or symbol, the loc
 
 On the Tardigrade action step, enable the optional boolean inputs and give the step an ID. This example assumes the repository contains the action. For a consumer repository, retain its existing Tardigrade `uses` reference.
 
+<!-- docs-test: skip=true reason="GitHub Actions SARIF upload workflow snippet, not a profile" -->
 ```yaml
 permissions:
   contents: read

@@ -62,6 +62,7 @@ Observable counters:
 
 Add an `i2c_fault_config` block inside `fault_sweep`:
 
+<!-- docs-test: context=i2c_platform -->
 ```yaml
 fault_sweep:
   fault_types: [i2c_nack, i2c_timeout]
