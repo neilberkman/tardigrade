@@ -77,6 +77,9 @@ class FaultPlan:
     zero_point_fault_kinds: Tuple[str, ...] = ()
     torn_word_modes: Optional[List[Optional[str]]] = None
     trace_replay_cross_check_plan: Optional[Dict[str, Any]] = None
+    pre_sample_strategy: Optional[str] = None
+    pre_sample_write_points: Optional[Tuple[int, ...]] = None
+    pre_sample_erase_points: Optional[Tuple[int, ...]] = None
 
 
 @dataclasses.dataclass
@@ -797,6 +800,9 @@ def build_fault_plan(
     fault_end: Optional[int] = None,
     max_cuts: Optional[int] = None,
     repo_root: Optional[Path] = None,
+    *,
+    point_ids_only: bool = False,
+    reuse_plan: Optional[FaultPlan] = None,
 ) -> FaultPlan:
     """Build the full combinatorial fault plan from profile + calibration.
 
@@ -971,223 +977,253 @@ def build_fault_plan(
     )
 
     if distinct_states_requested:
-        from first_cut_states import analyze_profile_first_cut_states
-        from profile_loader import _validate_distinct_states_strategy
-
-        _validate_distinct_states_strategy(
-            profile.fault_sweep,
-            profile.platform,
-            calibration.backend_name or profile.flash_backend,
-            profile.extra_peripherals,
-            nvm_controller=profile.nvm_controller,
-            otp_peripheral=profile.otp_peripheral,
-            profile_path=profile.profile_path,
+        can_reuse_distinct = (
+            point_ids_only
+            and reuse_plan is not None
+            and reuse_plan.pre_sample_strategy == "distinct_states"
+            and reuse_plan.pre_sample_write_points is not None
+            and fault_start is None
+            and fault_end is None
+            and fault_step == 1
         )
-        is_mram_for_erases = bool(
-            profile.flash_backend and "mram" in profile.flash_backend.lower()
-        )
-        allow_erase_candidates = include_erase_fault_points or not is_mram_for_erases
-        p2_cfg = profile.fault_sweep.phase2_fault
-        p2_ss_enabled = bool(p2_cfg.enabled and p2_cfg.state_search.enabled)
-        if p2_cfg.enabled and (p2_cfg.pairs or p2_cfg.chains or p2_ss_enabled):
-            if p2_cfg.chains:
-                cand_writes = any(
-                    chain[0][1] == "power_loss" for chain in p2_cfg.chains if chain
-                )
-                cand_erases = any(
-                    chain[0][1] == "interrupted_erase"
-                    for chain in p2_cfg.chains
-                    if chain
-                )
-            else:
-                cand_writes = "power_loss" in p2_cfg.first_fault_types
-                cand_erases = (
-                    "interrupted_erase" in p2_cfg.first_fault_types
-                    and include_erase_fault_points
-                )
+        if can_reuse_distinct:
+            fault_points = list(reuse_plan.pre_sample_write_points or ())
+            distinct_selected_erase_fps = (
+                list(reuse_plan.pre_sample_erase_points)
+                if reuse_plan.pre_sample_erase_points is not None
+                else []
+            )
+            allowed_writes = None
+            allowed_erases = None
         else:
-            cand_writes = bool(include_power_loss or include_swap_progress)
-            cand_erases = bool(
-                include_erases and total_erases > 0 and allow_erase_candidates
-            )
+            from first_cut_states import analyze_profile_first_cut_states
+            from profile_loader import _validate_distinct_states_strategy
 
-        allowed_writes = None
-        allowed_erases = None
-        if fault_start is not None or fault_end is not None or fault_step != 1:
-            allowed_writes = set(
-                _slice_explicit_points(
-                    list(range(max(0, max_writes))),
-                    fault_step=fault_step,
-                    fault_start=fault_start,
-                    fault_end=fault_end,
+            _validate_distinct_states_strategy(
+                profile.fault_sweep,
+                profile.platform,
+                calibration.backend_name or profile.flash_backend,
+                profile.extra_peripherals,
+                nvm_controller=profile.nvm_controller,
+                otp_peripheral=profile.otp_peripheral,
+                profile_path=profile.profile_path,
+            )
+            is_mram_for_erases = bool(
+                profile.flash_backend and "mram" in profile.flash_backend.lower()
+            )
+            allow_erase_candidates = include_erase_fault_points or not is_mram_for_erases
+            p2_cfg = profile.fault_sweep.phase2_fault
+            p2_ss_enabled = bool(p2_cfg.enabled and p2_cfg.state_search.enabled)
+            if p2_cfg.enabled and (p2_cfg.pairs or p2_cfg.chains or p2_ss_enabled):
+                if p2_cfg.chains:
+                    cand_writes = any(
+                        chain[0][1] == "power_loss" for chain in p2_cfg.chains if chain
+                    )
+                    cand_erases = any(
+                        chain[0][1] == "interrupted_erase"
+                        for chain in p2_cfg.chains
+                        if chain
+                    )
+                else:
+                    cand_writes = "power_loss" in p2_cfg.first_fault_types
+                    cand_erases = (
+                        "interrupted_erase" in p2_cfg.first_fault_types
+                        and include_erase_fault_points
+                    )
+            else:
+                cand_writes = bool(include_power_loss or include_swap_progress)
+                cand_erases = bool(
+                    include_erases and total_erases > 0 and allow_erase_candidates
                 )
-            )
-            allowed_erases = set(
-                _slice_explicit_points(
-                    list(range(max(0, total_erases))),
-                    fault_step=fault_step,
-                    fault_start=fault_start,
-                    fault_end=fault_end,
-                )
-            )
-        elif p2_ss_enabled and p2_cfg.state_search.first_cut_mode == "ranges":
-            range_indices = {
-                idx
-                for r_start, r_end in p2_cfg.state_search.first_cut_ranges
-                for idx in range(int(r_start), int(r_end) + 1)
-            }
-            allowed_writes = set(range_indices)
-            allowed_erases = set(range_indices)
-        elif p2_cfg.enabled and p2_cfg.chains:
-            allowed_writes = {
-                int(chain[0][0])
-                for chain in p2_cfg.chains
-                if chain and chain[0][1] == "power_loss"
-            }
-            allowed_erases = {
-                int(chain[0][0])
-                for chain in p2_cfg.chains
-                if chain and chain[0][1] == "interrupted_erase"
-            }
-        elif p2_cfg.enabled and p2_cfg.pairs:
-            configured_first_cuts = {
-                int(first_cut) for first_cut, _second_cut in p2_cfg.pairs
-            }
-            allowed_writes = (
-                configured_first_cuts
-                if "power_loss" in p2_cfg.first_fault_types
-                else set()
-            )
-            allowed_erases = (
-                configured_first_cuts
-                if "interrupted_erase" in p2_cfg.first_fault_types
-                else set()
-            )
 
-        planned_distinct_modes = planned_modes_for_candidates(
-            allowed_writes,
-            allowed_erases,
-            include_candidate_writes=cand_writes,
-            include_candidate_erases=cand_erases,
-        )
-        first_cut_states_summary = analyze_profile_first_cut_states(
-            profile,
-            trace_file=trace_file,
-            erase_trace_file=erase_trace_file,
-            program_trace_file=program_trace_file,
-            tracking_base_file=tracking_base_file,
-            total_writes=max_writes,
-            total_erases=total_erases,
-            include_writes=cand_writes,
-            include_erases=cand_erases,
-            backend_name=calibration.backend_name or profile.flash_backend,
-            allowed_write_indices=allowed_writes,
-            allowed_erase_indices=allowed_erases,
-            torn_word_modes=planned_distinct_modes,
-            torn_word_overrides=mode_overrides,
-            repo_root=repo_root,
-        )
-        fault_points = [
-            int(rep["operation_index"])
-            for rep in first_cut_states_summary["selected_representatives"]
-            if rep["operation"] == "write"
-        ]
-        distinct_selected_erase_fps = [
-            int(rep["operation_index"])
-            for rep in first_cut_states_summary["selected_representatives"]
-            if rep["operation"] == "erase"
-        ]
-        distinct_selected_state_ids = {
-            str(rep["state_identity"])
-            for rep in first_cut_states_summary["selected_representatives"]
-        }
-        print(
-            "Distinct states: {} planned from {} distinct states across {} candidate first cuts ({} duplicate cuts, {} capped).".format(
-                first_cut_states_summary["selected_states"],
-                first_cut_states_summary["distinct_states"],
-                first_cut_states_summary["candidate_cuts"],
-                first_cut_states_summary["duplicate_cuts"],
-                first_cut_states_summary["capped_states"],
-            ),
-            file=sys.stderr,
-        )
-    elif use_heuristic:
-        from write_trace_heuristic import (
-            classify_trace,
-            load_trace,
-            summarize_classification,
-        )
-
-        trace = load_trace(trace_file)
-        flash_base = flash_base_for_profile(profile)
-        trace_address_map = getattr(profile.memory, "trace_address_map", None) or []
-        if trace_address_map:
-            trace = [
-                (
-                    write_index,
-                    _trace_absolute_address(
-                        flash_offset, flash_base, trace_address_map
-                    ),
+            allowed_writes = None
+            allowed_erases = None
+            if fault_start is not None or fault_end is not None or fault_step != 1:
+                allowed_writes = set(
+                    _slice_explicit_points(
+                        list(range(max(0, max_writes))),
+                        fault_step=fault_step,
+                        fault_start=fault_start,
+                        fault_end=fault_end,
+                    )
                 )
-                for write_index, flash_offset in trace
+                allowed_erases = set(
+                    _slice_explicit_points(
+                        list(range(max(0, total_erases))),
+                        fault_step=fault_step,
+                        fault_start=fault_start,
+                        fault_end=fault_end,
+                    )
+                )
+            elif p2_ss_enabled and p2_cfg.state_search.first_cut_mode == "ranges":
+                range_indices = {
+                    idx
+                    for r_start, r_end in p2_cfg.state_search.first_cut_ranges
+                    for idx in range(int(r_start), int(r_end) + 1)
+                }
+                allowed_writes = set(range_indices)
+                allowed_erases = set(range_indices)
+            elif p2_cfg.enabled and p2_cfg.chains:
+                allowed_writes = {
+                    int(chain[0][0])
+                    for chain in p2_cfg.chains
+                    if chain and chain[0][1] == "power_loss"
+                }
+                allowed_erases = {
+                    int(chain[0][0])
+                    for chain in p2_cfg.chains
+                    if chain and chain[0][1] == "interrupted_erase"
+                }
+            elif p2_cfg.enabled and p2_cfg.pairs:
+                configured_first_cuts = {
+                    int(first_cut) for first_cut, _second_cut in p2_cfg.pairs
+                }
+                allowed_writes = (
+                    configured_first_cuts
+                    if "power_loss" in p2_cfg.first_fault_types
+                    else set()
+                )
+                allowed_erases = (
+                    configured_first_cuts
+                    if "interrupted_erase" in p2_cfg.first_fault_types
+                    else set()
+                )
+
+            planned_distinct_modes = planned_modes_for_candidates(
+                allowed_writes,
+                allowed_erases,
+                include_candidate_writes=cand_writes,
+                include_candidate_erases=cand_erases,
+            )
+            first_cut_states_summary = analyze_profile_first_cut_states(
+                profile,
+                trace_file=trace_file,
+                erase_trace_file=erase_trace_file,
+                program_trace_file=program_trace_file,
+                tracking_base_file=tracking_base_file,
+                total_writes=max_writes,
+                total_erases=total_erases,
+                include_writes=cand_writes,
+                include_erases=cand_erases,
+                backend_name=calibration.backend_name or profile.flash_backend,
+                allowed_write_indices=allowed_writes,
+                allowed_erase_indices=allowed_erases,
+                torn_word_modes=planned_distinct_modes,
+                torn_word_overrides=mode_overrides,
+                repo_root=repo_root,
+            )
+            fault_points = [
+                int(rep["operation_index"])
+                for rep in first_cut_states_summary["selected_representatives"]
+                if rep["operation"] == "write"
             ]
-        slot_ranges_for_heuristic: Dict[str, Tuple[int, int]] = {}
-        for sname, sinfo in profile.memory.slots.items():
-            slot_ranges_for_heuristic[sname] = (sinfo.base, sinfo.base + sinfo.size)
-        bl_region_for_heuristic = None
-        if profile.bootloader_region is not None:
-            bl = profile.bootloader_region
-            bl_region_for_heuristic = (bl.base, bl.base + bl.size)
+            distinct_selected_erase_fps = [
+                int(rep["operation_index"])
+                for rep in first_cut_states_summary["selected_representatives"]
+                if rep["operation"] == "erase"
+            ]
+            distinct_selected_state_ids = {
+                str(rep["state_identity"])
+                for rep in first_cut_states_summary["selected_representatives"]
+            }
+            if not point_ids_only:
+                print(
+                    "Distinct states: {} planned from {} distinct states across {} candidate first cuts ({} duplicate cuts, {} capped).".format(
+                        first_cut_states_summary["selected_states"],
+                        first_cut_states_summary["distinct_states"],
+                        first_cut_states_summary["candidate_cuts"],
+                        first_cut_states_summary["duplicate_cuts"],
+                        first_cut_states_summary["capped_states"],
+                    ),
+                    file=sys.stderr,
+                )
+    elif use_heuristic:
+        can_reuse_heuristic = (
+            point_ids_only
+            and reuse_plan is not None
+            and reuse_plan.pre_sample_strategy == "heuristic"
+            and reuse_plan.pre_sample_write_points is not None
+        )
+        if can_reuse_heuristic:
+            fault_points = list(reuse_plan.pre_sample_write_points or ())
+        else:
+            from write_trace_heuristic import (
+                classify_trace,
+                load_trace,
+                summarize_classification,
+            )
 
-        heuristic_kwargs: Dict[str, Any] = {}
-        if profile.fault_sweep.heuristic_config is not None:
-            hc = profile.fault_sweep.heuristic_config
-            heuristic_kwargs["tier2_step"] = hc.tier2_step
-            heuristic_kwargs["tier3_step"] = hc.tier3_step
-            heuristic_kwargs["discontinuity_window"] = hc.discontinuity_window
-            heuristic_kwargs["preserve_critical_tiers"] = hc.preserve_critical_tiers
-            if hc.critical_regions:
-                heuristic_kwargs["critical_regions"] = hc.critical_regions
-            if hc.target_points is not None:
-                heuristic_kwargs["target_points"] = hc.target_points
-            if hc.shard_count > 1:
-                heuristic_kwargs["shard_count"] = hc.shard_count
-                heuristic_kwargs["shard_index"] = hc.shard_index
-            if hc.random_tail_budget > 0:
-                heuristic_kwargs["random_tail_budget"] = hc.random_tail_budget
-        if "target_points" not in heuristic_kwargs:
-            max_heuristic_points = getattr(profile.fault_sweep, "max_heuristic_points", 2000)
-            if max_heuristic_points is not None:
-                heuristic_kwargs["target_points"] = int(max_heuristic_points)
-        classification = classify_trace(
-            trace=trace,
-            slot_ranges=slot_ranges_for_heuristic,
-            flash_base=flash_base,
-            page_size=getattr(profile.memory, "page_size", 4096),
-            bootloader_region=bl_region_for_heuristic,
-            return_details=True,
-            **heuristic_kwargs,
-        )
-        fault_points = classification["fault_points"]
-        heuristic_summary = summarize_classification(
-            trace=trace,
-            fault_points=fault_points,
-            slot_ranges=slot_ranges_for_heuristic,
-            flash_base=flash_base,
-            bootloader_region=bl_region_for_heuristic,
-            critical_regions=heuristic_kwargs.get("critical_regions"),
-            tier_details=classification,
-        )
-        print(
-            "Heuristic: {} fault points from {} writes (reduction {:.1f}x). "
-            "Trailer writes: {}.".format(
-                heuristic_summary["selected_fault_points"],
-                heuristic_summary["total_writes"],
-                1.0 / max(heuristic_summary["reduction_ratio"], 0.001),
-                heuristic_summary["trailer_writes"],
-            ),
-            file=sys.stderr,
-        )
+            trace = load_trace(trace_file)
+            flash_base = flash_base_for_profile(profile)
+            trace_address_map = getattr(profile.memory, "trace_address_map", None) or []
+            if trace_address_map:
+                trace = [
+                    (
+                        write_index,
+                        _trace_absolute_address(
+                            flash_offset, flash_base, trace_address_map
+                        ),
+                    )
+                    for write_index, flash_offset in trace
+                ]
+            slot_ranges_for_heuristic: Dict[str, Tuple[int, int]] = {}
+            for sname, sinfo in profile.memory.slots.items():
+                slot_ranges_for_heuristic[sname] = (sinfo.base, sinfo.base + sinfo.size)
+            bl_region_for_heuristic = None
+            if profile.bootloader_region is not None:
+                bl = profile.bootloader_region
+                bl_region_for_heuristic = (bl.base, bl.base + bl.size)
+
+            heuristic_kwargs: Dict[str, Any] = {}
+            if profile.fault_sweep.heuristic_config is not None:
+                hc = profile.fault_sweep.heuristic_config
+                heuristic_kwargs["tier2_step"] = hc.tier2_step
+                heuristic_kwargs["tier3_step"] = hc.tier3_step
+                heuristic_kwargs["discontinuity_window"] = hc.discontinuity_window
+                heuristic_kwargs["preserve_critical_tiers"] = hc.preserve_critical_tiers
+                if hc.critical_regions:
+                    heuristic_kwargs["critical_regions"] = hc.critical_regions
+                if hc.target_points is not None:
+                    heuristic_kwargs["target_points"] = hc.target_points
+                if hc.shard_count > 1:
+                    heuristic_kwargs["shard_count"] = hc.shard_count
+                    heuristic_kwargs["shard_index"] = hc.shard_index
+                if hc.random_tail_budget > 0:
+                    heuristic_kwargs["random_tail_budget"] = hc.random_tail_budget
+            if "target_points" not in heuristic_kwargs:
+                max_heuristic_points = getattr(profile.fault_sweep, "max_heuristic_points", 2000)
+                if max_heuristic_points is not None:
+                    heuristic_kwargs["target_points"] = int(max_heuristic_points)
+            classification = classify_trace(
+                trace=trace,
+                slot_ranges=slot_ranges_for_heuristic,
+                flash_base=flash_base,
+                page_size=getattr(profile.memory, "page_size", 4096),
+                bootloader_region=bl_region_for_heuristic,
+                return_details=True,
+                **heuristic_kwargs,
+            )
+            fault_points = classification["fault_points"]
+            heuristic_summary = summarize_classification(
+                trace=trace,
+                fault_points=fault_points,
+                slot_ranges=slot_ranges_for_heuristic,
+                flash_base=flash_base,
+                bootloader_region=bl_region_for_heuristic,
+                critical_regions=heuristic_kwargs.get("critical_regions"),
+                tier_details=classification,
+            )
+            if not point_ids_only:
+                print(
+                    "Heuristic: {} fault points from {} writes (reduction {:.1f}x). "
+                    "Trailer writes: {}.".format(
+                        heuristic_summary["selected_fault_points"],
+                        heuristic_summary["total_writes"],
+                        1.0 / max(heuristic_summary["reduction_ratio"], 0.001),
+                        heuristic_summary["trailer_writes"],
+                    ),
+                    file=sys.stderr,
+                )
     else:
         if max_writes > 0:
             step = max(1, fault_step)
@@ -1215,6 +1251,22 @@ def build_fault_plan(
             )
         else:
             fault_points = []
+
+    pre_sample_strategy: Optional[str] = None
+    pre_sample_write_points: Optional[Tuple[int, ...]] = None
+    pre_sample_erase_points: Optional[Tuple[int, ...]] = None
+    if fault_start is None and fault_end is None and fault_step == 1:
+        if distinct_states_requested:
+            pre_sample_strategy = "distinct_states"
+            pre_sample_write_points = tuple(int(p) for p in fault_points)
+            pre_sample_erase_points = (
+                tuple(int(p) for p in distinct_selected_erase_fps)
+                if distinct_selected_erase_fps is not None
+                else None
+            )
+        elif use_heuristic:
+            pre_sample_strategy = "heuristic"
+            pre_sample_write_points = tuple(int(p) for p in fault_points)
 
     if quick and not quick_use_heuristic:
         fault_points = quick_subset_with_pins(fault_points, "program")
@@ -2166,14 +2218,15 @@ def build_fault_plan(
             parts.append("{} hook-fault".format(hook_count))
         if confirm_count:
             parts.append("{} confirm-cycle".format(confirm_count))
-        print(
-            "Running {} requested runtime fault points ({}) for '{}'...".format(
-                len(fault_points),
-                " + ".join(parts),
-                profile.name,
-            ),
-            file=sys.stderr,
-        )
+        if not point_ids_only:
+            print(
+                "Running {} requested runtime fault points ({}) for '{}'...".format(
+                    len(fault_points),
+                    " + ".join(parts),
+                    profile.name,
+                ),
+                file=sys.stderr,
+            )
     else:
         if max_cuts is not None:
             sampled = sample_operation_cuts(
@@ -2182,11 +2235,22 @@ def build_fault_plan(
                 pinned_cuts=pinned_operation_cuts,
             )
             fault_points = [point for point, _fault_type in sampled]
-        print(
-            "Running {} requested runtime fault points for '{}'...".format(
-                len(fault_points), profile.name
-            ),
-            file=sys.stderr,
+        if not point_ids_only:
+            print(
+                "Running {} requested runtime fault points for '{}'...".format(
+                    len(fault_points), profile.name
+                ),
+                file=sys.stderr,
+            )
+
+    if point_ids_only:
+        return FaultPlan(
+            fault_points=fault_points,
+            fault_types_list=fault_types_list,
+            heuristic_summary=None,
+            pre_sample_strategy=pre_sample_strategy,
+            pre_sample_write_points=pre_sample_write_points,
+            pre_sample_erase_points=pre_sample_erase_points,
         )
 
     effective_ft_list = (
@@ -2398,4 +2462,7 @@ def build_fault_plan(
         zero_point_fault_kinds=tuple(zero_kinds),
         torn_word_modes=torn_word_modes,
         trace_replay_cross_check_plan=trace_replay_cross_check_plan,
+        pre_sample_strategy=pre_sample_strategy,
+        pre_sample_write_points=pre_sample_write_points,
+        pre_sample_erase_points=pre_sample_erase_points,
     )

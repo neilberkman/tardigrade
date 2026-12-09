@@ -4640,6 +4640,8 @@ def _main_single() -> int:
                 fault_end=None,
                 max_cuts=None,
                 repo_root=repo_root,
+                point_ids_only=True,
+                reuse_plan=plan,
             )
             unbounded_point_ids = _fault_plan_exact_point_ids(unbounded_plan)
         requested_point_ids = _fault_plan_exact_point_ids(plan)
