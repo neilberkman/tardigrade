@@ -258,7 +258,7 @@ def test_multi_worker_sweep_keep_run_artifacts_leaves_zero_transient_dirs(tmp_pa
             return self._value
 
     class InlineExecutor:
-        def __init__(self, max_workers):
+        def __init__(self, max_workers, **_pool_options):
             self.max_workers = max_workers
 
         def __enter__(self):
@@ -309,7 +309,7 @@ def test_multi_worker_sweep_keep_run_artifacts_preserves_chunks_for_invariant_on
             return self._value
 
     class InlineExecutor:
-        def __init__(self, max_workers):
+        def __init__(self, max_workers, **_pool_options):
             self.max_workers = max_workers
 
         def __enter__(self):

@@ -1359,6 +1359,18 @@ def _run_mcuboot_state_evaluator_points(
     return results
 
 
+def _inherit_environment(environment: Dict[str, str]) -> None:
+    """Pool initializer: run each worker with the caller's current environment.
+
+    With the forkserver start method (the Linux default from Python 3.14),
+    workers are forked from a server started by an earlier pool; updating
+    ``os.environ`` ensures workers inherit changes such as cgroup paths,
+    process-group registries, or budget settings added after server startup.
+    """
+    os.environ.clear()
+    os.environ.update(environment)
+
+
 def _run_batch_worker(
     repo_root_str: str,
     renode_test: str,
@@ -1725,7 +1737,11 @@ def run_partial_staging_sweep(
         chunks_dicts = [[tp.as_dict for tp in chunk] for chunk in chunks]
 
         all_result_dicts: List[Dict[str, Any]] = []
-        with ProcessPoolExecutor(max_workers=len(chunks)) as pool:
+        with ProcessPoolExecutor(
+            max_workers=len(chunks),
+            initializer=_inherit_environment,
+            initargs=(dict(os.environ),),
+        ) as pool:
             futures = {}
             for wid, chunk_dicts in enumerate(chunks_dicts):
                 f = pool.submit(
@@ -2660,7 +2676,11 @@ def _run_runtime_sweep_body(
 
         batch_results: List[Dict[str, Any]] = []
         pool_oom_before = read_cgroup_oom_kill_count()
-        with ProcessPoolExecutor(max_workers=len(chunks)) as pool:
+        with ProcessPoolExecutor(
+            max_workers=len(chunks),
+            initializer=_inherit_environment,
+            initargs=(dict(os.environ),),
+        ) as pool:
             futures = {}
             for wid, chunk in enumerate(chunks):
                 f = pool.submit(
