@@ -1185,6 +1185,41 @@ def _completed_replay_keys(
     return resolved_keys
 
 
+def _is_group_size_only_resolution(
+    resolutions: Sequence[Any],
+    committed_keys: Sequence[Mapping[str, Any]],
+    observed_keys: Optional[Sequence[Mapping[str, Any]]],
+) -> bool:
+    """Return True when every approximate cut differs only in ``group_size``."""
+    if not resolutions or not committed_keys or not observed_keys:
+        return False
+    if len(committed_keys) != len(observed_keys) or len(resolutions) != len(committed_keys):
+        return False
+    saw_approximate = False
+    for resolution, recorded, observed in zip(resolutions, committed_keys, observed_keys):
+        if not isinstance(resolution, Mapping):
+            return False
+        status = resolution.get("status")
+        if status == "exact":
+            pass
+        elif status == "approximate":
+            diffs = {str(item) for item in (resolution.get("differences") or ())}
+            if diffs != {"group_size"}:
+                return False
+            saw_approximate = True
+        else:
+            return False
+        if cut_identity(recorded) != cut_identity(observed):
+            return False
+        if (
+            "call_chain_occurrence_hint" in recorded
+            and recorded.get("call_chain_occurrence_hint")
+            != observed.get("call_chain_occurrence_hint")
+        ):
+            return False
+    return saw_approximate
+
+
 def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                   replay_records: Sequence[Mapping[str, Any]], *, expected_outcome: str = "success",
                   retain_not_found_runs: int = 3, max_entries: int = 1000,
@@ -1266,6 +1301,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             continue
         outcome = result_outcome(row, expected_outcome)
         signature = result_signature(row, expected_outcome)
+        observed_resolved_keys = resolved_keys
         all_exact = bool(resolutions) and all(
             isinstance(resolution, Mapping)
             and resolution.get("status") == "exact"
@@ -1294,23 +1330,45 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             and target_id == entry_id_value
         )
         if retained_original_keys:
-            # An approximate replay describes a substitute operation, not the
-            # committed chain. Keep the resolution as diagnostic evidence but
-            # do not let the substitute poison the original chain's outcome,
-            # signature, or pass/failure history.
+            # Grade the approximate replay against committed history so
+            # regression/different-failure policies still fire, while keeping
+            # the original entry's keys and committed history unpoisoned.
+            # When every approximate cut differs only in group_size, refresh
+            # group_size_hint on non-replay-only updates so later runs can
+            # resolve exact again.
             entry = copy.deepcopy(committed_entry)
             entry["last_resolution"] = resolutions
             if committed_is_protected:
                 entry[_SIZE_PROTECTED] = True
+            if (
+                not exact_replay_keys_only
+                and _is_group_size_only_resolution(
+                    resolutions,
+                    entry.get("keys") or (),
+                    observed_resolved_keys,
+                )
+            ):
+                refreshed_keys = copy.deepcopy(entry["keys"])
+                for recorded_key, observed_key in zip(
+                    refreshed_keys, observed_resolved_keys or ()
+                ):
+                    if "group_size_hint" in observed_key:
+                        recorded_key["group_size_hint"] = copy.deepcopy(
+                            observed_key["group_size_hint"]
+                        )
+                entry["keys"] = refreshed_keys
             retained_replay_row_ids.add(id(row))
             completed_updates.setdefault(target_id, []).append(entry)
-            classification = "approximate_replay"
+            classification = replay_classification(
+                committed_entry, outcome, signature
+            )
             classifications[classification] = classifications.get(
                 classification, 0
             ) + 1
             details.append({
                 "entry_id": entry_id_value,
                 "classification": classification,
+                "approximate": True,
                 "previous_outcome": record.get("previous_outcome"),
                 "current_outcome": outcome,
                 "resolutions": resolutions,
@@ -2303,7 +2361,14 @@ def _corpus_history_guard(
             isinstance(item, Mapping) and item.get("status") == "exact"
             for item in resolutions
         )
-        if all_exact:
+        group_size_only = (
+            not all_exact
+            and not exact_replay_keys_only
+            and _is_group_size_only_resolution(
+                resolutions, old_entry.get("keys") or (), resolved_keys
+            )
+        )
+        if all_exact or group_size_only:
             exact_key_updates[old_id] = resolved_keys
         if exact_replay_keys_only and not all_exact:
             continue
