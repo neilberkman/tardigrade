@@ -783,6 +783,19 @@ def _deep_merge_profile_data(base: Any, override: Any) -> Any:
     return override
 
 
+def _format_resolved_base_path(
+    base_path: Path,
+    repo_root: Optional[Path] = None,
+) -> str:
+    resolved = base_path.resolve()
+    if repo_root is not None:
+        try:
+            return resolved.relative_to(Path(repo_root).resolve()).as_posix()
+        except ValueError:
+            pass
+    return str(resolved)
+
+
 def _resolve_base_profile(
     data: Dict[str, Any],
     profile_path: Path,
@@ -790,16 +803,22 @@ def _resolve_base_profile(
     *,
     _strict_root: Optional[Path] = None,
     _base_chain: Optional[List[Tuple[str, Path]]] = None,
+    _resolved_bases: Optional[List[Dict[str, str]]] = None,
+    _repo_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Resolve ``base_profile`` inheritance chain.
 
     If *data* contains a ``base_profile`` key, the referenced profile is loaded,
     its own ``base_profile`` chain is resolved first, and then *data* is
-    deep-merged on top of the base.
+    deep-merged on top of the base.  The ``base_profile`` key is always omitted
+    from the returned dict; callers that need the inheritance chain can pass
+    ``_resolved_bases`` to collect ``[{"path": ..., "sha256": ...}]`` records
+    outside the merged profile body.
 
     Cycle detection uses a set of resolved absolute paths.  Chains deeper than
     ``_MAX_INHERITANCE_DEPTH`` are rejected to catch indirect cycles.
     """
+    data = dict(data)
     base_rel = data.pop("base_profile", None)
     if base_rel is None:
         return data
@@ -846,8 +865,13 @@ def _resolve_base_profile(
             "base_profile chain too deep (>{} levels)".format(_MAX_INHERITANCE_DEPTH)
         )
 
-    with open(base_path, "r", encoding="utf-8") as f:
-        base_data = yaml.safe_load(f)
+    base_bytes = base_path.read_bytes()
+    if _resolved_bases is not None:
+        _resolved_bases.append({
+            "path": _format_resolved_base_path(base_path, _repo_root),
+            "sha256": hashlib.sha256(base_bytes).hexdigest(),
+        })
+    base_data = yaml.safe_load(base_bytes.decode("utf-8"))
 
     if not isinstance(base_data, dict):
         raise ProfileError(
@@ -864,12 +888,15 @@ def _resolve_base_profile(
         _seen=tuple(seen),
         _strict_root=_strict_root,
         _base_chain=_base_chain,
+        _resolved_bases=_resolved_bases,
+        _repo_root=_repo_root,
     )
 
     child_criteria = data.get("success_criteria")
 
     # Deep-merge: child overrides base.
     merged = _deep_merge_profile_data(base_data, data)
+    merged.pop("base_profile", None)
     if (
         isinstance(child_criteria, dict)
         and (
@@ -2725,6 +2752,7 @@ class ComponentConfig:
             state_fuzzer=parent.state_fuzzer,
             expect=parent.expect,
             profile_path=parent.profile_path,
+            resolved_base_profiles=getattr(parent, "resolved_base_profiles", []),
             scenario=parent.scenario,
             update_trigger=parent.update_trigger,
             update_sequence=parent.update_sequence,
@@ -5065,6 +5093,7 @@ class ProfileConfig:
         stimulus_config: Optional[Dict[str, Any]] = None,
         bundle_support_files: Optional[List[str]] = None,
         machine_properties: Optional[Dict[str, Dict[str, Any]]] = None,
+        resolved_base_profiles: Optional[List[Dict[str, str]]] = None,
 
     ) -> None:
         self.schema_version = schema_version
@@ -5140,6 +5169,9 @@ class ProfileConfig:
                     )
                 )
         self.profile_path = profile_path
+        self.resolved_base_profiles: List[Dict[str, str]] = [
+            dict(item) for item in (resolved_base_profiles or ())
+        ]
         self.scenario = scenario
         self.update_trigger = update_trigger
         self.auto_update_trigger = False
@@ -5382,6 +5414,7 @@ class ProfileConfig:
             stimulus_config=dict(self.stimulus_config),
             bundle_support_files=self.bundle_support_files,
             machine_properties=self.machine_properties,
+            resolved_base_profiles=getattr(self, "resolved_base_profiles", []),
 
         )
         if state.update_trigger is not None and state.pre_boot_state is None:
@@ -16497,11 +16530,14 @@ def _load_profile(
 
     # Resolve base_profile inheritance before parsing fields.
     base_chain: List[Tuple[str, Path]] = []
+    resolved_bases: List[Dict[str, str]] = []
     data = _resolve_base_profile(
         data,
         path,
         _strict_root=resolved_strict_root if strict_requested else None,
         _base_chain=base_chain,
+        _resolved_bases=resolved_bases,
+        _repo_root=_LOAD_REPO_ROOT,
     )
 
     strict_value = data.get("strict_validation", False)
@@ -17297,6 +17333,7 @@ def _load_profile(
         stimulus_config=stimulus_config,
         bundle_support_files=bundle_support_files,
         machine_properties=machine_properties,
+        resolved_base_profiles=resolved_bases,
 
     )
     profile.auto_update_trigger = auto_update_trigger
@@ -17379,6 +17416,28 @@ def expand_boundary_campaigns(profile: ProfileConfig) -> List[ProfileConfig]:
         if getattr(state, "boundary_campaign", None) is not None
     ]
     return [profile.resolve_initial_state(state) for state in states]
+
+
+def resolve_base_profiles(
+    path: str | Path,
+    *,
+    repo_root: Optional[Path] = None,
+) -> List[Dict[str, str]]:
+    """Return the resolved ``base_profile`` chain as ``[{path, sha256}]`` records."""
+    if yaml is None:
+        raise ProfileError("PyYAML is required.")
+    profile_path = Path(path)
+    with open(profile_path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+    resolved_bases: List[Dict[str, str]] = []
+    if isinstance(data, dict):
+        _resolve_base_profile(
+            data,
+            profile_path,
+            _resolved_bases=resolved_bases,
+            _repo_root=repo_root,
+        )
+    return resolved_bases
 
 
 def load_profile_raw(path: str | Path) -> Dict[str, Any]:

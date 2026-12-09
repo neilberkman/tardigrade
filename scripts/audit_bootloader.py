@@ -1194,6 +1194,14 @@ def _report_provenance(profile: ProfileConfig, repo_root: Path) -> Dict[str, Any
     metadata = git_metadata(repo_root)
     result: Dict[str, Any] = {"git": metadata}
     profile_fields = getattr(profile, "__dict__", None)
+    resolved_bases = getattr(profile, "resolved_base_profiles", None)
+    if (
+        isinstance(profile_fields, dict)
+        and "resolved_base_profiles" not in profile_fields
+    ):
+        resolved_bases = None
+    if isinstance(resolved_bases, list) and resolved_bases:
+        result["resolved_base_profiles"] = [dict(item) for item in resolved_bases]
     target_revision_override = getattr(profile, "_target_revision_override", None)
     if (
         isinstance(profile_fields, dict)
