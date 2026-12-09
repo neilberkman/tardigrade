@@ -569,9 +569,22 @@ def run_audit(
         # timeout is authoritative and must not be hidden by a rerun.
         stderr = proc.stderr or ""
         stderr_lower = stderr.lower()
+        pre_record_error_report = bool(
+            isinstance(report, dict)
+            and isinstance(report.get("error"), dict)
+            and not any(
+                k in report
+                for k in (
+                    "runtime_sweep_results",
+                    "combined_results",
+                    "multi_fault_results",
+                    "terminal_error_results",
+                )
+            )
+        )
         control_timeout = (
             proc.returncode >= 2
-            and not report
+            and (not report or pre_record_error_report)
             and "infrastructure failure" in stderr_lower
             and "timeout" in stderr_lower
             and ("clean control" in stderr_lower or "for control" in stderr_lower)

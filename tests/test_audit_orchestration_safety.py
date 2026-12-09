@@ -124,7 +124,7 @@ def test_multi_component_verdict_uses_exact_union_count() -> None:
         },
     }
     assert _multi_component_verdict(result, _profile()) == (
-        "FAIL -- found 1 component issues"
+        "FAIL \u2014 found 1 component issues"
     )
 
 
@@ -144,7 +144,7 @@ def test_multi_component_verdict_keeps_control_relation_finding() -> None:
         ],
     }
     assert _multi_component_verdict(result, _profile()) == (
-        "FAIL -- component control state relation checks failed"
+        "FAIL \u2014 component control state relation checks failed"
     )
 
 
@@ -179,7 +179,7 @@ def test_each_multi_component_must_plan_faults() -> None:
         "combined_summary": {},
     }
     verdict = _multi_component_verdict(result, _profile())
-    assert verdict == "INCONCLUSIVE -- component 'app' planned no fault points"
+    assert verdict == "INCONCLUSIVE \u2014 component 'app' planned no fault points"
 
 
 def test_multi_component_incomplete_campaign_is_inconclusive() -> None:
@@ -192,7 +192,7 @@ def test_multi_component_incomplete_campaign_is_inconclusive() -> None:
     }
 
     verdict = _multi_component_verdict(result, _profile())
-    assert verdict == "INCONCLUSIVE -- component 'app' campaign was incomplete"
+    assert verdict == "INCONCLUSIVE \u2014 component 'app' campaign was incomplete"
 
 
 @pytest.mark.parametrize("malformed", [["not", "a", "mapping"], "broken"])
@@ -206,7 +206,7 @@ def test_multi_component_malformed_summary_is_inconclusive(malformed) -> None:
     }
 
     verdict = _multi_component_verdict(result, _profile())
-    assert verdict == "INCONCLUSIVE -- component 'app' summary was malformed"
+    assert verdict == "INCONCLUSIVE \u2014 component 'app' summary was malformed"
 
 
 def test_multi_component_missing_configured_component_is_inconclusive() -> None:
@@ -306,7 +306,7 @@ def test_fuzz_crash_requires_at_least_one_generated_regression() -> None:
         },
         geometry_preflight=None,
     )
-    assert verdict == "INCONCLUSIVE -- fuzz-crash campaign generated no regressions"
+    assert verdict == "INCONCLUSIVE \u2014 fuzz-crash campaign generated no regressions"
 
 
 def test_fuzz_crash_requires_successful_child_exit() -> None:
@@ -327,7 +327,7 @@ def test_fuzz_crash_requires_successful_child_exit() -> None:
         },
         geometry_preflight=None,
     )
-    assert verdict == "INCONCLUSIVE -- fuzz-crash child exited with status 2"
+    assert verdict == "INCONCLUSIVE \u2014 fuzz-crash child exited with status 2"
 
 
 def test_geometry_mismatch_is_inconclusive() -> None:

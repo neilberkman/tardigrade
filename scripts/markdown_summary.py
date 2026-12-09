@@ -261,7 +261,7 @@ def build_markdown_summary(
                 "report": path.name,
                 "profile": path.stem,
                 "kind": "invalid",
-                "verdict": f"ERROR -- failed to read report: {exc}",
+                "verdict": f"ERROR \u2014 failed to read report: {exc}",
                 "verdict_status": "error",
                 "has_warnings": False,
                 "evaluated": 0,

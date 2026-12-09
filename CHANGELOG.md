@@ -496,6 +496,37 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Unified verdict separator, canonical row-field enums, pre-first-record error reports, and failure-explanation docs:**
+  - Added `scripts/report_enums.py` defining canonical enumeration constants for
+    verdict prefixes/separators/statuses, `security_aggregate.status`,
+    `boot_outcome`, `effective_outcome`, `fault_class`, `operation_kind`,
+    `status`, `failure_category`, `error_kind`, `state_comparison.status`,
+    and `failure_explanation.kind`, plus the single verdict separator `" — "`
+    (U+2014).
+  - Replaced remaining ASCII `" -- "` verdict literals with `" — "` across
+    `scripts/audit_bootloader.py`, `scripts/merge_state_search.py`,
+    `scripts/markdown_summary.py`, `scripts/powerloss_benchmark.py`, and
+    `scripts/zero_day_results.py`, and serialized `allow_control_only_issues`
+    into report `expect` so `security_aggregate` stays consistent with
+    control-only `PASS` verdicts.
+  - Updated `docs/writing-profiles.md` and `docs/getting-started.md` with
+    complete enumeration tables for `verdict` prefixes/suffixes,
+    `summary.verdict_status`, `security_aggregate.status`, and all result-row
+    fields (correcting `silent_corruption` and `fault_class` definitions).
+  - Populated `fault_class: "infrastructure_error"`, `fault_type`, and
+    `operation_kind` on synthetic runner-error and `sweep_deadline_exceeded`
+    rows in `scripts/renode_runner.py` and `scripts/result_checks.py`.
+  - Updated `scripts/audit_bootloader.py` to write a structured JSON report
+    (plus requested `--junit`, `--sarif`, and `--html` outputs) with
+    `verdict: "ERROR — ..."`, `summary.verdict_status: "error"`, and a
+    structured `error` object (`message`, `exit_status`, `error_type`,
+    `log_path`) when a runner or infrastructure failure occurs before the
+    first record, while preserving `scripts/self_test.py` clean-control timeout
+    retry.
+  - Updated `docs/failure-explanations.md` to document every emitted
+    `failure_explanation` field, location/call-chain frame object,
+    `passing_sibling`, `recovery.boot_slot` / `execution_evidence`, and all
+    seven `state_comparison.status` values.
 - **Rejudge state-mode/derived-field/summary parity and durable `fault_snapshot_file` materialization:**
   - Updated `scripts/rejudge_report.py` to support state-mode reports
     (evaluating `vtor_in_slot` and `pc_in_slot` from `signals.vector_base`,

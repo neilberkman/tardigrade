@@ -1356,13 +1356,19 @@ def build_security_aggregate(report_value: Any) -> Dict[str, Any]:
             )
 
     normalized_verdict = verdict.strip().upper()
+    allow_control_only = bool(expectation.get("allow_control_only_issues", False))
+    control_only_pass = bool(allow_control_only and is_pass_verdict(verdict))
     if normalized_verdict.startswith("INCONCLUSIVE"):
         _record_inconclusive(state, "report verdict is inconclusive")
     elif not is_pass_verdict(verdict) and state["issue_points"] == 0:
         _record_inconclusive(
             state, "report failed without normalized finding evidence"
         )
-    if expectation_requires_findings(expectation) and state["issue_points"] == 0:
+    if (
+        expectation_requires_findings(expectation)
+        and state["issue_points"] == 0
+        and not control_only_pass
+    ):
         _record_inconclusive(
             state, "profile expected findings but the report accounted for none"
         )

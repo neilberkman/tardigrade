@@ -33,17 +33,98 @@ evidence they recorded.
 | Field | Content |
 | --- | --- |
 | `message` | One paragraph for the formats that carry text only. |
-| `cuts` | The point's cuts in order. Each has `operation`, `operation_index`, `fault_type`, `address`, and, when the ELF resolves them, `call_chain` (the writing function, then its callers) and `source` (the first caller outside `bootloader.driver_functions`). |
-| `passing_sibling` | The passing cut used for the comparison, or `null`. |
-| `state_comparison` | `status`, and when two states were compared, `ranges` of differing bytes, uncorrectable-word marks on one side only, and differing backend values. |
-| `recovery` | Where the recovery boot ended: outcome, slot, last observed PC, exception. |
+| `cuts` | The point's cuts in order (see `cuts[]` below). |
+| `passing_sibling` | The comparison cut object (`{operation_index, fault_type, state_identity?, parent_operation_index?}`), or `null`. |
+| `state_comparison` | Byte-level comparison against the comparison cut (see `state_comparison` below). |
+| `recovery` | Where the recovery boot ended (see `recovery` below). |
+| `probe_ranges_error` | Optional string present only if a profile's `describe_ranges` hook raised an error. |
 | `failed_checks` | Check failures only. One entry per finding with `rule`, `subject`, `message`. |
 | `comparison_reference` | Check failures only. Which comparison was used and why. See below. |
 
-Each entry of `state_comparison.ranges` has `address`, `failing_hex` (this
-point's bytes) and `passing_hex` (the comparison state's bytes). `passing_hex`
-keeps its name when the comparison state is a cut that did not pass;
-`comparison_reference.kind` says which it is.
+### `cuts[]` and location objects
+
+Each element of `cuts[]` describes one injected cut in order:
+
+| Key | Content |
+| --- | --- |
+| `operation` | `"write"` or `"erase"` (note: the row's `operation_kind` uses `"program"` / `"erase"` / `"control"` / `"other"`). |
+| `operation_index` | Zero-based write or erase index within the traced phase. |
+| `fault_type` | Descriptive name such as `"power_loss"` or `"interrupted_erase"` (note: the row's `fault_type` uses wire codes such as `"w"`, `"e"`, `"rs"`). |
+| `address` | Optional hex string for the faulted persistent address. |
+| `pc` | Optional hex string for the CPU program counter that issued the faulted operation. |
+| `call_chain` | Optional list of resolved frame objects (writing function first, then callers). Each frame object has `pc`, `resolution` (`"dwarf"`, `"symbol_table"`, or `"address_only"`), `driver` (boolean indicating whether it matched `bootloader.driver_functions`), and optional `function`, `file`, and `line`. |
+| `source` | Optional frame object for the first caller outside `bootloader.driver_functions`, or `null`. |
+
+### `passing_sibling`
+
+Either `null` or an object naming the passing cut used as the comparison baseline:
+
+| Key | Content |
+| --- | --- |
+| `operation_index` | Zero-based index of the passing sibling's final cut. |
+| `fault_type` | Descriptive fault type name (for example `"power_loss"` or `"interrupted_erase"`). |
+| `state_identity` | State-search rows only: hex identity digest of the passing sibling state. |
+| `parent_operation_index` | Multi-cut non-state-search fallback only: index of the earlier shared cut. |
+
+### `recovery`
+
+| Key | Content |
+| --- | --- |
+| `outcome` | Effective recovery outcome string (for example `"hard_fault"`, `"no_boot"`, `"success"`). |
+| `boot_slot` | Name of the booted slot, or `null` when no slot booted. |
+| `execution_evidence` | `"observed"` (execute mode with captured CPU state), `"simulated_copy"` (state mode), or `"unavailable"`. |
+| `previous_image_evidence` | Optional string (`"matched"`, `"different"`, or `"unavailable"`) when previous-image comparison ran. |
+| `last_observed` | Observed execution only: location object (`{pc, resolution, function?, file?, line?}`) for the last observed PC, or `null`. |
+| `last_function` | Observed execution only (present when `last_observed` is non-null): location object for the last observed function. |
+| `stop_reason` | Observed execution only: stop reason reported by the recovery run (for example `"fault_handler"`, `"success"`, `"budget_exhausted"`). |
+| `matched_image` | Observed execution only (optional): name of the declared image matching the booted slot, or `"unknown"`. |
+| `exception` | Observed execution only (present when stopped in a fault handler): `"HardFault"`, `"MemManage"`, `"BusFault"`, or `"UsageFault"`. |
+| `exception_entry` | Observed execution only (optional): location object for the faulting instruction / exception entry. |
+| `hang_loop` | Observed execution only (optional): location object when the recovery boot stalled in a tight loop. |
+| `copy_completed` | State mode (`execution_evidence: "simulated_copy"`) only: boolean indicating whether the simulated copy finished. |
+| `vector_valid` | State mode only: boolean indicating whether the resulting vector table passed SP/reset validation. |
+| `completed_writes` | State mode only: integer count of copy writes completed before the cut. |
+
+### `state_comparison`
+
+| Key | Content |
+| --- | --- |
+| `status` | Comparison status (see table below). |
+| `ranges` | When a comparison ran, list of differing byte spans (see `state_comparison.ranges[]` below). |
+| `total_ranges` | Total number of differing spans found before truncation. |
+| `total_differing_bytes` | Total count of differing bytes across all spans. |
+| `truncated` | Boolean indicating whether `ranges` was truncated to the display limit. |
+| `uncorrectable_only_in_failing` | Sorted hex addresses marked ECC-uncorrectable only in the failing state. |
+| `uncorrectable_only_in_passing` | Sorted hex addresses marked ECC-uncorrectable only in the comparison state. |
+| `persistent_values` | Persistent-state comparison only: list of `{name, failing_hex, passing_hex}` for differing non-byte backend values (such as auxiliary counters/registers). |
+| `base`, `size` | Identity-slot comparison (`compared_identity_slot`) only: base address and byte size of the compared slot snapshot. |
+
+`state_comparison.status` values:
+
+| Status | Meaning |
+| --- | --- |
+| `compared_persistent_state` | Compared full recorded persistent-state snapshots of the failing and comparison cuts. |
+| `compared_identity_slot` | Compared the identity-slot `fault_snapshot` bytes (fallback when full persistent state was not recorded). |
+| `identical_snapshot_bytes` | Both compared snapshots had identical bytes and uncorrectable marks. |
+| `no_passing_sibling` | No passing sibling (and, for check failures, no differing cut) was available to compare against. |
+| `no_complete_common_extent` | Both cuts had snapshots, but they shared no complete common memory extent to diff. |
+| `inconsistent_reference` | Comparison snapshots were inconsistent or malformed for comparison. |
+| `snapshots_unavailable` | Required persistent-state or fault snapshots were unavailable on one or both cuts. |
+
+### `state_comparison.ranges[]`
+
+Each entry of `state_comparison.ranges` describes one differing byte range:
+
+| Key | Content |
+| --- | --- |
+| `address` | Hex start address of the differing range. |
+| `failing_hex` | Hex bytes in this failing point's state. |
+| `passing_hex` | Hex bytes in the comparison state (`passing_hex` keeps its name when the comparison state is a differing cut; `comparison_reference.kind` says which it is). |
+| `region` | Optional persistent-memory region name (present for `compared_persistent_state`). |
+| `length` | Optional integer byte length of the full differing range (present when hex display is truncated). |
+| `hex_truncated` | Optional boolean (`true` when `failing_hex` / `passing_hex` were shortened for display). |
+| `field`, `fields`, `slot` | Optional range-name annotations returned by a profile's `describe_ranges` hook. |
+| `operation` | Optional resolved write/erase object (`{operation, operation_index, address, size, pc?, call_chain?, source?}`) identifying the traced operation that wrote that span. |
 
 ## Which state a failing point is compared with
 

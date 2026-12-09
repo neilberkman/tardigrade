@@ -774,7 +774,7 @@ def _multi_component_verdict(
     per_component = result.get("per_component") or {}
     combined = result.get("combined_summary") or {}
     if not isinstance(per_component, dict) or not per_component:
-        return "INCONCLUSIVE -- multi-component campaign produced no component results"
+        return "INCONCLUSIVE — multi-component campaign produced no component results"
 
     issue_points = 0
     unreliable_points = 0
@@ -795,30 +795,30 @@ def _multi_component_verdict(
         if unexpected:
             differences.append("unexpected {}".format(", ".join(unexpected)))
         return (
-            "INCONCLUSIVE -- multi-component results did not match configured "
+            "INCONCLUSIVE — multi-component results did not match configured "
             "components ({})".format("; ".join(differences))
         )
     for name, data in per_component.items():
         if not isinstance(data, dict):
-            return "INCONCLUSIVE -- component '{}' result was malformed".format(
+            return "INCONCLUSIVE — component '{}' result was malformed".format(
                 name
             )
         summary = data.get("summary")
         if not isinstance(summary, dict):
-            return "INCONCLUSIVE -- component '{}' summary was malformed".format(
+            return "INCONCLUSIVE — component '{}' summary was malformed".format(
                 name
             )
         if summary.get("expected_points_error"):
-            return "FAIL -- component '{}' {}".format(
+            return "FAIL — component '{}' {}".format(
                 name, summary["expected_points_error"]
             )
         if summary.get("campaign_complete") is not True:
-            return "INCONCLUSIVE -- component '{}' campaign was incomplete".format(
+            return "INCONCLUSIVE — component '{}' campaign was incomplete".format(
                 name
             )
         component_planned = int(data.get("fault_points_tested", 0) or 0)
         if component_planned <= 0:
-            return "INCONCLUSIVE -- component '{}' planned no fault points".format(
+            return "INCONCLUSIVE — component '{}' planned no fault points".format(
                 name
             )
         total_planned += component_planned
@@ -870,25 +870,25 @@ def _multi_component_verdict(
         control_security_issue_points = 1
     found_issues = canonical_issue_points > 0
     if control_failures:
-        return "FAIL -- component control checks failed: {}".format(
+        return "FAIL — component control checks failed: {}".format(
             "; ".join(control_failures)
         )
     if control_security_issue_points:
-        return "FAIL -- component control state relation checks failed"
+        return "FAIL — component control state relation checks failed"
     if total_planned <= 0:
-        return "INCONCLUSIVE -- multi-component campaign planned no fault points"
+        return "INCONCLUSIVE — multi-component campaign planned no fault points"
     if unreliable_points:
-        return "INCONCLUSIVE -- {} component fault results were incomplete".format(
+        return "INCONCLUSIVE — {} component fault results were incomplete".format(
             unreliable_points
         )
     if expectation_requires_findings(profile.expect) and not found_issues:
-        return "FAIL -- expected to find multi-component issues but found none"
+        return "FAIL — expected to find multi-component issues but found none"
     if (
         not is_exploratory_expectation(profile.expect)
         and not profile.expect.should_find_issues
         and found_issues
     ):
-        return "FAIL -- found {} component issues".format(
+        return "FAIL — found {} component issues".format(
             canonical_issue_points
         )
     return "PASS"
@@ -906,7 +906,7 @@ def _aggregate_auxiliary_verdict(
 ) -> str:
     """Fold every enabled campaign and preflight into the top verdict."""
     if geometry_preflight and geometry_preflight.get("status") == "mismatch":
-        return "INCONCLUSIVE -- geometry preflight mismatch: {}".format(
+        return "INCONCLUSIVE — geometry preflight mismatch: {}".format(
             geometry_preflight.get("reason") or "compiled map differs from profile"
         )
 
@@ -915,51 +915,51 @@ def _aggregate_auxiliary_verdict(
         requested = int(state_fuzz_summary.get("iterations_requested", 0) or 0)
         completed = int(state_fuzz_summary.get("iterations_completed", 0) or 0)
         if requested <= 0:
-            return "INCONCLUSIVE -- state-fuzz campaign planned no scenarios"
+            return "INCONCLUSIVE — state-fuzz campaign planned no scenarios"
         if completed != requested:
-            return "INCONCLUSIVE -- state-fuzz completed {}/{} scenarios".format(
+            return "INCONCLUSIVE — state-fuzz completed {}/{} scenarios".format(
                 completed, requested
             )
         if int(state_fuzz_summary.get("infrastructure_errors", 0) or 0):
-            return "INCONCLUSIVE -- state-fuzz produced infrastructure errors"
+            return "INCONCLUSIVE — state-fuzz produced infrastructure errors"
         if int(state_fuzz_summary.get("timeouts", 0) or 0):
-            return "INCONCLUSIVE -- state-fuzz produced timeouts"
+            return "INCONCLUSIVE — state-fuzz produced timeouts"
         for entry in state_fuzz_results or []:
             outcome = str(entry.get("boot_outcome") or "unknown")
             if entry.get("infrastructure_error"):
-                return "INCONCLUSIVE -- state-fuzz produced an infrastructure error"
+                return "INCONCLUSIVE — state-fuzz produced an infrastructure error"
             if entry.get("timeout"):
-                return "INCONCLUSIVE -- state-fuzz produced a timeout"
+                return "INCONCLUSIVE — state-fuzz produced a timeout"
             if outcome in {"infra_error", "timeout", "unknown"}:
-                return "INCONCLUSIVE -- state-fuzz produced {}".format(outcome)
+                return "INCONCLUSIVE — state-fuzz produced {}".format(outcome)
         reported_findings = int(state_fuzz_summary.get("findings", 0) or 0)
         observed_findings = sum(
             1 for entry in state_fuzz_results or [] if entry.get("finding")
         )
         if observed_findings != reported_findings:
-            return "INCONCLUSIVE -- state-fuzz finding count is inconsistent"
+            return "INCONCLUSIVE — state-fuzz finding count is inconsistent"
         auxiliary_findings += reported_findings
 
     if fuzz_crash_summary is not None:
         expected_results = int(fuzz_crash_summary.get("generated_profiles", 0) or 0)
         completed_results = int(fuzz_crash_summary.get("results", 0) or 0)
         if expected_results <= 0:
-            return "INCONCLUSIVE -- fuzz-crash campaign generated no regressions"
+            return "INCONCLUSIVE — fuzz-crash campaign generated no regressions"
         if completed_results != expected_results:
-            return "INCONCLUSIVE -- fuzz-crash completed {}/{} regressions".format(
+            return "INCONCLUSIVE — fuzz-crash completed {}/{} regressions".format(
                 completed_results, expected_results
             )
         for entry in fuzz_crash_results or []:
             returncode = int(entry.get("returncode", -1))
             if returncode != 0:
-                return "INCONCLUSIVE -- fuzz-crash child exited with status {}".format(
+                return "INCONCLUSIVE — fuzz-crash child exited with status {}".format(
                     returncode
                 )
             child_verdict = str(entry.get("verdict") or "")
             if not child_verdict:
-                return "INCONCLUSIVE -- fuzz-crash regression produced no verdict"
+                return "INCONCLUSIVE — fuzz-crash regression produced no verdict"
             if not is_pass_verdict(child_verdict):
-                return "FAIL -- fuzz-crash regression failed: {}".format(
+                return "FAIL — fuzz-crash regression failed: {}".format(
                     child_verdict
                 )
         reported_security_findings = int(
@@ -969,7 +969,7 @@ def _aggregate_auxiliary_verdict(
             1 for entry in fuzz_crash_results or [] if entry.get("security_finding")
         )
         if observed_security_findings != reported_security_findings:
-            return "INCONCLUSIVE -- fuzz-crash finding count is inconsistent"
+            return "INCONCLUSIVE — fuzz-crash finding count is inconsistent"
         auxiliary_findings += reported_security_findings
 
     if auxiliary_findings:
@@ -977,7 +977,7 @@ def _aggregate_auxiliary_verdict(
             not is_exploratory_expectation(profile.expect)
             and not profile.expect.should_find_issues
         ):
-            return "FAIL -- auxiliary campaigns found {} issues".format(
+            return "FAIL — auxiliary campaigns found {} issues".format(
                 auxiliary_findings
             )
         if "expected to find issues but found none" in base_verdict:
@@ -1275,7 +1275,7 @@ def _write_trigger_discovery_failure(
     report_artifacts_dir: str,
     discovery: TriggerDiscoveryResult,
 ) -> None:
-    verdict = "INCONCLUSIVE -- could not trigger firmware update."
+    verdict = "INCONCLUSIVE — could not trigger firmware update."
     checks = [
         "Is the staging image valid for this bootloader? (header, signature, version)",
         "Do the declared slots match the bootloader's compiled flash map and erase-sector layout?",
@@ -1361,7 +1361,7 @@ def _write_geometry_preflight_failure(
     repo_root: Path,
     geometry: Dict[str, Any],
 ) -> None:
-    verdict = "INCONCLUSIVE -- geometry preflight mismatch: {}".format(
+    verdict = "INCONCLUSIVE — geometry preflight mismatch: {}".format(
         geometry.get("reason") or "compiled map differs from profile"
     )
     payload = {
@@ -4327,9 +4327,9 @@ def _main_single(
                         break
             if authorization_review_analysis is not None:
                 if authorization_review_analysis["verdict"] == "FAIL":
-                    mc_verdict = "FAIL -- authorization review analysis found a mismatch"
+                    mc_verdict = "FAIL — authorization review analysis found a mismatch"
                 elif authorization_review_analysis["verdict"] != "PASS":
-                    mc_verdict = "INCONCLUSIVE -- authorization review evidence incomplete"
+                    mc_verdict = "INCONCLUSIVE — authorization review evidence incomplete"
             ownership_plan = ownership_plan_for_report(
                 getattr(profile, "ownership_plan", None)
             )
@@ -4366,6 +4366,8 @@ def _main_single(
                 "expect": {
                     "should_find_issues": profile.expect.should_find_issues,
                     "mode": profile.expect.mode,
+                    "control_outcome": profile.expect.control_outcome,
+                    "allow_control_only_issues": bool(profile.expect.allow_control_only_issues),
                     "points": profile.expect.points,
                 },
                 "execution": {
@@ -5908,14 +5910,14 @@ def _main_single(
             )
             if terminal_error_summary is not None:
                 if terminal_error_summary.get("infrastructure_errors") or terminal_error_summary.get("unresolved_candidates"):
-                    verdict = "INCONCLUSIVE -- terminal-error campaign infrastructure failure"
+                    verdict = "INCONCLUSIVE — terminal-error campaign infrastructure failure"
                 elif terminal_error_summary.get("findings"):
-                    verdict = "FAIL -- terminal-error path escaped"
+                    verdict = "FAIL — terminal-error path escaped"
             if authorization_review_analysis is not None:
                 if authorization_review_analysis["verdict"] == "FAIL":
-                    verdict = "FAIL -- authorization review analysis found a mismatch"
+                    verdict = "FAIL — authorization review analysis found a mismatch"
                 elif authorization_review_analysis["verdict"] != "PASS":
-                    verdict = "INCONCLUSIVE -- authorization review evidence incomplete"
+                    verdict = "INCONCLUSIVE — authorization review evidence incomplete"
             if chain_corpus_error:
                 verdict = "FAIL \u2014 chain corpus " + chain_corpus_error
             ownership_plan = ownership_plan_for_report(
@@ -6031,6 +6033,7 @@ def _main_single(
                 "should_find_issues": profile.expect.should_find_issues,
                 "mode": profile.expect.mode,
                 "control_outcome": profile.expect.control_outcome,
+                "allow_control_only_issues": bool(profile.expect.allow_control_only_issues),
                 "findings_per_mode": profile.expect.findings_per_mode,
                 "points": profile.expect.points,
             },
@@ -6469,6 +6472,59 @@ def _main_single(
         if getattr(args, "debug", False):
             import traceback
             traceback.print_exc(file=sys.stderr)
+        loaded_profile = locals().get("profile")
+        if (
+            loaded_profile is not None
+            and active_work_dir_exc is not None
+            and getattr(args, "output", None)
+        ):
+            try:
+                err_msg = str(exc).strip() or exc.__class__.__name__
+                first_line = err_msg.splitlines()[0].strip() if err_msg else exc.__class__.__name__
+                err_exit_status = getattr(exc, "returncode", None)
+                error_payload: Dict[str, Any] = {
+                    "engine": "renode-test",
+                    "profile": loaded_profile.name,
+                    "profile_path": (
+                        str(loaded_profile.profile_path)
+                        if loaded_profile.profile_path
+                        else None
+                    ),
+                    "schema_version": loaded_profile.schema_version,
+                    "verdict": "ERROR \u2014 {}".format(first_line),
+                    "error": {
+                        "message": err_msg,
+                        "exit_status": (
+                            int(err_exit_status)
+                            if isinstance(err_exit_status, int)
+                            and not isinstance(err_exit_status, bool)
+                            else None
+                        ),
+                        "log_path": str(saved_logs) if saved_logs is not None else None,
+                    },
+                    "expect": {
+                        "should_find_issues": loaded_profile.expect.should_find_issues,
+                        "mode": loaded_profile.expect.mode,
+                        "control_outcome": loaded_profile.expect.control_outcome,
+                        "allow_control_only_issues": bool(
+                            loaded_profile.expect.allow_control_only_issues
+                        ),
+                        "findings_per_mode": loaded_profile.expect.findings_per_mode,
+                        "points": loaded_profile.expect.points,
+                    },
+                    "summary": {
+                        "verdict_status": "error",
+                        "has_warnings": False,
+                    },
+                    **_report_provenance(loaded_profile, repo_root),
+                }
+                attach_security_aggregate(error_payload)
+                write_audit_report(args, error_payload, loaded_profile, repo_root)
+            except Exception as report_exc:
+                print(
+                    "WARNING: could not write error report: {}".format(report_exc),
+                    file=sys.stderr,
+                )
         return EXIT_INFRA_FAILURE
     finally:
         if installed_sigterm:
@@ -6855,11 +6911,11 @@ def _run_initial_state_matrix(
             runtime_summary if isinstance(runtime_summary, dict) else summary
         )
     if missing_or_infra:
-        verdict = "INCONCLUSIVE -- {}/{} initial-state runs failed infrastructure checks".format(
+        verdict = "INCONCLUSIVE — {}/{} initial-state runs failed infrastructure checks".format(
             len(missing_or_infra), len(entries)
         )
     elif nonpassing:
-        verdict = "FAIL -- {}/{} initial-state runs did not pass".format(
+        verdict = "FAIL — {}/{} initial-state runs did not pass".format(
             len(nonpassing), len(entries)
         )
     else:
@@ -6882,9 +6938,9 @@ def _run_initial_state_matrix(
         report = aggregate_boundary_results(campaign, boundary_by_campaign.get(campaign.name, []))
         boundary_reports.append(report)
         if report.get("verdict") == "FAIL":
-            verdict = "FAIL -- boundary campaign '{}' failed".format(campaign.name)
+            verdict = "FAIL — boundary campaign '{}' failed".format(campaign.name)
         elif report.get("verdict") == "INCONCLUSIVE" and verdict == "PASS":
-            verdict = "INCONCLUSIVE -- boundary campaign '{}' lacked reliable observations".format(campaign.name)
+            verdict = "INCONCLUSIVE — boundary campaign '{}' lacked reliable observations".format(campaign.name)
     boundary_infra = any(
         report.get("verdict") == "INCONCLUSIVE" for report in boundary_reports
     )

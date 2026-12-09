@@ -589,7 +589,7 @@ def write_synthetic_fixtures(target_dir: Path) -> Path:
             "url": "https://github.com/xuku/tardigrade/actions/runs/24019002",
             "mcuboot_commit": "f84b9d3fd019fb1945e532924bee7a9c03c77373",
             "zephyr_commit": "36940db938a8f4a1e919496793ed439850a221c2",
-            "writeback_verdict": "PASS -- found 1 expected issue point",
+            "writeback_verdict": "PASS \u2014 found 1 expected issue point",
             "writeback_status": "FINDINGS",
             "writeback_issues": 1,
         },
@@ -599,7 +599,7 @@ def write_synthetic_fixtures(target_dir: Path) -> Path:
             "url": "https://github.com/xuku/tardigrade/actions/runs/23981001",
             "mcuboot_commit": "5c039f4842cf9e88d5d33f7d4d2c71b08a18e921",
             "zephyr_commit": "e35b686be50a4c7d82a9b1031e5f7c92a4018d12",
-            "writeback_verdict": "FAIL -- found 1 issue point",
+            "writeback_verdict": "FAIL \u2014 found 1 issue point",
             "writeback_status": "FINDINGS",
             "writeback_issues": 1,
         },
@@ -642,7 +642,7 @@ def write_synthetic_fixtures(target_dir: Path) -> Path:
             verdict = (
                 spec["writeback_verdict"]
                 if is_writeback
-                else "PASS -- all 3 fault points recovered"
+                else "PASS \u2014 all 3 fault points recovered"
             )
             sec_status = spec["writeback_status"] if is_writeback else "CLEAN"
             issues = spec["writeback_issues"] if is_writeback else 0

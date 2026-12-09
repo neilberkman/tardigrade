@@ -1022,15 +1022,26 @@ def _synthetic_failed_batch_results(
     preserve one-result-per-request accounting so report generation can fail
     closed with a useful diagnostic instead of dropping a point.
     """
+    from fault_types import operation_kind_for_fault_type
+
     results: List[Dict[str, Any]] = []
     for idx, fault_at in enumerate(fault_points):
+        ft = (
+            fault_types_list[idx]
+            if fault_types_list and idx < len(fault_types_list) and fault_types_list[idx]
+            else "w"
+        )
+        op_kind = operation_kind_for_fault_type(ft) or "other"
         payload: Dict[str, Any] = {
             "fault_at": fault_at,
             "fault_requested": fault_at,
+            "fault_type": ft,
+            "operation_kind": op_kind,
             "fault_injected": False,
             "fault_address": "0x00000000",
             "boot_outcome": "timeout" if timeout else "infra_error",
             "boot_slot": None,
+            "fault_class": "incomplete" if timeout else "infrastructure_error",
             "timeout": timeout,
             "infrastructure_error": not timeout,
             "error_kind": error_kind,
@@ -1038,8 +1049,6 @@ def _synthetic_failed_batch_results(
         }
         if error_kind == "worker_oom_kill" and isinstance(oom_kill_workers, int) and oom_kill_workers > 0:
             payload["oom_kill_workers"] = int(oom_kill_workers)
-        if fault_types_list and idx < len(fault_types_list):
-            payload["fault_type"] = fault_types_list[idx]
         results.append(payload)
     return results
 
@@ -1717,12 +1726,14 @@ def run_single_point(
                 )
             rf_summary = format_robot_failure_summary(rf_results)
             rf_block = (rf_summary + "\n") if rf_summary else ""
-            raise RuntimeError(
+            err_exc = RuntimeError(
                 "renode-test failed for {} fault_at={}\n{}STDOUT:\n{}\nSTDERR:\n{}".format(
                     label, fault_at, rf_block, _relative_tool_diagnostic(proc.stdout),
                     _relative_tool_diagnostic(proc.stderr),
                 )
             )
+            setattr(err_exc, "returncode", proc.returncode)
+            raise err_exc
 
         if not result_file.exists():
             raise RuntimeError("Run did not produce {}".format(result_file))

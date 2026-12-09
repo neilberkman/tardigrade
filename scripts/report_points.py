@@ -315,9 +315,14 @@ class ReportRun:
             yield from self.saved_component_points(diagnostics=diagnostics)
         if not any(key in self.data for key in (*CAMPAIGNS, "combined_results")) and not self.components:
             verdict = str(self.data.get("verdict", ""))
-            if self.data.get("error") or verdict.startswith(("INCONCLUSIVE", "ERROR")):
-                message = str(self.data.get("error") or verdict)
-                yield Point("infrastructure", "audit setup", {}, "error", message, [])
+            raw_error = self.data.get("error")
+            error_msg = (
+                str(raw_error.get("message") or verdict)
+                if isinstance(raw_error, dict)
+                else str(raw_error or verdict)
+            )
+            if raw_error or verdict.startswith(("INCONCLUSIVE", "ERROR")):
+                yield Point("infrastructure", "audit setup", {}, "error", error_msg, [])
 
     def saved_component_points(self, *, diagnostics=True):
         # Combined JSON stores the reliable point observations and observed

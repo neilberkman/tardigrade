@@ -197,15 +197,16 @@ multi-fault follow-on, and the terminal-error instruction-skip campaign:
 | `issue_points`       | Main-runtime injected points with reportable non-success observations |
 | `brick_rate`         | `bricks / total_fault_points` for the main runtime sweep               |
 
-The CLI's top-level `verdict` begins with `PASS`, `FAIL`, or `INCONCLUSIVE`.
-CI must treat only `PASS` as passing. The verdict evaluates the profile's
-declared expectation:
+The CLI's top-level `verdict` uses ` — ` between prefix and reason and begins
+with `PASS`, `FAIL`, `INCONCLUSIVE`, or `ERROR`. CI must treat only `PASS` as
+passing. The verdict evaluates the profile's declared expectation:
 
 - **PASS + `should_find_issues: false`**: The bootloader survived all faults. No bricks, no wrong-image boots, no invariant violations.
-- **PASS + `should_find_issues: true`**: Issues were found, as expected for known-vulnerable code.
+- **PASS + `should_find_issues: true`**: Issues were found, as expected for known-vulnerable code (or `allow_control_only_issues: true` matched the expected control outcome).
 - **PASS + `expect.mode: exploratory`**: The complete hunt passed even with zero findings; use the default `regression` mode when findings are required.
-- **FAIL**: Unexpected result -- either issues found when none expected, or no issues found when they were expected.
-- **INCONCLUSIVE**: Required coverage, runtime, trace, or infrastructure evidence was unavailable or incomplete.
+- **FAIL**: Unexpected result — issues found when none expected, no issues found when expected, policy gate failure, or incomplete single-profile runtime evidence (`summary.verdict_status` is `"error"` when infrastructure errors occurred and `"fail"` otherwise).
+- **INCONCLUSIVE**: Auxiliary, merged-shard, or preflight evidence was unavailable or incomplete (for example `INCONCLUSIVE — state search stopped on <limit>` from `tardigrade merge-state-search`).
+- **ERROR**: Clean control failed before fault dispatch, the runner failed before the first record, or a report file could not be read (`summary.verdict_status: "error"`).
 
 #### Verdict suffixes and warnings
 
@@ -213,6 +214,10 @@ Tardigrade may append qualifications or warnings to a verdict so important scope
 
 - **`— whole-device layout not assessed`**: Appended to every `PASS` verdict unless the profile sets `ownership_manifest_complete: true` (at the top level of the profile YAML). By default, a minimal profile declares only the bootloader slots it tests, not every durable-memory partition on the chip; setting `ownership_manifest_complete: true` asserts that the profile's `memory.slots`, `metadata_fault_regions`, `memory.persistent_ranges`, and `bootloader_region` form a complete, non-overlapping map of the device's durable memory so Tardigrade can assess whole-device write boundaries and drop this suffix (see [Writing Profiles — Security-state erase domains](writing-profiles.md#security-state-erase-domains)).
 - **`— previous_image:` / `(the previous image booted intact)`**: Notes that a faulted point or clean control booted the prior firmware image intact (a rollback rather than the staged image); see [Boot outcomes](writing-profiles.md#boot-outcomes).
+- **`(stopped_reason=<reason>; raise <option>)` / `(stopped_reason=<reason>)`**: Explains why a recovery-state search stopped before exhausting the frontier and names the profile key that raises the budget limit when applicable.
+- **`(<boot_outcome>: <signal list>)`**: Appended to `FAIL — control checks failed` to name the failing control boot outcome and signal details (for example `(hard_fault: ...)`).
+- **`(complete state-search policy: ...)`**: Appended when `--require-complete-state-search` refuses an incomplete or unverified state search.
+- **`(chain corpus: ...)`**: Appended to merged state-search verdicts when a chain-corpus summary or policy note applies.
 - **`(WARNING: ... points timed out ...)` / `(WARNING: ... points exceeded point budget ...)`**: Flags points that hit `fault_sweep.run_duration` or `--point-budget-s`.
 - **`(WARNING: dropped unsupported fault type(s): ...)`**: Names any configured `fault_types` whose required peripheral is absent from the platform `.repl` when other fault types still ran.
 

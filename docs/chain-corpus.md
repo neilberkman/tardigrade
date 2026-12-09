@@ -207,7 +207,7 @@ refused protected_entries_exceed_max_entries: merge refused: 6 protected entries
 unchanged. With `--summary` (or `--report`), it still writes a structured
 refusal containing the `protected_entries_exceed_max_entries` rule. An
 unsharded audit leaves the corpus file unchanged, sets
-`summary.chain_corpus.refused` to the message, and fails with `FAIL -- chain
+`summary.chain_corpus.refused` to the message, and fails with `FAIL — chain
 corpus merge refused: ...`. A shard audit writes its delta even when its
 replay-only summary exceeds the limit. The combined merge applies the limit.
 

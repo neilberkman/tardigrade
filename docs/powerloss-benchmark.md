@@ -264,7 +264,7 @@ For each reproducible entry and search mode, the runner executes (or loads via
    non-empty `runtime_sweep_results` list, zero `infrastructure_error` points,
    and zero `timeout` points, and must not have an `INCONCLUSIVE` verdict. The
    one exception is the verdict the shard merge writes when a shard stopped on
-   a search limit (`INCONCLUSIVE -- state search stopped on <limit>`) in a
+   a search limit (`INCONCLUSIVE — state search stopped on <limit>`) in a
    state-search mode: that stop is scored as `limit_hit` with its reason. Any
    other violation scores the mode as `status: "infrastructure_error"` and
    `found: false`.
