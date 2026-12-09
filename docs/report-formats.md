@@ -17,6 +17,30 @@ python3 scripts/report_formats.py --input results/audit.json \
   --junit results/audit.xml --sarif results/audit.sarif --html results/audit.html
 ```
 
+## Rejudging a saved report
+
+To re-evaluate saved report rows against an updated profile without booting
+Renode again, use `tardigrade report --rejudge`:
+
+```sh
+tardigrade report --rejudge \
+  --profile profiles/my_profile.yaml \
+  results/audit.json \
+  --output results/rejudged.json \
+  --fail-on-unclassified-findings
+```
+
+`--rejudge` re-applies the profile's `success_criteria`, `invariants` and
+`invariant_config`, finding policies (including `--fail-on-unclassified-findings`,
+`--require-complete-state-search`, and `--require-expected-points`), and
+`known_findings` classification to the saved `runtime_sweep_results` rows. The
+output JSON writes the same verdict and summary fields as an audit (`verdict`,
+`summary.verdict_status`, `summary.unclassified_findings`, and
+`summary.runtime_sweep.{issue_points, known_finding_counts, unclassified_findings}`).
+If any evaluated row lacks the evidence required by an enabled check (for
+example, a row stripped of `signals`), `--rejudge` refuses with a non-zero exit
+naming the row and the missing field.
+
 ## JUnit XML
 
 Each profile run has a suite. Each returned runtime record has a case, including its campaign's clean control. The case class includes the canonical point kind. Explicit pairs, ordered chains and searched states include their cut indices and fault types. For a runtime sweep, the suite's test count is `point_counts.totals.run`. A suite property carries the entire canonical accounting block, including requested, missing and reused counts. Reused paths reference an already evaluated state. Only that state's execution produces a case.

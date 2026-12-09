@@ -352,8 +352,8 @@ def main(argv=None):
     bisect_parser = commands.add_parser("bisect", help="find a change in a repeated point verdict", allow_abbrev=False)
     from .verdict_bisect import add_arguments, run as run_bisect
     add_arguments(bisect_parser)
-    report = commands.add_parser("report", help="render audit JSON as HTML or Markdown summary", allow_abbrev=False)
-    report.add_argument("paths", nargs="*", type=Path, help="report files or directories (with --markdown-summary)")
+    report = commands.add_parser("report", help="render or rejudge saved audit JSON reports", allow_abbrev=False)
+    report.add_argument("paths", nargs="*", type=Path, help="report files or directories (with --markdown-summary or --rejudge)")
     report.add_argument("--input", action="append", default=[])
     report.add_argument("--output")
     report.add_argument("--clause-map", type=Path, help="replace the saved clause mapping")
@@ -366,6 +366,41 @@ def main(argv=None):
         "--fail-on-error",
         action="store_true",
         help="with --markdown-summary, exit non-zero when any report failed",
+    )
+    report.add_argument(
+        "--rejudge",
+        action="store_true",
+        help="re-evaluate saved report rows against --profile without booting Renode",
+    )
+    report.add_argument(
+        "--profile",
+        type=Path,
+        help="profile YAML used with --rejudge",
+    )
+    report.add_argument(
+        "--repo-root",
+        type=Path,
+        help="target checkout used by profile paths with --rejudge",
+    )
+    report.add_argument(
+        "--fail-on-unclassified-findings",
+        action="store_true",
+        help="with --rejudge, fail the verdict if unclassified_findings is nonzero",
+    )
+    report.add_argument(
+        "--require-complete-state-search",
+        action="store_true",
+        help="with --rejudge, enforce complete state-search policy",
+    )
+    report.add_argument(
+        "--allow-empty-corpus",
+        action="store_true",
+        help="with --rejudge and --require-complete-state-search, allow empty corpus",
+    )
+    report.add_argument(
+        "--require-expected-points",
+        action="store_true",
+        help="with --rejudge, enforce expect.points",
     )
     merge = commands.add_parser("merge-state-search", help="merge recovery state search shard reports", allow_abbrev=False)
     merge.add_argument("shards", nargs="+", type=Path, metavar="SHARD.json")
@@ -629,6 +664,45 @@ def main(argv=None):
             debug_argv.extend(["--ex", str(ex_cmd)])
         return debug_point.main(debug_argv, prog="tardigrade debug")
     if args.command == "report":
+        if args.rejudge:
+            if args.markdown_summary:
+                parser.error("--rejudge cannot be combined with --markdown-summary")
+            if args.profile is None:
+                parser.error("report --rejudge requires --profile")
+            if not args.output:
+                parser.error("report --rejudge requires --output")
+            candidates = [Path(p) for p in (args.paths or ())] + [
+                Path(p) for p in (args.input or ())
+            ]
+            if len(candidates) != 1:
+                parser.error("report --rejudge requires exactly one input report path")
+            sys.path.insert(0, str(RUNTIME / "scripts"))
+            from profile_loader import ProfileError
+            from rejudge_report import rejudge_report_file
+
+            target_root = (
+                args.repo_root.expanduser().resolve()
+                if args.repo_root is not None
+                else RUNTIME
+            )
+            try:
+                rejudged = rejudge_report_file(
+                    candidates[0],
+                    args.profile,
+                    repo_root=target_root,
+                    fail_on_unclassified_findings=bool(
+                        args.fail_on_unclassified_findings
+                    ),
+                    require_complete_state_search=bool(
+                        args.require_complete_state_search
+                    ),
+                    allow_empty_corpus=bool(args.allow_empty_corpus),
+                    require_expected_points=bool(args.require_expected_points),
+                )
+                _write_json_atomic(Path(args.output), rejudged)
+            except (OSError, ValueError, ProfileError) as exc:
+                parser.exit(2, f"tardigrade report: {exc}\n")
+            return 0
         if args.markdown_summary:
             sys.path.insert(0, str(RUNTIME / "scripts"))
             from markdown_summary import main as markdown_summary_main
