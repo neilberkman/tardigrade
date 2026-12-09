@@ -71,18 +71,27 @@ Look at two blocks in `perf.json`:
    `checkpoint_writes_s`, `snapshot_capture_s`, `snapshot_verification_s`, and
    `report_and_other_s`.
 2. **`audit.boot_time_breakdown.steady_state.shares`** — Splits steady-state
-   per-boot time into six mutually exclusive components:
+   per-boot time into seven mutually exclusive components:
    - `emulator_start_and_load_s`
+   - `host_clock_wait_s`
    - `pre_first_persistent_read_s`
    - `cut_boot_s`
    - `followup_boots_s`
    - `state_probe_s`
    - `harness_and_stimulus_waits_s`
 
+   Each row's `boot_time_breakdown` also records its emulation throughput and
+   wall-vs-emulated ratio (`executed_instructions`, `emulated_s`,
+   `emulation_host_s`, `instructions_per_host_s`, and
+   `host_to_emulated_ratio`), and `audit.boot_time_breakdown.emulation_rate`
+   reports campaign percentiles for `instructions_per_host_s` and
+   `host_to_emulated_ratio` across all booted states.
+
 ### Bottleneck-to-knob decision table
 
 | Where time is spent | What to enable / tune | Notes & guardrails |
 |---|---|---|
+| High `host_clock_wait_s` or `host_to_emulated_ratio >= 1.0` with low `instructions_per_host_s` | Keep `emulation.advance_immediately: true` (default) | Immediate advance removes host-clock pacing when boots finish their compute faster than their emulated length. It does not speed up compute-bound boots where host emulation already runs slower than emulated time. |
 | High `calibration_s` across repeated runs | `--reuse-calibration <path>` + `fault_sweep.calibration_stop` / `fault_sweep.calibration_time_slice` | Cache key hashes ELF, images, platform, peripherals, and runtime code. Pin `--reuse-calibration-sha256` in shared CI. |
 | High `pre_first_persistent_read_s` (>15% of boot time) | `state_search.snapshot_start: true` | Captures a snapshot right before the first persistent read; self-verifies against cold boots every `verify_every` boots. Skip when early boot is only a few milliseconds (verification overhead can exceed savings). |
 | High `cut_boot_s` across many `state_search` states | `state_search.workers` / `--workers N` and `state_search.read_set_reuse: true` | Concurrent workers scale linearly on multi-core hosts with byte-identical commit order. `read_set_reuse` skips boots whose read set is unchanged. |
@@ -396,6 +405,65 @@ fault_sweep:
 When recovery boots sit in an idle loop or fault handler waiting for
 `run_duration` to expire, early-stop hooks cut each boot from seconds to
 milliseconds:
+
+### `emulation.advance_immediately` and diagnosing host-paced vs compute-bound boots
+
+By default (`emulation.advance_immediately: true`), Tardigrade enables Renode's
+`emulation SetGlobalAdvanceImmediately` so idle wait-for-interrupt intervals
+advance virtual time without sleeping on the host clock.
+
+**When immediate time advance helps:** Immediate advance saves wall time only
+when a boot finishes its CPU compute faster than its emulated length (for
+example, idle or wait-for-interrupt boots, or short busy bursts followed by an
+idle wait). On a compute-bound boot—or on a slower host where host emulation
+already takes longer than the boot's emulated duration—the emulated clock never
+runs ahead of the host clock, so immediate advance cannot save time there.
+
+To tell a host-paced boot from a compute-bound boot without attaching a
+profiler, inspect the emulation rate fields in each row's `boot_time_breakdown`
+and the campaign percentiles under
+`summary.runtime_sweep.boot_time_breakdown.emulation_rate` (also surfaced under
+`audit.boot_time_breakdown.emulation_rate` by `tardigrade perf analyze`):
+
+```json
+{
+  "boot_time_breakdown": {
+    "executed_instructions": 42000,
+    "emulated_s": 5.0,
+    "emulation_host_s": 4.98,
+    "instructions_per_host_s": 8433.735,
+    "host_to_emulated_ratio": 0.996,
+    "components": {
+      "host_clock_wait_s": 4.91
+    }
+  },
+  "campaign_summary": {
+    "boot_time_breakdown": {
+      "emulation_rate": {
+        "booted_states_with_rate": 24,
+        "booted_states_with_ratio": 24,
+        "instructions_per_host_s": { "p50": 8500.0, "p95": 12000.0 },
+        "host_to_emulated_ratio": { "p50": 0.995, "p95": 1.01 }
+      }
+    }
+  }
+}
+```
+
+How to read those fields:
+
+- **Host-paced (idle-bound) boot:** `host_to_emulated_ratio` is near or above
+  `1.0`, `instructions_per_host_s` is low, and `components.host_clock_wait_s`
+  is high. Enabling `emulation.advance_immediately: true` (the default) removes
+  that host-clock wait and drops `host_to_emulated_ratio` well below `1.0`.
+- **Compute-bound boot:** `host_to_emulated_ratio` is `>= 1.0`,
+  `instructions_per_host_s` is high (at the host's CPU emulation ceiling), and
+  `components.host_clock_wait_s` is near `0.0`. Immediate advance will not
+  speed up this boot; use parallel workers, `state_search.snapshot_start`,
+  `state_search.read_set_reuse`, `stimulus_early_stop`, or
+  `sweep_hash_bypass_symbols` instead.
+- **Fast idle boot (immediate advance working):** `host_to_emulated_ratio` is
+  well below `1.0` and `components.host_clock_wait_s` is `0.0`.
 
 ### `fault_handler_early_stop`
 

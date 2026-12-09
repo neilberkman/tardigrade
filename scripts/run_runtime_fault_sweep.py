@@ -96,6 +96,7 @@ from chain_corpus_command import validate_chain_corpus_symbol_command
 from boot_time_breakdown import (
     add_emulator_start_to_breakdown,
     build_boot_time_breakdown,
+    compute_emulation_rate,
 )
 from read_set_reuse import (
     _serialize_delta,
@@ -9175,6 +9176,9 @@ def _boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=
             'post_eval_s': _cycle_post_eval_s,
             'wall_time_breakdown': dict(status.get('wall_time_breakdown') or {}) if isinstance(status, dict) else {},
             'first_persistent_read': dict(status.get('first_persistent_read') or {}) if isinstance(status, dict) and isinstance(status.get('first_persistent_read'), dict) else None,
+            'executed_instructions': status.get('executed_instructions') if isinstance(status, dict) else None,
+            'emulated_s': status.get('emulated_s') if isinstance(status, dict) else None,
+            'elapsed_s': status.get('elapsed_s') if isinstance(status, dict) else None,
         }
     return record
 
@@ -9368,7 +9372,35 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
             + _c_non_stim_settle_s
             + _c_post_eval_s
         )
-        _c_measured_s = max(0.0, _cyc_t1 - _c_t0)
+        _c_measured_s = max(0.0, _cyc_t1 - _cyc_t0)
+        _c_emul_host_s = _c_host_clock_wait_s + _c_pre_first_read_s + _c_boot_exec_s
+        if _c_emul_host_s <= 0.0 and not _c_wt and _ft.get('elapsed_s') is not None:
+            _c_emul_host_s = max(0.0, float(_ft.get('elapsed_s') or 0.0))
+        _c_rate_fn = globals().get('compute_emulation_rate')
+        if callable(_c_rate_fn):
+            _c_rate = _c_rate_fn(
+                _ft.get('executed_instructions'),
+                _ft.get('emulated_s'),
+                _c_emul_host_s,
+            )
+        else:
+            _c_insns = _ft.get('executed_instructions')
+            _c_emul_s = _ft.get('emulated_s')
+            _c_rate = {
+                'executed_instructions': int(_c_insns) if isinstance(_c_insns, int) and not isinstance(_c_insns, bool) and _c_insns >= 0 else None,
+                'emulated_s': round(float(_c_emul_s), 6) if _c_emul_s is not None and not isinstance(_c_emul_s, bool) and float(_c_emul_s) >= 0.0 else None,
+                'emulation_host_s': round(_c_emul_host_s, 6),
+                'instructions_per_host_s': (
+                    round(float(_c_insns) / _c_emul_host_s, 3)
+                    if (_c_insns is not None and not isinstance(_c_insns, bool) and float(_c_insns) >= 0.0 and _c_emul_host_s > 0.0)
+                    else None
+                ),
+                'host_to_emulated_ratio': (
+                    round(_c_emul_host_s / float(_c_emul_s), 6)
+                    if (_c_emul_s is not None and not isinstance(_c_emul_s, bool) and float(_c_emul_s) > 0.0)
+                    else None
+                ),
+            }
         _rec['boot_time_breakdown'] = {
             'cycle': int(cycle_index_val),
             'measured_wall_s': round(_c_measured_s, 6),
@@ -9379,6 +9411,11 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
             'boot_execution_s': round(_c_boot_exec_s, 6),
             'state_probe_s': round(_c_probe_s, 6),
             'harness_and_stimulus_waits_s': round(_c_harness_s, 6),
+            'executed_instructions': _c_rate['executed_instructions'],
+            'emulated_s': _c_rate['emulated_s'],
+            'emulation_host_s': _c_rate['emulation_host_s'],
+            'instructions_per_host_s': _c_rate['instructions_per_host_s'],
+            'host_to_emulated_ratio': _c_rate['host_to_emulated_ratio'],
             'first_persistent_read': _ft.get('first_persistent_read'),
             'details': {
                 'outside_run_for_s': round(_c_outside_rf_s, 6),
@@ -9723,9 +9760,10 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                 _ft = cycle_record.pop('_followup_timing', None) or {}
                 _c_wt = _ft.get('wall_time_breakdown') or {}
                 _c_machine_load_s = _cyc_pre_load_s + float(_ft.get('load_extra_s', 0.0))
+                _c_host_clock_wait_s = max(0.0, float(_c_wt.get('host_clock_wait_s', 0.0)))
                 _c_pre_first_read_s = float(_c_wt.get('pre_first_persistent_read_s', 0.0))
                 _c_boot_exec_s = float(_c_wt.get('cut_boot_s', 0.0))
-                _c_boot_wall_s = _c_machine_load_s + _c_pre_first_read_s + _c_boot_exec_s
+                _c_boot_wall_s = _c_machine_load_s + _c_host_clock_wait_s + _c_pre_first_read_s + _c_boot_exec_s
                 _c_outside_rf_s = float(_c_wt.get('outside_run_for_s', 0.0))
                 _c_non_stim_settle_s = float(
                     _c_wt.get(
@@ -9751,15 +9789,49 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                     + _c_post_eval_s
                 )
                 _c_measured_s = max(0.0, _cyc_t1 - _cyc_t0)
+                _c_emul_host_s = _c_host_clock_wait_s + _c_pre_first_read_s + _c_boot_exec_s
+                if _c_emul_host_s <= 0.0 and not _c_wt and _ft.get('elapsed_s') is not None:
+                    _c_emul_host_s = max(0.0, float(_ft.get('elapsed_s') or 0.0))
+                _c_rate_fn = globals().get('compute_emulation_rate')
+                if callable(_c_rate_fn):
+                    _c_rate = _c_rate_fn(
+                        _ft.get('executed_instructions'),
+                        _ft.get('emulated_s'),
+                        _c_emul_host_s,
+                    )
+                else:
+                    _c_insns = _ft.get('executed_instructions')
+                    _c_emul_s = _ft.get('emulated_s')
+                    _c_rate = {
+                        'executed_instructions': int(_c_insns) if isinstance(_c_insns, int) and not isinstance(_c_insns, bool) and _c_insns >= 0 else None,
+                        'emulated_s': round(float(_c_emul_s), 6) if _c_emul_s is not None and not isinstance(_c_emul_s, bool) and float(_c_emul_s) >= 0.0 else None,
+                        'emulation_host_s': round(_c_emul_host_s, 6),
+                        'instructions_per_host_s': (
+                            round(float(_c_insns) / _c_emul_host_s, 3)
+                            if (_c_insns is not None and not isinstance(_c_insns, bool) and float(_c_insns) >= 0.0 and _c_emul_host_s > 0.0)
+                            else None
+                        ),
+                        'host_to_emulated_ratio': (
+                            round(_c_emul_host_s / float(_c_emul_s), 6)
+                            if (_c_emul_s is not None and not isinstance(_c_emul_s, bool) and float(_c_emul_s) > 0.0)
+                            else None
+                        ),
+                    }
                 cycle_record['boot_time_breakdown'] = {
                     'cycle': int(cycle_index),
                     'measured_wall_s': round(_c_measured_s, 6),
                     'boot_wall_s': round(_c_boot_wall_s, 6),
                     'machine_load_s': round(_c_machine_load_s, 6),
+                    'host_clock_wait_s': round(_c_host_clock_wait_s, 6),
                     'pre_first_persistent_read_s': round(_c_pre_first_read_s, 6),
                     'boot_execution_s': round(_c_boot_exec_s, 6),
                     'state_probe_s': round(_c_probe_s, 6),
                     'harness_and_stimulus_waits_s': round(_c_harness_s, 6),
+                    'executed_instructions': _c_rate['executed_instructions'],
+                    'emulated_s': _c_rate['emulated_s'],
+                    'emulation_host_s': _c_rate['emulation_host_s'],
+                    'instructions_per_host_s': _c_rate['instructions_per_host_s'],
+                    'host_to_emulated_ratio': _c_rate['host_to_emulated_ratio'],
                     'first_persistent_read': _ft.get('first_persistent_read'),
                     'details': {
                         'outside_run_for_s': round(_c_outside_rf_s, 6),
@@ -22425,7 +22497,26 @@ def _assemble_boot_time_breakdown(
     )
     host_clock_wait_s = max(0.0, float(wt.get('host_clock_wait_s', 0.0)))
     pre_first_read_s = max(0.0, float(wt.get('pre_first_persistent_read_s', 0.0)))
-    cut_boot_s = max(0.0, float(wt.get('cut_boot_s', 0.0))) + cal_phase1_wall_s
+    cut_boot_exec_s = max(0.0, float(wt.get('cut_boot_s', 0.0)))
+    cut_boot_s = cut_boot_exec_s + cal_phase1_wall_s
+    emulation_host_s = host_clock_wait_s + pre_first_read_s + cut_boot_exec_s
+    if (
+        emulation_host_s <= 0.0
+        and not wt
+        and isinstance(p2_status, dict)
+        and p2_status.get('elapsed_s') is not None
+    ):
+        emulation_host_s = max(0.0, float(p2_status.get('elapsed_s') or 0.0))
+    executed_instructions = (
+        p2_status.get('executed_instructions')
+        if isinstance(p2_status, dict)
+        else None
+    )
+    emulated_s = (
+        p2_status.get('emulated_s')
+        if isinstance(p2_status, dict)
+        else None
+    )
     cut_outside_rf_s = max(0.0, float(wt.get('outside_run_for_s', 0.0)))
     cut_non_stim_settle_s = max(
         0.0,
@@ -22532,6 +22623,9 @@ def _assemble_boot_time_breakdown(
         first_persistent_read=first_persistent_read,
         followup_boots=followup_boots_list,
         details=details,
+        executed_instructions=executed_instructions,
+        emulated_s=emulated_s,
+        host_execution_s=emulation_host_s,
     )
 
 

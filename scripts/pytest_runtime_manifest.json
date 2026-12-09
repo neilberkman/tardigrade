@@ -213,6 +213,7 @@
     "tests/test_r69_auth_equiv_and_freshness_oracle.py": 0.1,
     "tests/test_r69_ci_sharding_and_dedup.py": 3.16,
     "tests/test_r69_corpus_replay_signatures_keys.py": 0.39,
+    "tests/test_r69_emulation_rate_telemetry.py": 0.21,
     "tests/test_r69_second_firmware_issues.py": 2.11,
     "tests/test_r69_validation_completeness_snapshot_cap.py": 0.1,
     "tests/test_r69_verdict_classification_soundness.py": 0.1,

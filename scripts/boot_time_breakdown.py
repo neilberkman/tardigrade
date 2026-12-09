@@ -50,6 +50,61 @@ def _coerce_nonneg_float(value):
     return numeric
 
 
+def _coerce_optional_nonneg_float(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(numeric) or math.isinf(numeric) or numeric < 0.0:
+        return None
+    return numeric
+
+
+def _coerce_optional_nonneg_int(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(numeric) or math.isinf(numeric) or numeric < 0.0:
+        return None
+    return int(numeric)
+
+
+def compute_emulation_rate(executed_instructions, emulated_s, emulation_host_s):
+    """Compute per-boot emulation throughput and host-to-emulated time ratio.
+
+    Returns finite non-negative values, or None when an input or denominator
+    is missing or zero.
+    """
+    insns = _coerce_optional_nonneg_int(executed_instructions)
+    emul_s = _coerce_optional_nonneg_float(emulated_s)
+    host_s = _coerce_optional_nonneg_float(emulation_host_s)
+
+    rate = None
+    if insns is not None and host_s is not None and host_s > 0.0:
+        raw_rate = float(insns) / host_s
+        if not (math.isnan(raw_rate) or math.isinf(raw_rate)) and raw_rate >= 0.0:
+            rate = round(raw_rate, 3)
+
+    ratio = None
+    if emul_s is not None and emul_s > 0.0 and host_s is not None:
+        raw_ratio = host_s / emul_s
+        if not (math.isnan(raw_ratio) or math.isinf(raw_ratio)) and raw_ratio >= 0.0:
+            ratio = round(raw_ratio, 6)
+
+    return {
+        'executed_instructions': insns,
+        'emulated_s': round(emul_s, 6) if emul_s is not None else None,
+        'emulation_host_s': round(host_s, 6) if host_s is not None else None,
+        'instructions_per_host_s': rate,
+        'host_to_emulated_ratio': ratio,
+    }
+
+
 def boot_time_tolerance_s(measured_s):
     """Return the stated reconciliation tolerance in seconds for a wall duration."""
     measured = _coerce_nonneg_float(measured_s)
@@ -74,6 +129,9 @@ def build_boot_time_breakdown(
     first_persistent_read=None,
     followup_boots=None,
     details=None,
+    executed_instructions=None,
+    emulated_s=None,
+    host_execution_s=None,
 ):
     """Build a canonical per-boot wall-time breakdown dictionary."""
     measured = round(_coerce_nonneg_float(measured_boot_wall_s), 6)
@@ -110,6 +168,21 @@ def build_boot_time_breakdown(
     if first_read.get('observable') is not True:
         shares['pre_first_persistent_read'] = None
 
+    if host_execution_s is not None:
+        emul_host_s = _coerce_optional_nonneg_float(host_execution_s)
+    else:
+        comp_emul_s = (
+            normalized_components['host_clock_wait_s']
+            + normalized_components['pre_first_persistent_read_s']
+            + normalized_components['cut_boot_s']
+        )
+        emul_host_s = comp_emul_s if comp_emul_s > 0.0 else measured
+    rate_metrics = compute_emulation_rate(
+        executed_instructions=executed_instructions,
+        emulated_s=emulated_s,
+        emulation_host_s=emul_host_s,
+    )
+
     record = {
         'schema_version': BOOT_TIME_BREAKDOWN_SCHEMA_VERSION,
         'measured_boot_wall_s': measured,
@@ -119,6 +192,11 @@ def build_boot_time_breakdown(
         'within_tolerance': within_tolerance,
         'components': normalized_components,
         'shares': shares,
+        'executed_instructions': rate_metrics['executed_instructions'],
+        'emulated_s': rate_metrics['emulated_s'],
+        'emulation_host_s': rate_metrics['emulation_host_s'],
+        'instructions_per_host_s': rate_metrics['instructions_per_host_s'],
+        'host_to_emulated_ratio': rate_metrics['host_to_emulated_ratio'],
         'first_persistent_read': first_read,
         'followup_boots': followup_list,
     }
@@ -154,6 +232,9 @@ def add_emulator_start_to_breakdown(breakdown, emulator_start_s):
         first_persistent_read=breakdown.get('first_persistent_read'),
         followup_boots=breakdown.get('followup_boots'),
         details=details,
+        executed_instructions=breakdown.get('executed_instructions'),
+        emulated_s=breakdown.get('emulated_s'),
+        host_execution_s=breakdown.get('emulation_host_s'),
     )
 
 
@@ -222,6 +303,13 @@ def summarize_boot_time_breakdowns(rows):
     session_starts = 0
     session_startup_s = 0.0
     followup_cycle_values = []
+    followup_rate_values = []
+    followup_ratio_values = []
+    rate_values = []
+    ratio_values = []
+    total_executed_instructions = 0
+    total_emulated_s = 0.0
+    total_emulation_host_s = 0.0
     observable_states = 0
     observed_states = 0
     unobserved_states = 0
@@ -263,6 +351,22 @@ def summarize_boot_time_breakdowns(rows):
         else:
             states_outside_tolerance += 1
 
+        insns_val = _coerce_optional_nonneg_int(bd.get('executed_instructions'))
+        if insns_val is not None:
+            total_executed_instructions += insns_val
+        emul_val = _coerce_optional_nonneg_float(bd.get('emulated_s'))
+        if emul_val is not None:
+            total_emulated_s += emul_val
+        emul_host_val = _coerce_optional_nonneg_float(bd.get('emulation_host_s'))
+        if emul_host_val is not None:
+            total_emulation_host_s += emul_host_val
+        rate_val = _coerce_optional_nonneg_float(bd.get('instructions_per_host_s'))
+        if rate_val is not None:
+            rate_values.append(rate_val)
+        ratio_val = _coerce_optional_nonneg_float(bd.get('host_to_emulated_ratio'))
+        if ratio_val is not None:
+            ratio_values.append(ratio_val)
+
         for cycle in bd.get('followup_boots') or ():
             if not isinstance(cycle, dict):
                 continue
@@ -270,6 +374,12 @@ def summarize_boot_time_breakdowns(rows):
                 followup_cycle_values.append(_coerce_nonneg_float(cycle.get('boot_wall_s')))
             elif 'measured_wall_s' in cycle:
                 followup_cycle_values.append(_coerce_nonneg_float(cycle.get('measured_wall_s')))
+            c_rate = _coerce_optional_nonneg_float(cycle.get('instructions_per_host_s'))
+            if c_rate is not None:
+                followup_rate_values.append(c_rate)
+            c_ratio = _coerce_optional_nonneg_float(cycle.get('host_to_emulated_ratio'))
+            if c_ratio is not None:
+                followup_ratio_values.append(c_ratio)
 
         fpr = bd.get('first_persistent_read')
         if isinstance(fpr, dict):
@@ -363,10 +473,25 @@ def summarize_boot_time_breakdowns(rows):
             'shares': steady_shares,
             'percentiles_s': steady_percentiles_s,
         },
+        'emulation_rate': {
+            'booted_states_with_rate': len(rate_values),
+            'booted_states_with_ratio': len(ratio_values),
+            'total_executed_instructions': int(total_executed_instructions),
+            'total_emulated_s': round(total_emulated_s, 6),
+            'total_emulation_host_s': round(total_emulation_host_s, 6),
+            'instructions_per_host_s': compute_percentiles(rate_values),
+            'host_to_emulated_ratio': compute_percentiles(ratio_values),
+        },
         'followup_boot_cycles': {
             'count': len(followup_cycle_values),
             'total_s': round(sum(followup_cycle_values), 6),
             'percentiles_s': compute_percentiles(followup_cycle_values),
+            'emulation_rate': {
+                'cycles_with_rate': len(followup_rate_values),
+                'cycles_with_ratio': len(followup_ratio_values),
+                'instructions_per_host_s': compute_percentiles(followup_rate_values),
+                'host_to_emulated_ratio': compute_percentiles(followup_ratio_values),
+            },
         },
         'first_persistent_read': {
             'observable_states': observable_states,
