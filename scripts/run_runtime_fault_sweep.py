@@ -7075,7 +7075,8 @@ def capture_boot_registers():
             snapshot[name] = 'error:{}'.format(e)
     return snapshot
 
-# Reset mode: warm (machine Reset) or cold (full machine recreate).
+# Reset mode: warm (machine Reset + clear volatile_regions) or
+# cold (save NVM, machine Reset, restore NVM, clear volatile_regions).
 reset_mode = get_optional_var('reset_mode', 'warm')
 if reset_mode not in ('warm', 'cold'):
     reset_mode = 'warm'
@@ -13175,21 +13176,21 @@ def prepare_recovery_shell_state():
     }
 
 def prepare_cold_reset(apply_tracking_gate=True):
-    # Cold reset: save NVM, destroy and recreate machine, restore NVM.
-    # This exercises the full hardware init path, catching issues that
-    # warm reset (which preserves peripheral state) would miss.
+    # Cold reset mode: save NVM contents, run machine Reset, then restore NVM.
+    # Renode does not tear down and recreate peripherals here (doing so would
+    # invalidate all peripheral handles); volatile_regions are cleared afterward
+    # by prepare_recovery_shell_state().
     b = backend
     if b['kind'] == 'mram':
         nvm_size = int(b['data'].Size)
         nvm_snapshot = b['data'].ReadBytes(0, nvm_size)
+    elif b['kind'] == 'slow':
+        nvm_size = int(b['data'].Nvm.Size)
+        nvm_snapshot = b['data'].Nvm.ReadBytes(0, nvm_size)
     else:
         flash_ref = b['data'].Flash
         nvm_size = int(flash_ref.Size)
         nvm_snapshot = flash_ref.ReadBytes(0, nvm_size)
-    # Warm reset is the best we can do in Renode without full machine
-    # teardown/recreate (which would invalidate all peripheral references).
-    # The NVM save/restore ensures we at least clear any cached peripheral
-    # state that survives a normal reset.
     _machine_reset(apply_tracking_gate=apply_tracking_gate)
     # Restore the NVM contents that were saved before reset.
     if b['kind'] == 'mram':

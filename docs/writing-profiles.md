@@ -1683,7 +1683,7 @@ fault_sweep:
   reset_mode: cold # default: warm
 ```
 
-`warm` does `machine Reset` (CPU reset, NVM persists). `cold` saves NVM state, resets the entire machine, then restores NVM — models a full power cycle where volatile state (SRAM, peripheral registers) is lost.
+Both modes run `machine Reset` and clear the declared `volatile_regions` before the recovery boot. `cold` also saves and restores the NVM contents around the reset. Neither tears down or recreates peripherals. Use `retained_regions` for RAM preserved across warm resets (and `power_domain` with `vbat_present: true` for backup-domain retention across power loss).
 
 ### Flash interrupted-operation outcomes
 
@@ -6884,7 +6884,7 @@ Renode emulation clock settings.
 | `max_heuristic_points` | int (> 0) \| `null` | `2000` | `sweep_strategy: heuristic` | Maximum points selected by heuristic strategy (`null` disables the cap). |
 | `max_distinct_states` | int (> 0) | none | `sweep_strategy: distinct_states` | Maximum distinct first-cut states selected by `distinct_states` strategy. |
 | `quick_use_heuristic` | bool | `false` | always | Use heuristic selection when `--quick` is requested. |
-| `reset_mode` | string | `warm` | always | Reset type between fault and recovery (`warm` or `cold`). |
+| `reset_mode` | string | `warm` | always | Reset mode between fault and recovery (`warm` or `cold`). Both run `machine Reset` and clear `volatile_regions` without recreating peripherals; `cold` also saves and restores NVM around the reset. |
 | `i2c_fault_config` | mapping | none | I2C fault type in fault types | I2C proxy fault peripheral, address, fault types, transaction index, and seed. |
 | `durability_model` | string | `direct` | `writeback` requires `evaluation_mode: execute` | Persistence model: `direct` (write-through) or `writeback` (buffered). |
 | `writeback` | mapping | defaults | `durability_model: writeback` | Writeback buffer capacity, domains, explicit flush barriers, and erase-flush behavior. |
