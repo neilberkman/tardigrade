@@ -3436,6 +3436,8 @@ def run_multi_component_sweep(
                 fault_end=None,
                 max_cuts=None,
                 repo_root=repo_root,
+                point_ids_only=True,
+                reuse_plan=component_plan,
             )
             component_not_requested_expected_points = (
                 _not_requested_expected_points_for_plans(
