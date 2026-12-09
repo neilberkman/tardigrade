@@ -129,6 +129,7 @@ CORPUS_REFUSAL_RULES = (
     "incomplete_replay_evidence",
     "incomplete_replay_status",
     "invalid_delta",
+    "invalid_output",
     "invalid_supersession",
     "missing_final_replay_row",
     "missing_replay_record",
@@ -657,10 +658,19 @@ def delta_payload_sha256(delta: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical(_plain(payload)).encode("ascii")).hexdigest()
 
 
+def _target_lock_path(target: Path) -> Path:
+    resolved = str(target.expanduser().resolve())
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:32]
+    uid = getattr(os, "getuid", lambda: 0)()
+    lock_dir = Path(tempfile.gettempdir()) / "tardigrade-corpus-locks-{}".format(uid)
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    return lock_dir / "{}.lock".format(digest)
+
+
 @contextmanager
 def _target_lock(target: Path):
     target.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target.with_name("." + target.name + ".lock")
+    lock_path = _target_lock_path(target)
     with lock_path.open("a+b") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
@@ -669,7 +679,7 @@ def _target_lock(target: Path):
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
-def _create_umask_temp_file(directory: Path, prefix: str, suffix: str) -> tuple[int, str]:
+def create_umask_temp_file(directory: Path, prefix: str, suffix: str) -> tuple[int, str]:
     """Create a unique temp file honoring the process umask (unlike mkstemp 0600)."""
     for _ in range(100):
         candidate = str(directory / f"{prefix}{secrets.token_hex(6)}{suffix}")
@@ -683,6 +693,9 @@ def _create_umask_temp_file(directory: Path, prefix: str, suffix: str) -> tuple[
         except FileExistsError:
             continue
     raise OSError(errno.EEXIST, "could not create unique temporary file", str(directory))
+
+
+_create_umask_temp_file = create_umask_temp_file
 
 
 def _write_text_atomic_unlocked(target: Path, text: str) -> None:

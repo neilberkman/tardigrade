@@ -2566,6 +2566,7 @@
                       "incomplete_replay_evidence",
                       "incomplete_replay_status",
                       "invalid_delta",
+                      "invalid_output",
                       "invalid_supersession",
                       "missing_final_replay_row",
                       "missing_replay_record",

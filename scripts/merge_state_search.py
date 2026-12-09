@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import tempfile
 from pathlib import Path
@@ -1395,13 +1396,19 @@ def merge_files(paths, output):
     except (KeyError, TypeError, AttributeError, IndexError) as exc:
         raise ValueError(f"malformed state search shard report ({exc})") from exc
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=output.parent, delete=False, mode="w", encoding="utf-8") as stream:
-        temporary = Path(stream.name)
-        try:
+    from chain_corpus import create_umask_temp_file
+
+    descriptor, temporary_name = create_umask_temp_file(
+        output.parent, prefix="." + output.name + ".", suffix=".tmp"
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(result, stream, indent=2, sort_keys=True)
             stream.write("\n")
-            stream.close()
-            temporary.replace(output)
-        finally:
-            temporary.unlink(missing_ok=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
     return result
