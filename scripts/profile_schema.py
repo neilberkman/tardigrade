@@ -396,7 +396,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("max_reset_vector_offset", "int", "none", "always", "Maximum allowed offset of the reset vector from slot base."),
             _f("memory_checks", "list<mapping>", "`[]`", "always", "Post-boot word/halfword/byte memory comparison assertions."),
             _f("terminal_after_reset", "bool", "`false`", "`evaluation_mode: execute`", "Require execution to reach a terminal state after reset."),
-            _f("allow_fault_after_success", "bool", "`false`", "`evaluation_mode: execute`", "Treat a fault injected after success criteria are already satisfied as non-failing."),
+            _f("allow_fault_after_success", "bool", "`false`", "`evaluation_mode: execute`", "Suppress deliberate post-success fault handlers (`IPSR` 3-6, fault-vector entry, and active-handler `CFSR`/`HFSR`) when all success criteria held before the fault and still hold at run end."),
             _f("approved_image_running", "mapping", "none", "`evaluation_mode: execute`", "Verify an approved image continues executing across a post-boot dwell window."),
         ),
     ),

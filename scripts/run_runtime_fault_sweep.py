@@ -14874,7 +14874,11 @@ def collect_recovery_execution_evidence(
     elif fault_exception_fatal:
         evidence['hardfault_handler_active'] = True
     evidence['hardfault_observed'] = bool(
-        (has_fault_status_regs and (cfsr != 0 or hfsr != 0))
+        (
+            has_fault_status_regs
+            and (cfsr != 0 or hfsr != 0)
+            and not (suppress_post_success_fault and fault_exception_active)
+        )
         or lockup_observed
         or fault_exception_fatal
         or evidence.get('hardfault_handler_active')
@@ -17462,8 +17466,24 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         )
 
     def _post_vtor_fault_active():
+        ipsr_now = _read_cpu_ipsr(cpu_ref)
+        _allow_post_fault = bool(
+            (effective_criteria or {}).get(
+                'allow_fault_after_success',
+                globals().get('success_allow_fault_after_success', False),
+            )
+        )
         if _has_fault_status_regs:
-            return as_int(bus.ReadDoubleWord(0xE000ED28)) != 0
+            if as_int(bus.ReadDoubleWord(0xE000ED28)) == 0:
+                return False
+            if ipsr_now in (3, 4, 5, 6) and _allow_post_fault:
+                _ft_now = _build_fault_timing_snapshot(current_ipsr_now=ipsr_now)
+                if (
+                    _ft_now.get('checks_held_before_fault') is True
+                    and not _ft_now.get('uncorrectable_read_triggered_fault')
+                ):
+                    return False
+            return True
         # ARMv6-M has no CFSR/HFSR; base fault detection on IPSR and lockup only.
         try:
             if bool(getattr(cpu_ref, 'IsLockedUp', False)):
@@ -17472,14 +17492,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             pass
         if (_read_cpu_pc_fast(cpu_ref) & ~1) == 0xEFFFFFFE:
             return True
-        ipsr_now = _read_cpu_ipsr(cpu_ref)
         if ipsr_now in (3, 4, 5, 6):
-            _allow_post_fault = bool(
-                (effective_criteria or {}).get(
-                    'allow_fault_after_success',
-                    globals().get('success_allow_fault_after_success', False),
-                )
-            )
             if _allow_post_fault:
                 _ft_now = _build_fault_timing_snapshot(current_ipsr_now=ipsr_now)
                 if (

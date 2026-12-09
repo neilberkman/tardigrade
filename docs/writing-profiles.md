@@ -1111,14 +1111,16 @@ success_criteria:
 
 `allow_fault_after_success: true` requires `evaluation_mode: execute` and at
 least one observable `success_criteria` check. When opted in, Tardigrade
-suppresses the `IPSR` 3–6 and `HardFault`/`BusFault` vector-entry escalation
-only when **all** of the following hold:
+suppresses the `IPSR` 3–6, `HardFault`/`BusFault` vector-entry, and active
+fault-handler `CFSR`/`HFSR` escalation only when **all** of the following hold:
 
 - Every configured success check held outside a fault exception before the
   active fault began (and no configured criterion was skipped on a follow-up
   cycle).
 - All configured success checks still hold at run end.
-- `CFSR` and `HFSR` are zero at run end.
+- The CPU remains in the post-success fault exception (`IPSR` 3–6) if `CFSR` or
+  `HFSR` is nonzero (a fault that returned to thread mode leaving sticky
+  `CFSR`/`HFSR` set on ARMv7-M/v8-M still classifies as `hard_fault`).
 - The active fault was not triggered by an `uncorrectable` MRAM read (uncorrectable
   NVM reads are never suppressed).
 
@@ -6774,7 +6776,7 @@ Renode emulation clock settings.
 | `max_reset_vector_offset` | int | none | always | Maximum allowed offset of the reset vector from slot base. |
 | `memory_checks` | list<mapping> | `[]` | always | Post-boot word/halfword/byte memory comparison assertions. |
 | `terminal_after_reset` | bool | `false` | `evaluation_mode: execute` | Require execution to reach a terminal state after reset. |
-| `allow_fault_after_success` | bool | `false` | `evaluation_mode: execute` | Treat a fault injected after success criteria are already satisfied as non-failing. |
+| `allow_fault_after_success` | bool | `false` | `evaluation_mode: execute` | Suppress deliberate post-success fault handlers (`IPSR` 3-6, fault-vector entry, and active-handler `CFSR`/`HFSR`) when all success criteria held before the fault and still hold at run end. |
 | `approved_image_running` | mapping | none | `evaluation_mode: execute` | Verify an approved image continues executing across a post-boot dwell window. |
 
 ### `success_criteria.approved_image_running`
