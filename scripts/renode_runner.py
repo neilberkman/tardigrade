@@ -373,6 +373,30 @@ def configured_renode_point_budget(env: Dict[str, str]) -> Optional[float]:
     return parse_renode_point_timeout(env)
 
 
+def configured_renode_control_budget(env: Dict[str, str]) -> Optional[float]:
+    """Return explicit clean-control wall-clock budget when set via CLI or env."""
+    if "OTA_RENODE_CONTROL_TIMEOUT_S" not in env:
+        return None
+    raw = env.get("OTA_RENODE_CONTROL_TIMEOUT_S", "")
+    if not str(raw).strip():
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RuntimeError(
+            "Invalid OTA_RENODE_CONTROL_TIMEOUT_S='{}' (must be numeric)".format(raw)
+        )
+    if not math.isfinite(value):
+        raise RuntimeError(
+            "Invalid OTA_RENODE_CONTROL_TIMEOUT_S='{}' (must be a finite number)".format(
+                raw
+            )
+        )
+    if value <= 0:
+        return None
+    return value
+
+
 DEFAULT_SWEEP_DEADLINE_RESERVE_S = 30.0
 
 
@@ -1306,6 +1330,7 @@ def run_single_point(
     calibration: bool = False,
     keep_run_artifacts: bool = False,
     expected_fault_type: Optional[str] = None,
+    control_budget_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Run a single fault point (or calibration) via renode-test."""
     label = "calibration" if calibration else ("control" if is_control else "fault_{}".format(fault_at))
@@ -1352,7 +1377,22 @@ def run_single_point(
         single_point_timeout_m = max(single_point_timeout_m, robot_timeout_override_m)
 
     explicit_point_budget = configured_renode_point_budget(env)
-    if (
+    effective_control_budget: Optional[float] = None
+    if is_control and not calibration:
+        effective_control_budget = (
+            float(control_budget_s)
+            if control_budget_s is not None
+            else configured_renode_control_budget(env)
+        )
+        if (
+            effective_control_budget is not None
+            and not any(str(v).startswith("POINT_BUDGET_S:") for v in robot_vars)
+        ):
+            extra_budget_vars = ["POINT_BUDGET_S:{}".format(effective_control_budget)]
+            if not any(str(v).startswith("POINT_BUDGET_LABEL:") for v in robot_vars):
+                extra_budget_vars.append("POINT_BUDGET_LABEL:control_budget")
+            robot_vars = merge_robot_vars(robot_vars, extra_budget_vars)
+    elif (
         not calibration
         and explicit_point_budget is not None
         and not any(str(v).startswith("POINT_BUDGET_S:") for v in robot_vars)
@@ -1387,6 +1427,11 @@ def run_single_point(
     timeout_s = parse_renode_point_timeout(env)
     if calibration and timeout_s is not None:
         timeout_s = max(timeout_s, 900.0)
+    elif is_control and timeout_s is not None:
+        control_floor_s = 600.0
+        if effective_control_budget is not None:
+            control_floor_s = max(control_floor_s, float(effective_control_budget) + 60.0)
+        timeout_s = max(timeout_s, control_floor_s)
     if profile_timeout_m is not None:
         profile_timeout_s = float(profile_timeout_m) * 60.0
         timeout_s = (

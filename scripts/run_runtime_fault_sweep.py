@@ -3055,6 +3055,7 @@ def _parse_point_budget_var(raw):
 
 point_budget_raw = get_optional_var('point_budget_s', '').strip()
 point_budget_s = _parse_point_budget_var(point_budget_raw)
+point_budget_label = get_optional_var('point_budget_label', 'point_budget').strip() or 'point_budget'
 _active_point_start_t = None
 _active_point_deadline = None
 _active_point_budget_exceeded = False
@@ -4739,7 +4740,8 @@ def _point_budget_is_exceeded():
 
 def _point_budget_timeout_reason():
     """Format the canonical wall_timeout stop reason for per-point budget expiry."""
-    return 'wall_timeout({:.1f}s;point_budget)'.format(_point_budget_elapsed_s())
+    label = str(globals().get('point_budget_label') or 'point_budget').strip() or 'point_budget'
+    return 'wall_timeout({:.1f}s;{})'.format(_point_budget_elapsed_s(), label)
 
 
 boundary_setup_env = get_optional_var('boundary_setup_env', '')
@@ -37603,7 +37605,7 @@ def _apply_audit_session_request(cmd, req):
     global torn_word_point_modes, trace_replay_cross_check_every
     global trace_replay_cross_check_cuts
     global read_fault_stats, _writeback_preflight_before_machine_writes
-    global point_budget_s
+    global point_budget_s, point_budget_label
 
     _SESSION_VAR_OVERRIDES.clear()
     raw_overrides = req.get('var_overrides')
@@ -37613,6 +37615,7 @@ def _apply_audit_session_request(cmd, req):
 
     _req_pb_raw = get_optional_var('point_budget_s', '').strip()
     point_budget_s = _parse_point_budget_var(_req_pb_raw)
+    point_budget_label = get_optional_var('point_budget_label', 'point_budget').strip() or 'point_budget'
 
     result_file = str(req['result_file'])
     if req.get('expected_exec_sha256'):

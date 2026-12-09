@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import base64
 import copy
+import inspect
 import os
+import re
 import sys
 import importlib.util
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -83,6 +85,8 @@ from renode_runner import (
     _synthetic_deadline_exceeded_results,
     _synthetic_failed_batch_results,
     _validate_batch_results,
+    configured_renode_control_budget,
+    configured_renode_point_budget,
     merge_robot_vars,
     quick_subset,
     remaining_deadline_seconds,
@@ -183,9 +187,195 @@ def build_control_robot_vars(
     )
 
 
+_CONTROL_BUDGET_TIMEOUT_RE = re.compile(
+    r"wall_timeout\(\s*([0-9]+(?:\.[0-9]+)?)s\s*;\s*(point_budget|control_budget)\s*\)"
+)
+
+
+class CleanControlFailedError(RuntimeError):
+    """Raised when the clean control fails validation before fault dispatch."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        control_result: Optional[Dict[str, Any]] = None,
+        expected_outcome: Optional[str] = None,
+        observed_outcome: Optional[str] = None,
+        is_timeout: bool = False,
+        stop_reason: Optional[str] = None,
+        stop_phase: Optional[str] = None,
+        budget_s: Optional[float] = None,
+        budget_kind: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.control_result = (
+            dict(control_result) if isinstance(control_result, dict) else None
+        )
+        self.expected_outcome = expected_outcome
+        self.observed_outcome = observed_outcome
+        self.is_timeout = bool(is_timeout)
+        self.stop_reason = stop_reason
+        self.stop_phase = stop_phase
+        self.budget_s = budget_s
+        self.budget_kind = budget_kind
+
+
+def _format_budget_seconds(budget_s: float) -> str:
+    val = float(budget_s)
+    if val.is_integer():
+        return "{}s".format(int(val))
+    return "{:g}s".format(round(val, 3))
+
+
+def _callable_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _resolve_control_budget_s(
+    *,
+    profile: ProfileConfig,
+    explicit_control_budget_s: Optional[float] = None,
+    point_budget_s: Optional[float] = None,
+    calibration_elapsed_s: Optional[float] = None,
+) -> Optional[float]:
+    """Resolve the clean control's wall-clock budget separately from per-cut point_budget_s."""
+    if explicit_control_budget_s is not None:
+        return float(explicit_control_budget_s)
+    env_control = configured_renode_control_budget(os.environ)
+    if env_control is not None:
+        return env_control
+    if (
+        point_budget_s is not None
+        and calibration_elapsed_s is not None
+        and float(calibration_elapsed_s) > 0.0
+    ):
+        fault_sweep = getattr(profile, "fault_sweep", None)
+        cal_stop = getattr(fault_sweep, "calibration_stop", None)
+        cal_stopped_early = bool(
+            cal_stop is not None
+            and (
+                getattr(cal_stop, "address", None) is not None
+                or getattr(cal_stop, "success_criteria", False)
+            )
+        )
+        wear = getattr(getattr(profile, "memory", None), "flash_wear", None)
+        multi_cycle_wear = bool(
+            isinstance(wear, dict) and int(wear.get("cycles", 1) or 1) > 1
+        )
+        if not cal_stopped_early and not multi_cycle_wear:
+            boot_cycles = max(1, int(getattr(fault_sweep, "boot_cycles", 1) or 1))
+            derived = max(
+                30.0,
+                float(point_budget_s),
+                float(calibration_elapsed_s) * (2.0 + float(boot_cycles)) + 10.0,
+            )
+            return round(derived, 1)
+    return None
+
+
+def _extract_control_timeout_details(
+    result: Dict[str, Any],
+    *,
+    observed_outcome: str,
+    control_budget_s: Optional[float] = None,
+    point_budget_s: Optional[float] = None,
+) -> Tuple[bool, Optional[str], Optional[str], Optional[float], Optional[str]]:
+    """Return (is_timeout, stop_phase, stop_reason, budget_s, budget_kind) for a failed control."""
+    observations = [("control", result.get("signals"))]
+    for cycle in result.get("boot_cycles") or []:
+        if isinstance(cycle, dict):
+            observations.append(
+                ("cycle {}".format(cycle.get("cycle")), cycle.get("signals"))
+            )
+    stop_phase: Optional[str] = None
+    stop_reason: Optional[str] = None
+    budget_kind: Optional[str] = None
+    budget_s: Optional[float] = None
+    point_budget_flag = bool(result.get("point_budget_exceeded") is True)
+    for _label, signals in observations:
+        if not isinstance(signals, dict):
+            continue
+        if signals.get("point_budget_exceeded") is True:
+            point_budget_flag = True
+        for prefix in ("phase1", "phase2", "phase_followup"):
+            reason = str(signals.get(prefix + "_stop_reason") or "").strip()
+            if not reason:
+                continue
+            if stop_reason is None or "wall_timeout" in reason or "budget" in reason:
+                stop_phase = prefix
+                stop_reason = reason
+            match = _CONTROL_BUDGET_TIMEOUT_RE.search(reason)
+            if match:
+                budget_kind = match.group(2)
+                elapsed_from_reason = float(match.group(1))
+                if budget_kind == "point_budget":
+                    raw_b = (
+                        point_budget_s
+                        if point_budget_s is not None
+                        else result.get("point_budget_s")
+                    )
+                else:
+                    raw_b = (
+                        control_budget_s
+                        if control_budget_s is not None
+                        else (
+                            result.get("control_budget_s")
+                            if result.get("control_budget_s") is not None
+                            else result.get("point_budget_s")
+                        )
+                    )
+                try:
+                    budget_s = float(raw_b) if raw_b is not None else elapsed_from_reason
+                except (TypeError, ValueError):
+                    budget_s = elapsed_from_reason
+                break
+        if budget_kind is not None:
+            break
+
+    is_timeout = bool(
+        observed_outcome == "timeout"
+        or point_budget_flag
+        or (stop_reason is not None and stop_reason.startswith("wall_timeout"))
+    )
+    if is_timeout and budget_kind is None:
+        if point_budget_flag:
+            if control_budget_s is not None:
+                budget_kind = "control_budget"
+                budget_s = float(control_budget_s)
+            elif point_budget_s is not None:
+                budget_kind = "point_budget"
+                budget_s = float(point_budget_s)
+            elif result.get("point_budget_s") is not None:
+                budget_kind = "point_budget"
+                try:
+                    budget_s = float(result["point_budget_s"])
+                except (TypeError, ValueError):
+                    budget_s = None
+        elif control_budget_s is not None:
+            budget_kind = "control_budget"
+            budget_s = float(control_budget_s)
+    return is_timeout, stop_phase, stop_reason, budget_s, budget_kind
+
+
 def _validate_runtime_control_result(
     profile: ProfileConfig,
     result: Dict[str, Any],
+    *,
+    control_budget_s: Optional[float] = None,
+    point_budget_s: Optional[float] = None,
 ) -> None:
     """Fail closed when the clean control does not meet its profile contract."""
     expect = getattr(profile, "expect", None)
@@ -220,13 +410,42 @@ def _validate_runtime_control_result(
                         " fault_sweep.max_step_limit={}."
                     ).format(signals.get(prefix + "_instruction_limit"))
                     break
-        raise RuntimeError(
+        (
+            is_timeout,
+            stop_phase,
+            stop_reason,
+            budget_s,
+            budget_kind,
+        ) = _extract_control_timeout_details(
+            result,
+            observed_outcome=observed_outcome,
+            control_budget_s=control_budget_s,
+            point_budget_s=point_budget_s,
+        )
+        budget_note = ""
+        if is_timeout and budget_s is not None and budget_kind:
+            budget_label = (
+                "point budget" if budget_kind == "point_budget" else "control budget"
+            )
+            budget_note = " (exceeded {} {})".format(
+                _format_budget_seconds(budget_s), budget_label
+            )
+        raise CleanControlFailedError(
             "Clean control failed: expected outcome {!r}, observed {!r}. "
-            "Fault dispatch was aborted.{}".format(
+            "Fault dispatch was aborted.{}{}".format(
                 expected_outcome,
                 observed_outcome,
+                budget_note,
                 limit_detail,
-            )
+            ),
+            control_result=result,
+            expected_outcome=expected_outcome,
+            observed_outcome=observed_outcome,
+            is_timeout=is_timeout,
+            stop_reason=stop_reason,
+            stop_phase=stop_phase,
+            budget_s=budget_s,
+            budget_kind=budget_kind,
         )
 
     # Slot and marker checks describe successful application handoff.  They do
@@ -239,6 +458,15 @@ def _validate_runtime_control_result(
     if criteria is None:
         return
 
+    def _raise_control_error(msg: str) -> None:
+        raise CleanControlFailedError(
+            msg,
+            control_result=result,
+            expected_outcome=expected_outcome,
+            observed_outcome=observed_outcome,
+            is_timeout=False,
+        )
+
     for criterion_name in ("pc_in_slot", "vtor_in_slot"):
         expected_slot = str(
             getattr(criteria, criterion_name, "") or ""
@@ -248,7 +476,7 @@ def _validate_runtime_control_result(
             and expected_slot != "any"
             and observed_slot_name != expected_slot
         ):
-            raise RuntimeError(
+            _raise_control_error(
                 "Clean control failed: success_criteria.{} requires slot {!r}, "
                 "observed {!r}. Fault dispatch was aborted.".format(
                     criterion_name,
@@ -281,7 +509,7 @@ def _validate_runtime_control_result(
             and expected_hash_slot != "any"
             and observed_slot_name != expected_hash_slot
         ):
-            raise RuntimeError(
+            _raise_control_error(
                 "Clean control failed: success_criteria.image_hash_slot requires slot {!r}, "
                 "observed {!r}. Fault dispatch was aborted.".format(
                     expected_hash_slot,
@@ -291,7 +519,7 @@ def _validate_runtime_control_result(
 
         signals = result.get("signals")
         if not isinstance(signals, dict) or signals.get("marker_ok") is not True:
-            raise RuntimeError(
+            _raise_control_error(
                 "Clean control failed: configured image_hash was not confirmed. "
                 "Fault dispatch was aborted."
             )
@@ -307,7 +535,7 @@ def _validate_runtime_control_result(
             and not matched_image
             and not has_valid_digest
         ):
-            raise RuntimeError(
+            _raise_control_error(
                 "Clean control failed: configured image_hash was not confirmed. "
                 "Fault dispatch was aborted."
             )
@@ -324,7 +552,7 @@ def _validate_runtime_control_result(
         expected_image = str(getattr(criteria, "expected_image", "") or "").strip()
         if allowed_images:
             if inferred_image and inferred_image not in allowed_images:
-                raise RuntimeError(
+                _raise_control_error(
                     "Clean control failed: expected image in {!r}, observed {!r}. "
                     "Fault dispatch was aborted.".format(
                         allowed_images,
@@ -333,7 +561,7 @@ def _validate_runtime_control_result(
                 )
         elif expected_image:
             if inferred_image and inferred_image != expected_image:
-                raise RuntimeError(
+                _raise_control_error(
                     "Clean control failed: expected image {!r}, observed {!r}. "
                     "Fault dispatch was aborted.".format(
                         expected_image,
@@ -344,7 +572,7 @@ def _validate_runtime_control_result(
     approved_running = getattr(criteria, "approved_image_running", None)
     if approved_running is not None:
         if not hash_evidence_expected:
-            raise RuntimeError(
+            _raise_control_error(
                 "Clean control failed: success_criteria.approved_image_running "
                 "requires evaluation_mode 'execute'. Fault dispatch was aborted."
             )
@@ -356,7 +584,7 @@ def _validate_runtime_control_result(
             and expected_approved_slot != "any"
             and observed_slot_name != expected_approved_slot
         ):
-            raise RuntimeError(
+            _raise_control_error(
                 "Clean control failed: success_criteria.approved_image_running.slot "
                 "requires slot {!r}, observed {!r}. Fault dispatch was aborted.".format(
                     expected_approved_slot,
@@ -384,7 +612,7 @@ def _validate_runtime_control_result(
                 if failed_part is not None
                 else ""
             )
-            raise RuntimeError(
+            _raise_control_error(
                 "Clean control failed: configured approved_image_running was not "
                 "confirmed{}. Fault dispatch was aborted.".format(detail)
             )
@@ -401,7 +629,7 @@ def _validate_runtime_control_result(
         if not matched_image or (
             approved_images and matched_image not in approved_images
         ):
-            raise RuntimeError(
+            _raise_control_error(
                 "Clean control failed: expected approved image in {!r}, observed {!r}. "
                 "Fault dispatch was aborted.".format(
                     approved_images,
@@ -419,14 +647,14 @@ def _validate_runtime_control_result(
     except (TypeError, ValueError):
         expected_marker = 0
     if expected_marker == 0:
-        raise RuntimeError(
+        _raise_control_error(
             "Clean control failed: a configured success marker must use a "
             "non-zero sentinel. Fault dispatch was aborted."
         )
 
     signals = result.get("signals")
     if not isinstance(signals, dict) or signals.get("marker_ok") is not True:
-        raise RuntimeError(
+        _raise_control_error(
             "Clean control failed: configured success marker was not confirmed. "
             "Fault dispatch was aborted."
         )
@@ -437,7 +665,7 @@ def _validate_runtime_control_result(
     except (TypeError, ValueError):
         marker_actual = None
     if marker_actual != expected_marker:
-        raise RuntimeError(
+        _raise_control_error(
             "Clean control failed: expected marker {}, observed {}. "
             "Fault dispatch was aborted.".format(
                 _fmt_u32(expected_marker),
@@ -1928,6 +2156,7 @@ def run_runtime_sweep(
     deadline_monotonic: Optional[float] = None,
     deadline_reserve_s: float = 0.0,
     min_retry_budget_s: float = 0.0,
+    control_budget_s: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Run the full runtime fault sweep.
 
@@ -1997,6 +2226,7 @@ def run_runtime_sweep(
             deadline_monotonic=deadline_monotonic,
             deadline_reserve_s=deadline_reserve_s,
             min_retry_budget_s=min_retry_budget_s,
+            control_budget_s=control_budget_s,
         )
     finally:
         if audit_session is not None:
@@ -2043,11 +2273,19 @@ def _run_runtime_sweep_body(
     deadline_monotonic: Optional[float] = None,
     deadline_reserve_s: float = 0.0,
     min_retry_budget_s: float = 0.0,
+    control_budget_s: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     control_result: Optional[Dict[str, Any]] = None
     if include_control:
         max_fp = max(fault_points) if fault_points else 999999
         control_at = max(999999, max_fp) + 1
+        active_point_budget_s = configured_renode_point_budget(os.environ)
+        effective_control_budget_s = _resolve_control_budget_s(
+            profile=profile,
+            explicit_control_budget_s=control_budget_s,
+            point_budget_s=active_point_budget_s,
+            calibration_elapsed_s=calibration_elapsed_s,
+        )
         if audit_session is not None:
             expected_hash = next(
                 (
@@ -2057,28 +2295,45 @@ def _run_runtime_sweep_body(
                 ),
                 None,
             )
-            control_result = audit_session.run_control(
-                fault_at=control_at,
-                expected_exec_sha256=expected_hash,
-            )
+            run_ctrl_kwargs: Dict[str, Any] = {
+                "fault_at": control_at,
+                "expected_exec_sha256": expected_hash,
+            }
+            if (
+                effective_control_budget_s is not None
+                and _callable_accepts_kwarg(audit_session.run_control, "control_budget_s")
+            ):
+                run_ctrl_kwargs["control_budget_s"] = effective_control_budget_s
+            control_result = audit_session.run_control(**run_ctrl_kwargs)
         else:
-            control_result = run_single_point(
-                repo_root=repo_root,
-                renode_test=renode_test,
-                robot_suite=robot_suite,
-                profile=profile,
-                fault_at=control_at,
-                robot_vars=control_robot_vars,
-                work_dir=work_dir,
-                renode_remote_server_dir=renode_remote_server_dir,
-                is_control=True,
-                keep_run_artifacts=keep_run_artifacts,
-            )
+            single_ctrl_kwargs: Dict[str, Any] = {
+                "repo_root": repo_root,
+                "renode_test": renode_test,
+                "robot_suite": robot_suite,
+                "profile": profile,
+                "fault_at": control_at,
+                "robot_vars": control_robot_vars,
+                "work_dir": work_dir,
+                "renode_remote_server_dir": renode_remote_server_dir,
+                "is_control": True,
+                "keep_run_artifacts": keep_run_artifacts,
+            }
+            if (
+                effective_control_budget_s is not None
+                and _callable_accepts_kwarg(run_single_point, "control_budget_s")
+            ):
+                single_ctrl_kwargs["control_budget_s"] = effective_control_budget_s
+            control_result = run_single_point(**single_ctrl_kwargs)
         control_result["is_control"] = True
         wear = control_result.get("flash_wear") or {}
         failure = wear.get("first_failure") or {}
         if fault_points or (failure.get("cycle"), failure.get("phase")) != (1, "upgrade"):
-            _validate_runtime_control_result(profile, control_result)
+            _validate_runtime_control_result(
+                profile,
+                control_result,
+                control_budget_s=effective_control_budget_s,
+                point_budget_s=active_point_budget_s,
+            )
 
     hybrid_eval_results: List[Dict[str, Any]] = []
     hybrid_selection = None

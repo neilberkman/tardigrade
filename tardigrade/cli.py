@@ -310,6 +310,11 @@ def main(argv=None):
         help="wall-clock budget in seconds for each fault point and its boot cycles",
     )
     audit.add_argument(
+        "--control-budget-s",
+        type=float,
+        help="wall-clock budget in seconds for the clean control boot (separate from --point-budget-s)",
+    )
+    audit.add_argument(
         "--max-cuts",
         type=int,
         help="evenly sample at most this many program and erase cuts",
@@ -1188,6 +1193,10 @@ def main(argv=None):
             if not math.isfinite(args.point_budget_s) or args.point_budget_s <= 0:
                 audit.error("--point-budget-s must be a finite positive number")
             unknown.extend(["--point-budget-s", str(args.point_budget_s)])
+        if args.control_budget_s is not None:
+            if not math.isfinite(args.control_budget_s) or args.control_budget_s <= 0:
+                audit.error("--control-budget-s must be a finite positive number")
+            unknown.extend(["--control-budget-s", str(args.control_budget_s)])
         if args.max_cuts is not None:
             unknown.extend(["--max-cuts", str(args.max_cuts)])
         if args.target_revision is not None:

@@ -33,6 +33,7 @@ from renode_runner import (
     RenodeTimeoutError,
     batch_checkpoint_path,
     build_calibration_result,
+    configured_renode_control_budget,
     configured_renode_point_budget,
     externalize_large_runtime_payloads,
     load_partial_batch_checkpoint,
@@ -503,6 +504,7 @@ class PersistentAuditSession:
         fault_at: int = -1,
         expected_exec_sha256: Optional[str] = None,
         timeout_s: Optional[float] = None,
+        control_budget_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         ctrl_result_file = self.session_dir / "control_result.json"
         for p in (ctrl_result_file, Path(str(ctrl_result_file) + ".read_fault_summary.json")):
@@ -537,9 +539,17 @@ class PersistentAuditSession:
             "fault_at": -1,
             "result_file": str(ctrl_result_file),
         }
-        explicit_point_budget = configured_renode_point_budget(self._env)
-        if explicit_point_budget is not None:
-            req["var_overrides"] = {"point_budget_s": str(explicit_point_budget)}
+        effective_control_budget = (
+            float(control_budget_s)
+            if control_budget_s is not None
+            else configured_renode_control_budget(self._env)
+        )
+        if effective_control_budget is not None:
+            req["var_overrides"] = {
+                "point_budget_s": str(effective_control_budget),
+                "point_budget_label": "control_budget",
+            }
+            timeout_s = max(float(timeout_s), float(effective_control_budget) + 60.0)
         if expected_exec_sha256:
             req["expected_exec_sha256"] = str(expected_exec_sha256).strip()
         self._send_and_wait(req, timeout_s=float(timeout_s))
