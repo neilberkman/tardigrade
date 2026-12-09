@@ -192,3 +192,64 @@ def test_item431_timed_out_and_invalidated_replay_does_not_mark_ever_passed() ->
     assert summary_inv["incomplete"] == 1
     assert updated_inv["entries"][0]["ever_passed"] is False
     assert updated_inv["entries"][0]["last_outcome"] == "fail"
+
+
+# ---------------------------------------------------------------------------
+# Item 471: Legacy corpus signature compatibility via signature_version
+# ---------------------------------------------------------------------------
+
+
+def test_item471_legacy_unversioned_signature_compat_and_version_upgrade() -> None:
+    trace = _same_target_trace(["stable"])
+    key = trace[0]
+    eid = entry_id([key])
+
+    legacy_entry = {
+        "id": eid,
+        "keys": [copy.deepcopy(key)],
+        "purposes": ["failure"],
+        "last_outcome": "fail",
+        "last_classification": "fails_the_same_way",
+        "ever_passed": False,
+        "pass_streak": 0,
+        "failure_streak": 1,
+        "not_found_runs": 0,
+        "signature": {
+            "fault_class": "unrecoverable",
+            "issue_reasons": ["boot_outcome"],
+            "outcome": "hard_fault",
+        },
+    }
+    row_with_finding_code = _replay_row([key], outcome="hard_fault", entry=eid)
+    row_with_finding_code["fault_class"] = "unrecoverable"
+    row_with_finding_code["finding_codes"] = ["torn_word_read"]
+
+    sig = result_signature(row_with_finding_code)
+    assert sig["finding_codes"] == ["torn_word_read"]
+
+    # Test 1: Unversioned legacy entry -> fails_the_same_way, and update_corpus
+    # upgrades the written entry with finding_codes + current signature_version.
+    assert replay_classification(legacy_entry, "fail", sig) == "fails_the_same_way"
+    base = dict(empty_corpus(), entries=[legacy_entry])
+    record = {
+        "entry_id": eid,
+        "status": "replayed",
+        "previous_outcome": "fail",
+        "resolved_keys": [key],
+        "resolutions": [{"status": "exact", "observed_key": key}],
+    }
+    updated, summary = update_corpus(base, [row_with_finding_code], [record])
+    assert summary["classifications"] == {"fails_the_same_way": 1}
+    stored = updated["entries"][0]
+    assert stored["signature"]["finding_codes"] == ["torn_word_read"]
+    assert stored["signature_version"] == chain_corpus.SIGNATURE_VERSION
+
+    # Test 2: Same entry stored with current signature_version and no finding_codes -> fails_differently.
+    versioned_entry = copy.deepcopy(legacy_entry)
+    versioned_entry["signature_version"] = chain_corpus.SIGNATURE_VERSION
+    assert replay_classification(versioned_entry, "fail", sig) == "fails_differently"
+
+    # Test 3: Unversioned entry whose stored signature already has different finding_codes -> fails_differently.
+    legacy_with_other_code = copy.deepcopy(legacy_entry)
+    legacy_with_other_code["signature"]["finding_codes"] = ["other_code"]
+    assert replay_classification(legacy_with_other_code, "fail", sig) == "fails_differently"

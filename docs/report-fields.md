@@ -579,6 +579,7 @@ Fields stored on active entries and retired history entries (`retired_reason` an
 | `not_found_runs` | integer | `stable` | no | — | Consecutive runs where this chain's keys were not found. |
 | `ever_passed` | boolean | `stable` | no | — | True once this chain has passed on a replay (monotonically protected). |
 | `signature` | object \\| null | `stable` | no | — | Recorded failure signature (fault_class, boot_outcome, failed_checks, affected_paths). |
+| `signature_version` | integer \\| null | `stable` | no | — | Signature derivation version used when recording signature (omitted on legacy v1 entries). |
 | `last_outcome` | string \\| null | `stable` | no | — | Last observed effective outcome. |
 | `last_classification` | string \\| null | `stable` | no | `first_replay`, `fails_the_same_way`, `fails_differently`, `now_passes`, `fails_again_after_passing`, `still_passes`, `not_found`, `retired_not_found`, `approximate_replay`, `incomplete_replay`, `new`, `null` | Last corpus classification assigned to this entry. |
 | `last_resolution` | array | `diagnostic` | no | — | Key resolution details from the latest replay. |

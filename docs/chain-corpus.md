@@ -165,13 +165,19 @@ refresh; `--force` remains available with an auditable reason.
 ## Outcomes and policy
 
 The corpus keeps an outcome signature rather than raw memory bytes. A signature
-includes the outcome, fault class, finding codes, failed check or invariant
-names, and the sorted, value-free `affected_paths` set extracted from invariant
-violations, semantic assertion failures, and fault evidence (so an expanding
-failure scope classifies as `fails_differently` and triggers
-`error_on_different_failure`). `summary.chain_corpus` also exposes canonical
-`entries_approximate` and `entries_not_found` counts (enforced under
-`--require-complete-state-search`). Replay classification is:
+includes the outcome, fault class, finding codes (from `fault_evidence`,
+`invariant_violations`, and top-level `finding_codes`), failed check or
+invariant names, and the sorted, value-free `affected_paths` set extracted from
+invariant violations, semantic assertion failures, and fault evidence (so an
+expanding failure scope classifies as `fails_differently` and triggers
+`error_on_different_failure`). Entries record `signature_version` (`2` for the
+current derivation); when replaying an older unversioned entry, signature
+comparison restricts the current signature to the components computed by the
+legacy derivation (leaving out `affected_paths` and row-level `finding_codes`
+when absent from the stored signature) and writes the refreshed signature and
+`signature_version` for subsequent full comparisons. `summary.chain_corpus` also
+exposes canonical `entries_approximate` and `entries_not_found` counts
+(enforced under `--require-complete-state-search`). Replay classification is:
 
 | Classification | Meaning |
 | --- | --- |
