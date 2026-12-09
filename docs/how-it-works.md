@@ -230,7 +230,7 @@ In `execute` mode, Phase 2 performs a full CPU recovery boot from faulted NVM:
 - **Cached flash restore** -- single `WriteBytes` per fault point instead of per-page erase+load
 - **Hash bypass** -- patches out crypto validation on faulted sweep runs via `sweep_hash_bypass_symbols`
 - **Parallel workers** -- `--workers N` (or `state_search.workers` / `fault_sweep.workers`) distributes ordinary fault points across N Renode instances with round-robin interleaving, or runs concurrent recovery state search with deterministic serial commit order
-- **Read-set reuse and snapshot starts** -- `state_search.read_set_reuse` caches recovery outcomes across states that agree on every read persistent byte; `state_search.snapshot_start` restores a verified snapshot captured right before the first persistent read
+- **Read-set reuse and snapshot starts** -- `state_search.read_set_reuse` caches recovery outcomes across states that agree on every read persistent byte; `state_search.snapshot_start` restores a snapshot captured right before the first persistent read with sampled `verify_every` cold-boot cross-checks (failing closed to `INCONCLUSIVE` on any mismatch)
 - **Early-stop hooks and follow-up pruning** -- `fault_handler_early_stop`, `stimulus_early_stop` (with response deadlines), and `skip_followup_on_terminal_fault` cut wasted idle slices
 - **Heuristic pruning** -- address-aware tiers reduce routine point sets by a target-dependent amount
 

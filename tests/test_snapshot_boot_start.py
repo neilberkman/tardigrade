@@ -344,18 +344,19 @@ class TestSnapshotBootStart(unittest.TestCase):
         metrics = _state_search_metrics(search)
         self.assertEqual(metrics["snapshot_start"]["snapshot_boots"], 10)
 
-        # Failed verification with fallback_to_cold=True is accepted (campaign fell back cleanly).
+        # Failed verification is rejected even when fallback_to_cold=True because
+        # unverified snapshot-started boots preceded the mismatch.
         fell_back = copy.deepcopy(search)
         fell_back["snapshot_start"]["verifications_failed"] = 1
         fell_back["snapshot_start"]["fallback_to_cold"] = True
         fell_back["snapshot_start"]["active"] = False
-        self.assertIsNone(
-            complete_state_search_policy_reason(
-                _summary_for(fell_back), allow_empty_corpus=True
-            )
+        err_fb = complete_state_search_policy_reason(
+            _summary_for(fell_back), allow_empty_corpus=True
         )
+        self.assertIsNotNone(err_fb)
+        self.assertIn("snapshot_start.verifications_failed", err_fb)
 
-        # Failed verification WITHOUT fallback_to_cold=True is rejected.
+        # Failed verification WITHOUT fallback_to_cold=True is also rejected.
         inconsistent = copy.deepcopy(search)
         inconsistent["snapshot_start"]["verifications_failed"] = 1
         inconsistent["snapshot_start"]["fallback_to_cold"] = False

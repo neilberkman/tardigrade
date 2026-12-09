@@ -331,3 +331,109 @@ def test_item425_complete_search_gate_rejects_zero_cross_checks_and_disabled_int
     err_disabled = complete_state_search_policy_reason(disabled, allow_empty_corpus=True)
     assert err_disabled is not None
     assert "cross_checks_run must be at least 1" in err_disabled
+
+
+# ---------------------------------------------------------------------------
+# Item 426: Snapshot-start mismatch fails closed on verdict and complete gate
+# ---------------------------------------------------------------------------
+
+
+def test_item426_snapshot_start_eleventh_boot_mismatch_fails_verdict_and_gate() -> None:
+    from recovery_state import PersistentState
+    from snapshot_boot_start import SnapshotBootManager
+
+    mgr = SnapshotBootManager(enabled=True, verify_every=10)
+    mgr.active = True
+    state_ok = PersistentState.from_bytes(b"\x01\x02\x03\x04", name="nvm", base_address=0)
+    state_bad = PersistentState.from_bytes(b"\xff\xff\xff\xff", name="nvm", base_address=0)
+    # Boot 1 verified and passed; boots 2-10 unverified; boot 11 mismatches.
+    for ordinal in range(1, 12):
+        mgr.note_snapshot_boot()
+        if mgr.should_verify_boot(ordinal):
+            if ordinal == 1:
+                res = mgr.verify_against_cold_boot(
+                    snapshot_result={"boot_outcome": "success", "boot_slot": "exec", "recovery_writes": 1},
+                    snapshot_operations=[],
+                    snapshot_final_state=state_ok,
+                    cold_result={"boot_outcome": "success", "boot_slot": "exec", "recovery_writes": 1},
+                    cold_operations=[],
+                    cold_final_state=state_ok,
+                )
+                assert res["matched"] is True
+            else:
+                res = mgr.verify_against_cold_boot(
+                    snapshot_result={"boot_outcome": "success", "boot_slot": "exec", "recovery_writes": 1},
+                    snapshot_operations=[],
+                    snapshot_final_state=state_ok,
+                    cold_result={"boot_outcome": "no_boot", "boot_slot": "exec", "recovery_writes": 0},
+                    cold_operations=[],
+                    cold_final_state=state_bad,
+                )
+                assert res["matched"] is False
+
+    snap_summary = mgr.summary()
+    assert snap_summary["verifications_failed"] == 1
+    assert snap_summary["fallback_to_cold"] is True
+
+    sweep_summary = {
+        "total_fault_points": 11,
+        "bricks": 0,
+        "issue_points": 0,
+        "campaign_complete": True,
+        "campaign_integrity": {
+            "complete": True,
+            "requested": 11,
+            "returned": 11,
+            "injected": 11,
+            "control_points": 1,
+            "expected_control_points": 1,
+        },
+        "unclassified_findings": 0,
+        "recovery_state_search": {
+            "complete": True,
+            "stopped_reason": "complete",
+            "first_cut_mode": "all",
+            "first_cut_states_computed": 4,
+            "first_cuts_selected": 4,
+            "states_computed": 11,
+            "states_booted": 11,
+            "states_reused": 0,
+            "first_cuts_out_of_range": 0,
+            "first_cut_programs_out_of_range": 0,
+            "first_cut_erases_out_of_range": 0,
+            "cross_checks_run": 1,
+            "cross_checks_passed": 1,
+            "corpus": {
+                "configured": False,
+                "entries_available": 0,
+                "entries_replayed": 0,
+                "entries_not_found": 0,
+                "entries_deferred": 0,
+                "replay_boots": 0,
+                "replay_boots_counted_in_states_booted": True,
+            },
+            "snapshot_start": snap_summary,
+        },
+    }
+
+    verdict = compute_verdict(sweep_summary, ExpectConfig(should_find_issues=False))
+    assert not verdict.startswith("PASS")
+    assert verdict.startswith("INCONCLUSIVE")
+    assert "snapshot_start.verifications_failed" in verdict
+
+    gate_err = complete_state_search_policy_reason(sweep_summary, allow_empty_corpus=True)
+    assert gate_err is not None
+    assert "snapshot_start.verifications_failed" in gate_err
+
+    agg = build_security_aggregate(
+        {
+            "verdict": verdict,
+            "expect": {"should_find_issues": False, "control_outcome": "success"},
+            "summary": {
+                "runtime_sweep": sweep_summary,
+                "ownership_layout": {"status": "assessed", "complete": True},
+            },
+        }
+    )
+    assert agg["status"] == "INCONCLUSIVE"
+    assert any("snapshot_start.verifications_failed" in r for r in agg["inconclusive_reasons"])

@@ -4039,7 +4039,13 @@ fault_sweep:
   Follow-up snapshot boots on non-outer-verified states are similarly verified
   every `verify_every` follow-up boots. If any verification disagrees, the cold
   boot's result is used and snapshot starts automatically fall back to cold
-  boots (`fallback_to_cold: true` / `followup_fallback_to_cold: true`).
+  boots (`fallback_to_cold: true` / `followup_fallback_to_cold: true`), **and**
+  because up to `verify_every - 1` earlier snapshot-started boots since the last
+  passing check were not verified cold, the audit verdict becomes
+  `INCONCLUSIVE`, `security_aggregate` marks the run inconclusive, and
+  `--require-complete-state-search` fails naming
+  `snapshot_start.verifications_failed` (or
+  `snapshot_start.followup_verifications_failed`).
   `recovery_state_search.snapshot_start` records both `capture_wall_s` and
   `verification_wall_s` (the wall time of discarded verification boots), which
   `tardigrade perf analyze` reconciles under
