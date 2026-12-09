@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import inspect
 import json
 import math
 import os
@@ -436,12 +437,21 @@ class ConcurrentBootCoordinator:
         self,
         workers: Sequence[StateSearchWorkerInterface],
         *,
+        all_workers: Optional[Sequence[StateSearchWorkerInterface]] = None,
+        on_poll: Optional[Callable[[], None]] = None,
         poll_interval_s: float = 0.005,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not workers:
             raise ValueError("ConcurrentBootCoordinator requires at least one worker")
         self.workers: List[StateSearchWorkerInterface] = list(workers)
+        self._all_workers: List[StateSearchWorkerInterface] = (
+            list(all_workers) if all_workers is not None else list(workers)
+        )
+        for w in self.workers:
+            if w not in self._all_workers:
+                self._all_workers.append(w)
+        self._on_poll: Optional[Callable[[], None]] = on_poll
         self.poll_interval_s = float(poll_interval_s)
         self.clock = clock
         self._in_flight: Dict[int, Tuple[Tuple[Any, ...], int, float]] = {}
@@ -462,16 +472,37 @@ class ConcurrentBootCoordinator:
                 "speculative_boots_discarded": 0,
                 "active_s": 0.0,
             }
-            for w in self.workers
+            for w in self._all_workers
         }
         self._started_at: Optional[float] = None
         self._first_error: Optional[BaseException] = None
+
+    def admit_worker(self, worker: StateSearchWorkerInterface) -> None:
+        """Admit a newly ready peer worker so it can begin taking work."""
+        if worker not in self._all_workers:
+            self._all_workers.append(worker)
+        if worker.worker_id not in self._per_worker:
+            self._per_worker[worker.worker_id] = {
+                "worker_id": int(worker.worker_id),
+                "startup_s": round(float(getattr(worker, "startup_s", 0.0) or 0.0), 6),
+                "boots_completed": 0,
+                "boots_committed": 0,
+                "speculative_boots_discarded": 0,
+                "active_s": 0.0,
+            }
+        else:
+            self._per_worker[worker.worker_id]["startup_s"] = round(
+                float(getattr(worker, "startup_s", 0.0) or 0.0), 6
+            )
+        if worker not in self.workers:
+            self.workers.append(worker)
+            self.workers.sort(key=lambda w: int(w.worker_id))
 
     def start_window(self) -> None:
         self._started_at = self.clock()
 
     def _abort_all_workers(self) -> None:
-        for worker in self.workers:
+        for worker in self._all_workers:
             try:
                 worker.terminate()
             except Exception:
@@ -480,6 +511,13 @@ class ConcurrentBootCoordinator:
     def _poll_all(self) -> None:
         if self._first_error is not None:
             raise self._first_error
+        if self._on_poll is not None:
+            try:
+                self._on_poll()
+            except BaseException as exc:
+                self._first_error = exc
+                self._abort_all_workers()
+                raise
         for worker in self.workers:
             wid = worker.worker_id
             if wid not in self._in_flight:
@@ -826,8 +864,11 @@ class ConcurrentBootCoordinator:
         total_committed = 0
         total_discarded = 0
         workers_used = 0
-        for w in self.workers:
+        for w in self._all_workers:
             st = self._per_worker[w.worker_id]
+            observed_startup = float(getattr(w, "startup_s", 0.0) or 0.0)
+            if observed_startup > 0.0:
+                st["startup_s"] = round(observed_startup, 6)
             active_s = min(wall_s, float(st["active_s"])) if wall_s > 0 else float(st["active_s"])
             idle_s = max(0.0, wall_s - active_s)
             util = (active_s / wall_s) if wall_s > 0 else 0.0
@@ -848,10 +889,10 @@ class ConcurrentBootCoordinator:
                 "idle_s": round(idle_s, 6),
                 "utilization": round(util, 4),
             })
-        denom = len(self.workers) * wall_s
+        denom = len(self._all_workers) * wall_s
         agg_util = (total_active_s / denom) if denom > 0 else 0.0
         return {
-            "workers": len(self.workers),
+            "workers": len(self._all_workers),
             "workers_used": workers_used,
             "wall_time_s": round(wall_s, 6),
             "total_active_s": round(total_active_s, 6),
@@ -996,10 +1037,14 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         self.flash_base: int = 0
         self.startup_s: float = 0.0
         self._launch_t: float = 0.0
+        self._ready_t: float = 0.0
+        self.launch_epoch_s: float = 0.0
+        self.ready_epoch_s: float = 0.0
         self._coverage_mechanism: Optional[str] = None
 
     def start(self) -> None:
         self._launch_t = time.monotonic()
+        self.launch_epoch_s = time.time()
         self._oom_kill_baseline = read_cgroup_oom_kill_count()
         if self._audit_session is not None:
             session_baseline = getattr(self._audit_session, "_oom_kill_baseline", None)
@@ -1070,49 +1115,70 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
             error_kind="worker_crash",
         )
 
-    def wait_ready(self, timeout_s: float = 180.0) -> Dict[str, Any]:
+    def poll_ready(
+        self,
+        *,
+        deadline: Optional[float] = None,
+        timeout_s: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Non-blocking readiness check; returns ready_info once ready or None while starting."""
+        if self.ready_info is not None:
+            return self.ready_info
         ready_path = self.ipc_dir / "ready.json"
-        deadline = time.monotonic() + float(timeout_s)
-        while True:
-            if ready_path.is_file():
-                try:
-                    info = json.loads(ready_path.read_text(encoding="utf-8"))
-                except Exception as exc:
-                    raise WorkerInfrastructureError(
-                        "worker {} wrote malformed ready.json: {}".format(self.worker_id, exc),
-                        worker_id=self.worker_id,
-                        error_kind="worker_protocol_error",
-                    )
-                if not info.get("ok"):
-                    raise WorkerInfrastructureError(
-                        "worker {} startup failed: {}\n{}".format(
-                            self.worker_id,
-                            info.get("error", "unknown error"),
-                            info.get("traceback", ""),
-                        ),
-                        worker_id=self.worker_id,
-                        error_kind="worker_startup_error",
-                    )
-                self.ready_info = info
-                self.flash_base = int(info["flash_base"])
-                if self._audit_session is not None:
-                    self.startup_s = float(info.get("startup_s", 0.0) or 0.0)
-                else:
-                    self.startup_s = max(
-                        float(info.get("startup_s", 0.0) or 0.0),
-                        max(0.0, time.monotonic() - self._launch_t),
-                    )
-                return info
-            if self._proc is not None and self._proc.poll() is not None:
-                raise self._process_exit_error("exited prematurely during startup")
-            if time.monotonic() >= deadline:
+        if ready_path.is_file():
+            try:
+                info = json.loads(ready_path.read_text(encoding="utf-8"))
+            except Exception as exc:
                 raise WorkerInfrastructureError(
-                    "worker {} timed out waiting for startup after {:.1f}s\n{}".format(
-                        self.worker_id, timeout_s, self._read_tail_logs()
+                    "worker {} wrote malformed ready.json: {}".format(self.worker_id, exc),
+                    worker_id=self.worker_id,
+                    error_kind="worker_protocol_error",
+                )
+            if not info.get("ok"):
+                raise WorkerInfrastructureError(
+                    "worker {} startup failed: {}\n{}".format(
+                        self.worker_id,
+                        info.get("error", "unknown error"),
+                        info.get("traceback", ""),
                     ),
                     worker_id=self.worker_id,
-                    error_kind="worker_timeout",
+                    error_kind="worker_startup_error",
                 )
+            self.ready_info = info
+            self.flash_base = int(info["flash_base"])
+            self._ready_t = time.monotonic()
+            self.ready_epoch_s = time.time()
+            if self._audit_session is not None:
+                self.startup_s = float(info.get("startup_s", 0.0) or 0.0)
+            else:
+                self.startup_s = max(
+                    float(info.get("startup_s", 0.0) or 0.0),
+                    max(0.0, self._ready_t - self._launch_t),
+                )
+            return info
+        if self._proc is not None and self._proc.poll() is not None:
+            raise self._process_exit_error("exited prematurely during startup")
+        if deadline is not None and time.monotonic() >= deadline:
+            elapsed_label = (
+                float(timeout_s)
+                if timeout_s is not None
+                else max(0.0, time.monotonic() - self._launch_t)
+            )
+            raise WorkerInfrastructureError(
+                "worker {} timed out waiting for startup after {:.1f}s\n{}".format(
+                    self.worker_id, elapsed_label, self._read_tail_logs()
+                ),
+                worker_id=self.worker_id,
+                error_kind="worker_timeout",
+            )
+        return None
+
+    def wait_ready(self, timeout_s: float = 180.0) -> Dict[str, Any]:
+        deadline = time.monotonic() + float(timeout_s)
+        while True:
+            info = self.poll_ready(deadline=deadline, timeout_s=timeout_s)
+            if info is not None:
+                return info
             time.sleep(0.02)
 
     def is_busy(self) -> bool:
@@ -1329,6 +1395,8 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         self,
         samples: Sequence[Tuple[PersistentState, Sequence[Dict[str, Any]]]],
         remaining_wall_s: float,
+        *,
+        on_wait: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         if self._pending_seq is not None:
             raise RuntimeError("worker {} is busy".format(self.worker_id))
@@ -1381,6 +1449,8 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
                     worker_id=self.worker_id,
                     error_kind="worker_timeout",
                 )
+            if on_wait is not None:
+                on_wait()
             time.sleep(0.01)
 
     def submit_cross_check(
@@ -1762,17 +1832,83 @@ def run_concurrent_state_search(
             prior_peak = getattr(reusable_session, "peak_rss_bytes", None)
             if isinstance(prior_peak, int) and not isinstance(prior_peak, bool) and prior_peak > 0:
                 search_memory.record_worker_peak("0", prior_peak)
-        ready_infos = [w.wait_ready(timeout_s=max(180.0, boot_timeout_s)) for w in workers]
-        r0 = ready_infos[0]
-        for wid, info in enumerate(ready_infos[1:], start=1):
+        ready_timeout_s = max(180.0, boot_timeout_s)
+        peer_ready_deadline = time.monotonic() + ready_timeout_s
+        r0 = workers[0].wait_ready(timeout_s=ready_timeout_s)
+        pending_peers: List[RenodeStateSearchWorker] = list(workers[1:])
+        ready_peers_unadmitted: List[RenodeStateSearchWorker] = []
+        admitted_worker_ids: set[int] = {workers[0].worker_id}
+        selected_coverage_mechanism: Optional[str] = None
+        coverage_ready = False
+        coordinator_ref: List[Optional[ConcurrentBootCoordinator]] = [None]
+
+        def _check_peer_identity(peer: RenodeStateSearchWorker, info: Dict[str, Any]) -> None:
             if info.get("initial_state_identity") != r0.get("initial_state_identity"):
                 raise WorkerInfrastructureError(
                     "worker {} initial_state_identity {} disagrees with worker 0 {}".format(
-                        wid, info.get("initial_state_identity"), r0.get("initial_state_identity")
+                        peer.worker_id,
+                        info.get("initial_state_identity"),
+                        r0.get("initial_state_identity"),
                     ),
-                    worker_id=wid,
+                    worker_id=peer.worker_id,
                     error_kind="worker_state_divergence",
                 )
+
+        def _configure_worker_coverage(peer: RenodeStateSearchWorker, mechanism: str) -> None:
+            configure_fn = getattr(peer, "configure_coverage", None)
+            if not callable(configure_fn):
+                raise WorkerInfrastructureError(
+                    "worker {} does not support recovery coverage mechanism propagation".format(
+                        peer.worker_id
+                    ),
+                    worker_id=peer.worker_id,
+                    error_kind="worker_coverage_config_error",
+                )
+            try:
+                applied_mech = configure_fn(mechanism)
+            except WorkerInfrastructureError:
+                raise
+            except Exception as exc:
+                raise WorkerInfrastructureError(
+                    "worker {} failed to apply recovery coverage mechanism {!r}: {}".format(
+                        peer.worker_id, mechanism, exc
+                    ),
+                    worker_id=peer.worker_id,
+                    error_kind="worker_coverage_config_error",
+                )
+            if str(applied_mech or "").strip().lower() != mechanism:
+                raise WorkerInfrastructureError(
+                    "worker {} applied recovery coverage mechanism {!r}, expected {!r}".format(
+                        peer.worker_id, applied_mech, mechanism
+                    ),
+                    worker_id=peer.worker_id,
+                    error_kind="worker_coverage_config_error",
+                )
+
+        def poll_pending_peers(*, block_legacy_stubs: bool = False) -> None:
+            if pending_peers:
+                for peer in list(pending_peers):
+                    poll_fn = getattr(peer, "poll_ready", None)
+                    if callable(poll_fn):
+                        info = poll_fn(
+                            deadline=peer_ready_deadline,
+                            timeout_s=ready_timeout_s,
+                        )
+                    elif block_legacy_stubs:
+                        info = peer.wait_ready(timeout_s=ready_timeout_s)
+                    else:
+                        info = None
+                    if info is not None:
+                        _check_peer_identity(peer, info)
+                        pending_peers.remove(peer)
+                        ready_peers_unadmitted.append(peer)
+            if coverage_ready and coordinator_ref[0] is not None:
+                while ready_peers_unadmitted:
+                    peer = ready_peers_unadmitted.pop(0)
+                    if selected_coverage_mechanism:
+                        _configure_worker_coverage(peer, selected_coverage_mechanism)
+                    coordinator_ref[0].admit_worker(peer)
+                    admitted_worker_ids.add(peer.worker_id)
 
         flash_base = int(r0["flash_base"])
         page_size = int(r0["page_size"])
@@ -1898,7 +2034,13 @@ def run_concurrent_state_search(
         def clock() -> float:
             return max(0.0, time.monotonic() - search_t0)
 
-        coordinator = ConcurrentBootCoordinator(workers, clock=time.monotonic)
+        coordinator = ConcurrentBootCoordinator(
+            [workers[0]],
+            all_workers=workers,
+            on_poll=poll_pending_peers,
+            clock=time.monotonic,
+        )
+        coordinator_ref[0] = coordinator
         cadence = CheckpointCadence()
 
         def boot_state(state: PersistentState, chain: Any, generation: int):
@@ -2115,7 +2257,17 @@ def run_concurrent_state_search(
                     explorer.budget.max_wall_time_s - explorer._prior_elapsed,
                 )
                 pf_wall_t0 = time.monotonic()
-                pf_resp = workers[0].run_preflight(pf_samples, remaining_wall_s)
+                pf_fn = workers[0].run_preflight
+                try:
+                    supports_on_wait = "on_wait" in inspect.signature(pf_fn).parameters
+                except (TypeError, ValueError):
+                    supports_on_wait = False
+                if supports_on_wait:
+                    pf_resp = pf_fn(
+                        pf_samples, remaining_wall_s, on_wait=poll_pending_peers
+                    )
+                else:
+                    pf_resp = pf_fn(pf_samples, remaining_wall_s)
                 preflight_wall_s = max(0.0, time.monotonic() - pf_wall_t0)
                 preflight = list(pf_resp.get("preflight") or ())
                 coverage_selection = pf_resp.get("coverage_selection")
@@ -2167,36 +2319,9 @@ def run_concurrent_state_search(
                 selected_coverage_mechanism = cov_candidates[0]
 
         if selected_coverage_mechanism:
-            for w in workers:
-                configure_fn = getattr(w, "configure_coverage", None)
-                if not callable(configure_fn):
-                    raise WorkerInfrastructureError(
-                        "worker {} does not support recovery coverage mechanism propagation".format(
-                            w.worker_id
-                        ),
-                        worker_id=w.worker_id,
-                        error_kind="worker_coverage_config_error",
-                    )
-                try:
-                    applied_mech = configure_fn(selected_coverage_mechanism)
-                except WorkerInfrastructureError:
-                    raise
-                except Exception as exc:
-                    raise WorkerInfrastructureError(
-                        "worker {} failed to apply recovery coverage mechanism {!r}: {}".format(
-                            w.worker_id, selected_coverage_mechanism, exc
-                        ),
-                        worker_id=w.worker_id,
-                        error_kind="worker_coverage_config_error",
-                    )
-                if str(applied_mech or "").strip().lower() != selected_coverage_mechanism:
-                    raise WorkerInfrastructureError(
-                        "worker {} applied recovery coverage mechanism {!r}, expected {!r}".format(
-                            w.worker_id, applied_mech, selected_coverage_mechanism
-                        ),
-                        worker_id=w.worker_id,
-                        error_kind="worker_coverage_config_error",
-                    )
+            _configure_worker_coverage(workers[0], selected_coverage_mechanism)
+        coverage_ready = True
+        poll_pending_peers(block_legacy_stubs=True)
 
         if read_set_requested:
             explorer.configure_read_set_reuse(
@@ -2213,6 +2338,7 @@ def run_concurrent_state_search(
         try:
             results, summary = explorer.run(save_progress, preflight_exhausted)
             coordinator.wait_all_idle()
+            poll_pending_peers()
         except RecoveryTraceMismatch as exc:
             return _mismatch_results(explorer, exc, preflight)
         run_wall_s = max(0.0, time.monotonic() - run_started)
@@ -2240,7 +2366,11 @@ def run_concurrent_state_search(
             stub_peak = getattr(w, "peak_rss_bytes", None)
             if isinstance(stub_peak, int) and not isinstance(stub_peak, bool) and stub_peak > 0:
                 search_memory.record_worker_peak(w.worker_id, stub_peak)
-            snapshot_summaries.append(w.shutdown())
+            if w.worker_id in admitted_worker_ids or getattr(w, "ready_info", None) is not None:
+                snapshot_summaries.append(w.shutdown())
+            else:
+                w.terminate()
+                snapshot_summaries.append(None)
             if w in started_workers:
                 started_workers.remove(w)
 
