@@ -144,6 +144,7 @@ from memory_telemetry import (
     merge_memory_snapshots,
     resolve_memory_limit,
     resolve_worker_count,
+    tree_rss_bytes,
 )
 import renode_runner as _renode_runner_mod
 import sweep as _sweep_mod
@@ -1905,6 +1906,47 @@ def _resolve_worker_sizing_policy(
     return mode, requested, profile_max, headroom, growth_factor
 
 
+def _reused_worker_session_resident_bytes(
+    *,
+    audit_session: Optional[Any],
+    use_persistent_session: bool,
+    zero_point_execute_request: bool,
+    search_config: Any,
+    fault_types_list: Optional[List[str]],
+) -> Optional[int]:
+    """Return live process-tree RSS of a calibration session reused as worker 0."""
+    if (
+        not use_persistent_session
+        or zero_point_execute_request
+        or audit_session is None
+        or not bool(getattr(audit_session, "is_alive", False))
+        or search_config is None
+        or not bool(getattr(search_config, "enabled", False))
+        or bool(getattr(search_config, "plan_only", False))
+        or bool(getattr(search_config, "replay_only", False))
+        or fault_types_list != ["rs"]
+        or not (
+            hasattr(audit_session, "enter_rs_worker")
+            and hasattr(audit_session, "finish_rs_worker")
+        )
+    ):
+        return None
+    reader = getattr(audit_session, "current_rss_bytes", None)
+    if callable(reader):
+        rss = reader()
+    else:
+        proc = getattr(audit_session, "_proc", None)
+        pid = getattr(proc, "pid", None)
+        rss = (
+            tree_rss_bytes(pid)
+            if (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0)
+            else 0
+        )
+    if isinstance(rss, int) and not isinstance(rss, bool) and rss > 0:
+        return int(rss)
+    return None
+
+
 def _resolve_effective_workers_decision(
     args: argparse.Namespace,
     profile: ProfileConfig,
@@ -1915,6 +1957,7 @@ def _resolve_effective_workers_decision(
     cgroup_dir: Optional[Path] = None,
     cpu_count: Optional[int] = None,
     available_memory_bytes: Optional[int] = None,
+    reused_worker_resident_bytes: Optional[int] = None,
 ) -> WorkerSizingDecision:
     mode, requested, profile_max, profile_headroom, profile_growth = (
         _resolve_worker_sizing_policy(args, profile)
@@ -1931,6 +1974,7 @@ def _resolve_effective_workers_decision(
         cgroup_dir=cgroup_dir,
         cpu_count=cpu_count,
         available_memory_bytes=available_memory_bytes,
+        reused_worker_resident_bytes=reused_worker_resident_bytes,
     )
 
 
@@ -1944,6 +1988,7 @@ def _resolve_effective_workers(
     cgroup_dir: Optional[Path] = None,
     cpu_count: Optional[int] = None,
     available_memory_bytes: Optional[int] = None,
+    reused_worker_resident_bytes: Optional[int] = None,
 ) -> int:
     return _resolve_effective_workers_decision(
         args,
@@ -1954,6 +1999,7 @@ def _resolve_effective_workers(
         cgroup_dir=cgroup_dir,
         cpu_count=cpu_count,
         available_memory_bytes=available_memory_bytes,
+        reused_worker_resident_bytes=reused_worker_resident_bytes,
     ).effective_workers
 
 
@@ -4808,10 +4854,18 @@ def _main_single() -> int:
             )
             else None
         )
+        reused_worker_resident_bytes = _reused_worker_session_resident_bytes(
+            audit_session=audit_session,
+            use_persistent_session=_use_persistent_session,
+            zero_point_execute_request=zero_point_execute_request,
+            search_config=search_config,
+            fault_types_list=fault_types_list,
+        )
         worker_sizing_decision = _resolve_effective_workers_decision(
             args,
             profile,
             per_worker_peak_bytes=cal_peak_rss_for_workers,
+            reused_worker_resident_bytes=reused_worker_resident_bytes,
         )
         effective_workers = worker_sizing_decision.effective_workers
         if worker_sizing_decision.warning:

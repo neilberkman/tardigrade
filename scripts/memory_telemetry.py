@@ -12,6 +12,7 @@ import math
 import os
 import signal
 import threading
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional, Tuple, Union
 
@@ -483,9 +484,10 @@ class WorkerSizingDecision:
     profile_max_workers: Optional[int] = None
     growth_factor: float = DEFAULT_MEMORY_GROWTH_FACTOR
     adjusted_per_worker_peak_bytes: Optional[int] = None
+    reused_worker_resident_bytes: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "mode": self.mode,
             "requested_workers": self.requested_workers,
             "profile_max_workers": self.profile_max_workers,
@@ -504,6 +506,9 @@ class WorkerSizingDecision:
             "projected_overrun": self.projected_overrun,
             "warning": self.warning,
         }
+        if self.reused_worker_resident_bytes is not None:
+            out["reused_worker_resident_bytes"] = self.reused_worker_resident_bytes
+        return out
 
 
 def resolve_worker_count(
@@ -517,6 +522,7 @@ def resolve_worker_count(
     cgroup_dir: Optional[Union[str, Path]] = None,
     cpu_count: Optional[int] = None,
     available_memory_bytes: Optional[int] = None,
+    reused_worker_resident_bytes: Optional[int] = None,
     max_workers: int = MAX_WORKERS,
 ) -> WorkerSizingDecision:
     """Resolve effective worker count with memory-aware capping or overrun warning.
@@ -531,6 +537,11 @@ def resolve_worker_count(
     - ``mode="explicit"`` preserves ``requested_workers`` unchanged, and emits a
       warning with the projected memory usage when ``N * adjusted_peak``
       exceeds the memory limit (or usable headroom budget).
+    - When the active memory limit comes from ``host_available`` (no bounded
+      cgroup ``memory.max``) and ``reused_worker_resident_bytes`` is provided
+      for an open calibration session that will be reused as worker 0, that
+      resident footprint is added to ``limit_bytes`` before computing the cap
+      or projection so worker 0 is budgeted once rather than twice.
     """
     norm_mode = str(mode or "explicit").strip().lower()
     if norm_mode not in ("auto", "explicit"):
@@ -547,6 +558,8 @@ def resolve_worker_count(
             "growth_factor must be in [1.0, {}]".format(MAX_MEMORY_GROWTH_FACTOR)
         )
     norm_growth = float(growth_factor)
+    headroom_frac = Fraction(str(float(headroom)))
+    growth_frac = Fraction(str(norm_growth))
 
     detected_cpus = (
         max(1, min(max_workers, int(cpu_count)))
@@ -557,6 +570,17 @@ def resolve_worker_count(
         cgroup_dir=cgroup_dir,
         available_memory_bytes=available_memory_bytes,
     )
+    added_reused_bytes: Optional[int] = None
+    if (
+        limit_source == "host_available"
+        and limit_bytes is not None
+        and isinstance(reused_worker_resident_bytes, int)
+        and not isinstance(reused_worker_resident_bytes, bool)
+        and reused_worker_resident_bytes > 0
+    ):
+        added_reused_bytes = int(reused_worker_resident_bytes)
+        limit_bytes = int(limit_bytes) + added_reused_bytes
+
     peak = (
         int(per_worker_peak_bytes)
         if (
@@ -567,14 +591,15 @@ def resolve_worker_count(
         else None
     )
     adjusted_peak = (
-        int(math.ceil(float(peak) * norm_growth))
+        (peak * growth_frac.numerator + growth_frac.denominator - 1)
+        // growth_frac.denominator
         if peak is not None
         else None
     )
     memory_cap: Optional[int] = None
     if limit_bytes is not None and adjusted_peak is not None:
-        raw_cap = int(
-            math.floor((float(limit_bytes) * float(headroom)) / float(adjusted_peak))
+        raw_cap = (int(limit_bytes) * headroom_frac.numerator) // (
+            adjusted_peak * headroom_frac.denominator
         )
         memory_cap = max(1, min(max_workers, raw_cap))
 
@@ -610,6 +635,14 @@ def resolve_worker_count(
             )
         return "calibrated per-worker peak {}".format(format_bytes_gib(peak))
 
+    def _limit_source_label() -> str:
+        if added_reused_bytes is not None:
+            return "{}, including {} reused worker 0 resident memory".format(
+                limit_source,
+                format_bytes_gib(added_reused_bytes),
+            )
+        return limit_source
+
     warning: Optional[str] = None
     capped_by_memory = False
     projected_overrun = False
@@ -632,7 +665,7 @@ def resolve_worker_count(
                 base,
                 effective,
                 format_bytes_gib(limit_bytes),
-                limit_source,
+                _limit_source_label(),
                 float(headroom),
                 _peak_label(),
             )
@@ -641,7 +674,9 @@ def resolve_worker_count(
         effective = base
         projected = effective * adjusted_peak if adjusted_peak is not None else None
         if limit_bytes is not None and projected is not None and adjusted_peak is not None:
-            usable_budget = float(limit_bytes) * float(headroom)
+            usable_budget_bytes = (
+                int(limit_bytes) * headroom_frac.numerator
+            ) // headroom_frac.denominator
             if projected > limit_bytes:
                 projected_overrun = True
                 warning = (
@@ -653,9 +688,12 @@ def resolve_worker_count(
                     effective,
                     format_bytes_gib(adjusted_peak),
                     format_bytes_gib(limit_bytes),
-                    limit_source,
+                    _limit_source_label(),
                 )
-            elif float(projected) > usable_budget:
+            elif (
+                projected * headroom_frac.denominator
+                > int(limit_bytes) * headroom_frac.numerator
+            ):
                 projected_overrun = True
                 warning = (
                     "WARNING: keeping explicit workers={}, but projected peak memory {} "
@@ -666,9 +704,9 @@ def resolve_worker_count(
                     effective,
                     format_bytes_gib(adjusted_peak),
                     float(headroom),
-                    format_bytes_gib(int(usable_budget)),
+                    format_bytes_gib(usable_budget_bytes),
                     format_bytes_gib(limit_bytes),
-                    limit_source,
+                    _limit_source_label(),
                 )
 
     return WorkerSizingDecision(
@@ -689,6 +727,7 @@ def resolve_worker_count(
         profile_max_workers=prof_max_int,
         growth_factor=norm_growth,
         adjusted_per_worker_peak_bytes=adjusted_peak,
+        reused_worker_resident_bytes=added_reused_bytes,
     )
 
 
