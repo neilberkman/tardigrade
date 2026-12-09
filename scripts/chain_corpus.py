@@ -20,7 +20,14 @@ from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Sequence
 import yaml
 
 from chain_keys import canonical, cut_identity, digest, entry_id
-from fault_classification import result_has_issues, result_issue_reasons
+from fault_classification import (
+    result_has_issues,
+    result_is_infrastructure_error,
+    result_is_invalidated_finding,
+    result_is_skipped,
+    result_is_timeout,
+    result_issue_reasons,
+)
 
 _YAML_SAFE_LOADER = (
     yaml.CSafeLoader
@@ -52,6 +59,7 @@ REPLAY_CLASSIFICATIONS = (
     "not_found",
     "retired_not_found",
     "approximate_replay",
+    "incomplete_replay",
 )
 
 ENTRY_CLASSIFICATIONS = REPLAY_CLASSIFICATIONS + ("new",)
@@ -62,6 +70,7 @@ UPDATE_SUMMARY_COUNTERS = (
     "regressed",
     "new",
     "not_found",
+    "incomplete",
     "classifications",
     "entries",
     "discoveries",
@@ -918,7 +927,20 @@ def result_signature(row: Mapping[str, Any], expected_outcome: str = "success") 
     return signature
 
 
+def result_is_incomplete_replay(row: Mapping[str, Any]) -> bool:
+    """Return True when *row* has no terminal pass/fail outcome for corpus grading."""
+    row_dict = dict(row)
+    return bool(
+        result_is_timeout(row_dict)
+        or result_is_invalidated_finding(row_dict)
+        or result_is_infrastructure_error(row_dict)
+        or result_is_skipped(row_dict)
+    )
+
+
 def result_outcome(row: Mapping[str, Any], expected_outcome: str = "success") -> str:
+    if result_is_incomplete_replay(row):
+        return "incomplete"
     return "fail" if result_has_issues(dict(row), expected_outcome) else "pass"
 
 
@@ -1007,6 +1029,7 @@ def discovery_candidates_with_stats(
         row for row in rows
         if isinstance(row.get("recovery_state_search"), dict)
         and not row.get("corpus_replay_step")
+        and not result_is_incomplete_replay(row)
     ]
     purposes: Dict[int, set[str]] = {id(row): set() for row in search_rows}
     failure_representatives = set()
@@ -1300,6 +1323,32 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             # not evidence about the committed entry.
             continue
         outcome = result_outcome(row, expected_outcome)
+        if outcome == "incomplete":
+            # A timed-out, invalidated, skipped, or infrastructure-failed replay
+            # carries no terminal pass/fail verdict. Leave committed history and
+            # ever_passed untouched and report the replay as incomplete.
+            entry = copy.deepcopy(committed_entry)
+            if (
+                _SIZE_PROTECTED_PURPOSES.intersection(
+                    committed_entry.get("purposes") or ()
+                )
+                or committed_entry.get("ever_passed")
+            ):
+                entry[_SIZE_PROTECTED] = True
+            retained_replay_row_ids.add(id(row))
+            completed_updates.setdefault(entry_id_value, []).append(entry)
+            classification = "incomplete_replay"
+            classifications[classification] = classifications.get(
+                classification, 0
+            ) + 1
+            details.append({
+                "entry_id": entry_id_value,
+                "classification": classification,
+                "previous_outcome": record.get("previous_outcome"),
+                "current_outcome": outcome,
+                "resolutions": resolutions,
+            })
+            continue
         signature = result_signature(row, expected_outcome)
         observed_resolved_keys = resolved_keys
         all_exact = bool(resolutions) and all(
@@ -1616,6 +1665,7 @@ def corpus_summary(entries, classifications=None, details=(), *, new_ids=()):
         "regressed": classifications.get("fails_again_after_passing", 0),
         "new": len(set(new_ids)),
         "not_found": classifications.get("not_found", 0) + classifications.get("retired_not_found", 0),
+        "incomplete": classifications.get("incomplete_replay", 0),
         "classifications": dict(sorted(classifications.items())),
         "entries": list(details),
     }
