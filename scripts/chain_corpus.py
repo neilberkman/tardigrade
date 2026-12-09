@@ -2338,6 +2338,7 @@ def publish_deltas(
     expected_shard_count: int | None = None,
     expected_replay_shard: int | str | None = None,
     delta_paths: Sequence[Path | str | None] | None = None,
+    working_path: Path | str | None = None,
     allow_incomplete_replay: bool = False,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """Merge shard deltas after enforcing working-corpus history invariants."""
@@ -2353,11 +2354,16 @@ def publish_deltas(
     for index, delta in enumerate(deltas):
         delta_base = normalize_corpus(dict(delta.get("base") or {}))
         if canonical(delta_base) != canonical(base):
-            refusals.append({
+            item: Dict[str, Any] = {
                 "rule": "working_base",
                 "delta": index,
                 "reason": "delta base does not match the complete working corpus",
-            })
+            }
+            if working_path is not None:
+                item["working_path"] = str(working_path)
+            if delta_paths is not None and index < len(delta_paths) and delta_paths[index] is not None:
+                item["delta_path"] = str(delta_paths[index])
+            refusals.append(item)
     if refusals:
         raise CorpusPublishRefused({
             "status": "refused",
@@ -2644,6 +2650,7 @@ def validate_exploration_deltas(
     seeds: Sequence[Any] = (),
     expected_shard_count: int | None = None,
     delta_paths: Sequence[Path | str | None] | None = None,
+    working_path: Path | str | None = None,
 ) -> Dict[str, Any]:
     """Validate exploration-only shard deltas against working corpus and provenance."""
     _validate_delta_schema(deltas)
@@ -2658,11 +2665,16 @@ def validate_exploration_deltas(
     for index, delta in enumerate(deltas):
         delta_base = normalize_corpus(dict(delta.get("base") or {}))
         if canonical(delta_base) != canonical(base):
-            refusals.append({
+            item: Dict[str, Any] = {
                 "rule": "working_base",
                 "delta": index,
                 "reason": "delta base does not match the complete working corpus",
-            })
+            }
+            if working_path is not None:
+                item["working_path"] = str(working_path)
+            if delta_paths is not None and index < len(delta_paths) and delta_paths[index] is not None:
+                item["delta_path"] = str(delta_paths[index])
+            refusals.append(item)
     before_ids = {entry["id"] for entry in base["entries"]}
     discovered_ids = set()
     for delta in deltas:

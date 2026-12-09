@@ -90,10 +90,11 @@ def test_dispatch_audit_uses_existing_audit_runtime_and_forwards_flags(cli, tmp_
         "--corpus", str(corpus.resolve()),
         "--allow-empty-corpus",
         "--require-expected-points",
+        "--repo-root", str(ROOT),
     ]
     assert recorded["cwd"] == str(ROOT)
     assert recorded["timeout"] == 180
-    assert recorded["env"]["OTA_RENODE_POINT_TIMEOUT_S"] == "180"
+    assert "OTA_RENODE_POINT_TIMEOUT_S" not in recorded["env"]
 
 
 def test_dispatch_corpus_merge_writes_unsharded_format(cli, tmp_path):

@@ -31,6 +31,8 @@ include-package-data = false
 
 [tool.setuptools.package-data]
 "tardigrade.runtime" = [
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
     "platforms/*.repl",
     "peripherals/*.cs",
     "scripts/*.py",
