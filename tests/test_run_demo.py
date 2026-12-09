@@ -63,19 +63,25 @@ def _payload(*, profile: str, findings: int, outcome: str = "success"):
 
 def test_summary_formats_counts_first_cut_and_next_boot() -> None:
     broken_path = ROOT / "results/demo/naive_bare_copy.json"
+    broken_html = ROOT / "results/demo/naive_bare_copy.html"
     recovering_path = ROOT / "results/demo/demo_mcuboot_offset_upgrade.json"
+    recovering_html = ROOT / "results/demo/demo_mcuboot_offset_upgrade.html"
     broken = result_from_report(
         _payload(profile="naive_bare_copy", findings=1, outcome="no_boot"),
         label="broken",
         report_path=broken_path,
+        html_path=broken_html,
     )
     recovering = result_from_report(
         _payload(profile="demo_mcuboot_offset_upgrade", findings=0),
         label="recovering",
         report_path=recovering_path,
+        html_path=recovering_html,
     )
 
-    rendered = format_summary([broken, recovering], repo_root=ROOT)
+    rendered = format_summary(
+        [broken, recovering], repo_root=ROOT, in_docker=False, installed_cli=False
+    )
 
     assert "naive_bare_copy [broken]: 3 points run, 1 finding" in rendered
     assert (
@@ -84,8 +90,24 @@ def test_summary_formats_counts_first_cut_and_next_boot() -> None:
     ) in rendered
     assert "demo_mcuboot_offset_upgrade [recovering]: 3 points run, 0 findings" in rendered
     assert "broken: results/demo/naive_bare_copy.json" in rendered
+    assert "HTML reports:" in rendered
+    assert "broken: results/demo/naive_bare_copy.html" in rendered
+    assert "recovering: results/demo/demo_mcuboot_offset_upgrade.html" in rendered
     assert "scripts/render_results_html.py" in rendered
     assert rendered.endswith("Smoke test: PASS")
+
+    rendered_docker = format_summary(
+        [broken, recovering], repo_root=ROOT, in_docker=True, installed_cli=False
+    )
+    assert "HTML reports:" in rendered_docker
+    assert "broken: results/demo/naive_bare_copy.html" in rendered_docker
+    assert "scripts/render_results_html.py" not in rendered_docker
+
+    rendered_installed = format_summary(
+        [broken, recovering], repo_root=ROOT, in_docker=False, installed_cli=True
+    )
+    assert "tardigrade report --input <report.json> --output <report.html>" in rendered_installed
+    assert "scripts/render_results_html.py" not in rendered_installed
 
 
 def test_points_run_falls_back_to_point_count_totals_without_control() -> None:

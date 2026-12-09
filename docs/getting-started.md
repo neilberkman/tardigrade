@@ -21,10 +21,13 @@ On Linux x86-64 or macOS arm64 with Docker Desktop:
 ./demo --docker
 ```
 
-The command builds a checksum-pinned Linux x86-64 image. Docker Desktop runs
-that image under emulation on Apple silicon. The image contains Renode 1.17.1
-and hash-locked Python packages; it does not build firmware or download source
-trees.
+The command builds a checksum-pinned Linux x86-64 runner image
+(`tardigrade-runner:1.17.1` from `docker/runner.Dockerfile`, compatible with both
+BuildKit and Docker's legacy builder). Docker Desktop runs that image under
+emulation on Apple silicon. The image contains Renode 1.17.1 and hash-locked
+Python packages only (no C compiler toolchain), and can be reused directly for
+`--renode-test docker://tardigrade-runner:1.17.1` audits and exported reproducer
+bundles.
 
 ### Local Renode
 
@@ -48,9 +51,8 @@ flag, `./demo` prefers local Renode and falls back to Docker.
 
 The final output is a short text summary. For each profile it reports the
 number of points run and findings; for the first finding it also reports the
-cut operation, address, and next-boot behavior. Detailed JSON reports and run
-logs are written under `results/demo/`. The summary prints the command for
-rendering either JSON report with `scripts/render_results_html.py`.
+cut operation, address, and next-boot behavior. Detailed JSON reports, rendered
+HTML reports, and run logs are written under `results/demo/`.
 
 The demo uses these tracked inputs:
 

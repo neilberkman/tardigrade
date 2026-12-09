@@ -5870,17 +5870,21 @@ parallel across N worker slots (`python3 scripts/self_test.py --quick --jobs 2`)
 
 ### Docker
 
-If you don't have `renode-test` installed locally, use the Docker backend:
+If you don't have `renode-test` installed locally, use the Docker backend with
+the lightweight runner image (`tardigrade-runner:1.17.1`, shared with
+`./demo --docker` and exported reproducer bundles):
 
 ```bash
 python3 scripts/audit_bootloader.py \
     --profile profiles/mcuboot_head_upgrade.yaml \
-    --renode-test docker://tardigrade-oss-validation \
-    --output /tmp/mcuboot_docker.json
+    --renode-test docker://tardigrade-runner:1.17.1 \
+    --output /tmp/mcuboot_head_upgrade.json
 ```
 
-Build the public, digest-pinned image from the repository root with
-`docker build -f docker/oss-validation.Dockerfile -t tardigrade-oss-validation .`.
+Build the public, digest-pinned runner image from the repository root with
+`docker build --platform linux/amd64 -f docker/runner.Dockerfile -t tardigrade-runner:1.17.1 .`
+(for firmware builds that also need the Arm GNU toolchain and CMake, build
+`docker/oss-validation.Dockerfile` as `tardigrade-oss-validation`).
 
 ### Self-test
 
@@ -5955,7 +5959,7 @@ docker run --rm \
     -v "$PWD":/workspace -w /workspace \
     -v /path/to/private-state:/state \
     -v /path/to/out:/out \
-    tardigrade-oss-validation \
+    tardigrade-runner:1.17.1 \
     python3 scripts/audit_bootloader.py \
     --profile profiles/mcuboot_head_upgrade.yaml \
     --reuse-calibration /out/cal_cache.json \

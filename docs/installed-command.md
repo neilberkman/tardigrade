@@ -20,8 +20,11 @@ server. Renode 1.17.1 is the only supported release — see
 and SHA-256. Set `RENODE_TEST` to the `renode-test` path if it is outside
 `PATH`. Exit status 0 means that either the local Renode + Python dependency
 checks passed or the Docker daemon answered (with no broken local Renode). To
-audit through Docker, select a compatible image with
-`--renode-test docker://IMAGE`. See [Docker sweeps](writing-profiles.md#docker).
+audit through Docker, build the shared runner image once
+(`docker build --platform linux/amd64 -f docker/runner.Dockerfile -t tardigrade-runner:1.17.1 .`,
+or run `./demo --docker`) and pass
+`--renode-test docker://tardigrade-runner:1.17.1`. See
+[Docker sweeps](writing-profiles.md#docker).
 
 ## Generate a starter profile
 

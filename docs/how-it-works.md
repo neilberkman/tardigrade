@@ -136,9 +136,11 @@ for each enabled fault family or selector, so mixed campaigns can run more than
 three points. With `quick_use_heuristic: true`, write-indexed faults use the
 heuristic-selected set and the ordinary three-point reductions are not applied
 to other enabled families. Add `--workers N` for parallelism. Build the public
-validation container with
-`docker build -f docker/oss-validation.Dockerfile -t tardigrade-oss-validation .`,
-then use `--renode-test docker://tardigrade-oss-validation`.
+runner container with
+`docker build --platform linux/amd64 -f docker/runner.Dockerfile -t tardigrade-runner:1.17.1 .`,
+then use `--renode-test docker://tardigrade-runner:1.17.1` (or build
+`docker/oss-validation.Dockerfile` when you also need the Arm firmware build
+toolchain).
 
 The experimental MCUboot bulk-write state evaluator is disabled for CLI
 audits by default because it predicts recovery from reconstructed flash state.

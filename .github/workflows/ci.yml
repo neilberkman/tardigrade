@@ -111,17 +111,70 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Build runner image with legacy Docker builder (DOCKER_BUILDKIT=0)
+        run: |
+          set -euxo pipefail
+          DOCKER_BUILDKIT=0 docker build \
+            --platform linux/amd64 \
+            --file docker/runner.Dockerfile \
+            --tag tardigrade-runner:1.17.1 \
+            .
+
       - name: Run broken-versus-recovering demo
         run: timeout 15m ./demo --docker --timeout 600
 
-      - name: Check Docker output ownership
+      - name: Check Docker demo outputs and ownership
         run: |
+          set -euxo pipefail
           test -d results/demo
+          test -s results/demo/naive_bare_copy.json
+          test -s results/demo/naive_bare_copy.html
+          test -s results/demo/demo_mcuboot_offset_upgrade.json
+          test -s results/demo/demo_mcuboot_offset_upgrade.html
           unexpected_owner="$(find results/demo \
             \( ! -uid "$(id -u)" -o ! -gid "$(id -g)" \) \
             -print -quit)"
           if [ -n "${unexpected_owner}" ]; then
             echo "Docker output has the wrong owner: ${unexpected_owner}" >&2
+            exit 1
+          fi
+
+      - name: Verify docker:// audit and reproducer reuse shared runner image as non-root
+        run: |
+          set -euxo pipefail
+          python3 -m venv "$RUNNER_TEMP/docker-runner-venv"
+          "$RUNNER_TEMP/docker-runner-venv/bin/pip" install -q -r requirements.txt
+          audit_tmp="$RUNNER_TEMP/docker-audit-tmp"
+          mkdir -p "$audit_tmp"
+          TMPDIR="$audit_tmp" "$RUNNER_TEMP/docker-runner-venv/bin/python" \
+            scripts/audit_bootloader.py \
+            --profile profiles/demo_mcuboot_offset_upgrade.yaml \
+            --renode-test docker://tardigrade-runner:1.17.1 \
+            --output "$RUNNER_TEMP/docker_pass.json" \
+            --quick
+          unexpected_tmp="$(find "$audit_tmp" \
+            \( ! -uid "$(id -u)" -o ! -gid "$(id -g)" \) \
+            -print -quit)"
+          if [ -n "${unexpected_tmp}" ]; then
+            echo "docker:// audit left foreign-owned files: ${unexpected_tmp}" >&2
+            exit 1
+          fi
+          TMPDIR="$audit_tmp" "$RUNNER_TEMP/docker-runner-venv/bin/python" \
+            scripts/audit_bootloader.py \
+            --profile profiles/mcuboot_pr2100_broken_discovery.yaml \
+            --renode-test docker://tardigrade-runner:1.17.1 \
+            --fault-end 10 \
+            --no-assert-verdict \
+            --output "$RUNNER_TEMP/docker_broken.json"
+          "$RUNNER_TEMP/docker-runner-venv/bin/python" \
+            scripts/export_repro.py \
+            --report "$RUNNER_TEMP/docker_broken.json" \
+            --point 3 \
+            --output "$RUNNER_TEMP/docker_repro" \
+            --renode-test docker://tardigrade-runner:1.17.1
+          timeout 5m "$RUNNER_TEMP/docker_repro/run.sh" --docker
+          if docker image inspect rpx-repro-renode:1.17.1 >/dev/null 2>&1; then
+            echo "Reproducer unexpectedly built rpx-repro-renode:1.17.1 instead of reusing tardigrade-runner:1.17.1" >&2
             exit 1
           fi
 

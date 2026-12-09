@@ -6411,7 +6411,15 @@ def _main_single(
             except FileNotFoundError:
                 pass
         if temp_ctx is not None:
-            temp_ctx.cleanup()
+            try:
+                temp_ctx.cleanup()
+            except OSError as exc:
+                print(
+                    "WARNING: could not remove temporary directory {}: {}".format(
+                        temp_ctx.name, exc
+                    ),
+                    file=sys.stderr,
+                )
         if args.point_budget_s is not None:
             if point_budget_env_was_set:
                 os.environ["OTA_RENODE_POINT_TIMEOUT_S"] = str(
