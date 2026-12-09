@@ -1502,9 +1502,11 @@ class RecoveryStateExplorer(object):
         stimulus_setup_key=None,
         verify_read_set_reuse=None,
         prefetch_frontier=None,
+        replay_corpus_parallel=None,
         driver_functions=(),
     ):
         self.driver_functions = tuple(driver_functions or ())
+        self._replay_corpus_parallel = replay_corpus_parallel
         self.initial_state = initial_state
         self.calibration_operations = self._normalize_trace(calibration_operations)
         self.first_cuts = tuple(
@@ -1851,19 +1853,14 @@ class RecoveryStateExplorer(object):
         """Record whether determinism preflight passed for this search."""
         self._determinism_verified = bool(verified)
 
-    def _corpus_boot(self, state, chain, operation, needs_trace=True):
-        """Boot one replay step without consulting computed verdict caches."""
+    def _commit_corpus_boot(self, state, chain, booted, elapsed_s=None):
+        """Commit one completed corpus replay boot into explorer state in serial order."""
         generation = len(chain)
         self.budget.booted += 1
-        self._corpus_replay_active = True
-        self._corpus_replay_needs_trace = bool(needs_trace)
-        try:
-            booted = self.budget.measure(
-                "boot", self.boot_state, state, chain, generation
+        if elapsed_s is not None:
+            self.budget.longest_s["boot"] = max(
+                self.budget.longest_s["boot"], max(0.0, float(elapsed_s))
             )
-        finally:
-            self._corpus_replay_active = False
-            self._corpus_replay_needs_trace = True
         if len(booted) == 2:
             result, operations = booted
             trace_base_state = state
@@ -1903,6 +1900,20 @@ class RecoveryStateExplorer(object):
             self.summary["deeper_cut_states_booted"] += 1
         self._record_boot_coverage(parent, result, state, chain, generation)
         return result, normalized, trace_base_state
+
+    def _corpus_boot(self, state, chain, operation, needs_trace=True):
+        """Boot one replay step without consulting computed verdict caches."""
+        generation = len(chain)
+        self._corpus_replay_active = True
+        self._corpus_replay_needs_trace = bool(needs_trace)
+        try:
+            booted = self.budget.measure(
+                "boot", self.boot_state, state, chain, generation
+            )
+        finally:
+            self._corpus_replay_active = False
+            self._corpus_replay_needs_trace = True
+        return self._commit_corpus_boot(state, chain, booted)
 
     def _replay_corpus(self):
         if self._corpus_replayed or not self.corpus_entries:
@@ -1954,184 +1965,196 @@ class RecoveryStateExplorer(object):
                 })
                 self.summary["corpus"]["entries_deferred"] += 1
 
-        for entry_ordinal, entry in enumerate(self.corpus_entries):
-            if entry_ordinal >= self.corpus_replay_max_entries:
-                defer_entries(
-                    self.corpus_entries[entry_ordinal:], "replay_entry_limit"
+        if self._replay_corpus_parallel is not None and not self.plan_only:
+            prefix_boots_reused = int(
+                self._replay_corpus_parallel(
+                    self,
+                    started,
+                    prefix_dedup_enabled,
+                    deeper_key_prefixes,
+                    deeper_point_prefixes,
+                    defer_entries,
                 )
-                break
-            if (
-                self.corpus_replay_max_wall_time_s is not None
-                and self.budget.clock() - started >= self.corpus_replay_max_wall_time_s
-            ):
-                defer_entries(
-                    self.corpus_entries[entry_ordinal:], "replay_wall_time_limit"
-                )
-                break
-            expected_cuts = len(entry.get("keys") or entry.get("point_ids") or ())
-            record = {
-                "entry_id": str(entry.get("id") or ""),
-                "status": "replayed",
-                "previous_outcome": entry.get("last_outcome"),
-                "resolutions": [],
-                "resolved_keys": [],
-            }
-            operations = self.calibration_operations
-            trace_base = self.initial_state
-            chain = ()
-            final_result = None
-            for cut_index in range(expected_cuts):
-                position, resolution, requested_key = self._resolve_corpus_cut(
-                    entry, cut_index, operations
-                )
-                public_resolution = dict(resolution)
-                observed = public_resolution.pop("observed", None)
-                if observed is not None:
-                    public_resolution["observed_key"] = observed
-                record["resolutions"].append(public_resolution)
-                if position is None:
-                    record["status"] = "not_found"
-                    record["key"] = requested_key
-                    self.summary["corpus"]["entries_not_found"] += 1
+            )
+        else:
+            for entry_ordinal, entry in enumerate(self.corpus_entries):
+                if entry_ordinal >= self.corpus_replay_max_entries:
+                    defer_entries(
+                        self.corpus_entries[entry_ordinal:], "replay_entry_limit"
+                    )
                     break
-                observed = resolution["observed"]
-                record["resolved_keys"].append(observed)
-                operation = operations[position]
-                if self.plan_only:
-                    if cut_index + 1 < expected_cuts:
-                        record["status"] = "plan_requires_recovery_trace"
-                    break
-                walker = _PrefixWalker(trace_base, operations, self.erase_fill)
-                prefix, erases = walker.state_at(position)
-                candidate = apply_interrupted_operation(
-                    prefix,
-                    operation,
-                    backend_kind=self.backend_kind,
-                    torn_word_mode=self._mode_for_cut(operation, cut_index + 1, chain),
-                    erase_fill=self.erase_fill,
-                    corruption_seed=self.corruption_seed,
-                    total_erases=erases,
-                    page_size=self.page_size,
-                    program_unit=self.program_unit,
-                )
-                chain = chain + (format_cut(operation, self.flash_base),)
-                is_final_cut = (cut_index + 1 == expected_cuts)
-                generation = cut_index + 1
-                configured_prefix = (entry.get("keys") or ())[:cut_index + 1]
-                prefix_id = chain_entry_id(
-                    configured_prefix or record["resolved_keys"]
-                )
-                point_prefix = tuple((entry.get("point_ids") or ())[:cut_index + 1])
-                shared_deeper = bool(
-                    prefix_dedup_enabled
-                    and (
-                        prefix_id in deeper_key_prefixes
-                        or (point_prefix and point_prefix in deeper_point_prefixes)
-                    )
-                )
-                if not is_final_cut or shared_deeper:
-                    needs_trace = True
-                elif self.replay_only or not self._reuse_corpus_states:
-                    needs_trace = False
-                elif self.order == "best_first":
-                    needs_trace = True
-                else:
-                    needs_trace = generation < self.max_cuts
-                prefix_key = None
-                if prefix_dedup_enabled:
-                    prefix_key = (
-                        candidate.identity_hex(),
-                        tuple(
-                            (
-                                str(c.get("operation", "")),
-                                int(c.get("operation_index", 0)),
-                                int(c.get("trace_sequence", 0)),
-                                str(c.get("address", "")),
-                            )
-                            for c in chain
-                        ),
-                    )
-                if prefix_dedup_enabled and not is_final_cut:
-                    cached = prefix_cache.get(prefix_key)
-                    if cached is not None and (not needs_trace or cached["has_trace"]):
-                        final_result = cached["result"]
-                        operations = cached["operations"]
-                        trace_base = cached["trace_base"]
-                        prefix_boots_reused += 1
-                        continue
-                if self.corpus_replay_max_wall_time_s is not None:
-                    elapsed_s = self.budget.clock() - started
-                    if not self.budget.work_fits("boot", self.corpus_replay_max_wall_time_s - elapsed_s):
-                        record["status"] = "budget_exhausted"
-                        self.summary["corpus"]["entries_deferred"] += 1
-                        break
-                final_result, operations, trace_base = self._corpus_boot(
-                    candidate, chain, operation, needs_trace=needs_trace
-                )
-                if prefix_dedup_enabled and prefix_key is not None:
-                    prev_cached = prefix_cache.get(prefix_key)
-                    if prev_cached is None or (
-                        needs_trace and not prev_cached["has_trace"]
-                    ):
-                        prefix_cache[prefix_key] = {
-                            "result": final_result,
-                            "operations": operations,
-                            "trace_base": trace_base,
-                            "has_trace": bool(needs_trace),
-                        }
-                # Every physical replay boot carries its configured prefix
-                # identity and accumulated resolution evidence. Without this,
-                # intermediate rows look like live exploration and can
-                # incorrectly use positional matching.
-                prefix_resolutions = copy.deepcopy(record["resolutions"])
-                final_result["corpus_replay"] = {
-                    "entry_id": record["entry_id"],
-                    "prefix_entry_id": prefix_id,
-                    "final": False,
-                    "previous_outcome": entry.get("last_outcome"),
-                    "previous_signature": copy.deepcopy(entry.get("signature")),
-                    "resolutions": prefix_resolutions,
-                }
-                if entry.get("keys"):
-                    final_result["corpus_replay"]["recorded_keys"] = (
-                        copy.deepcopy(list(configured_prefix))
-                    )
-                elif entry.get("point_ids"):
-                    final_result["corpus_replay"]["recorded_point_ids"] = (
-                        copy.deepcopy(list(entry["point_ids"]))
-                    )
-            if record["status"] == "replayed" and final_result is not None:
-                final_result["corpus_replay"] = {
-                    "entry_id": record["entry_id"],
-                    "prefix_entry_id": chain_entry_id(
-                        (entry.get("keys") or record["resolved_keys"])
-                    ),
-                    "final": True,
-                    "previous_outcome": entry.get("last_outcome"),
-                    "previous_signature": copy.deepcopy(entry.get("signature")),
-                    "resolutions": copy.deepcopy(record["resolutions"]),
-                }
-                if entry.get("keys"):
-                    final_result["corpus_replay"]["recorded_keys"] = copy.deepcopy(
-                        list(entry["keys"])
-                    )
-                elif entry.get("point_ids"):
-                    final_result["corpus_replay"]["recorded_point_ids"] = (
-                        copy.deepcopy(list(entry["point_ids"]))
-                    )
-                self.summary["corpus"]["entries_replayed"] += 1
-                if any(
-                    isinstance(res, dict) and res.get("status") == "approximate"
-                    for res in (record.get("resolutions") or ())
+                if (
+                    self.corpus_replay_max_wall_time_s is not None
+                    and self.budget.clock() - started >= self.corpus_replay_max_wall_time_s
                 ):
-                    self.summary["corpus"]["entries_approximate"] += 1
-            records.append(record)
-            if record["status"] == "budget_exhausted":
-                defer_entries(
-                    self.corpus_entries[entry_ordinal + 1:],
-                    "replay_wall_time_limit",
-                )
-                break
+                    defer_entries(
+                        self.corpus_entries[entry_ordinal:], "replay_wall_time_limit"
+                    )
+                    break
+                expected_cuts = len(entry.get("keys") or entry.get("point_ids") or ())
+                record = {
+                    "entry_id": str(entry.get("id") or ""),
+                    "status": "replayed",
+                    "previous_outcome": entry.get("last_outcome"),
+                    "resolutions": [],
+                    "resolved_keys": [],
+                }
+                operations = self.calibration_operations
+                trace_base = self.initial_state
+                chain = ()
+                final_result = None
+                for cut_index in range(expected_cuts):
+                    position, resolution, requested_key = self._resolve_corpus_cut(
+                        entry, cut_index, operations
+                    )
+                    public_resolution = dict(resolution)
+                    observed = public_resolution.pop("observed", None)
+                    if observed is not None:
+                        public_resolution["observed_key"] = observed
+                    record["resolutions"].append(public_resolution)
+                    if position is None:
+                        record["status"] = "not_found"
+                        record["key"] = requested_key
+                        self.summary["corpus"]["entries_not_found"] += 1
+                        break
+                    observed = resolution["observed"]
+                    record["resolved_keys"].append(observed)
+                    operation = operations[position]
+                    if self.plan_only:
+                        if cut_index + 1 < expected_cuts:
+                            record["status"] = "plan_requires_recovery_trace"
+                        break
+                    walker = _PrefixWalker(trace_base, operations, self.erase_fill)
+                    prefix, erases = walker.state_at(position)
+                    candidate = apply_interrupted_operation(
+                        prefix,
+                        operation,
+                        backend_kind=self.backend_kind,
+                        torn_word_mode=self._mode_for_cut(operation, cut_index + 1, chain),
+                        erase_fill=self.erase_fill,
+                        corruption_seed=self.corruption_seed,
+                        total_erases=erases,
+                        page_size=self.page_size,
+                        program_unit=self.program_unit,
+                    )
+                    chain = chain + (format_cut(operation, self.flash_base),)
+                    is_final_cut = (cut_index + 1 == expected_cuts)
+                    generation = cut_index + 1
+                    configured_prefix = (entry.get("keys") or ())[:cut_index + 1]
+                    prefix_id = chain_entry_id(
+                        configured_prefix or record["resolved_keys"]
+                    )
+                    point_prefix = tuple((entry.get("point_ids") or ())[:cut_index + 1])
+                    shared_deeper = bool(
+                        prefix_dedup_enabled
+                        and (
+                            prefix_id in deeper_key_prefixes
+                            or (point_prefix and point_prefix in deeper_point_prefixes)
+                        )
+                    )
+                    if not is_final_cut or shared_deeper:
+                        needs_trace = True
+                    elif self.replay_only or not self._reuse_corpus_states:
+                        needs_trace = False
+                    elif self.order == "best_first":
+                        needs_trace = True
+                    else:
+                        needs_trace = generation < self.max_cuts
+                    prefix_key = None
+                    if prefix_dedup_enabled:
+                        prefix_key = (
+                            candidate.identity_hex(),
+                            tuple(
+                                (
+                                    str(c.get("operation", "")),
+                                    int(c.get("operation_index", 0)),
+                                    int(c.get("trace_sequence", 0)),
+                                    str(c.get("address", "")),
+                                )
+                                for c in chain
+                            ),
+                        )
+                    if prefix_dedup_enabled and not is_final_cut:
+                        cached = prefix_cache.get(prefix_key)
+                        if cached is not None and (not needs_trace or cached["has_trace"]):
+                            final_result = cached["result"]
+                            operations = cached["operations"]
+                            trace_base = cached["trace_base"]
+                            prefix_boots_reused += 1
+                            continue
+                    if self.corpus_replay_max_wall_time_s is not None:
+                        elapsed_s = self.budget.clock() - started
+                        if not self.budget.work_fits("boot", self.corpus_replay_max_wall_time_s - elapsed_s):
+                            record["status"] = "budget_exhausted"
+                            self.summary["corpus"]["entries_deferred"] += 1
+                            break
+                    final_result, operations, trace_base = self._corpus_boot(
+                        candidate, chain, operation, needs_trace=needs_trace
+                    )
+                    if prefix_dedup_enabled and prefix_key is not None:
+                        prev_cached = prefix_cache.get(prefix_key)
+                        if prev_cached is None or (
+                            needs_trace and not prev_cached["has_trace"]
+                        ):
+                            prefix_cache[prefix_key] = {
+                                "result": final_result,
+                                "operations": operations,
+                                "trace_base": trace_base,
+                                "has_trace": bool(needs_trace),
+                            }
+                    # Every physical replay boot carries its configured prefix
+                    # identity and accumulated resolution evidence. Without this,
+                    # intermediate rows look like live exploration and can
+                    # incorrectly use positional matching.
+                    prefix_resolutions = copy.deepcopy(record["resolutions"])
+                    final_result["corpus_replay"] = {
+                        "entry_id": record["entry_id"],
+                        "prefix_entry_id": prefix_id,
+                        "final": False,
+                        "previous_outcome": entry.get("last_outcome"),
+                        "previous_signature": copy.deepcopy(entry.get("signature")),
+                        "resolutions": prefix_resolutions,
+                    }
+                    if entry.get("keys"):
+                        final_result["corpus_replay"]["recorded_keys"] = (
+                            copy.deepcopy(list(configured_prefix))
+                        )
+                    elif entry.get("point_ids"):
+                        final_result["corpus_replay"]["recorded_point_ids"] = (
+                            copy.deepcopy(list(entry["point_ids"]))
+                        )
+                if record["status"] == "replayed" and final_result is not None:
+                    final_result["corpus_replay"] = {
+                        "entry_id": record["entry_id"],
+                        "prefix_entry_id": chain_entry_id(
+                            (entry.get("keys") or record["resolved_keys"])
+                        ),
+                        "final": True,
+                        "previous_outcome": entry.get("last_outcome"),
+                        "previous_signature": copy.deepcopy(entry.get("signature")),
+                        "resolutions": copy.deepcopy(record["resolutions"]),
+                    }
+                    if entry.get("keys"):
+                        final_result["corpus_replay"]["recorded_keys"] = copy.deepcopy(
+                            list(entry["keys"])
+                        )
+                    elif entry.get("point_ids"):
+                        final_result["corpus_replay"]["recorded_point_ids"] = (
+                            copy.deepcopy(list(entry["point_ids"]))
+                        )
+                    self.summary["corpus"]["entries_replayed"] += 1
+                    if any(
+                        isinstance(res, dict) and res.get("status") == "approximate"
+                        for res in (record.get("resolutions") or ())
+                    ):
+                        self.summary["corpus"]["entries_approximate"] += 1
+                records.append(record)
+                if record["status"] == "budget_exhausted":
+                    defer_entries(
+                        self.corpus_entries[entry_ordinal + 1:],
+                        "replay_wall_time_limit",
+                    )
+                    break
         replay_boots = self.budget.booted - replay_boots_before
         self.summary["corpus"]["replay_boots"] = replay_boots
         self.summary["corpus"]["prefix_boots_reused"] = prefix_boots_reused
