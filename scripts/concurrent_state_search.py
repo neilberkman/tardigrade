@@ -836,7 +836,16 @@ class ConcurrentBootCoordinator:
                 }
                 if prefix_dedup_enabled and not is_final_cut:
                     cached = prefix_cache.get(prefix_key)
-                    if cached is not None and (not needs_trace or cached["has_trace"]):
+                    claimed = claimed_prefixes.get(prefix_key)
+                    earlier_claimed = (
+                        claimed is not None and claimed["owner"][0] < est["ordinal"]
+                    )
+                    if (
+                        cached is not None
+                        and cached["producer_ordinal"] < est["ordinal"]
+                        and not earlier_claimed
+                        and (not needs_trace or cached["has_trace"])
+                    ):
                         est["steps"].append({
                             "kind": "reused",
                             **step_info,
@@ -847,8 +856,7 @@ class ConcurrentBootCoordinator:
                         est["chain"] = next_chain
                         est["next_cut"] = cut_index + 1
                         continue
-                    claimed = claimed_prefixes.get(prefix_key)
-                    if claimed is not None and (not needs_trace or claimed["has_trace"]):
+                    if earlier_claimed and (not needs_trace or claimed["has_trace"]):
                         est["pending_step"] = step_info
                         est["status"] = "waiting_prefix"
                         waiting_on_prefix.setdefault(prefix_key, []).append(est)
@@ -856,13 +864,17 @@ class ConcurrentBootCoordinator:
                 if prefix_dedup_enabled and prefix_key is not None:
                     cached = prefix_cache.get(prefix_key)
                     claimed = claimed_prefixes.get(prefix_key)
-                    if (
-                        (cached is None or (needs_trace and not cached["has_trace"]))
-                        and (
-                            claimed is None
-                            or (needs_trace and not claimed["has_trace"])
-                        )
-                    ):
+                    cached_covers = (
+                        cached is not None
+                        and cached["producer_ordinal"] <= est["ordinal"]
+                        and (not needs_trace or cached["has_trace"])
+                    )
+                    claimed_covers = (
+                        claimed is not None
+                        and claimed["owner"][0] <= est["ordinal"]
+                        and (not needs_trace or claimed["has_trace"])
+                    )
+                    if not cached_covers and not claimed_covers:
                         claimed_prefixes[prefix_key] = {
                             "owner": (est["ordinal"], cut_index),
                             "has_trace": bool(needs_trace),
@@ -903,14 +915,21 @@ class ConcurrentBootCoordinator:
                 pk = step_info["prefix_key"]
                 if prefix_dedup_enabled and pk is not None:
                     prev_cached = prefix_cache.get(pk)
-                    if prev_cached is None or (
-                        step_info["needs_trace"] and not prev_cached["has_trace"]
-                    ):
+                    should_cache = (
+                        prev_cached is None
+                        or (step_info["needs_trace"] and not prev_cached["has_trace"])
+                        or (
+                            est["ordinal"] < prev_cached["producer_ordinal"]
+                            and (step_info["needs_trace"] or not prev_cached["has_trace"])
+                        )
+                    )
+                    if should_cache:
                         prefix_cache[pk] = {
                             "result": result,
                             "operations": normalized_ops,
                             "trace_base": trace_base,
                             "has_trace": bool(step_info["needs_trace"]),
+                            "producer_ordinal": int(est["ordinal"]),
                         }
                     claimed = claimed_prefixes.get(pk)
                     if claimed is not None and claimed["owner"] == (
@@ -918,14 +937,22 @@ class ConcurrentBootCoordinator:
                         step_info["cut_index"],
                     ):
                         claimed_prefixes.pop(pk, None)
+                    claimed_now = claimed_prefixes.get(pk)
                     waiters = waiting_on_prefix.get(pk)
                     if waiters:
                         still_waiting: List[Dict[str, Any]] = []
                         cached_now = prefix_cache.get(pk)
                         for w_est in waiters:
                             w_step = w_est["pending_step"]
-                            if cached_now is not None and (
-                                not w_step["needs_trace"] or cached_now["has_trace"]
+                            blocked_by_earlier_claim = (
+                                claimed_now is not None
+                                and claimed_now["owner"][0] < w_est["ordinal"]
+                            )
+                            if (
+                                cached_now is not None
+                                and cached_now["producer_ordinal"] < w_est["ordinal"]
+                                and not blocked_by_earlier_claim
+                                and (not w_step["needs_trace"] or cached_now["has_trace"])
                             ):
                                 w_est["steps"].append({
                                     "kind": "reused",
