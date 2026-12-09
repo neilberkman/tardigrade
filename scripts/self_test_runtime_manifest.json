@@ -37,46 +37,46 @@
   ],
   "ci_shards": [
     [
-      "fault_single_replica_selftest.yaml",
-      "fault_staging_overlap_selftest.yaml",
-      "mcuboot_head_move_nrf52_revert_rc_injection_selftest.yaml",
+      "fault_no_vector_check_selftest.yaml",
       "mcuboot_head_move_stm32f4_revert_driver_error.yaml",
+      "mcuboot_head_move_stm32f4_revert_driver_error_selftest.yaml",
       "mcuboot_pr2214_offset_fixed.yaml",
-      "nxboot_style_no_crc.yaml",
       "nxboot_style_no_revert.yaml",
-      "security_rollback_with_protection.yaml"
-    ],
-    [
-      "fault_no_fallback_selftest.yaml",
-      "mcuboot_head_scratch_nrf52_revert_rc_injection_multiboot.yaml",
-      "naive_bare_copy.yaml",
-      "naive_copy_small_image.yaml",
       "security_rollback_no_protection.yaml"
     ],
     [
       "fault_no_crc_selftest.yaml",
-      "mcuboot_head_move_nrf52_revert_write_faults_selftest.yaml",
       "mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_candidates.yaml",
-      "mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_critical.yaml",
+      "mcuboot_pr2206_scratch_geom_fixed.yaml",
+      "mcuboot_pr2214_offset_geom_fixed.yaml",
+      "nxboot_style_no_recovery.yaml"
+    ],
+    [
+      "fault_no_fallback_selftest.yaml",
+      "mcuboot_head_move_nrf52_revert_rc_injection_selftest.yaml",
+      "mcuboot_head_move_nrf52_revert_write_faults_selftest.yaml",
+      "mcuboot_head_scratch_nrf52_revert_rc_injection_multiboot.yaml",
+      "naive_bare_copy.yaml",
+      "naive_copy_small_image.yaml",
       "naive_copy_with_marker.yaml",
       "nxboot_style_partial_staging.yaml"
     ],
     [
-      "fault_copy_before_validate_selftest.yaml",
-      "fault_no_vector_check_selftest.yaml",
-      "mcuboot_pr2206_scratch_geom_fixed.yaml",
+      "fault_no_meta_replication_selftest.yaml",
+      "fault_staging_overlap_selftest.yaml",
+      "fault_wrong_slot_order_selftest.yaml",
+      "mcuboot_pr2206_scratch_geom_broken.yaml",
       "mcuboot_pr2214_offset_geom_broken.yaml",
       "naive_partial_staging.yaml",
-      "nxboot_style_no_recovery.yaml"
+      "security_rollback_with_protection.yaml"
     ],
     [
-      "fault_no_meta_replication_selftest.yaml",
-      "fault_wrong_slot_order_selftest.yaml",
-      "mcuboot_head_move_stm32f4_revert_driver_error_selftest.yaml",
+      "fault_copy_before_validate_selftest.yaml",
+      "fault_single_replica_selftest.yaml",
+      "mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_critical.yaml",
       "mcuboot_head_offset_nrf52_revert_rc_injection_multiboot.yaml",
-      "mcuboot_pr2206_scratch_geom_broken.yaml",
       "mcuboot_pr2214_offset_broken.yaml",
-      "mcuboot_pr2214_offset_geom_fixed.yaml"
+      "nxboot_style_no_crc.yaml"
     ]
   ],
   "profiles": {
@@ -182,22 +182,24 @@
   ],
   "examples_ci_shards": [
     [
-      "profiles/fault_no_crc.yaml"
+      "profiles/esp_idf_ota_rollback.yaml",
+      "profiles/esp_idf_ota_upgrade_confirm_hook.yaml"
     ],
     [
       "profiles/zephyr_settings_fcb_spi_nor_compaction_sweep.yaml",
       "profiles/mcuboot_head_upgrade.yaml",
-      "profiles/esp_idf_ota_rollback.yaml"
+      "profiles/esp_idf_ota_upgrade.yaml"
     ],
-    [
-      "profiles/mcuboot_pr2100_broken_discovery.yaml",
-      "profiles/zephyr_fcb_raw_internal_rotation_sweep.yaml"
-    ],
+    [],
     [
       "profiles/demo_mcuboot_offset_upgrade.yaml",
-      "profiles/esp_idf_ota_upgrade.yaml",
-      "profiles/esp_idf_ota_upgrade_confirm_hook.yaml"
+      "profiles/fault_no_crc.yaml"
     ],
-    []
+    [
+      "profiles/zephyr_fcb_raw_internal_rotation_sweep.yaml"
+    ]
+  ],
+  "ci_skip_examples": [
+    "profiles/mcuboot_pr2100_broken_discovery.yaml"
   ]
 }

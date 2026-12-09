@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import math
 import os
@@ -102,14 +103,50 @@ def parse_shard_spec(spec: str) -> Tuple[int, int]:
     return shard_index, shard_count
 
 
+def _module_has_marker(path: Path, marker_name: str) -> bool:
+    """Return True when a test module declares a pytest marker ``marker_name``."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError):
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == marker_name:
+            owner = node.value
+            if isinstance(owner, ast.Attribute) and owner.attr == "mark":
+                return True
+    return False
+
+
+def discover_pinned_shard_files(
+    files: Sequence[str],
+    repo_root: Path = REPO_ROOT,
+) -> Dict[str, int]:
+    """Return 0-based shard assignments for modules pinned by pytest markers.
+
+    Modules marked with ``requires_toolchain`` are pinned to shard 0 (1-based
+    shard 1) so only that CI shard needs the Arm GNU cross-toolchain installed.
+    """
+    pinned: Dict[str, int] = {}
+    root = repo_root.resolve()
+    for rel_path in files:
+        if _module_has_marker(root / rel_path, "requires_toolchain"):
+            pinned[rel_path] = 0
+    return pinned
+
+
 def partition_test_files(
     files: Sequence[str],
     shard_count: int,
     *,
     file_costs: Mapping[str, float],
     default_cost_s: float = DEFAULT_FILE_COST_S,
+    pinned_files: Optional[Mapping[str, int]] = None,
 ) -> List[List[str]]:
-    """Deterministically partition test files across ``shard_count`` shards via LPT."""
+    """Deterministically partition test files across ``shard_count`` shards via LPT.
+
+    Optional ``pinned_files`` maps test paths to 0-based shard indices that are
+    pre-assigned before LPT balances the remaining files across all shards.
+    """
     if shard_count < 1:
         raise ValueError("shard_count must be >= 1")
     if not math.isfinite(default_cost_s) or default_cost_s <= 0:
@@ -125,8 +162,24 @@ def partition_test_files(
     ordered = sorted(unique_files, key=lambda path: (-file_cost(path), path))
     shards: List[List[str]] = [[] for _ in range(shard_count)]
     totals: List[float] = [0.0 for _ in range(shard_count)]
+    pinned_map = dict(pinned_files or {})
 
+    remaining: List[str] = []
     for path in ordered:
+        if path in pinned_map:
+            raw_target = int(pinned_map[path])
+            if not (0 <= raw_target < shard_count):
+                raise ValueError(
+                    "pinned shard index {} for {} out of range for {} shard(s)".format(
+                        raw_target, path, shard_count
+                    )
+                )
+            shards[raw_target].append(path)
+            totals[raw_target] += file_cost(path)
+        else:
+            remaining.append(path)
+
+    for path in remaining:
         target = min(
             range(shard_count),
             key=lambda idx: (totals[idx], len(shards[idx]), idx),
@@ -190,11 +243,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     shard_index, shard_count = parse_shard_spec(args.shard)
     default_cost_s, file_costs = load_runtime_manifest(REPO_ROOT, args.manifest)
     discovered = discover_test_files(REPO_ROOT)
+    pinned = discover_pinned_shard_files(discovered, REPO_ROOT)
     shards = partition_test_files(
         discovered,
         shard_count,
         file_costs=file_costs,
         default_cost_s=default_cost_s,
+        pinned_files=pinned,
     )
     costs = shard_costs_s(shards, file_costs=file_costs, default_cost_s=default_cost_s)
 

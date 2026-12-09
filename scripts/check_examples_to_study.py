@@ -48,6 +48,17 @@ def parse_examples_to_study(doc_path: Path = WRITING_PROFILES) -> List[Tuple[str
     return entries
 
 
+def load_ci_skip_examples(manifest_path: Path = RUNTIME_MANIFEST) -> List[str]:
+    """Return 'Examples to study' profiles skipped in CI shard mode (covered elsewhere)."""
+    if not manifest_path.is_file():
+        return []
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    raw = payload.get("ci_skip_examples") or []
+    if not isinstance(raw, list):
+        raise ValueError("ci_skip_examples must be a list of profile paths")
+    return [str(item) for item in raw]
+
+
 def select_shard(
     entries: List[Tuple[str, List[str]]],
     shard: str,
@@ -55,8 +66,10 @@ def select_shard(
 ) -> List[Tuple[str, List[str]]]:
     """Return the table entries assigned to shard K/N.
 
-    Uses the manifest's explicit ``examples_ci_shards`` partition when it has
-    N shards; otherwise distributes entries longest-first by ``example_costs_s``.
+    Excludes profiles listed in ``ci_skip_examples`` (already covered more
+    strictly by another CI job). Uses the manifest's explicit
+    ``examples_ci_shards`` partition when it has N shards; otherwise
+    distributes entries longest-first by ``example_costs_s``.
     """
     parts = shard.split("/")
     if len(parts) != 2 or not all(part.isdigit() for part in parts):
@@ -64,18 +77,20 @@ def select_shard(
     index, total = int(parts[0]), int(parts[1])
     if not 1 <= index <= total:
         raise ValueError("--shard {} out of range".format(shard))
-    names = [profile for profile, _ in entries]
     payload = (
         json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest_path.is_file()
         else {}
     )
+    skipped = set(load_ci_skip_examples(manifest_path))
+    active_entries = [entry for entry in entries if entry[0] not in skipped]
+    names = [profile for profile, _ in active_entries]
     explicit = payload.get("examples_ci_shards")
     if isinstance(explicit, list) and len(explicit) == total:
         flat = [name for bucket in explicit for name in bucket]
         if sorted(flat) != sorted(names):
             raise ValueError(
-                "examples_ci_shards must list every 'Examples to study' profile exactly once"
+                "examples_ci_shards must list every non-skipped 'Examples to study' profile exactly once"
             )
         chosen = set(explicit[index - 1])
     else:
@@ -92,7 +107,7 @@ def select_shard(
             buckets[target].append(name)
             totals[target] += float(costs.get(name, DEFAULT_EXAMPLE_COST_S))
         chosen = set(buckets[index - 1])
-    return [entry for entry in entries if entry[0] in chosen]
+    return [entry for entry in active_entries if entry[0] in chosen]
 
 
 def main(argv: List[str] | None = None) -> int:
@@ -124,6 +139,16 @@ def main(argv: List[str] | None = None) -> int:
         print("ERROR: no profiles found under '## Examples to study'", file=sys.stderr)
         return 1
     if args.shard:
+        skipped_in_ci = [
+            name for name, _ in entries if name in set(load_ci_skip_examples())
+        ]
+        if skipped_in_ci:
+            print(
+                "Skipped in CI shard mode (covered elsewhere): {}".format(
+                    ", ".join(skipped_in_ci)
+                ),
+                flush=True,
+            )
         entries = select_shard(entries, args.shard)
         if not entries:
             print(

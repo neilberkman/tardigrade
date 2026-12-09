@@ -15,6 +15,13 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+try:
+    import pytest
+except ImportError:
+    pytest = None
+else:
+    pytestmark = pytest.mark.requires_toolchain
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
