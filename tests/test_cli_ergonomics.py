@@ -44,7 +44,6 @@ def _write_state_search_profile(tmp_path: Path, *, mram: bool = True, ss_workers
                 "workers": ss_workers,
                 "shard_count": 2,
                 "shard_index": 0,
-                "samples": 50,
             },
         },
     }

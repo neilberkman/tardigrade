@@ -28,7 +28,7 @@ fault_sweep:
   mode: runtime
   evaluation_mode: execute
   max_writes: 1
-  duration_s: 0.1
+  run_duration: "0.1"
 expect:
   should_find_issues: false
   control_outcome: success

@@ -225,6 +225,7 @@ from profile_loader import (
     TargetSourceConfig,
     load_profile,
     load_profile_raw,
+    validate_profile_runtime_inputs,
 )
 from terminal_error_escape import (
     discover_terminal_error_paths,
@@ -1680,7 +1681,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--strict-profile",
         action="store_true",
-        help="Reject unknown profile fields and missing observable success criteria.",
+        help="Reject unknown profile fields, unsafe paths, and missing observable success criteria.",
+    )
+    parser.add_argument(
+        "--allow-unknown-keys",
+        action="store_true",
+        help="Allow unknown profile fields instead of rejecting them by default (ignored with --strict-profile).",
     )
     parser.add_argument(
         "--authorization-review-trace", "--trace",
@@ -3812,12 +3818,14 @@ def _main_single() -> int:
     previous_control_budget_env = os.environ.get("OTA_RENODE_CONTROL_TIMEOUT_S")
 
     try:
-        profile = load_profile(
-            args.profile,
-            strict=args.strict_profile,
-            strict_root=strict_root,
-            repo_root=repo_root,
-        )
+        load_kwargs: Dict[str, Any] = {
+            "strict": args.strict_profile,
+            "strict_root": strict_root,
+            "repo_root": repo_root,
+        }
+        if args.allow_unknown_keys:
+            load_kwargs["allow_unknown_keys"] = True
+        profile = load_profile(args.profile, **load_kwargs)
         if args.target_revision is not None:
             profile._target_revision_override = args.target_revision
         _apply_cli_profile_overrides(profile, args, repo_root)
@@ -3890,6 +3898,7 @@ def _main_single() -> int:
         if profile.memory.flash_wear and (eval_mode != "execute" or args.no_control):
             raise ProfileError("flash wear requires an execute control")
         _preflight_nonempty_chain_corpus(args, profile, repo_root, previous)
+        validate_profile_runtime_inputs(profile, repo_root)
         renode_test = ensure_tool(args.renode_test)
 
         # Stall timeout: CLI overrides profile, profile overrides default.
@@ -5367,6 +5376,10 @@ def _main_single() -> int:
             trace_replay_cross_check_plan=trace_replay_cross_check_plan,
         )
         sweep_summary["wall_time_s"] = round(sweep_wall_s, 3)
+        if getattr(profile, "dropped_fault_types", None):
+            sweep_summary["dropped_fault_types"] = [
+                dict(item) for item in profile.dropped_fault_types
+            ]
         cal_peak_rss = (
             int(cal.peak_rss_bytes)
             if (
@@ -6651,12 +6664,14 @@ def main() -> int:
     repo_root = Path(args.repo_root) if args.repo_root else REPO_ROOT
     strict_root = Path(args.repo_root) if args.repo_root else None
     try:
-        profile = load_profile(
-            args.profile,
-            strict=args.strict_profile,
-            strict_root=strict_root,
-            repo_root=repo_root,
-        )
+        load_kwargs: Dict[str, Any] = {
+            "strict": args.strict_profile,
+            "strict_root": strict_root,
+            "repo_root": repo_root,
+        }
+        if args.allow_unknown_keys:
+            load_kwargs["allow_unknown_keys"] = True
+        profile = load_profile(args.profile, **load_kwargs)
     except Exception:
         return _main_single()
     if not getattr(profile, "initial_states", None):

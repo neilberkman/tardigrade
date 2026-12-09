@@ -158,13 +158,21 @@ class I2CFaultProfileParsingTest(unittest.TestCase):
     """Profile YAML parsing of i2c_fault_config block."""
 
     def _write_profile(self, tmpdir, extra_yaml=""):
+        repl = Path(tmpdir) / "i2c_platform.repl"
+        repl.write_text(
+            textwrap.dedent("""\
+                using "platforms/cortex_m4_flash_fast.repl"
+                i2cProxy: I2C.I2CFaultProxy @ sysbus <0x40003000, +0x100>
+            """),
+            encoding="utf-8",
+        )
         path = Path(tmpdir) / "profile.yaml"
         path.write_text(
             textwrap.dedent("""\
                 schema_version: 1
                 name: test_i2c
                 description: test i2c fault config
-                platform: platforms/cortex_m4_flash_fast.repl
+                platform: {repl_path}
                 flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
@@ -180,7 +188,7 @@ class I2CFaultProfileParsingTest(unittest.TestCase):
                 success_criteria:
                   vtor_in_slot: exec
                 {extra}
-            """).format(extra=extra_yaml),
+            """).format(repl_path=repl.name, extra=extra_yaml),
             encoding="utf-8",
         )
         return path
@@ -289,13 +297,21 @@ class I2CFaultRobotVarsTest(unittest.TestCase):
     """Verify robot variable emission for I2C fault config."""
 
     def _write_profile(self, tmpdir, extra_yaml=""):
+        repl = Path(tmpdir) / "i2c_platform.repl"
+        repl.write_text(
+            textwrap.dedent("""\
+                using "platforms/cortex_m4_flash_fast.repl"
+                i2cProxy: I2C.I2CFaultProxy @ sysbus <0x40003000, +0x100>
+            """),
+            encoding="utf-8",
+        )
         path = Path(tmpdir) / "profile.yaml"
         path.write_text(
             textwrap.dedent("""\
                 schema_version: 1
                 name: test_i2c_vars
                 description: test
-                platform: platforms/cortex_m4_flash_fast.repl
+                platform: {repl_path}
                 flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
@@ -311,7 +327,7 @@ class I2CFaultRobotVarsTest(unittest.TestCase):
                 success_criteria:
                   vtor_in_slot: exec
                 {extra}
-            """).format(extra=extra_yaml),
+            """).format(repl_path=repl.name, extra=extra_yaml),
             encoding="utf-8",
         )
         return path

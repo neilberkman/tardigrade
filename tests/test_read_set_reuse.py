@@ -1191,7 +1191,7 @@ images:
   exec: firmware/dummy.bin
   staging: firmware/dummy.bin
 success_criteria:
-  vtor_slot: exec
+  vtor_in_slot: exec
 fault_sweep:
   mode: runtime
   evaluation_mode: execute
