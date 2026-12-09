@@ -1363,7 +1363,7 @@ def merge_reports(reports):
             allow_empty_corpus=bool(context.get("allow_empty_corpus", False)),
         )
     report = {k: first[k] for k in ("profile", "profile_path", "project_root", "schema_version", "expect", "git",
-                                     "calibrated_writes", "calibrated_erases", "fault_points_tested",
+                                     "emulation", "calibrated_writes", "calibrated_erases", "fault_points_tested",
                                      "fault_points_tested_scope", "calibration", "target_source",
                                      "security_policy", "contracts") if k in first}
     from report_enums import REPORT_SCHEMA_VERSION

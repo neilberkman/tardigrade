@@ -675,6 +675,14 @@ def _begin_first_persistent_read_observation(cpu_ref):
             target, _active_observed_persistent_ranges(cpu_ref=cpu_ref)
         )
         target.BeginFirstReadObservation(cpu_ref)
+        if hasattr(obs, 'AdvanceImmediately'):
+            try:
+                obs.AdvanceImmediately = bool(
+                    globals().get('evaluation_mode') == 'execute'
+                    and globals().get('emulation_advance_immediately', True)
+                )
+            except Exception:
+                pass
     except Exception as exc:
         return None, None, False, 'begin_failed:{}'.format(exc)
     return target, obs, True, None
@@ -722,6 +730,23 @@ def _snapshot_first_persistent_read_observation(observer, observable, unobservab
             'reason': str(unobservable_reason or 'backend_read_observation_unsupported'),
         }
     try:
+        host_wait_s = round(
+            max(0.0, float(getattr(observer, 'HostClockWaitMicroseconds', 0.0)) / 1000000.0),
+            6,
+        )
+    except Exception:
+        host_wait_s = 0.0
+    try:
+        pre_read_host_wait_s = round(
+            max(
+                0.0,
+                float(getattr(observer, 'PreFirstReadHostClockWaitMicroseconds', 0.0)) / 1000000.0,
+            ),
+            6,
+        )
+    except Exception:
+        pre_read_host_wait_s = 0.0
+    try:
         observed = bool(observer.Observed)
     except Exception:
         observed = False
@@ -731,6 +756,8 @@ def _snapshot_first_persistent_read_observation(observer, observable, unobservab
             'observed': False,
             'status': 'not_observed',
             'reason': 'no_persistent_read_during_boot',
+            'host_clock_wait_s': host_wait_s,
+            'pre_first_read_host_clock_wait_s': pre_read_host_wait_s,
         }
     try:
         wall_s = round(max(0.0, float(observer.WallMicroseconds) / 1000000.0), 6)
@@ -770,6 +797,8 @@ def _snapshot_first_persistent_read_observation(observer, observable, unobservab
         'status': 'observed',
         'reason': None,
         'wall_s': wall_s,
+        'host_clock_wait_s': host_wait_s,
+        'pre_first_read_host_clock_wait_s': pre_read_host_wait_s,
         'virtual_s': virtual_s,
         'address': addr,
         'offset': offset,
@@ -2925,6 +2954,22 @@ calibration_trace_required = get_optional_var(
 evaluation_mode = str(monitor.GetVariable('evaluation_mode')).strip().lower()
 if evaluation_mode not in ('execute', 'state'):
     evaluation_mode = 'state'
+emulation_advance_immediately = get_optional_var(
+    'emulation_advance_immediately', 'true'
+).strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+def _apply_emulation_advance_immediately():
+    if evaluation_mode != 'execute':
+        return
+    val_str = 'true' if emulation_advance_immediately else 'false'
+    try:
+        monitor.Parse('emulation SetGlobalAdvanceImmediately {}'.format(val_str))
+    except Exception as exc:
+        log('emulation SetGlobalAdvanceImmediately {} failed: {}'.format(val_str, exc))
+
+
+_apply_emulation_advance_immediately()
 if recovery_tracking_start_address is not None and evaluation_mode != 'execute':
     raise ValueError('recovery_tracking_start_address requires execute evaluation mode')
 flash_timing_probe = get_optional_var('flash_timing_probe', 'false').lower() == 'true'
@@ -9179,9 +9224,10 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
         _ft = _rec.pop('_followup_timing', None) or {}
         _c_wt = _ft.get('wall_time_breakdown') or {}
         _c_machine_load_s = _cyc_pre_load_s + float(_ft.get('load_extra_s', 0.0))
+        _c_host_clock_wait_s = max(0.0, float(_c_wt.get('host_clock_wait_s', 0.0)))
         _c_pre_first_read_s = float(_c_wt.get('pre_first_persistent_read_s', 0.0))
         _c_boot_exec_s = float(_c_wt.get('cut_boot_s', 0.0))
-        _c_boot_wall_s = _c_machine_load_s + _c_pre_first_read_s + _c_boot_exec_s
+        _c_boot_wall_s = _c_machine_load_s + _c_host_clock_wait_s + _c_pre_first_read_s + _c_boot_exec_s
         _c_outside_rf_s = float(_c_wt.get('outside_run_for_s', 0.0))
         _c_non_stim_settle_s = float(
             _c_wt.get(
@@ -9212,6 +9258,7 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
             'measured_wall_s': round(_c_measured_s, 6),
             'boot_wall_s': round(_c_boot_wall_s, 6),
             'machine_load_s': round(_c_machine_load_s, 6),
+            'host_clock_wait_s': round(_c_host_clock_wait_s, 6),
             'pre_first_persistent_read_s': round(_c_pre_first_read_s, 6),
             'boot_execution_s': round(_c_boot_exec_s, 6),
             'state_probe_s': round(_c_probe_s, 6),
@@ -12536,6 +12583,9 @@ def load_machine_snapshot(path):
         monitor.Parse('Load @{}'.format(path))
         globals()['_machine_loaded_from_snapshot'] = True
         monitor.Parse('mach set {}'.format(_machine_selector))
+        _apply_adv_fn = globals().get('_apply_emulation_advance_immediately')
+        if callable(_apply_adv_fn):
+            _apply_adv_fn()
         refresh_runtime_handles()
         _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
         if callable(_enable_th_fn):
@@ -12601,6 +12651,9 @@ def _recreate_clean_cold_machine(reason='snapshot_fallback', disable_machine_sna
 
     monitor.Parse('Clear')
     monitor.Parse('mach create')
+    _apply_adv_fn = globals().get('_apply_emulation_advance_immediately')
+    if callable(_apply_adv_fn):
+        _apply_adv_fn()
     _machine_selector = '0'
     monitor.Parse('mach set {}'.format(_machine_selector))
     monitor.Parse('machine LoadPlatformDescription @{}'.format(repl_path))
@@ -16729,12 +16782,22 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
         except Exception:
             state_changed_delegate = None
 
+    _int_obs = globals().get('_active_interruptible_runfor_observer')
+    _use_interruptible = bool(
+        _int_obs is not None and hasattr(_int_obs, 'RunForInterruptible')
+    )
+
     def stop_stalled_runfor():
         state['fired'] = True
         try:
             cpu_ref.IsHalted = True
         except Exception:
             pass
+        if _use_interruptible and hasattr(_int_obs, 'RequestEarlyStop'):
+            try:
+                _int_obs.RequestEarlyStop()
+            except Exception:
+                pass
         try:
             state['pc'] = fmt_u32(
                 as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
@@ -16750,22 +16813,47 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
         _halt_grace_s = 0.35 if watchdog_s < 1.0 else 1.0
         if _runfor_exited.wait(_halt_grace_s):
             return
+        if _use_interruptible and hasattr(_int_obs, 'ForceStopRunFor'):
+            try:
+                _int_obs.ForceStopRunFor()
+                return
+            except Exception as exc:
+                state['pause_error'] = str(exc)
         try:
             monitor.Machine.Pause()
         except Exception as exc:
             state['pause_error'] = str(exc)
 
+    early_pause_state = {'requested': False}
+
+    def _request_early_pause():
+        if early_pause_state['requested'] or _runfor_exited.is_set():
+            return
+        early_pause_state['requested'] = True
+        if _use_interruptible and hasattr(_int_obs, 'RequestEarlyStop'):
+            try:
+                _int_obs.RequestEarlyStop()
+            except Exception:
+                pass
+
+    _prev_early_pause = globals().get('_active_runfor_early_pause')
+    globals()['_active_runfor_early_pause'] = _request_early_pause
     watchdog = _runfor_threading.Timer(watchdog_s, stop_stalled_runfor)
     watchdog.daemon = True
     watchdog.start()
     started = _time.time()
     runfor_exception = None
     try:
-        monitor.Parse('emulation RunFor "{}"'.format(duration))
+        _ran_interruptible = False
+        if _use_interruptible:
+            _ran_interruptible = bool(_int_obs.RunForInterruptible(float(duration)))
+        if not _ran_interruptible:
+            monitor.Parse('emulation RunFor "{}"'.format(duration))
     except Exception as exc:
         runfor_exception = exc
     finally:
         _runfor_exited.set()
+        globals()['_active_runfor_early_pause'] = _prev_early_pause
         watchdog.cancel()
         if state_changed_delegate is not None and machine_ref is not None:
             try:
@@ -16982,6 +17070,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 'post_decision_s': 0.0,
                 'post_decision_emulated_s': 0.0,
                 'post_decision_instructions': 0,
+                'host_clock_wait_s': 0.0,
                 'pre_first_persistent_read_s': 0.0,
                 'cut_boot_s': 0.0,
                 'stimulus_in_runfor_s': 0.0,
@@ -17111,6 +17200,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 'post_decision_s': 0.0,
                 'post_decision_emulated_s': 0.0,
                 'post_decision_instructions': 0,
+                'host_clock_wait_s': 0.0,
                 'pre_first_persistent_read_s': 0.0,
                 'cut_boot_s': 0.0,
                 'stimulus_in_runfor_s': 0.0,
@@ -17751,6 +17841,12 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             cpu_ref.IsHalted = True
         except Exception:
             pass
+        _early_pause_fn = globals().get('_active_runfor_early_pause')
+        if callable(_early_pause_fn):
+            try:
+                _early_pause_fn()
+            except Exception:
+                pass
 
     def _on_stimulus_frame_queued(boot_idx, _frame_id):
         if not stimulus_early_stop_state.get('halted_mid_slice'):
@@ -18558,6 +18654,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     stimulus_in_non_settle_s = 0.0
     stimulus_in_settle_s = 0.0
     stimulus_before_first_read_s = 0.0
+    _fallback_host_wait = {'s': 0.0}
     _fpr_snapshot = None
 
     _pb_rem_fn = globals().get('_point_budget_remaining_s')
@@ -18566,6 +18663,12 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     def _run_for_tracked(duration, call_label, is_settle=False):
         _stim0 = _stim_time_fn() if callable(_stim_time_fn) else 0.0
         _was_obs = bool(_fpr_observer is not None and getattr(_fpr_observer, 'Observed', False))
+        _insns0 = None
+        if _fpr_observer is None and not is_settle:
+            try:
+                _insns0 = as_int(cpu_ref.ExecutedInstructions)
+            except Exception:
+                _insns0 = None
         _eff_wd_s = runfor_watchdog_s
         _pb_clamped = False
         if callable(_pb_rem_fn):
@@ -18586,11 +18689,23 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 if _pb_left < _eff_wd_s:
                     _eff_wd_s = max(0.05, float(_pb_left))
                     _pb_clamped = True
-        if _fpr_observer is not None and not _was_obs and not is_settle:
+        if _fpr_observer is not None and not is_settle:
             try:
                 _fpr_observer.EnterRunFor()
             except Exception:
                 pass
+        _prev_int_obs = globals().get('_active_interruptible_runfor_observer')
+        if (
+            not is_settle
+            and _ses_active
+            and _ses_mode == 'immediate'
+            and _ses_settle_s == 0.0
+            and _fpr_observer is not None
+            and hasattr(_fpr_observer, 'RunForInterruptible')
+        ):
+            globals()['_active_interruptible_runfor_observer'] = _fpr_observer
+        else:
+            globals()['_active_interruptible_runfor_observer'] = None
         _rf_t0 = _time.time()
         try:
             _err = runfor_guard(
@@ -18601,11 +18716,19 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             )
         finally:
             _rf_dt = max(0.0, _time.time() - _rf_t0)
+            globals()['_active_interruptible_runfor_observer'] = _prev_int_obs
             if _fpr_observer is not None and not is_settle:
                 try:
                     _fpr_observer.ExitRunFor()
                 except Exception:
                     pass
+        if _fpr_observer is None and not is_settle and _insns0 is not None:
+            try:
+                _insns1 = as_int(cpu_ref.ExecutedInstructions)
+                if _insns1 == _insns0:
+                    _fallback_host_wait['s'] += _rf_dt
+            except Exception:
+                pass
         if (
             _err is not None
             and _err.get('error_kind') == 'runfor_watchdog'
@@ -18672,6 +18795,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 }
                 run_for_wall_s += max(0.0, _time.time() - _run_for_started)
             else:
+                _slice_vtime_before = _current_rel_virtual_s()
                 (
                     runfor_infrastructure_error,
                     _slice_rf_dt,
@@ -18704,7 +18828,21 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 else:
                     reason = 'runfor_infrastructure_error'
                 break
-            emulated_s += active_slice_s
+            _slice_vtime_after = (
+                _current_rel_virtual_s()
+                if stimulus_early_stop_state.get('halted_mid_slice')
+                else None
+            )
+            if (
+                stimulus_early_stop_state.get('halted_mid_slice')
+                and '_slice_vtime_before' in locals()
+                and _slice_vtime_before is not None
+                and _slice_vtime_after is not None
+                and _slice_vtime_after >= _slice_vtime_before
+            ):
+                emulated_s += min(active_slice_s, _slice_vtime_after - _slice_vtime_before)
+            else:
+                emulated_s += active_slice_s
             timing_counters['emulated_s'] = emulated_s
             native_stop_sync = globals().get('_sync_native_calibration_stop')
             if native_stop_sync is not None:
@@ -19818,20 +19956,26 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     non_settle_run_for_s = max(0.0, run_for_wall_s - settle_run_for_wall_s)
     effective_non_settle_s = max(0.0, non_settle_run_for_s - stimulus_in_non_settle_s)
     non_stim_settle_s = max(0.0, settle_run_for_wall_s - stimulus_in_settle_s)
+    if _fpr_snapshot.get('observable') and 'host_clock_wait_s' in _fpr_snapshot:
+        _raw_host_wait_s = max(0.0, float(_fpr_snapshot.get('host_clock_wait_s', 0.0)))
+    else:
+        _raw_host_wait_s = max(0.0, float(_fallback_host_wait.get('s', 0.0)))
+    host_clock_wait_s = max(0.0, min(effective_non_settle_s, _raw_host_wait_s))
+    emulation_non_settle_s = max(0.0, effective_non_settle_s - host_clock_wait_s)
     if _fpr_snapshot.get('observable'):
         if _fpr_snapshot.get('observed'):
             _raw_pre_s = max(0.0, float(_fpr_snapshot.get('wall_s', 0.0)))
             pre_first_persistent_read_s = max(
                 0.0,
-                min(effective_non_settle_s, _raw_pre_s - stimulus_before_first_read_s),
+                min(emulation_non_settle_s, _raw_pre_s - stimulus_before_first_read_s),
             )
-            cut_boot_s = max(0.0, effective_non_settle_s - pre_first_persistent_read_s)
+            cut_boot_s = max(0.0, emulation_non_settle_s - pre_first_persistent_read_s)
         else:
-            pre_first_persistent_read_s = effective_non_settle_s
+            pre_first_persistent_read_s = emulation_non_settle_s
             cut_boot_s = 0.0
     else:
         pre_first_persistent_read_s = 0.0
-        cut_boot_s = effective_non_settle_s
+        cut_boot_s = emulation_non_settle_s
     harness_and_stimulus_run_s = (
         outside_run_for_s + settle_run_for_wall_s + stimulus_in_non_settle_s
     )
@@ -19884,6 +20028,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             'post_decision_s': round(post_decision_wall_s, 6),
             'post_decision_emulated_s': round(post_decision_emulated_s, 6),
             'post_decision_instructions': int(post_decision_instructions),
+            'host_clock_wait_s': round(host_clock_wait_s, 6),
             'pre_first_persistent_read_s': round(pre_first_persistent_read_s, 6),
             'cut_boot_s': round(cut_boot_s, 6),
             'stimulus_in_runfor_s': round(stimulus_in_non_settle_s + stimulus_in_settle_s, 6),
@@ -21861,6 +22006,7 @@ def _assemble_boot_time_breakdown(
         if isinstance(p2_status, dict) and isinstance(p2_status.get('wall_time_breakdown'), dict)
         else {}
     )
+    host_clock_wait_s = max(0.0, float(wt.get('host_clock_wait_s', 0.0)))
     pre_first_read_s = max(0.0, float(wt.get('pre_first_persistent_read_s', 0.0)))
     cut_boot_s = max(0.0, float(wt.get('cut_boot_s', 0.0))) + cal_phase1_wall_s
     cut_outside_rf_s = max(0.0, float(wt.get('outside_run_for_s', 0.0)))
@@ -21959,6 +22105,7 @@ def _assemble_boot_time_breakdown(
         measured_boot_wall_s=measured_boot_wall_s,
         components={
             'emulator_start_and_load_s': machine_load_s,
+            'host_clock_wait_s': host_clock_wait_s,
             'pre_first_persistent_read_s': pre_first_read_s,
             'cut_boot_s': cut_boot_s,
             'followup_boots_s': followup_boots_s,

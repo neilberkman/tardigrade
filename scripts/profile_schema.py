@@ -100,6 +100,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("stimulus", "mapping", "`{}`", "always", "Stimulus completion requirements for UART/bus-driven firmware."),
             _f("stimulus_frames", "list<mapping>", "`[]`", "always", "Scripted input frames delivered to a peripheral during emulation."),
             _f("bundle_support_files", "list<path>", "`[]`", "always", "Additional support files copied into exported reproducer bundles."),
+            _f("emulation", "mapping", "`{advance_immediately: true}`", "always", "Emulation clock settings (for example `advance_immediately`)."),
             _f("machine_properties", "mapping<periph, mapping>", "`{}`", "always", "Renode peripheral property overrides applied after loading the platform.", aliases=("peripheral_properties",)),
             _f("flash_backend", "string", "required on fault-backend platforms", "always", "Name of the fault-injection flash/NVM peripheral in the platform `.repl`."),
             _f("nvm_controller", "string", "none", "NVM controller faults", "Name of the `GenericNvmController` peripheral in the platform `.repl`."),
@@ -143,6 +144,21 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("license", "string", "none", "always", "Declared target SPDX license identifier evaluated by reproducer export.", aliases=("license_spdx",), raw_reader="export_repro_license"),
             _f("known_findings", "mapping | list<mapping>", "`[]`", "always", "Named finding matchers for classifying known issues in audit reports."),
             _f("driver_functions", "list<string>", "`[]`", "always", "Flash/storage driver function names stripped from call-chain keys."),
+        ),
+    ),
+    SectionSpec(
+        section_id="emulation",
+        path="emulation",
+        title="Emulation settings (`emulation`)",
+        description="Renode emulation clock settings.",
+        fields=(
+            _f(
+                "advance_immediately",
+                "bool",
+                "`true`",
+                "execute mode",
+                "Enable Renode `emulation SetGlobalAdvanceImmediately` so idle wait-for-interrupt time advances without host-clock pacing. Set `false` for targets whose stimulus or peripherals depend on host pacing.",
+            ),
         ),
     ),
     SectionSpec(

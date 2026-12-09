@@ -42,13 +42,19 @@ The measurement records:
   reconciliation against a stated tolerance of `max(50 ms, 2% of measured boot
   wall time)`).
 
-Each booted state records six mutually exclusive wall-time components under
+Each booted state records seven mutually exclusive wall-time components under
 `boot_time_breakdown.components`:
 
 - `emulator_start_and_load_s`: Renode startup (attributed once per emulator
   session) plus per-boot machine reset and persistent-image load;
-- `pre_first_persistent_read_s`: ROM and early initialization up to the
-  firmware's first read of persistent memory (requires the active NVM backend
+- `host_clock_wait_s`: host wall time spent inside `emulation RunFor` while no
+  CPU instruction retires (for example host-clock pacing waits when
+  `emulation.advance_immediately: false` or idle wait-for-interrupt pacing),
+  reported separately so host-clock waits never inflate
+  `pre_first_persistent_read_s` or `cut_boot_s`;
+- `pre_first_persistent_read_s`: ROM and early initialization emulation up to
+  the firmware's first read of persistent memory, excluding `host_clock_wait_s`
+  (requires the active NVM backend
   to expose `ReadObserver` / `BeginFirstReadObservation` /
   `StopFirstReadObservation`; see *Extra peripherals* in
   [`docs/writing-profiles.md`](writing-profiles.md) to opt custom C# NVM models

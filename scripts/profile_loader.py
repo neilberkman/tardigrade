@@ -3032,6 +3032,9 @@ class ComponentConfig:
             stimulus_frames=parent.stimulus_frames,
             stimulus_config=dict(getattr(parent, "stimulus_config", None) or {}),
             bundle_support_files=parent.bundle_support_files,
+            emulation_advance_immediately=bool(
+                getattr(parent, "emulation_advance_immediately", True)
+            ),
             machine_properties=dict(getattr(parent, "machine_properties", None) or {}),
         )
         resolved.auto_update_trigger = bool(
@@ -5371,6 +5374,7 @@ class ProfileConfig:
         stimulus_frames: Optional[List[Dict[str, Any]]] = None,
         stimulus_config: Optional[Dict[str, Any]] = None,
         bundle_support_files: Optional[List[str]] = None,
+        emulation_advance_immediately: bool = True,
         machine_properties: Optional[Dict[str, Dict[str, Any]]] = None,
         resolved_base_profiles: Optional[List[Dict[str, str]]] = None,
 
@@ -5405,6 +5409,7 @@ class ProfileConfig:
         ]
         self.stimulus_config: Dict[str, Any] = dict(stimulus_config or {})
         self.bundle_support_files: List[str] = list(bundle_support_files or [])
+        self.emulation_advance_immediately: bool = bool(emulation_advance_immediately)
         self.machine_properties: Dict[str, Dict[str, Any]] = {
             str(periph): dict(props)
             for periph, props in (machine_properties or {}).items()
@@ -5695,6 +5700,9 @@ class ProfileConfig:
             stimulus_frames=self.stimulus_frames,
             stimulus_config=dict(self.stimulus_config),
             bundle_support_files=self.bundle_support_files,
+            emulation_advance_immediately=bool(
+                getattr(self, "emulation_advance_immediately", True)
+            ),
             machine_properties=self.machine_properties,
             resolved_base_profiles=getattr(self, "resolved_base_profiles", []),
 
@@ -6460,6 +6468,9 @@ class ProfileConfig:
             "PLATFORM_REPL:{}".format(self.resolve_path(repo_root, self.platform)),
             "BOOTLOADER_ELF:{}".format(self.resolve_path(repo_root, self.bootloader_elf)),
             "BOOTLOADER_ENTRY:0x{:08X}".format(self.bootloader_entry),
+            "EMULATION_ADVANCE_IMMEDIATELY:{}".format(
+                "true" if getattr(self, "emulation_advance_immediately", True) else "false"
+            ),
             "SRAM_START:0x{:08X}".format(mem.sram_start),
             "SRAM_END:0x{:08X}".format(mem.sram_end),
             "WRITE_GRANULARITY:{}".format(mem.write_granularity),
@@ -17511,6 +17522,15 @@ def _validate_strict_profile_data(
             _schema_strict_keys("target_source"),
             "target_source",
         )
+    emulation_raw = data.get("emulation")
+    if emulation_raw is not None:
+        if not isinstance(emulation_raw, dict):
+            raise ProfileError("emulation: expected mapping")
+        _reject_unknown_keys(
+            emulation_raw,
+            _schema_strict_keys("emulation"),
+            "emulation",
+        )
 
     if "fault_sweep" in data and (enforce_strict_rules or data.get("fault_sweep") is not None):
         _reject_unknown_keys(
@@ -19170,6 +19190,17 @@ def _load_profile_after_header(
         invariant_config = dict(invariant_config)
         invariant_config["stimulus_completion"] = merged_sc
 
+    emulation_raw = data.get("emulation")
+    emulation_advance_immediately = True
+    if emulation_raw is not None:
+        if not isinstance(emulation_raw, dict):
+            raise ProfileError("emulation: expected mapping")
+        if "advance_immediately" in emulation_raw and emulation_raw["advance_immediately"] is not None:
+            emulation_advance_immediately = _parse_bool(
+                emulation_raw["advance_immediately"],
+                "emulation.advance_immediately",
+            )
+
     profile = ProfileConfig(
         schema_version=schema_version,
         name=name,
@@ -19230,6 +19261,7 @@ def _load_profile_after_header(
         stimulus_frames=stimulus_frames,
         stimulus_config=stimulus_config,
         bundle_support_files=bundle_support_files,
+        emulation_advance_immediately=emulation_advance_immediately,
         machine_properties=machine_properties,
         resolved_base_profiles=resolved_bases,
 

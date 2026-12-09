@@ -73,6 +73,7 @@ Root keys emitted by `tardigrade audit`, `tardigrade report --rejudge`, `tardigr
 | `clean_trace` | object \\| null | `diagnostic` | no | — | Calibration write/erase trace summary. |
 | `contracts` | object \\| null | `diagnostic` | no | — | Serialized state-probe and success-check contracts. |
 | `execution` | object \\| null | `diagnostic` | no | — | Run timestamps, worker sizing, CLI policy flags, and artifact paths. |
+| `emulation` | object \\| null | `diagnostic` | no | — | Effective emulation clock settings applied during execution (for example advance_immediately). |
 | `memory` | object \\| null | `diagnostic` | no | — | Peak process/cgroup memory telemetry. |
 | `git` | object \\| null | `diagnostic` | no | — | Tardigrade checkout git commit/dirty metadata. |
 | `resolved_base_profiles` | array | `diagnostic` | no | — | Resolved base_profile inheritance chain. |

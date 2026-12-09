@@ -13,6 +13,16 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- Top-level `emulation.advance_immediately` profile option (boolean, default
+  `true`) and report provenance (`emulation.advance_immediately`), running
+  `emulation SetGlobalAdvanceImmediately true` for execute-mode sessions
+  (calibration, persistent audit sessions, and state-search workers) so idle
+  wait-for-interrupt time advances without host-clock pacing while letting
+  host-clock-dependent targets opt out with `false`.
+- `host_clock_wait_s` boot-time breakdown component (and `host_clock_wait`
+  share) in `scripts/boot_time_breakdown.py`, `peripherals/ITardigradeFaultInjectable.cs`,
+  and `scripts/run_runtime_fault_sweep.py`, separating host-clock pacing waits
+  inside `emulation RunFor` from `pre_first_persistent_read_s` and `cut_boot_s`.
 - Added `interrupted_erase` (`e`) to execute-mode trace replay
   (`TRACE_REPLAY_FAULT_TYPES` in `scripts/fault_types.py`,
   `_TRACE_REPLAY_SUPPORTED_FAULT_TYPES` and `_build_trace_replay_erase_snapshot`
@@ -1240,6 +1250,14 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Mid-slice `fault_sweep.stimulus_early_stop: immediate` halts now pause the
+  active emulation slice instead of letting `emulation RunFor` fast-forward the
+  remaining halted virtual time ahead of the host clock, eliminating the
+  host-clock repayment carry-over onto the next boot's
+  `pre_first_persistent_read_s` when `emulation.advance_immediately` is `false`.
+  This resolves the previously investigated `pre_first_persistent_read_s` window
+  (item 228), which was host-clock repayment from halted slice remainders with
+  immediate advance off rather than early-boot emulation.
 - Stopped classifying a CPU idling at a handler shared by both `Reset` and
   `HardFault` with no active fault exception (`IPSR == 0`) as `hard_fault` in
   `scripts/run_runtime_fault_sweep.py`, surfaced `ipsr` and distinct-vector
