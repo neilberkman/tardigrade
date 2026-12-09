@@ -13,6 +13,12 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- Shared lightweight Docker runner image (`docker/runner.Dockerfile`, built as
+  `tardigrade-runner:1.17.1` with Renode 1.17.1 and hash-locked Python packages
+  only, no Arm build toolchain), used by `./demo --docker`, `--renode-test
+  docker://tardigrade-runner:1.17.1` audits, and exported reproducer bundles
+  (`run.sh` reuses `tardigrade-runner:1.17.1` when present before falling back
+  to building `rpx-repro-renode:1.17.1`).
 - `--debug` (print full Python tracebacks on profile or infrastructure errors)
   and `--summary-json` (print the run summary JSON block to stdout after
   writing `--output`) on `scripts/audit_bootloader.py`.
@@ -580,6 +586,11 @@ or a `Changelog: none` line in the PR description or commit message).
   help text, and `tardigrade audit --timeout` no longer sets
   `OTA_RENODE_POINT_TIMEOUT_S` (leaving per-point timeouts decoupled from
   the overall audit wall-clock timeout).
+- `./demo --docker` and `tardigrade demo` now render both HTML reports
+  (`naive_bare_copy.html` and `demo_mcuboot_offset_upgrade.html`) alongside
+  JSON reports and print their paths; Docker-mode summaries omit the host-only
+  `scripts/render_results_html.py` command and installed-CLI runs print
+  `tardigrade report --input <report.json> --output <report.html>`.
 - **Refusal — abbreviated CLI flags (`allow_abbrev=False`):** `tardigrade`
   (`tardigrade/cli.py`) and `scripts/audit_bootloader.py` disable `argparse`
   prefix abbreviation and refuse abbreviated flags cleanly instead of matching
@@ -883,6 +894,16 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Replaced BuildKit-only `ARG TARGETARCH` and `COPY --chmod=` directives in
+  `docker/runner.Dockerfile`, `docker/demo.Dockerfile`, and
+  `docker/oss-validation.Dockerfile` with `dpkg --print-architecture` and
+  `RUN chmod 755` so Docker images build cleanly under Docker's legacy builder
+  (`DOCKER_BUILDKIT=0`) as well as BuildKit.
+- `prepare_renode_command()` for `--renode-test docker://IMAGE` now passes
+  `--user <uid>:<gid>` and `-e HOME=/tmp` so container runs do not leave
+  root-owned files in host temporary directories, and `audit_bootloader.py`
+  turns temporary-directory cleanup `OSError` failures into a stderr warning
+  naming the path instead of changing a passing audit's exit status.
 - Enforced `--point-budget-s` per point inside batch runners, added per-batch
   `.partial.jsonl` checkpoint recovery on timeout (recovering complete validated
   batch result files first, preserving cumulative `read_fault_summary`, and

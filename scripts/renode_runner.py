@@ -342,6 +342,10 @@ def prepare_renode_command(
         "--platform",
         platform,
     ]
+    if hasattr(os, "getuid") and hasattr(os, "getgid"):
+        cmd.extend(["--user", "{}:{}".format(os.getuid(), os.getgid())])
+    if not any(k == "HOME" for k, _ in forwarded_env):
+        cmd.extend(["-e", "HOME=/tmp"])
     if "DEBUG_MODE:true" in container_args:
         for arg in container_args:
             if arg.startswith("DEBUG_GDB_PORT:"):

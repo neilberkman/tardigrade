@@ -85,7 +85,7 @@ if [[ "$mode" == "docker" ]]; then
     echo "ERROR: Docker was not found" >&2
     exit 2
   fi
-  image="${TARDIGRADE_DEMO_IMAGE:-tardigrade-demo:1.17.1}"
+  image="${TARDIGRADE_RUNNER_IMAGE:-${TARDIGRADE_DEMO_IMAGE:-tardigrade-runner:1.17.1}}"
   container_prefix="${TARDIGRADE_DEMO_CONTAINER_PREFIX:-tardigrade-demo}"
   container="${container_prefix}-$$-${RANDOM}"
   invoking_uid="$(id -u)"
@@ -97,7 +97,7 @@ if [[ "$mode" == "docker" ]]; then
   trap cleanup EXIT INT TERM
   docker build \
     --platform linux/amd64 \
-    --file "$repo_root/docker/demo.Dockerfile" \
+    --file "$repo_root/docker/runner.Dockerfile" \
     --tag "$image" \
     "$repo_root"
   docker run --rm \
@@ -105,9 +105,11 @@ if [[ "$mode" == "docker" ]]; then
     --name "$container" \
     --user "${invoking_uid}:${invoking_gid}" \
     --env "HOME=${container_home}" \
+    --env "TARDIGRADE_DEMO_IN_DOCKER=1" \
     --volume "$repo_root:/workspace" \
     --workdir /workspace \
-    "$image" "${forwarded[@]}"
+    "$image" \
+    python3 scripts/run_demo.py --renode-test /opt/renode/renode-test "${forwarded[@]}"
   trap - EXIT INT TERM
   exit 0
 fi

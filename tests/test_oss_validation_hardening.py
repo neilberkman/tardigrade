@@ -128,18 +128,18 @@ class TestValidationWorkflowInputs(unittest.TestCase):
 
 class TestValidationContainerArchitecture(unittest.TestCase):
     def test_amd64_guard_precedes_package_install_and_x64_downloads(self):
-        dockerfile = (ROOT / "docker" / "oss-validation.Dockerfile").read_text(
-            encoding="utf-8"
-        )
-
-        declaration = dockerfile.index("ARG TARGETARCH")
-        guard = dockerfile.index('test "${TARGETARCH}" = "amd64"')
-        first_install = dockerfile.index("RUN apt-get update")
-        first_download = dockerfile.index("RUN curl")
-
-        self.assertLess(declaration, guard)
-        self.assertLess(guard, first_install)
-        self.assertLess(guard, first_download)
+        for name in ("oss-validation.Dockerfile", "runner.Dockerfile", "demo.Dockerfile"):
+            dockerfile = (ROOT / "docker" / name).read_text(encoding="utf-8")
+            with self.subTest(dockerfile=name):
+                self.assertNotIn("ARG TARGETARCH", dockerfile)
+                self.assertNotIn("COPY --chmod=", dockerfile)
+                guard = dockerfile.index("dpkg --print-architecture")
+                arch_check = dockerfile.index('test "${arch}" = "amd64"')
+                first_install = dockerfile.index("RUN apt-get update")
+                first_download = dockerfile.index("RUN curl")
+                self.assertLess(guard, arch_check)
+                self.assertLess(arch_check, first_install)
+                self.assertLess(arch_check, first_download)
 
 
 class TestReleaseBinaryAttributes(unittest.TestCase):

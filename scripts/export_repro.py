@@ -5566,15 +5566,18 @@ run_standalone_reproducer()
 
 def _render_dockerfile() -> str:
     return (
-        "FROM ubuntu:24.04\n\n"
+        "FROM ubuntu:22.04@sha256:0e0a0fc6d18feda9db1590da249ac93e8d5abfea8f4c3c0c849ce512b5ef8982\n\n"
         "ARG DEBIAN_FRONTEND=noninteractive\n"
         f"ARG RENODE_VERSION={REPRO_RENODE_VERSION}\n"
         f"ARG RENODE_URL={REPRO_RENODE_URL}\n"
         f"ARG RENODE_SHA256={REPRO_RENODE_SHA256}\n\n"
+        'RUN arch="$(dpkg --print-architecture)" && \\\n'
+        '    test "${arch}" = "amd64" || \\\n'
+        '    { echo "ERROR: reproducer image requires linux/amd64 (got ${arch})" >&2; exit 1; }\n\n'
         "RUN apt-get update && apt-get install -y --no-install-recommends \\\n"
         "    ca-certificates \\\n"
         "    curl \\\n"
-        "    libicu-dev \\\n"
+        "    libicu70 \\\n"
         "    python3 && \\\n"
         "    rm -rf /var/lib/apt/lists/*\n\n"
         "RUN curl --fail --location --proto '=https' --tlsv1.2 \"${RENODE_URL}\" \\\n"
@@ -5587,7 +5590,7 @@ def _render_dockerfile() -> str:
         "ENV PATH=/opt/renode:${PATH}\n"
         "ENV REPRO_BUNDLE_DIR=/repro\n"
         "WORKDIR /repro\n"
-        'ENTRYPOINT ["/opt/renode/renode", "--disable-xwt", "--console", "/repro/reproduce.resc"]\n'
+        'CMD ["/bin/bash"]\n'
     )
 
 
@@ -5611,7 +5614,9 @@ def _render_run_sh(
         f'RECORDED_RENODE_VERSION={shlex.quote(renode_version)}',
         'MODE="auto"',
         'RENODE_BIN="${RENODE:-}"',
-        'DOCKER_IMAGE="${REPRO_DOCKER_IMAGE:-rpx-repro-renode:${RECORDED_RENODE_VERSION}}"',
+        'DOCKER_IMAGE="${REPRO_DOCKER_IMAGE:-}"',
+        'RUNNER_DOCKER_IMAGE="tardigrade-runner:${RECORDED_RENODE_VERSION}"',
+        'FALLBACK_DOCKER_IMAGE="rpx-repro-renode:${RECORDED_RENODE_VERSION}"',
         'CONTAINER_PREFIX="${REPRO_CONTAINER_PREFIX:-rpx-repro}"',
         'ALLOW_VERSION_MISMATCH=0',
         'VERBOSE=0',
@@ -5708,14 +5713,23 @@ def _render_run_sh(
         "        fi",
         "    fi",
         "else",
+        '    if [[ -z "${DOCKER_IMAGE}" ]]; then',
+        '        if docker image inspect "${RUNNER_DOCKER_IMAGE}" >/dev/null 2>&1; then',
+        '            DOCKER_IMAGE="${RUNNER_DOCKER_IMAGE}"',
+        "        else",
+        '            DOCKER_IMAGE="${FALLBACK_DOCKER_IMAGE}"',
+        "        fi",
+        "    fi",
         '    if ! docker image inspect "${DOCKER_IMAGE}" >/dev/null 2>&1; then',
-        '        docker build -t "${DOCKER_IMAGE}" "${SCRIPT_DIR}" >/dev/null',
+        '        docker build --platform linux/amd64 -t "${DOCKER_IMAGE}" "${SCRIPT_DIR}" >/dev/null',
         "    fi",
         '    CONTAINER_NAME="${CONTAINER_PREFIX}-$$-${RANDOM}"',
+        '    DOCKER_USER_ARGS=(--user "$(id -u):$(id -g)" -e HOME=/tmp)',
+        '    DOCKER_RUN_ARGS=(--rm --platform linux/amd64 --name "${CONTAINER_NAME}" "${DOCKER_USER_ARGS[@]}" --entrypoint /opt/renode/renode -e REPRO_BUNDLE_DIR=/repro -v "${SCRIPT_DIR}:/repro" -w /repro "${DOCKER_IMAGE}" --disable-xwt --console /repro/reproduce.resc)',
         '    if [[ "${VERBOSE}" -eq 1 ]]; then',
-        '        docker run --rm --name "${CONTAINER_NAME}" -e REPRO_BUNDLE_DIR=/repro -v "${SCRIPT_DIR}:/repro" -w /repro "${DOCKER_IMAGE}" 2>&1 | tee "${SCRIPT_DIR}/renode.log"',
+        '        docker run "${DOCKER_RUN_ARGS[@]}" 2>&1 | tee "${SCRIPT_DIR}/renode.log"',
         "    else",
-        '        if ! docker run --rm --name "${CONTAINER_NAME}" -e REPRO_BUNDLE_DIR=/repro -v "${SCRIPT_DIR}:/repro" -w /repro "${DOCKER_IMAGE}" >"${SCRIPT_DIR}/renode.log" 2>&1; then',
+        '        if ! docker run "${DOCKER_RUN_ARGS[@]}" >"${SCRIPT_DIR}/renode.log" 2>&1; then',
         '            cat "${SCRIPT_DIR}/renode.log" >&2',
         "            exit 1",
         "        fi",
@@ -5741,7 +5755,7 @@ def _render_run_sh(
             "    fi",
             '    PYTHONDONTWRITEBYTECODE=1 "${PYTHON_BIN}" "${SCRIPT_DIR}/${CHECKER}" "${SCRIPT_DIR}"',
             "else",
-            '    docker run --rm --name "${CONTAINER_PREFIX}-check-$$-${RANDOM}" --entrypoint python3 -e PYTHONDONTWRITEBYTECODE=1 -v "${SCRIPT_DIR}:/repro" -w /repro "${DOCKER_IMAGE}" "/repro/${CHECKER}" /repro',
+            '    docker run --rm --platform linux/amd64 --name "${CONTAINER_PREFIX}-check-$$-${RANDOM}" --user "$(id -u):$(id -g)" -e HOME=/tmp --entrypoint python3 -e PYTHONDONTWRITEBYTECODE=1 -v "${SCRIPT_DIR}:/repro" -w /repro "${DOCKER_IMAGE}" "/repro/${CHECKER}" /repro',
             "fi",
         ])
         return "\n".join(lines) + "\n"

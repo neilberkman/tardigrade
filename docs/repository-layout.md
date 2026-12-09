@@ -86,7 +86,7 @@ tardigrade/
 │   └── FaultTracker.cs               #   Shared fault-tracking + writeback overlay
 ├── platforms/                        # Renode platform definitions (.repl)
 ├── tests/                            # Robot Framework + pytest suites
-├── docker/                           # Dockerfiles for CI
+├── docker/                           # Shared runner (runner.Dockerfile), demo, and OSS build Dockerfiles
 ├── results/oss_validation/assets/    # Pre-built MCUboot ELFs + slot images
 └── docs/
     ├── index.md                      # Documentation index

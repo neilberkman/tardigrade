@@ -37,6 +37,7 @@ class DemoResult:
     first_address: Optional[str] = None
     first_boot_outcome: Optional[str] = None
     first_boot_slot: Optional[str] = None
+    html_path: Optional[Path] = None
 
 
 def _integer(value: Any, default: int = 0) -> int:
@@ -66,7 +67,11 @@ def _format_address(value: Any) -> Optional[str]:
 
 
 def result_from_report(
-    payload: Mapping[str, Any], *, label: str, report_path: Path
+    payload: Mapping[str, Any],
+    *,
+    label: str,
+    report_path: Path,
+    html_path: Optional[Path] = None,
 ) -> DemoResult:
     """Extract the stable demo fields from a detailed audit report."""
     profile = str(payload.get("profile") or "unknown")
@@ -120,6 +125,7 @@ def result_from_report(
         first_address=address,
         first_boot_outcome=boot_outcome,
         first_boot_slot=boot_slot,
+        html_path=html_path,
     )
 
 
@@ -168,8 +174,52 @@ def _boot_description(outcome: Optional[str], slot: Optional[str]) -> str:
     return text
 
 
-def format_summary(results: Sequence[DemoResult], *, repo_root: Path) -> str:
+def _is_installed_runtime(repo_root: Path) -> bool:
+    return repo_root.name == "runtime" and (repo_root.parent / "cli.py").is_file()
+
+
+def _display_report_path(path: Path, *, repo_root: Path, installed_cli: bool) -> Path:
+    if installed_cli:
+        try:
+            return path.relative_to(Path.cwd())
+        except ValueError:
+            return path
+    try:
+        return path.relative_to(repo_root)
+    except ValueError:
+        return path
+
+
+def _html_detail_command(*, repo_root: Path, installed_cli: bool) -> str:
+    if installed_cli:
+        return "tardigrade report --input <report.json> --output <report.html>"
+    exe = Path(sys.executable)
+    try:
+        python_cmd = str(exe.relative_to(repo_root))
+    except ValueError:
+        python_cmd = "python3"
+    return "{} scripts/render_results_html.py --input <report.json> --output <report.html>".format(
+        python_cmd
+    )
+
+
+def format_summary(
+    results: Sequence[DemoResult],
+    *,
+    repo_root: Path,
+    in_docker: Optional[bool] = None,
+    installed_cli: Optional[bool] = None,
+) -> str:
     """Render the concise, plain-text first result."""
+    if in_docker is None:
+        in_docker = os.environ.get("TARDIGRADE_DEMO_IN_DOCKER", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+    if installed_cli is None:
+        installed_cli = _is_installed_runtime(repo_root)
+
     lines = ["Tardigrade power-loss demo"]
     for result in results:
         finding_label = "finding" if result.findings == 1 else "findings"
@@ -203,15 +253,25 @@ def format_summary(results: Sequence[DemoResult], *, repo_root: Path) -> str:
 
     lines.append("JSON reports:")
     for result in results:
-        try:
-            display_path = result.report_path.relative_to(repo_root)
-        except ValueError:
-            display_path = result.report_path
+        display_path = _display_report_path(
+            result.report_path, repo_root=repo_root, installed_cli=installed_cli
+        )
         lines.append("  {}: {}".format(result.label, display_path))
-    lines.append(
-        "HTML detail: python3 scripts/render_results_html.py "
-        "--input <report.json> --output <report.html>"
-    )
+    rendered_html = [r for r in results if r.html_path is not None]
+    if rendered_html:
+        lines.append("HTML reports:")
+        for result in rendered_html:
+            assert result.html_path is not None
+            display_html = _display_report_path(
+                result.html_path, repo_root=repo_root, installed_cli=installed_cli
+            )
+            lines.append("  {}: {}".format(result.label, display_html))
+    if not in_docker:
+        lines.append(
+            "HTML detail: {}".format(
+                _html_detail_command(repo_root=repo_root, installed_cli=installed_cli)
+            )
+        )
     failures = smoke_test_failures(results)
     lines.append("Smoke test: {}".format("FAIL" if failures else "PASS"))
     for failure in failures:
@@ -234,6 +294,7 @@ def _run_profile(
     *,
     profile: Path,
     report_path: Path,
+    html_path: Optional[Path] = None,
     log_path: Path,
     renode_test: str,
     workers: int,
@@ -256,6 +317,8 @@ def _run_profile(
         "--workers",
         str(workers),
     ]
+    if html_path is not None:
+        command.extend(["--html", str(html_path)])
     environment = os.environ.copy()
     environment["PATH"] = os.pathsep.join(
         [str(Path(sys.executable).parent), environment.get("PATH", "")]
@@ -344,6 +407,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     results: List[DemoResult] = []
     execution_failures: List[str] = []
     for label, profile, report_path in runs:
+        html_path = report_path.with_suffix(".html")
         log_path = report_path.with_suffix(".log")
         print(
             "Running {} profile {} ...".format(label, profile),
@@ -352,6 +416,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         returncode, error = _run_profile(
             profile=profile,
             report_path=report_path,
+            html_path=html_path,
             log_path=log_path,
             renode_test=renode_test,
             workers=args.workers,
@@ -376,7 +441,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise ValueError("report root is not an object")
             results.append(
                 result_from_report(
-                    payload, label=label, report_path=report_path
+                    payload,
+                    label=label,
+                    report_path=report_path,
+                    html_path=html_path if html_path.is_file() else None,
                 )
             )
         except (OSError, ValueError) as exc:
