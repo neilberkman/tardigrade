@@ -357,6 +357,46 @@ files.
 
 Continue with `--resume-state-search` and the same corpus configuration. A checkpoint records the corpus content at the start of the search and recognizes the YAML written by its own partial run. The saved replay results and subsequent discoveries are applied to the original corpus together, so a replay counts once across the run. This is the same for shard 0, another selected replay shard, and every shard under `replay_shard: all`. Resume refuses any corpus content other than the checkpoint's recorded input or output for that write.
 
+## Computing chain IDs and corpus inventories
+
+Use `tardigrade corpus ids` to compute canonical chain IDs (for `known_findings`
+`cut_ids` rules or cross-referencing replay output) and to inspect active corpus
+entries as an audit would load them.
+
+Compute the canonical chain ID of an ordered key list stored in a YAML or JSON
+file (either a list of cut keys or a mapping with a `keys` list):
+
+```sh
+tardigrade corpus ids --keys cut-keys.yaml
+```
+
+Hint fields (`index_hint`, `group_size_hint`, `call_chain_occurrence_hint`) are
+optional in `--keys` files and do not affect the printed ID. Add `--json` to
+emit `{"id": ..., "key_count": ...}`.
+
+Inspect a corpus file with any configured seed chains normalized the same way
+the audit loads them, optionally computing the ID of each keyed entry's first
+`N` keys:
+
+```sh
+tardigrade corpus ids \
+  --corpus results/recovery-chains.yaml \
+  --seed-chain "w[0] -> w[5]" \
+  --prefix 1 \
+  --json
+```
+
+With `--json`, the command prints:
+
+- `entries_available`: the active entry count the audit reports for that corpus
+  and seed configuration.
+- `prefix`: included when `--prefix N` is supplied.
+- `entries`: one object per active entry in canonical ID order, with `id`,
+  `key_count`, and (when `--prefix N` is given) `prefix_id` (`null` if the entry
+  is an unresolved ordinal seed or has fewer than `N` keys).
+
+Without `--json`, the same inventory is printed in plain text.
+
 ## Reproducing an entry
 
 The audit report attaches the corpus entry ID to each replayed live result.

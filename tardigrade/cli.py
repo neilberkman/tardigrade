@@ -466,6 +466,39 @@ def main(argv=None):
     corpus_supersede.add_argument("--force", action="store_true")
     corpus_supersede.add_argument("--output", type=Path)
     corpus_supersede.add_argument("--summary", "--report", dest="summary", type=Path)
+    corpus_ids = corpus_commands.add_parser(
+        "ids",
+        help="compute canonical chain IDs or inventory active corpus entries",
+        allow_abbrev=False,
+    )
+    corpus_ids.add_argument(
+        "--keys",
+        type=Path,
+        help="YAML/JSON file containing an ordered key list (or mapping with a 'keys' list)",
+    )
+    corpus_ids.add_argument(
+        "--corpus",
+        type=Path,
+        help="chain corpus YAML file to inspect as the audit would load it",
+    )
+    corpus_ids.add_argument(
+        "--seed-chain",
+        action="append",
+        default=None,
+        help="configured point-ID seed chain; repeat for each chain (with --corpus)",
+    )
+    corpus_ids.add_argument(
+        "--prefix",
+        type=int,
+        default=None,
+        help="also compute the canonical ID of the first N keys",
+    )
+    corpus_ids.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="emit structured JSON output",
+    )
     debug = commands.add_parser("debug", help="open a failing point or state in a Renode GDB session", allow_abbrev=False)
     debug.add_argument("--report", "--input", "--sarif", dest="report", type=Path)
     debug.add_argument("--point")
@@ -645,10 +678,12 @@ def main(argv=None):
                 ChainCorpusError,
                 CorpusPublishRefused,
                 CorpusSizeLimitError,
+                corpus_inventory,
                 load_corpus,
                 load_corpus_snapshot,
                 load_delta,
                 load_key_chain_spec,
+                load_keys_file,
                 merge_deltas,
                 publish_deltas,
                 supersede_corpus_entry,
@@ -656,6 +691,59 @@ def main(argv=None):
                 write_corpus_atomic,
                 write_corpus_atomic_if_unchanged,
             )
+            if args.corpus_command == "ids":
+                from chain_keys import entry_id as chain_entry_id
+
+                if bool(args.keys) == bool(args.corpus):
+                    raise ValueError("specify exactly one of --keys or --corpus")
+                if args.prefix is not None and args.prefix < 1:
+                    raise ValueError("--prefix must be a positive integer")
+                if args.keys is not None:
+                    if args.seed_chain:
+                        raise ValueError("--seed-chain can only be used with --corpus")
+                    keys = load_keys_file(args.keys)
+                    computed_id = chain_entry_id(keys)
+                    if args.as_json:
+                        payload = {
+                            "id": computed_id,
+                            "key_count": len(keys),
+                        }
+                        if args.prefix is not None:
+                            payload["prefix"] = args.prefix
+                            payload["prefix_id"] = (
+                                chain_entry_id(keys[:args.prefix])
+                                if len(keys) >= args.prefix
+                                else None
+                            )
+                        print(json.dumps(payload, indent=2))
+                    elif args.prefix is not None:
+                        if len(keys) < args.prefix:
+                            raise ValueError(
+                                "key list has {} keys, fewer than --prefix {}".format(
+                                    len(keys), args.prefix
+                                )
+                            )
+                        print(chain_entry_id(keys[:args.prefix]))
+                    else:
+                        print(computed_id)
+                    return 0
+                loaded = load_corpus(args.corpus, seeds=args.seed_chain or ())
+                inventory = corpus_inventory(loaded, prefix=args.prefix)
+                if args.as_json:
+                    print(json.dumps(inventory, indent=2))
+                else:
+                    print("entries_available: {}".format(inventory["entries_available"]))
+                    for item in inventory["entries"]:
+                        line = "{}  keys={}".format(item["id"], item["key_count"])
+                        if args.prefix is not None:
+                            prefix_value = (
+                                item["prefix_id"]
+                                if item["prefix_id"] is not None
+                                else "none"
+                            )
+                            line += "  prefix[{}]={}".format(args.prefix, prefix_value)
+                        print(line)
+                return 0
             if args.corpus_command == "supersede":
                 working = args.working.expanduser().resolve()
                 output = (
