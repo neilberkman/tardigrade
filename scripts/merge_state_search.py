@@ -948,6 +948,7 @@ def merged_search_corpus(corpus):
         "exploration_boots",
         "replay_elapsed_s",
         "records",
+        "entry_cut_counts",
         "replayed_here",
     )
     return {

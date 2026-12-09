@@ -1363,8 +1363,57 @@ def corpus_summary(entries, classifications=None, details=(), *, new_ids=()):
     }
 
 
+def replay_record_coverage_issues(
+    records: Sequence[Mapping[str, Any]] = (),
+    *,
+    entry_cut_counts: Mapping[str, Any] | None = None,
+    entries: Sequence[Mapping[str, Any]] = (),
+) -> List[Dict[str, Any]]:
+    """Verify every active entry has exactly one replay record on a replaying shard."""
+    expected_ids: set[str] = set()
+    if isinstance(entry_cut_counts, Mapping):
+        for eid in entry_cut_counts:
+            text = str(eid or "")
+            if text:
+                expected_ids.add(text)
+    for entry in entries or ():
+        if isinstance(entry, Mapping) and entry.get("id"):
+            expected_ids.add(str(entry["id"]))
+
+    counts: Dict[str, int] = {}
+    for record in records or ():
+        if not isinstance(record, Mapping):
+            continue
+        if record.get("replayed_here") is False:
+            continue
+        eid = str(record.get("entry_id") or "")
+        if eid:
+            counts[eid] = counts.get(eid, 0) + 1
+
+    issues: List[Dict[str, Any]] = []
+    candidate_ids = sorted(
+        expected_ids | {eid for eid, count in counts.items() if count > 1}
+    )
+    for eid in candidate_ids:
+        count = counts.get(eid, 0)
+        if eid in expected_ids and count == 0:
+            issues.append({
+                "rule": "missing_replay_record",
+                "entry_ids": [eid],
+                "reason": "entry {} has no replay record".format(eid),
+            })
+        elif count > 1:
+            issues.append({
+                "rule": "duplicate_replay_record",
+                "entry_ids": [eid],
+                "reason": "entry {} has {} replay records".format(eid, count),
+            })
+    return issues
+
+
 def corpus_policy_refusals(
-    summary, policy, records=(), entries=(), entry_cut_counts=None
+    summary, policy, records=(), entries=(), entry_cut_counts=None,
+    replayed_here=None,
 ):
     classifications = summary["classifications"]
     refusals = []
@@ -1379,6 +1428,28 @@ def corpus_policy_refusals(
             "reason": "fails differently",
         })
     records = list(records or ())
+    non_replaying_shard = (
+        replayed_here is False
+        or (isinstance(summary, Mapping) and summary.get("replayed_here") is False)
+        or (
+            bool(records)
+            and all(
+                isinstance(record, Mapping) and record.get("replayed_here") is False
+                for record in records
+            )
+        )
+    )
+    if (
+        not non_replaying_shard
+        and (policy.get("error_on_deferred") or policy.get("error_on_not_found"))
+    ):
+        refusals.extend(
+            replay_record_coverage_issues(
+                records,
+                entry_cut_counts=entry_cut_counts,
+                entries=entries,
+            )
+        )
     if policy.get("error_on_not_found"):
         entry_ids = sorted({
             str(record.get("entry_id")) for record in records
@@ -1509,10 +1580,16 @@ def count_approximate_records(records) -> int:
 
 
 def corpus_policy_failure(
-    summary, policy, records=(), entries=(), entry_cut_counts=None
+    summary, policy, records=(), entries=(), entry_cut_counts=None,
+    replayed_here=None,
 ):
     refusals = corpus_policy_refusals(
-        summary, policy, records, entries, entry_cut_counts
+        summary,
+        policy,
+        records,
+        entries,
+        entry_cut_counts,
+        replayed_here=replayed_here,
     )
     return ", ".join(item["reason"] for item in refusals) or None
 

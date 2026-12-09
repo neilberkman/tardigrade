@@ -278,6 +278,28 @@ def complete_state_search_policy_reason(
     replayed_here = corpus.get("replayed_here")
     if replayed_here is not None and not isinstance(replayed_here, bool):
         return "recovery_state_search.corpus.replayed_here must be a boolean"
+    if replayed_here is not False:
+        entry_cut_counts = corpus.get("entry_cut_counts")
+        if entry_cut_counts is None:
+            chain_corpus_block = sweep_summary.get("chain_corpus")
+            if isinstance(chain_corpus_block, dict):
+                entry_cut_counts = chain_corpus_block.get("entry_cut_counts")
+        if entry_cut_counts is not None and not isinstance(entry_cut_counts, dict):
+            return "recovery_state_search.corpus.entry_cut_counts must be a mapping"
+        records = corpus.get("records")
+        if records is not None and not isinstance(records, list):
+            return "recovery_state_search.corpus.records must be a list"
+        if entry_cut_counts is not None or records:
+            from chain_corpus import replay_record_coverage_issues
+
+            coverage_issues = replay_record_coverage_issues(
+                records or (),
+                entry_cut_counts=entry_cut_counts,
+            )
+            if coverage_issues:
+                return "recovery_state_search.corpus: " + "; ".join(
+                    item["reason"] for item in coverage_issues
+                )
     if replayed_here is not False and replayed + not_found + deferred != available:
         return (
             "recovery_state_search.corpus replay accounting must balance "
