@@ -282,7 +282,11 @@ def merge_runtime_sweep_payloads(
         "summary": {"runtime_sweep": summary},
         "expect": first_expect,
         "security_policy": first.get("security_policy"),
-        "rc_injection_config": first_rc_injection_config,
+        **(
+            {"rc_injection_config": first_rc_injection_config}
+            if first_rc_injection_config is not None
+            else {}
+        ),
         "runtime_sweep_plan": merged_plan,
         "runtime_sweep_results": ordered_results,
         "execution": {

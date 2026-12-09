@@ -5918,12 +5918,23 @@ def _main_single(
                 "error": cc_eval_summary.get("error"),
             }
 
+        _has_rc_injection = bool(
+            profile.fault_sweep.has_rc_injection()
+            or any(
+                isinstance(item, dict) and isinstance(item.get("rc_injection"), dict)
+                for item in (sweep_results or ())
+            )
+        )
         payload: Dict[str, Any] = {
             "engine": "renode-test",
             "profile": profile.name,
             "profile_path": str(profile.profile_path) if profile.profile_path else None,
             "schema_version": profile.schema_version,
-            "rc_injection_config": profile.fault_sweep.rc_injection_config.to_dict(),
+            **(
+                {"rc_injection_config": profile.fault_sweep.rc_injection_config.to_dict()}
+                if _has_rc_injection
+                else {}
+            ),
             "calibrated_writes": reported_writes,
             "calibrated_erases": total_erases,
             "setup_writes": setup_writes,

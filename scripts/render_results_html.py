@@ -6,8 +6,9 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import re
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION
 from clause_evidence import clause_evidence, clause_html
@@ -31,7 +32,9 @@ FAULT_LABELS = {
 }
 
 
-def render_ownership_layout_panel(payload: Dict[str, Any]) -> str:
+def render_ownership_layout_panel(
+    payload: Dict[str, Any], *, anchor_id: str = "ownership-layout-panel"
+) -> str:
     """Render whole-device byte-ownership assessment state."""
     plan = (payload.get("summary") or {}).get("ownership_layout")
     if not isinstance(plan, dict):
@@ -56,12 +59,13 @@ def render_ownership_layout_panel(payload: Dict[str, Any]) -> str:
     status = "assessed" if assessed else "NOT ASSESSED"
     detail = "complete manifest" if assessed else (reason or "completeness not asserted")
     return (
-        "<div class='telemetry-heading'><span>durable-memory ownership</span>"
+        "<div id='{}' class='telemetry-heading'><span>durable-memory ownership</span>"
         "<code>{}</code></div>"
         "<p class='path'><span>status</span> {} &nbsp; "
         "<span>owners</span> {} &nbsp; <span>bounds</span> {}{} &nbsp; "
         "<span>detail</span> {}</p>"
     ).format(
+        html.escape(anchor_id, quote=True),
         html.escape(status),
         html.escape(status),
         len(regions),
@@ -69,6 +73,19 @@ def render_ownership_layout_panel(payload: Dict[str, Any]) -> str:
         component_text,
         html.escape(str(detail)),
     )
+
+
+def _render_verdict_html(verdict: str, ownership_anchor: Optional[str] = None) -> str:
+    """Render verdict text, linking the ownership qualification when its panel is present."""
+    escaped = html.escape(verdict)
+    phrase = "whole-device layout not assessed"
+    if ownership_anchor and phrase in verdict:
+        link = (
+            "<a href='#{}' title='See durable-memory ownership panel below; "
+            "set ownership_manifest_complete: true to assert whole-device coverage'>{}</a>"
+        ).format(html.escape(ownership_anchor, quote=True), phrase)
+        return escaped.replace(phrase, link, 1)
+    return escaped
 
 
 def render_security_erase_panel(payload: Dict[str, Any]) -> str:
@@ -1059,9 +1076,16 @@ def render_audit_card(path: Path, payload: Dict[str, Any], mapping=None) -> Tupl
         if isinstance(finding_stages_summary, str) else ""
     )
 
+    ownership_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", profile).strip("-") or "report"
+    ownership_anchor = f"ownership-layout-{ownership_slug}"
+    ownership_panel = render_ownership_layout_panel(payload, anchor_id=ownership_anchor)
+    verdict_html = _render_verdict_html(
+        verdict, ownership_anchor if ownership_panel else None
+    )
+
     metrics = (
         "<div class='metrics'>"
-        f"<div class='metric metric-primary {status_css}'><b>verdict</b><span>{html.escape(verdict)}</span></div>"
+        f"<div class='metric metric-primary {status_css}'><b>verdict</b><span>{verdict_html}</span></div>"
         f"<div class='metric'><b>evaluated points</b><span>{evaluated_points}</span><small>all listed kinds</small></div>"
         f"<div class='metric'><b>main-runtime recoveries</b><span>{recoveries}</span><small>injected main-runtime paths</small></div>"
         f"<div class='metric'><b>issue points</b><span>{counted_issues}</span><small>all listed kinds</small></div>"
@@ -1119,13 +1143,13 @@ def render_audit_card(path: Path, payload: Dict[str, Any], mapping=None) -> Tupl
         f"<p class='path'><span>source</span> {html.escape(str(path))}</p>"
         "</div>"
         f"<div class='verdict-sigil' aria-label='Verdict {html.escape(verdict, quote=True)}'>"
-        f"<span>{html.escape(verdict)}</span></div></header>"
+        f"<span>{verdict_html}</span></div></header>"
         f"{render_point_counts_panel(payload)}"
         f"{clause_html(clause_evidence(payload, mapping))}"
         f"{metrics}"
         f"{finding_stages_html}"
         f"{rc_panel}"
-        f"{render_ownership_layout_panel(payload)}"
+        f"{ownership_panel}"
         f"{render_security_erase_panel(payload)}"
         f"{render_boundary_campaign_panel(payload)}"
         f"{render_authorization_review_panel(payload)}"

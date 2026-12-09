@@ -481,6 +481,19 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **Ownership verdict explanation and cleaner reports:**
+  - `docs/getting-started.md` now explains `— whole-device layout not assessed`,
+    how `ownership_manifest_complete: true` asserts whole-device coverage, and
+    the other verdict suffixes; HTML reports (`scripts/render_results_html.py`)
+    link `"whole-device layout not assessed"` in the verdict directly to the
+    durable-memory ownership panel.
+  - Audit and merged reports now emit `rc_injection_config` only when
+    `rc_injection_config` is explicitly configured, `rc_injection` /
+    `driver_error` is enabled in `fault_types`, or row telemetry is present;
+    runtime rows emit ESP-IDF `otadata_*` / `otadata_expect_*` signals only
+    when `success_criteria.otadata_expect` is configured; and clause evidence
+    sections (`scripts/clause_evidence.py`) record and render explicit
+    `omission_reasons` explaining why returned points were omitted.
 - Robot Framework failure messages (`robot_output.xml` / `output.xml` `FAIL`
   lines) are now extracted and printed directly in infrastructure failure
   diagnostics (`scripts/process_cleanup.py`, `scripts/renode_runner.py`,

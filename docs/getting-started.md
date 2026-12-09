@@ -207,6 +207,15 @@ declared expectation:
 - **FAIL**: Unexpected result -- either issues found when none expected, or no issues found when they were expected.
 - **INCONCLUSIVE**: Required coverage, runtime, trace, or infrastructure evidence was unavailable or incomplete.
 
+#### Verdict suffixes and warnings
+
+Tardigrade may append qualifications or warnings to a verdict so important scope limits are never hidden behind a bare `PASS`:
+
+- **`— whole-device layout not assessed`**: Appended to every `PASS` verdict unless the profile sets `ownership_manifest_complete: true` (at the top level of the profile YAML). By default, a minimal profile declares only the bootloader slots it tests, not every durable-memory partition on the chip; setting `ownership_manifest_complete: true` asserts that the profile's `memory.slots`, `metadata_fault_regions`, `memory.persistent_ranges`, and `bootloader.region` form a complete, non-overlapping map of the device's durable memory so Tardigrade can assess whole-device write boundaries and drop this suffix (see [Writing Profiles — Security-state erase domains](writing-profiles.md#security-state-erase-domains)).
+- **`— previous_image:` / `(the previous image booted intact)`**: Notes that a faulted point or clean control booted the prior firmware image intact (a rollback rather than the staged image); see [Boot outcomes](writing-profiles.md#boot-outcomes).
+- **`(WARNING: ... points timed out ...)` / `(WARNING: ... points exceeded point budget ...)`**: Flags points that hit `fault_sweep.run_duration` or `--point-budget-s`.
+- **`(WARNING: dropped unsupported fault type(s): ...)`**: Names any configured `fault_types` whose required peripheral is absent from the platform `.repl` when other fault types still ran.
+
 The [GitHub Action](github-action.md) applies its own verdict gate and
 reports security status separately.
 
