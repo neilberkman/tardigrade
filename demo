@@ -106,8 +106,13 @@ if [[ "$mode" == "docker" ]]; then
     docker rm -f "$container" >/dev/null 2>&1 || true
   }
   trap cleanup EXIT INT TERM
+  cache_from=()
+  if docker image inspect "$image" >/dev/null 2>&1; then
+    cache_from=(--cache-from "$image")
+  fi
   docker build \
     --platform linux/amd64 \
+    ${cache_from[@]+"${cache_from[@]}"} \
     --file "$repo_root/docker/runner.Dockerfile" \
     --tag "$image" \
     "$repo_root"

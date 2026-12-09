@@ -1258,6 +1258,18 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Parallel sweep `ProcessPoolExecutor` pools (`scripts/sweep.py`) now install
+  an `_inherit_environment` initializer so workers under Python 3.14+
+  `forkserver` receive the caller's current `os.environ` instead of a stale
+  forkserver startup environment.
+- Stabilized fake subprocess IPC and `memory.events` writes in
+  `tests/test_oom_kill_classification.py` and
+  `tests/test_r68_workers_idle_exit_and_cache_peak.py` using atomic temp-file
+  renames and `fcntl.flock` serialization.
+- Switched CI `self-test`, `.github/actions/setup-oss-validation`, and
+  `tracked-profiles-sweep` to the portable Renode 1.17.1 archive (removing
+  `actions/setup-dotnet`), and cached `tardigrade-runner:1.17.1` in
+  `one-command-demo` with `--cache-from` in `./demo`.
 - Instruction-skip finding validation (`scripts/finding_validator.py`) no
   longer dismisses a finding as `defense_in_depth` when skip-model replay fails
   in infrastructure or times out (keeping it reportable as `stage: validated`,
