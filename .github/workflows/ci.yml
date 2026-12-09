@@ -80,17 +80,24 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install .
           "$RUNNER_TEMP/venv/bin/pip" check
+          "$RUNNER_TEMP/venv/bin/python" -c "import psutil, robot; assert robot.__version__ == '6.1', robot.__version__"
           echo "$RUNNER_TEMP/renode" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Run the installed commands outside the checkout
         run: |
+          set -euxo pipefail
           cd "$RUNNER_TEMP"
           tardigrade doctor
           assets="$GITHUB_WORKSPACE/results/oss_validation/assets"
           timeout 6m tardigrade init --control --output starter.yaml \
             --bootloader "$assets/oss_mcuboot_head_move_nrf52.elf" \
             --primary "$assets/zephyr_head_move_nrf52_slot0.bin" \
-            --update "$assets/zephyr_head_move_nrf52_slot1.bin"
+            --update "$assets/zephyr_head_move_nrf52_slot1.bin" \
+            2>&1 | tee "$RUNNER_TEMP/init_control.log"
+          if grep -E "retry_and_timeout_listener|robot_output_formatter" "$RUNNER_TEMP/init_control.log"; then
+            echo "Unexpected Robot Framework listener error in installed-cli run" >&2
+            exit 1
+          fi
           tardigrade report --input starter.control.json --output starter.html
           timeout 15m tardigrade demo --timeout 600
 

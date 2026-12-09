@@ -69,25 +69,56 @@ bootloader and inspected its detailed report.
 
 ## Prerequisites
 
-- **Python 3.10+**
-- **pip** (for installing dependencies)
-- **Renode 1.17.1** is the only supported release. Put its `renode-test` launcher on `PATH` or pass its path with `--renode-test`. See [Installation and runner checks](installed-command.md) for the runner options.
+- **Python 3.10+** (with `python3-venv` installed on Debian/Ubuntu)
+- **pip** (inside a virtual environment; system Python on Debian/Ubuntu enforces PEP 668 `externally-managed-environment`)
+- **Renode 1.17.1** is the only supported release. See [Install Renode](#install-renode) below or [Installation and runner checks](installed-command.md) for Docker and runner options.
+
+## Install Renode
+
+Download and verify the pinned Renode 1.17.1 Linux x86-64 portable archive:
+
+```bash
+curl --fail --location --proto '=https' --tlsv1.2 \
+  https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz \
+  -o /tmp/renode-1.17.1.tar.gz
+echo "ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c  /tmp/renode-1.17.1.tar.gz" | sha256sum -c -
+mkdir -p "$HOME/renode-1.17.1"
+tar -xzf /tmp/renode-1.17.1.tar.gz -C "$HOME/renode-1.17.1" --strip-components=1
+export RENODE_TEST="$HOME/renode-1.17.1/renode-test"
+```
+
+Put `$HOME/renode-1.17.1` on `PATH` or pass `--renode-test "$RENODE_TEST"`.
+
+`renode-test` runs Robot Framework using the `python3` on `PATH` and requires
+`robotframework==6.1` and `psutil`. Installing Tardigrade with `pip install .`
+in a virtual environment installs both automatically. If you install only
+`requirements.txt` instead of the package, also install Renode's Python
+requirements first and then restore Tardigrade's `pyelftools` pin:
+
+```bash
+pip install -c requirements-renode-constraints.txt -r "$HOME/renode-1.17.1/tests/requirements.txt"
+pip install -r requirements.txt
+```
 
 ## Installation
 
-Clone the repository and install Python dependencies:
+Clone the repository, create a virtual environment, install Tardigrade (which
+also installs `robotframework==6.1`, `psutil`, and the rest of Tardigrade's
+Python dependencies), and verify the environment:
 
 ```bash
 git clone https://github.com/neilberkman/tardigrade.git
 cd tardigrade
-pip install -r requirements.txt
+python3 -m venv .venv
+. .venv/bin/activate
+pip install .
+tardigrade doctor
 ```
 
-The pinned dependencies include PyYAML, pyelftools, Capstone, and
-fastjsonschema. See [Installation and runner checks](installed-command.md)
-to install the CLI with its dependencies.
-
-If you downloaded Renode as a portable release, note the path to `renode-test` inside the extracted directory. You will pass it via `--renode-test`.
+`tardigrade doctor` checks Python, Renode 1.17.1, `psutil` and
+`robotframework==6.1` import compatibility, and Docker. See
+[Installation and runner checks](installed-command.md) for installing outside a
+checkout or running via Docker.
 
 ## Your first sweep
 

@@ -17,6 +17,8 @@ PACKAGE = Path(__file__).resolve().parent
 # Checkout scripts and Renode includes use the same relative layout as the wheel.
 RUNTIME = PACKAGE / "runtime" if (PACKAGE / "runtime").is_dir() else PACKAGE.parent
 SUPPORTED_RENODE_VERSION = "1.17.1"
+SUPPORTED_ROBOT_VERSION = "6.1"
+RENODE_INSTALL_DOC = "docs/getting-started.md#install-renode"
 
 
 def _write_json_atomic(path: Path, payload) -> None:
@@ -47,6 +49,41 @@ def probe(command):
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
+def _expected_robot_version(runner_path: Path) -> str:
+    reqs_path = runner_path.resolve().parent / "tests" / "requirements.txt"
+    try:
+        text = reqs_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return SUPPORTED_ROBOT_VERSION
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        match = re.match(r"^robotframework\s*==\s*([^\s;]+)", line, re.I)
+        if match:
+            return match.group(1)
+    return SUPPORTED_ROBOT_VERSION
+
+
+def _renode_python_executable() -> str:
+    return sys.executable
+
+
+def _probe_renode_python(python_bin: str) -> tuple[bool, str]:
+    try:
+        result = subprocess.run(
+            [python_bin, "-c", "import psutil, robot; print(robot.__version__)"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+    if result.returncode == 0:
+        return True, result.stdout.strip()
+    detail = (result.stderr or result.stdout or "").strip()
+    last_line = detail.splitlines()[-1] if detail else f"exit code {result.returncode}"
+    return False, last_line
+
+
 def doctor(args):
     print(f"Python {sys.version.split()[0]} ({sys.executable})")
     runner = shutil.which(args.renode_test)
@@ -54,11 +91,40 @@ def doctor(args):
     version = probe([str(binary), "--version"]) if binary else ""
     match = re.search(r"\bRenode(?:,? version)?\s+v?(\d+\.\d+\.\d+)\b", version, re.I)
     supported = bool(match and match[1] == SUPPORTED_RENODE_VERSION)
+    renode_python_ok = True
     if supported:
         print(f"Renode {match[1]} ({runner})")
+        runner_path = Path(runner)
+        renode_reqs = runner_path.resolve().parent / "tests" / "requirements.txt"
+        expected_rf = _expected_robot_version(runner_path)
+        python_bin = _renode_python_executable()
+        py_ok, py_detail = _probe_renode_python(python_bin)
+        install_cmd = (
+            f"pip install -c requirements-renode-constraints.txt -r {renode_reqs} "
+            "&& pip install -r requirements.txt"
+        )
+        if not py_ok:
+            renode_python_ok = False
+            print(
+                f"Renode Python dependencies unavailable in {python_bin}: {py_detail}. "
+                f"Install them with: {install_cmd} (or reinstall with: pip install .)."
+            )
+        elif py_detail != expected_rf:
+            renode_python_ok = False
+            print(
+                f"Robot Framework {py_detail} is incompatible with Renode "
+                f"{SUPPORTED_RENODE_VERSION} (requires robotframework=={expected_rf}). "
+                f"Fix with: pip install 'robotframework=={expected_rf}' "
+                f"(or: {install_cmd})."
+            )
+        else:
+            print(f"Robot Framework {py_detail} (psutil ok)")
     else:
         reason = f"unsupported {match[1]}" if match else "unavailable"
-        print(f"Renode {reason}. Install Renode {SUPPORTED_RENODE_VERSION} and set RENODE_TEST to its renode-test.")
+        print(
+            f"Renode {reason}. Install Renode {SUPPORTED_RENODE_VERSION} and set "
+            f"RENODE_TEST to its renode-test (see {RENODE_INSTALL_DOC})."
+        )
     client = shutil.which("docker")
     docker = probe([client, "version", "--format", "{{.Server.Version}}"]) if client else ""
     if docker:
@@ -67,7 +133,9 @@ def doctor(args):
         print("Docker server unavailable. Start the daemon and check access with docker version.")
     else:
         print("Docker unavailable. Install Docker Engine or Docker Desktop to use the Docker demo.")
-    return 0 if supported or docker else 1
+    if supported and not renode_python_ok:
+        return 1
+    return 0 if (supported and renode_python_ok) or docker else 1
 
 
 def _resolve_runner_arg(value: str) -> str:
