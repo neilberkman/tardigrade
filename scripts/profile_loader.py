@@ -1028,6 +1028,12 @@ class MemoryConfig:
         self.flash_wear = flash_wear
         self.sram_start = sram_start
         self.sram_end = sram_end
+        if isinstance(write_granularity, bool) or not isinstance(write_granularity, int) or write_granularity <= 0:
+            raise ProfileError(
+                "memory.write_granularity: expected positive integer, got {!r}".format(
+                    write_granularity
+                )
+            )
         self.write_granularity = write_granularity
         self.page_size = page_size
         self.page_size_explicit = (
@@ -1629,6 +1635,12 @@ def _validate_worker_sizing_spec(
         parsed_workers = "auto"
     elif isinstance(raw_workers, dict):
         workers_ctx = "{}.workers".format(context)
+        if not raw_workers:
+            raise ProfileError(
+                "{}: mapping must specify at least one field (use 'auto' or an integer 1..64)".format(
+                    workers_ctx
+                )
+            )
         allowed_map_keys = frozenset(
             {
                 "mode",
@@ -1905,13 +1917,17 @@ class RecoveryStateSearchConfig:
                 "fault_sweep.phase2_fault.state_search.first_cuts.keys: "
                 "only valid when mode is keys"
             )
-        self.max_cuts = int(max_cuts)
+        self.max_cuts = _parse_int(
+            max_cuts, "fault_sweep.phase2_fault.state_search.max_cuts"
+        )
         if self.max_cuts < 2 or self.max_cuts > 8:
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.max_cuts: "
                 "expected an integer from 2 through 8"
             )
-        self.max_new_states = int(max_new_states)
+        self.max_new_states = _parse_int(
+            max_new_states, "fault_sweep.phase2_fault.state_search.max_new_states"
+        )
         if self.max_new_states < 1 or self.max_new_states > MAX_PROFILE_FAULT_POINTS:
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.max_new_states: "
@@ -1919,10 +1935,10 @@ class RecoveryStateSearchConfig:
                     MAX_PROFILE_FAULT_POINTS
                 )
             )
-        self.max_wall_time_s = float(max_wall_time_s)
-        if not math.isfinite(self.max_wall_time_s) or not (
-            0 < self.max_wall_time_s <= 86400
-        ):
+        self.max_wall_time_s = _parse_positive_float(
+            max_wall_time_s, "fault_sweep.phase2_fault.state_search.max_wall_time_s"
+        )
+        if not (0 < self.max_wall_time_s <= 86400):
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.max_wall_time_s: "
                 "expected a positive number no greater than 86400"
@@ -1943,7 +1959,10 @@ class RecoveryStateSearchConfig:
                 "state_search.shard_partition must be state_identity or call_context"
             )
         self.address_ranges = list(address_ranges or [])
-        self.cross_check_every = int(cross_check_every)
+        self.cross_check_every = _parse_int(
+            cross_check_every,
+            "fault_sweep.phase2_fault.state_search.cross_check_every",
+        )
         if self.cross_check_every < 0 or self.cross_check_every > MAX_PROFILE_FAULT_POINTS:
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.cross_check_every: "
@@ -1951,7 +1970,12 @@ class RecoveryStateSearchConfig:
                     MAX_PROFILE_FAULT_POINTS
                 )
             )
-        normalized_order = str(order or "breadth_first").strip().lower()
+        if not isinstance(order, str):
+            raise ProfileError(
+                "fault_sweep.phase2_fault.state_search.order: "
+                "expected breadth_first, coverage_guided, best_first, or write_site"
+            )
+        normalized_order = order.strip().lower()
         if normalized_order not in SUPPORTED_STATE_SEARCH_ORDERS:
             raise ProfileError(
                 "fault_sweep.phase2_fault.state_search.order: "
@@ -2370,15 +2394,12 @@ class ReadFaultConfig:
         seed: int = 0,
     ) -> None:
         self.target_regions: List[Tuple[int, int]] = target_regions or []
-        self.bit_flip_count = max(1, int(bit_flip_count))
-        if not (0.0 <= fault_probability <= 1.0):
-            raise ProfileError(
-                "read_fault_config.fault_probability must be in [0.0, 1.0], got {}".format(
-                    fault_probability
-                )
-            )
-        self.fault_probability = float(fault_probability)
-        self.seed = int(seed)
+        parsed_flips = _parse_int(bit_flip_count, "fault_sweep.read_fault_config.bit_flip_count")
+        self.bit_flip_count = max(1, parsed_flips)
+        self.fault_probability = _parse_probability(
+            fault_probability, "fault_sweep.read_fault_config.fault_probability"
+        )
+        self.seed = _parse_seed(seed, "fault_sweep.read_fault_config.seed")
         for i, (start, end) in enumerate(self.target_regions):
             if end <= start:
                 raise ProfileError(
@@ -2429,8 +2450,16 @@ class I2CFaultConfig:
                     "Valid: {}".format(ft, sorted(valid_i2c))
                 )
         self.fault_types: List[str] = supplied
-        self.fault_at_transaction = max(0, int(fault_at_transaction))
-        self.fault_seed = int(fault_seed)
+        self.fault_at_transaction = max(
+            0,
+            _parse_int(
+                fault_at_transaction,
+                "fault_sweep.i2c_fault_config.fault_at_transaction",
+            ),
+        )
+        self.fault_seed = _parse_seed(
+            fault_seed, "fault_sweep.i2c_fault_config.fault_seed"
+        )
 
 
 class InstructionSkipConfig:
@@ -3293,21 +3322,12 @@ class MarginalOperationsConfig:
             raise ProfileError(
                 "fault_sweep.marginal_operations.{}".format(exc)
             ) from exc
-        if isinstance(seed, bool):
+        self.seed = _parse_seed(seed, "fault_sweep.marginal_operations.seed")
+        if not isinstance(direction, str):
             raise ProfileError(
-                "fault_sweep.marginal_operations.seed must be an integer from 0 to 0xFFFFFFFF"
+                "fault_sweep.marginal_operations.direction must be auto, erased, or programmed"
             )
-        try:
-            self.seed = int(seed)
-        except (TypeError, ValueError) as exc:
-            raise ProfileError(
-                "fault_sweep.marginal_operations.seed must be an integer from 0 to 0xFFFFFFFF"
-            ) from exc
-        if not 0 <= self.seed <= 0xFFFFFFFF:
-            raise ProfileError(
-                "fault_sweep.marginal_operations.seed must be an integer from 0 to 0xFFFFFFFF"
-            )
-        self.direction = str(direction or "auto").strip().lower()
+        self.direction = direction.strip().lower()
         if self.direction not in ("auto", "erased", "programmed"):
             raise ProfileError(
                 "fault_sweep.marginal_operations.direction must be auto, erased, or programmed"
@@ -3339,8 +3359,8 @@ def _parse_marginal_operations(raw: Any) -> MarginalOperationsConfig:
         window_us=raw.get("window_us"),
         bit_fraction=raw.get("bit_fraction"),
         decay=raw.get("decay", "next_reset"),
-        seed=raw.get("seed", 0),
-        direction=raw.get("direction", "auto"),
+        seed=raw["seed"] if "seed" in raw else 0,
+        direction=raw["direction"] if "direction" in raw else "auto",
     )
 
 
@@ -3487,9 +3507,12 @@ class FaultSweepConfig:
         "metadata_delta",
         "partial_staging",
         "nvs_corruption",
+        "nvs_corruption_explicit",
         "fault_distribution",
+        "fault_distribution_explicit",
         "heuristic_config",
         "max_heuristic_points",
+        "max_heuristic_points_explicit",
         "max_distinct_states",
         "quick_use_heuristic",
         "boot_registers",
@@ -3574,9 +3597,12 @@ class FaultSweepConfig:
         metadata_delta: Optional["MetadataDeltaConfig"] = None,
         partial_staging: Optional[Any] = None,
         nvs_corruption: Optional["NvsCorruptionConfig"] = None,
+        nvs_corruption_explicit: bool = False,
         fault_distribution: Optional["FaultDistributionConfig"] = None,
+        fault_distribution_explicit: bool = False,
         heuristic_config: Optional["HeuristicConfig"] = None,
         max_heuristic_points: Optional[int] = 2000,
+        max_heuristic_points_explicit: bool = False,
         max_distinct_states: Optional[int] = None,
         quick_use_heuristic: bool = False,
         boot_registers: Optional[List[Dict[str, Any]]] = None,
@@ -3623,26 +3649,27 @@ class FaultSweepConfig:
         worker_memory_growth_factor: Optional[float] = None,
     ) -> None:
         self._driver_functions: Tuple[str, ...] = tuple(driver_functions or ())
+        if not isinstance(mode, str) or mode != "runtime":
+            raise ProfileError(
+                "fault_sweep.mode: only 'runtime' is supported "
+                "(requires fault_sweep.mode 'runtime', got {!r})".format(mode)
+            )
         self.mode = mode
-        self.max_writes = max_writes
-        if not (
-            isinstance(max_writes, str)
-            and max_writes.strip().lower() == "auto"
-        ):
-            try:
-                fixed_writes = int(max_writes)
-            except (TypeError, ValueError) as exc:
-                raise ProfileError(
-                    "fault_sweep.max_writes must be 'auto' or an integer"
-                ) from exc
+        if isinstance(max_writes, str) and max_writes.strip().lower() == "auto":
+            self.max_writes = "auto"
+        else:
+            fixed_writes = _parse_int(max_writes, "fault_sweep.max_writes")
             if fixed_writes < 0 or fixed_writes > MAX_PROFILE_FAULT_POINTS:
                 raise ProfileError(
                     "fault_sweep.max_writes must be between 0 and {}".format(
                         MAX_PROFILE_FAULT_POINTS
                     )
                 )
+            self.max_writes = fixed_writes
         self.max_otp_blows = (
-            None if max_otp_blows is None else int(max_otp_blows)
+            None
+            if max_otp_blows is None
+            else _parse_int(max_otp_blows, "fault_sweep.max_otp_blows")
         )
         if self.max_otp_blows is not None and self.max_otp_blows < 1:
             raise ProfileError(
@@ -3657,7 +3684,7 @@ class FaultSweepConfig:
                     MAX_PROFILE_FAULT_POINTS
                 )
             )
-        self.max_writes_cap = int(max_writes_cap)
+        self.max_writes_cap = _parse_int(max_writes_cap, "fault_sweep.max_writes_cap")
         if self.max_writes_cap < 1 or self.max_writes_cap > MAX_PROFILE_FAULT_POINTS:
             raise ProfileError(
                 "fault_sweep.max_writes_cap must be between 1 and {}".format(
@@ -3665,7 +3692,9 @@ class FaultSweepConfig:
                 )
             )
         self.max_step_limit = (
-            None if max_step_limit is None else int(max_step_limit)
+            None
+            if max_step_limit is None
+            else _parse_int(max_step_limit, "fault_sweep.max_step_limit")
         )
         if (
             self.max_step_limit is not None
@@ -3679,9 +3708,22 @@ class FaultSweepConfig:
                     MAX_PROFILE_STEP_LIMIT
                 )
             )
-        self.run_duration = run_duration
-        self.vtor_settle_iters = max(0, int(vtor_settle_iters))
-        self.tracking_start_address = int(tracking_start_address)
+        self.run_duration = _parse_positive_duration_str(
+            run_duration, "fault_sweep.run_duration"
+        )
+        parsed_vtor_settle = _parse_int(
+            vtor_settle_iters, "fault_sweep.vtor_settle_iters"
+        )
+        if parsed_vtor_settle < 0:
+            raise ProfileError(
+                "fault_sweep.vtor_settle_iters: expected non-negative integer, got {!r}".format(
+                    vtor_settle_iters
+                )
+            )
+        self.vtor_settle_iters = parsed_vtor_settle
+        self.tracking_start_address = _parse_int(
+            tracking_start_address, "fault_sweep.tracking_start_address"
+        )
         self.tracking_start_symbol = tracking_start_symbol
         if self.tracking_start_address < 0 or self.tracking_start_address > 0xFFFFFFFF:
             raise ProfileError(
@@ -3689,6 +3731,7 @@ class FaultSweepConfig:
             )
         if recovery_tracking_start_address is not None and (
             isinstance(recovery_tracking_start_address, bool)
+            or not isinstance(recovery_tracking_start_address, int)
             or not 0 <= recovery_tracking_start_address <= 0xFFFFFFFF
         ):
             raise ProfileError(
@@ -3698,15 +3741,25 @@ class FaultSweepConfig:
         self.recovery_tracking_start_symbol = recovery_tracking_start_symbol
         self.calibration_stop = calibration_stop or CalibrationStopConfig()
         self.calibration_time_slice = (
-            str(calibration_time_slice).strip()
-            if calibration_time_slice
-            else None
+            None
+            if calibration_time_slice is None
+            else _parse_positive_duration_str(
+                calibration_time_slice, "fault_sweep.calibration_time_slice"
+            )
         )
         self.phase1_time_slice = (
-            str(phase1_time_slice).strip() if phase1_time_slice else None
+            None
+            if phase1_time_slice is None
+            else _parse_positive_duration_str(
+                phase1_time_slice, "fault_sweep.phase1_time_slice"
+            )
         )
         self.phase2_time_slice = (
-            str(phase2_time_slice).strip() if phase2_time_slice else None
+            None
+            if phase2_time_slice is None
+            else _parse_positive_duration_str(
+                phase2_time_slice, "fault_sweep.phase2_time_slice"
+            )
         )
         if phase1_wall_timeout_s is not None:
             try:
@@ -3777,7 +3830,9 @@ class FaultSweepConfig:
         self.sweep_strategy_explicit = bool(sweep_strategy_explicit)
         self.sweep_hash_bypass_symbols = sweep_hash_bypass_symbols or []
         self.progress_stall_timeout_s = progress_stall_timeout_s
-        self.boot_cycles = max(1, int(boot_cycles))
+        self.boot_cycles = _parse_int(boot_cycles, "fault_sweep.boot_cycles")
+        if self.boot_cycles < 1:
+            raise ProfileError("fault_sweep.boot_cycles: expected integer >= 1")
         if self.boot_cycles > MAX_BOOT_CYCLES:
             raise ProfileError(
                 "fault_sweep.boot_cycles exceeds safety limit {}".format(
@@ -3833,11 +3888,17 @@ class FaultSweepConfig:
         self.worker_memory_growth_factor: Optional[float] = fs_growth_factor
         self._raw_boot_cycle_hook = self.boot_cycle_hook
         self._resolved_boot_cycle_hook = self.boot_cycle_hook
-        self.expected_rollback_at_cycle = (
-            None
-            if expected_rollback_at_cycle is None
-            else max(1, int(expected_rollback_at_cycle))
-        )
+        if expected_rollback_at_cycle is None:
+            self.expected_rollback_at_cycle = None
+        else:
+            parsed_rollback = _parse_int(
+                expected_rollback_at_cycle, "fault_sweep.expected_rollback_at_cycle"
+            )
+            if parsed_rollback < 1:
+                raise ProfileError(
+                    "fault_sweep.expected_rollback_at_cycle: expected integer >= 1"
+                )
+            self.expected_rollback_at_cycle = parsed_rollback
         self.phase2_fault = phase2_fault or Phase2FaultConfig()
         self.hook_fault = hook_fault or HookFaultConfig()
         self.confirm_cycle = confirm_cycle or ConfirmCycleConfig()
@@ -3851,23 +3912,21 @@ class FaultSweepConfig:
         self.metadata_delta = metadata_delta or MetadataDeltaConfig()
         self.partial_staging = partial_staging
         self.nvs_corruption = nvs_corruption or NvsCorruptionConfig()
+        self.nvs_corruption_explicit = bool(nvs_corruption_explicit)
         self.fault_distribution = fault_distribution or FaultDistributionConfig()
+        self.fault_distribution_explicit = bool(fault_distribution_explicit)
         self.heuristic_config = heuristic_config
         self.max_heuristic_points = (
-            None if max_heuristic_points is None else int(max_heuristic_points)
+            None
+            if max_heuristic_points is None
+            else _parse_int(max_heuristic_points, "fault_sweep.max_heuristic_points")
         )
-        if isinstance(max_distinct_states, bool):
-            raise ProfileError(
-                "fault_sweep.max_distinct_states must be an integer or None"
-            )
-        try:
-            self.max_distinct_states = (
-                None if max_distinct_states is None else int(max_distinct_states)
-            )
-        except (TypeError, ValueError) as exc:
-            raise ProfileError(
-                "fault_sweep.max_distinct_states must be an integer or None"
-            ) from exc
+        self.max_heuristic_points_explicit = bool(max_heuristic_points_explicit)
+        self.max_distinct_states = (
+            None
+            if max_distinct_states is None
+            else _parse_int(max_distinct_states, "fault_sweep.max_distinct_states")
+        )
         if self.max_distinct_states is not None and self.max_distinct_states < 1:
             raise ProfileError(
                 "fault_sweep.max_distinct_states must be >= 1 or None, got {}".format(
@@ -3915,7 +3974,13 @@ class FaultSweepConfig:
                 )
             )
         self.boot_registers = boot_registers or []
-        self.reset_mode = reset_mode if reset_mode in ("warm", "cold") else "warm"
+        if not isinstance(reset_mode, str) or reset_mode not in ("warm", "cold"):
+            raise ProfileError(
+                "fault_sweep.reset_mode: expected 'warm' or 'cold', got {!r}".format(
+                    reset_mode
+                )
+            )
+        self.reset_mode = reset_mode
         self.write_order_constraints = write_order_constraints or []
         self.i2c_fault_config = i2c_fault_config
         self.durability_model = durability_model
@@ -3930,18 +3995,9 @@ class FaultSweepConfig:
             or self.mram_torn_word != "half"
             or bool(self.mram_torn_word_choices)
         )
-        if isinstance(mram_torn_word_seed, bool):
-            raise ProfileError("fault_sweep.mram_torn_word_seed must be an integer")
-        try:
-            parsed_seed = int(mram_torn_word_seed)
-        except (TypeError, ValueError) as exc:
-            raise ProfileError(
-                "fault_sweep.mram_torn_word_seed must be an integer"
-            ) from exc
-        if parsed_seed < 0 or parsed_seed > 0xFFFFFFFF:
-            raise ProfileError(
-                "fault_sweep.mram_torn_word_seed must be between 0 and 0xFFFFFFFF"
-            )
+        parsed_seed = _parse_seed(
+            mram_torn_word_seed, "fault_sweep.mram_torn_word_seed"
+        )
         self.mram_torn_word_seed = parsed_seed
         self.mram_torn_word_overrides = _parse_torn_word_overrides(
             mram_torn_word_overrides,
@@ -3975,18 +4031,9 @@ class FaultSweepConfig:
                 "fault_sweep.torn_word and fault_sweep.mram_torn_word cannot "
                 "be configured together"
             )
-        if isinstance(torn_word_seed, bool):
-            raise ProfileError("fault_sweep.torn_word_seed must be an integer")
-        try:
-            parsed_torn_seed = int(torn_word_seed)
-        except (TypeError, ValueError) as exc:
-            raise ProfileError(
-                "fault_sweep.torn_word_seed must be an integer"
-            ) from exc
-        if parsed_torn_seed < 0 or parsed_torn_seed > 0xFFFFFFFF:
-            raise ProfileError(
-                "fault_sweep.torn_word_seed must be between 0 and 0xFFFFFFFF"
-            )
+        parsed_torn_seed = _parse_seed(
+            torn_word_seed, "fault_sweep.torn_word_seed"
+        )
         if parsed_torn_seed and not self.torn_word_explicit:
             raise ProfileError(
                 "fault_sweep.torn_word_seed requires fault_sweep.torn_word"
@@ -4025,19 +4072,16 @@ class FaultSweepConfig:
         self.allow_followup_timeout = bool(allow_followup_timeout)
         self.points = list(points) if points is not None else None
         if self.points and any(ft in ("interrupted_erase", "multi_sector_atomicity", "e", "a") for _, ft in self.points):
+            if self.include_erase_fault_points_explicit and not self.include_erase_fault_points:
+                raise ProfileError(
+                    "fault_sweep.points contains an erase fault point, which contradicts "
+                    "fault_sweep.include_erase_fault_points: false"
+                )
             self.include_erase_fault_points = True
-        if isinstance(trace_replay_cross_check_every, bool):
-            raise ProfileError(
-                "fault_sweep.trace_replay_cross_check_every must be a non-negative integer"
-            )
-        try:
-            self.trace_replay_cross_check_every = int(
-                trace_replay_cross_check_every
-            )
-        except (TypeError, ValueError) as exc:
-            raise ProfileError(
-                "fault_sweep.trace_replay_cross_check_every must be a non-negative integer"
-            ) from exc
+        self.trace_replay_cross_check_every = _parse_int(
+            trace_replay_cross_check_every,
+            "fault_sweep.trace_replay_cross_check_every",
+        )
         if self.trace_replay_cross_check_every < 0:
             raise ProfileError(
                 "fault_sweep.trace_replay_cross_check_every must be a non-negative integer"
@@ -4086,7 +4130,7 @@ class StateFuzzerConfig:
                     MAX_STATE_FUZZ_ITERATIONS
                 )
             )
-        self.seed = int(seed)
+        self.seed = _parse_seed(seed, "state_fuzzer.seed")
 
 
 class SecurityPolicyConfig:
@@ -5634,10 +5678,16 @@ class ProfileConfig:
         """Slots whose digest is compared against the configured images."""
         targets: List[str] = []
         hash_slot = str(getattr(criteria, "image_hash_slot", None) or "").strip()
-        if hash_slot not in self.memory.slots:
-            hash_slot = "exec"
-        if getattr(criteria, "image_hash", False) and hash_slot in self.memory.slots:
-            targets.append(hash_slot)
+        if getattr(criteria, "image_hash", False):
+            if hash_slot == "any":
+                for slot_name in self.memory.slots:
+                    if slot_name not in targets:
+                        targets.append(slot_name)
+            else:
+                if hash_slot not in self.memory.slots:
+                    hash_slot = "exec"
+                if hash_slot in self.memory.slots and hash_slot not in targets:
+                    targets.append(hash_slot)
         approved = getattr(criteria, "approved_image_running", None)
         if approved is not None and approved.slot in self.memory.slots:
             if approved.slot not in targets:
@@ -7187,14 +7237,78 @@ class ProfileConfig:
 
 def _parse_int(value: Any, field_name: str) -> int:
     """Parse an integer from YAML (handles hex strings like 0x10000000)."""
+    if isinstance(value, bool):
+        raise ProfileError("{}: expected integer, got {!r}".format(field_name, value))
     if isinstance(value, int):
         return value
     if isinstance(value, str):
-        try:
-            return int(value, 0)
-        except ValueError:
-            pass
+        text = value.strip()
+        if text:
+            try:
+                return int(text, 0)
+            except ValueError:
+                pass
     raise ProfileError("{}: expected integer, got {!r}".format(field_name, value))
+
+
+def _parse_seed(value: Any, field_name: str) -> int:
+    """Parse an unsigned 32-bit integer seed (0..0xFFFFFFFF)."""
+    parsed = _parse_int(value, field_name)
+    if parsed < 0 or parsed > 0xFFFFFFFF:
+        raise ProfileError(
+            "{} must be between 0 and 0xFFFFFFFF, got {}".format(field_name, parsed)
+        )
+    return parsed
+
+
+def _parse_probability(value: Any, field_name: str) -> float:
+    """Parse a finite floating-point probability in [0.0, 1.0]."""
+    if isinstance(value, bool):
+        raise ProfileError(
+            "{}: expected number in [0.0, 1.0], got {!r}".format(field_name, value)
+        )
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ProfileError(
+            "{}: expected number in [0.0, 1.0], got {!r}".format(field_name, value)
+        ) from exc
+    if not math.isfinite(parsed) or not (0.0 <= parsed <= 1.0):
+        raise ProfileError(
+            "{}: must be in [0.0, 1.0], got {!r}".format(field_name, value)
+        )
+    return parsed
+
+
+def _parse_positive_duration_str(value: Any, field_name: str) -> str:
+    """Parse a positive finite duration (seconds) and return its normalized string form."""
+    if isinstance(value, bool) or value is None:
+        raise ProfileError(
+            "{}: expected positive number, got {!r}".format(field_name, value)
+        )
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ProfileError(
+                "{}: expected positive number, got {!r}".format(field_name, value)
+            )
+        _parse_positive_float(text, field_name)
+        return text
+    if isinstance(value, (int, float)):
+        _parse_positive_float(value, field_name)
+        return str(value)
+    raise ProfileError(
+        "{}: expected positive number, got {!r}".format(field_name, value)
+    )
+
+
+def _parse_non_empty_str(value: Any, field_name: str) -> str:
+    """Parse a non-empty string value without coercing non-string types."""
+    if not isinstance(value, str) or not value.strip():
+        raise ProfileError(
+            "{}: expected non-empty string, got {!r}".format(field_name, value)
+        )
+    return value.strip()
 
 
 def _parse_positive_float(value: Any, field_name: str) -> float:
@@ -7566,6 +7680,8 @@ def _parse_memory(raw: Dict[str, Any]) -> MemoryConfig:
     sram_start = _parse_int(_require(sram, "start", "memory.sram"), "memory.sram.start")
     sram_end = _parse_int(_require(sram, "end", "memory.sram"), "memory.sram.end")
     write_granularity = _parse_int(raw.get("write_granularity", 8), "memory.write_granularity")
+    if write_granularity <= 0:
+        raise ProfileError("memory.write_granularity must be > 0")
     page_size = _parse_int(raw.get("page_size", 4096), "memory.page_size")
     if page_size <= 0:
         raise ProfileError("memory.page_size must be > 0")
@@ -7764,8 +7880,48 @@ def _parse_success_criteria(raw: Optional[Dict[str, Any]]) -> SuccessCriteria:
         if not image_hash:
             raise ProfileError("success_criteria.previous_image requires success_criteria.image_hash: true")
         previous_image = previous_image.strip()
+    expected_image = None
+    if "expected_image" in raw:
+        expected_image = _parse_non_empty_str(
+            raw["expected_image"], "success_criteria.expected_image"
+        )
+    vtor_in_slot = (
+        _parse_non_empty_str(raw["vtor_in_slot"], "success_criteria.vtor_in_slot")
+        if "vtor_in_slot" in raw
+        else None
+    )
+    pc_in_slot = (
+        _parse_non_empty_str(raw["pc_in_slot"], "success_criteria.pc_in_slot")
+        if "pc_in_slot" in raw
+        else None
+    )
+    image_hash_slot = (
+        _parse_non_empty_str(raw["image_hash_slot"], "success_criteria.image_hash_slot")
+        if "image_hash_slot" in raw
+        else None
+    )
+    marker_address = None
+    if "marker_address" in raw:
+        marker_address = _parse_int(raw["marker_address"], "success_criteria.marker_address")
+        if marker_address < 0 or marker_address > 0xFFFFFFFF:
+            raise ProfileError(
+                "success_criteria.marker_address: expected 32-bit address, got {!r}".format(
+                    raw["marker_address"]
+                )
+            )
+    max_reset_vector_offset = None
+    if "max_reset_vector_offset" in raw:
+        max_reset_vector_offset = _parse_int(
+            raw["max_reset_vector_offset"], "success_criteria.max_reset_vector_offset"
+        )
+        if max_reset_vector_offset < 0:
+            raise ProfileError(
+                "success_criteria.max_reset_vector_offset: expected non-negative integer, got {!r}".format(
+                    raw["max_reset_vector_offset"]
+                )
+            )
     return SuccessCriteria(
-        vtor_in_slot=raw.get("vtor_in_slot"),
+        vtor_in_slot=vtor_in_slot,
         vector_table_offset=(
             0
             if raw.get("vector_table_offset") == VECTOR_TABLE_OFFSET_IMAGE_HEADER
@@ -7776,14 +7932,14 @@ def _parse_success_criteria(raw: Optional[Dict[str, Any]]) -> SuccessCriteria:
             if raw.get("vector_table_offset") == VECTOR_TABLE_OFFSET_IMAGE_HEADER
             else None
         ),
-        pc_in_slot=raw.get("pc_in_slot"),
-        marker_address=_parse_int(raw["marker_address"], "success_criteria.marker_address") if "marker_address" in raw else None,
+        pc_in_slot=pc_in_slot,
+        marker_address=marker_address,
         marker_value=_parse_int(raw["marker_value"], "success_criteria.marker_value") if "marker_value" in raw else None,
         image_hash=image_hash,
-        expected_image=raw.get("expected_image"),
+        expected_image=expected_image,
         allowed_images=allowed_images,
         previous_image=previous_image,
-        image_hash_slot=raw.get("image_hash_slot"),
+        image_hash_slot=image_hash_slot,
         image_hash_extent=parse_image_hash_extent(raw.get("image_hash_extent")),
         otadata_expect=_parse_otadata_expect(raw.get("otadata_expect")),
         otadata_expect_scope=otadata_expect_scope,
@@ -7793,10 +7949,7 @@ def _parse_success_criteria(raw: Optional[Dict[str, Any]]) -> SuccessCriteria:
         ),
         config_checks=config_checks,
         boot_register_values=_parse_boot_register_values(raw.get("boot_register_values")),
-        max_reset_vector_offset=(
-            _parse_int(raw["max_reset_vector_offset"], "success_criteria.max_reset_vector_offset")
-            if "max_reset_vector_offset" in raw else None
-        ),
+        max_reset_vector_offset=max_reset_vector_offset,
         memory_checks=memory_checks,
         terminal_after_reset=_parse_bool(
             raw.get("terminal_after_reset", False),
@@ -7891,15 +8044,21 @@ def _validate_success_criteria_slot_names(
         ("image_hash_slot", True),
     ):
         slot_name = getattr(criteria, field_name, None)
-        if not slot_name:
+        if slot_name is None:
             continue
+        if not isinstance(slot_name, str) or not slot_name.strip():
+            raise ProfileError(
+                "{}.{}: expected non-empty slot name, got {!r}".format(
+                    context, field_name, slot_name
+                )
+            )
         if allow_any and slot_name == "any":
             continue
         if slot_name not in slots:
             raise ProfileError(
                 _format_unknown_slot_error(
                     "{}.{}".format(context, field_name),
-                    str(slot_name),
+                    slot_name,
                     slots,
                 )
             )
@@ -7912,16 +8071,22 @@ def _validate_success_criteria_slot_names(
                 ("vtor_in_slot", True),
                 ("image_hash_slot", True),
             ):
-                slot_name = override.get(field_name)
-                if not slot_name:
+                if field_name not in override:
                     continue
+                slot_name = override[field_name]
+                if not isinstance(slot_name, str) or not slot_name.strip():
+                    raise ProfileError(
+                        "{}.{}: expected non-empty slot name, got {!r}".format(
+                            ov_ctx, field_name, slot_name
+                        )
+                    )
                 if allow_any and slot_name == "any":
                     continue
-                if not isinstance(slot_name, str) or slot_name not in slots:
+                if slot_name not in slots:
                     raise ProfileError(
                         _format_unknown_slot_error(
                             "{}.{}".format(ov_ctx, field_name),
-                            str(slot_name),
+                            slot_name,
                             slots,
                         )
                     )
@@ -8123,20 +8288,130 @@ def _parse_heuristic_config(
         start = _parse_int(_require(region, "start", ctx), "{}.start".format(ctx))
         end = _parse_int(_require(region, "end", ctx), "{}.end".format(ctx))
         critical_regions.append((start, end))
-    return HeuristicConfig(
-        tier2_step=int(raw.get("tier2_step", 3)),
-        tier3_step=int(raw.get("tier3_step", 100)),
-        discontinuity_window=int(raw.get("discontinuity_window", 3)),
-        target_points=int(raw["target_points"]) if "target_points" in raw else None,
-        preserve_critical_tiers=_parse_bool(
-            raw.get("preserve_critical_tiers", True),
-            "fault_sweep.heuristic.preserve_critical_tiers",
-        ),
-        shard_count=int(raw.get("shard_count", 1)),
-        shard_index=int(raw.get("shard_index", 0)),
-        random_tail_budget=int(raw.get("random_tail_budget", 0)),
-        critical_regions=critical_regions,
-    )
+    try:
+        return HeuristicConfig(
+            tier2_step=_parse_int(
+                raw["tier2_step"] if "tier2_step" in raw else 3,
+                "fault_sweep.heuristic.tier2_step",
+            ),
+            tier3_step=_parse_int(
+                raw["tier3_step"] if "tier3_step" in raw else 100,
+                "fault_sweep.heuristic.tier3_step",
+            ),
+            discontinuity_window=_parse_int(
+                raw["discontinuity_window"] if "discontinuity_window" in raw else 3,
+                "fault_sweep.heuristic.discontinuity_window",
+            ),
+            target_points=(
+                _parse_int(raw["target_points"], "fault_sweep.heuristic.target_points")
+                if "target_points" in raw
+                else None
+            ),
+            preserve_critical_tiers=_parse_bool(
+                raw["preserve_critical_tiers"] if "preserve_critical_tiers" in raw else True,
+                "fault_sweep.heuristic.preserve_critical_tiers",
+            ),
+            shard_count=_parse_int(
+                raw["shard_count"] if "shard_count" in raw else 1,
+                "fault_sweep.heuristic.shard_count",
+            ),
+            shard_index=_parse_int(
+                raw["shard_index"] if "shard_index" in raw else 0,
+                "fault_sweep.heuristic.shard_index",
+            ),
+            random_tail_budget=_parse_int(
+                raw["random_tail_budget"] if "random_tail_budget" in raw else 0,
+                "fault_sweep.heuristic.random_tail_budget",
+            ),
+            critical_regions=critical_regions,
+        )
+    except ValueError as exc:
+        raise ProfileError("fault_sweep.{}".format(exc)) from exc
+
+
+def _check_conditional_fault_sweep_blocks(
+    fs: FaultSweepConfig,
+    *,
+    strict: bool,
+) -> None:
+    """Warn (or raise under strict mode) when a conditional fault_sweep block lacks its enabler."""
+    import warnings
+
+    all_types: set = set(fs.fault_types)
+    if fs.phase2_fault and fs.phase2_fault.enabled:
+        all_types.update(fs.phase2_fault.first_fault_types)
+        all_types.update(fs.phase2_fault.fault_types)
+    if fs.hook_fault and fs.hook_fault.enabled:
+        all_types.update(fs.hook_fault.fault_types)
+    if fs.metadata_fault and fs.metadata_fault.enabled:
+        all_types.update(fs.metadata_fault.fault_types)
+    if fs.confirm_cycle and fs.confirm_cycle.enabled:
+        all_types.update(fs.confirm_cycle.fault_types)
+
+    messages: List[str] = []
+    if fs.read_fault_config is not None and "read_bit_flip" not in all_types:
+        messages.append(
+            "read_fault_config is set but 'read_bit_flip' is not in "
+            "fault_types. The read fault configuration will have no effect."
+        )
+    if fs.instruction_skip_config is not None and "instruction_skip" not in all_types:
+        messages.append(
+            "instruction_skip_config is set but 'instruction_skip' is not in "
+            "fault_types. The instruction skip configuration will have no effect."
+        )
+    if fs.i2c_fault_config is not None and not (all_types & set(I2C_FAULT_TYPE_CODES)):
+        messages.append(
+            "i2c_fault_config is set but no I2C fault type ({}) is in "
+            "fault_types. The I2C fault configuration will have no effect.".format(
+                ", ".join(sorted(I2C_FAULT_TYPE_CODES))
+            )
+        )
+    if getattr(fs, "rc_injection_config_explicit", False) and not (
+        all_types & {"rc_injection", "driver_error"}
+    ):
+        messages.append(
+            "rc_injection_config is set but neither 'rc_injection' nor "
+            "'driver_error' is in fault_types. The return-code injection "
+            "configuration will have no effect."
+        )
+    if (
+        fs.timed_bit_corruption_config is not None
+        and "timed_bit_corruption" not in all_types
+    ):
+        messages.append(
+            "timed_bit_corruption_config is set but 'timed_bit_corruption' is "
+            "not in fault_types. The timed bit-corruption configuration will "
+            "have no effect."
+        )
+    if (
+        getattr(fs, "nvs_corruption_explicit", False)
+        and "nvs_corruption" not in all_types
+    ):
+        messages.append(
+            "nvs_corruption is set but 'nvs_corruption' is not in fault_types. "
+            "The NVS corruption configuration will have no effect."
+        )
+    if (
+        getattr(fs, "fault_distribution_explicit", False)
+        and "bit_corruption" not in all_types
+    ):
+        messages.append(
+            "fault_distribution is set but 'bit_corruption' is not in "
+            "fault_types. The fault distribution configuration will have no effect."
+        )
+    if (
+        getattr(fs, "max_heuristic_points_explicit", False)
+        and fs.sweep_strategy != "heuristic"
+    ):
+        messages.append(
+            "fault_sweep.max_heuristic_points is only valid when "
+            "fault_sweep.sweep_strategy is 'heuristic'"
+        )
+
+    for message in messages:
+        if strict:
+            raise ProfileError(message)
+        warnings.warn(message)
 
 
 def _warn_fault_backend_compat(
@@ -8147,6 +8422,7 @@ def _warn_fault_backend_compat(
     otp_peripheral: Optional[str] = None,
     *,
     repl_checked: bool = False,
+    strict: bool = False,
 ) -> None:
     """Emit warnings when fault_types are likely incompatible with the backend.
 
@@ -8223,14 +8499,6 @@ def _warn_fault_backend_compat(
                 )
             )
 
-    # read_fault_config without read_bit_flip in fault_types is likely a
-    # user error -- the config will be parsed but never used.
-    if fs.read_fault_config is not None and "read_bit_flip" not in all_types:
-        warnings.warn(
-            "read_fault_config is set but 'read_bit_flip' is not in "
-            "fault_types. The read fault configuration will have no effect."
-        )
-
     # command_drop: only supported on GenericNvmController (command-based)
     # for main/phase2/metadata faults.  hook_fault command_drop operates on
     # the hook bus, not the flash backend, so it works on any platform.
@@ -8258,14 +8526,6 @@ def _warn_fault_backend_compat(
                     platform, flash_backend or "(not set)"
                 )
             )
-
-    # instruction_skip_config without instruction_skip in fault_types is
-    # likely a user error.
-    if fs.instruction_skip_config is not None and "instruction_skip" not in all_types:
-        warnings.warn(
-            "instruction_skip_config is set but 'instruction_skip' is not in "
-            "fault_types. The instruction skip configuration will have no effect."
-        )
 
     # instruction_skip without instruction_skip_config is a user error --
     # target addresses are required.
@@ -8319,6 +8579,29 @@ def _warn_fault_backend_compat(
                 )
             )
 
+    _check_conditional_fault_sweep_blocks(fs, strict=strict)
+
+
+def _describe_non_erase_backend(
+    parsed: ParsedPlatformRepl,
+    flash_backend: Optional[str],
+    platform: str,
+) -> str:
+    """Return a factual description of the platform backend that lacks erase support."""
+    name = (flash_backend or "").strip()
+    if name.startswith("sysbus."):
+        name = name[len("sysbus."):]
+    periph = parsed.peripherals.get(name) if name else None
+    if periph is not None:
+        return "flash_backend {!r} has type '{}' which does not support erase".format(
+            flash_backend, periph.short_type
+        )
+    declared = parsed.peripherals_of_types(SUPPORTED_FLASH_BACKEND_TYPES)
+    if declared:
+        desc = ", ".join("{} ({})".format(p.name, p.short_type) for p in declared)
+        return "platform backend(s) do not support erase: {}".format(desc)
+    return "platform '{}' declares no erase-capable backend".format(platform)
+
 
 def _fault_type_missing_peripheral(
     fault_type: str,
@@ -8329,6 +8612,7 @@ def _fault_type_missing_peripheral(
     nvm_controller: Optional[str],
     otp_peripheral: Optional[str],
     fs: FaultSweepConfig,
+    allow_hook_command_drop: bool = False,
 ) -> Optional[str]:
     """Return the missing peripheral/capability description if ``fault_type`` cannot run on ``parsed``."""
     if fault_type in OTP_FAULT_TYPE_CODES:
@@ -8349,6 +8633,8 @@ def _fault_type_missing_peripheral(
         return "I2CFaultProxy peripheral"
 
     if fault_type == "command_drop":
+        if allow_hook_command_drop:
+            return None
         if nvm_controller:
             ctrl_name = nvm_controller.strip()
             if ctrl_name.startswith("sysbus."):
@@ -8368,7 +8654,9 @@ def _fault_type_missing_peripheral(
             return None
         if backend_supports_erase(parsed, flash_backend, platform):
             return None
-        return "erase-capable flash backend (platform uses an erase-less MRAM backend)"
+        return "erase-capable flash backend ({})".format(
+            _describe_non_erase_backend(parsed, flash_backend, platform)
+        )
 
     return None
 
@@ -8384,46 +8672,14 @@ def check_fault_platform_compatibility(
     has_other_campaigns: bool = False,
     emit_warning: bool = True,
 ) -> List[Dict[str, str]]:
-    """Validate configured fault types against the peripherals in ``parsed``.
+    """Validate all configured fault-type lists against the peripherals in ``parsed``.
 
-    Refuses with ``ProfileError`` when every configured fault type lacks its
-    required peripheral on the platform. When some fault types still run, emits
-    a warning (if ``emit_warning``) and returns records describing the dropped
-    fault types.
+    Refuses with ``ProfileError`` when every configured fault type in a list lacks
+    its required peripheral on the platform (for ``fault_sweep.fault_types``, when
+    no other campaign is active). When some fault types still run, emits a warning
+    (if ``emit_warning``) and returns records describing the dropped fault types.
     """
     if parsed.has_unresolved_using or not parsed.peripherals:
-        return []
-
-    configured = list(fs.fault_types)
-    if not configured:
-        return []
-
-    unsupported: List[Dict[str, str]] = []
-    supported: List[str] = []
-    for ft in configured:
-        missing = _fault_type_missing_peripheral(
-            ft,
-            parsed,
-            platform=platform,
-            flash_backend=flash_backend,
-            nvm_controller=nvm_controller,
-            otp_peripheral=otp_peripheral,
-            fs=fs,
-        )
-        if missing is not None:
-            unsupported.append(
-                {
-                    "fault_type": ft,
-                    "missing_peripheral": missing,
-                    "reason": "fault_type '{}' requires {} (not declared in '{}')".format(
-                        ft, missing, platform
-                    ),
-                }
-            )
-        else:
-            supported.append(ft)
-
-    if not unsupported:
         return []
 
     other_active = has_other_campaigns or any(
@@ -8444,28 +8700,102 @@ def check_fault_platform_compatibility(
         )
     )
 
-    if not supported and not other_active:
-        details = "; ".join(
-            "'{}' requires {}".format(item["fault_type"], item["missing_peripheral"])
-            for item in unsupported
+    lists_to_check: List[Tuple[str, List[str], bool, bool]] = [
+        ("fault_sweep.fault_types", list(fs.fault_types), False, other_active),
+    ]
+    if fs.phase2_fault and fs.phase2_fault.enabled:
+        lists_to_check.append(
+            (
+                "fault_sweep.phase2_fault.first_fault_types",
+                list(fs.phase2_fault.first_fault_types),
+                False,
+                False,
+            )
         )
-        raise ProfileError(
-            "fault_sweep.fault_types: none of the configured fault type(s) can be "
-            "injected on platform '{}': {}".format(platform, details)
+        lists_to_check.append(
+            (
+                "fault_sweep.phase2_fault.fault_types",
+                list(fs.phase2_fault.fault_types),
+                False,
+                False,
+            )
+        )
+    if fs.hook_fault and fs.hook_fault.enabled:
+        lists_to_check.append(
+            (
+                "fault_sweep.hook_fault.fault_types",
+                list(fs.hook_fault.fault_types),
+                True,
+                False,
+            )
+        )
+    if fs.metadata_fault and fs.metadata_fault.enabled:
+        lists_to_check.append(
+            (
+                "fault_sweep.metadata_fault.fault_types",
+                list(fs.metadata_fault.fault_types),
+                False,
+                False,
+            )
         )
 
-    if emit_warning:
-        import warnings
+    all_unsupported: List[Dict[str, str]] = []
+    for field_path, configured, allow_hook_cmd_drop, allow_empty_supported in lists_to_check:
+        if not configured:
+            continue
+        unsupported: List[Dict[str, str]] = []
+        supported: List[str] = []
+        for ft in configured:
+            missing = _fault_type_missing_peripheral(
+                ft,
+                parsed,
+                platform=platform,
+                flash_backend=flash_backend,
+                nvm_controller=nvm_controller,
+                otp_peripheral=otp_peripheral,
+                fs=fs,
+                allow_hook_command_drop=allow_hook_cmd_drop,
+            )
+            if missing is not None:
+                unsupported.append(
+                    {
+                        "field": field_path,
+                        "fault_type": ft,
+                        "missing_peripheral": missing,
+                        "reason": "fault_type '{}' requires {} (not declared in '{}')".format(
+                            ft, missing, platform
+                        ),
+                    }
+                )
+            else:
+                supported.append(ft)
 
-        details = "; ".join(
-            "'{}' requires {}".format(item["fault_type"], item["missing_peripheral"])
-            for item in unsupported
-        )
-        warnings.warn(
-            "fault_sweep.fault_types: unsupported fault type(s) on platform '{}' "
-            "will be skipped ({})".format(platform, details)
-        )
-    return unsupported
+        if not unsupported:
+            continue
+
+        if not supported and not allow_empty_supported:
+            details = "; ".join(
+                "'{}' requires {}".format(item["fault_type"], item["missing_peripheral"])
+                for item in unsupported
+            )
+            raise ProfileError(
+                "{}: none of the configured fault type(s) can be "
+                "injected on platform '{}': {}".format(field_path, platform, details)
+            )
+
+        if emit_warning:
+            import warnings
+
+            details = "; ".join(
+                "'{}' requires {}".format(item["fault_type"], item["missing_peripheral"])
+                for item in unsupported
+            )
+            warnings.warn(
+                "{}: unsupported fault type(s) on platform '{}' "
+                "will be skipped ({})".format(field_path, platform, details)
+            )
+        all_unsupported.extend(unsupported)
+    return all_unsupported
 
 
 def _validate_component_runtime_inputs(
@@ -8601,6 +8931,15 @@ def _validate_component_runtime_inputs(
         else "none declared"
     )
 
+    if not profile.flash_backend and not parsed.has_unresolved_using and supported_backends:
+        raise ProfileError(
+            "{}: required on platform '{}' (supported fault-backend peripherals "
+            "on this platform: {})".format(
+                _ctx("flash_backend"),
+                profile.platform,
+                supported_desc,
+            )
+        )
     if profile.flash_backend:
         fb_raw = profile.flash_backend.strip()
         fb_name = fb_raw[len("sysbus."):] if fb_raw.startswith("sysbus.") else fb_raw
@@ -8833,7 +9172,7 @@ def _parse_fault_handler_early_stop(raw: Any) -> Dict[str, Any]:
         return {"mode": "self_branch", "symbols": [], "addresses": []}
     if isinstance(raw, str):
         mode = raw.strip().lower()
-        if mode in ("off", "false", "none", ""):
+        if mode in ("off", "false", "none"):
             return {"mode": "off", "symbols": [], "addresses": []}
         if mode in ("self_branch", "any"):
             return {"mode": mode, "symbols": [], "addresses": []}
@@ -8844,6 +9183,11 @@ def _parse_fault_handler_early_stop(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         raise ProfileError(
             "fault_sweep.fault_handler_early_stop: expected boolean, string, or mapping"
+        )
+    if not raw:
+        raise ProfileError(
+            "fault_sweep.fault_handler_early_stop: mapping must specify at least one field "
+            "(use true/'self_branch' or false/'off')"
         )
     allowed = {"mode", "symbols", "addresses"}
     unknown = set(raw.keys()) - allowed
@@ -8895,7 +9239,7 @@ def _parse_stimulus_early_stop(raw: Any) -> Dict[str, Any]:
         return {"mode": "immediate", "settle_s": 0.0}
     if isinstance(raw, str):
         mode = raw.strip().lower()
-        if mode in ("off", "false", "none", ""):
+        if mode in ("off", "false", "none"):
             return {"mode": "off", "settle_s": 0.0}
         if mode in ("immediate", "halt"):
             return {"mode": "immediate", "settle_s": 0.0}
@@ -8908,6 +9252,11 @@ def _parse_stimulus_early_stop(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         raise ProfileError(
             "fault_sweep.stimulus_early_stop: expected boolean, string, or mapping"
+        )
+    if not raw:
+        raise ProfileError(
+            "fault_sweep.stimulus_early_stop: mapping must specify at least one field "
+            "(use true/'immediate' or false/'off')"
         )
     allowed = {"mode", "settle_s", "response_timeout_s"}
     unknown = set(raw.keys()) - allowed
@@ -9101,26 +9450,44 @@ def _parse_fault_sweep(
             "fault_sweep.hash_bypass_symbols was renamed to "
             "fault_sweep.sweep_hash_bypass_symbols"
         )
-    sweep_hash_bypass = raw.get("sweep_hash_bypass_symbols")
-    if sweep_hash_bypass is not None and not isinstance(sweep_hash_bypass, list):
-        sweep_hash_bypass = [str(sweep_hash_bypass)]
-    stall_timeout = raw.get("progress_stall_timeout_s")
-    if stall_timeout is not None:
-        if isinstance(stall_timeout, bool):
+    sweep_hash_bypass = None
+    if "sweep_hash_bypass_symbols" in raw:
+        raw_bypass = raw["sweep_hash_bypass_symbols"]
+        if isinstance(raw_bypass, list):
+            sweep_hash_bypass = [
+                _parse_non_empty_str(
+                    item, "fault_sweep.sweep_hash_bypass_symbols[{}]".format(idx)
+                )
+                for idx, item in enumerate(raw_bypass)
+            ]
+        elif isinstance(raw_bypass, str) and raw_bypass.strip():
+            sweep_hash_bypass = [raw_bypass.strip()]
+        else:
             raise ProfileError(
-                "fault_sweep.progress_stall_timeout_s: expected finite number"
+                "fault_sweep.sweep_hash_bypass_symbols: expected list of non-empty symbol strings"
+            )
+    stall_timeout = None
+    if "progress_stall_timeout_s" in raw:
+        raw_stall = raw["progress_stall_timeout_s"]
+        if isinstance(raw_stall, bool) or raw_stall is None:
+            raise ProfileError(
+                "fault_sweep.progress_stall_timeout_s: expected non-negative finite number"
             )
         try:
-            stall_timeout = float(stall_timeout)
+            stall_timeout = float(raw_stall)
         except (TypeError, ValueError) as exc:
             raise ProfileError(
-                "fault_sweep.progress_stall_timeout_s: expected finite number"
+                "fault_sweep.progress_stall_timeout_s: expected non-negative finite number"
             ) from exc
-        if not math.isfinite(stall_timeout):
+        if not math.isfinite(stall_timeout) or stall_timeout < 0:
             raise ProfileError(
-                "fault_sweep.progress_stall_timeout_s: expected finite number"
+                "fault_sweep.progress_stall_timeout_s: expected non-negative finite number"
             )
-    boot_cycles = int(raw.get("boot_cycles", 1))
+    boot_cycles = (
+        _parse_int(raw["boot_cycles"], "fault_sweep.boot_cycles")
+        if "boot_cycles" in raw
+        else 1
+    )
     if boot_cycles < 1:
         raise ProfileError("fault_sweep.boot_cycles: expected integer >= 1")
     boot_cycle_hook, boot_cycle_hook_mutates_state, boot_cycle_hook_skip_on_terminal_fault = (
@@ -9131,30 +9498,35 @@ def _parse_fault_sweep(
             context="fault_sweep.boot_cycle_hook",
         )
     )
-    firmware_reset_symbol = raw.get("firmware_reset_symbol")
-    if firmware_reset_symbol is not None:
-        firmware_reset_symbol = str(firmware_reset_symbol).strip()
-        if not firmware_reset_symbol:
-            raise ProfileError(
-                "fault_sweep.firmware_reset_symbol: expected non-empty symbol"
-            )
-    stimulus_tick_counter_symbol = raw.get("stimulus_tick_counter_symbol")
-    if stimulus_tick_counter_symbol is not None:
-        stimulus_tick_counter_symbol = str(stimulus_tick_counter_symbol).strip()
-        if not stimulus_tick_counter_symbol:
-            raise ProfileError(
-                "fault_sweep.stimulus_tick_counter_symbol: expected non-empty symbol"
-            )
-    stimulus_scheduler_state_symbol = raw.get("stimulus_scheduler_state_symbol")
-    if stimulus_scheduler_state_symbol is not None:
-        stimulus_scheduler_state_symbol = str(stimulus_scheduler_state_symbol).strip()
-        if not stimulus_scheduler_state_symbol:
-            raise ProfileError(
-                "fault_sweep.stimulus_scheduler_state_symbol: expected non-empty symbol"
-            )
-    expected_rollback_at_cycle = raw.get("expected_rollback_at_cycle")
-    if expected_rollback_at_cycle is not None:
-        expected_rollback_at_cycle = int(expected_rollback_at_cycle)
+    firmware_reset_symbol = (
+        _parse_non_empty_str(
+            raw["firmware_reset_symbol"], "fault_sweep.firmware_reset_symbol"
+        )
+        if "firmware_reset_symbol" in raw
+        else None
+    )
+    stimulus_tick_counter_symbol = (
+        _parse_non_empty_str(
+            raw["stimulus_tick_counter_symbol"],
+            "fault_sweep.stimulus_tick_counter_symbol",
+        )
+        if "stimulus_tick_counter_symbol" in raw
+        else None
+    )
+    stimulus_scheduler_state_symbol = (
+        _parse_non_empty_str(
+            raw["stimulus_scheduler_state_symbol"],
+            "fault_sweep.stimulus_scheduler_state_symbol",
+        )
+        if "stimulus_scheduler_state_symbol" in raw
+        else None
+    )
+    expected_rollback_at_cycle = None
+    if "expected_rollback_at_cycle" in raw:
+        expected_rollback_at_cycle = _parse_int(
+            raw["expected_rollback_at_cycle"],
+            "fault_sweep.expected_rollback_at_cycle",
+        )
         if expected_rollback_at_cycle < 1:
             raise ProfileError(
                 "fault_sweep.expected_rollback_at_cycle: expected integer >= 1"
@@ -9219,12 +9591,13 @@ def _parse_fault_sweep(
         else None
     )
 
-    durability_model = str(raw.get("durability_model", "direct"))
-    if durability_model not in ("direct", "writeback"):
+    raw_durability = raw["durability_model"] if "durability_model" in raw else "direct"
+    if not isinstance(raw_durability, str) or raw_durability not in ("direct", "writeback"):
         raise ProfileError(
             "fault_sweep.durability_model: expected 'direct' or 'writeback', "
-            "got '{}'".format(durability_model)
+            "got {!r}".format(raw_durability)
         )
+    durability_model = raw_durability
     if (
         durability_model == "writeback"
         and eval_mode != "execute"
@@ -9320,203 +9693,261 @@ def _parse_fault_sweep(
             "fault_sweep.recovery_tracking_start_address",
         )
 
-    fs_cfg = FaultSweepConfig(
-        mode=raw.get("mode", "runtime"),
-        max_writes=raw.get("max_writes", "auto"),
-        max_otp_blows=(
-            None
-            if raw.get("max_otp_blows") is None
-            else int(raw.get("max_otp_blows"))
-        ),
-        max_writes_cap=int(raw.get("max_writes_cap", 100000)),
-        max_step_limit=(
-            _parse_int(raw.get("max_step_limit"), "fault_sweep.max_step_limit")
-            if "max_step_limit" in raw
-            else None
-        ),
-        run_duration=str(raw.get("run_duration", "0.5")),
-        calibration_time_slice=raw.get("calibration_time_slice"),
-        phase1_time_slice=raw.get("phase1_time_slice"),
-        phase2_time_slice=raw.get("phase2_time_slice"),
-        phase1_wall_timeout_s=(
-            None
-            if raw.get("phase1_wall_timeout_s") is None
-            else _parse_positive_float(
-                raw.get("phase1_wall_timeout_s"),
-                "fault_sweep.phase1_wall_timeout_s",
-            )
-        ),
-        phase2_wall_timeout_s=(
-            30.0
-            if raw.get("phase2_wall_timeout_s") is None
-            else _parse_positive_float(
-                raw.get("phase2_wall_timeout_s"),
-                "fault_sweep.phase2_wall_timeout_s",
-            )
-        ),
-        runfor_watchdog_timeout_s=(
-            300.0
-            if raw.get("runfor_watchdog_timeout_s") is None
-            else _parse_positive_float(
-                raw.get("runfor_watchdog_timeout_s"),
-                "fault_sweep.runfor_watchdog_timeout_s",
-            )
-        ),
-        fault_types=fault_types,
-        evaluation_mode=eval_mode,
-        sweep_strategy=str(raw.get("sweep_strategy", "heuristic")),
-        sweep_strategy_explicit="sweep_strategy" in raw,
-        sweep_hash_bypass_symbols=sweep_hash_bypass,
-        progress_stall_timeout_s=stall_timeout,
-        boot_cycles=boot_cycles,
-        boot_cycle_hook=resolved_boot_cycle_hook,
-        boot_cycle_hook_mutates_state=boot_cycle_hook_mutates_state,
-        boot_cycle_hook_skip_on_terminal_fault=boot_cycle_hook_skip_on_terminal_fault,
-        firmware_reset_symbol=firmware_reset_symbol,
-        stimulus_tick_counter_symbol=stimulus_tick_counter_symbol,
-        stimulus_scheduler_state_symbol=stimulus_scheduler_state_symbol,
-        setup_once_per_machine=_parse_bool(
-            raw.get("setup_once_per_machine", False),
-            "fault_sweep.setup_once_per_machine",
-        ),
-        vtor_settle_iters=int(raw.get("vtor_settle_iters", 0)),
-        tracking_start_address=tracking_start_address,
-        tracking_start_symbol=tracking_start_symbol,
-        recovery_tracking_start_address=recovery_tracking_start_address,
-        recovery_tracking_start_symbol=recovery_tracking_start_symbol,
-        calibration_stop=_parse_calibration_stop(
-            raw.get("calibration_stop"),
-            symbol_elf=symbol_source,
-            profile_path=profile_path,
-        ),
-        expected_rollback_at_cycle=expected_rollback_at_cycle,
-        phase2_fault=_parse_phase2_fault(
-            raw.get("phase2_fault"),
-            default_fault_types=fault_types,
-            persistent_ranges=persistent_ranges,
-        ),
-        hook_fault=hook_fault,
-        confirm_cycle=confirm_cycle,
-        multi_fault=multi_fault_config,
-        read_fault_config=_parse_read_fault_config(raw.get("read_fault_config")),
-        instruction_skip_config=_parse_instruction_skip_config(
-            raw.get("instruction_skip_config"),
-            bootloader_elf=bootloader_elf,
-            profile_path=profile_path,
-        ),
-        timed_bit_corruption_config=_parse_timed_bit_corruption_config(
-            raw.get("timed_bit_corruption_config"),
-        ),
-        verification_probes=_parse_verification_probe_config(raw),
-        function_return_probes=_parse_function_return_probes(
-            raw.get("function_return_probes")
-        ),
-        metadata_fault=_parse_metadata_fault(raw.get("metadata_fault")),
-        metadata_delta=_parse_metadata_delta(raw.get("metadata_delta")),
-        partial_staging=partial_staging,
-        nvs_corruption=_parse_nvs_corruption(raw.get("nvs_corruption")),
-        fault_distribution=_parse_fault_distribution(raw.get("fault_distribution")),
-        heuristic_config=_parse_heuristic_config(
-            raw.get("heuristic"),
-            bootloader_elf=bootloader_elf,
-            profile_path=profile_path,
-        ),
-        max_heuristic_points=(
-            2000
-            if "max_heuristic_points" not in raw
-            else (
-                None
-                if raw.get("max_heuristic_points") is None
-                else int(raw.get("max_heuristic_points"))
-            )
-        ),
-        max_distinct_states=raw.get("max_distinct_states"),
-        quick_use_heuristic=_parse_bool(
-            raw.get("quick_use_heuristic", False),
-            "fault_sweep.quick_use_heuristic",
-        ),
-        reset_mode=str(raw.get("reset_mode", "warm")),
-        i2c_fault_config=_parse_i2c_fault_config(raw.get("i2c_fault_config")),
-        durability_model=durability_model,
-        writeback=writeback,
-        rc_injection_config=_parse_rc_injection_config(
-            raw.get("rc_injection_config")
-        ),
-        rc_injection_config_explicit=raw.get("rc_injection_config") is not None,
-        mram_torn_word=raw.get("mram_torn_word", "half"),
-        mram_torn_word_explicit="mram_torn_word" in raw,
-        mram_torn_word_seed=raw.get("mram_torn_word_seed", 0),
-        mram_torn_word_overrides=raw.get("mram_torn_word_overrides"),
-        torn_word=raw.get("torn_word", "fixed"),
-        torn_word_explicit="torn_word" in raw,
-        torn_word_seed=raw.get("torn_word_seed", 0),
-        torn_word_overrides=raw.get("torn_word_overrides"),
-        include_erase_fault_points=(
-            _parse_bool(
-                raw["include_erase_fault_points"],
-                "fault_sweep.include_erase_fault_points",
-            )
-            if "include_erase_fault_points" in raw
-            and raw["include_erase_fault_points"] is not None
-            else bool(set(fault_types) & {"interrupted_erase", "multi_sector_atomicity"})
-        ),
-        include_erase_fault_points_explicit=(
-            "include_erase_fault_points" in raw
-            and raw["include_erase_fault_points"] is not None
-        ),
-        require_planned_points_per_kind=_parse_bool(
-            raw.get("require_planned_points_per_kind", False),
-            "fault_sweep.require_planned_points_per_kind",
-        ),
-        require_evaluated_points_per_kind=_parse_bool(
-            raw.get("require_evaluated_points_per_kind", False),
-            "fault_sweep.require_evaluated_points_per_kind",
-        ),
-        require_judged_points_per_mode=_parse_bool(
-            raw.get("require_judged_points_per_mode", False),
-            "fault_sweep.require_judged_points_per_mode",
-        ),
-        allow_followup_timeout=_parse_bool(
-            raw.get("allow_followup_timeout", False),
-            "fault_sweep.allow_followup_timeout",
-        ),
-        points=_parse_fault_sweep_points(
-            raw.get("points"),
-            default_fault_types=fault_types,
-        ),
-        trace_replay_cross_check_every=raw.get(
-            "trace_replay_cross_check_every", 100
-        ),
-        trace_replay_cross_check=_parse_trace_replay_cross_check(
-            raw.get("trace_replay_cross_check")
-        ),
-        driver_functions=_parse_driver_functions(
-            raw.get("driver_functions"),
-            "fault_sweep.driver_functions",
-        ),
-        recovery_coverage=_parse_fault_sweep_recovery_coverage(
-            raw,
-            bootloader_elf=symbol_source,
-            profile_path=profile_path,
-        ),
-        marginal_operations=_parse_marginal_operations(
-            raw.get("marginal_operations")
-        ),
-        fault_handler_early_stop=_parse_fault_handler_early_stop(
-            raw.get("fault_handler_early_stop")
-        ),
-        skip_followup_on_terminal_fault=_parse_bool(
-            raw.get("skip_followup_on_terminal_fault", False),
-            "fault_sweep.skip_followup_on_terminal_fault",
-        ),
-        stimulus_early_stop=_parse_stimulus_early_stop(
-            raw.get("stimulus_early_stop")
-        ),
-        workers=raw.get("workers"),
-        max_workers=raw.get("max_workers"),
-        worker_memory_headroom=raw.get("worker_memory_headroom"),
-        worker_memory_growth_factor=raw.get("worker_memory_growth_factor"),
+    raw_nvs_corruption = raw.get("nvs_corruption")
+    nvs_corruption_explicit = (
+        raw_nvs_corruption is not None
+        and raw_nvs_corruption is not False
+        and not (
+            isinstance(raw_nvs_corruption, dict)
+            and raw_nvs_corruption.get("enabled") is False
+        )
     )
+    raw_sweep_strategy = raw["sweep_strategy"] if "sweep_strategy" in raw else "heuristic"
+    if not isinstance(raw_sweep_strategy, str):
+        raise ProfileError(
+            "fault_sweep.sweep_strategy: expected one of {}, got {!r}".format(
+                sorted(VALID_SWEEP_STRATEGIES), raw_sweep_strategy
+            )
+        )
+    max_heuristic_points_val = (
+        2000
+        if "max_heuristic_points" not in raw
+        else (
+            None
+            if raw["max_heuristic_points"] is None
+            else _parse_int(
+                raw["max_heuristic_points"], "fault_sweep.max_heuristic_points"
+            )
+        )
+    )
+    try:
+        fs_cfg = FaultSweepConfig(
+            mode=raw["mode"] if "mode" in raw else "runtime",
+            max_writes=raw["max_writes"] if "max_writes" in raw else "auto",
+            max_otp_blows=(
+                _parse_int(raw["max_otp_blows"], "fault_sweep.max_otp_blows")
+                if "max_otp_blows" in raw
+                else None
+            ),
+            max_writes_cap=(
+                _parse_int(raw["max_writes_cap"], "fault_sweep.max_writes_cap")
+                if "max_writes_cap" in raw
+                else 100000
+            ),
+            max_step_limit=(
+                _parse_int(raw["max_step_limit"], "fault_sweep.max_step_limit")
+                if "max_step_limit" in raw
+                else None
+            ),
+            run_duration=(
+                _parse_positive_duration_str(
+                    raw["run_duration"], "fault_sweep.run_duration"
+                )
+                if "run_duration" in raw
+                else "0.5"
+            ),
+            calibration_time_slice=(
+                _parse_positive_duration_str(
+                    raw["calibration_time_slice"],
+                    "fault_sweep.calibration_time_slice",
+                )
+                if "calibration_time_slice" in raw
+                else None
+            ),
+            phase1_time_slice=(
+                _parse_positive_duration_str(
+                    raw["phase1_time_slice"], "fault_sweep.phase1_time_slice"
+                )
+                if "phase1_time_slice" in raw
+                else None
+            ),
+            phase2_time_slice=(
+                _parse_positive_duration_str(
+                    raw["phase2_time_slice"], "fault_sweep.phase2_time_slice"
+                )
+                if "phase2_time_slice" in raw
+                else None
+            ),
+            phase1_wall_timeout_s=(
+                None
+                if raw.get("phase1_wall_timeout_s") is None
+                else _parse_positive_float(
+                    raw.get("phase1_wall_timeout_s"),
+                    "fault_sweep.phase1_wall_timeout_s",
+                )
+            ),
+            phase2_wall_timeout_s=(
+                30.0
+                if raw.get("phase2_wall_timeout_s") is None
+                else _parse_positive_float(
+                    raw.get("phase2_wall_timeout_s"),
+                    "fault_sweep.phase2_wall_timeout_s",
+                )
+            ),
+            runfor_watchdog_timeout_s=(
+                300.0
+                if raw.get("runfor_watchdog_timeout_s") is None
+                else _parse_positive_float(
+                    raw.get("runfor_watchdog_timeout_s"),
+                    "fault_sweep.runfor_watchdog_timeout_s",
+                )
+            ),
+            fault_types=fault_types,
+            evaluation_mode=eval_mode,
+            sweep_strategy=raw_sweep_strategy,
+            sweep_strategy_explicit="sweep_strategy" in raw,
+            sweep_hash_bypass_symbols=sweep_hash_bypass,
+            progress_stall_timeout_s=stall_timeout,
+            boot_cycles=boot_cycles,
+            boot_cycle_hook=resolved_boot_cycle_hook,
+            boot_cycle_hook_mutates_state=boot_cycle_hook_mutates_state,
+            boot_cycle_hook_skip_on_terminal_fault=boot_cycle_hook_skip_on_terminal_fault,
+            firmware_reset_symbol=firmware_reset_symbol,
+            stimulus_tick_counter_symbol=stimulus_tick_counter_symbol,
+            stimulus_scheduler_state_symbol=stimulus_scheduler_state_symbol,
+            setup_once_per_machine=_parse_bool(
+                raw.get("setup_once_per_machine", False),
+                "fault_sweep.setup_once_per_machine",
+            ),
+            vtor_settle_iters=(
+                _parse_int(raw["vtor_settle_iters"], "fault_sweep.vtor_settle_iters")
+                if "vtor_settle_iters" in raw
+                else 0
+            ),
+            tracking_start_address=tracking_start_address,
+            tracking_start_symbol=tracking_start_symbol,
+            recovery_tracking_start_address=recovery_tracking_start_address,
+            recovery_tracking_start_symbol=recovery_tracking_start_symbol,
+            calibration_stop=_parse_calibration_stop(
+                raw.get("calibration_stop"),
+                symbol_elf=symbol_source,
+                profile_path=profile_path,
+            ),
+            expected_rollback_at_cycle=expected_rollback_at_cycle,
+            phase2_fault=_parse_phase2_fault(
+                raw.get("phase2_fault"),
+                default_fault_types=fault_types,
+                persistent_ranges=persistent_ranges,
+            ),
+            hook_fault=hook_fault,
+            confirm_cycle=confirm_cycle,
+            multi_fault=multi_fault_config,
+            read_fault_config=_parse_read_fault_config(raw.get("read_fault_config")),
+            instruction_skip_config=_parse_instruction_skip_config(
+                raw.get("instruction_skip_config"),
+                bootloader_elf=bootloader_elf,
+                profile_path=profile_path,
+            ),
+            timed_bit_corruption_config=_parse_timed_bit_corruption_config(
+                raw.get("timed_bit_corruption_config"),
+            ),
+            verification_probes=_parse_verification_probe_config(raw),
+            function_return_probes=_parse_function_return_probes(
+                raw.get("function_return_probes")
+            ),
+            metadata_fault=_parse_metadata_fault(raw.get("metadata_fault")),
+            metadata_delta=_parse_metadata_delta(raw.get("metadata_delta")),
+            partial_staging=partial_staging,
+            nvs_corruption=_parse_nvs_corruption(raw_nvs_corruption),
+            nvs_corruption_explicit=nvs_corruption_explicit,
+            fault_distribution=_parse_fault_distribution(raw.get("fault_distribution")),
+            fault_distribution_explicit=raw.get("fault_distribution") is not None,
+            heuristic_config=_parse_heuristic_config(
+                raw.get("heuristic"),
+                bootloader_elf=bootloader_elf,
+                profile_path=profile_path,
+            ),
+            max_heuristic_points=max_heuristic_points_val,
+            max_heuristic_points_explicit="max_heuristic_points" in raw,
+            max_distinct_states=raw.get("max_distinct_states"),
+            quick_use_heuristic=_parse_bool(
+                raw.get("quick_use_heuristic", False),
+                "fault_sweep.quick_use_heuristic",
+            ),
+            reset_mode=raw["reset_mode"] if "reset_mode" in raw else "warm",
+            i2c_fault_config=_parse_i2c_fault_config(raw.get("i2c_fault_config")),
+            durability_model=durability_model,
+            writeback=writeback,
+            rc_injection_config=_parse_rc_injection_config(
+                raw.get("rc_injection_config")
+            ),
+            rc_injection_config_explicit=raw.get("rc_injection_config") is not None,
+            mram_torn_word=raw.get("mram_torn_word", "half"),
+            mram_torn_word_explicit="mram_torn_word" in raw,
+            mram_torn_word_seed=raw.get("mram_torn_word_seed", 0),
+            mram_torn_word_overrides=raw.get("mram_torn_word_overrides"),
+            torn_word=raw.get("torn_word", "fixed"),
+            torn_word_explicit="torn_word" in raw,
+            torn_word_seed=raw.get("torn_word_seed", 0),
+            torn_word_overrides=raw.get("torn_word_overrides"),
+            include_erase_fault_points=(
+                _parse_bool(
+                    raw["include_erase_fault_points"],
+                    "fault_sweep.include_erase_fault_points",
+                )
+                if "include_erase_fault_points" in raw
+                and raw["include_erase_fault_points"] is not None
+                else bool(set(fault_types) & {"interrupted_erase", "multi_sector_atomicity"})
+            ),
+            include_erase_fault_points_explicit=(
+                "include_erase_fault_points" in raw
+                and raw["include_erase_fault_points"] is not None
+            ),
+            require_planned_points_per_kind=_parse_bool(
+                raw.get("require_planned_points_per_kind", False),
+                "fault_sweep.require_planned_points_per_kind",
+            ),
+            require_evaluated_points_per_kind=_parse_bool(
+                raw.get("require_evaluated_points_per_kind", False),
+                "fault_sweep.require_evaluated_points_per_kind",
+            ),
+            require_judged_points_per_mode=_parse_bool(
+                raw.get("require_judged_points_per_mode", False),
+                "fault_sweep.require_judged_points_per_mode",
+            ),
+            allow_followup_timeout=_parse_bool(
+                raw.get("allow_followup_timeout", False),
+                "fault_sweep.allow_followup_timeout",
+            ),
+            points=_parse_fault_sweep_points(
+                raw.get("points"),
+                default_fault_types=fault_types,
+            ),
+            trace_replay_cross_check_every=raw.get(
+                "trace_replay_cross_check_every", 100
+            ),
+            trace_replay_cross_check=_parse_trace_replay_cross_check(
+                raw.get("trace_replay_cross_check")
+            ),
+            driver_functions=_parse_driver_functions(
+                raw.get("driver_functions"),
+                "fault_sweep.driver_functions",
+            ),
+            recovery_coverage=_parse_fault_sweep_recovery_coverage(
+                raw,
+                bootloader_elf=symbol_source,
+                profile_path=profile_path,
+            ),
+            marginal_operations=_parse_marginal_operations(
+                raw.get("marginal_operations")
+            ),
+            fault_handler_early_stop=_parse_fault_handler_early_stop(
+                raw.get("fault_handler_early_stop")
+            ),
+            skip_followup_on_terminal_fault=_parse_bool(
+                raw.get("skip_followup_on_terminal_fault", False),
+                "fault_sweep.skip_followup_on_terminal_fault",
+            ),
+            stimulus_early_stop=_parse_stimulus_early_stop(
+                raw.get("stimulus_early_stop")
+            ),
+            workers=raw.get("workers"),
+            max_workers=raw.get("max_workers"),
+            worker_memory_headroom=raw.get("worker_memory_headroom"),
+            worker_memory_growth_factor=raw.get("worker_memory_growth_factor"),
+        )
+    except ValueError as exc:
+        raise ProfileError(str(exc)) from exc
     fs_cfg._raw_boot_cycle_hook = raw_boot_cycle_hook
     fs_cfg._resolved_boot_cycle_hook = resolved_boot_cycle_hook
     if fs_cfg.recovery_coverage.enabled:
@@ -9656,6 +10087,14 @@ def _parse_fault_sweep(
         tp[1] == "interrupted_erase"
         for tp in (getattr(fs_cfg.phase2_fault, "typed_pairs", None) or [])
     ):
+        if (
+            fs_cfg.include_erase_fault_points_explicit
+            and not fs_cfg.include_erase_fault_points
+        ):
+            raise ProfileError(
+                "fault_sweep.phase2_fault erase-first chains/pairs contradict "
+                "fault_sweep.include_erase_fault_points: false"
+            )
         fs_cfg.include_erase_fault_points = True
     return fs_cfg
 
@@ -9854,7 +10293,11 @@ def _parse_phase2_fault(
                 sorted(PHASE2_FAULT_TYPES),
             )
         )
-    max_points = int(raw.get("max_points", 0))
+    max_points = (
+        _parse_int(raw["max_points"], "fault_sweep.phase2_fault.max_points")
+        if "max_points" in raw
+        else 0
+    )
     if max_points < 0:
         raise ProfileError(
             "fault_sweep.phase2_fault.max_points: expected non-negative integer"
@@ -10129,13 +10572,14 @@ def _parse_recovery_state_search(
         ]
     else:
         address_ranges = []
-    try:
-        max_wall_time_s = float(raw.get("max_wall_time_s", 900.0))
-    except (TypeError, ValueError) as exc:
-        raise ProfileError(
-            "fault_sweep.phase2_fault.state_search.max_wall_time_s: "
-            "expected positive number"
-        ) from exc
+    max_wall_time_s = (
+        _parse_positive_float(
+            raw["max_wall_time_s"],
+            "fault_sweep.phase2_fault.state_search.max_wall_time_s",
+        )
+        if "max_wall_time_s" in raw
+        else 900.0
+    )
     if "max_boots_without_new_coverage" in raw and "plateau_boots" in raw:
         raise ProfileError(
             "fault_sweep.phase2_fault.state_search: specify only one of "
@@ -10312,11 +10756,29 @@ def _parse_recovery_state_search(
         first_cut_mode_explicit="mode" in first_cuts,
         first_cut_ranges=first_ranges,
         first_cut_keys=first_keys,
-        max_cuts=int(raw.get("max_cuts", 2)),
-        max_new_states=int(raw.get("max_new_states", 1000)),
+        max_cuts=(
+            _parse_int(raw["max_cuts"], "fault_sweep.phase2_fault.state_search.max_cuts")
+            if "max_cuts" in raw
+            else 2
+        ),
+        max_new_states=(
+            _parse_int(
+                raw["max_new_states"],
+                "fault_sweep.phase2_fault.state_search.max_new_states",
+            )
+            if "max_new_states" in raw
+            else 1000
+        ),
         max_wall_time_s=max_wall_time_s,
         address_ranges=address_ranges,
-        cross_check_every=int(raw.get("cross_check_every", 100)),
+        cross_check_every=(
+            _parse_int(
+                raw["cross_check_every"],
+                "fault_sweep.phase2_fault.state_search.cross_check_every",
+            )
+            if "cross_check_every" in raw
+            else 100
+        ),
         determinism_preflight=(
             0 if raw.get("determinism_preflight") is None else raw.get("determinism_preflight")
         ),
@@ -10328,7 +10790,7 @@ def _parse_recovery_state_search(
         shard_partition=(
             raw["shard_partition"] if "shard_partition" in raw else "state_identity"
         ),
-        order=str(raw.get("order", "breadth_first")),
+        order=raw["order"] if "order" in raw else "breadth_first",
         max_boots_without_new_coverage=max_boots_without_new_coverage,
         corpus=corpus,
         read_set_reuse_enabled=read_set_reuse_enabled,
@@ -10516,7 +10978,11 @@ def _parse_hook_fault(raw: Optional[Dict[str, Any]]) -> HookFaultConfig:
                 )
             )
         parsed_types.append(ft)
-    max_points = int(raw.get("max_points", 0))
+    max_points = (
+        _parse_int(raw["max_points"], "fault_sweep.hook_fault.max_points")
+        if "max_points" in raw
+        else 0
+    )
     if max_points < 0:
         raise ProfileError(
             "fault_sweep.hook_fault.max_points: expected non-negative integer"
@@ -10569,9 +11035,12 @@ def _parse_confirm_cycle(raw: Optional[Dict[str, Any]]) -> "ConfirmCycleConfig":
                     "fault_sweep.confirm_cycle.post_confirm_assertions[{}]: "
                     "missing 'expected'".format(idx)
                 )
-    expected_ratchet_version = raw.get("expected_ratchet_version")
-    if expected_ratchet_version is not None:
-        expected_ratchet_version = int(expected_ratchet_version)
+    expected_ratchet_version = None
+    if "expected_ratchet_version" in raw:
+        expected_ratchet_version = _parse_int(
+            raw["expected_ratchet_version"],
+            "fault_sweep.confirm_cycle.expected_ratchet_version",
+        )
         if expected_ratchet_version < 0:
             raise ProfileError(
                 "fault_sweep.confirm_cycle.expected_ratchet_version: "
@@ -10591,7 +11060,11 @@ def _parse_confirm_cycle(raw: Optional[Dict[str, Any]]) -> "ConfirmCycleConfig":
                 "supported.".format(ft, sorted(valid_confirm_types))
             )
         parsed_types.append(ft)
-    max_points = int(raw.get("max_points", 0))
+    max_points = (
+        _parse_int(raw["max_points"], "fault_sweep.confirm_cycle.max_points")
+        if "max_points" in raw
+        else 0
+    )
     if max_points < 0:
         raise ProfileError(
             "fault_sweep.confirm_cycle.max_points: expected non-negative integer"
@@ -10613,7 +11086,13 @@ def _parse_multi_fault(raw):
     if not isinstance(raw, dict):
         raise ProfileError("fault_sweep.multi_fault: expected mapping")
     enabled = _parse_bool(raw.get("enabled", False), "fault_sweep.multi_fault.enabled")
-    max_faults_per_run = int(raw.get("max_faults_per_run", 2))
+    max_faults_per_run = (
+        _parse_int(
+            raw["max_faults_per_run"], "fault_sweep.multi_fault.max_faults_per_run"
+        )
+        if "max_faults_per_run" in raw
+        else 2
+    )
     if max_faults_per_run < 2:
         raise ProfileError(
             "fault_sweep.multi_fault.max_faults_per_run: expected integer >= 2"
@@ -10624,29 +11103,38 @@ def _parse_multi_fault(raw):
                 MAX_MULTI_FAULTS_PER_RUN
             )
         )
-    strategy = str(raw.get("strategy", "pairwise_interesting"))
+    strategy = raw["strategy"] if "strategy" in raw else "pairwise_interesting"
     known_strategies = {"explicit", "pairwise_interesting", "random_sample"}
-    if strategy not in known_strategies:
+    if not isinstance(strategy, str) or strategy not in known_strategies:
         raise ProfileError(
             "fault_sweep.multi_fault.strategy: must be one of {}, got {!r}".format(
                 sorted(known_strategies), strategy
             )
         )
-    fallback_strategy = str(raw.get("fallback_strategy", "boundary_pairs"))
+    fallback_strategy = (
+        raw["fallback_strategy"] if "fallback_strategy" in raw else "boundary_pairs"
+    )
     known_fallback = {"none", "boundary_pairs", "random_sample"}
-    if fallback_strategy not in known_fallback:
+    if not isinstance(fallback_strategy, str) or fallback_strategy not in known_fallback:
         raise ProfileError(
             "fault_sweep.multi_fault.fallback_strategy: must be one of {}, got {!r}".format(
                 sorted(known_fallback), fallback_strategy
             )
         )
-    max_pairs = int(raw.get("max_pairs", 5000))
+    max_pairs = (
+        _parse_int(raw["max_pairs"], "fault_sweep.multi_fault.max_pairs")
+        if "max_pairs" in raw
+        else 5000
+    )
     if max_pairs < 1:
         raise ProfileError(
             "fault_sweep.multi_fault.max_pairs: expected positive integer"
         )
-    seed_raw = raw.get("seed")
-    seed = int(seed_raw) if seed_raw is not None else None
+    seed = (
+        _parse_seed(raw["seed"], "fault_sweep.multi_fault.seed")
+        if "seed" in raw
+        else None
+    )
     sequences_raw = raw.get("sequences")
     sequences = None
     if sequences_raw is not None:
@@ -10716,13 +11204,27 @@ def _parse_read_fault_config(raw: Optional[Dict[str, Any]]) -> Optional[ReadFaul
         start = _parse_int(_require(region, "start", ctx), "{}.start".format(ctx))
         end = _parse_int(_require(region, "end", ctx), "{}.end".format(ctx))
         target_regions.append((start, end))
-    bit_flip_count = int(raw.get("bit_flip_count", 1))
+    bit_flip_count = (
+        _parse_int(raw["bit_flip_count"], "fault_sweep.read_fault_config.bit_flip_count")
+        if "bit_flip_count" in raw
+        else 1
+    )
     if bit_flip_count < 1:
         raise ProfileError(
-            "read_fault_config.bit_flip_count: expected integer >= 1"
+            "fault_sweep.read_fault_config.bit_flip_count: expected integer >= 1"
         )
-    fault_probability = float(raw.get("fault_probability", 1.0))
-    seed = int(raw.get("seed", 0))
+    fault_probability = (
+        _parse_probability(
+            raw["fault_probability"], "fault_sweep.read_fault_config.fault_probability"
+        )
+        if "fault_probability" in raw
+        else 1.0
+    )
+    seed = (
+        _parse_seed(raw["seed"], "fault_sweep.read_fault_config.seed")
+        if "seed" in raw
+        else 0
+    )
     return ReadFaultConfig(
         target_regions=target_regions,
         bit_flip_count=bit_flip_count,
@@ -11109,7 +11611,11 @@ def _parse_timed_bit_corruption_config(
             raise ProfileError("{}.trigger.address is required".format(context))
         if "corrupt_address" not in entry:
             raise ProfileError("{}.corrupt_address is required".format(context))
-        bit_flips = int(entry.get("bit_flips", 1))
+        bit_flips = (
+            _parse_int(entry["bit_flips"], "{}.bit_flips".format(context))
+            if "bit_flips" in entry
+            else 1
+        )
         if bit_flips < 1:
             raise ProfileError("{}.bit_flips must be >= 1".format(context))
         pairs.append({
@@ -11139,10 +11645,14 @@ def _parse_instruction_skip_config(
         return None
     if not isinstance(raw, dict):
         raise ProfileError("instruction_skip_config: expected mapping")
-    skip_count = int(raw.get("skip_count", 1))
+    skip_count = (
+        _parse_int(raw["skip_count"], "fault_sweep.instruction_skip_config.skip_count")
+        if "skip_count" in raw
+        else 1
+    )
     if skip_count < 1:
         raise ProfileError(
-            "instruction_skip_config.skip_count: expected integer >= 1"
+            "fault_sweep.instruction_skip_config.skip_count: expected integer >= 1"
         )
     target_addresses_raw = raw.get("target_addresses", [])
     if not isinstance(target_addresses_raw, list):
@@ -11341,17 +11851,36 @@ def _parse_i2c_fault_config(raw):
         return None
     if not isinstance(raw, dict):
         raise ProfileError("fault_sweep.i2c_fault_config: expected mapping")
-    peripheral_name = str(raw.get("peripheral_name", "i2cProxy")).strip()
-    if not peripheral_name:
-        raise ProfileError("fault_sweep.i2c_fault_config.peripheral_name: must be non-empty")
-    target_address = int(raw.get("target_address", 0))
+    peripheral_name = (
+        _parse_non_empty_str(
+            raw["peripheral_name"], "fault_sweep.i2c_fault_config.peripheral_name"
+        )
+        if "peripheral_name" in raw
+        else "i2cProxy"
+    )
+    target_address = (
+        _parse_int(raw["target_address"], "fault_sweep.i2c_fault_config.target_address")
+        if "target_address" in raw
+        else 0
+    )
     fault_types_raw = raw.get("fault_types", ["i2c_nack"])
     if not isinstance(fault_types_raw, list):
         fault_types_raw = [str(fault_types_raw)]
     else:
         fault_types_raw = [str(ft) for ft in fault_types_raw]
-    fault_at = int(raw.get("fault_at_transaction", 0))
-    seed = int(raw.get("fault_seed", 0))
+    fault_at = (
+        _parse_int(
+            raw["fault_at_transaction"],
+            "fault_sweep.i2c_fault_config.fault_at_transaction",
+        )
+        if "fault_at_transaction" in raw
+        else 0
+    )
+    seed = (
+        _parse_seed(raw["fault_seed"], "fault_sweep.i2c_fault_config.fault_seed")
+        if "fault_seed" in raw
+        else 0
+    )
     return I2CFaultConfig(
         peripheral_name=peripheral_name,
         target_address=target_address,
@@ -11698,7 +12227,10 @@ def _parse_nvs_corruption(raw: Optional[Dict[str, Any]]) -> NvsCorruptionConfig:
             raise ProfileError(
                 "nvs_corruption.bit_flip_counts: expected list of integers"
             )
-        bit_flip_counts = [int(x) for x in bit_flip_counts]
+        bit_flip_counts = [
+            _parse_int(x, "fault_sweep.nvs_corruption.bit_flip_counts[{}]".format(idx))
+            for idx, x in enumerate(bit_flip_counts)
+        ]
         for c in bit_flip_counts:
             if c < 1:
                 raise ProfileError(
@@ -11710,12 +12242,17 @@ def _parse_nvs_corruption(raw: Optional[Dict[str, Any]]) -> NvsCorruptionConfig:
             raise ProfileError(
                 "nvs_corruption.erase_fractions: expected list of floats"
             )
-        erase_fractions = [float(x) for x in erase_fractions]
-        for f in erase_fractions:
+        parsed_fractions = []
+        for idx, x in enumerate(erase_fractions):
+            f = _parse_positive_float(
+                x, "fault_sweep.nvs_corruption.erase_fractions[{}]".format(idx)
+            )
             if not (0.0 < f <= 1.0):
                 raise ProfileError(
                     "nvs_corruption.erase_fractions: values must be in (0.0, 1.0]"
                 )
+            parsed_fractions.append(f)
+        erase_fractions = parsed_fractions
     truncate_offsets = raw.get("truncate_offsets")
     if truncate_offsets is not None:
         if not isinstance(truncate_offsets, list):
@@ -11723,7 +12260,10 @@ def _parse_nvs_corruption(raw: Optional[Dict[str, Any]]) -> NvsCorruptionConfig:
                 "nvs_corruption.truncate_offsets: expected list of integers or null"
             )
         truncate_offsets = [
-            int(x) if x is not None else None for x in truncate_offsets
+            _parse_int(x, "fault_sweep.nvs_corruption.truncate_offsets[{}]".format(idx))
+            if x is not None
+            else None
+            for idx, x in enumerate(truncate_offsets)
         ]
         for offset in truncate_offsets:
             if offset is not None and offset < 0:
@@ -11731,7 +12271,11 @@ def _parse_nvs_corruption(raw: Optional[Dict[str, Any]]) -> NvsCorruptionConfig:
                     "nvs_corruption.truncate_offsets: values must be "
                     "non-negative integers or null"
                 )
-    seed = int(raw.get("seed", 0))
+    seed = (
+        _parse_seed(raw["seed"], "fault_sweep.nvs_corruption.seed")
+        if "seed" in raw
+        else 0
+    )
     return NvsCorruptionConfig(
         enabled=enabled,
         modes=modes,
@@ -11750,10 +12294,11 @@ def _parse_security_policy(raw: Optional[Dict[str, Any]]) -> SecurityPolicyConfi
     anti_rollback = _parse_bool(
         raw.get("anti_rollback", False), "security_policy.anti_rollback"
     )
-    minimum_version_raw = raw.get("minimum_version")
     minimum_version: Optional[int] = None
-    if minimum_version_raw is not None:
-        minimum_version = int(minimum_version_raw)
+    if "minimum_version" in raw:
+        minimum_version = _parse_int(
+            raw["minimum_version"], "security_policy.minimum_version"
+        )
         if minimum_version < 0:
             raise ProfileError(
                 "security_policy.minimum_version: expected non-negative integer, got {}".format(
@@ -11825,7 +12370,14 @@ def _parse_fault_distribution(raw: Optional[Dict[str, Any]]) -> Optional[FaultDi
         return None
     if not isinstance(raw, dict):
         raise ProfileError("fault_sweep.fault_distribution: expected mapping")
-    mode = str(raw.get("mode", "uniform")).strip().lower()
+    raw_mode = raw["mode"] if "mode" in raw else "uniform"
+    if not isinstance(raw_mode, str):
+        raise ProfileError(
+            "fault_sweep.fault_distribution.mode: must be 'uniform' or 'clustered', got {!r}".format(
+                raw_mode
+            )
+        )
+    mode = raw_mode.strip().lower()
     if mode not in ("uniform", "clustered"):
         raise ProfileError(
             "fault_sweep.fault_distribution.mode: must be 'uniform' or 'clustered', got {!r}".format(
@@ -11834,39 +12386,65 @@ def _parse_fault_distribution(raw: Optional[Dict[str, Any]]) -> Optional[FaultDi
         )
     cluster_start = 0
     cluster_end = 0
-    if mode == "clustered":
-        cluster_sectors = raw.get("cluster_sectors")
-        if cluster_sectors is not None:
-            if not isinstance(cluster_sectors, list) or len(cluster_sectors) != 2:
-                raise ProfileError(
-                    "fault_sweep.fault_distribution.cluster_sectors: expected [start, end] pair"
-                )
-            cluster_start = _parse_int(cluster_sectors[0], "fault_distribution.cluster_sectors[0]")
-            cluster_end = _parse_int(cluster_sectors[1], "fault_distribution.cluster_sectors[1]")
-        else:
-            cluster_start = _parse_int(
-                raw.get("cluster_start", 0), "fault_distribution.cluster_start"
-            )
-            cluster_end = _parse_int(
-                raw.get("cluster_end", 0), "fault_distribution.cluster_end"
-            )
-        if cluster_end <= cluster_start:
+    if "cluster_sectors" in raw:
+        cluster_sectors = raw["cluster_sectors"]
+        if not isinstance(cluster_sectors, list) or len(cluster_sectors) != 2:
             raise ProfileError(
-                "fault_sweep.fault_distribution: cluster_end (0x{:X}) must be > cluster_start (0x{:X})".format(
-                    cluster_end, cluster_start
-                )
+                "fault_sweep.fault_distribution.cluster_sectors: expected [start, end] pair"
             )
-    flip_in = float(raw.get("flip_probability_in_cluster", 0.1))
-    flip_out = float(raw.get("flip_probability_outside", 0.001))
-    seed = int(raw.get("seed", 0))
-    return FaultDistributionConfig(
-        mode=mode,
-        cluster_start=cluster_start,
-        cluster_end=cluster_end,
-        flip_probability_in_cluster=flip_in,
-        flip_probability_outside=flip_out,
-        seed=seed,
+        cluster_start = _parse_int(
+            cluster_sectors[0], "fault_sweep.fault_distribution.cluster_sectors[0]"
+        )
+        cluster_end = _parse_int(
+            cluster_sectors[1], "fault_sweep.fault_distribution.cluster_sectors[1]"
+        )
+    elif mode == "clustered" or "cluster_start" in raw or "cluster_end" in raw:
+        cluster_start = _parse_int(
+            raw["cluster_start"] if "cluster_start" in raw else 0,
+            "fault_sweep.fault_distribution.cluster_start",
+        )
+        cluster_end = _parse_int(
+            raw["cluster_end"] if "cluster_end" in raw else 0,
+            "fault_sweep.fault_distribution.cluster_end",
+        )
+    if mode == "clustered" and cluster_end <= cluster_start:
+        raise ProfileError(
+            "fault_sweep.fault_distribution: cluster_end (0x{:X}) must be > cluster_start (0x{:X})".format(
+                cluster_end, cluster_start
+            )
+        )
+    flip_in = (
+        _parse_probability(
+            raw["flip_probability_in_cluster"],
+            "fault_sweep.fault_distribution.flip_probability_in_cluster",
+        )
+        if "flip_probability_in_cluster" in raw
+        else 0.1
     )
+    flip_out = (
+        _parse_probability(
+            raw["flip_probability_outside"],
+            "fault_sweep.fault_distribution.flip_probability_outside",
+        )
+        if "flip_probability_outside" in raw
+        else 0.001
+    )
+    seed = (
+        _parse_seed(raw["seed"], "fault_sweep.fault_distribution.seed")
+        if "seed" in raw
+        else 0
+    )
+    try:
+        return FaultDistributionConfig(
+            mode=mode,
+            cluster_start=cluster_start,
+            cluster_end=cluster_end,
+            flip_probability_in_cluster=flip_in,
+            flip_probability_outside=flip_out,
+            seed=seed,
+        )
+    except ValueError as exc:
+        raise ProfileError("fault_sweep.fault_distribution: {}".format(exc)) from exc
 
 
 def _normalize_state_fuzzer_metadata_model(raw: Any) -> Any:
@@ -12013,7 +12591,9 @@ def _parse_state_fuzzer(raw: Optional[Dict[str, Any]]) -> StateFuzzerConfig:
         enabled=_parse_bool(raw.get("enabled", False), "state_fuzzer.enabled"),
         metadata_model=_normalize_state_fuzzer_metadata_model(raw.get("metadata_model")),
         iterations=iterations,
-        seed=_parse_int(raw.get("seed", 0), "state_fuzzer.seed"),
+        seed=_parse_seed(
+            raw["seed"] if "seed" in raw else 0, "state_fuzzer.seed"
+        ),
     )
 
 
@@ -16716,14 +17296,6 @@ def _validate_strict_profile_data(
         fault_sweep = data.get("fault_sweep")
         if enforce_strict_rules:
             if (
-                "max_heuristic_points" in fault_sweep
-                and str(fault_sweep.get("sweep_strategy", "heuristic")) != "heuristic"
-            ):
-                raise ProfileError(
-                    "fault_sweep.max_heuristic_points is only valid when "
-                    "fault_sweep.sweep_strategy is 'heuristic'"
-                )
-            if (
                 "max_distinct_states" in fault_sweep
                 and str(fault_sweep.get("sweep_strategy", "heuristic")) != "distinct_states"
             ):
@@ -17546,8 +18118,13 @@ def _load_profile(
 
     # Required fields.
     name = _parse_profile_identifier(_require(data, "name"), "name")
-    description = str(data.get("description", ""))
-    platform = str(_require(data, "platform"))
+    if "description" in data:
+        description = _parse_non_empty_str(data["description"], "description")
+    else:
+        description = ""
+    if "skip_self_test" in data:
+        _parse_bool(data["skip_self_test"], "skip_self_test")
+    platform = _parse_non_empty_str(_require(data, "platform"), "platform")
 
     known_findings = _parse_known_findings(data.get("known_findings"))
     key_position_classes = _known_finding_key_position_classes(known_findings)
@@ -17719,14 +18296,23 @@ def _load_profile(
         machine_properties = _parse_machine_properties(
             data.get("peripheral_properties"), "peripheral_properties"
         )
-    flash_backend_raw = data.get("flash_backend")
-    flash_backend: Optional[str] = str(flash_backend_raw) if flash_backend_raw is not None else None
+    flash_backend: Optional[str] = (
+        _parse_non_empty_str(data["flash_backend"], "flash_backend")
+        if "flash_backend" in data
+        else None
+    )
 
-    nvm_controller_raw = data.get("nvm_controller")
-    nvm_controller: Optional[str] = str(nvm_controller_raw) if nvm_controller_raw is not None else None
+    nvm_controller: Optional[str] = (
+        _parse_non_empty_str(data["nvm_controller"], "nvm_controller")
+        if "nvm_controller" in data
+        else None
+    )
 
-    otp_peripheral_raw = data.get("otp_peripheral")
-    otp_peripheral: Optional[str] = str(otp_peripheral_raw) if otp_peripheral_raw is not None else None
+    otp_peripheral: Optional[str] = (
+        _parse_non_empty_str(data["otp_peripheral"], "otp_peripheral")
+        if "otp_peripheral" in data
+        else None
+    )
 
     extra_peripherals_raw = data.get("extra_peripherals")
     extra_peripherals: Optional[List[str]] = None
@@ -17741,12 +18327,11 @@ def _load_profile(
         )
     state_probe = _parse_state_probe(data.get("state_probe"))
 
-    symbols_elf_raw = data.get("symbols_elf")
     symbols_elf: Optional[str] = (
-        str(symbols_elf_raw).strip() if symbols_elf_raw is not None else None
+        _parse_non_empty_str(data["symbols_elf"], "symbols_elf")
+        if "symbols_elf" in data
+        else None
     )
-    if symbols_elf_raw is not None and not symbols_elf:
-        raise ProfileError("symbols_elf: expected a non-empty path")
     symbol_source = symbols_elf or bootloader_elf
 
     success_criteria = _parse_success_criteria(data.get("success_criteria"))
@@ -17877,6 +18462,33 @@ def _load_profile(
         fault_sweep=fault_sweep,
         profile_path=path,
     )
+    if success_criteria.expected_image is not None:
+        all_known_images: Dict[str, str] = dict(images)
+        for phase in update_sequence:
+            all_known_images.update(phase.images)
+            all_known_images.update(phase.start_images)
+        if success_criteria.expected_image not in all_known_images:
+            raise ProfileError(
+                "success_criteria.expected_image={!r} is not present in the effective images mapping".format(
+                    success_criteria.expected_image
+                )
+            )
+    if fault_sweep.partial_staging is not None:
+        from partial_staging import parse_partial_staging_config
+
+        ps_images: Dict[str, str] = dict(images)
+        for phase in update_sequence:
+            ps_images.update(phase.images)
+            ps_images.update(phase.start_images)
+        try:
+            parse_partial_staging_config(
+                fault_sweep.partial_staging,
+                ps_images,
+                memory.slots,
+                sector_size=memory.page_size,
+            )
+        except (ValueError, TypeError) as exc:
+            raise ProfileError("fault_sweep.{}".format(exc)) from exc
     resolve_image_check_symbols(
         success_criteria,
         images,
@@ -17957,11 +18569,17 @@ def _load_profile(
     except AuthorizationReviewError as exc:
         raise ProfileError(str(exc)) from exc
 
-    firmware_elf_raw = data.get("firmware_elf")
-    firmware_elf: Optional[str] = str(firmware_elf_raw).strip() if firmware_elf_raw is not None else None
+    firmware_elf: Optional[str] = (
+        _parse_non_empty_str(data["firmware_elf"], "firmware_elf")
+        if "firmware_elf" in data
+        else None
+    )
 
-    fuzz_corpus_raw = data.get("fuzz_corpus")
-    fuzz_corpus: Optional[str] = str(fuzz_corpus_raw) if fuzz_corpus_raw is not None else None
+    fuzz_corpus: Optional[str] = (
+        _parse_non_empty_str(data["fuzz_corpus"], "fuzz_corpus")
+        if "fuzz_corpus" in data
+        else None
+    )
     expect = _parse_expect(data.get("expect"))
     semantic_assertions = _parse_semantic_assertions(data.get("semantic_assertions"))
     invariants = _parse_invariants(data.get("invariants"))
@@ -18234,6 +18852,7 @@ def _load_profile(
         nvm_controller,
         otp_peripheral,
         repl_checked=repl_checked,
+        strict=bool(strict or strict_value),
     )
 
     # image_hash is only evaluated when the bootloader executes.  State mode

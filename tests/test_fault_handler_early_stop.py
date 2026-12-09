@@ -82,8 +82,7 @@ def test_profile_loader_emits_fault_handler_early_stop_and_skip_followup_vars(tm
         """
 schema_version: 1
 name: early_stop_test
-platform:
-  repl: plat.repl
+platform: plat.repl
 bootloader:
   elf: boot.elf
   entry: 0x00000000

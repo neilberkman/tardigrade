@@ -206,8 +206,7 @@ def test_profile_loader_parses_stimulus_early_stop(tmp_path: Path):
             """
             schema_version: 1
             name: stim_early_stop_test
-            platform:
-              repl: chip.repl
+            platform: chip.repl
             bootloader:
               elf: boot.elf
               entry: 0x00000000

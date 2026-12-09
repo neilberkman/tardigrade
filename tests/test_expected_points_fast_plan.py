@@ -44,6 +44,7 @@ def _write_profile_and_traces(
                 f"name: fast_plan_{sweep_strategy}",
                 "description: Item 207 fast unbounded point-id derivation test",
                 "platform: platforms/cortex_m4_flash_fast.repl",
+                "flash_backend: faultFlash",
                 "bootloader:",
                 "  elf: examples/vulnerable_ota/firmware.elf",
                 "  entry: 0x10000000",

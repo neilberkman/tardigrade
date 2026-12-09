@@ -509,7 +509,7 @@ def _write_test_profile(
     raw_profile: dict = {
         "schema_version": 1,
         "name": "test_approved_image_running",
-        "platform": {"repl": str(repl)},
+        "platform": str(repl),
         "bootloader": {"elf": str(boot_elf), "entry": 0x00000000},
         "images": {"exec": str(exec_path), "staging": str(staging_path)},
         "memory": {

@@ -923,7 +923,7 @@ The option does not change the extent of an MCUboot image. It also applies to th
 
 The loader refuses a profile, when it prepares a run or an `export-repro` bundle, if the hash would leave out part of a configured raw image:
 
-- an image file longer than the slot its digest is compared in (`image_hash_slot`, default `exec`, and the `approved_image_running` slot);
+- an image file longer than the slot its digest is compared in (`image_hash_slot`, default `exec`, or every declared slot when `image_hash_slot: any`, plus the `approved_image_running` slot);
 - an image with content beyond a stated byte count;
 - a stated byte count larger than that slot.
 
@@ -1220,7 +1220,12 @@ pre-Renode input, `.repl`, slot, and mode checks without launching Renode or
 writing any files. Use `audit_bootloader.py --strict-profile` or set
 `strict_validation: true` in the YAML for CI-facing profiles. In addition to
 rejecting unknown fields, strict validation requires at least one observable
-success criterion and requires platform, firmware, image, setup, probe,
+success criterion, refuses conditional `fault_sweep` configuration blocks
+(`read_fault_config`, `instruction_skip_config`, `i2c_fault_config`,
+`rc_injection_config`, `timed_bit_corruption_config`, `nvs_corruption`,
+`fault_distribution`) and `max_heuristic_points` when their enabling fault
+type or `sweep_strategy` is not configured (default loading warns on these
+inert settings), and requires platform, firmware, image, setup, probe,
 provider, hook, component, and phase asset paths to be relative and remain
 beneath the selected repository root.
 
@@ -1956,13 +1961,13 @@ Backends that take a per-cut MRAM mode are the ones that honor `mram_torn_word`,
 ```yaml
 fault_sweep:
   fault_types: [power_loss]
-  include_erase_fault_points: true # default: false
+  include_erase_fault_points: true # default: true when fault_types includes interrupted_erase or multi_sector_atomicity; otherwise false
   require_planned_points_per_kind: false # default: false; set true to fail when a requested kind plans 0 points
   points: ["w[0]", "e[0]"] # optional explicit single-cut list (index and kind)
   torn_word: partial_bits # optional; omitted profiles retain their existing result
 ```
 
-By default (`include_erase_fault_points: false`), a `power_loss` sweep cuts power only during program/write operations, keeping existing profiles' fault indices and results unchanged.
+When `include_erase_fault_points` is omitted, it defaults to `true` if `fault_types` includes `interrupted_erase` or `multi_sector_atomicity` (or if erase-first `phase2_fault.chains`/`pairs` or erase `points` are configured) and `false` otherwise, so a `power_loss`-only sweep cuts power only during program/write operations. Explicitly setting `include_erase_fault_points: false` while declaring erase-first `phase2_fault.chains`/`pairs`, `first_fault_types: [interrupted_erase]`, or erase entries in `fault_sweep.points` is rejected with `ProfileError`.
 
 When `include_erase_fault_points: true` is set:
 
@@ -2929,11 +2934,16 @@ fault_sweep:
 Gotcha: `phase2_fault` does not sweep the full Cartesian product of every
 single-fault point against every recovery write. It uses representative phase-1
 points (first/middle/last from each enabled first-cut operation domain) and then
-sweeps recovery indices across `max_points`. `first_fault_types` defaults to
-`[power_loss]`, so profiles that omit it retain the existing write-first plan.
-Add `interrupted_erase` and set `include_erase_fault_points: true` to include
-first/middle/last calibration erases as first cuts. This keeps the execute-mode
-search bounded while still exercising the second-stage recovery machinery.
+sweeps recovery indices across `max_points`. When `phase2_fault.enabled: true`
+and `first_fault_types` is omitted, the loader derives it from
+`fault_sweep.fault_types` filtered to `power_loss` and `interrupted_erase`
+(falling back to `[power_loss]` when neither is present). Likewise, omitting
+`phase2_fault.fault_types` derives recovery-phase fault types from
+`fault_sweep.fault_types` (restricted to `power_loss`/`interrupted_erase` when
+`state_search` is enabled). Add `interrupted_erase` and keep
+`include_erase_fault_points` enabled to include first/middle/last calibration
+erases as first cuts. This keeps the execute-mode search bounded while still
+exercising the second-stage recovery machinery.
 
 For a calibrated boundary that needs exact phase-1 and recovery operation
 indices, provide `pairs`. Each entry is `[first_operation_index,
@@ -2957,8 +2967,12 @@ fault_sweep:
 
 `pairs` requires `phase2_fault.enabled: true`; a profile that supplies pairs
 while disabling phase-two fault injection is rejected at load time. An
-erase-first profile also requires `include_erase_fault_points: true`; omission
-is rejected by the profile loader.
+erase-first profile (`first_fault_types` containing `interrupted_erase`, or
+erase-first typed pairs/chains) also requires `include_erase_fault_points` to
+resolve to `true` (whether explicitly set or derived from `fault_types`);
+explicitly setting `include_erase_fault_points: false` or requesting
+`first_fault_types: [interrupted_erase]` when `include_erase_fault_points`
+resolves to `false` is rejected by the profile loader.
 
 Explicit pairs replace the representative grid and are unchanged by
 `--quick`, `max_points`, and the main sweep's range options. The configured
