@@ -4,7 +4,7 @@ Tools that sit beside the fault-injection engine: bridges from fuzzers and forma
 
 ## Fuzzer bridge
 
-[`scripts/fuzz_crash_to_profile.py`](../scripts/fuzz_crash_to_profile.py) converts libFuzzer/AFL/honggfuzz crash artifacts into tardigrade regression profiles. When a fuzzer finds a crash that corrupts an OTA header or metadata region, the bridge tests whether the corruption actually bricks the device or whether the bootloader recovers. Pipeline: `fuzzer finds crash` → `fuzz_crash_to_profile.py` → `tardigrade sweep from corrupted state`. Supports batch mode, staging-image injection, and auto-detection of fuzzer types.
+[`scripts/fuzz_crash_to_profile.py`](../scripts/fuzz_crash_to_profile.py) converts libFuzzer/AFL/honggfuzz crash artifacts into tardigrade regression profiles. When a fuzzer finds a crash that corrupts an OTA header or metadata region, the bridge tests whether the corruption actually bricks the device or whether the bootloader recovers. Pipeline: `fuzzer finds crash` → `fuzz_crash_to_profile.py` → `tardigrade audit` from corrupted state. Supports batch mode, staging-image injection, and auto-detection of fuzzer types.
 
 ## Formal verification bridge (CBMC)
 

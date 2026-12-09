@@ -164,7 +164,7 @@ python3 scripts/audit_bootloader.py \
   --output /tmp/bounded_sweep.json
 ```
 
-This tests 20 power-loss points (about 1–2 minutes on 2 workers). Execute-mode profiles that record a write trace (such as `profiles/demo_mcuboot_offset_upgrade.yaml`) apply the heuristic sweep automatically when you drop `--quick`. Add `--workers N` to parallelize across N Renode instances.
+This tests 19 power-loss points (`fault_at` 1 through 19, since `--fault-end` is exclusive) plus the clean control (typically under a minute on 2 workers). Execute-mode profiles that record a write trace (such as `profiles/demo_mcuboot_offset_upgrade.yaml`) apply the heuristic sweep automatically when you drop `--quick`. Add `--workers N` to parallelize across N Renode instances.
 
 ## Understanding results
 

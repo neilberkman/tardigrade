@@ -23,6 +23,17 @@ renode-test when one is available, then falls back to Docker.
   --workers N           Use N Renode workers (default: 1; maximum: 2)
   --timeout SECONDS     Per-profile timeout (default: 600)
   -h, --help            Show this help
+
+Environment variables:
+  RENODE_TEST                       Default local renode-test path
+  TARDIGRADE_RUNNER_IMAGE           Runner base image tag for --docker (default: tardigrade-runner:1.17.1)
+  TARDIGRADE_DEMO_IMAGE             Demo image tag for --docker (default: tardigrade-demo)
+  TARDIGRADE_DEMO_CONTAINER_PREFIX  Docker container name prefix (default: tardigrade-demo)
+
+Exit statuses:
+  0      Both demo profiles matched their expected verdicts.
+  1      Demo smoke check failed.
+  2      Usage error, setup error, or renode-test/Docker unavailable.
 EOF
 }
 

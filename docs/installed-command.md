@@ -1,8 +1,10 @@
 # Install and check Tardigrade
 
 Python 3.10 or later can install the command from a local checkout or a Git URL
-(on Debian/Ubuntu, install `python3-venv` first). Activate a virtual
-environment and choose one installation command.
+(on Debian/Ubuntu, install `python3-venv` first). For the generated complete list
+of all 12 subcommands, options, forwarded audit flags, environment variables, and
+exit statuses, see the [command-line reference](cli-reference.md). Activate a
+virtual environment and choose one installation command.
 
 ```sh
 python3 -m venv .venv

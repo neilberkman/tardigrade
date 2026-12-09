@@ -358,10 +358,14 @@ def _resolve_renode_test(value: str) -> str:
 
 
 def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
+    from cli_option_specs import format_command_epilog
+
     parser = argparse.ArgumentParser(
         prog=prog,
         description="Run the broken-versus-recovering power-loss demo.",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("demo"),
     )
     parser.add_argument(
         "--renode-test",
