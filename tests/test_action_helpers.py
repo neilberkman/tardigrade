@@ -931,24 +931,36 @@ class TestActionSourceBoundaries(unittest.TestCase):
         workflows = ROOT / ".github" / "workflows"
         for path in workflows.glob("*.yml"):
             source = path.read_text(encoding="utf-8")
-            if "renode-1.17.1.linux.tar.gz" not in source:
-                continue
-            with self.subTest(workflow=path.name):
-                self.assertIn(
-                    "d47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe",
-                    source,
-                )
-                self.assertIn("action_helpers.py download-renode", source)
-                self.assertIn("requirements-renode-constraints.txt", source)
+            if "renode-1.17.1.linux.tar.gz" in source:
+                with self.subTest(workflow=path.name, archive="linux"):
+                    self.assertIn(
+                        "d47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe",
+                        source,
+                    )
+                    self.assertIn("action_helpers.py download-renode", source)
+                    self.assertIn("requirements-renode-constraints.txt", source)
+            if "renode-1.17.1.linux-portable.tar.gz" in source:
+                with self.subTest(workflow=path.name, archive="linux-portable"):
+                    self.assertIn(
+                        "ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c",
+                        source,
+                    )
+                    self.assertIn("action_helpers.py download-renode", source)
+
+        ci_source = (workflows / "ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("actions/setup-dotnet", ci_source)
+        self.assertNotIn("renode-1.17.1.linux.tar.gz", ci_source)
 
         shared_setup = (
             ROOT / ".github" / "actions" / "setup-oss-validation" / "action.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn("renode-1.17.1.linux.tar.gz", shared_setup)
+        self.assertIn("renode-1.17.1.linux-portable.tar.gz", shared_setup)
         self.assertIn(
-            "d47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe",
+            "ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c",
             shared_setup,
         )
+        self.assertNotIn("actions/setup-dotnet", shared_setup)
+        self.assertIn("renode-portable-${{ runner.os }}-", shared_setup)
         self.assertIn("action_helpers.py download-renode", shared_setup)
         self.assertIn("requirements-renode-constraints.txt", shared_setup)
 
