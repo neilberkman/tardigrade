@@ -935,6 +935,7 @@ def build_audit_report_schema() -> Dict[str, Any]:
                     "verdict_status": _enum_prop(report_enums.VERDICT_STATUSES, "Structured verdict status (pass, fail, or error).", stability="stable"),
                     "has_warnings": _prop("boolean", "True when timeouts, read-fault warnings, or verdict warnings occurred.", stability="stable"),
                     "unclassified_findings": _nonneg_int("Total findings not matched by configured known_findings.", stability="stable"),
+                    "unknown_profile_keys": _str_list("Unknown profile keys accepted via --allow-unknown-keys.", stability="diagnostic"),
                     "runtime_sweep": {"$ref": "#/definitions/runtime_sweep_summary"},
                     "multi_fault_runtime_sweep": {"$ref": "#/definitions/runtime_sweep_summary"},
                     "terminal_error_campaign": _prop("object", "Summary for terminal-error-path campaign.", stability="diagnostic", additionalProperties=True),

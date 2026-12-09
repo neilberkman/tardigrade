@@ -1212,7 +1212,9 @@ key when a field is misspelled (for example,
 `profile: unknown field(s): sucess_criteria; did you mean 'success_criteria'?`).
 Pass `--allow-unknown-keys` to `audit_bootloader.py` / `tardigrade audit` to
 allow unknown fields during local migration (ignored when `--strict-profile` or
-`strict_validation: true` is active).
+`strict_validation: true` is active); each unknown key emits a
+`PROFILE WARNING:` line with the same close-match suggestion and is recorded in
+`summary.unknown_profile_keys`.
 
 Before starting Renode, `audit_bootloader.py` also validates that declared
 input files (`platform`, `bootloader.elf`, `images.*`, `setup_script`, etc.)

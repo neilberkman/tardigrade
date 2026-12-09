@@ -1075,8 +1075,11 @@ def _load_profile_and_elf(
     component: str | None,
     repo_root: Path,
 ) -> tuple[ProfileConfig, Path]:
+    from profile_loader import format_profile_warnings_as_lines
+
     try:
-        profile = load_profile(profile_path, repo_root=repo_root)
+        with format_profile_warnings_as_lines():
+            profile = load_profile(profile_path, repo_root=repo_root)
     except Exception as exc:
         raise DebugError(f"failed to load profile {profile_path}: {exc}") from exc
 

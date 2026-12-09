@@ -346,7 +346,7 @@ def test_unknown_success_criteria_slot_name_refused_at_load_and_before_renode(
         ("platforms/cortex_m4_flash_fast.repl", "faultFlash", "otp_blow_nop", "OTPMemory"),
         ("platforms/cortex_m4_flash_fast.repl", "faultFlash", "i2c_nack", "I2CFaultProxy"),
         ("platforms/cortex_m4_flash_fast.repl", "faultFlash", "command_drop", "GenericNvmController"),
-        ("platforms/cortex_m0_mram_tracked.repl", "mramTracker", "interrupted_erase", "erase-capable"),
+        ("platforms/cortex_m0_mram.repl", "mram", "interrupted_erase", "erase-capable"),
     ],
 )
 def test_unsupported_only_fault_type_refused_at_load(
@@ -358,7 +358,7 @@ def test_unsupported_only_fault_type_refused_at_load(
 ) -> None:
     exec_slot = "{ base: 0x0000C000, size: 0x1000 }"
     staging_slot = "{ base: 0x0000D000, size: 0x1000 }"
-    if "mram_tracked" in platform:
+    if "mram" in platform:
         exec_slot = "{ base: 0x10100000, size: 0x1000 }"
         staging_slot = "{ base: 0x10101000, size: 0x1000 }"
     path = _write_minimal_working_profile(

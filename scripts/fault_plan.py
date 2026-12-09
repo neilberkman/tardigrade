@@ -905,13 +905,27 @@ def build_fault_plan(
     program_trace_file = getattr(calibration, "program_trace_file", None)
     tracking_base_file = getattr(calibration, "tracking_base_file", None)
 
-    fault_types = list(getattr(profile.fault_sweep, "fault_types", []) or [])
+    dropped_main_types = {
+        str(item.get("fault_type", "")).strip().lower()
+        for item in (getattr(profile, "dropped_fault_types", None) or ())
+        if isinstance(item, dict) and item.get("field") == "fault_sweep.fault_types"
+    }
+    fault_types = [
+        ft
+        for ft in (getattr(profile.fault_sweep, "fault_types", []) or [])
+        if str(ft).strip().lower() not in dropped_main_types
+    ]
     include_power_loss = "power_loss" in fault_types
     include_swap_progress = "swap_progress" in fault_types
     include_security_state_erase = "security_state_erase" in fault_types
     include_erase_fault_points = bool(
         getattr(profile.fault_sweep, "include_erase_fault_points", False)
     )
+    if (
+        "interrupted_erase" in dropped_main_types
+        and not bool(getattr(profile.fault_sweep, "include_erase_fault_points_explicit", False))
+    ):
+        include_erase_fault_points = False
     include_erases = (
         "interrupted_erase" in fault_types
         or "multi_sector_atomicity" in fault_types

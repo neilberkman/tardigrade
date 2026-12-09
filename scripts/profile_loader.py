@@ -28,6 +28,7 @@ import re
 import struct
 import sys
 import tempfile
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -922,6 +923,100 @@ def _resolve_base_profile(
 
 class ProfileError(Exception):
     """Raised when a profile is invalid or unsupported."""
+
+
+class ProfileWarning(UserWarning):
+    """Warning emitted while loading a profile (formatted as PROFILE WARNING: on CLI)."""
+
+
+_UNKNOWN_KEYS_COLLECTOR: Optional[List[str]] = None
+
+
+@contextmanager
+def format_profile_warnings_as_lines(
+    stream: Optional[Any] = None,
+    *,
+    suppress: bool = False,
+):
+    """Intercept ProfileWarning during profile load and print one-line PROFILE WARNING: messages."""
+    import warnings as _warnings
+
+    target_stream = sys.stderr if stream is None else stream
+    seen: set[str] = set()
+    with _warnings.catch_warnings(record=True) as caught:
+        _warnings.simplefilter("always", ProfileWarning)
+        try:
+            yield
+        finally:
+            for record in caught:
+                if issubclass(record.category, ProfileWarning):
+                    if not suppress:
+                        msg = str(record.message).strip()
+                        if msg and msg not in seen:
+                            seen.add(msg)
+                            print("PROFILE WARNING: {}".format(msg), file=target_stream)
+                else:
+                    _warnings.showwarning(
+                        record.message,
+                        record.category,
+                        record.filename,
+                        record.lineno,
+                        file=target_stream,
+                        line=record.line,
+                    )
+
+
+def _warn_known_findings_memory_check_migration(
+    known_findings: Sequence[Mapping[str, Any]],
+    success_criteria: Optional["SuccessCriteriaConfig"],
+) -> None:
+    """Warn when known_findings lists a configured memory_check under failed_checks matchers."""
+    if not known_findings or success_criteria is None:
+        return
+    memory_checks = getattr(success_criteria, "memory_checks", ()) or ()
+    configured_names: set[str] = set()
+    for idx, check in enumerate(memory_checks):
+        for attr in ("name", "symbol"):
+            val = str(getattr(check, attr, "") or "").strip()
+            if val:
+                configured_names.add(val)
+        configured_names.add("memory_check[{}]".format(idx))
+        configured_names.add("memory_checks[{}]".format(idx))
+        addr = getattr(check, "address", None)
+        if addr is not None:
+            addr_i = int(addr)
+            for fmt in ("0x{:08X}", "0x{:08x}", "0x{:X}", "0x{:x}"):
+                configured_names.add("memory_check[{}] @ {}".format(idx, fmt.format(addr_i)))
+    if not configured_names:
+        return
+    import warnings
+
+    field_replacements = (
+        ("exactly_failed_checks", "exactly_failed_memory_checks"),
+        ("none_failed_checks", "none_failed_memory_checks"),
+        ("failed_checks", "failed_memory_checks"),
+    )
+    for finding in known_findings:
+        class_name = str(finding.get("name") or "<unnamed>")
+        for old_field, new_field in field_replacements:
+            listed = finding.get(old_field)
+            if not listed:
+                continue
+            for check_name in listed:
+                if str(check_name) in configured_names:
+                    warnings.warn(
+                        "known_findings class '{}' lists memory check '{}' in '{}'; "
+                        "memory checks are no longer matched by '{}' — move '{}' to '{}'".format(
+                            class_name,
+                            check_name,
+                            old_field,
+                            old_field,
+                            check_name,
+                            new_field,
+                        ),
+                        ProfileWarning,
+                        stacklevel=3,
+                    )
 
 
 # ---------------------------------------------------------------------------
@@ -5320,6 +5415,7 @@ class ProfileConfig:
             )
         self.ownership_manifest_complete = ownership_manifest_complete
         self.dropped_fault_types: List[Dict[str, str]] = []
+        self.unknown_profile_keys: List[str] = []
         if self.multi_component is None:
             _validate_mram_torn_word_backend(
                 self.fault_sweep,
@@ -5494,6 +5590,12 @@ class ProfileConfig:
         resolved.resolved_initial_state_name = state.name
         resolved.image_load_addresses = dict(
             getattr(self, "image_load_addresses", {}) or {}
+        )
+        resolved.dropped_fault_types = [
+            dict(item) for item in (getattr(self, "dropped_fault_types", None) or ())
+        ]
+        resolved.unknown_profile_keys = list(
+            getattr(self, "unknown_profile_keys", None) or ()
         )
         return resolved
 
@@ -8402,7 +8504,7 @@ def _check_conditional_fault_sweep_blocks(
     for message in messages:
         if strict:
             raise ProfileError(message)
-        warnings.warn(message)
+        warnings.warn(message, ProfileWarning, stacklevel=2)
 
 
 def _warn_fault_backend_compat(
@@ -8467,7 +8569,9 @@ def _warn_fault_backend_compat(
                 "intercepts CPU reads (NVMemory or MRAMMemory), but "
                 "platform '{}' / flash_backend '{}' does not appear to "
                 "use one. Read-fault injection may silently do "
-                "nothing.".format(platform, flash_backend or "(not set)")
+                "nothing.".format(platform, flash_backend or "(not set)"),
+                ProfileWarning,
+                stacklevel=2,
             )
 
     # interrupted_erase / multi_sector_atomicity: warn on MRAM platforms unless
@@ -8487,7 +8591,9 @@ def _warn_fault_backend_compat(
                     sorted(all_types & erase_types),
                     platform,
                     flash_backend or "(not set)",
-                )
+                ),
+                ProfileWarning,
+                stacklevel=2,
             )
 
     # command_drop: only supported on GenericNvmController (command-based)
@@ -8515,7 +8621,9 @@ def _warn_fault_backend_compat(
                 "'{}' does not appear to use one. Command-drop fault "
                 "injection may silently do nothing.".format(
                     platform, flash_backend or "(not set)"
-                )
+                ),
+                ProfileWarning,
+                stacklevel=2,
             )
 
     # instruction_skip without instruction_skip_config is a user error --
@@ -8524,12 +8632,16 @@ def _warn_fault_backend_compat(
         warnings.warn(
             "fault_type 'instruction_skip' is enabled but no "
             "instruction_skip_config is set. No instruction-skip fault "
-            "points will be generated."
+            "points will be generated.",
+            ProfileWarning,
+            stacklevel=2,
         )
     if fs.verification_probes and "instruction_skip" not in all_types:
         warnings.warn(
             "verification_probes is set but 'instruction_skip' is not in "
-            "fault_types. The verification probes will have no effect."
+            "fault_types. The verification probes will have no effect.",
+            ProfileWarning,
+            stacklevel=2,
         )
     if fs.metadata_delta and fs.metadata_delta.enabled and fs.metadata_delta.fields:
         metadata_delta_unsupported = []
@@ -8547,7 +8659,9 @@ def _warn_fault_backend_compat(
                 "will not run for {}. Remove metadata_delta or switch to a "
                 "supported runtime execute/trace-replay configuration.".format(
                     ", ".join(metadata_delta_unsupported)
-                )
+                ),
+                ProfileWarning,
+                stacklevel=2,
             )
 
     # OTP fault types require an OTPMemory peripheral on the platform.
@@ -8567,7 +8681,9 @@ def _warn_fault_backend_compat(
                     sorted(all_types & otp_types),
                     platform,
                     flash_backend or "(not set)",
-                )
+                ),
+                ProfileWarning,
+                stacklevel=2,
             )
 
     _check_conditional_fault_sweep_blocks(fs, strict=strict)
@@ -8783,7 +8899,9 @@ def check_fault_platform_compatibility(
             )
             warnings.warn(
                 "{}: unsupported fault type(s) on platform '{}' "
-                "will be skipped ({})".format(field_path, platform, details)
+                "will be skipped ({})".format(field_path, platform, details),
+                ProfileWarning,
+                stacklevel=2,
             )
         all_unsupported.extend(unsupported)
     return all_unsupported
@@ -9536,7 +9654,9 @@ def _parse_fault_sweep(
 
         warnings.warn(
             "fault_sweep.boot_cycle_hook is set but boot_cycles=1; "
-            "the hook will never run. Set boot_cycles >= 2."
+            "the hook will never run. Set boot_cycles >= 2.",
+            ProfileWarning,
+            stacklevel=2,
         )
     if hook_fault.enabled and not boot_cycle_hook:
         raise ProfileError(
@@ -9554,7 +9674,9 @@ def _parse_fault_sweep(
         warnings.warn(
             "fault_sweep: both hook_fault and multi_fault are enabled. "
             "Compound fault sequences during hook writes are experimental "
-            "and may produce unexpected interactions."
+            "and may produce unexpected interactions.",
+            ProfileWarning,
+            stacklevel=2,
         )
     if expected_rollback_at_cycle is not None and expected_rollback_at_cycle >= boot_cycles:
         import warnings
@@ -9563,7 +9685,9 @@ def _parse_fault_sweep(
             "fault_sweep.expected_rollback_at_cycle={} but boot_cycles={}; "
             "rollback must happen before the last cycle to be observable".format(
                 expected_rollback_at_cycle, boot_cycles
-            )
+            ),
+            ProfileWarning,
+            stacklevel=2,
         )
     if confirm_cycle.enabled and not boot_cycle_hook:
         raise ProfileError(
@@ -16832,31 +16956,61 @@ _STRICT_UPDATE_PHASE_KEYS = _schema_strict_keys("update_sequence[]")
 _STRICT_COMPONENT_KEYS = _schema_strict_keys("multi_component.components[]")
 
 
+def _unknown_key_suggestion(
+    key: str,
+    allowed_sorted: Sequence[str],
+    key_hints: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    if key_hints and key in key_hints:
+        return str(key_hints[key])
+    matches = difflib.get_close_matches(key, allowed_sorted, n=1, cutoff=0.6)
+    return matches[0] if matches else None
+
+
 def _reject_unknown_keys(
     value: Any,
     allowed: frozenset[str],
     context: str,
+    *,
+    key_hints: Optional[Mapping[str, str]] = None,
 ) -> None:
     if not isinstance(value, dict):
         raise ProfileError("{}: expected mapping".format(context))
     unknown = sorted(str(key) for key in set(value) - allowed)
-    if unknown:
-        allowed_sorted = sorted(allowed)
-        suggestions: List[Tuple[str, str]] = []
+    if not unknown:
+        return
+    allowed_sorted = sorted(allowed)
+    if _UNKNOWN_KEYS_COLLECTOR is not None:
+        import warnings
+
         for key in unknown:
-            matches = difflib.get_close_matches(key, allowed_sorted, n=1, cutoff=0.6)
-            if matches:
-                suggestions.append((key, matches[0]))
-        msg = "{}: unknown field(s): {}".format(context, ", ".join(unknown))
-        if len(unknown) == 1 and len(suggestions) == 1:
-            msg += "; did you mean '{}'?".format(suggestions[0][1])
-        elif suggestions:
-            hints = "; ".join(
-                "did you mean '{}' for '{}'?".format(match, key)
-                for key, match in suggestions
-            )
-            msg += " ({})".format(hints)
-        raise ProfileError(msg)
+            suggestion = _unknown_key_suggestion(key, allowed_sorted, key_hints)
+            if suggestion is not None:
+                msg = "{}: unknown field '{}'; did you mean '{}'?".format(
+                    context, key, suggestion
+                )
+            else:
+                msg = "{}: unknown field '{}'".format(context, key)
+            warnings.warn(msg, ProfileWarning, stacklevel=3)
+            full_key = key if context == "profile" else "{}.{}".format(context, key)
+            if full_key not in _UNKNOWN_KEYS_COLLECTOR:
+                _UNKNOWN_KEYS_COLLECTOR.append(full_key)
+        return
+    suggestions: List[Tuple[str, str]] = []
+    for key in unknown:
+        suggestion = _unknown_key_suggestion(key, allowed_sorted, key_hints)
+        if suggestion is not None:
+            suggestions.append((key, suggestion))
+    msg = "{}: unknown field(s): {}".format(context, ", ".join(unknown))
+    if len(unknown) == 1 and len(suggestions) == 1:
+        msg += "; did you mean '{}'?".format(suggestions[0][1])
+    elif suggestions:
+        hints = "; ".join(
+            "did you mean '{}' for '{}'?".format(match, key)
+            for key, match in suggestions
+        )
+        msg += " ({})".format(hints)
+    raise ProfileError(msg)
 
 
 def _validate_strict_bootloader(raw: Any, context: str) -> None:
@@ -16997,10 +17151,19 @@ def _validate_strict_success_criteria(
         if not isinstance(checks, list):
             raise ProfileError("{}.{}: expected list".format(context, check_name))
         for index, check in enumerate(checks):
+            config_key_hints = (
+                {
+                    "range_min": "range: { min: ..., max: ... }",
+                    "range_max": "range: { min: ..., max: ... }",
+                }
+                if check_name == "config_checks"
+                else None
+            )
             _reject_unknown_keys(
                 check,
                 _schema_strict_keys(section_id),
                 "{}.{}[{}]".format(context, check_name, index),
+                key_hints=config_key_hints,
             )
             if check_name == "config_checks" and "range" in check:
                 _reject_unknown_keys(
@@ -17083,8 +17246,23 @@ def _validate_strict_profile_data(
     data: Dict[str, Any],
     *,
     enforce_strict_rules: bool = True,
-) -> None:
-    """Reject unknown fields and (when strict) profiles with no observable success check or unsafe paths."""
+    collect_unknown_keys: bool = False,
+) -> List[str]:
+    """Reject unknown fields (or warn and collect them when collect_unknown_keys=True) and enforce strict rules."""
+    global _UNKNOWN_KEYS_COLLECTOR
+    if collect_unknown_keys and not enforce_strict_rules:
+        prev_collector = _UNKNOWN_KEYS_COLLECTOR
+        collected: List[str] = []
+        _UNKNOWN_KEYS_COLLECTOR = collected
+        try:
+            _validate_strict_profile_data(
+                data,
+                enforce_strict_rules=False,
+                collect_unknown_keys=False,
+            )
+            return list(collected)
+        finally:
+            _UNKNOWN_KEYS_COLLECTOR = prev_collector
     if "state_probe_script" in data:
         raise ProfileError(
             "state_probe_script is no longer supported; use state_probe.script"
@@ -17723,6 +17901,7 @@ def _validate_strict_profile_data(
                 component.get("extra_peripherals"),
                 "{}.extra_peripherals".format(context),
             )
+    return []
 
 
 def load_profile(
@@ -17820,6 +17999,7 @@ def _load_profile(
     strict_value = data.get("strict_validation", False)
     if not isinstance(strict_value, bool):
         raise ProfileError("strict_validation: expected boolean")
+    unknown_profile_keys: List[str] = []
     if strict or strict_value:
         # A profile can inherit strict_validation from a base.  Recheck the
         # complete resolved chain here so inherited strict mode cannot use a
@@ -17842,6 +18022,12 @@ def _load_profile(
         _validate_strict_profile_data(data, enforce_strict_rules=True)
     elif not allow_unknown_keys:
         _validate_strict_profile_data(data, enforce_strict_rules=False)
+    else:
+        unknown_profile_keys = _validate_strict_profile_data(
+            data,
+            enforce_strict_rules=False,
+            collect_unknown_keys=True,
+        )
 
     # Schema version validation.
     schema_version = _parse_int(
@@ -18542,10 +18728,26 @@ def _load_profile(
         fault_sweep.evaluation_mode == "execute"
         and is_non_executable_nvm_platform
     ):
+        if len(memory.slots) <= 2:
+            suggestion = (
+                "Use evaluation_mode 'state' or switch to an execute-mode "
+                "MappedMemory/hybrid platform (for example "
+                "'platforms/cortex_m0_hybrid_nvm.repl' or "
+                "'platforms/cortex_m4_flash_fast.repl'; see "
+                "docs/writing-profiles.md#choosing-a-platform)."
+            )
+        else:
+            suggestion = (
+                "Switch to an execute-mode MappedMemory/hybrid platform "
+                "(for example 'platforms/cortex_m0_hybrid_nvm.repl' or "
+                "'platforms/cortex_m4_flash_fast.repl'; see "
+                "docs/writing-profiles.md#choosing-a-platform)."
+            )
         raise ProfileError(
             "evaluation_mode 'execute' is incompatible with NVMemory platform '{}'. "
-            "NVMemory is not executable by the supported Renode runtime. "
-            "Use evaluation_mode 'state' or switch to a MappedMemory/hybrid platform.".format(platform)
+            "NVMemory is not executable by the supported Renode runtime. {}".format(
+                platform, suggestion
+            )
         )
 
     # Check configured fault types against the actual .repl platform peripherals
@@ -18606,8 +18808,12 @@ def _load_profile(
         warnings.warn(
             "success_criteria.image_hash is only evaluated with "
             "fault_sweep.evaluation_mode 'execute'. State mode checks the "
-            "vector table alone, so the digest contract has no effect."
+            "vector table alone, so the digest contract has no effect.",
+            ProfileWarning,
+            stacklevel=2,
         )
+
+    _warn_known_findings_memory_check_migration(known_findings, success_criteria)
 
     if stimulus_config.get("require_completion") or (
         "stimulus_completion" in invariants and stimulus_config
@@ -18793,6 +18999,7 @@ def _load_profile(
         )
 
     profile.dropped_fault_types = dropped_fault_types
+    profile.unknown_profile_keys = list(unknown_profile_keys)
     if validate_runtime:
         validate_profile_runtime_inputs(profile, effective_load_root)
 

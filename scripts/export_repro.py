@@ -197,7 +197,10 @@ def resolve_export_target(
             msg = str(exc)
             if explicit_elf is None and msg.startswith("bootloader ELF not found: "):
                 missing_elf = Path(msg[len("bootloader ELF not found: ") :].strip())
-                prof_obj = _dp.load_profile(profile_path, repo_root=repo_root)
+                from profile_loader import format_profile_warnings_as_lines
+
+                with format_profile_warnings_as_lines():
+                    prof_obj = _dp.load_profile(profile_path, repo_root=repo_root)
                 low_name = prof_obj.name.lower()
                 if any(
                     low_name.startswith(k) or elf_path_matches_known(missing_elf, k)

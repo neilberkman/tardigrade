@@ -2302,6 +2302,14 @@
           "x-stability": "stable",
           "minimum": 0
         },
+        "unknown_profile_keys": {
+          "type": "array",
+          "description": "Unknown profile keys accepted via --allow-unknown-keys.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "string"
+          }
+        },
         "runtime_sweep": {
           "$ref": "#/definitions/runtime_sweep_summary"
         },

@@ -57,9 +57,13 @@ def _parse_directives(raw: str) -> Dict[str, str]:
 
 
 def extract_doc_yaml_blocks(docs_dir: Path = DOCS_DIR) -> List[DocYamlBlock]:
-    """Extract every fenced ```yaml block from docs/*.md with any adjacent docs-test marker."""
+    """Extract every fenced ```yaml block from README.md and docs/*.md with any adjacent docs-test marker."""
     blocks: List[DocYamlBlock] = []
-    for doc_path in sorted(docs_dir.glob("*.md")):
+    doc_paths = sorted(docs_dir.glob("*.md"))
+    readme_path = ROOT / "README.md"
+    if docs_dir == DOCS_DIR and readme_path.is_file():
+        doc_paths = [readme_path, *doc_paths]
+    for doc_path in doc_paths:
         rel = str(doc_path.relative_to(ROOT))
         lines = doc_path.read_text(encoding="utf-8").splitlines()
         idx = 0

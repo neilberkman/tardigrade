@@ -74,8 +74,10 @@ ERASE_CAPABLE_BACKEND_TYPES: frozenset[str] = frozenset(
     {
         "An521NvmInterceptor",
         "CFIFlash",
+        "CustomMemoryFaultTracker",
         "GenericNvmController",
         "I2CEEPROM",
+        "MappedMRAMTracker",
         "NRF52NVMC",
         "NVMemoryController",
         "SPINORFlash",
@@ -493,13 +495,9 @@ def backend_supports_erase(
         for p in parsed.peripherals.values():
             if p.short_type in ERASE_CAPABLE_BACKEND_TYPES:
                 return True
-            if p.short_type == "MappedMRAMTracker" and "eraseaddressregisteroffset" in p.properties:
-                return True
         return False
     if periph.short_type in ERASE_CAPABLE_BACKEND_TYPES:
         return True
-    if periph.short_type == "MappedMRAMTracker":
-        return "eraseaddressregisteroffset" in periph.properties
     if periph.short_type == "NVMemory":
         # Pure MRAM NVMemory has no page erase; flash-style NVMemory does unless named mram.
         if "mram" in periph.name.lower() or "mram" in Path(platform_path).name.lower():

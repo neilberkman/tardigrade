@@ -761,8 +761,8 @@ def test_phase2_and_metadata_fault_platform_compatibility_and_accurate_erase_rea
     tmp_path: Path,
 ) -> None:
     mram_base = {
-        "platform": "platforms/cortex_m0_mram_tracked.repl",
-        "flash_backend": "mramTracker",
+        "platform": "platforms/cortex_m0_mram.repl",
+        "flash_backend": "mram",
         "memory": {
             "slots": {
                 "exec": {"base": 0x10100000, "size": 0x10000},
@@ -794,7 +794,7 @@ def test_phase2_and_metadata_fault_platform_compatibility_and_accurate_erase_rea
     msg = str(exc_info.value)
     assert "fault_sweep.phase2_fault.fault_types" in msg
     assert "erase-capable" in msg
-    assert "MappedMRAMTracker" in msg
+    assert "NVMemory" in msg
 
     # Mixed phase2_fault.fault_types -> warns naming actual peripheral type, not hardcoded prose.
     with warnings.catch_warnings(record=True) as caught:
@@ -823,7 +823,7 @@ def test_phase2_and_metadata_fault_platform_compatibility_and_accurate_erase_rea
         if "fault_sweep.phase2_fault.fault_types" in str(w.message)
     ]
     assert len(phase2_warnings) == 1
-    assert "MappedMRAMTracker" in phase2_warnings[0]
+    assert "NVMemory" in phase2_warnings[0]
     assert "erase-less MRAM backend" not in phase2_warnings[0]
 
     # metadata_fault with command_drop on platform without GenericNvmController -> refused.
