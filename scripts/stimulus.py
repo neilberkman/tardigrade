@@ -11,6 +11,24 @@ class StimulusExchangeFailure(StimulusError):
     """Raised by a callable frame producer to fail the active stimulus exchange."""
 
 
+class CallbackHandle(object):
+    """Handle for an ``on_boot`` or ``on_reset`` callback registration."""
+
+    def __init__(self, stimulus_api, kind, token, key=None):
+        self._stimulus = stimulus_api
+        self._kind = kind
+        self._token = int(token)
+        self._key = key
+
+    @property
+    def key(self):
+        return self._key
+
+    def remove(self):
+        """Unregister this callback if it is still registered."""
+        return self._stimulus._remove_callback(self._kind, self._token)
+
+
 def _frame_bytes(frame):
     if isinstance(frame, bytes):
         return frame
@@ -416,6 +434,7 @@ class StimulusAPI:
         self._once_keys = set()
         self._boot_callbacks = []
         self._reset_callbacks = []
+        self._next_callback_token = 1
         self._notified_boots = set()
         self._next_id = 1
         self._observed_boot_index = None
@@ -607,32 +626,86 @@ class StimulusAPI:
         self._once_keys.add(normalized)
         return result
 
-    def on_boot(self, callback):
+    def _callback_list(self, kind):
+        if kind == "boot":
+            return self._boot_callbacks
+        if kind == "reset":
+            return self._reset_callbacks
+        raise StimulusError("unknown callback kind {!r}".format(kind))
+
+    def _register_callback(self, kind, callback, key=None):
+        entries = self._callback_list(kind)
+        token = self._next_callback_token
+        self._next_callback_token += 1
+        record = (token, key, callback)
+        if key is not None:
+            for idx, existing in enumerate(entries):
+                if existing[1] is not None and existing[1] == key:
+                    entries[idx] = record
+                    return CallbackHandle(self, kind, token, key=key)
+        entries.append(record)
+        return CallbackHandle(self, kind, token, key=key)
+
+    def _remove_callback(self, kind, token):
+        entries = self._callback_list(kind)
+        for idx, existing in enumerate(entries):
+            if existing[0] == token:
+                del entries[idx]
+                return True
+        return False
+
+    def _normalize_callback_entries(self, raw_entries):
+        entries = []
+        for entry in raw_entries or ():
+            if (
+                isinstance(entry, tuple)
+                and len(entry) == 3
+                and callable(entry[2])
+            ):
+                entries.append(entry)
+                if isinstance(entry[0], int) and entry[0] >= self._next_callback_token:
+                    self._next_callback_token = int(entry[0]) + 1
+            elif callable(entry):
+                token = self._next_callback_token
+                self._next_callback_token += 1
+                entries.append((token, None, entry))
+        return entries
+
+    def on_boot(self, callback, key=None):
         """Run ``callback`` once after each physical boot has completed.
 
         The callback receives ``(boot_index, previous_reset_kind)``.  Boot
         indexes already observed by this API are not emitted again when a
         machine snapshot is restored.
+
+        When ``key`` is not ``None``, a registration under an existing key
+        replaces the previous callback in place while preserving
+        first-registration order. Returns a :class:`CallbackHandle` whose
+        ``remove()`` unregisters this registration.
         """
         if not callable(callback):
             raise StimulusError("on_boot callback must be callable")
-        self._boot_callbacks.append(callback)
+        handle = self._register_callback("boot", callback, key=key)
         if not self._reset_pending and not self._delivery_hold_depth:
             self._notify_boot()
-        return callback
+        return handle
 
-    def on_reset(self, callback):
+    def on_reset(self, callback, key=None):
         """Run ``callback`` once when each physical reset begins.
 
         The callback receives the retiring ``(boot_index, reset_kind)``. It
         runs before the next boot can deliver frames or invoke ``on_boot``.
         Snapshot restoration does not begin a reset and therefore does not
         invoke these callbacks.
+
+        When ``key`` is not ``None``, a registration under an existing key
+        replaces the previous callback in place while preserving
+        first-registration order. Returns a :class:`CallbackHandle` whose
+        ``remove()`` unregisters this registration.
         """
         if not callable(callback):
             raise StimulusError("on_reset callback must be callable")
-        self._reset_callbacks.append(callback)
-        return callback
+        return self._register_callback("reset", callback, key=key)
 
     def queue_frame(
         self,
@@ -1281,7 +1354,7 @@ class StimulusAPI:
         # Mark first so a callback that queues an immediate frame cannot
         # recursively notify the same boot.
         self._notified_boots.add(boot_index)
-        for callback in list(self._boot_callbacks):
+        for _token, _key, callback in list(self._boot_callbacks):
             callback(boot_index, reset_kind)
 
     def _cancel_reset_kind_mismatches(self, boot_index):
@@ -1767,7 +1840,7 @@ class StimulusAPI:
             current = self.boot_index
             kind = str(reset_kind or "warm")
             if not self._reset_pending:
-                for callback in list(self._reset_callbacks):
+                for _token, _key, callback in list(self._reset_callbacks):
                     callback(current, kind)
                 self._reset_completion_observed = False
             self.before_machine_reset()
@@ -1807,6 +1880,7 @@ class StimulusAPI:
         self._once_keys = set()
         self._boot_callbacks = []
         self._reset_callbacks = []
+        self._next_callback_token = 1
         self._notified_boots = set()
         self._next_id = 1
         self._observed_boot_index = None
@@ -2164,6 +2238,7 @@ class StimulusAPI:
             "once_keys": set(self._once_keys),
             "boot_callbacks": list(self._boot_callbacks),
             "reset_callbacks": list(self._reset_callbacks),
+            "next_callback_token": int(self._next_callback_token),
             "notified_boots": set(self._notified_boots),
             "next_id": int(self._next_id),
             "observed_boot_index": self._observed_boot_index,
@@ -2188,8 +2263,15 @@ class StimulusAPI:
         self._queued = [dict(item) for item in saved.get("queued", ())]
         self._events = [dict(event) for event in saved.get("events", ())]
         self._once_keys = set(saved.get("once_keys", ()))
-        self._boot_callbacks = list(saved.get("boot_callbacks", ()))
-        self._reset_callbacks = list(saved.get("reset_callbacks", ()))
+        self._boot_callbacks = self._normalize_callback_entries(
+            saved.get("boot_callbacks", ())
+        )
+        self._reset_callbacks = self._normalize_callback_entries(
+            saved.get("reset_callbacks", ())
+        )
+        saved_cb_token = int(saved.get("next_callback_token", 1))
+        if saved_cb_token > self._next_callback_token:
+            self._next_callback_token = saved_cb_token
         self._notified_boots = set(saved.get("notified_boots", ()))
         self._next_id = int(saved.get("next_id", 1))
         self._observed_boot_index = saved.get("observed_boot_index")
