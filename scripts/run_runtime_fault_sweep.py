@@ -5903,7 +5903,14 @@ def _stimulus_machine_reset_observed(_machine=None):
     _stimulus_api = globals().get('stimulus')
     if _stimulus_api is None:
         return
-    if not bool(getattr(_stimulus_api, 'reset_pending', False)):
+    was_pending = bool(getattr(_stimulus_api, 'reset_pending', False))
+    completed_kind = 'warm'
+    if was_pending:
+        _pending_next = str(globals().get('_next_reset_kind') or '')
+        _pending_stim = str(getattr(_stimulus_api, '_pending_reset_kind', '') or '')
+        if _pending_next == 'firmware_requested' or _pending_stim == 'firmware_requested':
+            completed_kind = 'firmware_requested'
+    else:
         # A machine event without the firmware symbol hook is still a new
         # physical boot. Mark it pending before completion so boot-scoped
         # responses and queued frames cannot cross the reset boundary.
@@ -5928,22 +5935,129 @@ def _stimulus_machine_reset_observed(_machine=None):
     if hasattr(_stimulus_api, 'after_machine_reset'):
         completed = _stimulus_api.after_machine_reset()
         if completed is not False:
+            globals()['_current_boot_reset_kind'] = completed_kind
+            _hist = list(globals().get('_trial_boot_reset_kinds') or ())
+            _hist.append(completed_kind)
+            globals()['_trial_boot_reset_kinds'] = _hist
             globals()['_next_reset_kind'] = 'power_loss'
+            _dom = globals().get('power_domain')
+            if _dom is not None:
+                try:
+                    globals()['_reset_domain_boot_count_seen'] = int(_dom.BootCount)
+                except Exception:
+                    pass
+            _role = globals().get('_current_boot_role')
+            if isinstance(_role, dict):
+                _role['reset_kind'] = completed_kind
+                _sync_role_fn = globals().get('_sync_boot_role_globals')
+                if callable(_sync_role_fn):
+                    _sync_role_fn(_role)
+            else:
+                globals()['boot_previous_reset_kind'] = completed_kind
 
 
-def _stimulus_boot_entry_observed():
-    """Complete a pending CPU-domain reset at the next reset-handler entry."""
+def _stimulus_boot_entry_observed(unsolicited_reset=False):
+    """Complete an in-run CPU-domain reset at the next reset-handler entry."""
     global _next_reset_kind
     _stimulus_api = globals().get('stimulus')
-    if (
-        _stimulus_api is None
-        or not bool(getattr(_stimulus_api, 'reset_pending', False))
-        or not hasattr(_stimulus_api, 'after_machine_reset')
-    ):
+    _reset_pending = bool(
+        _stimulus_api is not None
+        and getattr(_stimulus_api, 'reset_pending', False)
+    )
+    _pending_next = str(globals().get('_next_reset_kind') or '')
+    _pending_stim = (
+        str(getattr(_stimulus_api, '_pending_reset_kind', '') or '')
+        if _stimulus_api is not None
+        else ''
+    )
+    if not _reset_pending:
+        if unsolicited_reset:
+            completed_kind = 'warm'
+            _observed_boot_index = None
+            if _stimulus_api is not None:
+                if hasattr(_stimulus_api, 'observe_reset'):
+                    _observed_boot_index = _stimulus_api.observe_reset('warm')
+                elif hasattr(_stimulus_api, 'begin_machine_reset'):
+                    _stimulus_api.begin_machine_reset()
+                if hasattr(_stimulus_api, 'after_machine_reset'):
+                    completed = _stimulus_api.after_machine_reset()
+                    if completed is False:
+                        return False
+            globals()['_current_boot_reset_kind'] = completed_kind
+            _hist = list(globals().get('_trial_boot_reset_kinds') or ())
+            _hist.append(completed_kind)
+            globals()['_trial_boot_reset_kinds'] = _hist
+            _next_reset_kind = 'power_loss'
+            _dom = globals().get('power_domain')
+            if _dom is not None:
+                try:
+                    globals()['_reset_domain_boot_count_seen'] = int(_dom.BootCount)
+                except Exception:
+                    pass
+            _role = globals().get('_current_boot_role')
+            if isinstance(_role, dict):
+                _role['reset_kind'] = completed_kind
+                if _observed_boot_index is not None:
+                    _role['cycle'] = int(_observed_boot_index)
+                _sync_role_fn = globals().get('_sync_boot_role_globals')
+                if callable(_sync_role_fn):
+                    _sync_role_fn(_role)
+            else:
+                globals()['boot_previous_reset_kind'] = completed_kind
+                if _observed_boot_index is not None:
+                    globals()['boot_index'] = int(_observed_boot_index)
+            return True
+        if _stimulus_api is None and _pending_next == 'firmware_requested':
+            completed_kind = 'firmware_requested'
+            globals()['_current_boot_reset_kind'] = completed_kind
+            _hist = list(globals().get('_trial_boot_reset_kinds') or ())
+            _hist.append(completed_kind)
+            globals()['_trial_boot_reset_kinds'] = _hist
+            _next_reset_kind = 'power_loss'
+            _dom = globals().get('power_domain')
+            if _dom is not None:
+                try:
+                    globals()['_reset_domain_boot_count_seen'] = int(_dom.BootCount)
+                except Exception:
+                    pass
+            _role = globals().get('_current_boot_role')
+            if isinstance(_role, dict):
+                _role['reset_kind'] = completed_kind
+                _sync_role_fn = globals().get('_sync_boot_role_globals')
+                if callable(_sync_role_fn):
+                    _sync_role_fn(_role)
+            else:
+                globals()['boot_previous_reset_kind'] = completed_kind
+            return True
         return False
+    if not hasattr(_stimulus_api, 'after_machine_reset'):
+        return False
+    completed_kind = (
+        'firmware_requested'
+        if (_pending_next == 'firmware_requested' or _pending_stim == 'firmware_requested')
+        else 'warm'
+    )
     completed = _stimulus_api.after_machine_reset()
     if completed:
+        globals()['_current_boot_reset_kind'] = completed_kind
+        _hist = list(globals().get('_trial_boot_reset_kinds') or ())
+        _hist.append(completed_kind)
+        globals()['_trial_boot_reset_kinds'] = _hist
         _next_reset_kind = 'power_loss'
+        _dom = globals().get('power_domain')
+        if _dom is not None:
+            try:
+                globals()['_reset_domain_boot_count_seen'] = int(_dom.BootCount)
+            except Exception:
+                pass
+        _role = globals().get('_current_boot_role')
+        if isinstance(_role, dict):
+            _role['reset_kind'] = completed_kind
+            _sync_role_fn = globals().get('_sync_boot_role_globals')
+            if callable(_sync_role_fn):
+                _sync_role_fn(_role)
+        else:
+            globals()['boot_previous_reset_kind'] = completed_kind
     return bool(completed)
 
 
@@ -18450,14 +18564,22 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 'cpu_reset', event_machine=event_machine, clear_sticky=True
             )
 
+    _boot_entry_machine_resets_seen = [0]
+
     def capture_boot_entry(_cpu, address):
         reset_observation['boot_entry_hits'] += 1
         _stimulus_boot_entry_fn = globals().get(
             '_stimulus_boot_entry_observed'
         )
+        _completed_pending = False
         if callable(_stimulus_boot_entry_fn):
-            _stimulus_boot_entry_fn()
+            _completed_pending = bool(_stimulus_boot_entry_fn())
         if reset_observation['boot_entry_hits'] >= 2:
+            _m_resets = int(reset_observation.get('machine_resets', 0) or 0)
+            if _m_resets > _boot_entry_machine_resets_seen[0]:
+                _boot_entry_machine_resets_seen[0] = _m_resets
+            elif not _completed_pending and callable(_stimulus_boot_entry_fn):
+                _stimulus_boot_entry_fn(unsolicited_reset=True)
             mark_in_run_reset('boot_entry_reentered', clear_sticky=True)
 
     def capture_pc_handoff(_cpu, address):
