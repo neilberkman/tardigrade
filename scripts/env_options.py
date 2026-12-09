@@ -291,6 +291,20 @@ ENV_OPTIONS: Tuple[EnvOption, ...] = (
         effect="Result JSON path handed to a verdict-bisect trial script (record_recovery_trial.py).",
         commands=("bisect",),
     ),
+    EnvOption(
+        name="BISECT_TORN_WORD_MODE",
+        value_type="string",
+        default="unset",
+        effect="Optional torn-word mode (or comma-separated per-cut modes) pinned by tardigrade bisect for record_recovery_trial.py.",
+        commands=("bisect",),
+    ),
+    EnvOption(
+        name="BISECT_POINT_KEYS",
+        value_type="string",
+        default="unset",
+        effect="Optional JSON list of chain keys handed to record_recovery_trial.py by tardigrade bisect --keys.",
+        commands=("bisect",),
+    ),
     # --- Internal hand-off, CI, and benchmark helper variables ---
     EnvOption(
         name="TARDIGRADE_PGID_REGISTRY_DIR",
