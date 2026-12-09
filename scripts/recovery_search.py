@@ -51,6 +51,7 @@ STOPPED_REASONS = (
     "max_new_states",
     "coverage_plateau",
     "determinism_preflight",
+    "first_cut_selection_error",
     "in_progress",
     "recovery_state_cross_check_mismatch",
     "recovery_state_read_set_mismatch",
@@ -486,6 +487,74 @@ def select_first_cut_operations(operations, first_cuts):
         selected.extend((kind, index) for index in indices)
         excluded[kind] = excluded_count
     return tuple(selected), excluded
+
+
+def build_first_cut_selection_error_result(
+    message,
+    first_cuts_config=None,
+    order="breadth_first",
+    replay_only=False,
+    corpus_configured=False,
+    corpus_entries_available=0,
+    workers=None,
+):
+    """Build a structured configuration-error row when first-cut selection fails."""
+    text = str(message or "first-cut key selection failed")
+    summary = {
+        "order": str(order or "breadth_first"),
+        "replay_only": bool(replay_only),
+        "complete": False,
+        "stopped_reason": "first_cut_selection_error",
+        "error": text,
+        "first_cuts_selected": 0,
+        "first_cut_programs_selected": 0,
+        "first_cut_erases_selected": 0,
+        "first_cut_states_computed": 0,
+        "first_cut_program_states_computed": 0,
+        "first_cut_erase_states_computed": 0,
+        "states_computed": 0,
+        "states_booted": 0,
+        "single_cut_states_booted": 0,
+        "single_cut_program_states_booted": 0,
+        "single_cut_erase_states_booted": 0,
+        "deeper_cut_states_booted": 0,
+        "states_reused": 0,
+        "states_reused_exact": 0,
+        "states_reused_by_read_set": 0,
+        "cross_checks_run": 0,
+        "cross_checks_passed": 0,
+        "cross_check_wall_s": 0.0,
+        "corpus": {
+            "configured": bool(corpus_configured),
+            "replay_boots_counted_in_states_booted": False,
+            "entries_available": int(corpus_entries_available or 0),
+            "entries_replayed": 0,
+            "entries_approximate": 0,
+            "entries_not_found": 0,
+            "entries_deferred": 0,
+            "replay_boots": 0,
+            "exploration_boots": 0,
+            "replay_elapsed_s": 0.0,
+            "records": [],
+        },
+    }
+    if isinstance(first_cuts_config, dict) and first_cuts_config.get("mode"):
+        summary["first_cut_mode"] = str(first_cuts_config.get("mode")).strip().lower()
+    if workers is not None:
+        summary["workers"] = int(workers)
+    return {
+        "fault_at": 0,
+        "fault_requested": 0,
+        "fault_type": "rs",
+        "fault_injected": False,
+        "boot_outcome": "infra_error",
+        "fault_class": "infrastructure_error",
+        "infrastructure_error": True,
+        "error_kind": "first_cut_selection_error",
+        "error": text,
+        "signals": {},
+        "recovery_state_search_summary": summary,
+    }
 
 
 def operation_in_address_ranges(operation, flash_base, address_ranges):

@@ -55,9 +55,11 @@ from recovery_checkpoint import (
     write_checkpoint_json,
 )
 from recovery_search import (
+    RecoverySearchError,
     RecoveryStateExplorer,
     SearchWallTimeReached,
     _PrefixWalker,
+    build_first_cut_selection_error_result,
     format_cut,
     select_first_cut_operations,
 )
@@ -2648,11 +2650,30 @@ def run_concurrent_state_search(
             raw_cal.get("operations", []) if isinstance(raw_cal, dict) else raw_cal
         )
 
-        selected, excluded = select_first_cut_operations(
-            calibration_operations, phase2_state_search.get("first_cuts")
-        )
+        try:
+            selected, excluded = select_first_cut_operations(
+                calibration_operations, phase2_state_search.get("first_cuts")
+            )
+        except RecoverySearchError as exc:
+            return [build_first_cut_selection_error_result(
+                str(exc),
+                first_cuts_config=phase2_state_search.get("first_cuts"),
+                order=phase2_state_search.get("order", "breadth_first"),
+                replay_only=bool(phase2_state_search.get("replay_only", False)),
+                corpus_configured=chain_corpus is not None,
+                corpus_entries_available=len((chain_corpus or {}).get("entries") or ()),
+                workers=n_workers,
+            )]
         if not selected:
-            raise RuntimeError("recovery state search selected no in-range first cuts")
+            return [build_first_cut_selection_error_result(
+                "recovery state search selected no in-range first cuts",
+                first_cuts_config=phase2_state_search.get("first_cuts"),
+                order=phase2_state_search.get("order", "breadth_first"),
+                replay_only=bool(phase2_state_search.get("replay_only", False)),
+                corpus_configured=chain_corpus is not None,
+                corpus_entries_available=len((chain_corpus or {}).get("entries") or ()),
+                workers=n_workers,
+            )]
 
         def torn_word_for_cut(operation: Dict[str, Any], generation: int, _chain: Any) -> str:
             return _generation_torn_word_mode(

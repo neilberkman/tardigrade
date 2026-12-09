@@ -551,6 +551,17 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- Chain corpus replay now grades approximate-resolution replays against
+  committed history (allowing `error_on_regression` and
+  `error_on_different_failure` to fire while leaving committed keys and
+  history unpoisoned, except refreshing `group_size_hint` when only
+  `group_size` shifted outside `exact_replay_keys_only`), classifies
+  incomplete replays (`incomplete_replay`) without mutating `ever_passed`
+  or discovery candidates, versions corpus failure signatures
+  (`signature_version: 2`) so legacy entries compare without false
+  `fails_differently` mismatches on row-level `finding_codes`, and reports
+  key-based first-cut selection errors under `first_cut_selection_error`
+  without `runner_error` or `missing_replay_record` noise.
 - **State-mode demo wording, `--evaluation-mode` default, measured chunk ETAs, and interrupt process count:**
   - Updated `scripts/run_demo.py` and `scripts/run_runtime_fault_sweep.py` so state-mode findings report `modelled copy state judged <outcome>` instead of `next boot ...`, and changed `--evaluation-mode` in `scripts/audit_bootloader.py` to `default=None` so help and `docs/cli-reference.md` accurately describe the profile/platform default.
   - Updated `scripts/sweep.py` and `scripts/renode_runner.py` to label upfront sweep estimates as a ceiling (`up to ... ceiling`), print measured `s/point` and remaining ETA after chunks complete, and trigger the >1-hour warning from the measured rate on multi-chunk sweeps.

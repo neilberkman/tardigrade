@@ -5,9 +5,16 @@
 
 from __future__ import annotations
 
+import ast
+import base64
 import copy
+import json
 import sys
+import tempfile
+import threading
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -15,7 +22,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
+import audit_bootloader  # noqa: E402
 import chain_corpus  # noqa: E402
+import report_enums  # noqa: E402
+from audit_report import compute_verdict, summarize_runtime_sweep  # noqa: E402
 from chain_corpus import (  # noqa: E402
     corpus_history_refusals,
     corpus_policy_failure,
@@ -23,8 +33,22 @@ from chain_corpus import (  # noqa: E402
     replay_classification,
     result_signature,
     update_corpus,
+    write_corpus_atomic,
 )
 from chain_keys import TraceKeys, cut_keys, entry_id  # noqa: E402
+from concurrent_state_search import run_concurrent_state_search  # noqa: E402
+from profile_loader import (  # noqa: E402
+    ChainCorpusConfig,
+    ExpectConfig,
+    RecoveryStateSearchConfig,
+)
+from recovery_search import (  # noqa: E402
+    RecoverySearchError,
+    build_first_cut_selection_error_result,
+    select_first_cut_operations,
+)
+from recovery_state import PersistentState  # noqa: E402
+from tests.test_parallel_corpus_replay import _ParallelReplayWorker  # noqa: E402
 
 
 def _same_target_trace(callers: list[str]) -> list[dict]:
@@ -253,3 +277,439 @@ def test_item471_legacy_unversioned_signature_compat_and_version_upgrade() -> No
     legacy_with_other_code = copy.deepcopy(legacy_entry)
     legacy_with_other_code["signature"]["finding_codes"] = ["other_code"]
     assert replay_classification(legacy_with_other_code, "fail", sig) == "fails_differently"
+
+
+# ---------------------------------------------------------------------------
+# Item 470: First-cut key selection failure before corpus replay
+# ---------------------------------------------------------------------------
+
+
+def _item470_fixture():
+    flash_base = 0x10100000
+    initial = PersistentState.from_bytes(
+        bytearray([0x00] * 512), name="nvm", base_address=flash_base
+    )
+    # Three writes in the same group (group_size_hint=3) plus a fourth write at offset 128.
+    cal_ops = [
+        {
+            "kind": "write",
+            "operation": "write",
+            "write_index": 1,
+            "operation_index": 0,
+            "trace_sequence": 0,
+            "region": "nvm",
+            "offset": 64,
+            "width": 4,
+            "value": 0x11111111,
+            "completed_value": 0x11111111,
+            "pc": "0x10000010",
+            "call_context": "0x10000010@0x10000000",
+            "corpus_key": {
+                "kind": "write",
+                "function": "put_word",
+                "call_chain": ["put_range", "table_insert"],
+                "target": {"range": "store", "offset": 64},
+                "occurrence": 1,
+                "call_chain_occurrence_hint": 1,
+                "group_size_hint": 3,
+                "index_hint": 0,
+            },
+        },
+        {
+            "kind": "write",
+            "operation": "write",
+            "write_index": 2,
+            "operation_index": 1,
+            "trace_sequence": 1,
+            "region": "nvm",
+            "offset": 64,
+            "width": 4,
+            "value": 0x22222222,
+            "completed_value": 0x22222222,
+            "pc": "0x10000010",
+            "call_context": "0x10000010@0x10000000",
+            "corpus_key": {
+                "kind": "write",
+                "function": "put_word",
+                "call_chain": ["put_range", "table_insert"],
+                "target": {"range": "store", "offset": 64},
+                "occurrence": 2,
+                "call_chain_occurrence_hint": 2,
+                "group_size_hint": 3,
+                "index_hint": 1,
+            },
+        },
+        {
+            "kind": "write",
+            "operation": "write",
+            "write_index": 3,
+            "operation_index": 2,
+            "trace_sequence": 2,
+            "region": "nvm",
+            "offset": 64,
+            "width": 4,
+            "value": 0x33333333,
+            "completed_value": 0x33333333,
+            "pc": "0x10000010",
+            "call_context": "0x10000010@0x10000000",
+            "corpus_key": {
+                "kind": "write",
+                "function": "put_word",
+                "call_chain": ["put_range", "table_insert"],
+                "target": {"range": "store", "offset": 64},
+                "occurrence": 3,
+                "call_chain_occurrence_hint": 3,
+                "group_size_hint": 3,
+                "index_hint": 2,
+            },
+        },
+        {
+            "kind": "write",
+            "operation": "write",
+            "write_index": 4,
+            "operation_index": 3,
+            "trace_sequence": 3,
+            "region": "nvm",
+            "offset": 128,
+            "width": 4,
+            "value": 0x44444444,
+            "completed_value": 0x44444444,
+            "pc": "0x10000020",
+            "call_context": "0x10000020@0x10000000",
+            "corpus_key": {
+                "kind": "write",
+                "function": "put_word",
+                "call_chain": ["put_range", "table_commit"],
+                "target": {"range": "store", "offset": 128},
+                "occurrence": 1,
+                "call_chain_occurrence_hint": 1,
+                "group_size_hint": 1,
+                "index_hint": 3,
+            },
+        },
+    ]
+    key_a = copy.deepcopy(cal_ops[0]["corpus_key"])
+    key_b = copy.deepcopy(cal_ops[3]["corpus_key"])
+    entries = [
+        {
+            "id": entry_id([key_a]),
+            "keys": [key_a],
+            "purposes": ["boundary"],
+            "last_outcome": "pass",
+            "ever_passed": True,
+            "signature_version": 2,
+            "signature": {"outcome": "success", "issue_reasons": []},
+        },
+        {
+            "id": entry_id([key_b]),
+            "keys": [key_b],
+            "purposes": ["boundary"],
+            "last_outcome": "pass",
+            "ever_passed": True,
+            "signature_version": 2,
+            "signature": {"outcome": "success", "issue_reasons": []},
+        },
+    ]
+    return flash_base, initial, cal_ops, entries
+
+
+def _run_item470_concurrent(num_workers: int, group_size_hint: int):
+    flash_base, initial, cal_ops, entries = _item470_fixture()
+    events: list[dict] = []
+    events_lock = threading.Lock()
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        init_bin = td_path / "initial_state.bin"
+        init_bin.write_bytes(bytes(initial.materialize()["nvm"]))
+        cal_json = td_path / "calibration_operations.json"
+        cal_json.write_text(json.dumps({"operations": cal_ops}), encoding="utf-8")
+        corpus_path = td_path / "chains.yaml"
+        base_corpus = dict(empty_corpus(), entries=entries)
+        write_corpus_atomic(corpus_path, base_corpus)
+        corpus_file = td_path / "corpus_envelope.json"
+        corpus_file.write_text(
+            json.dumps(
+                {
+                    "entries": entries,
+                    "config": {"replay_max_entries": 50, "replay_max_wall_time_s": None},
+                }
+            ),
+            encoding="utf-8",
+        )
+        ss_cfg = {
+            "enabled": True,
+            "first_cuts": {
+                "mode": "keys",
+                "fault_types": ["power_loss"],
+                "keys": [
+                    {
+                        "kind": "write",
+                        "function": "put_word",
+                        "call_chain": ["put_range", "table_insert"],
+                        "target": {"range": "store", "offset": 64},
+                        "occurrence": 1,
+                        "index_hint": 0,
+                        "call_chain_occurrence_hint": 1,
+                        "group_size_hint": group_size_hint,
+                    }
+                ],
+            },
+            "max_cuts": 1,
+            "max_new_states": 4,
+            "max_wall_time_s": 60.0,
+            "cross_check_every": 0,
+            "determinism_preflight": 0,
+            "workers": num_workers,
+        }
+        ss_b64 = base64.b64encode(json.dumps(ss_cfg).encode("utf-8")).decode("ascii")
+        fake_profile = SimpleNamespace(
+            name="item470_test",
+            expect=ExpectConfig(control_outcome="success", should_find_issues=False),
+            fault_sweep=SimpleNamespace(
+                phase2_fault=SimpleNamespace(
+                    state_search=RecoveryStateSearchConfig(
+                        enabled=True,
+                        workers=num_workers,
+                        corpus=ChainCorpusConfig(
+                            path=str(corpus_path),
+                            error_on_regression=True,
+                            error_on_different_failure=True,
+                            error_on_not_found=True,
+                            error_on_approximate=True,
+                        ),
+                    )
+                ),
+                trace_replay_cross_check=None,
+                trace_replay_cross_check_every=0,
+                instruction_skip_config=None,
+                rc_injection_config=None,
+                fault_types=["power_loss"],
+                evaluation_mode="execute",
+            ),
+            success_checks=None,
+            known_findings=None,
+        )
+
+        class _CleanReplayWorker(_ParallelReplayWorker):
+            def submit_boot(self, *, state, chain, generation, corpus_replay=False, **_kw) -> int:
+                self._seq += 1
+                seq = self._seq
+                self._busy = True
+                cut_idx = int(chain[-1].get("operation_index", 0)) if chain else 0
+                res = {
+                    "boot_outcome": "success",
+                    "fault_class": "clean",
+                    "fault_injected": True,
+                    "fault_at": cut_idx,
+                    "fault_type": "rs",
+                    "signals": {},
+                }
+                with self._lock:
+                    self._pending_result = (seq, res, [], state, 0.001)
+                    self._busy = False
+                return seq
+
+        def _factory(**kw):
+            return _CleanReplayWorker(
+                worker_id=int(kw["worker_id"]),
+                td_path=td_path,
+                init_bin=init_bin,
+                cal_json=cal_json,
+                initial_identity=initial.identity_hex(),
+                cal_ops=cal_ops,
+                delay_fn=lambda _w, _c, _g, _r: 0.0,
+                events=events,
+                events_lock=events_lock,
+            )
+
+        with mock.patch(
+            "concurrent_state_search.RenodeStateSearchWorker",
+            side_effect=_factory,
+        ):
+            rows = run_concurrent_state_search(
+                repo_root=td_path,
+                renode_test="renode-test",
+                robot_suite="tests/ota_fault_point.robot",
+                profile=fake_profile,
+                robot_vars=[
+                    "PHASE2_STATE_SEARCH_B64:" + ss_b64,
+                    "CHAIN_CORPUS_FILE:" + str(corpus_file),
+                ],
+                work_dir=td_path,
+                renode_remote_server_dir="",
+                num_workers=num_workers,
+            )
+        corpus_ctx = {
+            "path": corpus_path,
+            "output_path": corpus_path,
+            "base": base_corpus,
+            "file_sha256": audit_bootloader._chain_corpus_file_sha256(corpus_path),
+            "config": fake_profile.fault_sweep.phase2_fault.state_search.corpus,
+        }
+        before_bytes = corpus_path.read_bytes()
+        corpus_report, corpus_error = audit_bootloader._finish_chain_corpus(
+            corpus_ctx, fake_profile, rows
+        )
+        after_bytes = corpus_path.read_bytes()
+
+    control_row = {
+        "is_control": True,
+        "fault_at": 0,
+        "fault_requested": 0,
+        "fault_type": "none",
+        "fault_injected": False,
+        "boot_outcome": "success",
+        "fault_class": "clean",
+        "signals": {},
+    }
+    sweep_summary = summarize_runtime_sweep(
+        [control_row] + list(rows),
+        profile=fake_profile,
+        expected_fault_points=1,
+        planned_fault_types=["rs"],
+    )
+    verdict = compute_verdict(sweep_summary, fake_profile.expect)
+    if corpus_error:
+        verdict = "FAIL \u2014 chain corpus " + corpus_error
+    return rows, sweep_summary, verdict, corpus_report, corpus_error, before_bytes, after_bytes
+
+
+def test_item470_first_cut_key_approximate_workers_2_fails_with_config_error() -> None:
+    """Item 470 case 1: workers=2 approximate key fails with config error and no missing_replay_record."""
+    rows, sweep_summary, verdict, corpus_report, corpus_error, before_b, after_b = (
+        _run_item470_concurrent(num_workers=2, group_size_hint=2)
+    )
+    assert len(rows) == 1
+    assert rows[0]["error_kind"] == "first_cut_selection_error"
+    assert rows[0]["error_kind"] in report_enums.ROW_ERROR_KINDS
+    assert rows[0]["error_kind"] != "runner_error"
+    assert "first-cut key 0 resolved as approximate" in verdict
+    assert "missing_replay_record" not in verdict
+    assert "has no replay record" not in verdict
+    assert corpus_error is None
+    assert corpus_report["skipped_reason"] == "first_cut_selection_error"
+    assert before_b == after_b
+    rss = sweep_summary.get("recovery_state_search")
+    assert isinstance(rss, dict)
+    assert rss["stopped_reason"] == "first_cut_selection_error"
+    assert "first-cut key 0 resolved as approximate" in rss["error"]
+
+
+def test_item470_first_cut_key_approximate_workers_1_single_worker_path() -> None:
+    """Item 470 case 2: workers=1 single-worker run_recovery_state_search returns the same error & verdict."""
+    flash_base, _initial, cal_ops, entries = _item470_fixture()
+    runtime_path = ROOT / "scripts" / "run_runtime_fault_sweep.py"
+    tree = ast.parse(runtime_path.read_text(encoding="utf-8"), filename=str(runtime_path))
+    fn_node = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "run_recovery_state_search"
+    )
+    namespace = {
+        "_state_search_preflight": lambda: None,
+        "_state_search_load_calibration_operations": lambda: (cal_ops, len(cal_ops), 0),
+        "reload_images_cached": lambda: None,
+        "_hash_bypass_active": False,
+        "apply_hash_bypass": lambda: None,
+        "_clear_mram_uncorrectable_words": lambda: None,
+        "_replay_storage_geometry": lambda: (flash_base, 512, 4, 0xFF),
+        "select_first_cut_operations": select_first_cut_operations,
+        "RecoverySearchError": RecoverySearchError,
+        "build_first_cut_selection_error_result": build_first_cut_selection_error_result,
+        "chain_corpus": {"entries": entries},
+        "phase2_state_search": {
+            "order": "breadth_first",
+            "replay_only": False,
+            "first_cuts": {
+                "mode": "keys",
+                "fault_types": ["power_loss"],
+                "keys": [
+                    {
+                        "kind": "write",
+                        "function": "put_word",
+                        "call_chain": ["put_range", "table_insert"],
+                        "target": {"range": "store", "offset": 64},
+                        "occurrence": 1,
+                        "index_hint": 0,
+                        "call_chain_occurrence_hint": 1,
+                        "group_size_hint": 2,
+                    }
+                ],
+            },
+        },
+    }
+    exec(
+        compile(ast.Module(body=[fn_node], type_ignores=[]), str(runtime_path), "exec"),
+        namespace,
+        namespace,
+    )
+    rows = namespace["run_recovery_state_search"]()
+    assert len(rows) == 1
+    assert rows[0]["error_kind"] == "first_cut_selection_error"
+    assert rows[0]["error_kind"] != "runner_error"
+    assert rows[0]["recovery_state_search_summary"]["stopped_reason"] == "first_cut_selection_error"
+
+    fake_profile = SimpleNamespace(
+        name="item470_test_single",
+        expect=ExpectConfig(control_outcome="success", should_find_issues=False),
+        fault_sweep=SimpleNamespace(
+            phase2_fault=SimpleNamespace(
+                state_search=RecoveryStateSearchConfig(
+                    enabled=True, workers=1, corpus=ChainCorpusConfig(path="chains.yaml")
+                )
+            ),
+            trace_replay_cross_check=None,
+            trace_replay_cross_check_every=0,
+            instruction_skip_config=None,
+            rc_injection_config=None,
+            fault_types=["power_loss"],
+            evaluation_mode="execute",
+        ),
+        success_checks=None,
+        known_findings=None,
+    )
+    corpus_report, corpus_error = audit_bootloader._finish_chain_corpus(
+        {
+            "path": Path("chains.yaml"),
+            "base": dict(empty_corpus(), entries=entries),
+            "config": fake_profile.fault_sweep.phase2_fault.state_search.corpus,
+        },
+        fake_profile,
+        rows,
+    )
+    assert corpus_error is None
+    assert corpus_report["skipped_reason"] == "first_cut_selection_error"
+
+    control_row = {
+        "is_control": True,
+        "fault_at": 0,
+        "fault_requested": 0,
+        "fault_type": "none",
+        "fault_injected": False,
+        "boot_outcome": "success",
+        "fault_class": "clean",
+        "signals": {},
+    }
+    sweep_summary = summarize_runtime_sweep(
+        [control_row] + rows,
+        profile=fake_profile,
+        expected_fault_points=1,
+        planned_fault_types=["rs"],
+    )
+    verdict = compute_verdict(sweep_summary, fake_profile.expect)
+    assert "first-cut key 0 resolved as approximate" in verdict
+    assert sweep_summary["recovery_state_search"]["stopped_reason"] == "first_cut_selection_error"
+
+
+def test_item470_first_cut_key_matching_group_size_replays_corpus_and_passes() -> None:
+    """Item 470 case 3: with matching group_size_hint=3, both corpus entries replay and verdict passes."""
+    rows, sweep_summary, verdict, corpus_report, corpus_error, _before, _after = (
+        _run_item470_concurrent(num_workers=2, group_size_hint=3)
+    )
+    assert not any(r.get("infrastructure_error") for r in rows)
+    assert corpus_error is None
+    rss = sweep_summary["recovery_state_search"]
+    assert rss["stopped_reason"] == "complete"
+    assert rss["corpus"]["entries_replayed"] == 2
+    assert rss["corpus"]["entries_approximate"] == 0
+    assert verdict.startswith("PASS")

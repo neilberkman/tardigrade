@@ -4343,6 +4343,14 @@ def _campaign_integrity_gate_reason(
         return "campaign incomplete: {} worker OOM kill(s){}".format(
             oom_kills, worker_clause
         )
+    rs_summary = sweep_summary.get("recovery_state_search")
+    if (
+        isinstance(rs_summary, dict)
+        and str(rs_summary.get("stopped_reason") or "").strip()
+        == "first_cut_selection_error"
+    ):
+        selection_error = str(rs_summary.get("error") or "").strip()
+        return selection_error or "first-cut key selection failed"
     if infra_errors:
         return "campaign incomplete: {} infrastructure error(s)".format(infra_errors)
     cross_check_error = sweep_summary.get("trace_replay_cross_check_error")

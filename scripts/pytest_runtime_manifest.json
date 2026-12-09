@@ -211,6 +211,7 @@
     "tests/test_r68_shared_peripheral_cache_and_multi_profile.py": 0.18,
     "tests/test_r68_workers_idle_exit_and_cache_peak.py": 1.3,
     "tests/test_r69_ci_sharding_and_dedup.py": 3.16,
+    "tests/test_r69_corpus_replay_signatures_keys.py": 0.39,
     "tests/test_r69_validation_completeness_snapshot_cap.py": 0.1,
     "tests/test_r69_verdict_classification_soundness.py": 0.1,
     "tests/test_rc_injection.py": 1.18,
