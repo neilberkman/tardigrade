@@ -2179,7 +2179,8 @@ the frame can use state learned from earlier responses. If a callable returns
 without leaving an unanswered `response_predicate` pending. Set
 `require_previous_reset_kind="firmware_requested"` (or another reset kind) to
 bind a frame to the transition that starts its target boot. A mismatch records
-a `cancelled` event instead of delivering the frame.
+an intentional `reset_cancelled` event instead of delivering the frame, so the
+unused frame does not fail `stimulus_completion`.
 
 For request/response protocols over UART, `stimulus.uart_session(...)` and
 `stimulus.queue_exchange(...)` provide a managed UART transport that handles
@@ -2220,10 +2221,13 @@ to `cancel_pending()` withdraws only that owner's undelivered frames (across
 all boots when `boot_index=None`, or on one boot when `boot_index` is set),
 leaving frames queued by other scripts or hooks untouched. `stimulus.on_boot(callback, key=None)` invokes `callback(boot_index,
 previous_reset_kind)` once after each physical boot completes; restoring a
-snapshot of the same boot does not invoke it again. If a response predicate
-returns false, the API records `response_rejected` and cancels later frames for
-the same boot and idle symbol, allowing a refused sequence to terminate
-without leaving its FIFO blocked.
+snapshot of the same boot does not invoke it again. A `UartSession` routes each parsed line (including echoed commands or log lines
+emitted before the reply) only to waiting frames queued on that session or
+peripheral. A `response_predicate` receives each parsed response line and may
+return `True` to complete the frame, `None` to ignore the line as unrelated
+("not mine") and keep waiting, or `False` to record `response_rejected` and
+cancel later frames for the same boot, idle symbol, and session, allowing a
+refused sequence to terminate without leaving its FIFO blocked.
 
 `stimulus.on_reset(callback, key=None)` invokes `callback(boot_index, reset_kind)` at
 reset entry for the retiring boot, including firmware-requested, unsolicited,

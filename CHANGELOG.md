@@ -1301,6 +1301,18 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- `stimulus_early_stop` now expires all remaining pending stimulus frames
+  (including undelivered frames) at the final slice when success criteria have
+  already held, releasing the boot for normal classification (`success` plus
+  `stimulus_incomplete`) instead of turning it into a budget `timeout`;
+  `docs/performance-tuning.md` and `docs/writing-profiles.md` now state how
+  `off` vs `slice`/`immediate` interact with queued frames and the default
+  half-budget response deadline.
+- `StimulusAPI` (`scripts/stimulus.py`) now records `require_previous_reset_kind`
+  mismatches as intentional `reset_cancelled` events (so unused frames pass
+  `stimulus_completion`), routes `UartSession` lines only to waiting frames on
+  that session/peripheral, and treats a `response_predicate` returning `None`
+  as "not mine" (ignoring echoed commands or log lines instead of rejecting).
 - Clarified `fault_sweep.reset_mode` in `docs/writing-profiles.md` and
   `scripts/profile_schema.py` (both `warm` and `cold` run `machine Reset` and
   clear `volatile_regions` without recreating peripherals; `cold` also saves
