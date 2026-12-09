@@ -490,8 +490,13 @@ def require_bounded_state_search_report(
     if evidence_policy == "complete":
         summary = _required_object(payload, "summary", "report")
         runtime = _required_object(summary, "runtime_sweep", "summary")
+        runtime_view = dict(runtime)
+        if "chain_corpus" not in runtime_view and isinstance(
+            summary.get("chain_corpus"), dict
+        ):
+            runtime_view["chain_corpus"] = summary["chain_corpus"]
         reason = complete_state_search_policy_reason(
-            dict(runtime), allow_empty_corpus=allow_empty_corpus
+            runtime_view, allow_empty_corpus=allow_empty_corpus
         )
         if reason is not None:
             raise ValueError(reason)

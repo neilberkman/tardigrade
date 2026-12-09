@@ -3502,6 +3502,11 @@ def _finish_chain_corpus(context, profile, rows):
     # that intentionally did not replay it.
     budget["configured"] = True
     budget["entries_available"] = len(base.get("entries") or ())
+    budget["entry_cut_counts"] = {
+        str(entry["id"]): len(entry.get("keys") or entry.get("point_ids") or ())
+        for entry in base.get("entries") or ()
+        if entry.get("id")
+    }
     entries_approximate = count_approximate_records(records)
     budget["entries_approximate"] = entries_approximate
     entries_not_found = int(budget.get("entries_not_found", 0) or 0)
