@@ -16792,6 +16792,46 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
         except Exception:
             return 0
 
+    def _capture_insns_safe():
+        try:
+            raw_insns = getattr(cpu_ref, 'ExecutedInstructions', None)
+            if raw_insns is not None:
+                return as_int(raw_insns)
+        except Exception:
+            pass
+        return None
+
+    def _capture_vtime_s_safe():
+        mach = getattr(monitor, 'Machine', None)
+        if mach is None:
+            return None
+        try:
+            evt = getattr(mach, 'ElapsedVirtualTime', None)
+            if evt is not None:
+                te = getattr(evt, 'TimeElapsed', None)
+                if te is not None and hasattr(te, 'TotalSeconds'):
+                    return float(te.TotalSeconds)
+        except Exception:
+            pass
+        return None
+
+    def _is_exc_return_or_lockup_pc(pc_val):
+        pc_u32 = int(pc_val) & 0xFFFFFFFF
+        return bool((pc_u32 & 0xF0000000) == 0xF0000000 or (pc_u32 & ~1) == 0xEFFFFFFE)
+
+    pc_expected_range = globals().get('_active_runfor_pc_expected_range')
+
+    def _is_outside_pc_expected_range(pc_val):
+        if pc_expected_range is None:
+            return False
+        try:
+            lo = int(pc_expected_range[0])
+            hi = int(pc_expected_range[1])
+            pc_norm = int(pc_val) & ~1
+            return not (lo <= pc_norm < hi)
+        except Exception:
+            return False
+
     def _inspect_unmapped_fetch(pc_aligned):
         periph = None
         periph_name = None
@@ -16960,7 +17000,102 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
 
     _prev_early_pause = globals().get('_active_runfor_early_pause')
     globals()['_active_runfor_early_pause'] = _request_early_pause
-    watchdog = _runfor_threading.Timer(watchdog_s, stop_stalled_runfor)
+    start_insns = _capture_insns_safe()
+    start_vtime = _capture_vtime_s_safe()
+    stuck_state = {
+        'detected': False,
+        'pc': None,
+        'pc_int': None,
+        'instructions': None,
+        'source': None,
+    }
+    try:
+        _stuck_poll_s = max(
+            0.01, float(globals().get('_stuck_pc_poll_interval_s', 0.5) or 0.5)
+        )
+    except Exception:
+        _stuck_poll_s = 0.5
+    wd_lock = _runfor_threading.Lock()
+
+    def _check_stuck_invalid_pc(cur_pc, cur_insns, cur_vtime):
+        zero_insns = (
+            start_insns is not None
+            and cur_insns is not None
+            and cur_insns == start_insns
+        )
+        zero_vtime = (
+            start_vtime is not None
+            and cur_vtime is not None
+            and cur_vtime <= start_vtime
+        )
+        if not zero_insns:
+            return None
+        if _is_exc_return_or_lockup_pc(cur_pc) and (zero_vtime or start_vtime is None):
+            return 'exc_return_zero_progress_cpu_lockup'
+        if zero_vtime and _is_outside_pc_expected_range(cur_pc):
+            return 'stuck_invalid_pc_zero_progress'
+        return None
+
+    def _trigger_watchdog(stuck_src, cur_pc, cur_insns):
+        with wd_lock:
+            if _runfor_exited.is_set():
+                return
+            if stuck_src is not None:
+                stuck_state['detected'] = True
+                stuck_state['pc_int'] = cur_pc
+                stuck_state['pc'] = fmt_u32(cur_pc)
+                stuck_state['instructions'] = cur_insns
+                stuck_state['source'] = stuck_src
+            state['fired'] = True
+        stop_stalled_runfor()
+
+    def _watchdog_loop():
+        deadline = _time.time() + watchdog_s
+        exc_hits = 0
+        oor_hits = 0
+        while not _runfor_exited.is_set():
+            rem = deadline - _time.time()
+            if rem <= 0.0:
+                cur_pc = _capture_pc_aligned()
+                cur_insns = _capture_insns_safe()
+                cur_vtime = _capture_vtime_s_safe()
+                stuck_src = _check_stuck_invalid_pc(cur_pc, cur_insns, cur_vtime)
+                _trigger_watchdog(stuck_src, cur_pc, cur_insns)
+                return
+            if _runfor_exited.wait(min(_stuck_poll_s, rem)):
+                return
+            if _runfor_exited.is_set():
+                return
+            cur_pc = _capture_pc_aligned()
+            if _runfor_exited.is_set():
+                return
+            if not (
+                _is_exc_return_or_lockup_pc(cur_pc)
+                or _is_outside_pc_expected_range(cur_pc)
+            ):
+                exc_hits = 0
+                oor_hits = 0
+                continue
+            cur_insns = _capture_insns_safe()
+            cur_vtime = _capture_vtime_s_safe()
+            stuck_src = _check_stuck_invalid_pc(cur_pc, cur_insns, cur_vtime)
+            if stuck_src == 'exc_return_zero_progress_cpu_lockup':
+                exc_hits += 1
+                oor_hits = 0
+                if exc_hits >= 2:
+                    _trigger_watchdog(stuck_src, cur_pc, cur_insns)
+                    return
+            elif stuck_src == 'stuck_invalid_pc_zero_progress':
+                oor_hits += 1
+                exc_hits = 0
+                if oor_hits >= 4:
+                    _trigger_watchdog(stuck_src, cur_pc, cur_insns)
+                    return
+            else:
+                exc_hits = 0
+                oor_hits = 0
+
+    watchdog = _runfor_threading.Thread(target=_watchdog_loop)
     watchdog.daemon = True
     watchdog.start()
     started = _time.time()
@@ -16974,9 +17109,15 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
     except Exception as exc:
         runfor_exception = exc
     finally:
-        _runfor_exited.set()
+        with wd_lock:
+            _runfor_exited.set()
+            _wd_fired = bool(state['fired'] or stuck_state['detected'])
         globals()['_active_runfor_early_pause'] = _prev_early_pause
-        watchdog.cancel()
+        if _wd_fired:
+            try:
+                watchdog.join(2.0)
+            except Exception:
+                pass
         if state_changed_delegate is not None and machine_ref is not None:
             try:
                 machine_ref.StateChanged -= state_changed_delegate
@@ -17063,6 +17204,64 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
             'error_kind': 'runfor_exception',
             'pc': fmt_u32(pc_aligned),
             'message': 'RunFor failed: {}'.format(runfor_exception),
+        }
+    if stuck_state['detected']:
+        stuck_pc_int = int(stuck_state['pc_int']) & 0xFFFFFFFF
+        stuck_pc_str = stuck_state['pc'] or fmt_u32(stuck_pc_int)
+        vtor_str = None
+        reset_vec_val = None
+        hf_vec_val = None
+        ipsr_val = 0
+        try:
+            ipsr_val = as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF
+        except Exception:
+            ipsr_val = 0
+        try:
+            vtor_val = as_int(bus.ReadDoubleWord(0xE000ED08)) & 0xFFFFFFFF
+            vtor_str = fmt_u32(vtor_val)
+            reset_vec_val = as_int(bus.ReadDoubleWord(vtor_val + 4)) & 0xFFFFFFFF
+            hf_vec_val = as_int(bus.ReadDoubleWord(vtor_val + 12)) & 0xFFFFFFFF
+        except Exception:
+            pass
+        erased_fill_fn = globals().get('_runtime_erase_fill_byte')
+        if callable(erased_fill_fn):
+            try:
+                ef_b = int(erased_fill_fn()) & 0xFF
+            except Exception:
+                ef_b = 0xFF
+        else:
+            ef_b = int(globals().get('memory_erase_fill', 0xFF) or 0xFF) & 0xFF
+        erased_w32 = (ef_b << 24) | (ef_b << 16) | (ef_b << 8) | ef_b
+        is_erased_vec = bool(
+            (reset_vec_val is not None and (
+                reset_vec_val == erased_w32
+                or (erased_w32 == 0xFFFFFFFF and (reset_vec_val & 0xFFFFFFF0) == 0xFFFFFFF0)
+            ))
+            or (hf_vec_val is not None and (
+                hf_vec_val == erased_w32
+                or (erased_w32 == 0xFFFFFFFF and (hf_vec_val & 0xFFFFFFF0) == 0xFFFFFFF0)
+            ))
+        )
+        stuck_source = (
+            'exc_return_zero_progress_erased_vector'
+            if is_erased_vec
+            else (stuck_state['source'] or 'exc_return_zero_progress_cpu_lockup')
+        )
+        return {
+            'firmware_boot_fault': True,
+            'stuck_lockup': True,
+            'error_kind': 'lockup_erased_vector' if is_erased_vec else 'cpu_lockup',
+            'pc': stuck_pc_str,
+            'pc_int': stuck_pc_int,
+            'vtor': vtor_str,
+            'reset_vector': fmt_u32(reset_vec_val) if reset_vec_val is not None else None,
+            'hardfault_vector': fmt_u32(hf_vec_val) if hf_vec_val is not None else None,
+            'ipsr': ipsr_val,
+            'instructions': stuck_state['instructions'],
+            'erased_vector_lockup': bool(is_erased_vec),
+            'architectural_lockup': not bool(is_erased_vec),
+            'source': stuck_source,
+            'message': 'CPU stuck with zero progress at {}'.format(stuck_pc_str),
         }
     if not state['fired']:
         return None
@@ -18799,6 +18998,23 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     _pb_rem_fn = globals().get('_point_budget_remaining_s')
     _pb_reason_fn = globals().get('_point_budget_timeout_reason')
 
+    _eff_pc_slot_run = (
+        (effective_criteria or {}).get('pc_in_slot')
+        if isinstance(effective_criteria, dict)
+        else None
+    ) or globals().get('success_pc_slot')
+    _eff_vec_off_run = (
+        (effective_criteria or {}).get('vector_table_offset')
+        if isinstance(effective_criteria, dict)
+        else None
+    )
+    if _eff_vec_off_run is None:
+        _eff_vec_off_run = globals().get('success_vector_offset', 0)
+    _active_pc_expected_range = None
+    if _eff_pc_slot_run and _eff_pc_slot_run in slot_ranges:
+        _s_lo_r, _s_hi_r = slot_ranges[_eff_pc_slot_run]
+        _active_pc_expected_range = (_s_lo_r + int(_eff_vec_off_run or 0), _s_hi_r)
+
     def _run_for_tracked(duration, call_label, is_settle=False):
         _stim0 = _stim_time_fn() if callable(_stim_time_fn) else 0.0
         _was_obs = bool(_fpr_observer is not None and getattr(_fpr_observer, 'Observed', False))
@@ -18845,6 +19061,8 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             globals()['_active_interruptible_runfor_observer'] = _fpr_observer
         else:
             globals()['_active_interruptible_runfor_observer'] = None
+        _prev_pc_range = globals().get('_active_runfor_pc_expected_range')
+        globals()['_active_runfor_pc_expected_range'] = _active_pc_expected_range
         _rf_t0 = _time.time()
         try:
             _err = runfor_guard(
@@ -18855,6 +19073,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             )
         finally:
             _rf_dt = max(0.0, _time.time() - _rf_t0)
+            globals()['_active_runfor_pc_expected_range'] = _prev_pc_range
             globals()['_active_interruptible_runfor_observer'] = _prev_int_obs
             if _fpr_observer is not None and not is_settle:
                 try:
@@ -18959,18 +19178,53 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         else 'wall_timeout({:.1f}s;point_budget)'.format(max(0.0, _time.time() - t0))
                     )
                 elif runfor_infrastructure_error.get('firmware_boot_fault'):
-                    unmapped_fetch_observation = dict(runfor_infrastructure_error)
-                    runfor_infrastructure_error = None
-                    reason = str(
-                        unmapped_fetch_observation.get('error_kind') or 'unmapped_fetch'
-                    )
+                    if runfor_infrastructure_error.get('stuck_lockup'):
+                        lockup_state['detected'] = True
+                        lockup_state['erased_vector_lockup'] = bool(
+                            runfor_infrastructure_error.get('erased_vector_lockup')
+                        )
+                        lockup_state['architectural_lockup'] = bool(
+                            runfor_infrastructure_error.get('architectural_lockup', True)
+                        )
+                        lockup_state['pc'] = runfor_infrastructure_error.get('pc')
+                        lockup_state['ipsr'] = runfor_infrastructure_error.get('ipsr')
+                        lockup_state['vtor'] = runfor_infrastructure_error.get('vtor')
+                        if runfor_infrastructure_error.get('reset_vector') is not None:
+                            lockup_state['reset_vector'] = runfor_infrastructure_error.get('reset_vector')
+                        if runfor_infrastructure_error.get('hardfault_vector') is not None:
+                            lockup_state['hardfault_vector'] = runfor_infrastructure_error.get('hardfault_vector')
+                        lockup_state['instructions'] = int(
+                            runfor_infrastructure_error.get('instructions')
+                            if runfor_infrastructure_error.get('instructions') is not None
+                            else instructions_executed
+                        )
+                        lockup_state['source'] = str(
+                            runfor_infrastructure_error.get('source')
+                            or 'exc_return_zero_progress_cpu_lockup'
+                        )
+                        reason = str(
+                            runfor_infrastructure_error.get('error_kind') or 'cpu_lockup'
+                        )
+                        runfor_infrastructure_error = None
+                        try:
+                            cpu_ref.IsHalted = True
+                        except Exception:
+                            pass
+                    else:
+                        unmapped_fetch_observation = dict(runfor_infrastructure_error)
+                        runfor_infrastructure_error = None
+                        reason = str(
+                            unmapped_fetch_observation.get('error_kind') or 'unmapped_fetch'
+                        )
                 else:
                     reason = 'runfor_infrastructure_error'
                 break
-            _slice_vtime_after = (
-                _current_rel_virtual_s()
-                if stimulus_early_stop_state.get('halted_mid_slice')
-                else None
+            _slice_vtime_after = _current_rel_virtual_s()
+            _slice_vtime_zero = bool(
+                '_slice_vtime_before' in locals()
+                and _slice_vtime_before is not None
+                and _slice_vtime_after is not None
+                and _slice_vtime_after <= _slice_vtime_before
             )
             if (
                 stimulus_early_stop_state.get('halted_mid_slice')
@@ -18979,9 +19233,10 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 and _slice_vtime_after is not None
                 and _slice_vtime_after >= _slice_vtime_before
             ):
-                emulated_s += min(active_slice_s, _slice_vtime_after - _slice_vtime_before)
+                _slice_emulated_added = min(active_slice_s, _slice_vtime_after - _slice_vtime_before)
             else:
-                emulated_s += active_slice_s
+                _slice_emulated_added = active_slice_s
+            emulated_s += _slice_emulated_added
             timing_counters['emulated_s'] = emulated_s
             native_stop_sync = globals().get('_sync_native_calibration_stop')
             if native_stop_sync is not None:
@@ -19122,13 +19377,32 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     pass
                 reason = 'cpu_lockup'
                 break
-            if (pc_now & 0xFFFFFFF0) == 0xFFFFFFF0 and instruction_delta == 0:
+            _pc_in_exc_return = (pc_now & 0xF0000000) == 0xF0000000
+            _pc_outside_expected = (
+                _active_pc_expected_range is not None
+                and not (
+                    _active_pc_expected_range[0]
+                    <= (pc_now & ~1)
+                    < _active_pc_expected_range[1]
+                )
+            )
+            if instruction_delta == 0 and (
+                _pc_in_exc_return
+                or (_slice_vtime_zero and _pc_outside_expected)
+            ):
+                if _slice_vtime_zero:
+                    emulated_s = max(0.0, emulated_s - _slice_emulated_added)
+                    timing_counters['emulated_s'] = emulated_s
                 _vtor_now_lu = as_int(bus.ReadDoubleWord(0xE000ED08)) & 0xFFFFFFFF
                 _vec_erased_lu, _rv_lu, _hf_lu = _verify_vtor_erased_vectors(_vtor_now_lu)
                 lockup_state['detected'] = True
                 lockup_state['erased_vector_lockup'] = bool(_vec_erased_lu)
                 lockup_state['architectural_lockup'] = not bool(_vec_erased_lu)
-                lockup_state['pc'] = fmt_u32(pc_now)
+                lockup_state['pc'] = (
+                    fmt_u32(pc_now)
+                    if (pc_now & 0xFFFFFFFF) == 0xFFFFFFFF
+                    else fmt_u32(pc_now & ~1)
+                )
                 lockup_state['ipsr'] = int(_read_cpu_ipsr(cpu_ref))
                 lockup_state['vtor'] = fmt_u32(_vtor_now_lu)
                 if _rv_lu is not None:
@@ -19139,7 +19413,11 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 lockup_state['source'] = (
                     'exc_return_zero_progress_erased_vector'
                     if _vec_erased_lu
-                    else 'exc_return_zero_progress_cpu_lockup'
+                    else (
+                        'exc_return_zero_progress_cpu_lockup'
+                        if _pc_in_exc_return
+                        else 'stuck_invalid_pc_zero_progress'
+                    )
                 )
                 if approved_dwell_state is not None and approved_dwell_state.get('started'):
                     approved_dwell_state['end_emulated_s'] = round(emulated_s, 6)
