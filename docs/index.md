@@ -4,6 +4,7 @@
 
 - [Getting started](getting-started.md)
 - [Installation, debug sessions, and repro export](installed-command.md)
+- [Command-line reference](cli-reference.md)
 - [How Tardigrade works](how-it-works.md)
 - [Profile reference](writing-profiles.md)
 - [Recovery chain corpus](chain-corpus.md)

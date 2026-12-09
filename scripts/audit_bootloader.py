@@ -1423,51 +1423,59 @@ def path_option_strings(
 
 
 def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
-    from env_options import format_command_env_epilog
+    from cli_option_specs import SHARED_AUDIT_OPTION_HELP, format_command_epilog
+
     parser = argparse.ArgumentParser(
         prog=prog,
         description="Profile-driven bootloader fault-injection audit.",
         allow_abbrev=False,
-        epilog=format_command_env_epilog("audit"),
+        epilog=format_command_epilog("audit"),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     _mark_path_action(
         parser.add_argument(
             "--profile", required=True,
-            help="Path to a YAML bootloader profile.",
+            help=SHARED_AUDIT_OPTION_HELP["--profile"],
         )
     )
     _mark_path_action(
-        parser.add_argument("--output", required=True, help="Output JSON report path.")
+        parser.add_argument(
+            "--output", required=True,
+            help=SHARED_AUDIT_OPTION_HELP["--output"],
+        )
     )
     parser.add_argument(
         "--resume-state-search", metavar="CHECKPOINT", type=Path,
-        help="Continue a limited recovery search with this invocation's state and time budgets.",
+        help=SHARED_AUDIT_OPTION_HELP["--resume-state-search"],
     )
     parser.add_argument(
         "--corpus", type=Path,
-        help="Read and atomically update this recovery-chain corpus (overrides the profile path).",
+        help=SHARED_AUDIT_OPTION_HELP["--corpus"],
     )
     parser.add_argument(
         "--corpus-output", type=Path, default=None,
-        help=(
-            "Write updated corpus, sharded deltas, and rejected updates here so "
-            "corpus.path / --corpus can remain read-only."
-        ),
+        help=SHARED_AUDIT_OPTION_HELP["--corpus-output"],
     )
     from clause_mapping import load_mapping
-    parser.add_argument("--clause-map", type=Path, help="Replacement YAML mapping for report evidence.")
+    parser.add_argument(
+        "--clause-map", type=Path,
+        help=SHARED_AUDIT_OPTION_HELP["--clause-map"],
+    )
     add_report_options(parser)
     parser.add_argument(
         "--evaluation-mode",
         choices=("state", "execute"),
         default="state",
-        help="Fault evaluation: state (fast Python simulation) or execute (CPU boot). Default: state.",
+        help=(
+            "Fault evaluation mode: state (fast Python simulation) or execute (CPU boot). "
+            "Overrides profile fault_sweep.evaluation_mode (when omitted, the profile's mode applies — "
+            "defaulting to execute on executable platforms and state on non-executable platforms)."
+        ),
     )
     parser.add_argument(
         "--renode-test",
         default=DEFAULT_RENODE_TEST,
-        help="renode-test executable path, or docker://IMAGE to run inside Docker.",
+        help=SHARED_AUDIT_OPTION_HELP["--renode-test"],
     )
     _mark_path_action(
         parser.add_argument(
@@ -1499,16 +1507,13 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--fault-end", type=int, default=None,
-        help="Last fault point to test (exclusive; default: max_writes).",
+        help="Stop before this fault point (exclusive; default: max_writes).",
     )
     parser.add_argument(
         "--max-cuts",
         type=int,
         default=None,
-        help=(
-            "Evenly sample at most N program and erase cuts, including the "
-            "first and last cut of every selected operation kind."
-        ),
+        help=SHARED_AUDIT_OPTION_HELP["--max-cuts"],
     )
     parser.add_argument(
         "--full-first-cut-states",
@@ -1523,22 +1528,19 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
         "--results-dir",
         type=Path,
         default=None,
-        help="Directory for retained run artifacts (default: <repo-root>/results).",
+        help=SHARED_AUDIT_OPTION_HELP["--results-dir"],
     )
     parser.add_argument(
         "--point-budget-s",
         type=float,
         default=None,
-        help="Wall-clock budget in seconds for each fault point and all of its boots.",
+        help=SHARED_AUDIT_OPTION_HELP["--point-budget-s"],
     )
     parser.add_argument(
         "--control-budget-s",
         type=float,
         default=None,
-        help=(
-            "Wall-clock budget in seconds for the clean control boot "
-            "(separate from --point-budget-s; falls back to OTA_RENODE_CONTROL_TIMEOUT_S)."
-        ),
+        help=SHARED_AUDIT_OPTION_HELP["--control-budget-s"],
     )
     parser.add_argument(
         "--sweep-deadline-s",
@@ -1561,43 +1563,37 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
     parser.add_argument(
         "--target-revision",
         default=None,
-        help="Revision under test, recorded verbatim in the report.",
+        help=SHARED_AUDIT_OPTION_HELP["--target-revision"],
     )
     parser.add_argument(
         "--fail-on-unclassified-findings",
         action="store_true",
-        help="Fail only when a finding does not match exactly one known class.",
+        help=SHARED_AUDIT_OPTION_HELP["--fail-on-unclassified-findings"],
     )
     parser.add_argument(
         "--require-complete-state-search",
         action="store_true",
-        help="Fail unless the recovery state search completed with all evidence checked.",
+        help=SHARED_AUDIT_OPTION_HELP["--require-complete-state-search"],
     )
     parser.add_argument(
         "--allow-empty-corpus",
         action="store_true",
-        help=(
-            "Allow a configured zero-entry corpus under the complete "
-            "state-search policy or replay-only searches."
-        ),
+        help=SHARED_AUDIT_OPTION_HELP["--allow-empty-corpus"],
     )
     parser.add_argument(
         "--require-expected-points",
         action="store_true",
-        help="Fail when an expect.points cut is outside the requested plan.",
+        help=SHARED_AUDIT_OPTION_HELP["--require-expected-points"],
     )
     parser.add_argument(
         "--assert-expected-points",
         action="store_true",
-        help=(
-            "Return assertion failure when expect.points fails, even with "
-            "--no-assert-verdict."
-        ),
+        help=SHARED_AUDIT_OPTION_HELP["--assert-expected-points"],
     )
     parser.add_argument(
         "--keep-run-artifacts",
         action="store_true",
-        help="Retain per-run Renode logs and Robot artifacts under results/audit_runs/.",
+        help="Retain per-run Renode logs and Robot artifacts under <--results-dir, else <repo-root>/results>/audit_runs/.",
     )
     parser.add_argument(
         "--debug",
@@ -1741,10 +1737,7 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
         parser.add_argument(
             "--repo-root",
             default="",
-            help=(
-                "Override repo root path. Useful when running via symlinks to "
-                "avoid space-in-path issues (e.g. /tmp/tardigrade_repo)."
-            ),
+            help=SHARED_AUDIT_OPTION_HELP["--repo-root"],
         )
     )
     parser.add_argument(

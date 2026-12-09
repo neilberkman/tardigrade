@@ -1026,10 +1026,14 @@ def _file_version(path: Path) -> tuple[int, int, int, int, int] | None:
 
 
 def _parser(prog: str | None = None) -> argparse.ArgumentParser:
+    from cli_option_specs import format_command_epilog
+
     parser = argparse.ArgumentParser(
         prog=prog,
         description="Record Tardigrade campaign resources and enforce explicit budgets.",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("perf", env_command=""),
     )
     commands = parser.add_subparsers(dest="action", required=True)
 
@@ -1037,6 +1041,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         "analyze",
         help="summarize an existing audit report",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("perf analyze", env_command=""),
     )
     analyze.add_argument("--audit-report", required=True, type=Path, help="Audit JSON report path to analyze.")
     analyze.add_argument("--output", type=Path, help="Optional JSON output path (default: stdout).")
@@ -1046,6 +1052,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         "record",
         help="measure a command and optionally its audit report",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("perf record", env_command=""),
     )
     record.add_argument("--output", required=True, type=Path, help="Output JSON measurement path.")
     record.add_argument("--audit-report", type=Path, help="Audit JSON report produced by the wrapped command.")
@@ -1054,7 +1062,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         "--sample-interval-ms",
         type=float,
         default=50.0,
-        help="Resource sampling interval in milliseconds (default: 50.0).",
+        help="Resource sampling interval in milliseconds (>0; default: 50.0).",
     )
     record.add_argument(
         "command",
@@ -1066,6 +1074,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         "check",
         help="check a saved measurement or audit report against a budget",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("perf check", env_command=""),
     )
     check_input = check.add_mutually_exclusive_group(required=True)
     check_input.add_argument("--measurement", type=Path, help="Saved measurement JSON file to check.")

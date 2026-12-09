@@ -609,141 +609,143 @@ def run_audit(
         shutil.rmtree(pgid_registry_dir, ignore_errors=True)
 
 
-def main(argv=None):
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv and raw_argv[0] == "perf":
-        sys.path.insert(0, str(RUNTIME / "scripts"))
-        import performance_budget as perf_mod
+def build_arg_parser(runner: str | None = None) -> argparse.ArgumentParser:
+    scripts_path = str(RUNTIME / "scripts")
+    if scripts_path not in sys.path:
+        sys.path.insert(0, scripts_path)
+    from cli_option_specs import SHARED_AUDIT_OPTION_HELP, format_command_epilog
 
-        return perf_mod.main(raw_argv[1:], prog="tardigrade perf")
+    resolved_runner = os.environ.get("RENODE_TEST", "renode-test") if runner is None else runner
 
     parser = argparse.ArgumentParser(prog="tardigrade", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
-    doctor_cmd = commands.add_parser("doctor", help="check the local execution environment", allow_abbrev=False)
-    runner = os.environ.get("RENODE_TEST", "renode-test")
-    doctor_cmd.add_argument("--renode-test", default=runner)
+    doctor_cmd = commands.add_parser(
+        "doctor",
+        help="check the local execution environment",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("doctor"),
+    )
+    doctor_cmd.add_argument(
+        "--renode-test",
+        default=resolved_runner,
+        help="Path to the renode-test executable to check (default: $RENODE_TEST or renode-test).",
+    )
     check_cmd = commands.add_parser(
         "check",
         help="validate one or more profiles without launching Renode",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("check", env_command=""),
     )
     check_cmd.add_argument(
         "--profile",
         action="append",
         required=True,
         type=Path,
-        help="profile YAML path to validate (repeat to check multiple profiles)",
+        help="Profile YAML path to validate (repeatable).",
     )
     check_cmd.add_argument(
         "--strict-profile",
         action="store_true",
-        help="enable strict profile validation (asset containment and observable criteria)",
+        help="Enable strict profile validation (asset containment and observable criteria).",
     )
     check_cmd.add_argument(
         "--allow-unknown-keys",
         action="store_true",
-        help="allow unknown profile keys during local migration (ignored with --strict-profile)",
+        help="Allow unknown profile keys during local migration (ignored with --strict-profile).",
     )
     check_cmd.add_argument(
         "--repo-root",
         type=Path,
-        help="target checkout used by profile paths",
+        help="Target checkout used to resolve relative paths inside the profile.",
     )
     check_cmd.add_argument(
         "--require-complete-state-search",
         action="store_true",
-        help="enforce complete state-search corpus preflight (refuse an empty configured corpus unless --allow-empty-corpus is set)",
+        help="Enforce complete state-search corpus preflight (refuse an empty configured corpus unless --allow-empty-corpus is set).",
     )
     check_cmd.add_argument(
         "--allow-empty-corpus",
         action="store_true",
-        help="allow a configured chain corpus with zero active entries under --require-complete-state-search or replay_only",
+        help="Allow a configured chain corpus with zero active entries under --require-complete-state-search or replay_only.",
     )
-    init = commands.add_parser("init", help="derive a starter profile from build artifacts", allow_abbrev=False)
-    init.add_argument("--bootloader", required=True, type=Path)
-    init.add_argument("--primary", required=True, type=Path)
-    init.add_argument("--update", required=True, type=Path)
-    init.add_argument("--build-dir", type=Path, help="bootloader build containing zephyr/ or a NuttX .config")
-    init.add_argument("--output", required=True, type=Path)
-    init.add_argument("--control", action="store_true", help="boot the completed profile once")
-    init.add_argument("--renode-test", default=runner)
-    init.add_argument("--timeout", type=float, default=300.0, help="control wall-clock budget in seconds (default: 300)")
+    init = commands.add_parser(
+        "init",
+        help="derive a starter profile from build artifacts",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("init"),
+    )
+    init.add_argument("--bootloader", required=True, type=Path, help="Bootloader ELF or binary artifact path.")
+    init.add_argument("--primary", required=True, type=Path, help="Primary (currently installed) slot firmware image path.")
+    init.add_argument("--update", required=True, type=Path, help="Update (candidate) slot firmware image path.")
+    init.add_argument("--build-dir", type=Path, help="Bootloader build directory containing zephyr/ or a NuttX .config.")
+    init.add_argument("--output", required=True, type=Path, help="Output starter profile YAML path.")
+    init.add_argument("--control", action="store_true", help="Boot the completed starter profile once and write <stem>.control.json.")
+    init.add_argument(
+        "--renode-test",
+        default=resolved_runner,
+        help="Path to renode-test or docker://IMAGE used when --control is set (default: $RENODE_TEST or renode-test).",
+    )
+    init.add_argument("--timeout", type=float, default=300.0, help="Control-boot wall-clock budget in seconds (>0; default: 300).")
     audit = commands.add_parser(
         "audit",
         help="run the profile-driven bootloader audit",
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("audit"),
     )
-    audit.add_argument("--profile", required=True, type=Path)
-    audit.add_argument("--output", required=True, type=Path)
-    audit.add_argument("--repo-root", type=Path, help="target checkout used by profile paths")
-    audit.add_argument("--clause-map", type=Path, help="replace the software update clause mapping")
-    audit.add_argument("--renode-test", default=runner)
-    audit.add_argument("--resume-state-search", type=Path, metavar="CHECKPOINT",
-                       help="continue a recovery search from its checkpoint")
-    audit.add_argument("--corpus", type=Path,
-                       help="read and update a recovery-chain corpus")
+    audit.add_argument("--profile", required=True, type=Path, help=SHARED_AUDIT_OPTION_HELP["--profile"])
+    audit.add_argument("--output", required=True, type=Path, help=SHARED_AUDIT_OPTION_HELP["--output"])
+    audit.add_argument("--repo-root", type=Path, help=SHARED_AUDIT_OPTION_HELP["--repo-root"])
+    audit.add_argument("--clause-map", type=Path, help=SHARED_AUDIT_OPTION_HELP["--clause-map"])
+    audit.add_argument("--renode-test", default=resolved_runner, help=SHARED_AUDIT_OPTION_HELP["--renode-test"])
     audit.add_argument(
-        "--corpus-output",
+        "--resume-state-search",
         type=Path,
-        help="write updated corpus / sharded deltas here so corpus.path can stay read-only",
+        metavar="CHECKPOINT",
+        help=SHARED_AUDIT_OPTION_HELP["--resume-state-search"],
     )
-    audit.add_argument(
-        "--results-dir",
-        type=Path,
-        help="directory for retained run artifacts (default: <repo-root>/results)",
-    )
-    audit.add_argument(
-        "--point-budget-s",
-        type=float,
-        help="wall-clock budget in seconds for each fault point and its boot cycles",
-    )
-    audit.add_argument(
-        "--control-budget-s",
-        type=float,
-        help="wall-clock budget in seconds for the clean control boot (separate from --point-budget-s)",
-    )
-    audit.add_argument(
-        "--max-cuts",
-        type=int,
-        help="evenly sample at most this many program and erase cuts",
-    )
-    audit.add_argument(
-        "--target-revision",
-        help="revision under test, recorded verbatim in the report",
-    )
+    audit.add_argument("--corpus", type=Path, help=SHARED_AUDIT_OPTION_HELP["--corpus"])
+    audit.add_argument("--corpus-output", type=Path, help=SHARED_AUDIT_OPTION_HELP["--corpus-output"])
+    audit.add_argument("--results-dir", type=Path, help=SHARED_AUDIT_OPTION_HELP["--results-dir"])
+    audit.add_argument("--point-budget-s", type=float, help=SHARED_AUDIT_OPTION_HELP["--point-budget-s"])
+    audit.add_argument("--control-budget-s", type=float, help=SHARED_AUDIT_OPTION_HELP["--control-budget-s"])
+    audit.add_argument("--max-cuts", type=int, help=SHARED_AUDIT_OPTION_HELP["--max-cuts"])
+    audit.add_argument("--target-revision", help=SHARED_AUDIT_OPTION_HELP["--target-revision"])
     audit.add_argument(
         "--fail-on-unclassified-findings",
         action="store_true",
-        help="fail only when a finding does not match exactly one known class",
+        help=SHARED_AUDIT_OPTION_HELP["--fail-on-unclassified-findings"],
     )
     audit.add_argument(
         "--require-complete-state-search",
         action="store_true",
-        help="fail unless the recovery state search and its evidence are complete",
+        help=SHARED_AUDIT_OPTION_HELP["--require-complete-state-search"],
     )
     audit.add_argument(
         "--allow-empty-corpus",
         action="store_true",
-        help="allow a configured empty corpus under complete-search policy or replay_only",
+        help=SHARED_AUDIT_OPTION_HELP["--allow-empty-corpus"],
     )
     audit.add_argument(
         "--require-expected-points",
         action="store_true",
-        help="fail when an expect.points cut is outside the requested plan",
+        help=SHARED_AUDIT_OPTION_HELP["--require-expected-points"],
     )
     audit.add_argument(
         "--assert-expected-points",
         action="store_true",
-        help="assert expect.points failures even when verdict assertion is disabled",
+        help=SHARED_AUDIT_OPTION_HELP["--assert-expected-points"],
     )
     audit.add_argument(
         "--timeout",
         type=float,
         default=None,
         help=(
-            "optional total audit wall-clock timeout in seconds; forwards --sweep-deadline-s "
-            "for graceful report writing with a hard-kill backstop (does not alter --point-budget-s)"
+            "Optional total audit wall-clock timeout in seconds (>0); forwards --sweep-deadline-s "
+            "for graceful report writing with a hard-kill backstop (does not alter --point-budget-s)."
         ),
     )
     _orig_audit_format_help = audit.format_help
@@ -756,12 +758,9 @@ def main(argv=None):
         }
         lines = ["Forwarded audit options (passed to audit_bootloader.py):"]
         try:
-            scripts_path = str(RUNTIME / "scripts")
-            if scripts_path not in sys.path:
-                sys.path.insert(0, scripts_path)
             import audit_bootloader as _ab
 
-            ab_parser = _ab.build_arg_parser()
+            ab_parser = _ab.build_arg_parser(prog="tardigrade audit")
             for action in ab_parser._actions:
                 if action.help == argparse.SUPPRESS:
                     continue
@@ -785,119 +784,167 @@ def main(argv=None):
                 if help_text:
                     help_text = help_text.replace("%%", "%")
                 lines.append(f"  {opt_spec:<36} {help_text}".rstrip())
-        except Exception:
-            lines.append("  (run scripts/audit_bootloader.py --help for forwarded options)")
-        audit.epilog = "\n".join(lines)
+        except Exception as exc:
+            lines.append(f"  (forwarded options unavailable: {exc})")
+        audit.epilog = format_command_epilog("audit", extra_sections=("\n".join(lines),))
         return _orig_audit_format_help()
 
     audit.format_help = _audit_format_help_with_forwarded  # type: ignore[method-assign]
-    demo = commands.add_parser("demo", help="run the two-profile power-loss demo", allow_abbrev=False)
-    demo.add_argument("--renode-test", default=runner, help="renode-test executable (default: $RENODE_TEST or renode-test)")
-    demo.add_argument("--timeout", type=float, default=600.0, help="wall-clock timeout in seconds per demo profile (default: 600)")
-    demo.add_argument("--workers", type=int, default=1, help="parallel workers per demo profile (1 or 2; default: 1)")
-    demo.add_argument("--output-dir", type=Path, default=Path("results/demo"), help="report directory (default: results/demo)")
-    bisect_parser = commands.add_parser("bisect", help="find a change in a repeated point verdict", allow_abbrev=False)
-    from .verdict_bisect import add_arguments, run as run_bisect
+    demo = commands.add_parser(
+        "demo",
+        help="run the two-profile power-loss demo",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("demo"),
+    )
+    demo.add_argument(
+        "--renode-test",
+        default=resolved_runner,
+        help="Path to the renode-test executable (default: $RENODE_TEST or renode-test).",
+    )
+    demo.add_argument("--timeout", type=float, default=600.0, help="Wall-clock timeout in seconds per demo profile (>0; default: 600).")
+    demo.add_argument("--workers", type=int, default=1, help="Parallel workers per demo profile (1 or 2; default: 1).")
+    demo.add_argument("--output-dir", type=Path, default=Path("results/demo"), help="Report output directory (default: results/demo).")
+    bisect_parser = commands.add_parser(
+        "bisect",
+        help="find a change in a repeated point verdict",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("bisect"),
+    )
+    from .verdict_bisect import add_arguments
     add_arguments(bisect_parser)
-    report = commands.add_parser("report", help="render or rejudge saved audit JSON reports", allow_abbrev=False)
-    report.add_argument("paths", nargs="*", type=Path, help="report files or directories (accepted in every mode)")
-    report.add_argument("--input", action="append", default=[], help="input report JSON file (repeatable; accepted in every mode)")
-    report.add_argument("--output", help="output path (HTML in default mode, JSON with --rejudge, or Markdown with --markdown-summary)")
-    report.add_argument("--junit", type=Path, metavar="FILE", help="write a JUnit XML report to FILE")
-    report.add_argument("--sarif", type=Path, metavar="FILE", help="write a SARIF 2.1.0 report to FILE")
-    report.add_argument("--html", type=Path, metavar="FILE", help="write an HTML report to FILE")
-    report.add_argument("--elf", type=Path, help="ELF with debug line information (applies only with --junit, --sarif, or --html)")
-    report.add_argument("--clause-map", type=Path, help="replace the saved clause mapping (applies with --output or --junit/--sarif/--html)")
+    report = commands.add_parser(
+        "report",
+        help="render or rejudge saved audit JSON reports",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("report", env_command=""),
+    )
+    report.add_argument("paths", nargs="*", type=Path, help="Report JSON files or directories (accepted in every mode).")
+    report.add_argument("--input", action="append", default=[], help="Input report JSON file (repeatable; accepted in every mode).")
+    report.add_argument("--output", help="Output path (HTML in default mode, JSON with --rejudge, or Markdown with --markdown-summary).")
+    report.add_argument("--junit", type=Path, metavar="FILE", help="Write a JUnit XML report to FILE.")
+    report.add_argument("--sarif", type=Path, metavar="FILE", help="Write a SARIF 2.1.0 report to FILE.")
+    report.add_argument("--html", type=Path, metavar="FILE", help="Write an HTML report to FILE.")
+    report.add_argument("--elf", type=Path, help="ELF with debug line information (applies only with --junit, --sarif, or --html).")
+    report.add_argument("--clause-map", type=Path, help="Replace the saved clause mapping (applies with --output or --junit/--sarif/--html).")
     report.add_argument(
         "--markdown-summary",
         action="store_true",
-        help="render a Markdown summary table across one or more reports or directories",
+        help="Render a Markdown summary table across one or more reports or directories.",
     )
     report.add_argument(
         "--fail-on-error",
         action="store_true",
-        help="with --markdown-summary only, exit non-zero when any report failed",
+        help="With --markdown-summary only, exit 1 when any report failed.",
     )
     report.add_argument(
         "--rejudge",
         action="store_true",
-        help="re-evaluate saved report rows against --profile without booting Renode",
+        help="Re-evaluate saved report rows against --profile without booting Renode.",
     )
     report.add_argument(
         "--profile",
         type=Path,
-        help="profile YAML (applies with --rejudge or --junit/--sarif/--html)",
+        help="Profile YAML (applies with --rejudge or --junit/--sarif/--html).",
     )
     report.add_argument(
         "--repo-root",
         type=Path,
-        help="target checkout used by profile paths (applies with --rejudge or --junit/--sarif/--html)",
+        help="Target checkout used by profile paths (applies with --rejudge or --junit/--sarif/--html).",
     )
     report.add_argument(
         "--fail-on-unclassified-findings",
         action="store_true",
-        help="with --rejudge, fail the verdict if unclassified_findings is nonzero",
+        help="With --rejudge, fail the verdict if unclassified_findings is nonzero.",
     )
     report.add_argument(
         "--require-complete-state-search",
         action="store_true",
-        help="with --rejudge, enforce complete state-search policy",
+        help="With --rejudge, enforce complete state-search policy.",
     )
     report.add_argument(
         "--allow-empty-corpus",
         action="store_true",
-        help="with --rejudge and --require-complete-state-search, allow empty corpus",
+        help="With --rejudge and --require-complete-state-search, allow empty corpus.",
     )
     report.add_argument(
         "--require-expected-points",
         action="store_true",
-        help="with --rejudge, enforce expect.points",
+        help="With --rejudge, enforce expect.points.",
     )
-    merge = commands.add_parser("merge-state-search", help="merge recovery state search shard reports", allow_abbrev=False)
-    merge.add_argument("shards", nargs="+", type=Path, metavar="SHARD.json")
-    merge.add_argument("--output", required=True, type=Path)
-    corpus = commands.add_parser("corpus", help="manage recovery-chain corpus files", allow_abbrev=False)
+    merge = commands.add_parser(
+        "merge-state-search",
+        help="merge recovery state search shard reports",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("merge-state-search", env_command=""),
+    )
+    merge.add_argument("shards", nargs="+", type=Path, metavar="SHARD.json", help="Sharded recovery state-search report JSON files to merge.")
+    merge.add_argument("--output", required=True, type=Path, help="Output path for the merged state-search report JSON.")
+    corpus = commands.add_parser(
+        "corpus",
+        help="manage recovery-chain corpus files",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("corpus", env_command=""),
+    )
     corpus_commands = corpus.add_subparsers(dest="corpus_command", required=True)
-    corpus_merge = corpus_commands.add_parser("merge", help="merge shard corpus deltas", allow_abbrev=False)
-    corpus_merge.add_argument("deltas", nargs="+", type=Path, metavar="DELTA.yaml")
+    corpus_merge = corpus_commands.add_parser(
+        "merge",
+        help="merge shard corpus deltas",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("corpus merge", env_command=""),
+    )
+    corpus_merge.add_argument("deltas", nargs="+", type=Path, metavar="DELTA.yaml", help="Sharded chain-corpus delta YAML files to merge.")
     corpus_merge.add_argument(
         "--profile",
         type=Path,
-        help="derive the corpus path, retention limits, seeds, and replay shard",
+        help="Derive the corpus path, retention limits, seeds, and replay shard from this profile YAML.",
     )
     corpus_merge.add_argument(
         "--repo-root",
         type=Path,
-        help="target checkout used by profile paths",
+        help="Target checkout used by profile paths.",
     )
     corpus_merge.add_argument(
         "--working",
         type=Path,
-        help="working corpus to validate and publish against",
+        help="Working corpus YAML to validate and publish against (also default --output when --profile is omitted).",
     )
     corpus_merge.add_argument(
         "--seed-chain",
         action="append",
         default=None,
-        help="configured point-ID seed chain; repeat for each chain",
+        help="Configured point-ID seed chain; repeat for each chain.",
     )
     corpus_merge.add_argument(
         "--output",
         type=Path,
-        help="published corpus path (defaults to the profile corpus path)",
+        help="Published corpus YAML path (defaults to the profile corpus path or --working).",
     )
-    corpus_merge.add_argument("--retain-not-found-runs", type=int)
-    corpus_merge.add_argument("--max-entries", type=int)
+    corpus_merge.add_argument(
+        "--retain-not-found-runs",
+        type=int,
+        help="Consecutive not-found runs before retiring an entry (>=1; default: profile setting or 3).",
+    )
+    corpus_merge.add_argument(
+        "--max-entries",
+        type=int,
+        help="Maximum active entries retained in the corpus (>=1; default: profile setting or 1000).",
+    )
     corpus_merge.add_argument(
         "--ignore-replay-policy",
         action="store_true",
-        help="publish despite profile replay completeness policy failures",
+        help="Publish despite profile replay completeness policy failures.",
     )
     corpus_merge.add_argument(
         "--summary",
         dest="summary",
         type=Path,
-        help="write the merge summary, including retired entries, as JSON",
+        help="Write the merge summary, including retired entries, as JSON.",
     )
     _cm_dep = corpus_merge.add_argument(
         "--report",
@@ -911,48 +958,50 @@ def main(argv=None):
         "publish-shard",
         help="validate and publish replay or exploration-only shard deltas",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("corpus publish-shard", env_command=""),
     )
-    corpus_publish_shard.add_argument("deltas", nargs="+", type=Path, metavar="DELTA.yaml")
+    corpus_publish_shard.add_argument("deltas", nargs="+", type=Path, metavar="DELTA.yaml", help="Shard corpus delta YAML file(s) to validate or publish.")
     corpus_publish_shard.add_argument(
         "--profile",
         type=Path,
-        help="derive the corpus path, output path, retention limits, seeds, and replay shard",
+        help="Derive the corpus path, output path, retention limits, seeds, and replay shard from this profile YAML.",
     )
     corpus_publish_shard.add_argument(
         "--repo-root",
         type=Path,
-        help="target checkout used by profile paths",
+        help="Target checkout used by profile paths.",
     )
     corpus_publish_shard.add_argument(
         "--working",
         type=Path,
-        help="working corpus to validate and publish against",
+        help="Working corpus YAML to validate and publish against.",
     )
     corpus_publish_shard.add_argument(
         "--output",
         type=Path,
-        help="published corpus path (defaults to corpus.output_path or corpus.path)",
+        help="Published corpus YAML path (defaults to corpus.output_path or corpus.path).",
     )
     corpus_publish_shard.add_argument(
         "--exploration-only",
         action="store_true",
-        help="validate exploration-only shard delta(s) without requiring the replay shard",
+        help="Validate exploration-only shard delta(s) without requiring the replay shard.",
     )
     corpus_publish_shard.add_argument(
         "--siblings",
         action="store_true",
-        help="gather compatible passed sibling shard deltas beside the given delta",
+        help="Gather compatible passed sibling shard deltas beside the given delta.",
     )
     corpus_publish_shard.add_argument(
         "--ignore-replay-policy",
         action="store_true",
-        help="publish despite profile replay completeness policy failures",
+        help="Publish despite profile replay completeness policy failures.",
     )
     corpus_publish_shard.add_argument(
         "--summary",
         dest="summary",
         type=Path,
-        help="write the publication/validation summary as JSON",
+        help="Write the publication/validation summary as JSON.",
     )
     _cps_dep = corpus_publish_shard.add_argument(
         "--report",
@@ -963,19 +1012,23 @@ def main(argv=None):
     )
     _cps_dep._tardigrade_deprecated_alias = "--summary"  # type: ignore[attr-defined]
     corpus_supersede = corpus_commands.add_parser(
-        "supersede", help="retire a protected keyed chain in favor of new keys", allow_abbrev=False
+        "supersede",
+        help="retire a protected keyed chain in favor of new keys",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("corpus supersede", env_command=""),
     )
-    corpus_supersede.add_argument("--working", required=True, type=Path)
-    corpus_supersede.add_argument("--entry", required=True)
+    corpus_supersede.add_argument("--working", required=True, type=Path, help="Working corpus YAML file to update.")
+    corpus_supersede.add_argument("--entry", required=True, help="Active protected entry ID to retire.")
     corpus_supersede.add_argument(
         "--by-keys",
         required=True,
-        help="inline YAML/JSON keys or a YAML/JSON file containing the successor keys",
+        help="Inline YAML/JSON keys or a YAML/JSON file containing the successor keys.",
     )
-    corpus_supersede.add_argument("--reason", required=True)
-    corpus_supersede.add_argument("--force", action="store_true")
-    corpus_supersede.add_argument("--output", type=Path)
-    corpus_supersede.add_argument("--summary", dest="summary", type=Path, help="write the supersession summary as JSON")
+    corpus_supersede.add_argument("--reason", required=True, help="Human-readable explanation recorded on the retired entry.")
+    corpus_supersede.add_argument("--force", action="store_true", help="Allow superseding an entry that is still resolving in recent runs.")
+    corpus_supersede.add_argument("--output", type=Path, help="Output corpus YAML path (defaults to updating --working in place).")
+    corpus_supersede.add_argument("--summary", dest="summary", type=Path, help="Write the supersession summary as JSON.")
     _cs_dep = corpus_supersede.add_argument(
         "--report",
         dest="summary",
@@ -988,38 +1041,46 @@ def main(argv=None):
         "ids",
         help="compute canonical chain IDs or inventory active corpus entries",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("corpus ids", env_command=""),
     )
     corpus_ids.add_argument(
         "--keys",
         action="append",
         default=None,
-        help="inline YAML/JSON key list (or mapping with 'keys') or path to a YAML/JSON file; repeat for multiple chains",
+        help="Inline YAML/JSON key list (or mapping with 'keys') or path to a YAML/JSON file; repeat for multiple chains.",
     )
     corpus_ids.add_argument(
         "--corpus",
         type=Path,
-        help="chain corpus YAML file to inspect as the audit would load it",
+        help="Chain corpus YAML file to inspect as the audit would load it.",
     )
     corpus_ids.add_argument(
         "--seed-chain",
         action="append",
         default=None,
-        help="configured point-ID seed chain; repeat for each chain (with --corpus or standalone)",
+        help="Configured point-ID seed chain; repeat for each chain (with --corpus or standalone).",
     )
     corpus_ids.add_argument(
         "--prefix",
         type=int,
         default=None,
-        help="also compute the canonical ID of the first N keys",
+        help="Also compute the canonical ID of the first N (>=1) keys.",
     )
     corpus_ids.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
-        help="emit structured JSON output",
+        help="Emit structured JSON output.",
     )
-    debug = commands.add_parser("debug", help="open a failing point or state in a Renode GDB session", allow_abbrev=False)
-    debug.add_argument("--report", dest="report", type=Path, help="audit JSON or SARIF 2.1.0 report file")
+    debug = commands.add_parser(
+        "debug",
+        help="open a failing point or state in a Renode GDB session",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("debug"),
+    )
+    debug.add_argument("--report", dest="report", type=Path, help="Audit JSON or SARIF 2.1.0 report file.")
     _dbg_dep = debug.add_argument(
         "--input",
         "--sarif",
@@ -1029,26 +1090,39 @@ def main(argv=None):
         help=argparse.SUPPRESS,
     )
     _dbg_dep._tardigrade_deprecated_alias = "--report"  # type: ignore[attr-defined]
-    debug.add_argument("--point")
-    debug.add_argument("--state", help="state identity/prefix or chain corpus entry id")
-    debug.add_argument("--reproduction")
-    debug.add_argument("--profile", type=Path)
-    debug.add_argument("--elf", type=Path)
-    debug.add_argument("--stop-at", "--at", "--stop", dest="stop_at", default="recovery-reset")
-    debug.add_argument("--port", type=int, default=3333)
-    debug.add_argument("--gdb")
-    debug.add_argument("--renode-test", default=runner)
-    debug.add_argument("--timeout", type=float, default=300.0, help="seconds to keep Renode running waiting for GDB to detach (default: 300)")
-    debug.add_argument("--output", type=Path)
-    debug.add_argument("--ex", dest="gdb_ex", action="append")
-    debug.add_argument("--repo-root", type=Path, help="target checkout used by profile paths")
+    debug.add_argument("--point", help="Fault point selector (for example w42, e3, w42,e1, or a row index).")
+    debug.add_argument("--state", help="State identity/prefix or chain corpus entry ID from recovery state search.")
+    debug.add_argument("--reproduction", help="Copy-pasted reproduction token or descriptor from a report.")
+    debug.add_argument("--profile", type=Path, help="Override the bootloader profile YAML path.")
+    debug.add_argument("--elf", type=Path, help="Override the bootloader ELF path with debug symbols.")
+    debug.add_argument(
+        "--stop-at",
+        "--at",
+        "--stop",
+        dest="stop_at",
+        default="recovery-reset",
+        help="Stop point before GDB attaches: recovery-reset (default), cut, or first-fault.",
+    )
+    debug.add_argument("--port", type=int, default=3333, help="TCP port for Renode's GDB server (0-65535; 0 for ephemeral; default: 3333).")
+    debug.add_argument("--gdb", help="GDB executable to launch automatically (omit to wait for an external GDB client).")
+    debug.add_argument(
+        "--renode-test",
+        default=resolved_runner,
+        help="Path to the renode-test executable (default: $RENODE_TEST or renode-test).",
+    )
+    debug.add_argument("--timeout", type=float, default=300.0, help="Seconds to keep Renode running waiting for GDB to detach (>0; default: 300).")
+    debug.add_argument("--output", type=Path, help="Directory for generated debug session files (default: temporary directory).")
+    debug.add_argument("--ex", dest="gdb_ex", action="append", help="Repeatable GDB command executed automatically in batch/interactive mode.")
+    debug.add_argument("--repo-root", type=Path, help="Target checkout used by profile paths.")
     export_repro = commands.add_parser(
         "export-repro",
         help="export a failing point or state as a standalone reproducer bundle",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("export-repro"),
     )
-    export_repro.add_argument("positional", nargs="*", help="<report> <point or state id> [output]")
-    export_repro.add_argument("--report", dest="report", type=Path, help="audit JSON, state-search checkpoint, or SARIF 2.1.0 report file")
+    export_repro.add_argument("positional", nargs="*", help="Shorthand positional form: <report> <point or state id> [output].")
+    export_repro.add_argument("--report", dest="report", type=Path, help="Audit JSON, state-search checkpoint, or SARIF 2.1.0 report file.")
     _exp_dep = export_repro.add_argument(
         "--input",
         "--sarif",
@@ -1058,30 +1132,37 @@ def main(argv=None):
         help=argparse.SUPPRESS,
     )
     _exp_dep._tardigrade_deprecated_alias = "--report"  # type: ignore[attr-defined]
-    export_repro.add_argument("--point")
-    export_repro.add_argument("--state", help="state identity/prefix or chain corpus entry id")
-    export_repro.add_argument("--reproduction")
-    export_repro.add_argument("--profile", type=Path)
-    export_repro.add_argument("--elf", type=Path)
-    export_repro.add_argument("--output", "-o", type=Path)
-    export_repro.add_argument("--archive", action="store_true")
-    export_repro.add_argument("--renode-test", default=runner)
-    export_repro.add_argument("--renode-version")
+    export_repro.add_argument("--point", help="Fault point selector (for example w42, e3, w42,e1, or a row index).")
+    export_repro.add_argument("--state", help="State identity/prefix or chain corpus entry ID from recovery state search.")
+    export_repro.add_argument("--reproduction", help="Copy-pasted reproduction token or descriptor from a report.")
+    export_repro.add_argument("--profile", type=Path, help="Override the bootloader profile YAML path.")
+    export_repro.add_argument("--elf", type=Path, help="Override the bootloader ELF path.")
+    export_repro.add_argument("--output", "-o", type=Path, help="Output bundle directory or .tar.gz archive path.")
+    export_repro.add_argument("--archive", action="store_true", help="Write a .tar.gz archive instead of a plain bundle directory.")
+    export_repro.add_argument(
+        "--renode-test",
+        default=resolved_runner,
+        help="Path to the renode-test executable used to reconstruct state (default: $RENODE_TEST or renode-test).",
+    )
+    export_repro.add_argument("--renode-version", help="Explicit Renode version recorded in the bundle (auto-detected by default).")
     export_repro.add_argument(
         "--allow-renode-version",
         nargs="?",
         const="any",
         default=None,
         metavar="VERSION",
+        help="Allow exporting reports recorded under a different Renode version (omit VERSION or pass 'any' to allow any version).",
     )
-    export_repro.add_argument("--timeout", type=float, default=300.0, help="wall-clock timeout in seconds for state reconstruction (default: 300)")
-    export_repro.add_argument("--repo-root", type=Path, help="target checkout used by profile paths")
+    export_repro.add_argument("--timeout", type=float, default=300.0, help="Wall-clock timeout in seconds for state reconstruction (>0; default: 300).")
+    export_repro.add_argument("--repo-root", type=Path, help="Target checkout used by profile paths.")
     commands.add_parser(
         "perf",
         help="record campaign resources, analyze boot-time breakdowns, and check budgets",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("perf", env_command=""),
     )
-    subparsers_map = {
+    parser._subparsers_map = {  # type: ignore[attr-defined]
         "doctor": doctor_cmd,
         "check": check_cmd,
         "init": init,
@@ -1094,12 +1175,39 @@ def main(argv=None):
         "debug": debug,
         "export-repro": export_repro,
     }
-    corpus_subparsers_map = {
+    parser._corpus_subparsers_map = {  # type: ignore[attr-defined]
         "merge": corpus_merge,
         "publish-shard": corpus_publish_shard,
         "supersede": corpus_supersede,
         "ids": corpus_ids,
     }
+    return parser
+
+
+def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "perf":
+        sys.path.insert(0, str(RUNTIME / "scripts"))
+        import performance_budget as perf_mod
+
+        return perf_mod.main(raw_argv[1:], prog="tardigrade perf")
+
+    from .verdict_bisect import run as run_bisect
+
+    parser = build_arg_parser()
+    subparsers_map = parser._subparsers_map  # type: ignore[attr-defined]
+    corpus_subparsers_map = parser._corpus_subparsers_map  # type: ignore[attr-defined]
+    doctor_cmd = subparsers_map["doctor"]
+    check_cmd = subparsers_map["check"]
+    init = subparsers_map["init"]
+    audit = subparsers_map["audit"]
+    demo = subparsers_map["demo"]
+    bisect_parser = subparsers_map["bisect"]
+    report = subparsers_map["report"]
+    merge = subparsers_map["merge-state-search"]
+    corpus = subparsers_map["corpus"]
+    debug = subparsers_map["debug"]
+    export_repro = subparsers_map["export-repro"]
     args, unknown = parser.parse_known_args(argv)
     if unknown and args.command != "audit":
         if args.command == "corpus":

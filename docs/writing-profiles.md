@@ -3939,7 +3939,7 @@ fault_sweep:
 - **Sharded state search (`shard_count > 1`)**: Each shard runs a shard-local
   read-set cache with the same determinism preflight, complete read
   observability gate, sampled verification, and unread-byte preservation for
-  deeper cuts. Offline shard merging (`tardigrade merge-shards`) replays both
+  deeper cuts. Offline shard merging (`tardigrade merge-state-search`) replays both
   booted states and read-set-reused virtual parents across shards, preserving
   merged parity and aggregating `read_set_reuse` verification and hit counts.
   Read-tracking observability diagnostics (`read_tracking_complete`,

@@ -98,7 +98,8 @@ The Action runs on Linux x86-64 runners and executes the full configured sweep b
 ### Guides
 
 - [Getting started](docs/getting-started.md) walks through the demo and a first sweep.
-- [Install and commands](docs/installed-command.md) covers `doctor`, `init`, `audit`, `debug` and `export-repro`.
+- [Install and commands](docs/installed-command.md) covers installation and day-to-day workflows across the 12 `tardigrade` subcommands (`doctor`, `check`, `init`, `audit`, `report`, `merge-state-search`, `corpus`, `demo`, `bisect`, `debug`, `export-repro`, and `perf`).
+- [Command-line reference](docs/cli-reference.md) is the generated option, forwarded-flag, environment-variable, and exit-status reference for every `tardigrade` command.
 - [Writing profiles](docs/writing-profiles.md) is the profile reference.
 - [Performance and speed tuning](docs/performance-tuning.md) explains how to diagnose bottlenecks and accelerate sweeps and recovery state searches.
 - [Documentation index](docs/index.md) lists every guide, model and result.

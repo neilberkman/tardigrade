@@ -476,11 +476,15 @@ state mount outside `<out>` via `TARDIGRADE_CALIBRATION_HMAC_KEY_FILE`:
 
 ```sh
 docker run --rm \
+  --user "$(id -u):$(id -g)" \
   -e HOME=/tmp \
   -e TARDIGRADE_CALIBRATION_HMAC_KEY_FILE=/state/calibration_hmac.key \
+  -v "$PWD":/workspace -w /workspace \
   -v /private/tardigrade-state:/state \
   -v /path/to/out:/out \
-  tardigrade audit --profile profiles/my_target.yaml \
+  tardigrade-runner:1.17.1 \
+  python3 scripts/audit_bootloader.py \
+  --profile profiles/my_target.yaml \
   --reuse-calibration /out/my_target.cal.json \
   --output /out/run.json
 ```
