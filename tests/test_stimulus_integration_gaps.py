@@ -1161,7 +1161,7 @@ def test_cancel_pending_preserves_history_and_once_scope() -> None:
 @pytest.mark.parametrize(
     ("reset_kind", "expected_delivery", "expected_status"),
     [
-        ("warm", [], "cancelled"),
+        ("warm", [], "reset_cancelled"),
         ("firmware_requested", [b"request"], "delivered"),
     ],
 )

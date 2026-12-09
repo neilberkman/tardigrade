@@ -340,7 +340,7 @@ class UartSession:
             self._responses.append(resp)
             if self._on_response is not None:
                 self._on_response(resp)
-            self._stimulus.observe_response(resp)
+            self._stimulus.observe_response(resp, source=self)
 
     def is_line_idle(self):
         if not self._paced:
@@ -1411,6 +1411,7 @@ class StimulusAPI:
                     "previous reset kind mismatch: required {}, observed {}".format(
                         required, actual
                     ),
+                    intentional=True,
                 )
 
     def _first_pending_item(self, current_boot, idle_symbol):
@@ -1750,15 +1751,40 @@ class StimulusAPI:
         self._reset_next_frame_tracking(item)
         return int(item["id"])
 
-    def observe_response(self, response):
+    def _item_matches_response_source(self, item, source):
+        if source is None:
+            return True
+        periph = item.get("peripheral")
+        if periph is source:
+            return True
+        if isinstance(source, UartSession):
+            if isinstance(periph, UartSession):
+                return False
+            src_spec = getattr(source, "_peripheral_spec", None)
+            src_name = getattr(source, "_peripheral_name", None)
+            if isinstance(periph, str):
+                if src_name and periph == src_name:
+                    return True
+                if isinstance(src_spec, str) and periph == src_spec:
+                    return True
+                return False
+            src_target = getattr(source, "_attached_target", None)
+            if src_target is not None and periph is src_target:
+                return True
+            if src_spec is not None and periph is src_spec:
+                return True
+            return False
+        return periph == source
+
+    def observe_response(self, response, source=None):
         """Record every delivered frame whose caller predicate accepts a response."""
         self._enter_timing()
         try:
-            return self._observe_response_impl(response)
+            return self._observe_response_impl(response, source=source)
         finally:
             self._exit_timing()
 
-    def _observe_response_impl(self, response):
+    def _observe_response_impl(self, response, source=None):
         matched = []
         completed = []
         current_boot = self.boot_index
@@ -1774,9 +1800,13 @@ class StimulusAPI:
                 or item.get("cancelled")
                 or item.get("producer_failed")
                 or predicate is None
+                or not self._item_matches_response_source(item, source)
             ):
                 continue
-            if bool(predicate(response)):
+            verdict = predicate(response)
+            if verdict is None:
+                continue
+            if bool(verdict):
                 item["response_matched"] = True
                 self._record_queue_progress(item)
                 frame_id = int(item["id"])
@@ -1808,6 +1838,7 @@ class StimulusAPI:
                     if (
                         candidate.get("boot_index") == current_boot
                         and candidate.get("idle_symbol") == item.get("idle_symbol")
+                        and self._item_matches_response_source(candidate, source)
                     ):
                         self._cancel_item(candidate, "response rejected")
         for item in completed:
