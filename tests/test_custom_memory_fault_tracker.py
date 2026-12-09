@@ -340,3 +340,22 @@ def test_custom_memory_fault_tracker_synchronizes_sub_unit_torn_writes_and_binds
     for forbidden in ("ITardigradeFaultInjectable", "CustomMemoryFaultTracker", "FaultTracker"):
         assert forbidden not in fixture_code
 
+
+def test_custom_memory_fault_tracker_captures_multi_unit_snapshot_after_unit_loop() -> None:
+    """Item 476: multi-unit program cut captures FaultMemorySnapshot after trailing units are reverted."""
+    src = (ROOT / "peripherals" / "CustomMemoryFaultTracker.cs").read_text(encoding="utf-8")
+    core_start = src.index("private byte[] OnTargetProgramCore(")
+    core_end = src.index("private static bool SubUnitOuterBytesChanged(", core_start)
+    core_body = src[core_start:core_end]
+
+    loop_start = core_body.index("for(var unitIdx = 0; unitIdx < unitCount; unitIdx++)")
+    trace_add = core_body.index("programTrace.Add(new ProgramTraceEntry(", loop_start)
+    capture_pos = core_body.index("CaptureFaultEvidence(", loop_start)
+    assert capture_pos > trace_add, (
+        "CaptureFaultEvidence must run after the multi-unit loop restores trailing units to preUnit"
+    )
+    assert "hasDeferredFaultCapture" in core_body[loop_start:capture_pos]
+
+    robot_src = (ROOT / "tests" / "custom_memory_tracker.robot").read_text(encoding="utf-8")
+    assert "CustomMemoryFaultTracker Multi Unit Program Snapshot Matches Target Backing" in robot_src
+

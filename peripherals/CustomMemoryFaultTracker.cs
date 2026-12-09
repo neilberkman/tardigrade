@@ -1433,6 +1433,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             var unitPostBuffers = new byte[unitCount][];
             var outerModified = false;
             List<Tuple<long, byte[], int, int>> outerPatches = null;
+            var hasDeferredFaultCapture = false;
+            ulong faultCaptureWriteIndex = 0;
+            long faultCaptureUnitOffset = 0;
+            byte[] faultCaptureIntendedUnit = null;
+            byte[] faultCapturePreUnit = null;
+            byte[] faultCapturePostUnit = null;
 
             for(var unitIdx = 0; unitIdx < unitCount; unitIdx++)
             {
@@ -1532,9 +1538,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     LastFaultPC = writePc;
                     LastFaultCallContext = writeCtx;
                     Array.Copy(postUnit, inUnit, resultBytes, inWrite, uLen);
-                    CaptureFaultEvidence(
-                        writeIndex, unitOffset, intendedUnit, preUnit, postUnit,
-                        offset, resultBytes);
+                    hasDeferredFaultCapture = true;
+                    faultCaptureWriteIndex = writeIndex;
+                    faultCaptureUnitOffset = unitOffset;
+                    faultCaptureIntendedUnit = intendedUnit;
+                    faultCapturePreUnit = preUnit;
+                    faultCapturePostUnit = postUnit;
 
                     if(uLen < ProgramUnitSize && SubUnitOuterBytesChanged(preUnit, postUnit, inUnit, uLen))
                     {
@@ -1581,6 +1590,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     writeIndex, unitOffset, ProgramUnitSize,
                     CloneBytes(intendedUnit), CloneBytes(preUnit),
                     CloneBytes(postUnit), faulted, writePc));
+            }
+
+            if(hasDeferredFaultCapture)
+            {
+                CaptureFaultEvidence(
+                    faultCaptureWriteIndex,
+                    faultCaptureUnitOffset,
+                    faultCaptureIntendedUnit,
+                    faultCapturePreUnit,
+                    faultCapturePostUnit,
+                    offset,
+                    resultBytes);
             }
 
             if(outerModified)

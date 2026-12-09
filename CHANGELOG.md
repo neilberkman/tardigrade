@@ -1294,6 +1294,10 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- `CustomMemoryFaultTracker` now captures multi-unit program fault snapshots
+  after all units in the write have been resolved, so trailing units reverted
+  to their pre-write bytes after an earlier unit cut are not recorded with
+  their intended bytes in `FaultMemorySnapshot`.
 - Fixed four issues observed against multi-phase Cortex-M targets:
   - In-run CPU resets completed at reset-handler re-entry now record
     `firmware_requested` (when preceded by `fault_sweep.firmware_reset_symbol`)

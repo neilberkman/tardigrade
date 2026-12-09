@@ -438,3 +438,35 @@ CustomMemoryFaultTracker Synchronizes Sub Unit Torn Program Writes With Snapshot
     ${at3_whole}=      Execute Command    python "t=monitor.Machine['sysbus.offsetTracker']; m=monitor.Machine['sysbus.offsetMem']; live=[int(b) for b in m.RawReadBytes(0x40, 16)]; post=[int(b) for b in t.LastFaultPostFaultBytes]; snap=[int(b) for b in t.FaultMemorySnapshot[0x40:0x50]]; print('0x%X|%d|%s|%s|%s|%s' % (int(m.LastCommittedOffset), len(m.LastCommittedBytes), str(live == [0xFF]*16).lower(), str(live == post).lower(), str(live == snap).lower(), str(t.LastOperationSubUnitExpanded).lower()))"
     ${at3_whole}=      Strip String    ${at3_whole}
     Should Be Equal As Strings    ${at3_whole}    0x40|16|true|true|true|false
+
+CustomMemoryFaultTracker Multi Unit Program Snapshot Matches Target Backing
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/CustomMemoryFaultTracker.cs"
+    Execute Command    include "${FIXTURE_MODEL}"
+    Execute Command    include "${OFFSET_FIXTURE}"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescriptionFromString "cpu: CPU.CortexM @ sysbus { cpuType: \\"cortex-m4\\"; nvic: nvic }; nvic: IRQControllers.NVIC @ sysbus 0xE000E000 { -> cpu@0 }; boot: Memory.MappedMemory @ sysbus 0x00000000 { size: 0x1000 }; customMem: Memory.MinimalCustomMemory @ sysbus 0x10100000 { size: 0x2000; eraseFill: 0xFF }; tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000 { TargetPeripheral: customMem; FlashBaseAddress: 0x10100000; FlashSize: 0x2000; ProgramUnitSize: 16; EraseFill: 0xFF }; offsetMem: Memory.OffsetSpanCustomMemory @ sysbus 0x10200000 { size: 0x2000; eraseFill: 0xFF }; offsetTracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40010000 { TargetPeripheral: offsetMem; FlashBaseAddress: 0x10200000; FlashSize: 0x2000; ProgramUnitSize: 16; EraseFill: 0xFF }; ram: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }"
+    # AT1 (unit 0 cut, mode "programmed"): 32-byte write [0x33 x16, 0x44 x16] over [0x11 x16, 0x22 x16].
+    # Both live target and FaultMemorySnapshot hold [0x33 x16, 0x22 x16] (trailing unit 1 is NOT 0x44).
+    Execute Command    python "import System; t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; pre=System.Array[System.Byte]([0x11]*16 + [0x22]*16); intended=System.Array[System.Byte]([0x33]*16 + [0x44]*16); m.RawWriteBytes(0x80, pre, 0, 32); t.WriteFaultMode=0; t.MramTornWordMode='programmed'; t.TotalWordWrites=0; t.FaultEverFired=False; t.EraseFaultFired=False; t.FaultAtWordWrite=1; t.FaultAtPageErase=0xFFFFFFFFFFFFFFFF; m.WriteBytes(0x80, intended, 0, 32, m)"
+    ${at1_slice}=      Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; live=[int(b) for b in m.RawReadBytes(0x80, 32)]; snap=[int(b) for b in t.FaultMemorySnapshot[0x80:0xA0]]; exp=[0x33]*16 + [0x22]*16; print('%s|%s|%s' % (str(live == exp).lower(), str(snap == exp).lower(), str(live == snap).lower()))"
+    ${at1_slice}=      Strip String    ${at1_slice}
+    Should Be Equal As Strings    ${at1_slice}    true|true|true
+    Execute Command    python "import System; t=monitor.Machine['sysbus.offsetTracker']; m=monitor.Machine['sysbus.offsetMem']; pre=System.Array[System.Byte]([0x11]*16 + [0x22]*16); intended=System.Array[System.Byte]([0x33]*16 + [0x44]*16); m.RawWriteBytes(0x80, pre, 0, 32); t.WriteFaultMode=0; t.MramTornWordMode='programmed'; t.TotalWordWrites=0; t.FaultEverFired=False; t.EraseFaultFired=False; t.FaultAtWordWrite=1; t.FaultAtPageErase=0xFFFFFFFFFFFFFFFF; m.ProgramBytes(0x80, intended)"
+    ${at1_offset}=     Execute Command    python "t=monitor.Machine['sysbus.offsetTracker']; m=monitor.Machine['sysbus.offsetMem']; live=[int(b) for b in m.RawReadBytes(0x80, 32)]; snap=[int(b) for b in t.FaultMemorySnapshot[0x80:0xA0]]; exp=[0x33]*16 + [0x22]*16; print('%s|%s|%s' % (str(live == exp).lower(), str(snap == exp).lower(), str(live == snap).lower()))"
+    ${at1_offset}=     Strip String    ${at1_offset}
+    Should Be Equal As Strings    ${at1_offset}    true|true|true
+    # AT2 (unit 1 cut): unit 0 holds 0x33 in both live target and snapshot; unit 1 holds torn result in both.
+    FOR    ${mode}    IN    erased    corrupted
+        Execute Command    python "import System; t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; pre=System.Array[System.Byte]([0x11]*16 + [0x22]*16); intended=System.Array[System.Byte]([0x33]*16 + [0x44]*16); m.RawWriteBytes(0x80, pre, 0, 32); t.WriteFaultMode=0; t.MramTornWordMode='${mode}'; t.TotalWordWrites=0; t.FaultEverFired=False; t.EraseFaultFired=False; t.FaultAtWordWrite=2; t.FaultAtPageErase=0xFFFFFFFFFFFFFFFF; m.WriteBytes(0x80, intended, 0, 32, m)"
+        ${at2_u1}=         Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; live0=[int(b) for b in m.RawReadBytes(0x80, 16)]; live1=[int(b) for b in m.RawReadBytes(0x90, 16)]; snap0=[int(b) for b in t.FaultMemorySnapshot[0x80:0x90]]; snap1=[int(b) for b in t.FaultMemorySnapshot[0x90:0xA0]]; post=[int(b) for b in t.LastFaultPostFaultBytes]; print('%s|%s|%s|%s' % (str(live0 == [0x33]*16).lower(), str(snap0 == [0x33]*16).lower(), str(live1 == post).lower(), str(snap1 == post).lower()))"
+        ${at2_u1}=         Strip String    ${at2_u1}
+        Should Be Equal As Strings    ${at2_u1}    true|true|true|true
+    END
+    # AT3 (single-unit 16-byte write): snapshot matches target unchanged.
+    Execute Command    python "import System; t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; pre=System.Array[System.Byte]([0x11]*16); intended=System.Array[System.Byte]([0x33]*16); m.RawWriteBytes(0x80, pre, 0, 16); t.WriteFaultMode=0; t.MramTornWordMode='erased'; t.TotalWordWrites=0; t.FaultEverFired=False; t.EraseFaultFired=False; t.FaultAtWordWrite=1; t.FaultAtPageErase=0xFFFFFFFFFFFFFFFF; m.WriteBytes(0x80, intended, 0, 16, m)"
+    ${at3_single}=     Execute Command    python "t=monitor.Machine['sysbus.tracker']; m=monitor.Machine['sysbus.customMem']; live=[int(b) for b in m.RawReadBytes(0x80, 16)]; snap=[int(b) for b in t.FaultMemorySnapshot[0x80:0x90]]; post=[int(b) for b in t.LastFaultPostFaultBytes]; print('%s|%s|%s' % (str(live == [0xFF]*16).lower(), str(snap == [0xFF]*16).lower(), str(live == post).lower()))"
+    ${at3_single}=     Strip String    ${at3_single}
+    Should Be Equal As Strings    ${at3_single}    true|true|true
