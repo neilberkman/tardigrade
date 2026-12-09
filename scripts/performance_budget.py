@@ -254,7 +254,9 @@ def _is_infrastructure(row: Mapping[str, Any]) -> bool:
 def _is_timeout(row: Mapping[str, Any]) -> bool:
     return bool(
         row.get("status") == "timeout"
+        or row.get("boot_outcome") == "timeout"
         or row.get("timed_out") is True
+        or row.get("point_budget_exceeded") is True
         or str(row.get("error_kind") or "").endswith("timeout")
     )
 
@@ -992,6 +994,10 @@ def check_budget(measurement: Mapping[str, Any], budget: Mapping[str, Any]) -> D
                         violation["effective_limit"] = effective_limit
                     violations.append(violation)
             checked += 1
+    if checked == 0:
+        raise PerformanceError(
+            "performance budget must define at least one check under equals, min, or max"
+        )
     return {"passed": not violations, "checked": checked, "violations": violations}
 
 

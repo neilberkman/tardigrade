@@ -138,6 +138,8 @@ within 5% of a recorded baseline):
   "schema_version": 1,
   "equals": {
     "audit.points.fault": 64,
+    "audit.points.timeout": 0,
+    "audit.points.infrastructure_error": 0,
     "audit.point_counts.requested": 65,
     "audit.point_counts.run": 65,
     "audit.point_counts.evaluated": 65,
@@ -170,7 +172,12 @@ within 5% of a recorded baseline):
 
 Exact point counts and minimum boot counts should be checked alongside resource
 limits. That prevents a faster run caused by accidentally dropping campaign
-work from passing the performance gate. A missing named metric fails closed.
+work from passing the performance gate. Note that `audit.points.fault` and
+`audit.boots.total_observed` include points stopped by `--point-budget-s` (or
+other timeouts), so always assert `"audit.points.timeout": 0` and
+`"audit.points.infrastructure_error": 0` alongside point and boot counts. A
+budget with zero checks is refused (exit 2), and any missing named metric fails
+closed.
 
 When `audit.boot_time_breakdown.first_persistent_read.unobservable_states > 0`
 (for example, when the active NVM backend does not implement first-read

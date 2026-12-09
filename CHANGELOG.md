@@ -1301,6 +1301,21 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Updated `docs/performance-tuning.md`, `docs/how-it-works.md`, and
+  `scripts/profile_schema.py` (`docs/writing-profiles.md`) to separate exact
+  or self-verified speed knobs from fidelity/coverage-trading knobs, document
+  the exact `fault_handler_early_stop` (`off`, `self_branch`, `any`) and
+  `skip_followup_on_terminal_fault` predicates, and clarify the emulated-time
+  `progress_stall_timeout_s` early-exit rule.
+- `--point-budget-s` now bounds individual `state_search` recovery boots in
+  both single-worker and multi-worker runs (recording `wall_timeout` cleanly),
+  while guarding read-set donor recording, truncated-trace child expansion,
+  and snapshot/preflight/cross-check verification against spurious failures.
+- `tardigrade perf check` (and `performance_budget.check_budget`) now refuses
+  budgets with zero checks (exit 2), and the example budget in
+  `docs/performance-budgets.md` now checks `"audit.points.timeout": 0` and
+  `"audit.points.infrastructure_error": 0` and notes that point/boot counts
+  include budget-stopped points.
 - `stimulus_early_stop` now expires all remaining pending stimulus frames
   (including undelivered frames) at the final slice when success criteria have
   already held, releasing the boot for normal classification (`success` plus
