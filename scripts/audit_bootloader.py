@@ -146,7 +146,9 @@ from memory_telemetry import (
 import renode_runner as _renode_runner_mod
 import sweep as _sweep_mod
 from sweep import (
+    CleanControlFailedError,
     MultiFaultPhaseResult,
+    _format_budget_seconds,
     build_fault_robot_vars,
     evaluate_config_checks,
     run_multi_component_sweep,
@@ -1467,7 +1469,16 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--point-budget-s",
         type=float,
         default=None,
-        help="Wall-clock budget in seconds for each point and all of its boots.",
+        help="Wall-clock budget in seconds for each fault point and all of its boots.",
+    )
+    parser.add_argument(
+        "--control-budget-s",
+        type=float,
+        default=None,
+        help=(
+            "Wall-clock budget in seconds for the clean control boot "
+            "(separate from --point-budget-s; falls back to OTA_RENODE_CONTROL_TIMEOUT_S)."
+        ),
     )
     parser.add_argument(
         "--sweep-deadline-s",
@@ -1753,6 +1764,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         not math.isfinite(args.point_budget_s) or args.point_budget_s <= 0
     ):
         parser.error("--point-budget-s must be a finite positive number")
+    if args.control_budget_s is not None and (
+        not math.isfinite(args.control_budget_s) or args.control_budget_s <= 0
+    ):
+        parser.error("--control-budget-s must be a finite positive number")
     if args.sweep_deadline_s is not None and (
         not math.isfinite(args.sweep_deadline_s) or args.sweep_deadline_s <= 0
     ):
@@ -3712,6 +3727,8 @@ def _main_single() -> int:
     temp_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
     point_budget_env_was_set = "OTA_RENODE_POINT_TIMEOUT_S" in os.environ
     previous_point_budget_env = os.environ.get("OTA_RENODE_POINT_TIMEOUT_S")
+    control_budget_env_was_set = "OTA_RENODE_CONTROL_TIMEOUT_S" in os.environ
+    previous_control_budget_env = os.environ.get("OTA_RENODE_CONTROL_TIMEOUT_S")
 
     try:
         profile = load_profile(
@@ -3725,6 +3742,8 @@ def _main_single() -> int:
         _apply_cli_profile_overrides(profile, args, repo_root)
         if args.point_budget_s is not None:
             os.environ["OTA_RENODE_POINT_TIMEOUT_S"] = str(args.point_budget_s)
+        if args.control_budget_s is not None:
+            os.environ["OTA_RENODE_CONTROL_TIMEOUT_S"] = str(args.control_budget_s)
         previous = _checkpoint_header(args.resume_state_search)
         if previous and profile.initial_states and not args.initial_state:
             args.initial_state = previous["inputs"].get("initial_state")
@@ -4812,6 +4831,7 @@ def _main_single() -> int:
             sweep_deadline_kwargs["deadline_reserve_s"] = (
                 effective_sweep_deadline_reserve_s
             )
+        clean_control_failure: Optional[CleanControlFailedError] = None
         try:
             sweep_results = run_runtime_sweep(
                 repo_root=repo_root,
@@ -4859,6 +4879,20 @@ def _main_single() -> int:
                 ),
                 **sweep_deadline_kwargs,
             )
+        except CleanControlFailedError as ctrl_exc:
+            clean_control_failure = ctrl_exc
+            ctrl_row = (
+                dict(ctrl_exc.control_result)
+                if isinstance(ctrl_exc.control_result, dict)
+                else {}
+            )
+            ctrl_row["is_control"] = True
+            ctrl_row.setdefault("fault_injected", False)
+            if ctrl_exc.is_timeout:
+                ctrl_row["infrastructure_error"] = True
+                ctrl_row.setdefault("error_kind", "control_timeout")
+                ctrl_row.setdefault("error", str(ctrl_exc))
+            sweep_results = [ctrl_row]
         finally:
             if audit_session is not None:
                 audit_session.close()
@@ -4930,7 +4964,7 @@ def _main_single() -> int:
         # while the skip points come only from the emitted ELF callsites.
         terminal_error_results = None
         terminal_error_summary = None
-        if getattr(profile, "terminal_error_paths", None):
+        if clean_control_failure is None and getattr(profile, "terminal_error_paths", None):
             terminal_discovery = discover_terminal_error_paths(
                 profile.resolve_path(repo_root, profile.bootloader_elf),
                 profile.terminal_error_paths,
@@ -5023,19 +5057,20 @@ def _main_single() -> int:
             repo_root=repo_root,
             write_spans=runtime_write_spans,
         )
-        validate_runtime_findings(
-            results=sweep_results,
-            profile=profile,
-            repo_root=repo_root,
-            renode_test=renode_test,
-            robot_suite=robot_suite,
-            robot_vars=robot_vars,
-            work_dir=work_dir,
-            renode_remote_server_dir=args.renode_remote_server_dir,
-            no_hash_bypass=effective_no_hash_bypass,
-            keep_run_artifacts=args.keep_run_artifacts,
-            expected_outcome=getattr(profile.expect, "control_outcome", "success") or "success",
-        )
+        if clean_control_failure is None:
+            validate_runtime_findings(
+                results=sweep_results,
+                profile=profile,
+                repo_root=repo_root,
+                renode_test=renode_test,
+                robot_suite=robot_suite,
+                robot_vars=robot_vars,
+                work_dir=work_dir,
+                renode_remote_server_dir=args.renode_remote_server_dir,
+                no_hash_bypass=effective_no_hash_bypass,
+                keep_run_artifacts=args.keep_run_artifacts,
+                expected_outcome=getattr(profile.expect, "control_outcome", "success") or "success",
+            )
         from recovery_explanation import explain_profile_recovery_failures
         explain_profile_recovery_failures(
             sweep_results, profile,
@@ -5255,35 +5290,53 @@ def _main_single() -> int:
             else:
                 sweep_summary["recovery_state_search"]["memory"] = dict(sweep_memory_snapshot)
 
+        if clean_control_failure is not None:
+            sweep_summary["control_error"] = {
+                "message": str(clean_control_failure),
+                "is_timeout": bool(clean_control_failure.is_timeout),
+                "expected_outcome": clean_control_failure.expected_outcome,
+                "observed_outcome": clean_control_failure.observed_outcome,
+                "stop_phase": clean_control_failure.stop_phase,
+                "stop_reason": clean_control_failure.stop_reason,
+                "budget_s": clean_control_failure.budget_s,
+                "budget_kind": clean_control_failure.budget_kind,
+            }
+
         report_skip_reasons(sweep_summary, _progress)
 
         # -------------------------------------------------------------------
         # Multi-fault plan (opt-in)
         # -------------------------------------------------------------------
-        mf_phase = run_multi_fault_phase(
-            profile=profile,
-            sweep_results=sweep_results,
-            repo_root=repo_root,
-            renode_test=renode_test,
-            robot_suite=robot_suite,
-            robot_vars=robot_vars,
-            work_dir=work_dir,
-            renode_remote_server_dir=args.renode_remote_server_dir,
-            num_workers=effective_workers,
-            max_batch_points=args.max_batch_points,
-            max_writes=max_writes,
-            no_hash_bypass=effective_no_hash_bypass,
-            explain_only=args.explain_multi_fault_plan,
-            keep_run_artifacts=args.keep_run_artifacts,
-            profile_initial_state_name=args.initial_state or None,
-            trace_file=trace_file,
-            profile_strict=args.strict_profile,
-            profile_strict_root=strict_root,
-        )
-        multi_fault_plan: Optional[MultiFaultPlan] = mf_phase.plan
-        multi_fault_plan_data = mf_phase.plan_data
-        multi_fault_results = mf_phase.results
-        multi_fault_summary = mf_phase.summary
+        if clean_control_failure is None:
+            mf_phase = run_multi_fault_phase(
+                profile=profile,
+                sweep_results=sweep_results,
+                repo_root=repo_root,
+                renode_test=renode_test,
+                robot_suite=robot_suite,
+                robot_vars=robot_vars,
+                work_dir=work_dir,
+                renode_remote_server_dir=args.renode_remote_server_dir,
+                num_workers=effective_workers,
+                max_batch_points=args.max_batch_points,
+                max_writes=max_writes,
+                no_hash_bypass=effective_no_hash_bypass,
+                explain_only=args.explain_multi_fault_plan,
+                keep_run_artifacts=args.keep_run_artifacts,
+                profile_initial_state_name=args.initial_state or None,
+                trace_file=trace_file,
+                profile_strict=args.strict_profile,
+                profile_strict_root=strict_root,
+            )
+            multi_fault_plan: Optional[MultiFaultPlan] = mf_phase.plan
+            multi_fault_plan_data = mf_phase.plan_data
+            multi_fault_results = mf_phase.results
+            multi_fault_summary = mf_phase.summary
+        else:
+            multi_fault_plan = None
+            multi_fault_plan_data = None
+            multi_fault_results = None
+            multi_fault_summary = None
 
         # -------------------------------------------------------------------
         # State fuzzer (opt-in)
@@ -5291,7 +5344,7 @@ def _main_single() -> int:
         state_fuzz_results: Optional[List[Dict[str, Any]]] = None
         state_fuzz_summary: Optional[Dict[str, Any]] = None
 
-        if profile.state_fuzzer.enabled:
+        if clean_control_failure is None and profile.state_fuzzer.enabled:
             state_fuzz_results, state_fuzz_summary = run_state_fuzz_campaign(
                 profile,
                 repo_root=repo_root,
@@ -5314,7 +5367,7 @@ def _main_single() -> int:
         fuzz_crash_summary: Optional[Dict[str, Any]] = None
 
         ps_raw = profile.fault_sweep.partial_staging
-        if ps_raw is not None:
+        if clean_control_failure is None and ps_raw is not None:
             ps_config = parse_partial_staging_config(
                 ps_raw,
                 images=profile.images,
@@ -5396,7 +5449,7 @@ def _main_single() -> int:
         # -------------------------------------------------------------------
         # Fuzzer crash regression campaign (opt-in)
         # -------------------------------------------------------------------
-        if args.fuzz_crash_dir:
+        if clean_control_failure is None and args.fuzz_crash_dir:
             fuzz_crash_results, fuzz_crash_summary = run_fuzz_crash_campaign(
                 profile,
                 repo_root=repo_root,
@@ -5406,53 +5459,94 @@ def _main_single() -> int:
         # -------------------------------------------------------------------
         # Verdict
         # -------------------------------------------------------------------
-        verdict = compute_verdict(
-            sweep_summary,
-            profile.expect,
-            multi_fault_summary=multi_fault_summary,
-            partial_staging_summary=partial_staging_summary,
-        )
-        if args.fail_on_unclassified_findings:
-            unclassified = int(
-                sweep_summary.get(
-                    "unclassified_findings",
-                    sweep_summary.get("issue_points", 0),
+        if clean_control_failure is not None:
+            if clean_control_failure.is_timeout:
+                ctrl_parts: List[str] = []
+                if (
+                    clean_control_failure.budget_s is not None
+                    and clean_control_failure.budget_kind
+                ):
+                    ctrl_budget_label = (
+                        "point budget"
+                        if clean_control_failure.budget_kind == "point_budget"
+                        else "control budget"
+                    )
+                    ctrl_parts.append(
+                        "exceeded {} {}".format(
+                            _format_budget_seconds(clean_control_failure.budget_s),
+                            ctrl_budget_label,
+                        )
+                    )
+                if clean_control_failure.stop_reason:
+                    phase_prefix = (
+                        "{} ".format(clean_control_failure.stop_phase)
+                        if clean_control_failure.stop_phase
+                        else ""
+                    )
+                    ctrl_parts.append(
+                        "{}stop={!r}".format(
+                            phase_prefix, clean_control_failure.stop_reason
+                        )
+                    )
+                if ctrl_parts:
+                    verdict = "ERROR \u2014 clean control timed out ({})".format(
+                        "; ".join(ctrl_parts)
+                    )
+                else:
+                    verdict = "ERROR \u2014 clean control timed out"
+            else:
+                verdict = "ERROR \u2014 {}".format(clean_control_failure)
+            ownership_plan = ownership_plan_for_report(
+                getattr(profile, "ownership_plan", None)
+            )
+        else:
+            verdict = compute_verdict(
+                sweep_summary,
+                profile.expect,
+                multi_fault_summary=multi_fault_summary,
+                partial_staging_summary=partial_staging_summary,
+            )
+            if args.fail_on_unclassified_findings:
+                unclassified = int(
+                    sweep_summary.get(
+                        "unclassified_findings",
+                        sweep_summary.get("issue_points", 0),
+                    )
+                    or 0
                 )
-                or 0
+                verdict = apply_unclassified_finding_policy(
+                    verdict, unclassified
+                )
+            if args.require_complete_state_search:
+                verdict = apply_complete_state_search_policy(
+                    verdict, sweep_summary,
+                    allow_empty_corpus=bool(args.allow_empty_corpus),
+                )
+            verdict = _aggregate_auxiliary_verdict(
+                verdict,
+                profile,
+                state_fuzz_results=state_fuzz_results,
+                state_fuzz_summary=state_fuzz_summary,
+                fuzz_crash_results=fuzz_crash_results,
+                fuzz_crash_summary=fuzz_crash_summary,
+                geometry_preflight=geometry_preflight,
             )
-            verdict = apply_unclassified_finding_policy(
-                verdict, unclassified
+            if terminal_error_summary is not None:
+                if terminal_error_summary.get("infrastructure_errors") or terminal_error_summary.get("unresolved_candidates"):
+                    verdict = "INCONCLUSIVE -- terminal-error campaign infrastructure failure"
+                elif terminal_error_summary.get("findings"):
+                    verdict = "FAIL -- terminal-error path escaped"
+            if authorization_review_analysis is not None:
+                if authorization_review_analysis["verdict"] == "FAIL":
+                    verdict = "FAIL -- authorization review analysis found a mismatch"
+                elif authorization_review_analysis["verdict"] != "PASS":
+                    verdict = "INCONCLUSIVE -- authorization review evidence incomplete"
+            if chain_corpus_error:
+                verdict = "FAIL -- chain corpus " + chain_corpus_error
+            ownership_plan = ownership_plan_for_report(
+                getattr(profile, "ownership_plan", None)
             )
-        if args.require_complete_state_search:
-            verdict = apply_complete_state_search_policy(
-                verdict, sweep_summary,
-                allow_empty_corpus=bool(args.allow_empty_corpus),
-            )
-        verdict = _aggregate_auxiliary_verdict(
-            verdict,
-            profile,
-            state_fuzz_results=state_fuzz_results,
-            state_fuzz_summary=state_fuzz_summary,
-            fuzz_crash_results=fuzz_crash_results,
-            fuzz_crash_summary=fuzz_crash_summary,
-            geometry_preflight=geometry_preflight,
-        )
-        if terminal_error_summary is not None:
-            if terminal_error_summary.get("infrastructure_errors") or terminal_error_summary.get("unresolved_candidates"):
-                verdict = "INCONCLUSIVE -- terminal-error campaign infrastructure failure"
-            elif terminal_error_summary.get("findings"):
-                verdict = "FAIL -- terminal-error path escaped"
-        if authorization_review_analysis is not None:
-            if authorization_review_analysis["verdict"] == "FAIL":
-                verdict = "FAIL -- authorization review analysis found a mismatch"
-            elif authorization_review_analysis["verdict"] != "PASS":
-                verdict = "INCONCLUSIVE -- authorization review evidence incomplete"
-        if chain_corpus_error:
-            verdict = "FAIL -- chain corpus " + chain_corpus_error
-        ownership_plan = ownership_plan_for_report(
-            getattr(profile, "ownership_plan", None)
-        )
-        verdict = qualify_ownership_verdict(verdict, ownership_plan)
+            verdict = qualify_ownership_verdict(verdict, ownership_plan)
 
         point_count_blocks = [sweep_summary.get("point_counts")]
         point_count_sources = ["runtime_sweep"]
@@ -5914,6 +6008,12 @@ def _main_single() -> int:
         # -------------------------------------------------------------------
         # Assertions
         # -------------------------------------------------------------------
+        if clean_control_failure is not None:
+            print(
+                "INFRASTRUCTURE FAILURE: {}".format(clean_control_failure),
+                file=sys.stderr,
+            )
+            return EXIT_INFRA_FAILURE
         control_assert = (not args.no_control) and (not args.no_assert_control_boots)
         expected_control = profile.expect.control_outcome
         allow_control_only_issues = _allow_expected_control_only_issues(profile)
@@ -5999,6 +6099,13 @@ def _main_single() -> int:
                 )
             else:
                 os.environ.pop("OTA_RENODE_POINT_TIMEOUT_S", None)
+        if args.control_budget_s is not None:
+            if control_budget_env_was_set:
+                os.environ["OTA_RENODE_CONTROL_TIMEOUT_S"] = str(
+                    previous_control_budget_env
+                )
+            else:
+                os.environ.pop("OTA_RENODE_CONTROL_TIMEOUT_S", None)
 
 
 def _initial_state_child_command(

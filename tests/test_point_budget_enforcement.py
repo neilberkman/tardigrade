@@ -197,6 +197,7 @@ def test_audit_session_forwards_point_budget_override(tmp_path: Path) -> None:
 
         with mock.patch.object(session, "_send_and_wait", side_effect=fake_send):
             session.run_control()
+            session.run_control(control_budget_s=25.0)
             session.run_batch(
                 fault_points=[0, 1],
                 fault_types=["w", "w"],
@@ -205,8 +206,11 @@ def test_audit_session_forwards_point_budget_override(tmp_path: Path) -> None:
     finally:
         session.close()
 
-    assert sent_payloads[0]["var_overrides"]["point_budget_s"] == "7.5"
-    assert sent_payloads[1]["var_overrides"]["point_budget_s"] == "7.5"
+    # Clean control is decoupled from OTA_RENODE_POINT_TIMEOUT_S unless bounded separately.
+    assert "var_overrides" not in sent_payloads[0]
+    assert sent_payloads[1]["var_overrides"]["point_budget_s"] == "25.0"
+    assert sent_payloads[1]["var_overrides"]["point_budget_label"] == "control_budget"
+    assert sent_payloads[2]["var_overrides"]["point_budget_s"] == "7.5"
 
 
 def test_per_point_budget_aborts_stalled_point_without_harming_following_points() -> None:
