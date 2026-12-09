@@ -553,6 +553,10 @@ def main(argv=None):
     report.add_argument("paths", nargs="*", type=Path, help="report files or directories (with --markdown-summary or --rejudge)")
     report.add_argument("--input", action="append", default=[])
     report.add_argument("--output")
+    report.add_argument("--junit", type=Path, metavar="FILE", help="write a JUnit XML report to FILE")
+    report.add_argument("--sarif", type=Path, metavar="FILE", help="write a SARIF 2.1.0 report to FILE")
+    report.add_argument("--html", type=Path, metavar="FILE", help="write an HTML report to FILE")
+    report.add_argument("--elf", type=Path, help="ELF with debug line information for relocated SARIF/JUnit reports")
     report.add_argument("--clause-map", type=Path, help="replace the saved clause mapping")
     report.add_argument(
         "--markdown-summary",
@@ -913,6 +917,30 @@ def main(argv=None):
             if args.fail_on_error:
                 md_argv.append("--fail-on-error")
             return markdown_summary_main(md_argv)
+        if args.junit or args.sarif or args.html:
+            if args.output:
+                parser.error("--output cannot be combined with --junit/--sarif/--html; use --html FILE")
+            inputs = [str(p) for p in (args.input or ())] + [
+                str(p) for p in (args.paths or ())
+            ]
+            if not inputs:
+                parser.error("report requires --input (or positional report path) with --junit/--sarif/--html")
+            command = [sys.executable, str(RUNTIME / "scripts/report_formats.py")]
+            for item in inputs:
+                command.extend(["--input", item])
+            if args.profile is not None:
+                command.extend(["--profile", str(args.profile.expanduser().resolve())])
+            if args.elf is not None:
+                command.extend(["--elf", str(args.elf.expanduser().resolve())])
+            target_root = _project_root(args.profile, repo_root=args.repo_root)
+            command.extend(["--repo-root", str(target_root)])
+            if args.junit is not None:
+                command.extend(["--junit", str(args.junit)])
+            if args.sarif is not None:
+                command.extend(["--sarif", str(args.sarif)])
+            if args.html is not None:
+                command.extend(["--html", str(args.html)])
+            return subprocess.call(command)
         if not args.input:
             parser.error("report requires --input (or use --markdown-summary)")
         if not args.output:

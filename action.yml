@@ -10,11 +10,12 @@ inputs:
     required: true
   quick:
     description: >-
-      Smoke test; by default selects first/middle/last per enabled fault family.
-      Profiles with quick_use_heuristic use their configured heuristic set and
-      do not apply ordinary three-point reductions to other enabled families.
+      Run a quick smoke test instead of the full configured sweep (default: false).
+      When true, selects first/middle/last per enabled fault family unless the
+      profile sets quick_use_heuristic, which uses its configured heuristic set
+      and skips ordinary three-point reductions on other enabled families.
     required: false
-    default: "true"
+    default: "false"
   renode-url:
     description: Renode portable tarball URL
     required: false

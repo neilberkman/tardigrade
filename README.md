@@ -93,7 +93,7 @@ The starter runs no fault points (`fault_sweep.max_writes: 0`). Set that to `aut
     profile: path/to/your/profile.yaml
 ```
 
-The Action runs on Linux x86-64 runners. Its `verdict` output is `PASS` only when no issues were found and the evidence is complete. [GitHub Action](docs/github-action.md) lists the inputs and outputs. A profile can run Renode commands and host Python through its setup scripts and hooks, so do not run one taken from an untrusted pull request. Audits can also write JUnit XML, SARIF and HTML ([report formats](docs/report-formats.md)).
+The Action runs on Linux x86-64 runners and executes the full configured sweep by default (`quick: false`; set `quick: true` for a three-point smoke test). Its `verdict` output is `PASS` only when no issues were found and the evidence is complete. [GitHub Action](docs/github-action.md) lists the inputs and outputs. A profile can run Renode commands and host Python through its setup scripts and hooks, so do not run one taken from an untrusted pull request. Audits can also write JUnit XML, SARIF and HTML ([report formats](docs/report-formats.md)).
 
 ### Guides
 

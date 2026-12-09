@@ -201,7 +201,8 @@ Run any of them with the normal audit CLI after the current-head assets are avai
 ```bash
 python3 scripts/audit_bootloader.py \
   --profile profiles/mcuboot_head_scratch_stm32f4_writeback.yaml \
-  --renode-test /path/to/renode-test
+  --renode-test /path/to/renode-test \
+  --output /tmp/mcuboot_writeback.json
 ```
 
 For real NuttX nxboot artifacts, the runtime profile generator exposes the

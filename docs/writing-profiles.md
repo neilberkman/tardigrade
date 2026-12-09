@@ -70,7 +70,7 @@ expect:
 Run it:
 
 ```bash
-python3 scripts/audit_bootloader.py --profile my_profile.yaml --quick
+python3 scripts/audit_bootloader.py --profile my_profile.yaml --output /tmp/my_audit.json --quick
 ```
 
 By default, `--quick` selects up to three representative points independently
@@ -851,7 +851,7 @@ addresses. Build it and run the erase sweep with the commands below.
 
 ```sh
 make -C examples/per_image_success
-python3 scripts/audit_bootloader.py --profile examples/per_image_success/profile.yaml
+python3 scripts/audit_bootloader.py --profile examples/per_image_success/profile.yaml --output /tmp/per_image_success.json
 ```
 
 The unfaulted control finishes the update and matches `staging`. The first
@@ -1632,7 +1632,7 @@ Symbol names support fnmatch glob patterns (e.g., `bootutil_img_validate*`). Pla
 
 ```yaml
 fault_sweep:
-  heuristic_config:
+  heuristic:
     tier2_step: 3 # sample every Nth write in boundary regions
     tier3_step: 100 # sample every Nth write in bulk data
     target_points: 500 # cap total points (overrides step calculations)
@@ -5663,7 +5663,7 @@ python3 scripts/cbmc_to_profile.py \
 4. Run the generated profile:
 
 ```bash
-python3 scripts/audit_bootloader.py --profile /tmp/cbmc_generated.yaml
+python3 scripts/audit_bootloader.py --profile /tmp/cbmc_generated.yaml --output /tmp/cbmc_audit.json
 ```
 
 The tool extracts byte-level array assignments from the counterexample trace, maps them to absolute flash addresses using the address map, and injects them as `pre_boot_state` writes in a copy of the template profile.
@@ -5807,12 +5807,16 @@ python3 scripts/audit_bootloader.py \
 
 ```yaml
 # scenarios/mcuboot_upgrade_then_revert.yaml
+schema_version: 1
+name: mcuboot_upgrade_then_revert
+base_profile: profiles/mcuboot_head_upgrade.yaml
 steps:
-  - profile: profiles/mcuboot_head_upgrade.yaml
-    description: "Forward upgrade"
-  - profile: profiles/mcuboot_head_revert.yaml
-    description: "Revert after failed confirmation"
-    overrides:
+  - id: upgrade
+    kind: audit
+  - id: revert
+    kind: audit
+    base_profile: profiles/mcuboot_head_revert.yaml
+    profile_overrides:
       fault_sweep:
         fault_types: [power_loss, bit_corruption]
 ```
@@ -5855,7 +5859,8 @@ Common CLI overrides for scripted and CI runs include:
 python3 scripts/audit_bootloader.py \
     --profile profiles/mcuboot_head_upgrade.yaml \
     --workers 4 \
-    --point-budget-s 60
+    --point-budget-s 60 \
+    --output /tmp/mcuboot_upgrade.json
 ```
 
 ### Self-test parallelism
@@ -5870,7 +5875,8 @@ If you don't have `renode-test` installed locally, use the Docker backend:
 ```bash
 python3 scripts/audit_bootloader.py \
     --profile profiles/mcuboot_head_upgrade.yaml \
-    --renode-test docker://tardigrade-oss-validation
+    --renode-test docker://tardigrade-oss-validation \
+    --output /tmp/mcuboot_docker.json
 ```
 
 Build the public, digest-pinned image from the repository root with
@@ -5901,7 +5907,8 @@ Calibration (running the firmware once to count NVM writes and build a trace) ca
 ```bash
 python3 scripts/audit_bootloader.py \
     --profile profiles/mcuboot_head_upgrade.yaml \
-    --reuse-calibration /tmp/cal_cache.json
+    --reuse-calibration /tmp/cal_cache.json \
+    --output /tmp/mcuboot_cached.json
 ```
 
 The key covers the bootloader ELF and images by content, their entry and
@@ -5942,13 +5949,17 @@ key persists across containers without ever being written into `<out>`:
 
 ```bash
 docker run --rm \
+    --user "$(id -u):$(id -g)" \
     -e HOME=/tmp \
     -e TARDIGRADE_CALIBRATION_HMAC_KEY_FILE=/state/calibration_hmac.key \
+    -v "$PWD":/workspace -w /workspace \
     -v /path/to/private-state:/state \
     -v /path/to/out:/out \
-    tardigrade audit \
+    tardigrade-oss-validation \
+    python3 scripts/audit_bootloader.py \
     --profile profiles/mcuboot_head_upgrade.yaml \
-    --reuse-calibration /out/cal_cache.json
+    --reuse-calibration /out/cal_cache.json \
+    --output /out/audit.json
 ```
 
 If disposable containers cannot persist an external key directory and no
@@ -5967,7 +5978,8 @@ obtained through a trusted channel:
 python3 scripts/audit_bootloader.py \
     --profile profiles/mcuboot_head_upgrade.yaml \
     --reuse-calibration /tmp/cal_cache.json \
-    --reuse-calibration-sha256 "$CACHE_SHA256"
+    --reuse-calibration-sha256 "$CACHE_SHA256" \
+    --output /tmp/mcuboot_cached.json
 ```
 
 Here `CACHE_SHA256` is the digest recorded when the trusted producer published
@@ -5979,7 +5991,8 @@ or an explicit opt-in for a private local cache:
 python3 scripts/audit_bootloader.py \
     --profile profiles/mcuboot_head_upgrade.yaml \
     --reuse-calibration /tmp/cal_cache.json \
-    --trust-unsigned-calibration-cache
+    --trust-unsigned-calibration-cache \
+    --output /tmp/mcuboot_cached.json
 ```
 
 Do not use the unsigned option for shared CI caches, pull-request artifacts, or
@@ -6050,7 +6063,7 @@ For large sweep suites in CI, shard across runners:
 
 ```yaml
 fault_sweep:
-  heuristic_config:
+  heuristic:
     shard_count: 4
     shard_index: 0 # 0, 1, 2, 3 on separate runners
 ```

@@ -13,6 +13,26 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `tardigrade report` now supports `--junit`, `--sarif`, `--html`, and `--elf`
+  (forwarding to `scripts/report_formats.py`) so the installed CLI renders
+  HTML, JUnit XML, and SARIF reports directly as documented in
+  `docs/installed-command.md`.
+- Additional installed `tardigrade` subcommands and audit options:
+  - `tardigrade bisect`: finds a change in a repeated point verdict across
+    builds (`tardigrade/verdict_bisect.py`).
+  - `tardigrade demo`: runs the one-command demo workflow.
+  - `tardigrade init`: derives a starter profile from bootloader and firmware
+    build artifacts (`tardigrade/cli.py`).
+  - `tardigrade merge-state-search`: merges sharded recovery state-search
+    reports offline (`scripts/merge_state_search.py`).
+  - `tardigrade corpus supersede`: supersedes chain-corpus entries with audited
+    history (`scripts/chain_corpus.py`).
+  - `tardigrade perf record`: runs a profile and records a structured
+    performance measurement alongside `tardigrade perf analyze` and
+    `tardigrade perf check` (`scripts/performance_budget.py`).
+  - `tardigrade audit` options `--results-dir` (directory for per-run output
+    bundles) and `--target-revision` (explicit target firmware revision label
+    recorded in report provenance).
 - `--allow-unknown-keys` on `scripts/audit_bootloader.py` (and
   `allow_unknown_keys=True` on `load_profile()`) to opt out of default
   unknown-key rejection during local migration (ignored when `--strict-profile`
@@ -452,6 +472,28 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- **GitHub Action default, sweep estimates, and documented command fixes:**
+  - `action.yml` now defaults `quick` to `"false"` so copying the `README.md`
+    CI snippet runs a full audit rather than a 3-point `--quick` smoke test;
+    `README.md` and `docs/github-action.md` both reflect the `quick: false`
+    default.
+  - `scripts/sweep.py` (`format_duration_estimate`) now formats sweep duration
+    estimates in human-readable units (`s`, `m`, `h`, `d`) and warns on stderr
+    when the estimated wall time exceeds 1 hour; `docs/getting-started.md` now
+    uses a bounded minutes-scale sweep example (`--workers 2 --fault-start 0 --fault-end 40`)
+    and removes the incorrect claim that state mode runs a heuristic sweep.
+  - Added `--output` to every documented `scripts/audit_bootloader.py` command
+    in `docs/writing-profiles.md` and `docs/how-it-works.md`, updated the
+    scenario example in `docs/writing-profiles.md` to `schema_version: 1`
+    with `base_profile` / `profile_overrides`, replaced the broken
+    `tardigrade:latest` Docker command with a valid repository-built image
+    command with checkout mount and `--output`, and corrected
+    `fault_sweep.heuristic_config` to `fault_sweep.heuristic` in
+    `docs/writing-profiles.md` and `docs/powerloss-benchmark.md`.
+  - Extended `scripts/check_changelog_cli.py` (`--check-integrity`, enabled in
+    `.github/workflows/ci.yml`) to verify that every backticked repository
+    path in `CHANGELOG.md` exists and every `tardigrade` subcommand appears in
+    `CHANGELOG.md`.
 - **Chain corpus DWARF warning, CLI ergonomics, and artifact hygiene:**
   - Configured chain-corpus runs now record
     `summary.chain_corpus.candidates_without_keys` and emit a stderr warning
@@ -498,7 +540,7 @@ or a `Changelog: none` line in the PR description or commit message).
   Robot Framework 7.x, and `requirements-renode-constraints.txt` includes
   `robotframework==6.1`.
 - `tardigrade doctor` now verifies that `psutil` and the `robotframework`
-  version pinned by the detected Renode 1.17.1 (`tests/requirements.txt`,
+  version pinned by the detected Renode 1.17.1 (`<renode>/tests/requirements.txt`,
   default `6.1`) import cleanly in the active Python environment, failing
   with install/fix commands when missing or mismatched; `doctor` and `./demo`
   point missing-Renode errors at `docs/getting-started.md#install-renode`,
@@ -1359,7 +1401,7 @@ or a `Changelog: none` line in the PR description or commit message).
 - Audited the MCUboot PR differential pairs in `docs/mcuboot-differentials.md`, verified all six profiles in `.github/workflows/mcuboot-head-zero-day.yml` in `docs/zero-day-results.md`, and removed the non-separating PR #1597, PR #2205, and PR #2206 pairs, their dedicated ELFs and images, and their helper scripts.
 - Added `scripts/check_mcuboot_swap_tables.py` and `scripts/check_mcuboot_images.py` with `docs/mcuboot-asset-provenance.md` and `docs/mcuboot-pr2214-swap-offset.md`, rebuilt the PR #2214 nRF52840 swap-offset ELFs and `0x74000`-padded slot-1 image so `mcuboot_pr2214_offset_broken.yaml` and `mcuboot_pr2214_offset_fixed.yaml` separate on the control boot, and rebuilt `mcuboot_pr2199_move_{broken,fixed}.elf`, `mcuboot_head_offset.elf`, `mcuboot_pr2214_offset_geom_{broken,fixed}.elf`, and the full-slot offset images.
 - Added `targets/tf_m_bl2/build_public_target.sh` and `targets/tf_m_bl2/generate_runtime_profile.py` for upstream `TF-Mv2.3.1` with MCUboot `v2.4.0` on MPS2 AN521, updated `scripts/run_runtime_fault_sweep.py` to preserve non-slot memory regions before Phase 1 when `erase_all_slots` is enabled, and documented the `SWAP_USING_MOVE` unconfirmed, confirmed, and `OVERWRITE_ONLY` findings in `docs/tfm-bl2-an521.md`.
-- Updated `scripts/run_runtime_fault_sweep.py` to count `rc_injection` points toward calibration write requirements and route `driver_error` and `rc_injection` through `fault_peripheral`, added `profiles/mcuboot_head_nrf52_driver_faults.yaml`, and recorded runs for all 12 MCUboot fault types in `docs/mcuboot-fault-type-coverage.md`.
+- Updated `scripts/run_runtime_fault_sweep.py` to count `rc_injection` points toward calibration write requirements and route `driver_error` and `rc_injection` through `fault_peripheral`, and recorded runs for all 12 MCUboot fault types in `docs/mcuboot-fault-type-coverage.md`.
 - Fixed the `FaultTracker` writeback overlay so erase operations evict overlapping uncommitted buffered writes instead of replaying stale pre-erase bytes, added `mcuboot_head_scratch_nrf52_writeback.yaml`, `mcuboot_head_move_nrf52_writeback.yaml`, and `mcuboot_head_move_stm32f4_writeback.yaml` with `docs/mcuboot-writeback-triage.md`, and ran exhaustive 100-branch sweeps across all 12 MCUboot instruction-skip profiles in `docs/mcuboot-instruction-skip-results.md`.
 - Raised `profiles/mcuboot_stm32f4_upgrade.yaml` to `run_duration: "3.3"` and `max_step_limit: 330000000` so STM32F4 128 KB swap-move calibration completes all 393,242 byte-program transitions instead of stopping at 100,000,000 instructions, enabled `quick_use_heuristic: true` on the four PR #2100 profiles, removed `sweep_hash_bypass_symbols` from `mcuboot_pr2109_scratch_broken.yaml` and `mcuboot_pr2109_scratch_fixed.yaml` so `bootutil_img_validate` executes on swap-scratch resume, and gated all 14 remaining `profiles/mcuboot_pr*.yaml` profiles under `--quick --workers 2` in `docs/mcuboot-differentials.md`.
 - Write and erase counts no longer restart when the firmware resets the

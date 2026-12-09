@@ -176,7 +176,7 @@ profile fail-closed:
     is refused) and must not set `fault_sweep.calibration_stop.address`.
   - Every `default` profile must load cleanly under `load_profile(..., strict=True)`,
     must not enable `phase2_fault.state_search`, and must not override per-entry
-    `fault_sweep.heuristic_config` windows.
+    `fault_sweep.heuristic` windows.
   - Every `recovery_state_search`, `coverage_guided`, and `best_first` profile
     must load cleanly under `load_profile(..., strict=True)`, must enable
     `fault_sweep.phase2_fault.state_search.enabled: true`, must set

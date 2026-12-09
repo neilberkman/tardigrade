@@ -41,7 +41,8 @@ jobs:
           set -euo pipefail
           python3 scripts/check_changelog_cli.py \
             --base "${BASE_SHA}" \
-            --head HEAD
+            --head HEAD \
+            --check-integrity
 
   installed-cli:
     runs-on: ubuntu-22.04

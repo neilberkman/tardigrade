@@ -36,6 +36,82 @@ CHANGELOG_NONE_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 ARCHIVE_CANDIDATE_PATHS = ("tardigrade", "scripts", "CHANGELOG.md", "pyproject.toml")
+CHANGELOG_REPO_PATH_PREFIXES = (
+    "scripts/",
+    "profiles/",
+    "docs/",
+    "platforms/",
+    "scenarios/",
+    "examples/",
+    "targets/",
+    "docker/",
+    "tests/",
+    "tardigrade/",
+    ".github/",
+    "peripherals/",
+)
+CHANGELOG_REPO_ROOT_FILES = frozenset(
+    {
+        "action.yml",
+        "pyproject.toml",
+        "requirements.txt",
+        "requirements-renode-constraints.txt",
+        "README.md",
+        "CHANGELOG.md",
+    }
+)
+_BACKTICK_SPAN_RE = re.compile(r"`([^`\n]+)`")
+
+
+def find_missing_changelog_paths(repo_root: Path, changelog_text: str) -> List[str]:
+    """Return missing backticked repository paths referenced in CHANGELOG.md."""
+    root = Path(repo_root).resolve()
+    missing: List[str] = []
+    seen: set[str] = set()
+    in_fence = False
+    for lineno, line in enumerate(changelog_text.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        for match in _BACKTICK_SPAN_RE.finditer(line):
+            token = match.group(1).strip()
+            if not token:
+                continue
+            is_prefixed = token.startswith(CHANGELOG_REPO_PATH_PREFIXES)
+            is_root_file = token in CHANGELOG_REPO_ROOT_FILES
+            if not is_prefixed and not is_root_file:
+                continue
+            if any(ch in token for ch in (" ", "*", "?", "{", "}", "<", ">", "[", "]")) or "..." in token:
+                continue
+            candidate = token.split("#", 1)[0].split(":", 1)[0]
+            if not candidate:
+                continue
+            if not (root / candidate).exists():
+                entry = f"L{lineno}: {token}"
+                if entry not in seen:
+                    seen.add(entry)
+                    missing.append(entry)
+    return missing
+
+
+def find_undocumented_tardigrade_subcommands(
+    cli_spec: Dict[str, Dict[str, Any]],
+    changelog_text: str,
+) -> List[str]:
+    """Return every leaf ``tardigrade`` subcommand absent from CHANGELOG.md."""
+    missing: List[str] = []
+    for cmd in sorted(cli_spec.keys()):
+        if not cmd.startswith("tardigrade "):
+            continue
+        if cli_spec[cmd].get("subcommands"):
+            continue
+        pattern = re.compile(rf"(?<![\w-]){re.escape(cmd)}(?![\w-])")
+        if not pattern.search(changelog_text):
+            missing.append(cmd)
+    return missing
 
 
 class _CapturedParser(BaseException):
@@ -402,16 +478,20 @@ def evaluate_changelog_check(
     pr_labels: Sequence[str] = (),
     pr_body: str = "",
     no_user_visible_change: bool = False,
+    check_integrity: bool = False,
 ) -> Dict[str, Any]:
     """Run the CLI-option vs CHANGELOG.md check and return a structured result."""
+    integrity_root: Optional[Path] = None
     if base_dir is not None and head_dir is not None:
         base_spec = extract_cli_spec(base_dir)
         head_spec = extract_cli_spec(head_dir)
         changelog_updated = _changelog_changed_in_dirs(base_dir, head_dir, changelog_rel)
         commit_messages = ""
+        integrity_root = head_dir
     else:
         if repo_root is None or not base_ref:
             raise ValueError("either (--base-dir and --head-dir) or --base is required")
+        integrity_root = repo_root
         with tempfile.TemporaryDirectory(prefix="tardigrade_cli_check_") as tmp:
             tmp_path = Path(tmp)
             exported_base = tmp_path / "base"
@@ -429,6 +509,17 @@ def evaluate_changelog_check(
         )
         commit_messages = _commit_messages_between(repo_root, base_ref, head_ref)
 
+    missing_paths: List[str] = []
+    undocumented_subcommands: List[str] = []
+    if check_integrity and integrity_root is not None:
+        cl_path = integrity_root / changelog_rel
+        if cl_path.is_file():
+            cl_text = cl_path.read_text(encoding="utf-8", errors="replace")
+            missing_paths = find_missing_changelog_paths(integrity_root, cl_text)
+            undocumented_subcommands = find_undocumented_tardigrade_subcommands(
+                head_spec, cl_text
+            )
+
     cli_changes = diff_cli_specs(base_spec, head_spec)
     exemption = _find_exemption_reason(
         labels=pr_labels,
@@ -437,6 +528,25 @@ def evaluate_changelog_check(
         explicit_flag=no_user_visible_change,
     )
 
+    if check_integrity and (missing_paths or undocumented_subcommands):
+        parts: List[str] = []
+        if missing_paths:
+            parts.append(f"{len(missing_paths)} missing repository path(s)")
+        if undocumented_subcommands:
+            parts.append(
+                f"{len(undocumented_subcommands)} undocumented tardigrade subcommand(s)"
+            )
+        return {
+            "ok": False,
+            "status": "integrity_error",
+            "cli_changes": cli_changes,
+            "changelog_updated": changelog_updated,
+            "exemption": exemption,
+            "missing_paths": missing_paths,
+            "undocumented_subcommands": undocumented_subcommands,
+            "message": f"{changelog_rel} integrity check failed: {', '.join(parts)}.",
+        }
+
     if not cli_changes:
         return {
             "ok": True,
@@ -444,6 +554,8 @@ def evaluate_changelog_check(
             "cli_changes": [],
             "changelog_updated": changelog_updated,
             "exemption": exemption,
+            "missing_paths": missing_paths,
+            "undocumented_subcommands": undocumented_subcommands,
             "message": "CLI option set unchanged.",
         }
 
@@ -454,6 +566,8 @@ def evaluate_changelog_check(
             "cli_changes": cli_changes,
             "changelog_updated": True,
             "exemption": exemption,
+            "missing_paths": missing_paths,
+            "undocumented_subcommands": undocumented_subcommands,
             "message": (
                 f"CLI option set changed ({len(cli_changes)} change(s)) and "
                 f"{changelog_rel} was updated."
@@ -467,6 +581,8 @@ def evaluate_changelog_check(
             "cli_changes": cli_changes,
             "changelog_updated": False,
             "exemption": exemption,
+            "missing_paths": missing_paths,
+            "undocumented_subcommands": undocumented_subcommands,
             "message": (
                 f"CLI option set changed ({len(cli_changes)} change(s)), "
                 f"marked as having no user-visible change via {exemption}."
@@ -479,6 +595,8 @@ def evaluate_changelog_check(
         "cli_changes": cli_changes,
         "changelog_updated": False,
         "exemption": None,
+        "missing_paths": missing_paths,
+        "undocumented_subcommands": undocumented_subcommands,
         "message": (
             f"CLI option set changed ({len(cli_changes)} change(s)) without updating "
             f"{changelog_rel}. Add an entry under '## [Unreleased]' in {changelog_rel}, "
@@ -549,6 +667,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Mark this change as having no user-visible change.",
     )
     parser.add_argument(
+        "--check-integrity",
+        action="store_true",
+        help="Also verify backticked repo paths exist and every tardigrade subcommand is documented.",
+    )
+    parser.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
@@ -589,6 +712,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pr_labels=labels,
         pr_body=pr_body,
         no_user_visible_change=bool(args.no_user_visible_change),
+        check_integrity=bool(args.check_integrity),
     )
 
     if args.as_json:
@@ -598,6 +722,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(result["message"], file=stream)
         for item in result["cli_changes"]:
             print(f"  {item}", file=stream)
+        for item in result.get("missing_paths") or ():
+            print(f"  missing path: {item}", file=stream)
+        for item in result.get("undocumented_subcommands") or ():
+            print(f"  undocumented subcommand: {item}", file=stream)
 
     return 0 if result["ok"] else 1
 
